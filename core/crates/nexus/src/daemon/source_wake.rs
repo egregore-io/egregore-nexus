@@ -127,6 +127,9 @@ impl AppState {
         if self.inbox_subscription_owns_delivery(&row.session_id).await {
             return;
         }
+        if self.handle_supervision_owned_wake(&row).await {
+            return;
+        }
 
         let revived = match delivery.recipient_agent_id.as_deref() {
             Some(agent_id) => self.ensure_alive_agent(agent_id).await,
@@ -139,24 +142,27 @@ impl AppState {
             },
         };
 
-        if let Err(error) = revived {
-            if self
-                .is_operator_stopped_revive_error(
-                    &error,
-                    &row.session_id.0,
-                    row.agent_id.as_deref(),
+        match revived {
+            Ok(_) => self.clear_pending_respawn_backoff(&row.session_id),
+            Err(error) => {
+                if self
+                    .is_non_terminal_revive_hold_error(
+                        &error,
+                        &row.session_id.0,
+                        row.agent_id.as_deref(),
+                    )
+                    .await
+                {
+                    return;
+                }
+                self.record_revive_failure_or_terminalize(
+                    Some(message_id),
+                    &delivery.recipient_session,
+                    &format!("source subscriber revive failed: {}", error.message),
+                    "source_push",
                 )
-                .await
-            {
-                return;
+                .await;
             }
-            self.record_revive_failure_or_terminalize(
-                Some(message_id),
-                &delivery.recipient_session,
-                &format!("source subscriber revive failed: {}", error.message),
-                "source_push",
-            )
-            .await;
         }
     }
 
@@ -179,14 +185,21 @@ impl AppState {
             )
             .await
         {
-            Ok(1) => tracing::warn!(
-                target: "nexus::source",
-                message = %message_id,
-                recipient = %delivery.recipient_session,
-                error_code = code,
-                reason,
-                "source subscriber wake failed; delivery is terminal"
-            ),
+            Ok(1) => {
+                self.project_delivery_settlement_for_message(
+                    message_id,
+                    &delivery.recipient_session,
+                )
+                .await;
+                tracing::warn!(
+                    target: "nexus::source",
+                    message = %message_id,
+                    recipient = %delivery.recipient_session,
+                    error_code = code,
+                    reason,
+                    "source subscriber wake failed; delivery is terminal"
+                );
+            }
             Ok(affected) => tracing::warn!(
                 target: "nexus::source",
                 message = %message_id,

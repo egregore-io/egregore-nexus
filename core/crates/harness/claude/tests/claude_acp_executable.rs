@@ -25,6 +25,84 @@ use nexus_harness_claude::{
 };
 
 #[cfg(unix)]
+#[tokio::test]
+async fn packaged_claude_checks_host_cli_before_open_and_resume() {
+    use std::fs;
+    let here = std::env::current_exe().unwrap();
+    if std::env::var_os("T1294_Claude_CHILD").is_none() {
+        let root = temp_dir("bundle");
+        let child = root.join("bin/test");
+        fs::create_dir_all(root.join("bin")).unwrap();
+        fs::create_dir_all(root.join("acp/bin")).unwrap();
+        fs::copy(&here, &child).unwrap();
+        fs::write(
+            root.join("acp/manifest.json"),
+            include_str!("../../../nexus-common/src/acp-manifest.json"),
+        )
+        .unwrap();
+        fs::write(root.join("acp/bin/claude-agent-acp.mjs"), "// fixture").unwrap();
+        let status = std::process::Command::new(child)
+            .args([
+                "--exact",
+                "t1294_packaged_claude_checks_host_cli_before_open_and_resume",
+            ])
+            .env_clear()
+            .env("HOME", &root)
+            .env("T1294_Claude_CHILD", "1")
+            .status()
+            .unwrap();
+        fs::remove_dir_all(root).unwrap();
+        assert!(status.success());
+        return;
+    }
+    let root = here.parent().unwrap().parent().unwrap();
+    let bin = root.join("host");
+    write_executable(
+        &bin.join("node"),
+        "#!/bin/sh\necho started > node-started\nexit 9\n",
+    );
+    let selected = root.join("configured claude");
+    write_executable(
+        &selected,
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo 0.0.1\n",
+    );
+    let mut env = vec![
+        ("PATH".into(), bin.display().to_string()),
+        (NEXUS_CLAUDE_BIN_ENV.into(), selected.display().to_string()),
+    ];
+    let cmd = claude_command_in_context(Some(root), &env).unwrap();
+    assert_eq!(
+        cmd.args,
+        [root
+            .join("acp/bin/claude-agent-acp.mjs")
+            .display()
+            .to_string()]
+    );
+    let adapter = ClaudeAdapter::new(LaunchCtx {
+        cwd: Some(root.display().to_string()),
+        env: env.clone(),
+        ..Default::default()
+    });
+    for err in [
+        adapter.open_session().await.unwrap_err(),
+        adapter.resume("previous").await.unwrap_err(),
+    ] {
+        assert!(err.to_string().contains("0.0.1"), "{err}");
+    }
+    assert!(!root.join("node-started").exists());
+    write_executable(&bin.join("claude-agent-acp"), "#!/bin/sh\nexit 0\n");
+    assert_eq!(
+        claude_command_in_context(Some(root), &env).unwrap().program,
+        bin.join("claude-agent-acp").display().to_string()
+    );
+    env.push(("NEXUS_CLAUDE_ACP_CMD".into(), "my-bridge".into()));
+    assert_eq!(
+        claude_command_in_context(Some(root), &env).unwrap().program,
+        "my-bridge"
+    );
+}
+
+#[cfg(unix)]
 async fn env_lock() -> tokio::sync::MutexGuard<'static, ()> {
     static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(())).lock().await
@@ -1646,7 +1724,7 @@ fn npx_package_mode_discovers_local_and_cached_manifests_without_spawning() {
             "engines": { "claude": ">=2.1.420" }
         }"#,
     );
-    let nm_nameless = project_dir.join("node_modules/@agentclientprotocol/nm-nameless-acp");
+    let nm_nameless = workspace.join("node_modules/@agentclientprotocol/nm-nameless-acp");
     std::fs::create_dir_all(&nm_nameless).unwrap();
     std::fs::write(
         nm_nameless.join("package.json"),

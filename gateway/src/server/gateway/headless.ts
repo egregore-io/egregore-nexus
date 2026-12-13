@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { Readable } from "node:stream";
+import { Readable, type Duplex } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -8,19 +8,38 @@ import { dispatchNetworkMcp } from "../httpApi/mcp";
 import type { Client } from "@libsql/client";
 import { dispatchVersionedApi, dispatchPeerAuthorizedApi, authorizeGatewayAcp, resolveGatewayAcpContextOwner } from "../httpApi/v1/$";
 import { handleConversationPromptPost } from "../httpApi/conversation.prompt";
+import { handleConversationQueueGet } from "../command/sessionQueue";
 import { handleConversationInterruptPost } from "../httpApi/conversation.interrupt";
+import { handleConversationSteerPost } from "../httpApi/conversation.steer";
+import { handleConversationCompactPost } from "../httpApi/conversation.compact";
 import { createAcpWebSocketTransport, type AcpWebSocketOptions } from "../acp/channel";
 import { initializeAcpContextStore, readAcpStoreInstance } from "../acp/contextStore";
 import { makeAcpContextWiring } from "../acp/contextWiring";
 import { createSessionAcpBackend } from "../acp/session";
-import { observeScoped } from "../httpApi/agui.observe";
-import { attachAguiWsUpgrade } from "../agui/ws.mjs";
+import { observeScoped, canObserveAgentSession } from "../httpApi/agui.observe";
+import { boundAcpGrants } from "../acp/authority";
+import { attachAguiWsUpgrade, type AguiWsDaemonToolCallEventSource } from "../agui/ws.mjs";
 import {
   aguiAcpBridgeEnabled,
   createAguiAcpLaneBridge,
   type AguiAcpLaneBridge,
 } from "../agui/acpLaneBridge";
 import { createRuntimeSnapshotSource, type RuntimeSnapshotSource } from "../agui/runtimeSnapshots";
+import {
+  createSessionModelSource,
+  projectAndPublishSessionModelFromAcpState,
+  type SessionModelSource,
+} from "../agui/sessionModels";
+import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
+import { startStatusPublisher } from "../projection/statusPublisher";
+import { gatewayChangeBus } from "../store/changeBus";
+import { gatewayNowStore, hasDeviceReadScope, type GatewayNowStore, type NowStoreCaller } from "../now/index";
+import {
+  canonicalAgentAccessGrantsByAgentId,
+  canonicalAgentSessionTarget,
+  canonicalMemberByTarget,
+} from "../read/canonical";
+import type { GatewayCallerIdentity } from "../api/http";
 import { closeSharedDaemonPushConnector } from "../agui/daemonPushRelay.mjs";
 import { closeSharedHookDecisionsClient, getSharedHookDecisionsClient } from "../hookDecisionsClient.mjs";
 import {
@@ -39,7 +58,14 @@ import {
   type GatewayHookService,
 } from "../hooks/service";
 import { dispatchWebuiApi, isWebuiApiPath } from "./webuiApi";
+import { serveWebconsoleStatic, type WebconsoleStaticOptions } from "./webconsoleStatic";
 import {
+  ANDROID_ASSET_LINKS_PATH,
+  resolveConfiguredAndroidAppLinks,
+  serveAndroidAssetLinks,
+} from "../devices/androidAssetLinks";
+import {
+  currentSocketLocality,
   hasForwardedProxyHeaders,
   isLoopbackSocketAddress,
   LOCAL_CLIENT_KEY_HEADER,
@@ -66,16 +92,25 @@ import {
 } from "../transport/host";
 import { publishGatewayTransportHost } from "../transport/registry";
 import { createCommandIngressSubmitter } from "../command/ingress";
-import { PeerBusBridge } from "../peer/busBridge";
+import { fetchDaemonActiveThread, PeerBusBridge } from "../peer/busBridge";
 import { PeerLinkManager } from "../peer/manager";
-import { resolveNexusHome } from "../peer/nodeIdentity";
+import { loadOrCreateNodeSigningIdentity, resolveNexusHome } from "../peer/nodeIdentity";
 import { PeerRelay } from "../peer/relay";
 import {
   publishGatewayPeerBusBridge,
   publishGatewayPeerLinkManager,
   publishGatewayPeerRelay,
 } from "../peer/registry";
+import { sharedDeviceSessionHub, type DeviceSessionHub } from "../devices/sessionHub";
+import { serveLens } from "../remote/lens";
 import { registerPeerSessionHandlers } from "../peer/sessionProxy";
+import { TunnelClient, type TunneledWsUpgradeHandler } from "../remote/tunnelClient";
+import { classifyTunnelHttpRoute, inspectTunnelAuthHeaders } from "../remote/tunnelProtocol";
+import { TunnelRelay } from "../remote/tunnelRelay";
+import {
+  publishGatewayTunnelClient,
+  publishGatewayTunnelRelay,
+} from "../remote/registry";
 import { attachGatewayHookRecording as attachGatewayRecording } from "../recording/hookService";
 import {
   releaseGatewayHotCacheBootstrap,
@@ -83,6 +118,16 @@ import {
   stopGatewayHotCache,
 } from "../recording/hotCacheRuntime";
 import { sessionFanout } from "../stream/sessionFanout";
+
+let activeCommandQueueHub:
+  | {
+      subscribe: (
+        request: Request,
+        target: Record<string, unknown>,
+        callbacks: Record<string, unknown>,
+      ) => (() => void) | undefined;
+    }
+  | undefined;
 
 export {
   attachGatewayRecording,
@@ -165,6 +210,8 @@ export async function gatewayAcpOptions(
 }
 
 export interface HeadlessGatewayDispatchers {
+  canonicalDb?: () => Client | Promise<Client>;
+  deviceSessionHub?: DeviceSessionHub;
   /** Function form is resolved once at server start, inside its cleanup boundary. */
   acp?: AcpWebSocketOptions | (() => Promise<AcpWebSocketOptions>);
   aguiObserve: (request: Request) => Promise<Response>;
@@ -188,22 +235,38 @@ export interface HeadlessGatewayLifecycle {
   stopPeerLinks?(manager: PeerLinkManager | undefined): Promise<void>;
   startPeerRelay?(): Promise<PeerRelay | undefined>;
   stopPeerRelay?(relay: PeerRelay | undefined): Promise<void>;
+  startTunnelRelay?(): Promise<TunnelRelay | undefined>;
+  stopTunnelRelay?(relay: TunnelRelay | undefined): Promise<void>;
+  startTunnelClient?(context: {
+    fetchHandler: (request: Request) => Promise<Response>;
+    wsUpgradeHandler: TunneledWsUpgradeHandler;
+  }): Promise<TunnelClient | undefined>;
+  stopTunnelClient?(client: TunnelClient | undefined): Promise<void>;
+  webconsoleStatic?: WebconsoleStaticOptions;
   stopConnection?(): Promise<void> | void;
   attachRecording?(server: Server): { stop(): Promise<void> };
 }
 
 export interface HeadlessGatewayWsOptions {
+  deviceSessionHub?: DeviceSessionHub;
   publicOrigin?: string;
   acp?: AcpWebSocketOptions;
   acpLaneBridge?: AguiAcpLaneBridge;
   fetchHandler: (request: Request) => Promise<Response>;
+  canonicalDb?: () => Client | Promise<Client>;
   developerEvents?: GatewayDeveloperEventSource;
   runtimeSnapshots?: RuntimeSnapshotSource;
+  sessionModels?: SessionModelSource;
+  daemonFleetStatusEvents?: AguiWsDaemonToolCallEventSource | null;
   peerLinkManager?: PeerLinkManager;
   peerRelay?: PeerRelay;
+  tunnelRelay?: TunnelRelay;
+  nowStore?: GatewayNowStore;
 }
 
 let pendingDefaultShutdown: Promise<void> | undefined;
+let stopStatusPublisher: (() => void) | undefined;
+let stopPermissionsLaneKeepalive: (() => void) | undefined;
 
 const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
   startHotCache: async () => {
@@ -214,8 +277,20 @@ const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
     const hotCache = await startGatewayHotCache();
     await startGatewayOutboundFanout(await startGatewayHookService(), hotCache);
     releaseGatewayHotCacheBootstrap();
+    stopStatusPublisher = startStatusPublisher(gatewayNowStore);
+    const hookClient = getSharedHookDecisionsClient() as any;
+    hookClient.setOnGlobalChange?.(() => gatewayChangeBus.publish("permissions"));
+    const permKeepalive = hookClient.subscribeGlobal?.({});
+    stopPermissionsLaneKeepalive = () => {
+      permKeepalive?.close?.();
+      hookClient.setOnGlobalChange?.(null);
+    };
   },
   stopHotCache: async () => {
+    stopPermissionsLaneKeepalive?.();
+    stopPermissionsLaneKeepalive = undefined;
+    stopStatusPublisher?.();
+    stopStatusPublisher = undefined;
     try {
       await sessionFanout.detachOutboundGate();
     } finally {
@@ -249,7 +324,14 @@ const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
       apiV1: (req, peerAuth) => dispatchPeerAuthorizedApi(req, peerAuth),
       prompt: (req, peerAuth) => handleConversationPromptPost(req, { peerAuth }),
       interrupt: (req, peerAuth) => handleConversationInterruptPost(req, { peerAuth }),
+      steer: (req, peerAuth) => handleConversationSteerPost(req, { peerAuth }),
+      compact: (req, peerAuth) => handleConversationCompactPost(req, { peerAuth }),
+      queue: (req, peerAuth) => handleConversationQueueGet(req, { peerAuth }),
+      commandQueueHub: () => activeCommandQueueHub,
       hookDecisions: () => getSharedHookDecisionsClient(),
+      pushEvents: gatewayPushEvents,
+      deviceSessionHub: sharedDeviceSessionHub,
+      nexusHome: resolveNexusHome(),
     });
     await manager.start();
     return manager;
@@ -259,6 +341,7 @@ const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
       manager,
       db: getGatewayStore,
       commands: createCommandIngressSubmitter(),
+      lookupDaemonThread: fetchDaemonActiveThread,
     });
     bridge.register();
     return bridge;
@@ -274,6 +357,30 @@ const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
     return relay;
   },
   stopPeerRelay: async (relay) => relay?.stop(),
+  startTunnelRelay: async () => {
+    if (process.env.NEXUS_PEER_RELAY !== "1" && process.env.NEXUS_REMOTE_TUNNEL !== "1") {
+      return undefined;
+    }
+    const relay = new TunnelRelay({
+      db: getGatewayStore,
+      enabled: true,
+    });
+    await relay.start();
+    return relay;
+  },
+  stopTunnelRelay: async (relay) => relay?.stop(),
+  startTunnelClient: async ({ fetchHandler, wsUpgradeHandler }) => {
+    const client = new TunnelClient({
+      db: getGatewayStore,
+      nodeSigningIdentity: () => loadOrCreateNodeSigningIdentity(),
+      fetchHandler,
+      wsUpgradeHandler,
+      tlsStorageDir: join(resolveNexusHome(), "remote-tls"),
+    });
+    await client.start();
+    return client;
+  },
+  stopTunnelClient: async (client) => client?.stop(),
   stopConnection: async () => { closeSharedDaemonPushConnector(); closeSharedHookDecisionsClient(); await closeGatewayStore(); },
   attachRecording: attachGatewayRecording,
 };
@@ -294,12 +401,82 @@ export async function handleHeadlessGatewayRequest(
   request: Request,
   dispatchers: HeadlessGatewayDispatchers = DEFAULT_DISPATCHERS,
   env: NodeJS.ProcessEnv = process.env,
+  options: {
+    serveWebconsoleStatic?: boolean;
+    webconsoleStatic?: WebconsoleStaticOptions;
+  } = {},
 ): Promise<Response> {
+  const socketLocality = currentSocketLocality();
+  const isTunneled =
+    options.serveWebconsoleStatic === true ||
+    Boolean(socketLocality?.remoteAddress?.startsWith("tunnel:"));
   const csrfFailure = browserMutationCsrfFailure(request, {
     enforce: !isLocalOperatorWebAuthMode(webAuthModeFromEnv(env)),
+    tunneled: isTunneled,
+    expectedOrigin: socketLocality?.tunnelPublicOrigin,
   });
   if (csrfFailure) return csrfFailure;
   const url = new URL(request.url);
+  if (isTunneled) {
+    const routeClass = classifyTunnelHttpRoute(request.method, url.pathname);
+    if (routeClass === "denied") {
+      return json(
+        {
+          error: {
+            code: "forbidden",
+            message: "route is not reachable over remote tunnel",
+          },
+        },
+        403,
+      );
+    }
+    if (routeClass === "static") {
+      return serveWebconsoleStatic(request, {
+        ...options.webconsoleStatic,
+        env: options.webconsoleStatic?.env ?? env,
+      });
+    }
+    if (routeClass === "lens_entry" || url.pathname.startsWith("/lens/")) {
+      return serveLens(request, socketLocality?.tunnelPublicOrigin, dispatchers.canonicalDb ?? getGatewayStore, env);
+    }
+    if (routeClass === "device_auth" || routeClass === "owner_auth") {
+      const authCheck = inspectTunnelAuthHeaders(request.headers);
+      if (authCheck.hasDisallowedAuth) {
+        return json(
+          {
+            error: {
+              code: "forbidden",
+              message: "only owner device credentials are permitted over remote tunnel",
+            },
+          },
+          403,
+        );
+      }
+      if (!authCheck.hasDeviceCred) {
+        return json(
+          {
+            error: {
+              code: "unauthorized",
+              message: "owner device authentication required over remote tunnel",
+            },
+          },
+          401,
+        );
+      }
+    }
+  }
+  if (
+    (request.method === "GET" || request.method === "HEAD") &&
+    url.pathname === ANDROID_ASSET_LINKS_PATH
+  ) {
+    const entries = resolveConfiguredAndroidAppLinks({
+      env,
+      nexusHome: options.webconsoleStatic?.nexusHome,
+      explicitEntries: options.webconsoleStatic?.androidAppLinks,
+    });
+    const dalResponse = serveAndroidAssetLinks(request.method, entries);
+    if (dalResponse) return dalResponse;
+  }
   if (url.pathname === "/api/mcp") {
     return dispatchers.networkMcp(request);
   }
@@ -353,6 +530,10 @@ export async function createHeadlessGatewayServer(
   let unpublishPeerBusBridge: (() => void) | undefined;
   let peerRelay: PeerRelay | undefined;
   let unpublishPeerRelay: (() => void) | undefined;
+  let tunnelRelay: TunnelRelay | undefined;
+  let unpublishTunnelRelay: (() => void) | undefined;
+  let tunnelClient: TunnelClient | undefined;
+  let unpublishTunnelClient: (() => void) | undefined;
   try {
     hooks = await lifecycle.startHooks();
     peerLinkManager = await lifecycle.startPeerLinks?.();
@@ -364,6 +545,10 @@ export async function createHeadlessGatewayServer(
     peerRelay = await lifecycle.startPeerRelay?.();
     if (peerRelay) {
       unpublishPeerRelay = publishGatewayPeerRelay(peerRelay);
+    }
+    tunnelRelay = await lifecycle.startTunnelRelay?.();
+    if (tunnelRelay) {
+      unpublishTunnelRelay = publishGatewayTunnelRelay(tunnelRelay);
     }
     await lifecycle.startProjection({
       afterReceipt: async (event) => {
@@ -381,6 +566,8 @@ export async function createHeadlessGatewayServer(
     transportHost = await lifecycle.startTransports?.();
     if (transportHost) unpublishTransportHost = publishGatewayTransportHost(transportHost);
   } catch (error) {
+    unpublishTunnelRelay?.();
+    await lifecycle.stopTunnelRelay?.(tunnelRelay).catch(() => undefined);
     unpublishPeerRelay?.();
     await lifecycle.stopPeerRelay?.(peerRelay).catch(() => undefined);
     peerBusBridge?.stop();
@@ -397,28 +584,54 @@ export async function createHeadlessGatewayServer(
   }
   const fetchHandler = (request: Request) =>
     handleHeadlessGatewayRequest(request, dispatchers);
+  const tunneledFetchHandler = (request: Request) =>
+    handleHeadlessGatewayRequest(request, dispatchers, process.env, {
+      serveWebconsoleStatic: true,
+      webconsoleStatic: lifecycle.webconsoleStatic,
+    });
   const server = createServer((req, res) => {
-    void handleNodeRequest(req, res, dispatchers);
+    void (async () => {
+      if (tunnelRelay && (await tunnelRelay.handleHttpRequest(req, res))) {
+        return;
+      }
+      await handleNodeRequest(req, res, dispatchers);
+    })();
   });
   let sockets: Awaited<ReturnType<typeof attachHeadlessGatewayWs>> | undefined;
   let recording: { stop(): Promise<void> } | undefined;
   try {
     const acp = typeof dispatchers.acp === "function" ? await dispatchers.acp() : dispatchers.acp;
     sockets = await attachHeadlessGatewayWs(server, {
+      canonicalDb: dispatchers.canonicalDb,
+      deviceSessionHub: dispatchers.deviceSessionHub,
       fetchHandler,
       acp,
       peerLinkManager,
       peerRelay,
+      tunnelRelay,
     });
+    tunnelClient = await lifecycle.startTunnelClient?.({
+      fetchHandler: tunneledFetchHandler,
+      wsUpgradeHandler: (req, socket, head, override) => {
+        sockets?.handleTunneledUpgrade(req, socket, head, override);
+      },
+    });
+    if (tunnelClient) {
+      unpublishTunnelClient = publishGatewayTunnelClient(tunnelClient);
+    }
     recording = lifecycle.attachRecording?.(server);
   } catch (error) {
+    unpublishTunnelClient?.();
+    await lifecycle.stopTunnelClient?.(tunnelClient).catch(() => undefined);
     await sockets?.shutdown().catch(() => undefined);
+    unpublishTunnelRelay?.();
     unpublishPeerRelay?.();
     peerBusBridge?.stop();
     unpublishPeerBusBridge?.();
     unpublishPeerLinkManager?.();
     unpublishTransportHost?.();
     for (const stop of [
+      () => lifecycle.stopTunnelRelay?.(tunnelRelay),
       () => lifecycle.stopPeerRelay?.(peerRelay),
       () => lifecycle.stopPeerLinks?.(peerLinkManager),
       () => lifecycle.stopTransports?.(transportHost),
@@ -437,6 +650,10 @@ export async function createHeadlessGatewayServer(
     const run = (async () => {
       const failures: unknown[] = [];
       for (const stop of [
+        () => { unpublishTunnelClient?.(); unpublishTunnelClient = undefined; },
+        () => lifecycle.stopTunnelClient?.(tunnelClient),
+        () => { unpublishTunnelRelay?.(); unpublishTunnelRelay = undefined; },
+        () => lifecycle.stopTunnelRelay?.(tunnelRelay),
         () => { unpublishPeerRelay?.(); unpublishPeerRelay = undefined; },
         () => lifecycle.stopPeerRelay?.(peerRelay),
         () => { peerBusBridge?.stop(); unpublishPeerBusBridge?.(); unpublishPeerBusBridge = undefined; },
@@ -476,11 +693,18 @@ export async function createHeadlessGatewayServer(
     peerLinkManager,
     peerBusBridge,
     peerRelay,
+    tunnelRelay,
+    tunnelClient,
     async shutdown(): Promise<void> {
       // Fence both intake paths immediately. The launcher's socket deadline can
       // then drain existing connections without new peers arriving behind it.
       const results = await Promise.allSettled([
         stopRecording(),
+        Promise.resolve().then(() => {
+          unpublishTunnelClient?.();
+          unpublishTunnelClient = undefined;
+          return lifecycle.stopTunnelClient?.(tunnelClient);
+        }),
         socketAttachment.shutdown(),
         server.listening && new Promise<void>((resolve, reject) => {
           server.close((error) => error ? reject(error) : resolve());
@@ -502,6 +726,105 @@ export async function attachHeadlessGatewayWs(
   const developerEvents = options.developerEvents ?? createGatewayDeveloperEventSource();
   const ownsRuntimeSnapshots = !options.runtimeSnapshots;
   const runtimeSnapshots = options.runtimeSnapshots ?? createRuntimeSnapshotSource({fetchHandler:options.fetchHandler});
+  const ownsSessionModels = !options.sessionModels;
+  const sessionModels = options.sessionModels ?? createSessionModelSource({ fetchHandler: options.fetchHandler });
+  const nowStore = options.nowStore ?? gatewayNowStore;
+  const resolveCanonicalDb = async (): Promise<Client | undefined> => {
+    try {
+      return options.canonicalDb ? await options.canonicalDb() : getGatewayStore();
+    } catch {
+      return undefined;
+    }
+  };
+  const resolveCaller = async (
+    request: Request,
+  ): Promise<GatewayCallerIdentity | undefined> => {
+    const whoamiRes = await options.fetchHandler(
+      new Request(new URL("/api/v1/whoami", request.url), {
+        method: "GET",
+        headers: request.headers,
+      }),
+    ).catch(() => undefined);
+    if (!whoamiRes?.ok) return undefined;
+    return (await whoamiRes.json().catch(() => undefined)) as GatewayCallerIdentity | undefined;
+  };
+  const authorizeObserve = async (
+    request: Request,
+    target: { agentId?: string; sessionId?: string },
+  ): Promise<boolean> => {
+    const caller = await resolveCaller(request);
+    if (!caller) return false;
+    if (!target.agentId && !target.sessionId) {
+      const dp = (caller as NowStoreCaller).devicePrincipal;
+      return dp ? hasDeviceReadScope(dp) : true;
+    }
+    if (nowStore.bootstrapping && !nowStore.hydrated) {
+      await nowStore.waitUntilHydrated(2_000);
+    }
+    if (nowStore.hydrated) {
+      return nowStore.canObserveSync(caller, target);
+    }
+    const db = await resolveCanonicalDb();
+    if (db) {
+      try {
+        const observeTarget = await canonicalAgentSessionTarget(db, {
+          ...(target.sessionId ? { sessionId: target.sessionId } : {}),
+          ...(target.agentId ? { agentId: target.agentId } : {}),
+          ...(target.sessionId && target.agentId ? { exact: true } : {}),
+        });
+        if (!observeTarget) return false;
+        const grants = await canonicalAgentAccessGrantsByAgentId(db, observeTarget.owner.agentId).catch(() => []);
+        const permitted = boundAcpGrants(grants, caller, false);
+        return canObserveAgentSession(observeTarget.owner, caller, permitted);
+      } catch {
+        return false;
+      }
+    }
+    if (target.sessionId) {
+      const hitlUrl = new URL(`/api/v1/sessions/${encodeURIComponent(target.sessionId)}/hitl-status`, request.url);
+      if (target.agentId) hitlUrl.searchParams.set("agentId", target.agentId);
+      const hitlRes = await options.fetchHandler(
+        new Request(hitlUrl, { method: "GET", headers: request.headers }),
+      ).catch(() => undefined);
+      if (!hitlRes) return false;
+      if (hitlRes.ok) return true;
+      if (hitlRes.status === 503) {
+        const errBody = (await hitlRes.json().catch(() => null)) as { error?: { code?: string } } | null;
+        return errBody?.error?.code === "hitl_status_unavailable";
+      }
+      return false;
+    }
+    return false;
+  };
+  const unregisterDaemonModelState = gatewayPushEvents.registerDaemonModelStateHandler((payload) => {
+    void projectAndPublishSessionModelFromAcpState({
+      canonicalDb: () => (options.canonicalDb ? options.canonicalDb() : getGatewayStore()),
+      sessionId: payload.sessionId,
+      agentId: payload.agentId,
+      rawState: payload.state,
+      nowStore,
+    });
+  });
+  const resolveFleetMember = async (
+    target: { agentId?: string; sessionId?: string },
+  ): Promise<Record<string, unknown> | undefined> => {
+    if (nowStore.hydrated) {
+      const ramMember = nowStore.getMemberByTarget({
+        agentId: target.agentId,
+        sessionId: target.sessionId,
+        includeOffline: true,
+      });
+      return ramMember ? ({ ...ramMember } as Record<string, unknown>) : undefined;
+    }
+    const db = await resolveCanonicalDb();
+    if (!db) return undefined;
+    const member = await canonicalMemberByTarget(db, {
+      agentId: target.agentId,
+      sessionId: target.sessionId,
+      includeOffline: true,
+    }).catch(() => undefined);
+    return member ? ({ ...member } as Record<string, unknown>) : undefined;
+  };
   const acpTransport = options.acp ? createAcpWebSocketTransport(options.acp) : undefined;
   const acpLaneBridge =
     options.acpLaneBridge ??
@@ -513,23 +836,43 @@ export async function attachHeadlessGatewayWs(
       fetchHandler: options.fetchHandler,
       developerEvents,
       runtimeSnapshots,
+      sessionModels,
+      ...(options.daemonFleetStatusEvents !== undefined ? { daemonFleetStatusEvents: options.daemonFleetStatusEvents } : {}),
+      authorizeObserve,
+      resolveCaller,
+      resolveFleetMember,
+      canonicalDb: resolveCanonicalDb,
+      deviceSessionHub: options.deviceSessionHub,
+      nowStore,
+      pushEvents: gatewayPushEvents,
       acpTransport,
       acpLaneBridge,
       peerLinkManager: options.peerLinkManager,
       peerRelay: options.peerRelay,
+      tunnelRelay: options.tunnelRelay,
       publicOrigin: publicOrigin || undefined,
     });
+    if ((wss as { commandQueueHub?: typeof activeCommandQueueHub }).commandQueueHub) {
+      activeCommandQueueHub = (wss as { commandQueueHub?: typeof activeCommandQueueHub }).commandQueueHub;
+    }
   } catch (error) {
+    unregisterDaemonModelState();
     await Promise.allSettled([acpTransport?.close(), acpLaneBridge?.close()]);
     if (ownsDeveloperEvents) developerEvents.close();
     if (ownsRuntimeSnapshots) runtimeSnapshots.close();
+    if (ownsSessionModels) sessionModels.close();
     throw error;
   }
   const shutdown = wss.shutdown.bind(wss);
   let closing: Promise<void> | undefined;
   Object.assign(wss, { shutdown: () => closing ??= shutdown().finally(() => {
+    if (activeCommandQueueHub === (wss as { commandQueueHub?: typeof activeCommandQueueHub }).commandQueueHub) {
+      activeCommandQueueHub = undefined;
+    }
+    unregisterDaemonModelState();
     if (ownsDeveloperEvents) developerEvents.close();
     if (ownsRuntimeSnapshots) runtimeSnapshots.close();
+    if (ownsSessionModels) sessionModels.close();
   }) });
   server.once("close", () => { void wss.shutdown().catch(() => undefined); });
   return wss;

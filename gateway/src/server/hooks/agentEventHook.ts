@@ -190,6 +190,6 @@ export function agentHookConfig(env: NodeJS.ProcessEnv = process.env): Persisten
     || ![config.python, config.script].every(path => typeof path === "string" && isAbsolute(path)
       && !path.includes("\0") && Buffer.byteLength(path) <= 4096)) throw new ProcessingAdapterError("invalid_request");
   const generation = createHash("sha256").update(JSON.stringify([config.python, config.script])).digest("hex");
-  return { command: [config.python as string, "-I", "-m", "egregore_nexus.hooks.runner", "--script",
+  return { command: [config.python as string, "-I", "-m", "egregore.nexus.hooks.runner", "--script",
     config.script as string, "--generation", generation], generation };
 }

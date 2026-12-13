@@ -22,7 +22,7 @@ import importlib.abc, importlib.util, json, pathlib, sys
 assert sys.flags.isolated == 1
 class RefuseBackendImports(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in {'pactree', 'nexus_pact_recorder', 'egregore_nexus'}:
+        if fullname.split('.')[0] in {'pactree', 'nexus_pact_recorder'} or (fullname + '.').startswith('egregore.nexus.'):
             raise AssertionError('Lens projection must not import native storage or the SDK')
 sys.meta_path.insert(0, RefuseBackendImports())
 source = pathlib.Path(sys.argv[1])
@@ -32,7 +32,7 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 request = json.load(sys.stdin)
 result = module.project_history(request['page'], request['binding'])
-assert not any(name.split('.')[0] in {'pactree', 'nexus_pact_recorder', 'egregore_nexus'} for name in sys.modules)
+assert not any(name.split('.')[0] in {'pactree', 'nexus_pact_recorder'} or (name + '.').startswith('egregore.nexus.') for name in sys.modules)
 print(json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(',', ':')))
 `;
 
@@ -44,7 +44,7 @@ describe.skipIf(!recorderPython || !lensPython || !lensSource)(
 import importlib.util, pathlib, sys, nexus_pact_recorder
 assert sys.flags.isolated == 1
 assert pathlib.Path(nexus_pact_recorder.__file__).is_relative_to(sys.prefix)
-assert importlib.util.find_spec('egregore_nexus') is None
+assert (importlib.util.find_spec('egregore') is None or importlib.util.find_spec('egregore.nexus') is None)
 `], { timeout: 30_000 });
 
       const root = await mkdtemp(join(tmpdir(), "nexus-direct-lens-"));

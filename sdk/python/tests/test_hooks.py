@@ -4,8 +4,8 @@ import subprocess
 import sys
 import unittest
 
-from egregore_nexus.hooks import HookEvent, HookResult
-from egregore_nexus.hooks.events import parse_request, encode_frame
+from egregore.nexus.hooks import HookEvent, HookResult
+from egregore.nexus.hooks.events import parse_request, encode_frame
 
 
 def fixture():
@@ -74,13 +74,13 @@ class HookTests(unittest.TestCase):
         process = subprocess.run([sys.executable, '-I', '-c', """
 import sys, threading
 before = threading.active_count()
-import egregore_nexus as sdk
-from egregore_nexus.hooks import input_hook, output_hook
-assert 'egregore_nexus.reader' not in sys.modules
+import egregore.nexus as sdk
+from egregore.nexus.hooks import input_hook, output_hook
+assert 'egregore.nexus.reader' not in sys.modules
 assert 'httpx' not in sys.modules
 assert threading.active_count() == before
 assert sdk.Client is sdk.Client
-assert 'egregore_nexus.reader' in sys.modules
+assert 'egregore.nexus.reader' in sys.modules
 assert all(hasattr(sdk, name) for name in sdk.__all__)
 """], capture_output=True, timeout=5)
         self.assertEqual(process.returncode, 0, process.stderr)

@@ -72,8 +72,21 @@ Important launch rules:
 - Antigravity's CLI uses the canonical harness token `agy`. `nexus launch antigravity`
   refuses with an `agy` hint; change old launch/config spellings explicitly. Existing prototype
   stored records are [migrated separately](adding-a-harness.md#agy-token-compatibility).
+- Headed `agy` launches generate a launch-local plugin named `nx-<8hex>` under
+  `<cwd>/.agents/plugins/` so MCP tool names (`mcp_nx-<8hex>_nexus-bus_<tool>`) stay within
+  `agy`'s 64-character tool-name limit, and connect to Nexus MCP Hub via stdio
+  `nexus mcp-proxy --url <hub_url>` (inheriting `NEXUS_MCP_TOKEN` from the process environment
+  with zero tokens on disk or in `argv`). Existing operator `permissions.deny` and
+  `permissions.ask` rules targeting legacy `nexus-bridge-*` or `nexus-bridge-<session>_nexus-bus`
+  names are automatically aliased to `nx-<8hex>_nexus-bus` inside the launch-local `--settings`
+  file without mutating `~/.gemini/antigravity-cli/settings.json` or custom `--settings` files.
 - A name is optional. Without `--name` the agent starts unnamed and claims its own name with
   `nexus rename` once it is up.
+- `--fresh` (with `--name`) is fresh-only: if any existing agent or session already carries that
+  name, online or not, in any project, the launch is refused with a duplicate-name error and
+  nothing is started. Agent names are compared case-insensitively. Without `--fresh`, launching
+  an existing name reuses that agent's identity. `--fresh` rejects an `a_*` agent id and any
+  resume/reuse tail.
 - In a non-interactive shell, launch defaults to headless. In an interactive terminal, Nexus
   offers the headed path unless `--headless` is explicit.
 - `--tui` selects a headed runtime. Its default backend is daemon-owned raw PTY; `--backend tmux`
@@ -94,19 +107,58 @@ Important launch rules:
 - Managed revival preserves the durable Nexus identity, harness, mode, backend, working directory,
   and exact native resume correlation where the harness exposes one.
 
+### Headless ACP compatibility
+
 Every harness resolves the user's installed CLI from explicit absolute overrides
 (`NEXUS_CLAUDE_BIN` / `CLAUDE_CODE_EXECUTABLE`, `NEXUS_CODEX_BIN` / `CODEX_PATH`,
 `NEXUS_OPENCODE_BIN`, `NEXUS_AGY_BIN` / `NEXUS_ANTIGRAVITY_BIN`, `NEXUS_HERMES_BIN`) or
-launch-context `PATH`. Headless Claude and Codex resolve user-installed `claude-agent-acp` and
-`codex-acp` bridges from `PATH` (or explicit `NEXUS_*_ACP_CMD` / opt-in `NEXUS_*_ACP_PACKAGE`)
-and point them at the user's installed `claude` / `codex` executable instead of bundled copies or
-pinned `npx -y` versions. Headless Claude uses the installed `claude` binary as-is unless the
-resolved ACP adapter declares a minimum Claude Code version in its `package.json` metadata, in
-which case Nexus verifies it before launch. For headless Codex, configure the model in the machine
+launch-context `PATH`. Nexus uses the selected harness's machine home, including configured
+`CODEX_HOME`, `CLAUDE_CONFIG_DIR` and `HERMES_HOME`. The packaged bridges need Node.js 22+
+on PATH, not npm or a separately installed ACP server.
+
+| Harness | Packaged adapter or native command | Installed stable CLI range |
+| --- | --- | --- |
+| Codex | codex-acp 1.1.2 | >=0.144.0, <1.0.0 |
+| Claude Code | claude-agent-acp 0.58.1 | >=2.1.205, <3.0.0 |
+| agy | agy acp | >=1.5.14, <2.0.0 |
+| OpenCode | opencode acp | >=1.17.17, <3.0.0 |
+| Hermes | hermes acp --accept-hooks | >=0.17.0, <1.0.0 |
+
+Packaged launch and resume check the selected CLI with `--version` before starting ACP.
+A missing, unrecognized or incompatible version stops launch. Nexus never substitutes
+another CLI, downloads one, or changes a harness installation to satisfy a range.
+The [release manifest](../core/crates/nexus-common/src/acp-manifest.json) defines the ranges.
+
+To bring your own adapter, use `NEXUS_<HARNESS>_ACP_CMD` and optional `_ACP_ARGS`
+(`ANTIGRAVITY` for agy). For Codex and Claude an explicitly requested `_ACP_PACKAGE`
+via npx comes next, then a bridge executable on PATH, then the packaged bridge.
+A user-supplied adapter owns its own compatibility policy; Nexus still checks an
+explicit minimum declared by a Claude adapter. A source-only build without the
+runtime's `acp/` directory needs an external bridge for Claude and Codex.
+
+For headless Codex, configure the model in the machine
 Codex home (`CODEX_HOME` or `~/.codex`); launch and resume report an error before prompting if the
 executable is missing or the client does not offer the selected model.
 
-Examples of harness-native tails:
+### agy account check
+
+Set `NEXUS_AGY_EXPECTED_ACCOUNT=work@example.com` in the **daemon's environment** on
+the node that runs agy. Setting it on the sending client does not configure a running
+daemon. Unset means no check; an empty or invalid value refuses agy startup.
+
+Before spawning a headed or headless agy process, including on resume, Nexus runs the
+resolved executable with `login --status` in its launch directory. It requires a
+successful, unambiguous signed-in email matching the configured address (ASCII,
+case-insensitive). A mismatch reports both addresses. Signed-out, unsupported,
+ambiguous or oversize output, a failed command or a five-second timeout prevents
+launch. Custom ACP executables must support the same status command and use the
+same account for ACP. The probe never performs an interactive login.
+
+If refused, check `agy login --status` in the node's own user session. Correct the
+account there before retrying. This is a preflight, not an account switch or a
+continuous check of running processes. It does not restart existing sessions.
+
+### Examples of harness-native tails
 
 ```bash
 nexus launch --name resumed-codex --tui --detach codex resume <thread-id>
@@ -117,8 +169,10 @@ nexus launch --name resumed-opencode --tui --detach opencode --session <session-
 A resume tail selects the headed path on its own; `--headless` with `codex resume` is rejected with
 `codex resume requires a headed launch`.
 
-`nexus attach <name-or-session>` attaches only to a headed runtime. `nexus resume` revives without
-taking over the terminal. Resume is a human-admin/operator control: it addresses the exact
+`nexus attach <name-or-session>` attaches only to a live headed runtime. It never launches,
+revives or resumes one: when the runtime is stopped, has no live local terminal target, or is
+headless, attach exits non-zero without submitting any daemon command and points to
+`nexus resume`. `nexus resume` revives without taking over the terminal. Resume is a human-admin/operator control: it addresses the exact
 existing Nexus session ID and preserves its stored conversation and transport. It never
 falls through to a fresh launch selected by a mutable name or provider-native ID. A changed
 Nexus session ID in the result is refused rather than silently following a replacement.
@@ -381,11 +435,95 @@ CLI parser accepts the command.
 ## MCP
 
 ```bash
-nexus mcp
+nexus mcp --as <name> --project <project> [--client-key <key>] [--no-auto-register] [--channel]
 ```
 
-This runs the stdio MCP server used by harness integrations. It uses the same daemon IPC and
-identity rules as the CLI; MCP is not a second transport authority.
+This runs the stdio MCP server used by harness and desktop-app integrations. It uses the same daemon
+IPC and identity rules as the CLI; MCP is not a second transport authority.
+
+When started as a standalone external session (no daemon-launched `NEXUS_SESSION_ID` or
+`NEXUS_RUNTIME_CREDENTIAL` and no managed `--agent` harness), `nexus mcp` automatically registers
+the external identity (`harness = other`, `client_key = mcp:<name>` by default) so the agent appears
+in `nexus members`, marks presence online, and has a durable inbox without a separate manual
+`nexus register` step. Pass `--no-auto-register` to opt out.
+
+### Claude Code Channels (opt-in push delivery for hand-started sessions)
+
+By default, `nexus mcp` runs in tools-only mode: it does not advertise `claude/channel` and does
+not subscribe to or consume the caller's inbox, so ordinary MCP clients never silently drain DMs.
+
+Pass `--channel` to opt in to Claude Code's experimental `claude/channel` capability
+(`capabilities.experimental["claude/channel"] = {}`). After `notifications/initialized`, `nexus mcp
+--channel` streams incoming Nexus messages for its identity as JSON-RPC
+`notifications/claude/channel` notifications (`{ content, meta }`).
+
+- **Positive confirmation before ACK:** pushing a notification to stdout never marks a message
+  delivered by itself (so policy-disabled or no-handler consumers that discard notifications cannot
+  cause silent message loss). Each pushed message remains unacked until the consumer confirms its
+  exact `message_id` either via `ack_message_id` on a successful `dm`/`post`/`reply` tool call or
+  via the explicit `channel_ack` tool.
+- Managed Nexus agents whose inbox is daemon-owned automatically stop the channel push loop while
+  keeping all MCP tools working.
+
+To wake a hand-started Claude Code CLI session on incoming Nexus messages without an external
+watcher:
+
+1. Register an external (`--agent other`) Nexus identity (or rely on automatic standalone registration):
+
+```bash
+nexus register --name my-claude --project default --agent other --client-key my-secret-key
+```
+
+2. Configure the MCP server with `--channel` (for example in `.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "nexus-bus": {
+      "command": "nexus",
+      "args": ["mcp", "--as", "my-claude", "--project", "default", "--client-key", "my-secret-key", "--channel"]
+    }
+  }
+}
+```
+
+3. Start Claude Code CLI with the custom channel enabled:
+
+```bash
+claude --mcp-config .mcp.json --dangerously-load-development-channels server:nexus-bus
+```
+
+Notes:
+
+- Claude Team and Enterprise organizations default Channels to off unless an admin enables
+  Channels in organization settings (`channelsEnabled: true`). Personal Pro/Max accounts and
+  Anthropic Console API key sessions enable Channels by default.
+- Claude Desktop Code mode does not pass `--dangerously-load-development-channels` when spawning
+  its bundled `claude` subprocess, so custom local MCP channel servers are currently supported via
+  the Claude Code CLI path above rather than Claude Desktop Code mode.
+
+## Desktop Apps (`nexus desktop`)
+
+Connect external desktop-app sessions that Nexus did not launch (OpenCode Desktop, Codex Desktop,
+Claude Desktop) so they can send, receive, and be woken by Nexus messages:
+
+```bash
+# Install per-app integration (non-destructive merge into app config)
+nexus desktop install opencode --as my-opencode --project default
+nexus desktop install codex --as my-codex --project default
+nexus desktop install claude-desktop --as my-claude --project default
+
+# Run a durable inbox bridge directly
+nexus desktop bridge --mode stdio --as my-opencode --project default
+nexus desktop bridge --mode codex --as my-codex --project default [--codex-transport queue|app-server]
+nexus desktop bridge --mode watch --as my-claude --project default
+```
+
+| Desktop App | Push / Wake Mode | Notes |
+| --- | --- | --- |
+| **OpenCode Desktop (v2.4+)** | **Native push works** | Global plugin `~/.config/opencode/plugins/nexus-desktop-bridge.js` (`export default { id, setup }`) wakes idle/busy sessions in-process via `ctx.session.prompt({ sessionID, text })` and acks Nexus only after injection succeeds. |
+| **Codex Desktop / CLI (0.174+)** | **Native push works** | `~/.codex/hooks.json` `SessionStart` hook (`nexus desktop codex-session-start`) binds the active `thread_id`; `nexus desktop bridge --mode codex` wakes the thread via `codex queue --thread <id> --message <text> --resume` (default) or `codex app-server proxy` (`thread/resume` + `turn/start`) and acks only on success. |
+| **Claude Desktop Code mode** | **Watcher fallback** | Claude Desktop does not pass `--dangerously-load-development-channels` to its bundled `claude` subprocess (T-1122). Use `nexus mcp` (auto-registered) + `nexus desktop bridge --mode watch` for Desktop, or hand-started Claude Code CLI with `--dangerously-load-development-channels server:nexus-bus` for native channel push. |
 
 ## See also
 

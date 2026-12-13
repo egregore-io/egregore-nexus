@@ -35,6 +35,8 @@ export interface DmNavItem {
   kindLabel?: string;
   /** Home node when the agent is remote (`name@node` on a linked Gateway). */
   node?: string;
+  /** What the agent says it is working on (members `currentWork`). */
+  currentWork?: string;
 }
 
 /** A team row (square team glyph + name). */

@@ -3,9 +3,13 @@ import type { Client } from "@libsql/client";
 
 import type { CommandIntentSender, GatewayCallerIdentity } from "@server/api/http";
 import { GatewayError } from "@server/api/http";
+import { daemonIpcCallerFor } from "@server/api/daemonQueryCaller";
 import { resolveLocalOperatorName } from "@server/auth/webAuthMode";
 import { COMMAND_KINDS } from "@server/command/ingress";
+import { callDaemonQuery, type DaemonIpcCallOptions, type DaemonIpcCaller } from "@server/daemon/ipc";
+import { isOwnerPasskeyCaller } from "@server/devices/auth";
 import type { CanonicalProjectionEvent } from "@server/projection/apply";
+import { canonicalOwnerIdentity } from "@server/read/canonical";
 import { gatewayChangeBus, type GatewayChangeBus } from "@server/store/changeBus";
 import { insertCanonicalMessage, publishCanonicalMessageKeys, type CanonicalGatewayMessage } from "@server/store/repos/messages";
 import { Kind, Locality, type Ack, type SendRequest } from "@shared/types";
@@ -95,13 +99,21 @@ export interface ResolvedRemoteMember {
   linkExists: boolean;
 }
 
+export interface DaemonThreadLookupResult {
+  threadId: string;
+  name: string;
+  createdAt?: number;
+}
+
 export interface PeerBusBridgeDeps {
+  consumerQuery?: typeof callDaemonQuery;
   manager: PeerLinkManager;
   db: () => Promise<Client> | Client;
   commands: CommandIntentSender;
   changeBus?: GatewayChangeBus;
   localOperatorName?: () => string;
   now?: () => number;
+  lookupDaemonThread?: (nameOrId: string) => Promise<DaemonThreadLookupResult | undefined>;
 }
 
 /**
@@ -142,12 +154,14 @@ class SeenDeliveryCache {
  * - `originNode`/`via` loop prevention and sender+target-scoped idempotent deduplication.
  */
 export class PeerBusBridge {
+  private readonly consumerQuery: typeof callDaemonQuery;
   private readonly manager: PeerLinkManager;
   private readonly getDb: () => Promise<Client> | Client;
   private readonly commands: CommandIntentSender;
   private readonly changeBus: GatewayChangeBus;
   private readonly localOperatorName: () => string;
   private readonly now: () => number;
+  private readonly lookupDaemonThread?: (nameOrId: string) => Promise<DaemonThreadLookupResult | undefined>;
   private readonly deliveryFailures: PeerDeliveryFailureReporter;
   private readonly seenInbound = new SeenDeliveryCache();
   private readonly inFlightInbound = new Map<string, Promise<{ ok: true; messageId: string }>>();
@@ -162,12 +176,14 @@ export class PeerBusBridge {
   }> = [];
 
   constructor(deps: PeerBusBridgeDeps) {
+    this.consumerQuery = deps.consumerQuery ?? callDaemonQuery;
     this.manager = deps.manager;
     this.getDb = deps.db;
     this.commands = deps.commands;
     this.changeBus = deps.changeBus ?? gatewayChangeBus;
     this.localOperatorName = deps.localOperatorName ?? resolveLocalOperatorName;
     this.now = deps.now ?? Date.now;
+    this.lookupDaemonThread = deps.lookupDaemonThread;
     this.deliveryFailures = new PeerDeliveryFailureReporter({
       db: this.getDb, manager: this.manager, commands: this.commands, localOperatorName: this.localOperatorName,
       changeBus: this.changeBus,
@@ -181,6 +197,10 @@ export class PeerBusBridge {
   /** Register allowlisted border RPC and `bus.deliver` hooks on the peer link manager. */
   register(): void {
     this.deliveryFailures.start();
+    for (const method of ["bus.send", "bus.receive"]) {
+      this.manager.registerRpcHandler(method, (params, ctx) =>
+        this.receiveConsumerRpc(method, params, ctx));
+    }
     this.manager.registerRpcHandler(PEER_BUS_RPC_METHODS.threadShare, async (params, ctx) =>
       this.handleInboundThreadShareRpc(params, ctx),
     );
@@ -205,6 +225,74 @@ export class PeerBusBridge {
   }
 
   stop(): void { this.deliveryFailures.stop(); }
+
+  /** One authenticated hop. Never relay a caller-selected origin, second hop or private mailbox read. */
+  private async receiveConsumerRpc(method: string, input: unknown, ctx: PeerLinkRequestContext) {
+    const params = asPlainObject(input);
+    const body = asPlainObject(params?.body);
+    const from = optionalString(params?.from);
+    if (!from || from.includes("@") || !body) {
+      throw new PeerLinkError("bad_request", "invalid consumer address", 400);
+    }
+    const db = await this.getDb();
+    const link = await getPeerLink(db, ctx.peerNode);
+    if (!link || link.generation !== ctx.linkGeneration || link.approvalState !== "approved"
+      || link.mode !== ctx.linkMode) throw new PeerLinkError("forbidden", "inactive peer link", 403);
+    const principal = await daemonIpcCallerFor(this.delegatedPeerSenderCaller(
+      ctx.peerNode, from, params?.kind === "human" ? "human" : "agent", link.linkId,
+    ));
+    // Only full owner links can access arbitrary application channels. Never
+    // forward a consumer name, mailbox lease or caller-selected publisher.
+    const channelName = optionalString(body.channel);
+    const status =
+      method === "bus.receive" &&
+      (channelName === "sys.agent.status" || channelName === "sys.permissions");
+    if (channelName && channelName === body.channel && !channelName.includes("@")
+      && !channelName.startsWith("sys.") && body.to == null && body.name == null
+      && link.mode === "owner" && link.visibility.mode === "all") {
+      if (this.manager.currentLinkGeneration(ctx.peerNode) !== ctx.linkGeneration) {
+        throw new PeerLinkError("link_generation_mismatch", "peer link changed", 409);
+      }
+      const { channel, cursor, limit, key, payload, headers, contentType, ttlMs, idempotencyKey } = body;
+      return this.consumerQuery(method, method === "bus.receive" ? { channel, cursor, limit }
+        : { channel, key, payload, headers, contentType, ttlMs, idempotencyKey }, principal);
+    }
+    if (status && body.channel === channelName && body.name == null && body.to == null) {
+      const { channel, cursor, limit } = body;
+      const page = await this.consumerQuery<{ cursor: number; deliveries: Array<{ key: string; expiresAt: number }> }>(
+        method, { channel, cursor, limit }, principal,
+      );
+      const visible = await this.manager.visibleAgentIds(ctx.peerNode);
+      if (this.manager.currentLinkGeneration(ctx.peerNode) !== ctx.linkGeneration) {
+        throw new PeerLinkError("link_generation_mismatch", "peer link changed", 409);
+      }
+      return {
+        cursor: page.cursor,
+        deliveries: page.deliveries.filter(row => visible.has(row.key) && row.expiresAt > this.now())
+          .map(row => ({ ...row, origin: "nexus@" + this.manager.localNodeName })),
+      };
+    }
+    if (method === "bus.receive" || body.channel != null) {
+      throw new PeerLinkError("forbidden", "channel is not exported", 403);
+    }
+    const to = optionalString(body.to);
+    if (!to || to.includes("@") || to !== body.to || body.channel != null) {
+      throw new PeerLinkError("bad_request", "local consumer required", 400);
+    }
+    const local = await this.resolveLocalMember(db, to, undefined);
+    if (local.found ? !await this.manager.isAgentVisibleToPeer(ctx.peerNode, local.agentId)
+      : link.mode !== "owner" || link.visibility.mode !== "all") {
+      throw new PeerLinkError("not_found", "recipient not found", 404);
+    }
+    if (this.manager.currentLinkGeneration(ctx.peerNode) !== ctx.linkGeneration) {
+      throw new PeerLinkError("link_generation_mismatch", "peer link changed", 409);
+    }
+    const { payload, headers, contentType, ttlMs, idempotencyKey } = body;
+    return this.consumerQuery(method, {
+      to, payload, headers, contentType, ttlMs, idempotencyKey,
+      ...(local.found ? { targetAgentId: local.agentId } : {}),
+    }, principal);
+  }
 
   /** Reconcile persisted immutable thread mappings and offline unshares on reconnect. */
   async syncSharedThreadsForPeer(node: string): Promise<void> {
@@ -336,33 +424,35 @@ export class PeerBusBridge {
         503,
       );
     }
-    const localThreadId = await waitForLocalThreadId(db, cleanThread);
-    if (!localThreadId) {
+    const resolved = await this.resolveLocalThread(db, cleanThread);
+    if (!resolved) {
       throw new PeerLinkError("not_found", `local thread not found: ${cleanThread}`, 404);
     }
+    const canonicalThread = resolved.name;
+    const localThreadId = resolved.threadId;
     if (options.expectedThreadId && localThreadId !== options.expectedThreadId) {
       throw new PeerLinkError(
         "thread_identity_mismatch",
-        `thread ${cleanThread} is pinned to ${options.expectedThreadId} and cannot bind ${localThreadId}`,
+        `thread ${canonicalThread} is pinned to ${options.expectedThreadId} and cannot bind ${localThreadId}`,
         409,
       );
     }
     // Once a thread is unshared on a link, it can never be re-shared under the same name.
-    const priorUnshared = await getPriorSharedThread(db, cleanThread, normalized);
+    const priorUnshared = await getPriorSharedThread(db, canonicalThread, normalized);
     if (priorUnshared) {
       throw new PeerLinkError(
         "thread_unshared",
-        `thread ${cleanThread} was unshared on link ${normalized} and cannot be re-shared; share a new thread instead`,
+        `thread ${canonicalThread} was unshared on link ${normalized} and cannot be re-shared; share a new thread instead`,
         409,
       );
     }
     // Refuse explicit re-share BEFORE mutating the remote peer if a stale share row is pinned
     // to a different local thread incarnation. Same-name reset/re-share is excluded; share a new thread.
-    const existingLocalShare = await getPeerSharedThread(db, cleanThread, normalized);
+    const existingLocalShare = await getPeerSharedThread(db, canonicalThread, normalized);
     if (existingLocalShare && existingLocalShare.threadId !== localThreadId) {
       throw new PeerLinkError(
         "thread_identity_mismatch",
-        `thread ${cleanThread} is pinned to local thread ${existingLocalShare.threadId ?? "missing"} on link ${normalized} and cannot be re-bound to ${localThreadId}; share a new thread instead`,
+        `thread ${canonicalThread} is pinned to local thread ${existingLocalShare.threadId ?? "missing"} on link ${normalized} and cannot be re-bound to ${localThreadId}; share a new thread instead`,
         409,
       );
     }
@@ -372,7 +462,7 @@ export class PeerBusBridge {
       PEER_BUS_RPC_METHODS.threadShare,
       {
         action: "share",
-        thread: cleanThread,
+        thread: canonicalThread,
         originNode: this.manager.localNodeName,
         originThreadId: localThreadId,
         ...(options.callerName?.trim() ? { callerName: stripNodeSuffix(options.callerName) } : {}),
@@ -382,7 +472,7 @@ export class PeerBusBridge {
     if (!remoteThreadId) {
       throw new PeerLinkError(
         "thread_identity_unavailable",
-        `peer ${normalized} did not return an immutable remote threadId for ${cleanThread}`,
+        `peer ${normalized} did not return an immutable remote threadId for ${canonicalThread}`,
         502,
       );
     }
@@ -391,7 +481,7 @@ export class PeerBusBridge {
     // ever racing between check and commit.
     const committed = await commitFencedPeerThreadShare(db, {
       node: normalized,
-      threadName: cleanThread,
+      threadName: canonicalThread,
       expectedGeneration: initialLinkGeneration,
       expectedLocalThreadId: localThreadId,
       remoteThreadId,
@@ -403,7 +493,7 @@ export class PeerBusBridge {
         await this.manager
           .callRpcForGeneration(normalized, initialLinkGeneration, PEER_BUS_RPC_METHODS.threadShare, {
             action: "unshare",
-            thread: cleanThread,
+            thread: canonicalThread,
             originNode: this.manager.localNodeName,
             originThreadId: localThreadId,
             expectedRemoteThreadId: remoteThreadId,
@@ -412,16 +502,16 @@ export class PeerBusBridge {
       }
       throw new PeerLinkError(
         "share_revoked",
-        `thread ${cleanThread} share on link ${normalized} was revoked or invalidated while in flight`,
+        `thread ${canonicalThread} share on link ${normalized} was revoked or invalidated while in flight`,
         409,
       );
     }
     this.changeBus.publish("threads");
-    this.changeBus.publish(`thread-name:${cleanThread}`);
+    this.changeBus.publish(`thread-name:${canonicalThread}`);
     return {
       ok: true,
       node: normalized,
-      thread: cleanThread,
+      thread: canonicalThread,
       threadId: localThreadId,
       shared: true,
     };
@@ -527,16 +617,17 @@ export class PeerBusBridge {
         throw new PeerLinkError("not_found", `unknown peer node: ${target.node}`, 404);
       }
       this.assertPeerReachable(target.node);
-      const localThreadId = await waitForLocalThreadId(db, cleanThread);
-      if (!localThreadId) {
+      const resolved = await this.resolveLocalThread(db, cleanThread);
+      if (!resolved) {
         throw new PeerLinkError("not_found", `local thread not found: ${cleanThread}`, 404);
       }
+      const localThreadId = resolved.threadId;
       const memberRes = await this.manager.callRpc<{ ok?: boolean; threadId?: string }>(
         target.node,
         PEER_BUS_RPC_METHODS.threadMember,
         {
           action: "add",
-          thread: cleanThread,
+          thread: resolved.name,
           member: target.remoteName,
           ...(target.agentId ? { agentId: target.agentId } : {}),
           originNode: this.manager.localNodeName,
@@ -548,11 +639,11 @@ export class PeerBusBridge {
       if (!remoteThreadId) {
         throw new PeerLinkError(
           "thread_identity_unavailable",
-          `peer ${target.node} did not return an immutable remote threadId for ${cleanThread}`,
+          `peer ${target.node} did not return an immutable remote threadId for ${resolved.name}`,
           502,
         );
       }
-      const existingShare = await getPeerSharedThread(db, cleanThread, target.node);
+      const existingShare = await getPeerSharedThread(db, resolved.name, target.node);
       if (
         existingShare &&
         ((existingShare.threadId && existingShare.threadId !== localThreadId) ||
@@ -560,13 +651,13 @@ export class PeerBusBridge {
       ) {
         throw new PeerLinkError(
           "thread_identity_mismatch",
-          `local thread ${cleanThread} share for ${target.node} does not match returned peer incarnation ${remoteThreadId}`,
+          `local thread ${resolved.name} share for ${target.node} does not match returned peer incarnation ${remoteThreadId}`,
           409,
         );
       }
-      await shareThreadWithPeer(db, cleanThread, target.node, this.now(), localThreadId, remoteThreadId);
+      await shareThreadWithPeer(db, resolved.name, target.node, this.now(), localThreadId, remoteThreadId);
       this.changeBus.publish("threads");
-      this.changeBus.publish(`thread-name:${cleanThread}`);
+      this.changeBus.publish(`thread-name:${resolved.name}`);
       return;
     }
 
@@ -618,6 +709,15 @@ export class PeerBusBridge {
     if (!lookup) return null;
 
     const callerKey = caller.agentId ?? caller.sessionId ?? caller.id ?? caller.name;
+    const isVerifiedHumanOwner =
+      caller.kind === Kind.Human
+      && (caller.locality === Locality.Local || isOwnerPasskeyCaller(caller))
+      && !caller.agentId
+      && !caller.devicePrincipal
+      && !caller.clientKey;
+    const verifiedOwnerAccess = isOwnerPasskeyCaller(caller) ? "owner" : undefined;
+    const effectiveSenderAgentId = caller.agentId
+      ?? (isVerifiedHumanOwner ? (await canonicalOwnerIdentity(db))?.agentId : undefined);
     const cleanIdempotencyKey = idempotencyKey?.trim();
     const deliveryId = cleanIdempotencyKey
       ? `dm_${createHash("sha256")
@@ -633,23 +733,22 @@ export class PeerBusBridge {
     if (existing) {
       this.assertDmTargetMatchesBinding(effectiveRequest, existing, deliveryId);
       if (existing.remoteMessageId) {
-        const existingLink = existing.peerLinkId ? undefined : await getPeerLink(db, existing.peerNode);
-        await this.ensureOriginDmHistory(db, {
-          localMessageId: existing.localMessageId,
+        const existingLink =
+          existing.peerLinkId && existing.peerNodeId && existing.peerLinkGeneration !== undefined
+            ? undefined
+            : await getPeerLink(db, existing.peerNode);
+        await this.repairOriginDmHistoryFromBinding(
+          db,
+          existing,
           deliveryId,
-          remoteMessageId: existing.remoteMessageId,
-          peerNode: existing.peerNode,
-          peerLinkId: existing.peerLinkId ?? existingLink?.linkId,
-          peerNodeId: existing.peerNodeId ?? existingLink?.remoteNodeId,
-          peerLinkGeneration: existing.peerLinkGeneration ?? existingLink?.generation,
-          targetName: existing.targetName,
-          targetAgentId: existing.targetAgentId,
+          existingLink,
           caller,
-          summary: effectiveRequest.summary,
-          body: effectiveRequest.body,
-          createdAt: existing.createdAt,
-          autoReply: request.autoReply,
-        });
+          existing.senderAgentId ?? effectiveSenderAgentId,
+          existing.senderAccess ?? verifiedOwnerAccess,
+          effectiveRequest.summary,
+          effectiveRequest.body,
+          request.autoReply,
+        );
         return { messageId: existing.localMessageId };
       }
     }
@@ -779,7 +878,20 @@ export class PeerBusBridge {
       }
     }
 
-    this.assertPeerReachable(target.node);
+    if (!this.manager.isPeerConnected(target.node)) {
+      const recoverable =
+        peerLink.approvalState === "approved" &&
+        peerLink.status !== "error" &&
+        this.manager.currentLinkGeneration(target.node) === peerLink.generation;
+      if (recoverable) {
+        if (existing && !existing.remoteMessageId) {
+          await this.manager.waitForPeerReady(target.node, peerLink.generation, 10_000);
+        } else if (this.manager.isPeerConnecting(target.node)) {
+          await this.manager.waitForInFlightConnection(target.node, peerLink.generation, 2_000);
+        }
+      }
+      this.assertPeerReachable(target.node);
+    }
 
     const createdAt = this.now();
     const bound = await bindPeerDmDelivery(db, {
@@ -793,10 +905,11 @@ export class PeerBusBridge {
       peerLinkId: peerLink.linkId,
       peerNodeId: peerLink.remoteNodeId,
       peerLinkGeneration: peerLink.generation,
-      senderAgentId: caller.agentId,
+      senderAgentId: effectiveSenderAgentId,
       senderName: caller.name,
       senderKind: caller.kind ?? Kind.Human,
       senderLocality: caller.locality ?? Locality.Local,
+      senderAccess: verifiedOwnerAccess,
       now: createdAt,
     });
     if (
@@ -811,21 +924,18 @@ export class PeerBusBridge {
       );
     }
     if (bound.remoteMessageId) {
-      await this.ensureOriginDmHistory(db, {
-        localMessageId: bound.localMessageId,
+      await this.repairOriginDmHistoryFromBinding(
+        db,
+        bound,
         deliveryId,
-        remoteMessageId: bound.remoteMessageId,
-        peerNode: bound.peerNode,
-        peerLinkId: peerLink.linkId,
-        peerNodeId: peerLink.remoteNodeId,
-        targetName: bound.targetName,
-        targetAgentId: bound.targetAgentId,
+        peerLink,
         caller,
-        summary: effectiveRequest.summary,
-        body: effectiveRequest.body,
-        createdAt: bound.createdAt,
-        autoReply: request.autoReply,
-      });
+        bound.senderAgentId ?? effectiveSenderAgentId,
+        bound.senderAccess ?? verifiedOwnerAccess,
+        effectiveRequest.summary,
+        effectiveRequest.body,
+        request.autoReply,
+      );
       return { messageId: bound.localMessageId };
     }
     if (target.agentId && bound.targetAgentId !== target.agentId) {
@@ -904,6 +1014,8 @@ export class PeerBusBridge {
       targetName: target.remoteName,
       targetAgentId: pinnedTargetAgentId,
       caller,
+      senderAgentId: effectiveSenderAgentId,
+      senderAccess: verifiedOwnerAccess,
       summary: effectiveRequest.summary,
       body: effectiveRequest.body,
       createdAt,
@@ -1073,6 +1185,8 @@ export class PeerBusBridge {
     targetName: string;
     targetAgentId?: string;
     caller: GatewayCallerIdentity;
+    senderAgentId?: string;
+    senderAccess?: string;
     summary?: string;
     body: string;
     createdAt: number;
@@ -1082,7 +1196,7 @@ export class PeerBusBridge {
       messageId: input.localMessageId,
       kind: "dm",
       fromName: input.caller.name,
-      fromAgentId: input.caller.agentId,
+      fromAgentId: input.senderAgentId ?? input.caller.agentId,
       toName: formatQualifiedRemoteName(input.targetName, input.peerNode),
       toAgentId: isOperatorBindingMarker(input.targetAgentId) ? undefined : input.targetAgentId,
       summary: input.summary,
@@ -1091,6 +1205,7 @@ export class PeerBusBridge {
         from: input.caller.name,
         kind: input.caller.kind ?? Kind.Human,
         locality: input.caller.locality ?? Locality.Local,
+        ...((input.senderAccess === "owner" || isOwnerPasskeyCaller(input.caller)) ? { access: "owner" } : {}),
         peer: {
           originNode: this.manager.localNodeName,
           via: [this.manager.localNodeName],
@@ -1106,6 +1221,39 @@ export class PeerBusBridge {
     };
   }
 
+  private async repairOriginDmHistoryFromBinding(
+    db: Client,
+    binding: PeerDmDeliveryRecord,
+    deliveryId: string,
+    fallbackLink: PeerLinkRow | undefined,
+    caller: GatewayCallerIdentity,
+    senderAgentId: string | undefined,
+    senderAccess: string | undefined,
+    summary: string | undefined,
+    body: string,
+    autoReply: boolean | undefined,
+  ): Promise<void> {
+    if (!binding.remoteMessageId) return;
+    await this.ensureOriginDmHistory(db, {
+      localMessageId: binding.localMessageId,
+      deliveryId,
+      remoteMessageId: binding.remoteMessageId,
+      peerNode: binding.peerNode,
+      peerLinkId: binding.peerLinkId ?? fallbackLink?.linkId,
+      peerNodeId: binding.peerNodeId ?? fallbackLink?.remoteNodeId,
+      peerLinkGeneration: binding.peerLinkGeneration ?? fallbackLink?.generation,
+      targetName: binding.targetName,
+      targetAgentId: binding.targetAgentId,
+      caller,
+      senderAgentId,
+      senderAccess,
+      summary,
+      body,
+      createdAt: binding.createdAt,
+      autoReply,
+    });
+  }
+
   private async ensureOriginDmHistory(
     db: Client,
     input: {
@@ -1119,6 +1267,8 @@ export class PeerBusBridge {
       targetName: string;
       targetAgentId?: string;
       caller: GatewayCallerIdentity;
+      senderAgentId?: string;
+      senderAccess?: string;
       summary?: string;
       body: string;
       createdAt: number;
@@ -2323,27 +2473,131 @@ export class PeerBusBridge {
     }
     return { found: false, name: rawMember };
   }
+  private async resolveLocalThread(
+    db: Client,
+    nameOrId: string,
+    maxWaitMs = 3_000,
+  ): Promise<{ threadId: string; name: string } | undefined> {
+    const first = await lookupLocalThread(db, nameOrId);
+    if (first) return first;
+    if (this.lookupDaemonThread) {
+      try {
+        const daemonThread = await this.lookupDaemonThread(nameOrId);
+        if (daemonThread && daemonThread.threadId && daemonThread.name) {
+          const ts = daemonThread.createdAt ?? this.now();
+          await db.execute({
+            sql: `INSERT OR IGNORE INTO threads (thread_id, name, archived_at, created_at, updated_at)
+                  VALUES (?, ?, NULL, ?, ?)`,
+            args: [daemonThread.threadId, daemonThread.name, ts, this.now()],
+          });
+          this.changeBus.publish("threads");
+          return { threadId: daemonThread.threadId, name: daemonThread.name };
+        }
+      } catch {
+        // Fail closed to local projection polling when daemon IPC is unavailable.
+      }
+    }
+    const deadline = Date.now() + maxWaitMs;
+    while (Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const next = await lookupLocalThread(db, nameOrId);
+      if (next) return next;
+    }
+    return undefined;
+  }
 }
 
-async function lookupLocalThreadId(db: Client, threadName: string): Promise<string | undefined> {
+const DAEMON_THREAD_EXPORT_LIMIT = 500;
+const DAEMON_THREAD_EXPORT_MAX_PAGES = 200;
+const DAEMON_THREAD_LOOKUP_TIMEOUT_MS = 5_000;
+
+const DAEMON_THREAD_LOOKUP_CALLER: DaemonIpcCaller = {
+  name: "Nexus Gateway",
+  project: "default",
+  sessionId: "local-operator",
+  runtimeId: "local-operator",
+  kind: "human",
+  tier: "admin",
+};
+
+/**
+ * Authoritative fallback when `gateway.db`'s projected `threads` table is missing a thread that
+ * already exists in the daemon (e.g. created while Gateway was down before a clean daemon restart).
+ */
+export async function fetchDaemonActiveThread(
+  nameOrId: string,
+  options: DaemonIpcCallOptions = {},
+): Promise<DaemonThreadLookupResult | undefined> {
+  const target = nameOrId.trim();
+  if (!target) return undefined;
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+
+  for (let page = 0; page < DAEMON_THREAD_EXPORT_MAX_PAGES; page += 1) {
+    const raw = await callDaemonQuery<unknown>(
+      "local.store.export",
+      {
+        kind: "threads",
+        ...(cursor ? { cursor } : {}),
+        limit: DAEMON_THREAD_EXPORT_LIMIT,
+      },
+      DAEMON_THREAD_LOOKUP_CALLER,
+      { timeoutMs: DAEMON_THREAD_LOOKUP_TIMEOUT_MS, ...options },
+    );
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    const record = raw as Record<string, unknown>;
+    if (!Array.isArray(record.rows)) return undefined;
+    for (const entry of record.rows) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const row = entry as Record<string, unknown>;
+      if (row.archived_at !== null && row.archived_at !== undefined) continue;
+      const threadId = optionalString(row.thread_id);
+      const name = optionalString(row.name);
+      if (!threadId || !name) continue;
+      if (name === target || threadId === target) {
+        const createdAt = typeof row.created_at === "number" && Number.isFinite(row.created_at)
+          ? row.created_at
+          : undefined;
+        return { threadId, name, ...(createdAt !== undefined ? { createdAt } : {}) };
+      }
+    }
+    const nextCursor = optionalString(record.nextCursor);
+    if (!nextCursor || seenCursors.has(nextCursor)) return undefined;
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
+  }
+  return undefined;
+}
+
+async function lookupLocalThread(
+  db: Client,
+  nameOrId: string,
+): Promise<{ threadId: string; name: string } | undefined> {
   const res = await db.execute({
-    sql: "SELECT thread_id FROM threads WHERE name = ? AND archived_at IS NULL LIMIT 1",
-    args: [threadName],
+    sql: "SELECT thread_id, name FROM threads WHERE (name = ? OR thread_id = ?) AND archived_at IS NULL LIMIT 1",
+    args: [nameOrId, nameOrId],
   });
-  return optionalString(res.rows[0]?.thread_id);
+  const row = res.rows[0];
+  const threadId = optionalString(row?.thread_id);
+  const name = optionalString(row?.name);
+  return threadId && name ? { threadId, name } : undefined;
+}
+
+async function lookupLocalThreadId(db: Client, nameOrId: string): Promise<string | undefined> {
+  return (await lookupLocalThread(db, nameOrId))?.threadId;
 }
 
 async function waitForLocalThreadId(
   db: Client,
-  threadName: string,
+  nameOrId: string,
   maxWaitMs = 3_000,
 ): Promise<string | undefined> {
-  const first = await lookupLocalThreadId(db, threadName);
+  const first = await lookupLocalThreadId(db, nameOrId);
   if (first) return first;
   const deadline = Date.now() + maxWaitMs;
   while (Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 15));
-    const next = await lookupLocalThreadId(db, threadName);
+    const next = await lookupLocalThreadId(db, nameOrId);
     if (next) return next;
   }
   return undefined;

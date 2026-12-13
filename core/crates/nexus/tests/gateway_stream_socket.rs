@@ -6,7 +6,6 @@ use nexus::daemon::gateway_stream_socket::{
     GatewayStreamClientFrame, GatewayStreamFrame, GatewayStreamLane, GatewayStreamPublisher,
     GatewayStreamSubscription,
 };
-use nexus::daemon::services::fleet_events::{FleetStatusObservation, FLEET_SESSION_KEY};
 use nexus::daemon::WsSink;
 use nexus_common::{GatewayProjectionBacklogConfig, GatewayProjectionDeliveryMode};
 use nexus_contracts::{
@@ -803,183 +802,7 @@ async fn gateway_stream_drains_catchup_then_live_developer_tool_call_event() {
 }
 
 #[tokio::test]
-async fn fleet_subscribe_resets_an_ahead_cursor_with_ordered_resync_then_live_status() {
-    let store = Arc::new(Store::open(":memory:").await.unwrap());
-    store.migrate().await.unwrap();
-    let publisher = GatewayStreamPublisher::new(16);
-    publisher.publish_fleet_status(FleetStatusObservation {
-        lifecycle: "status",
-        agent: Some("old".to_string()),
-        session_id: SessionId("s_old".to_string()),
-        current_work: None,
-        data: Some(json!({"presence": "offline", "paused": false})),
-    });
-
-    let (client, server) = duplex(8192);
-    let (mut client_read, mut client_write) = tokio::io::split(client);
-    let server_task = tokio::spawn(serve_gateway_stream_connection(
-        server,
-        store.clone(),
-        publisher.clone(),
-        "expected-token".to_string(),
-        "boot_new".to_string(),
-    ));
-
-    write_gateway_client_frame(
-        &mut client_write,
-        &GatewayStreamClientFrame::Hello {
-            version: 1,
-            token: "expected-token".to_string(),
-            subscriptions: vec![GatewayStreamSubscription {
-                lane: GatewayStreamLane::DeveloperEvent,
-                session_id: FLEET_SESSION_KEY.to_string(),
-                // Simulate a cursor retained from an older daemon boot.
-                after_id: 999,
-            }],
-            hooks: None,
-        },
-    )
-    .await
-    .unwrap();
-
-    assert!(matches!(
-        read_gateway_stream_frame_named(&mut client_read, "ready").await,
-        GatewayStreamFrame::Ready { .. }
-    ));
-    let resync_seq = match read_gateway_stream_frame_named(&mut client_read, "fleet resync").await {
-        GatewayStreamFrame::DeveloperEvent { session_id, event } => {
-            assert_eq!(session_id, FLEET_SESSION_KEY);
-            assert_eq!(event.lifecycle.as_deref(), Some("resync"));
-            assert_eq!(
-                event.data,
-                Some(json!({"reason": "subscribe", "source": "members"}))
-            );
-            event.seq
-        }
-        other => panic!("expected fleet resync, got {other:?}"),
-    };
-
-    let live = publisher.publish_fleet_status(FleetStatusObservation {
-        lifecycle: "status",
-        agent: Some("demoa".to_string()),
-        session_id: SessionId("s_demoa".to_string()),
-        current_work: Some("shipping".to_string()),
-        data: Some(json!({"presence": "online", "paused": false})),
-    });
-    assert!(live.seq > resync_seq);
-    assert_eq!(
-        read_gateway_stream_frame_named(&mut client_read, "fleet live status").await,
-        GatewayStreamFrame::DeveloperEvent {
-            session_id: FLEET_SESSION_KEY.to_string(),
-            event: live,
-        }
-    );
-
-    drop(client_write);
-    drop(client_read);
-    server_task.await.unwrap().unwrap();
-}
-
-#[tokio::test]
-async fn fleet_resync_is_connection_local_and_does_not_refresh_existing_subscribers() {
-    let store = Arc::new(Store::open(":memory:").await.unwrap());
-    store.migrate().await.unwrap();
-    let publisher = GatewayStreamPublisher::new(16);
-
-    let (client_a, server_a) = duplex(8192);
-    let (mut read_a, mut write_a) = tokio::io::split(client_a);
-    let task_a = tokio::spawn(serve_gateway_stream_connection(
-        server_a,
-        store.clone(),
-        publisher.clone(),
-        "token-a".to_string(),
-        "boot_test".to_string(),
-    ));
-    write_gateway_client_frame(
-        &mut write_a,
-        &GatewayStreamClientFrame::Hello {
-            version: 1,
-            token: "token-a".to_string(),
-            subscriptions: vec![GatewayStreamSubscription {
-                lane: GatewayStreamLane::DeveloperEvent,
-                session_id: FLEET_SESSION_KEY.to_string(),
-                after_id: 0,
-            }],
-            hooks: None,
-        },
-    )
-    .await
-    .unwrap();
-    let _ = read_gateway_stream_frame_named(&mut read_a, "A ready").await;
-    let a_resync = read_gateway_stream_frame_named(&mut read_a, "A resync").await;
-    assert!(matches!(
-        a_resync,
-        GatewayStreamFrame::DeveloperEvent { event, .. }
-            if event.lifecycle.as_deref() == Some("resync")
-    ));
-
-    let (client_b, server_b) = duplex(8192);
-    let (mut read_b, mut write_b) = tokio::io::split(client_b);
-    let task_b = tokio::spawn(serve_gateway_stream_connection(
-        server_b,
-        store,
-        publisher.clone(),
-        "token-b".to_string(),
-        "boot_test".to_string(),
-    ));
-    write_gateway_client_frame(
-        &mut write_b,
-        &GatewayStreamClientFrame::Hello {
-            version: 1,
-            token: "token-b".to_string(),
-            subscriptions: vec![GatewayStreamSubscription {
-                lane: GatewayStreamLane::DeveloperEvent,
-                session_id: FLEET_SESSION_KEY.to_string(),
-                after_id: 0,
-            }],
-            hooks: None,
-        },
-    )
-    .await
-    .unwrap();
-    let _ = read_gateway_stream_frame_named(&mut read_b, "B ready").await;
-    let b_resync = read_gateway_stream_frame_named(&mut read_b, "B resync").await;
-    assert!(matches!(
-        b_resync,
-        GatewayStreamFrame::DeveloperEvent { event, .. }
-            if event.lifecycle.as_deref() == Some("resync")
-    ));
-
-    let live = publisher.publish_fleet_status(FleetStatusObservation {
-        lifecycle: "status",
-        agent: Some("demoa".to_string()),
-        session_id: SessionId("s_demoa".to_string()),
-        current_work: None,
-        data: Some(json!({"presence": "online", "paused": false})),
-    });
-    let expected = GatewayStreamFrame::DeveloperEvent {
-        session_id: FLEET_SESSION_KEY.to_string(),
-        event: live,
-    };
-    assert_eq!(
-        read_gateway_stream_frame_named(&mut read_a, "A live status after B subscribe").await,
-        expected.clone()
-    );
-    assert_eq!(
-        read_gateway_stream_frame_named(&mut read_b, "B live status").await,
-        expected
-    );
-
-    drop(write_a);
-    drop(read_a);
-    drop(write_b);
-    drop(read_b);
-    task_a.await.unwrap().unwrap();
-    task_b.await.unwrap().unwrap();
-}
-
-#[tokio::test]
-async fn ws_sink_enriches_ordered_fleet_status_with_authoritative_activity() {
+async fn ws_sink_projects_presence_without_a_duplicate_fleet_lane() {
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
     let session = SessionId("s_demoa".to_string());
@@ -1045,24 +868,6 @@ async fn ws_sink_enriches_ordered_fleet_status_with_authoritative_activity() {
 
     let frame = timeout(Duration::from_secs(1), frames.recv())
         .await
-        .expect("fleet status timeout")
-        .expect("fleet status channel");
-    match frame {
-        GatewayStreamFrame::DeveloperEvent { session_id, event } => {
-            assert_eq!(session_id, FLEET_SESSION_KEY);
-            assert_eq!(event.agent.as_deref(), Some("demoa"));
-            assert_eq!(event.current_work.as_deref(), Some("shipping presence"));
-            assert_eq!(event.lifecycle.as_deref(), Some("status"));
-            assert_eq!(
-                event.data,
-                Some(json!({"presence": "busy", "paused": false}))
-            );
-        }
-        other => panic!("expected fleet status, got {other:?}"),
-    }
-
-    let frame = timeout(Duration::from_secs(1), frames.recv())
-        .await
         .expect("presence projection timeout")
         .expect("presence projection channel");
     match frame {
@@ -1074,7 +879,7 @@ async fn ws_sink_enriches_ordered_fleet_status_with_authoritative_activity() {
             assert_eq!(event.payload["runtimeId"], session.0);
             assert_eq!(event.payload["presence"], "busy");
         }
-        other => panic!("expected presence projection after fleet status, got {other:?}"),
+        other => panic!("expected presence projection, got {other:?}"),
     }
 }
 
@@ -1307,5 +1112,391 @@ async fn advertises_and_finishes_each_late_gateway_subscription() {
     task.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn gateway_stream_forwards_session_model_state_without_session_lane_subscription() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let publisher = GatewayStreamPublisher::new(16);
+    let (client, server) = duplex(4096);
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let server_task = tokio::spawn(serve_gateway_stream_connection(
+        server,
+        store,
+        publisher.clone(),
+        "expected-token".to_string(),
+        "boot_test".to_string(),
+    ));
+
+    write_gateway_client_frame(
+        &mut client_write,
+        &GatewayStreamClientFrame::Hello {
+            version: 1,
+            token: "expected-token".to_string(),
+            subscriptions: vec![],
+            hooks: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = read_gateway_stream_frame_named(&mut client_read, "ready").await;
+
+    publisher.publish_session_model_state(
+        "s_model_push",
+        Some("a_model_push"),
+        json!({
+            "backend": "headed",
+            "revision": 4,
+            "methods": ["nexus/queue_model_switch"],
+            "modelCatalog": { "source": "claude.cli.initialize", "options": [] },
+            "modelSwitch": { "bindingId": "b_1", "requested": null, "sent": null, "confirmed": null, "rejected": null },
+        }),
+    );
+
+    let frame = read_gateway_stream_frame_named(&mut client_read, "session.model_state").await;
+    let wire = serde_json::to_value(&frame).unwrap();
+    assert_eq!(wire["t"], "session.model_state");
+    assert_eq!(wire["sessionId"], "s_model_push");
+    assert_eq!(wire["agentId"], "a_model_push");
+    assert_eq!(wire["state"]["revision"], 4);
+
+    drop((client_read, client_write));
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn ws_sink_projects_spawn_and_removal_without_a_duplicate_fleet_lane() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_patch".to_string());
+    let agent_id = "a_patch";
+    Agents::new(&store)
+        .create(NewAgent {
+            agent_id: agent_id.to_string(),
+            project: "default".to_string(),
+            name: Some("patcher".to_string()),
+            default_harness: Some("claude".to_string()),
+            role: None,
+            tier: Some("agent".to_string()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+    Sessions::new(&store)
+        .create(NewSession {
+            session_id: session.clone(),
+            name: Some("patcher".to_string()),
+            agent: Some("claude".to_string()),
+            kind: "agent".to_string(),
+            role: None,
+            tier: "agent".to_string(),
+            harness_session_id: None,
+            client_key: Some("ck_patch".to_string()),
+            cwd: None,
+            project: "default".to_string(),
+            transport: Some("pty".to_string()),
+        })
+        .await
+        .unwrap();
+    Sessions::new(&store).set_agent_id(&session, agent_id).await.unwrap();
+    AgentRuntimes::new(&store)
+        .create(NewAgentRuntime {
+            runtime_id: session.0.clone(),
+            agent_id: agent_id.to_string(),
+            harness: "claude".to_string(),
+            cwd: None,
+            transport: Some("pty".to_string()),
+            presence: Some("online".to_string()),
+            active: true,
+        })
+        .await
+        .unwrap();
+
+    let publisher = GatewayStreamPublisher::new(16);
+    let mut frames = publisher.subscribe();
+    let sink = WsSink::new(16, Some(store)).with_gateway_stream(publisher);
+
+    sink.emit(WsEvent::AgentSpawned {
+        session_id: session.clone(),
+        name: Some("patcher".to_string()),
+        agent_id: Some(agent_id.to_string()),
+    })
+    .await;
+
+    for expected in [
+        nexus_contracts::GatewayProjectionKind::IdentityUpserted,
+        nexus_contracts::GatewayProjectionKind::RuntimeUpserted,
+    ] {
+        let frame = timeout(Duration::from_secs(1), frames.recv())
+            .await
+            .expect("spawn projection timeout")
+            .expect("spawn projection channel");
+        match frame {
+            GatewayStreamFrame::Projection { event } => assert_eq!(event.kind, expected),
+            other => panic!("expected a lifecycle projection, got {other:?}"),
+        }
+    }
+
+    sink.emit(WsEvent::AgentRemoved {
+        session_id: session.clone(),
+        name: Some("patcher".to_string()),
+    })
+    .await;
+
+    let frame = timeout(Duration::from_secs(1), frames.recv())
+        .await
+        .expect("removal projection timeout")
+        .expect("removal projection channel");
+    match frame {
+        GatewayStreamFrame::Projection { event } => {
+            assert_eq!(
+                event.kind,
+                nexus_contracts::GatewayProjectionKind::RuntimeStopped
+            );
+            assert_eq!(event.payload["runtimeId"], session.0);
+            assert_eq!(event.payload["stopped"], true);
+        }
+        other => panic!("expected a removal projection, got {other:?}"),
+    }
+    assert!(frames.try_recv().is_err());
+}
+
 #[path = "unit/gateway_stream_observation.rs"]
 mod observation_tests;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn opencode_bridge_model_state_publisher_with_gateway_stream_and_reentrancy() {
+    use nexus::daemon::opencode_plugin_bridge::{OpenCodePluginBridge, OpenCodePluginBridgeOptions};
+    use nexus_pty::HarnessInput;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let publisher = GatewayStreamPublisher::new(32);
+    let (client, server) = duplex(16_384);
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let server_task = tokio::spawn(serve_gateway_stream_connection(
+        server,
+        store,
+        publisher.clone(),
+        "oc-token".to_string(),
+        "boot_t1161_oc".to_string(),
+    ));
+    write_gateway_client_frame(
+        &mut client_write,
+        &GatewayStreamClientFrame::Hello {
+            version: 1,
+            token: "oc-token".to_string(),
+            subscriptions: vec![],
+            hooks: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = read_gateway_stream_frame_named(&mut client_read, "ready").await;
+
+    let session = SessionId("s_t1161_opencode".into());
+    let events = Arc::new(WsSink::new(16, None)) as Arc<dyn EventSink>;
+    let bridge = OpenCodePluginBridge::start(
+        session.clone(),
+        events,
+        OpenCodePluginBridgeOptions::default(),
+    )
+    .await
+    .unwrap();
+
+    let reentered = Arc::new(AtomicUsize::new(0));
+    let input_cb = bridge.input();
+    let pub_cb = publisher.clone();
+    let reentered_cb = reentered.clone();
+    bridge.set_model_state_publisher(Arc::new(move |state| {
+        // Re-entrancy proof: `acp_state()` locks `child_root` and `turns` on the bridge.
+        let reread = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(HarnessInput::acp_state(&*input_cb))
+        })
+        .unwrap();
+        assert_eq!(reread["nativeSessionId"], state["nativeSessionId"]);
+        reentered_cb.fetch_add(1, Ordering::SeqCst);
+        pub_cb.publish_session_model_state("s_t1161_opencode", Some("a_oc"), state);
+    }));
+
+    assert!(bridge.bind_child_root("oc_native_root"));
+    let first = timeout(Duration::from_secs(2), async {
+        loop {
+            if let GatewayStreamFrame::SessionModelState {
+                session_id,
+                agent_id,
+                state,
+            } = read_gateway_stream_frame_named(&mut client_read, "opencode bind").await
+            {
+                break (session_id, agent_id, state);
+            }
+        }
+    })
+    .await
+    .expect("SessionModelState frame on OpenCode bind_child_root");
+    assert_eq!(first.0, "s_t1161_opencode");
+    assert_eq!(first.1.as_deref(), Some("a_oc"));
+    assert_eq!(first.2["nativeSessionId"], "oc_native_root");
+
+    // Push model catalog via HTTP endpoint on the real bridge.
+    let addr = bridge
+        .endpoint()
+        .base_url()
+        .strip_prefix("http://")
+        .unwrap()
+        .to_string();
+    let mut http = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let body = json!({
+        "sessionId": "oc_native_root",
+        "options": [
+            {
+                "provider": "anthropic",
+                "model": "claude-opus-4-6",
+                "name": "Opus 4.6",
+                "efforts": ["high"]
+            }
+        ]
+    })
+    .to_string();
+    let req = format!(
+        "POST /model-catalog HTTP/1.1\r\nHost: bridge\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        bridge.endpoint().token(),
+        body.len()
+    );
+    http.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = Vec::new();
+    http.read_to_end(&mut resp).await.unwrap();
+    assert!(String::from_utf8_lossy(&resp).contains("204"));
+
+    let catalog_frame = timeout(Duration::from_secs(2), async {
+        loop {
+            if let GatewayStreamFrame::SessionModelState { state, .. } =
+                read_gateway_stream_frame_named(&mut client_read, "opencode catalog").await
+            {
+                if state["modelCatalog"].is_object() {
+                    break state;
+                }
+            }
+        }
+    })
+    .await
+    .expect("SessionModelState frame on OpenCode /model/catalog");
+    assert_eq!(
+        catalog_frame["modelCatalog"]["options"][0]["modelId"],
+        "anthropic/claude-opus-4-6"
+    );
+    assert!(reentered.load(Ordering::SeqCst) >= 2);
+
+    bridge.shutdown();
+    drop((client_read, client_write));
+    let _ = server_task.await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hermes_bridge_model_state_publisher_with_gateway_stream_and_reentrancy() {
+    use nexus::daemon::hermes_gateway::HermesGatewayBridge;
+    use nexus_dispatch::Bell;
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let publisher = GatewayStreamPublisher::new(32);
+    let (client, server) = duplex(16_384);
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let server_task = tokio::spawn(serve_gateway_stream_connection(
+        server,
+        store,
+        publisher.clone(),
+        "hermes-token".to_string(),
+        "boot_t1161_hermes".to_string(),
+    ));
+    write_gateway_client_frame(
+        &mut client_write,
+        &GatewayStreamClientFrame::Hello {
+            version: 1,
+            token: "hermes-token".to_string(),
+            subscriptions: vec![],
+            hooks: None,
+        },
+    )
+    .await
+    .unwrap();
+    let _ = read_gateway_stream_frame_named(&mut client_read, "ready").await;
+
+    let events = Arc::new(WsSink::new(16, None)) as Arc<dyn EventSink>;
+    let bridge = HermesGatewayBridge::start(
+        SessionId("s_t1161_hermes".into()),
+        dir.path().join("hermes-bridge.sock"),
+        "hermes-secret".into(),
+        events,
+        Bell::new(),
+    )
+    .unwrap();
+
+    let reentered = Arc::new(AtomicUsize::new(0));
+    let bridge_cb = bridge.clone();
+    let pub_cb = publisher.clone();
+    let reentered_cb = reentered.clone();
+    bridge.set_model_state_publisher(Arc::new(move |state| {
+        // Re-entrancy proof: `model_state_snapshot()` locks `bridge.state.0` on the callback thread.
+        let reread = bridge_cb.model_state_snapshot();
+        assert_eq!(reread["revision"], state["revision"]);
+        reentered_cb.fetch_add(1, Ordering::SeqCst);
+        pub_cb.publish_session_model_state("s_t1161_hermes", Some("a_hermes"), state);
+    }));
+
+    let mut sock = UnixStream::connect(bridge.endpoint()).unwrap();
+    let sub = json!({
+        "t": "subscribe",
+        "token": "hermes-secret",
+        "sessionId": "s_t1161_hermes",
+    });
+    writeln!(sock, "{sub}").unwrap();
+    let cat = json!({
+        "t": "model_catalog",
+        "token": "hermes-secret",
+        "options": [{"provider": "anthropic", "model": "claude-opus-4-6", "efforts": ["high"]}],
+    });
+    writeln!(sock, "{cat}").unwrap();
+    let bind = json!({
+        "t": "model_binding",
+        "token": "hermes-secret",
+        "sessionId": "hermes-native-1",
+    });
+    writeln!(sock, "{bind}").unwrap();
+    sock.flush().unwrap();
+
+    let frame = timeout(Duration::from_secs(2), async {
+        loop {
+            if let GatewayStreamFrame::SessionModelState {
+                session_id,
+                agent_id,
+                state,
+            } = read_gateway_stream_frame_named(&mut client_read, "hermes model_binding").await
+            {
+                if state["nativeSessionId"] == "hermes-native-1" && state["modelCatalog"].is_object() {
+                    break (session_id, agent_id, state);
+                }
+            }
+        }
+    })
+    .await
+    .expect("SessionModelState frame from HermesGatewayBridge");
+    assert_eq!(frame.0, "s_t1161_hermes");
+    assert_eq!(frame.1.as_deref(), Some("a_hermes"));
+    assert_eq!(
+        frame.2["modelCatalog"]["options"][0]["modelId"],
+        "anthropic/claude-opus-4-6"
+    );
+    assert!(reentered.load(Ordering::SeqCst) >= 2);
+
+    drop(sock);
+    drop(bridge);
+    drop((client_read, client_write));
+    let _ = server_task.await;
+}

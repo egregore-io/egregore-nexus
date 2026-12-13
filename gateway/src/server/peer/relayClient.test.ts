@@ -25,6 +25,7 @@ import { GatewayChangeBus } from "@server/store/changeBus";
 import { createGatewayStore } from "@server/store/client";
 import { Kind, Locality, Tier, type SendRequest } from "@shared/types";
 import { makeDispatch } from "../../routes/api/v1/$";
+import { asLocalOperator, testLocalOperatorDeps } from "../../test/localOperator";
 import { PeerBusBridge } from "./busBridge";
 import {
   E2E_CLOSE_BUFFER_OVERFLOW,
@@ -342,7 +343,8 @@ async function createPeerNode(
   } as unknown as SessionFanoutHub;
 
   let managerRef: PeerLinkManager | undefined;
-  const dispatch = makeDispatch({
+  const dispatch = asLocalOperator(makeDispatch({
+    ...testLocalOperatorDeps,
     db: async () => db,
     readDb: async () => {
       throw new Error("legacy read DB unused");
@@ -366,7 +368,7 @@ async function createPeerNode(
     }),
     peerLinks: () => managerRef,
     peerBus: () => bridgeRef,
-  });
+  }));
 
   const manager = new PeerLinkManager({
     db: () => (options.dbFactory ? options.dbFactory(db) : db),

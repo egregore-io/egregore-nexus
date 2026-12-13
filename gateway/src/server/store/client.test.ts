@@ -17,6 +17,8 @@ import {
   readSqliteStorageMetrics,
   runIncrementalVacuumBatch,
 } from "./client";
+import { ThreadClient } from "./threadClient";
+import { pruneProjectionEventsBatch } from "./repos/events";
 import { GatewayStoreConfigError } from "./config";
 import { CURRENT_GATEWAY_SCHEMA_VERSION } from "./migrations";
 
@@ -702,6 +704,43 @@ describe("Gateway canonical store client", () => {
       });
     } finally {
       raw.close();
+    }
+  });
+
+  it("reclaims full incremental_vacuum batch via ThreadClient without leaving SQLITE_LOCKED on subsequent wal_checkpoint", async () => {
+    const url = await temporaryStoreUrl();
+    const db = await createGatewayStore({ url }, (config) => new ThreadClient(config));
+    try {
+      const tx = await db.transaction("write");
+      for (let i = 1; i <= 250; i += 1) {
+        await tx.execute({
+          sql: `INSERT INTO projection_events
+                (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
+                VALUES (?, 'e1', ?, 'message.accepted', ?, ?)`,
+          args: [`ev-${i}`, i, 100 + i, "x".repeat(4000)],
+        });
+      }
+      await tx.commit();
+
+      const pruned = await pruneProjectionEventsBatch(db, {
+        cutoffMs: 1000,
+        maxRows: 50,
+        batchSize: 200,
+      });
+      expect(pruned.deleted).toBe(200);
+
+      const beforeVacuum = await readSqliteStorageMetrics(db);
+      expect(beforeVacuum.autoVacuum).toBe("incremental");
+      expect(beforeVacuum.freelistCount).toBeGreaterThanOrEqual(64);
+
+      const batch = await runIncrementalVacuumBatch(db, 64);
+      expect(batch).toEqual({ ran: true, reclaimedPages: 64 });
+
+      await expect(db.execute("PRAGMA wal_checkpoint(PASSIVE)")).resolves.toMatchObject({
+        rows: [expect.objectContaining({ busy: 0 })],
+      });
+    } finally {
+      await db.closeAndJoin();
     }
   });
 });

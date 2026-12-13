@@ -411,6 +411,59 @@ describe("acpToAguiEvents (agent.update → AG-UI BaseEvent[])", () => {
     });
   });
 
+  it("suppresses duplicate live user_input when a rewind sibling shares parentUuid and text", () => {
+    const { events } = run([
+      upd("user_input", {
+        text: "was my lens supposed to open? cause it didnt",
+        clientMessageId: "claude_user:p1:100",
+        parentUuid: "1e0ef0e9-32df-4b57-8109-ce80c2a0229f",
+      }),
+      upd("user_input", {
+        text: "was my lens supposed to open? cause it didnt",
+        clientMessageId: "claude_user:p2:200",
+        parentUuid: "1e0ef0e9-32df-4b57-8109-ce80c2a0229f",
+      }),
+    ]);
+
+    expect(types(events)).toEqual([
+      EventType.TEXT_MESSAGE_START,
+      EventType.TEXT_MESSAGE_CONTENT,
+      EventType.TEXT_MESSAGE_END,
+    ]);
+    expect(events[0]).toMatchObject({
+      type: EventType.TEXT_MESSAGE_START,
+      messageId: "claude_user:p1:100",
+      role: "user",
+    });
+  });
+
+  it("disambiguates messageId when a closed text itemId reappears after interleaved user_input", () => {
+    const { events } = run([
+      upd("text", { text: "Right — `nexus-bus` MCP itself", itemId: "acp_msg_4842" }),
+      upd("user_input", { text: "can you check", clientMessageId: "lens:steer:1" }),
+      upd("text", { text: " should have worked", itemId: "acp_msg_4842" }),
+      upd("text", { text: " out of the box", itemId: "acp_msg_4842" }),
+    ]);
+
+    const assistantStarts = events.filter(
+      (ev) => ev.type === EventType.TEXT_MESSAGE_START && (ev as Record<string, unknown>).role === "assistant",
+    ) as Array<BaseEvent & { messageId: string }>;
+    expect(assistantStarts).toHaveLength(2);
+    expect(assistantStarts[0]!.messageId).toBe("acp_msg_4842");
+    expect(assistantStarts[1]!.messageId).not.toBe("acp_msg_4842");
+
+    const secondId = assistantStarts[1]!.messageId;
+    const secondContents = events
+      .filter(
+        (ev) =>
+          ev.type === EventType.TEXT_MESSAGE_CONTENT &&
+          (ev as Record<string, unknown>).messageId === secondId,
+      )
+      .map((ev) => (ev as Record<string, unknown>).delta)
+      .join("");
+    expect(secondContents).toBe(" should have worked out of the box");
+  });
+
   it("closeRun on an empty bracket emits nothing", () => {
     expect(closeRun(newBracket())).toEqual([]);
   });

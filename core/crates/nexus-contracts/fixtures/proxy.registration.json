@@ -1,0 +1,26 @@
+{
+  "request": {
+    "schemaVersion": 1,
+    "kind": "plugin.register",
+    "manifestPath": "/fixture/manifest.json",
+    "packageRoot": "/fixture/package",
+    "manifestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "grant": [
+      "health",
+      "model.proxy"
+    ],
+    "expectedRegistryRevision": 0
+  },
+  "receipt": {
+    "schemaVersion": 1,
+    "kind": "plugin.registration",
+    "pluginId": "egregore.proxy",
+    "grantId": "0123456789abcdef0123456789abcdef",
+    "manifestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "packageRoot": "/fixture/package",
+    "manifestPath": "/fixture/manifest.json",
+    "packageVersion": "0.0.0-test",
+    "interfaceVersion": 1,
+    "registryRevision": 1
+  }
+}

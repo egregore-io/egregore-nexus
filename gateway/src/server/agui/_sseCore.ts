@@ -70,6 +70,8 @@ export interface RunDeps {
   isTurnEnd?: (ev: WsEvent) => boolean;
   /** The watcher's own name; their posts render with role `user`. */
   selfName?: string;
+  /** The watcher's durable identity id (`a_*` or `h_*`); keeps role `user` across renames. */
+  selfAgentId?: string;
 }
 
 // --- run-lifecycle event constructors (widened to BaseEvent) ----------------

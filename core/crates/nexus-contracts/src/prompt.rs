@@ -214,6 +214,151 @@ pub struct CommandQueueSnapshot {
     /// Exact adapter evidence, independently versioned from the queue cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation: Option<QueueTurnObservation>,
+    /// Live TUI native queue tray, Nexus overflow queue, and send-now state (T-1095/T-1120).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_queue: Option<NativeQueueState>,
+}
+
+/// Origin of an entry sitting in a harness's TUI queue tray or Nexus's overflow queue.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeQueueItemOrigin {
+    /// Operator prompt sent via Lens / WebUI / `nexus prompt`.
+    Operator,
+    /// Agent-to-agent bus message or coalesced bus batch.
+    Bus,
+    /// Input typed directly in the TUI terminal (not originated through Nexus).
+    Terminal,
+}
+
+/// One entry visibly waiting in a headed harness's native TUI queue tray.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeQueueTrayItem {
+    /// 0-based position in the TUI tray, top to bottom (oldest to newest).
+    #[typeshare(serialized_as = "number")]
+    pub index: u32,
+    /// Visible preview text painted in the TUI tray (without bullet or send-now hint).
+    pub preview: String,
+    /// True when the TUI truncated the preview with `...`.
+    pub truncated: bool,
+    /// True on the entry carrying the TUI's send-now hint (`(alt+m to send immediately)`).
+    pub send_now: bool,
+    /// Correlated origin (`operator`, `bus`, or `terminal`).
+    pub origin: NativeQueueItemOrigin,
+    /// Number of logical messages carried by this tray row (`>= 1`; `> 1` for a coalesced batch).
+    #[typeshare(serialized_as = "number")]
+    pub message_count: u32,
+    /// Bus message IDs carried by this tray row when `origin == "bus"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub message_ids: Vec<String>,
+    /// Correlated operator `command_intents.id` when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<String>,
+    /// Correlated operator `client_message_id` when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_message_id: Option<String>,
+}
+
+/// One message waiting in Nexus's overflow queue (past the harness's tray cap or deferred).
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeQueueOverflowItem {
+    /// 0-based FIFO position in Nexus's overflow queue.
+    #[typeshare(serialized_as = "number")]
+    pub index: u32,
+    /// Origin (`bus` for inbox overflow, `operator` for pending operator command overflow).
+    pub origin: NativeQueueItemOrigin,
+    /// Stable durable identifier (`message_id` for bus, `command_id` for operator).
+    pub id: String,
+    /// Sender name for bus messages when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Short single-line preview of the waiting message.
+    pub preview: String,
+    /// Creation timestamp (epoch ms).
+    #[typeshare(serialized_as = "number")]
+    pub created_at: i64,
+    /// Correlated `clientMessageId` for operator overflow items when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_message_id: Option<String>,
+}
+
+/// What triggered a harness send-now (`Alt+M`) action.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeQueueSendNowTrigger {
+    /// Operator clicked Send now in Lens / invoked `send_now`.
+    Manual,
+    /// Nexus automatically pressed `Alt+M` when waiting messages reached the threshold (`10`).
+    AutoThreshold,
+}
+
+/// Most recent send-now (`Alt+M`) event observed on the current native binding.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeQueueSendNowEvent {
+    /// Monotonic sequence number within the current native binding (starts at `1`).
+    #[typeshare(serialized_as = "number")]
+    pub seq: u64,
+    /// Whether manual or automatic (threshold = `10`).
+    pub trigger: NativeQueueSendNowTrigger,
+    /// Number of visible TUI tray entries right before `Alt+M` was pressed.
+    #[typeshare(serialized_as = "number")]
+    pub tray_count: u32,
+    /// Number of logical waiting messages right before `Alt+M` was pressed.
+    #[typeshare(serialized_as = "number")]
+    pub message_count: u32,
+    /// Wall-clock timestamp (epoch ms).
+    #[typeshare(serialized_as = "number")]
+    pub triggered_at: i64,
+}
+
+/// Authoritative snapshot of a headed harness's TUI queue tray, Nexus overflow queue, and send-now state.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeQueueState {
+    pub session_id: String,
+    /// Binding owner ID (changes on respawn/restart so stale events never cross bindings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// Monotonic revision bumped whenever tray, sending, overflow, or send-now state changes.
+    #[typeshare(serialized_as = "number")]
+    pub revision: u64,
+    /// True when the live TUI tray screen could be read.
+    pub tray_observable: bool,
+    /// Number of visible rows currently in the TUI tray (`tray.len()`).
+    #[typeshare(serialized_as = "number")]
+    pub tray_count: u32,
+    /// Total logical messages currently in the TUI tray (sum of `tray[i].message_count`).
+    #[typeshare(serialized_as = "number")]
+    pub tray_message_count: u32,
+    /// Harness tray capacity before Nexus holds overflow (`16` for headed agy).
+    #[typeshare(serialized_as = "number")]
+    pub tray_capacity: u32,
+    /// Waiting message threshold that triggers automatic `Alt+M` (`10` for headed agy).
+    #[typeshare(serialized_as = "number")]
+    pub auto_send_now_threshold: u32,
+    /// True when the TUI currently offers `(alt+m to send immediately)` and is not already sending.
+    pub send_now_available: bool,
+    /// True when the TUI is actively painting `Sending to agent...` after `Alt+M`.
+    pub sending: bool,
+    /// Ordered entries currently visible in the agent's TUI queue tray (oldest to newest).
+    pub tray: Vec<NativeQueueTrayItem>,
+    /// Number of messages waiting in Nexus's overflow queue (`overflow.len()`).
+    #[typeshare(serialized_as = "number")]
+    pub overflow_count: u32,
+    /// Ordered messages waiting in Nexus's overflow queue (FIFO).
+    pub overflow: Vec<NativeQueueOverflowItem>,
+    /// Most recent `Alt+M` send-now event on this binding, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_send_now: Option<NativeQueueSendNowEvent>,
 }
 
 #[typeshare]

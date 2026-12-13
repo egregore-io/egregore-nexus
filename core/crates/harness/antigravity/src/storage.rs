@@ -33,6 +33,22 @@ pub struct AntigravityLaunchSettings {
     pub execution_mode: Option<String>,
 }
 
+/// Maximum number of retired root conversation IDs retained per runtime.
+pub const MAX_RETIRED_ROOTS: usize = 64;
+
+/// Append `conv_id` to `retired` if not already present, evicting the oldest entry past
+/// [`MAX_RETIRED_ROOTS`].
+pub fn record_retired_root(retired: &mut Vec<String>, conv_id: &str) {
+    if retired.iter().any(|existing| existing == conv_id) {
+        return;
+    }
+    retired.push(conv_id.to_owned());
+    if retired.len() > MAX_RETIRED_ROOTS {
+        let excess = retired.len() - MAX_RETIRED_ROOTS;
+        retired.drain(..excess);
+    }
+}
+
 /// One row from `antigravity_runtime_state`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AntigravityRuntimeState {
@@ -60,6 +76,9 @@ pub struct AntigravityRuntimeState {
     /// Explicit origin persisted at launch/adoption time so fresh multi-poll transcript discovery
     /// always starts at byte 0 while external resume / restart adoption starts at EOF.
     pub resumed_origin: Option<bool>,
+    /// Root conversation IDs already rotated away from; late hooks from a retired root must never
+    /// rotate the runtime back to it.
+    pub retired_roots: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -109,6 +128,7 @@ impl<'a> AntigravityRuntimeStateRepo<'a> {
                     active_turn_prompt TEXT,
                     active_turn_prompt_sha256 TEXT,
                     resumed_origin INTEGER,
+                    retired_roots_json TEXT,
                     created_at INTEGER NOT NULL,
                     updated_at INTEGER NOT NULL
                 )",
@@ -125,6 +145,7 @@ impl<'a> AntigravityRuntimeStateRepo<'a> {
             "ALTER TABLE antigravity_runtime_state ADD COLUMN active_turn_prompt TEXT",
             "ALTER TABLE antigravity_runtime_state ADD COLUMN active_turn_prompt_sha256 TEXT",
             "ALTER TABLE antigravity_runtime_state ADD COLUMN resumed_origin INTEGER",
+            "ALTER TABLE antigravity_runtime_state ADD COLUMN retired_roots_json TEXT",
         ] {
             if let Err(err) = self.store.conn.execute(ddl, ()).await {
                 if !err.to_string().contains("duplicate column name") {
@@ -308,6 +329,68 @@ impl<'a> AntigravityRuntimeStateRepo<'a> {
         transcript_path: Option<PathBuf>,
         transcript_cursor: i64,
     ) -> Result<(), NexusError> {
+        self.write_session_transcript_and_cursor(
+            runtime_id,
+            antigravity_session_id,
+            transcript_path,
+            transcript_cursor,
+            false,
+            &[],
+        )
+        .await
+    }
+
+    /// Explicitly rotate a pinned Antigravity runtime to a new verified root `conversationId`,
+    /// updating the stored resume key, resetting `transcript_file_id` and active-turn columns,
+    /// recording the rotated-away root in `retired_roots`, and keeping
+    /// `bind_session_transcript_and_cursor` strictly single-bind for non-rotating paths.
+    pub async fn rotate_session_transcript_and_cursor(
+        &self,
+        runtime_id: &SessionId,
+        antigravity_session_id: &str,
+        transcript_path: Option<PathBuf>,
+        transcript_cursor: i64,
+    ) -> Result<(), NexusError> {
+        self.rotate_session_transcript_and_cursor_with_retired(
+            runtime_id,
+            antigravity_session_id,
+            transcript_path,
+            transcript_cursor,
+            &[],
+        )
+        .await
+    }
+
+    /// Like [`rotate_session_transcript_and_cursor`](Self::rotate_session_transcript_and_cursor),
+    /// also recording any intermediate roots retired within the same hook batch.
+    pub async fn rotate_session_transcript_and_cursor_with_retired(
+        &self,
+        runtime_id: &SessionId,
+        antigravity_session_id: &str,
+        transcript_path: Option<PathBuf>,
+        transcript_cursor: i64,
+        extra_retired: &[String],
+    ) -> Result<(), NexusError> {
+        self.write_session_transcript_and_cursor(
+            runtime_id,
+            antigravity_session_id,
+            transcript_path,
+            transcript_cursor,
+            true,
+            extra_retired,
+        )
+        .await
+    }
+
+    async fn write_session_transcript_and_cursor(
+        &self,
+        runtime_id: &SessionId,
+        antigravity_session_id: &str,
+        transcript_path: Option<PathBuf>,
+        transcript_cursor: i64,
+        allow_rotate: bool,
+        extra_retired: &[String],
+    ) -> Result<(), NexusError> {
         if !crate::native::bridge::validate_conversation_id(antigravity_session_id) {
             return Err(NexusError::Invalid(format!(
                 "invalid Antigravity conversationId: {antigravity_session_id:?}"
@@ -320,13 +403,24 @@ impl<'a> AntigravityRuntimeStateRepo<'a> {
                 runtime_id.0
             )));
         };
-        if let Some(bound) = existing.antigravity_session_id.as_deref() {
-            if bound != antigravity_session_id {
-                return Err(NexusError::Invalid(format!(
-                    "refusing to overwrite pinned Antigravity conversationId {bound:?} with {antigravity_session_id:?} for runtime {}",
-                    runtime_id.0
-                )));
+        if !allow_rotate {
+            if let Some(bound) = existing.antigravity_session_id.as_deref() {
+                if bound != antigravity_session_id {
+                    return Err(NexusError::Invalid(format!(
+                        "refusing to overwrite pinned Antigravity conversationId {bound:?} with {antigravity_session_id:?} for runtime {}",
+                        runtime_id.0
+                    )));
+                }
             }
+        } else if existing
+            .retired_roots
+            .iter()
+            .any(|retired| retired == antigravity_session_id)
+        {
+            return Err(NexusError::Invalid(format!(
+                "refusing to rotate back to retired Antigravity conversationId {antigravity_session_id:?} for runtime {}",
+                runtime_id.0
+            )));
         }
         if self.store.has_split_authority() {
             let updated = IdentitySessions::new(self.store)
@@ -339,27 +433,68 @@ impl<'a> AntigravityRuntimeStateRepo<'a> {
                 )));
             }
         }
-        let rows = self
-            .store
-            .conn
-            .execute(
-                "UPDATE antigravity_runtime_state
-                 SET antigravity_session_id = ?2,
-                     transcript_path = ?3,
-                     transcript_cursor = ?4,
-                     updated_at = ?5
-                 WHERE runtime_id = ?1
-                   AND (antigravity_session_id IS NULL OR antigravity_session_id = ?2)",
-                params![
-                    runtime_id.0.clone(),
-                    antigravity_session_id,
-                    transcript_path.as_deref().map(path_to_text),
-                    transcript_cursor.max(0),
-                    now(),
-                ],
-            )
-            .await
-            .map_err(store_err)?;
+        let rows = if allow_rotate {
+            let mut next_retired = existing.retired_roots;
+            if let Some(prev) = existing.antigravity_session_id.as_deref() {
+                if prev != antigravity_session_id {
+                    record_retired_root(&mut next_retired, prev);
+                }
+            }
+            for retired in extra_retired {
+                if retired != antigravity_session_id {
+                    record_retired_root(&mut next_retired, retired);
+                }
+            }
+            let retired_json = serde_json::to_string(&next_retired)
+                .map_err(|e| NexusError::Store(e.to_string()))?;
+            self.store
+                .conn
+                .execute(
+                    "UPDATE antigravity_runtime_state
+                     SET antigravity_session_id = ?2,
+                         transcript_path = ?3,
+                         transcript_cursor = ?4,
+                         transcript_file_id = NULL,
+                         active_turn_id = NULL,
+                         active_turn_prompt = NULL,
+                         active_turn_prompt_sha256 = NULL,
+                         resumed_origin = 0,
+                         retired_roots_json = ?6,
+                         updated_at = ?5
+                     WHERE runtime_id = ?1",
+                    params![
+                        runtime_id.0.clone(),
+                        antigravity_session_id,
+                        transcript_path.as_deref().map(path_to_text),
+                        transcript_cursor.max(0),
+                        now(),
+                        retired_json,
+                    ],
+                )
+                .await
+                .map_err(store_err)?
+        } else {
+            self.store
+                .conn
+                .execute(
+                    "UPDATE antigravity_runtime_state
+                     SET antigravity_session_id = ?2,
+                         transcript_path = ?3,
+                         transcript_cursor = ?4,
+                         updated_at = ?5
+                     WHERE runtime_id = ?1
+                       AND (antigravity_session_id IS NULL OR antigravity_session_id = ?2)",
+                    params![
+                        runtime_id.0.clone(),
+                        antigravity_session_id,
+                        transcript_path.as_deref().map(path_to_text),
+                        transcript_cursor.max(0),
+                        now(),
+                    ],
+                )
+                .await
+                .map_err(store_err)?
+        };
         require_updated_row(rows, runtime_id)?;
         Ok(())
     }
@@ -647,6 +782,72 @@ impl<'a> AntigravityRuntimeStateRepo<'a> {
         })
     }
 
+    /// Advance an existing sidecar row's hook and transcript cursors to current file EOF before
+    /// re-attaching a headed native forwarder after a headless phase, preventing replay of turns
+    /// that were already emitted over ACP while headless.
+    pub async fn advance_cursors_to_eof_for_mode_switch(
+        &self,
+        runtime_id: &SessionId,
+        paths: &crate::native::bridge::AntigravityNativeBridgePaths,
+        known_session_id: &str,
+        brain_root: Option<&Path>,
+    ) -> Result<bool, NexusError> {
+        self.ensure_schema().await?;
+        let Some(existing) = self.find_by_runtime_id(runtime_id).await? else {
+            return Ok(false);
+        };
+        let hook_eof = regular_file_len(&paths.hook_log_path);
+        let transcript_path = existing
+            .transcript_path
+            .clone()
+            .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
+            .or_else(|| {
+                let root = brain_root?;
+                let candidate = root
+                    .join(known_session_id)
+                    .join(".system_generated")
+                    .join("logs")
+                    .join("transcript_full.jsonl");
+                crate::native::bridge::validate_transcript_path_under_brain_root(
+                    root,
+                    known_session_id,
+                    &candidate,
+                )
+                .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file()))
+            });
+        let transcript_eof = transcript_path.as_deref().map(regular_file_len);
+        if let (Some(path), Some(eof)) = (transcript_path.as_ref(), transcript_eof) {
+            if existing.transcript_path.is_none() {
+                self.set_transcript_path_and_cursor(runtime_id, path.clone(), eof)
+                    .await?;
+            }
+        }
+        self.set_cursors_with_tracking(
+            runtime_id,
+            Some(hook_eof),
+            false,
+            None,
+            transcript_eof,
+            false,
+            None,
+            Some(None),
+            Some(None),
+            Some(None),
+        )
+        .await?;
+        self.store
+            .conn
+            .execute(
+                "UPDATE antigravity_runtime_state
+                 SET resumed_origin = 1, updated_at = ?2
+                 WHERE runtime_id = ?1",
+                params![runtime_id.0.clone(), now()],
+            )
+            .await
+            .map_err(store_err)?;
+        Ok(true)
+    }
+
     /// Load persisted `(antigravity_session_id, add_dirs, execution_mode)` for revival, falling
     /// back to `<state_dir>/antigravity-sessions/<runtime_id>/bridge/launch_settings.json` when
     /// the volatile sidecar row was reset on daemon restart.
@@ -693,6 +894,54 @@ impl<'a> AntigravityRuntimeStateRepo<'a> {
         Ok((session_id, add_dirs, execution_mode))
     }
 
+    /// Persist an updated Antigravity execution/approval mode (e.g. `"auto"`, `"plan"`,
+    /// `"accept-edits"`, `"default"`) in both `antigravity_runtime_state` and the bridge
+    /// `launch_settings.json` file so headless <-> headed switches preserve live mode changes.
+    pub async fn set_execution_mode(
+        &self,
+        runtime_id: &SessionId,
+        execution_mode: &str,
+        fallback_state_dir: Option<&Path>,
+    ) -> Result<(), NexusError> {
+        let mode = execution_mode.trim();
+        if mode.is_empty() {
+            return Ok(());
+        }
+        self.ensure_schema().await?;
+        let existing = self.find_by_runtime_id(runtime_id).await?;
+        let bridge_dir = existing
+            .as_ref()
+            .and_then(|s| s.bridge_dir.clone())
+            .or_else(|| {
+                fallback_state_dir.map(|root| {
+                    crate::native::bridge::AntigravityNativeBridgePaths::new(root, runtime_id)
+                        .bridge_dir
+                })
+            });
+        if let Some(dir) = bridge_dir.as_deref() {
+            if dir.exists() {
+                let mut merged = read_launch_settings_file(dir)?.unwrap_or_default();
+                merged.execution_mode = Some(mode.to_string());
+                write_launch_settings_file(dir, &merged)?;
+            }
+        }
+        let ts = now();
+        self.store
+            .conn
+            .execute(
+                "INSERT INTO antigravity_runtime_state (
+                    runtime_id, execution_mode, hook_cursor, transcript_cursor, created_at, updated_at
+                ) VALUES (?1, ?2, 0, 0, ?3, ?3)
+                ON CONFLICT(runtime_id) DO UPDATE SET
+                    execution_mode = excluded.execution_mode,
+                    updated_at = excluded.updated_at",
+                params![runtime_id.0.clone(), mode, ts],
+            )
+            .await
+            .map_err(store_err)?;
+        Ok(())
+    }
+
     /// Load the Antigravity sidecar state for one Nexus runtime id.
     pub async fn find_by_runtime_id(
         &self,
@@ -707,7 +956,8 @@ impl<'a> AntigravityRuntimeStateRepo<'a> {
                     launch_cwd, tmux_socket, tmux_session, bridge_pid, hook_cursor,
                     transcript_cursor, add_dirs_json, execution_mode,
                     hook_file_id, transcript_file_id, active_turn_id, active_turn_prompt,
-                    active_turn_prompt_sha256, resumed_origin, created_at, updated_at
+                    active_turn_prompt_sha256, resumed_origin, created_at, updated_at,
+                    retired_roots_json
                  FROM antigravity_runtime_state
                  WHERE runtime_id = ?1",
                 params![runtime_id.0.clone()],
@@ -739,6 +989,9 @@ fn row_to_state(row: &libsql::Row) -> Result<AntigravityRuntimeState, NexusError
     let add_dirs = get_opt_text(row, 10)?
         .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
         .unwrap_or_default();
+    let retired_roots = get_opt_text(row, 20)?
+        .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+        .unwrap_or_default();
     Ok(AntigravityRuntimeState {
         runtime_id: SessionId(get_text(row, 0)?),
         bridge_dir: get_opt_text(row, 1)?.map(PathBuf::from),
@@ -758,6 +1011,7 @@ fn row_to_state(row: &libsql::Row) -> Result<AntigravityRuntimeState, NexusError
         active_turn_prompt: get_opt_text(row, 15)?,
         active_turn_prompt_sha256: get_opt_text(row, 16)?,
         resumed_origin: get_opt_int(row, 17)?.map(|v| v != 0),
+        retired_roots,
         created_at: get_opt_int(row, 18)?.unwrap_or(0),
         updated_at: get_opt_int(row, 19)?.unwrap_or(0),
     })

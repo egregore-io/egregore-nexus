@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import { localOperatorCaller } from "@server/auth/webAuthMode";
 import { handleConversationSteerPost } from "./conversation.steer";
+import { asLocalOperatorHandler } from "../../test/localOperator";
 
 const COMMAND_DDL = `
 CREATE TABLE IF NOT EXISTS command_intents (
@@ -57,7 +58,7 @@ describe("POST /api/conversation/steer", () => {
     "rejects unsupported intent before enqueue %j",
     async (options) => {
       const db = await makeCommandDb();
-      const response = await handleConversationSteerPost(
+      const response = await asLocalOperatorHandler(handleConversationSteerPost)(
         new Request("http://localhost/api/conversation/steer", {
           method: "POST",
           headers: { "content-type": "application/json" },
@@ -82,7 +83,7 @@ describe("POST /api/conversation/steer", () => {
   );
   it("gives native steer acceptance longer than the generic daemon IPC deadline", async () => {
     const calls: Array<{ kind: string; timeoutMs: number | undefined }> = [];
-    const res = await handleConversationSteerPost(
+    const res = await asLocalOperatorHandler(handleConversationSteerPost)(
       new Request("http://localhost/api/conversation/steer", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -114,7 +115,7 @@ describe("POST /api/conversation/steer", () => {
     const db = await makeCommandDb();
     const clock = [1_000, 1_000, 2_000];
 
-    const res = await handleConversationSteerPost(
+    const res = await asLocalOperatorHandler(handleConversationSteerPost)(
       new Request("http://localhost/api/conversation/steer", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -177,7 +178,7 @@ describe("POST /api/conversation/steer", () => {
     const db = await makeCommandDb();
     const clock = [1_000, 1_000, 2_000];
 
-    const res = await handleConversationSteerPost(
+    const res = await asLocalOperatorHandler(handleConversationSteerPost)(
       new Request("http://localhost/api/conversation/steer", {
         method: "POST",
         headers: { "content-type": "application/json" },
@@ -213,7 +214,7 @@ describe("POST /api/conversation/steer", () => {
     const db = await makeCommandDb();
     const clock = [1_000, 1_000, 2_000];
 
-    const res = await handleConversationSteerPost(
+    const res = await asLocalOperatorHandler(handleConversationSteerPost)(
       new Request("http://localhost/api/conversation/steer", {
         method: "POST",
         headers: { "content-type": "application/json" },

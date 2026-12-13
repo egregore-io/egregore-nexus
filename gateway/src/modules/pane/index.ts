@@ -40,6 +40,7 @@ export type {
 } from "./messageHistory";
 export { PubView } from "./PubView";
 export { AdminView } from "./AdminView";
+export { DevicesRemoteAccessSection } from "./DevicesRemoteAccessSection";
 export { SourcesView } from "./SourcesView";
 export {
   MembersContext,
@@ -77,6 +78,14 @@ export {
   useDisableSource,
   useRotateSource,
   useRemoveSource,
+  useDevicesOverview,
+  useRemoteAccess,
+  useIssueEnrollment,
+  useApproveEnrollment,
+  useRefuseEnrollment,
+  useUpdateDeviceGrants,
+  useRevokeDevice,
+  useUpdateRemoteAccess,
 } from "./liveData";
 export type { FeedRow, AdminRow, MemberItem, MemberCandidate, Fact } from "./liveData";
 export {

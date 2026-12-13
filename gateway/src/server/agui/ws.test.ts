@@ -84,6 +84,33 @@ async function loadWs(): Promise<WsModule> {
 }
 
 describe("AG-UI WebSocket server transport", () => {
+  it("reads status and opaque user values through the same authenticated bus receive path", async () => {
+    const { handleWs } = await loadWs();
+    const socket = new FakeSocket();
+    const observed = new Set<string>();
+    const control = handleWs(socket, new Request("http://localhost/api/agui/ws", {
+      headers: { authorization: "Bearer test" },
+    }), {
+      fetchHandler: async req => {
+        if (new URL(req.url).pathname !== "/api/v1/bus/receive") return new Response(null, { status: 404 });
+        expect(req.headers.get("authorization")).toBe("Bearer test");
+        const { channel } = await req.json();
+        observed.add(channel);
+        return Response.json({ cursor: 1, deliveries: [{ payload: "AP+A", key: "k", sequence: 1, channel }] });
+      },
+    });
+    try {
+      for (const channel of ["sys.agent.status", "colors"]) {
+        socket.emit("message", JSON.stringify({ t: "bus.subscribe", channel }));
+      }
+      await vi.waitFor(() => {
+        expect(observed.size).toBe(2);
+        const frames = socket.sent.map(line => JSON.parse(line)).filter(frame => frame.t === "bus.delivery");
+        expect(frames.length).toBe(2);
+        for (const frame of frames) expect(frame.delivery.payload).toBe("AP+A");
+      });
+    } finally { control.close(); }
+  });
   it("canonical_runtime unsubscribe uses the shared bounded ID grammar without disturbing readers", async () => {
     const {handleWs}=await loadWs();
     const close=vi.fn();
@@ -2013,7 +2040,27 @@ describe("AG-UI WebSocket server transport", () => {
     expect(unsubscribe).toHaveBeenCalled();
   });
 
-  it("tails ephemeral sys.fleet.status events from the daemon push lane without a session param", async () => {
+  it("reconciles a legacy fleet subscriber on the ordinary bus without a pseudo-session", async () => {
+    const { handleWs } = await loadWs();
+    const socket = new FakeSocket();
+    const status = { agentId: "a_one", sessionId: "s_one", name: "one", presence: "online" };
+    const payload = Buffer.from(JSON.stringify(status)).toString("base64");
+    const control = handleWs(socket, new Request("http://localhost/api/agui/ws"), {
+      fetchHandler: async req => {
+        expect(new URL(req.url).pathname).toBe("/api/v1/bus/receive");
+        expect(await req.json()).toMatchObject({ channel: "sys.agent.status", cursor: 0 });
+        return Response.json({ cursor: 3, deliveries: [{ payload, sequence: 3, acceptedAt: 42 }] });
+      },
+    });
+    try {
+      socket.emit("message", JSON.stringify({ t: "subscribe", topic: "sys.fleet.status", afterSeq: 0 }));
+      await vi.waitFor(() => expect(developerEvents(socket)).toMatchObject([
+        { seq: 3, lifecycle: "status", agent: "one", ts: 42, data: status },
+        { seq: 3, lifecycle: "resync" },
+      ]));
+    } finally { control.close(); }
+  });
+  it("tails ephemeral sys.fleet.status events from the compatibility adapter without a session param", async () => {
     const { handleWs } = await loadWs();
     const socket = new FakeSocket();
     const source = controlledTextStream();
@@ -5556,6 +5603,812 @@ describe("AG-UI ACP lane bridge integration", () => {
       source.close();
       control.close();
       await control.closed;
+      vi.useRealTimers();
+    }
+  });
+
+  it("publishes nativeQueue on queue.snapshot and forwards live queue.state and queue.send_now frames", async () => {
+    const { CommandQueueHub, handleWs } = await loadWs();
+    let onDaemonFrame: ((frame: Record<string, unknown>) => void) | undefined;
+    const observationConnector = () => ({
+      ready: Promise.resolve(),
+      subscribe: (_sub: unknown, handlers: { onFrame: (frame: Record<string, unknown>) => void }) => {
+        onDaemonFrame = handlers.onFrame;
+        return () => {
+          onDaemonFrame = undefined;
+        };
+      },
+      close() {},
+    });
+    let nativeQueue: Record<string, unknown> = {
+      sessionId: "s_agy",
+      owner: "owner-1",
+      revision: 1,
+      trayObservable: true,
+      trayCount: 3,
+      trayMessageCount: 3,
+      trayCapacity: 16,
+      autoSendNowThreshold: 10,
+      sendNowAvailable: true,
+      sending: false,
+      tray: [
+        { index: 0, preview: "one", truncated: false, sendNow: false, origin: "operator", messageCount: 1, commandId: "cmd_1" },
+        { index: 1, preview: "two", truncated: false, sendNow: false, origin: "operator", messageCount: 1, commandId: "cmd_2" },
+        { index: 2, preview: "three", truncated: false, sendNow: true, origin: "bus", messageCount: 1, messageIds: ["m_3"] },
+      ],
+      overflowCount: 0,
+      overflow: [],
+    };
+    let snapshotReads = 0;
+    const fetchHandler = async (request: Request) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/api/conversation/prompt" && url.searchParams.has("eventsAfter")) {
+        return Response.json({ events: [], nextSeq: 1, latestSeq: 1, gap: false });
+      }
+      if (url.pathname === "/api/conversation/prompt") {
+        snapshotReads += 1;
+        return Response.json({
+          target: "agy",
+          sessionId: "s_agy",
+          turnActive: true,
+          steerCapability: "none",
+          seq: 1,
+          revision: 1,
+          commands: [],
+          observation: { sessionId: "s_agy", state: "nativeOpen", owner: "owner-1", revision: 1, steerCapability: "none" },
+          nativeQueue,
+        });
+      }
+      return new Response("not found", { status: 404 });
+    };
+    const hub = new CommandQueueHub({
+      fetchHandler,
+      changeBus: null,
+      commandQueueEventPollMs: 50,
+      commandQueueObservationPollMs: 1000,
+      commandQueueObservationConnector: observationConnector,
+    });
+    const source = controlledTextStream();
+    const socket = new FakeSocket();
+    const control = handleWs(
+      socket,
+      new Request("http://localhost/api/agui/ws?session=agy&agentId=a_agy"),
+      {
+        observe: async () =>
+          boundSessionResponse(source.stream, {
+            name: "agy",
+            agentId: "a_agy",
+            sessionId: "s_agy",
+          }),
+        fetchHandler,
+        commandQueueHub: hub,
+      },
+    );
+    try {
+      await vi.waitFor(() => {
+        const frames = socket.sent.map((raw) => JSON.parse(raw));
+        expect(frames.some((f) => f.t === "queue.snapshot" && f.nativeQueue?.trayCount === 3)).toBe(true);
+      });
+      // Live daemon push of auto-Alt+M (or manual send_now) forwards queue.state + queue.send_now once.
+      nativeQueue = {
+        ...nativeQueue,
+        revision: 2,
+        sendNowAvailable: false,
+        sending: true,
+        lastSendNow: {
+          seq: 1,
+          trigger: "auto_threshold",
+          trayCount: 10,
+          messageCount: 10,
+          triggeredAt: 1700000000000,
+        },
+      };
+      onDaemonFrame?.({ t: "queue.state", sessionId: "s_agy", nativeQueue });
+      // Duplicate revision must be ignored and never emit a second queue.send_now.
+      onDaemonFrame?.({ t: "queue.state", sessionId: "s_agy", nativeQueue });
+
+      await vi.waitFor(() => {
+        const frames = socket.sent.map((raw) => JSON.parse(raw));
+        expect(frames).toContainEqual(
+          expect.objectContaining({
+            t: "queue.state",
+            sessionId: "s_agy",
+            revision: 2,
+            sending: true,
+            sendNowAvailable: false,
+          }),
+        );
+        expect(frames.filter((f) => f.t === "queue.send_now")).toEqual([
+          {
+            t: "queue.send_now",
+            sessionId: "s_agy",
+            owner: "owner-1",
+            event: {
+              seq: 1,
+              trigger: "auto_threshold",
+              trayCount: 10,
+              messageCount: 10,
+              triggeredAt: 1700000000000,
+            },
+          },
+        ]);
+      });
+
+      // Stale/different-owner queue.state must NOT be forwarded or emit queue.send_now,
+      // and must schedule an authoritative snapshot refresh to reconcile owner handoff.
+      const readsBeforeStale = snapshotReads;
+      onDaemonFrame?.({
+        t: "queue.state",
+        sessionId: "s_agy",
+        nativeQueue: {
+          ...nativeQueue,
+          owner: "owner-stale",
+          revision: 99,
+          lastSendNow: {
+            seq: 99,
+            trigger: "manual",
+            trayCount: 1,
+            messageCount: 1,
+            triggeredAt: 1700000000999,
+          },
+        },
+      });
+      await vi.waitFor(() => {
+        expect(snapshotReads).toBeGreaterThan(readsBeforeStale);
+      });
+      const framesAfterStale = socket.sent.map((raw) => JSON.parse(raw));
+      expect(framesAfterStale.some((f) => f.t === "queue.state" && f.owner === "owner-stale")).toBe(false);
+      expect(framesAfterStale.filter((f) => f.t === "queue.send_now")).toHaveLength(1);
+    } finally {
+      source.close();
+      control.close();
+      await control.closed;
+    }
+  });
+
+  it("backs off to 60s idle cadence when commands are terminal even with nativeQueued: true", async () => {
+    vi.useFakeTimers();
+    const { CommandQueueHub } = await loadWs();
+    let snapshotReads = 0;
+    let eventsQueue: Array<Record<string, unknown>> = [];
+    let latestSeq = 2;
+    let commands: Array<Record<string, unknown>> = [
+      { commandId: "cmd_done", state: "completed", nativeQueued: true, revision: 2, seq: 2 },
+    ];
+
+    const hub = new CommandQueueHub({
+      commandQueueEventPollMs: 250,
+      commandQueueObservationPollMs: 1_000,
+      commandQueueIdleObservationPollMs: 60_000,
+      commandQueueObservationConnector: null,
+      fetchHandler: async (request: Request) => {
+        if (new URL(request.url).searchParams.has("eventsAfter")) {
+          const events = eventsQueue;
+          eventsQueue = [];
+          return Response.json({ events, latestSeq, nextSeq: latestSeq, gap: false });
+        }
+        snapshotReads += 1;
+        return Response.json({
+          target: "osprey",
+          sessionId: "s_osprey",
+          turnActive: false,
+          steerCapability: "native_steer",
+          seq: latestSeq,
+          revision: latestSeq,
+          commands,
+          observation: {
+            sessionId: "s_osprey",
+            state: "verifiedIdle",
+            owner: "daemon",
+            revision: 1,
+            steerCapability: "native_steer",
+          },
+        });
+      },
+    });
+
+    const snapshots: Array<Record<string, unknown>> = [];
+    const transitions: Array<Record<string, unknown>> = [];
+    const off = hub.subscribe(
+      new Request("http://localhost/api/agui/ws?session=osprey&agentId=a_osprey"),
+      { name: "osprey", agentId: "a_osprey", expectedSessionId: "s_osprey" },
+      {
+        onSnapshot: (snapshot) => snapshots.push(snapshot as Record<string, unknown>),
+        onTransition: (event) => transitions.push(event as Record<string, unknown>),
+        onError: vi.fn(),
+      },
+    );
+
+    try {
+      // 1. Initial hydrate has a completed command with nativeQueued: true and !turnActive.
+      await vi.advanceTimersByTimeAsync(5);
+      expect(snapshotReads).toBe(1);
+      expect(snapshots).toHaveLength(1);
+
+      // Must NOT stay pinned at 1 Hz: 59s produces 0 extra snapshot reads, 60s fires 1.
+      await vi.advanceTimersByTimeAsync(59_000);
+      expect(snapshotReads).toBe(1);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(snapshotReads).toBe(2);
+
+      // 2. Non-terminal command queued -> transitions to completed with nativeQueued: true.
+      latestSeq = 3;
+      commands = [
+        { commandId: "cmd_done", state: "completed", nativeQueued: true, revision: 2, seq: 2 },
+        { commandId: "cmd_two", state: "queued", revision: 1, seq: 3 },
+      ];
+      eventsQueue = [{
+        seq: 3,
+        sessionId: "s_osprey",
+        commandId: "cmd_two",
+        state: "queued",
+        mode: "queue",
+        revision: 1,
+      }];
+      await vi.advanceTimersByTimeAsync(300);
+      expect(snapshotReads).toBe(3);
+      expect(snapshots).toHaveLength(2);
+
+      // While cmd_two is queued, active 1s cadence applies.
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(snapshotReads).toBe(5);
+
+      // Transition cmd_two to completed with nativeQueued: true; snapshot also reflects completed.
+      latestSeq = 4;
+      commands = [
+        { commandId: "cmd_done", state: "completed", nativeQueued: true, revision: 2, seq: 2 },
+        { commandId: "cmd_two", state: "completed", nativeQueued: true, revision: 2, seq: 4 },
+      ];
+      eventsQueue = [{
+        seq: 4,
+        sessionId: "s_osprey",
+        commandId: "cmd_two",
+        state: "completed",
+        nativeQueued: true,
+        mode: "queue",
+        revision: 2,
+      }];
+      await vi.advanceTimersByTimeAsync(300);
+      expect(transitions.at(-1)).toMatchObject({ commandId: "cmd_two", state: "completed", nativeQueued: true });
+      const settledReads = snapshotReads;
+
+      // Once completed (even with nativeQueued: true), cadence backs off to 60s (0 reads in 59s, 1 at 60s).
+      await vi.advanceTimersByTimeAsync(59_000);
+      expect(snapshotReads).toBe(settledReads);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(snapshotReads).toBe(settledReads + 1);
+    } finally {
+      off();
+      vi.useRealTimers();
+    }
+  });
+
+  it("suppresses duplicate unchanged queue.snapshot emissions on routine refreshes while emitting genuine changes and gap rehydrates", async () => {
+    vi.useFakeTimers();
+    const { CommandQueueHub } = await loadWs();
+    const changeBus = new GatewayChangeBus();
+    let snapshotReads = 0;
+    let gapNext = false;
+    let seq = 1;
+    let revision = 1;
+    let turnActive = false;
+    let obsState = "verifiedIdle";
+    let obsRevision = 1;
+    let commands: Array<Record<string, unknown>> = [];
+
+    const hub = new CommandQueueHub({
+      changeBus,
+      commandQueueEventPollMs: 250,
+      commandQueueObservationPollMs: 1_000,
+      commandQueueIdleObservationPollMs: 60_000,
+      commandQueueObservationConnector: null,
+      fetchHandler: async (request: Request) => {
+        if (new URL(request.url).searchParams.has("eventsAfter")) {
+          if (gapNext) {
+            gapNext = false;
+            return Response.json({ events: [], nextSeq: seq, latestSeq: seq, gap: true });
+          }
+          return Response.json({ events: [], nextSeq: seq, latestSeq: seq, gap: false });
+        }
+        snapshotReads += 1;
+        return Response.json({
+          target: "osprey",
+          sessionId: "s_osprey",
+          turnActive,
+          steerCapability: "native_steer",
+          seq,
+          revision,
+          commands,
+          observation: {
+            sessionId: "s_osprey",
+            state: obsState,
+            owner: "daemon",
+            revision: obsRevision,
+            steerCapability: "native_steer",
+          },
+        });
+      },
+    });
+
+    const snapshots: Array<Record<string, unknown>> = [];
+    const off = hub.subscribe(
+      new Request("http://localhost/api/agui/ws?session=osprey&agentId=a_osprey"),
+      { name: "osprey", agentId: "a_osprey", expectedSessionId: "s_osprey" },
+      {
+        onSnapshot: (snapshot) => snapshots.push(snapshot as Record<string, unknown>),
+        onTransition: vi.fn(),
+        onError: vi.fn(),
+      },
+    );
+
+    try {
+      // 1. Initial hydrate always emits once.
+      await vi.advanceTimersByTimeAsync(5);
+      expect(snapshotReads).toBe(1);
+      expect(snapshots).toHaveLength(1);
+
+      // 2. Repeated refreshes returning identical snapshot must NOT emit duplicate onSnapshot frames.
+      changeBus.publish("agent-runtimes:a_osprey");
+      await vi.advanceTimersByTimeAsync(5);
+      expect(snapshotReads).toBe(2);
+      expect(snapshots).toHaveLength(1);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(snapshotReads).toBe(3);
+      expect(snapshots).toHaveLength(1);
+
+      // 3. Command added immediately emits.
+      seq = 2;
+      revision = 2;
+      commands = [{ commandId: "cmd_1", text: "hello", state: "queued", revision: 1, seq: 2 }];
+      changeBus.publish("agent-runtimes:a_osprey");
+      await vi.advanceTimersByTimeAsync(5);
+      expect(snapshotReads).toBe(4);
+      expect(snapshots).toHaveLength(2);
+      expect(snapshots.at(-1)?.commands).toHaveLength(1);
+
+      // 4. Command status changed immediately emits.
+      seq = 3;
+      revision = 3;
+      commands = [{ commandId: "cmd_1", text: "hello", state: "started", revision: 2, seq: 2 }];
+      changeBus.publish("agent-runtimes:a_osprey");
+      await vi.advanceTimersByTimeAsync(5);
+      expect(snapshotReads).toBe(5);
+      expect(snapshots).toHaveLength(3);
+      expect(snapshots.at(-1)?.commands).toMatchObject([{ commandId: "cmd_1", state: "started" }]);
+
+      // 5. Observation changed immediately emits.
+      turnActive = true;
+      obsState = "nativeOpen";
+      obsRevision = 2;
+      changeBus.publish("agent-runtimes:a_osprey");
+      await vi.advanceTimersByTimeAsync(5);
+      expect(snapshotReads).toBe(6);
+      expect(snapshots).toHaveLength(4);
+      expect(snapshots.at(-1)?.observation).toMatchObject({ state: "nativeOpen", revision: 2 });
+
+      // 6. Unchanged active 1s poll reads again but suppresses duplicate emit.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(snapshotReads).toBe(7);
+      expect(snapshots).toHaveLength(4);
+
+      // 7. Gap re-hydration ALWAYS emits even when snapshot content is identical.
+      gapNext = true;
+      await vi.advanceTimersByTimeAsync(250);
+      expect(snapshotReads).toBe(8);
+      expect(snapshots).toHaveLength(5);
+
+      // 8. Subsequent unchanged routine refresh is suppressed again.
+      changeBus.publish("agent-runtimes:a_osprey");
+      await vi.advanceTimersByTimeAsync(5);
+      expect(snapshotReads).toBe(9);
+      expect(snapshots).toHaveLength(5);
+    } finally {
+      off();
+      vi.useRealTimers();
+    }
+  });
+
+  it("CommandQueueHub emits fatal:true on 401 invalid bearer token during events poll, stops dead polling, and reconnect with rotated bearer resyncs queue", async () => {
+    vi.useFakeTimers();
+    const { CommandQueueHub } = await loadWs();
+    let validBearer = "Bearer bt_old";
+    let eventPollCountOld = 0;
+    let commands: Array<Record<string, unknown>> = [
+      { commandId: "cmd_1", text: "hello", state: "queued", revision: 1, seq: 1 },
+    ];
+    let seq = 1;
+
+    const hub = new CommandQueueHub({
+      commandQueueEventPollMs: 100,
+      commandQueueObservationPollMs: 60_000,
+      commandQueueIdleObservationPollMs: 0,
+      commandQueueObservationConnector: null,
+      fetchHandler: async (request: Request) => {
+        const url = new URL(request.url);
+        const auth = request.headers.get("authorization");
+        if (auth !== validBearer) {
+          if (url.searchParams.has("eventsAfter") && auth === "Bearer bt_old") {
+            eventPollCountOld += 1;
+          }
+          return new Response(JSON.stringify({ error: "invalid bearer token" }), {
+            status: 401,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.searchParams.has("eventsAfter")) {
+          return new Response(
+            JSON.stringify({ events: [], nextSeq: seq, latestSeq: seq, gap: false }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            sessionId: "s_triage",
+            seq,
+            revision: seq,
+            commands,
+            turnActive: false,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const oldSnapshots: Array<Record<string, unknown>> = [];
+    const oldErrors: Array<{ error: string; details: Record<string, unknown> }> = [];
+    const oldReq = new Request("http://127.0.0.1/api/agui/ws?session=triage", {
+      headers: { authorization: "Bearer bt_old" },
+    });
+    const offOld = hub.subscribe(
+      oldReq,
+      { name: "triage", agentId: "a_triage", expectedSessionId: "s_triage" },
+      {
+        onSnapshot: (snap: Record<string, unknown>) => oldSnapshots.push(snap),
+        onTransition: () => {},
+        onError: (error: string, details: Record<string, unknown>) =>
+          oldErrors.push({ error, details }),
+        onRestored: () => {},
+      },
+    );
+
+    try {
+      await vi.advanceTimersByTimeAsync(10);
+      expect(oldSnapshots).toHaveLength(1);
+      expect(oldSnapshots[0]?.commands).toHaveLength(1);
+      expect(oldErrors).toHaveLength(0);
+
+      // Routine 15-minute token rotation revokes bt_old and activates bt_new; cmd_1 settles.
+      validBearer = "Bearer bt_new";
+      seq = 2;
+      commands = [];
+
+      await vi.advanceTimersByTimeAsync(120);
+      expect(oldErrors).toEqual([
+        {
+          error: "invalid bearer token",
+          details: { phase: "events", fatal: true },
+        },
+      ]);
+      const pollsAfterFatal = eventPollCountOld;
+      expect(pollsAfterFatal).toBe(1);
+
+      // Dead auth group must NOT keep spinning 401 polls every 100ms.
+      await vi.advanceTimersByTimeAsync(500);
+      expect(eventPollCountOld).toBe(pollsAfterFatal);
+
+      // Client tears down stale socket and reconnects with rotated bearer bt_new.
+      offOld();
+      const newSnapshots: Array<Record<string, unknown>> = [];
+      const newErrors: Array<{ error: string; details: Record<string, unknown> }> = [];
+      const newReq = new Request("http://127.0.0.1/api/agui/ws?session=triage", {
+        headers: { authorization: "Bearer bt_new" },
+      });
+      const offNew = hub.subscribe(
+        newReq,
+        { name: "triage", agentId: "a_triage", expectedSessionId: "s_triage" },
+        {
+          onSnapshot: (snap: Record<string, unknown>) => newSnapshots.push(snap),
+          onTransition: () => {},
+          onError: (error: string, details: Record<string, unknown>) =>
+            newErrors.push({ error, details }),
+          onRestored: () => {},
+        },
+      );
+      try {
+        await vi.advanceTimersByTimeAsync(150);
+        expect(newErrors).toHaveLength(0);
+        expect(newSnapshots).toHaveLength(1);
+        expect(newSnapshots[0]?.commands).toEqual([]);
+        expect(newSnapshots[0]?.seq).toBe(2);
+      } finally {
+        offNew();
+      }
+    } finally {
+      offOld();
+      vi.useRealTimers();
+    }
+  });
+
+  it("CommandQueueHub treats 401 snapshot refresh as fatal:true while keeping transient 503 recoverable", async () => {
+    vi.useFakeTimers();
+    const { CommandQueueHub } = await loadWs();
+    let mode: "ok" | "503-events" | "401-refresh" = "ok";
+
+    const hub = new CommandQueueHub({
+      commandQueueEventPollMs: 100,
+      commandQueueObservationPollMs: 60_000,
+      commandQueueIdleObservationPollMs: 0,
+      commandQueueObservationConnector: null,
+      fetchHandler: async (request: Request) => {
+        const url = new URL(request.url);
+        if (url.searchParams.has("eventsAfter")) {
+          if (mode === "503-events") {
+            return new Response(JSON.stringify({ error: "temporary upstream unavailable" }), {
+              status: 503,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return new Response(
+            JSON.stringify({ events: [], nextSeq: 1, latestSeq: 1, gap: false }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (mode === "401-refresh") {
+          return new Response(JSON.stringify({ error: "invalid bearer token" }), {
+            status: 401,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({ sessionId: "s_triage", seq: 1, revision: 1, commands: [], turnActive: false }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const errors: Array<{ error: string; details: Record<string, unknown> }> = [];
+    const restored: number[] = [];
+    const req = new Request("http://127.0.0.1/api/agui/ws?session=triage", {
+      headers: { authorization: "Bearer bt_1" },
+    });
+    const off = hub.subscribe(
+      req,
+      { name: "triage", agentId: "a_triage", expectedSessionId: "s_triage" },
+      {
+        onSnapshot: () => {},
+        onTransition: () => {},
+        onError: (error: string, details: Record<string, unknown>) => errors.push({ error, details }),
+        onRestored: (seq: number) => restored.push(seq),
+      },
+    );
+
+    try {
+      await vi.advanceTimersByTimeAsync(10);
+      expect(errors).toHaveLength(0);
+
+      // Transient 503 remains fatal:false and recovers via onRestored.
+      mode = "503-events";
+      await vi.advanceTimersByTimeAsync(110);
+      expect(errors.at(-1)).toEqual({
+        error: "temporary upstream unavailable",
+        details: { phase: "events", fatal: false },
+      });
+      mode = "ok";
+      await vi.advanceTimersByTimeAsync(110);
+      expect(restored).toEqual([1]);
+
+      // 401 during snapshot refresh is fatal:true (forces reconnect/re-auth).
+      mode = "401-refresh";
+      hub.requestRefresh?.({ name: "triage", agentId: "a_triage", expectedSessionId: "s_triage" });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(errors.at(-1)).toEqual({
+        error: "invalid bearer token",
+        details: { phase: "refresh", fatal: true },
+      });
+    } finally {
+      off();
+      vi.useRealTimers();
+    }
+  });
+
+  it("CommandQueueHub fails only the denied target on 403 snapshot refresh while sibling target keeps receiving snapshots", async () => {
+    vi.useFakeTimers();
+    const { CommandQueueHub } = await loadWs();
+    let seqA = 1;
+    let seqB = 1;
+    let denyTargetA = false;
+    let emitEventForB = false;
+
+    const hub = new CommandQueueHub({
+      commandQueueEventPollMs: 100,
+      commandQueueObservationPollMs: 60_000,
+      commandQueueIdleObservationPollMs: 0,
+      commandQueueObservationConnector: null,
+      fetchHandler: async (request: Request) => {
+        const url = new URL(request.url);
+        if (url.searchParams.has("eventsAfter")) {
+          if (emitEventForB) {
+            emitEventForB = false;
+            seqB = 2;
+            return Response.json({
+              events: [{
+                seq: 2,
+                sessionId: "s_b",
+                commandId: "cmd_b2",
+                state: "queued",
+                mode: "queue",
+                revision: 2,
+              }],
+              nextSeq: 2,
+              latestSeq: 2,
+              gap: false,
+            });
+          }
+          return Response.json({ events: [], nextSeq: seqB, latestSeq: seqB, gap: false });
+        }
+        const name = url.searchParams.get("name");
+        if (name === "a") {
+          if (denyTargetA) {
+            return Response.json({ error: "agent resource is not granted" }, { status: 403 });
+          }
+          return Response.json({
+            target: "a",
+            sessionId: "s_a",
+            seq: seqA,
+            revision: seqA,
+            commands: [],
+            turnActive: false,
+          });
+        }
+        return Response.json({
+          target: "b",
+          sessionId: "s_b",
+          seq: seqB,
+          revision: seqB,
+          commands: seqB === 2 ? [{ commandId: "cmd_b2", state: "queued", revision: 2, seq: 2 }] : [],
+          turnActive: false,
+        });
+      },
+    });
+
+    const snapshotsA: Array<Record<string, unknown>> = [];
+    const errorsA: Array<{ error: string; details: Record<string, unknown> }> = [];
+    const snapshotsB: Array<Record<string, unknown>> = [];
+    const transitionsB: unknown[] = [];
+    const errorsB: Array<{ error: string; details: Record<string, unknown> }> = [];
+    const sharedHeaders = { authorization: "Bearer bt_shared" };
+
+    const offA = hub.subscribe(
+      new Request("http://127.0.0.1/api/agui/ws?session=a", { headers: sharedHeaders }),
+      { name: "a", agentId: "a_a", expectedSessionId: "s_a" },
+      {
+        onSnapshot: (snap: Record<string, unknown>) => snapshotsA.push(snap),
+        onTransition: () => {},
+        onError: (error: string, details: Record<string, unknown>) => errorsA.push({ error, details }),
+        onRestored: () => {},
+      },
+    );
+    const offB = hub.subscribe(
+      new Request("http://127.0.0.1/api/agui/ws?session=b", { headers: sharedHeaders }),
+      { name: "b", agentId: "a_b", expectedSessionId: "s_b" },
+      {
+        onSnapshot: (snap: Record<string, unknown>) => snapshotsB.push(snap),
+        onTransition: (ev: unknown) => transitionsB.push(ev),
+        onError: (error: string, details: Record<string, unknown>) => errorsB.push({ error, details }),
+        onRestored: () => {},
+      },
+    );
+
+    try {
+      await vi.advanceTimersByTimeAsync(10);
+      expect(snapshotsA).toHaveLength(1);
+      expect(snapshotsB).toHaveLength(1);
+      expect(errorsA).toHaveLength(0);
+      expect(errorsB).toHaveLength(0);
+
+      // 403 on target A's snapshot refresh fails ONLY target A with fatal:true.
+      denyTargetA = true;
+      hub.requestRefresh?.({ name: "a", agentId: "a_a", expectedSessionId: "s_a" });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(errorsA).toEqual([
+        { error: "agent resource is not granted", details: { phase: "refresh", fatal: true } },
+      ]);
+      expect(errorsB).toHaveLength(0);
+
+      // Sibling target B in the same auth group stays ready and keeps receiving transitions + snapshots.
+      emitEventForB = true;
+      await vi.advanceTimersByTimeAsync(120);
+      expect(errorsB).toHaveLength(0);
+      expect(transitionsB).toHaveLength(1);
+      expect(snapshotsB.length).toBeGreaterThanOrEqual(2);
+      expect(snapshotsB.at(-1)?.seq).toBe(2);
+    } finally {
+      offA();
+      offB();
+      vi.useRealTimers();
+    }
+  });
+
+  it("CommandQueueHub fails the whole auth group with fatal:true on 403 events poll and stops dead polling", async () => {
+    vi.useFakeTimers();
+    const { CommandQueueHub } = await loadWs();
+    let denyEvents = false;
+    let eventPollsDenied = 0;
+
+    const hub = new CommandQueueHub({
+      commandQueueEventPollMs: 100,
+      commandQueueObservationPollMs: 60_000,
+      commandQueueIdleObservationPollMs: 0,
+      commandQueueObservationConnector: null,
+      fetchHandler: async (request: Request) => {
+        const url = new URL(request.url);
+        if (url.searchParams.has("eventsAfter")) {
+          if (denyEvents) {
+            eventPollsDenied += 1;
+            return Response.json({ error: "device session revoked" }, { status: 403 });
+          }
+          return Response.json({ events: [], nextSeq: 1, latestSeq: 1, gap: false });
+        }
+        const name = url.searchParams.get("name");
+        return Response.json({
+          target: name,
+          sessionId: `s_${name}`,
+          seq: 1,
+          revision: 1,
+          commands: [],
+          turnActive: false,
+        });
+      },
+    });
+
+    const errorsA: Array<{ error: string; details: Record<string, unknown> }> = [];
+    const errorsB: Array<{ error: string; details: Record<string, unknown> }> = [];
+    const sharedHeaders = { authorization: "Bearer bt_group_403" };
+
+    const offA = hub.subscribe(
+      new Request("http://127.0.0.1/api/agui/ws?session=a", { headers: sharedHeaders }),
+      { name: "a", agentId: "a_a", expectedSessionId: "s_a" },
+      {
+        onSnapshot: () => {},
+        onTransition: () => {},
+        onError: (error: string, details: Record<string, unknown>) => errorsA.push({ error, details }),
+        onRestored: () => {},
+      },
+    );
+    const offB = hub.subscribe(
+      new Request("http://127.0.0.1/api/agui/ws?session=b", { headers: sharedHeaders }),
+      { name: "b", agentId: "a_b", expectedSessionId: "s_b" },
+      {
+        onSnapshot: () => {},
+        onTransition: () => {},
+        onError: (error: string, details: Record<string, unknown>) => errorsB.push({ error, details }),
+        onRestored: () => {},
+      },
+    );
+
+    try {
+      await vi.advanceTimersByTimeAsync(10);
+      expect(errorsA).toHaveLength(0);
+      expect(errorsB).toHaveLength(0);
+
+      // 403 on events poll fails BOTH subscribers in the auth group with fatal:true.
+      denyEvents = true;
+      await vi.advanceTimersByTimeAsync(120);
+      expect(errorsA).toEqual([
+        { error: "device session revoked", details: { phase: "events", fatal: true } },
+      ]);
+      expect(errorsB).toEqual([
+        { error: "device session revoked", details: { phase: "events", fatal: true } },
+      ]);
+      expect(eventPollsDenied).toBe(1);
+
+      // Dead group must NOT keep polling after 403 fatal failure.
+      await vi.advanceTimersByTimeAsync(500);
+      expect(eventPollsDenied).toBe(1);
+    } finally {
+      offA();
+      offB();
       vi.useRealTimers();
     }
   });

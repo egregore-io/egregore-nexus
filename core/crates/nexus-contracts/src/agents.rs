@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-use crate::enums::{AgentAccessRole, AutoReplyMode, Presence};
+use crate::enums::{AgentAccessRole, ApprovalMode, AutoReplyMode, Presence};
 use crate::harness::HarnessId;
 use crate::ids::{AgentId, CredentialId, SessionId};
 use crate::model_report::RuntimeModelReport;
@@ -65,6 +65,9 @@ pub struct AgentSummary {
     /// Effective auto-reply policy (`off` | `humans` | `all`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_reply: Option<AutoReplyMode>,
+    /// Stored default approval mode (`T-1234`); `None` means each harness's historical default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_mode: Option<ApprovalMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_runtime: Option<AgentRuntimeSummary>,
 }
@@ -278,6 +281,8 @@ pub enum RuntimeSubagentKind {
     CodexThread,
     CodexExec,
     AgySubagent,
+    #[serde(rename = "opencode_subagent")]
+    OpenCodeSubagent,
 }
 
 /// Live subagent or spawned worker currently attached to a runtime.

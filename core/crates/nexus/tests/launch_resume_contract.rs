@@ -305,3 +305,49 @@ fn claude_native_tail_rejects_headless_launch() {
 fn hid(s: &str) -> nexus_contracts::HarnessId {
     nexus_contracts::HarnessId::new(s).expect("valid harness id literal")
 }
+
+#[test]
+fn t66_fresh_flag_selects_the_fresh_name_policy_only_for_a_plain_new_name() {
+    use nexus::cli::commands::lifecycle::fresh_launch_policy;
+    use nexus_contracts::SpawnIdentityPolicy::{
+        ExplicitAgentId, ExplicitName, FreshName, Implicit,
+    };
+
+    // Without --fresh the derived policy is untouched.
+    for policy in [Implicit, ExplicitName, ExplicitAgentId] {
+        assert_eq!(fresh_launch_policy(false, policy, true), Ok(policy));
+    }
+    assert_eq!(
+        fresh_launch_policy(true, ExplicitName, false),
+        Ok(FreshName)
+    );
+    assert!(fresh_launch_policy(true, ExplicitName, true)
+        .unwrap_err()
+        .contains("resuming"));
+    assert!(fresh_launch_policy(true, ExplicitAgentId, false)
+        .unwrap_err()
+        .contains("agent id"));
+    assert!(fresh_launch_policy(true, Implicit, false)
+        .unwrap_err()
+        .contains("--name"));
+}
+
+#[test]
+fn t66_fresh_flag_parses_with_a_name_and_is_a_usage_error_without_one() {
+    let cli = Cli::try_parse_from(["nexus", "launch", "--name", "chloe", "--fresh", "codex"])
+        .expect("parse fresh launch");
+    let Command::Launch(args) = cli.command else {
+        panic!("expected launch command");
+    };
+    assert!(args.fresh);
+    assert_eq!(args.name.as_deref(), Some("chloe"));
+
+    let cli = Cli::try_parse_from(["nexus", "launch", "--name", "chloe", "codex"])
+        .expect("parse ordinary launch");
+    let Command::Launch(args) = cli.command else {
+        panic!("expected launch command");
+    };
+    assert!(!args.fresh, "fresh-only is opt-in");
+
+    assert!(Cli::try_parse_from(["nexus", "launch", "--fresh", "codex"]).is_err());
+}

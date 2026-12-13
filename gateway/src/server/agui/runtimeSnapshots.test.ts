@@ -162,6 +162,14 @@ describe("canonical runtime snapshot source", () => {
           model: "gpt-5.4",
           live: true,
         },
+        {
+          id: "opencode-subagent-ses_child_1",
+          who: "opencode subagent",
+          kind: "opencode_subagent",
+          task: "search workspace",
+          startedAt: 1795947817000,
+          live: true,
+        },
       ],
     };
     const stoppedRow = {

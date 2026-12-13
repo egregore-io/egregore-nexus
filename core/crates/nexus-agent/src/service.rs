@@ -131,6 +131,14 @@ pub struct SessionPublicationFence {
     binding: Option<Arc<SessionBinding>>,
 }
 
+/// Exclusive turn-lock guard proving a live ACP session was positively verified idle on its
+/// exact current binding and preventing any new turn from entering until destructive teardown
+/// completes.
+pub struct AcpIdleTeardownGuard {
+    _turn_guard: Box<dyn std::any::Any + Send + Sync>,
+    _binding: Arc<SessionBinding>,
+}
+
 /// Controls whether a failed ACP `session/resume` / `session/load` may fall back
 /// to `session/new` on the same connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +150,14 @@ pub enum AcpResumeFallback {
     /// `adapter.resume(key)` error instead of silently opening a fresh session and
     /// overwriting stored conversation history.
     RefuseFreshSession,
+}
+
+/// Native-open failure evidence from the exact unpublished adapter owned by this service.
+/// Absence is certified only after cleanup completed and that adapter reports no living owner.
+#[derive(Debug)]
+pub struct AcpOpenFailure {
+    pub error: ContractError,
+    pub native_owner_absent: bool,
 }
 
 /// Owned ACP adapter opened outside the lifecycle gate and not yet published in `Agent::sessions`.
@@ -636,7 +652,7 @@ impl Agent {
         fallback: AcpResumeFallback,
         mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
     ) -> Result<UnpublishedAcpSession, ContractError> {
-        self.open_unpublished_raw(
+        Box::pin(self.open_unpublished_raw(
             session,
             name,
             project,
@@ -649,9 +665,48 @@ impl Agent {
             fallback,
             None,
             mcp_hub,
-        )
+            Vec::new(),
+            None,
+        ))
         .await
-        .map_err(|(_, e)| e)
+        .map_err(|(_, e, _)| e)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_unpublished_session_with_resume_policy_and_workspace_dirs(
+        &self,
+        session: SessionId,
+        name: &str,
+        project: &str,
+        prepared: PreparedAdapterFactory,
+        cwd: Option<String>,
+        env: Vec<(String, String)>,
+        resume_key: Option<&str>,
+        sink: Option<Arc<dyn ModelObservationSink>>,
+        resume_model: Option<crate::adapter::ResumeConfiguredModel>,
+        fallback: AcpResumeFallback,
+        mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
+        extra_workspace_dirs: Vec<String>,
+        initial_session_mode: Option<String>,
+    ) -> Result<UnpublishedAcpSession, ContractError> {
+        Box::pin(self.open_unpublished_raw(
+            session,
+            name,
+            project,
+            prepared,
+            cwd,
+            env,
+            resume_key,
+            PendingObservation(sink),
+            resume_model,
+            fallback,
+            None,
+            mcp_hub,
+            extra_workspace_dirs,
+            initial_session_mode,
+        ))
+        .await
+        .map_err(|(_, e, _)| e)
     }
 
     /// Cancellation-aware Phase 2 open. The exact instantiated adapter remains owned while
@@ -711,7 +766,7 @@ impl Agent {
         attempt: CancellationToken,
         mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
     ) -> Result<UnpublishedAcpSession, ContractError> {
-        self.open_unpublished_raw(
+        Box::pin(self.open_unpublished_raw(
             session,
             name,
             project,
@@ -724,9 +779,93 @@ impl Agent {
             fallback,
             Some((shutdown, attempt)),
             mcp_hub,
-        )
+            Vec::new(),
+            None,
+        ))
         .await
-        .map_err(|(_, e)| e)
+        .map_err(|(_, e, _)| e)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_unpublished_session_with_resume_policy_cancellable_and_workspace_dirs(
+        &self,
+        session: SessionId,
+        name: &str,
+        project: &str,
+        prepared: PreparedAdapterFactory,
+        cwd: Option<String>,
+        env: Vec<(String, String)>,
+        resume_key: Option<&str>,
+        sink: Option<Arc<dyn ModelObservationSink>>,
+        resume_model: Option<crate::adapter::ResumeConfiguredModel>,
+        fallback: AcpResumeFallback,
+        shutdown: CancellationToken,
+        attempt: CancellationToken,
+        mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
+        extra_workspace_dirs: Vec<String>,
+        initial_session_mode: Option<String>,
+    ) -> Result<UnpublishedAcpSession, ContractError> {
+        Box::pin(self.open_unpublished_raw(
+            session,
+            name,
+            project,
+            prepared,
+            cwd,
+            env,
+            resume_key,
+            PendingObservation(sink),
+            resume_model,
+            fallback,
+            Some((shutdown, attempt)),
+            mcp_hub,
+            extra_workspace_dirs,
+            initial_session_mode,
+        ))
+        .await
+        .map_err(|(_, e, _)| e)
+    }
+
+    /// Recovery composition entry point returning typed cleanup evidence, without publishing a
+    /// binding or changing the ordinary explicit-resume failure contract.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_unpublished_session_with_cleanup_evidence(
+        &self,
+        session: SessionId,
+        name: &str,
+        project: &str,
+        prepared: PreparedAdapterFactory,
+        cwd: Option<String>,
+        env: Vec<(String, String)>,
+        resume_key: Option<&str>,
+        sink: Option<Arc<dyn ModelObservationSink>>,
+        resume_model: Option<crate::adapter::ResumeConfiguredModel>,
+        fallback: AcpResumeFallback,
+        cancellation: Option<(CancellationToken, CancellationToken)>,
+        mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
+        extra_workspace_dirs: Vec<String>,
+        initial_session_mode: Option<String>,
+    ) -> Result<UnpublishedAcpSession, AcpOpenFailure> {
+        Box::pin(self.open_unpublished_raw(
+            session,
+            name,
+            project,
+            prepared,
+            cwd,
+            env,
+            resume_key,
+            PendingObservation(sink),
+            resume_model,
+            fallback,
+            cancellation,
+            mcp_hub,
+            extra_workspace_dirs,
+            initial_session_mode,
+        ))
+        .await
+        .map_err(|(_, error, native_owner_absent)| AcpOpenFailure {
+            error,
+            native_owner_absent,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -744,14 +883,52 @@ impl Agent {
         fallback: AcpResumeFallback,
         cancellation: Option<(CancellationToken, CancellationToken)>,
         mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
-    ) -> Result<UnpublishedAcpSession, (Option<Arc<dyn Adapter>>, ContractError)> {
+        extra_workspace_dirs: Vec<String>,
+        initial_session_mode: Option<String>,
+    ) -> Result<UnpublishedAcpSession, (Option<Arc<dyn Adapter>>, ContractError, bool)> {
         let restoring_model = resume_model.is_some();
         let host = self
             .capture_acp_host(&session)
             .await
-            .map_err(|e| (None, e))?;
+            .map_err(|e| (None, e, false))?;
         let resolved_memory = self.resolve_agent_memory(&env, None);
-        let env = Self::merge_resolved_memory_env(&resolved_memory, env);
+        let mut env = Self::merge_resolved_memory_env(&resolved_memory, env);
+        ensure_session_id_env(&mut env, &session);
+        let launch_config = if let Some(nexus_home) = env_value(&env, "NEXUS_HOME") {
+            let loaded = nexus_common::load_launch_config_snapshot(
+                std::path::Path::new(&nexus_home),
+                &session,
+            )
+            .map_err(|e| {
+                (
+                    None,
+                    ContractError {
+                        code: nexus_contracts::codes::INVALID_PARAMS,
+                        message: format!("load launch config snapshot for {session}: {e}"),
+                    },
+                    false,
+                )
+            })?;
+            if let Some(cfg) = loaded.as_ref() {
+                let suppressed: &[String] = mcp_hub
+                    .as_ref()
+                    .map(|h| h.suppressed_servers.as_slice())
+                    .unwrap_or(&[]);
+                cfg.validate(suppressed).map_err(|msg| {
+                    (
+                        None,
+                        ContractError {
+                            code: nexus_contracts::codes::INVALID_PARAMS,
+                            message: msg,
+                        },
+                        false,
+                    )
+                })?;
+            }
+            loaded
+        } else {
+            None
+        };
         let ctx = LaunchCtx {
             cwd,
             resume_configured_model: resume_model,
@@ -765,12 +942,15 @@ impl Agent {
             memory_limits: resolved_memory.scope_limits(),
             env_remove: resolved_memory.unset_env,
             mcp_hub,
+            extra_workspace_dirs,
+            initial_session_mode,
+            launch_config,
             ..Default::default()
         };
         let adapter = match &pending.0 {
             Some(sink) => prepared
                 .instantiate_observed(ctx, sink.clone())
-                .map_err(|e| (None, to_contract(e)))?,
+                .map_err(|e| (None, to_contract(e), false))?,
             None => prepared.instantiate(ctx),
         };
         // The open future's scope ends before cleanup starts. Retain the exact adapter here:
@@ -845,12 +1025,14 @@ impl Agent {
                                 code: nexus_contracts::codes::INTERNAL_ERROR,
                                 message: "unpublished ACP cancellation cleanup timed out".into(),
                             },
+                            false,
                         ));
                     }
                 } else {
                     adapter.kill().await;
                 }
-                return Err((Some(adapter), error));
+                let native_owner_absent = !adapter.is_alive();
+                return Err((Some(adapter), error, native_owner_absent));
             }
         };
         let process_ids = adapter.runtime_process_ids();
@@ -977,11 +1159,13 @@ impl Agent {
                 AcpResumeFallback::AllowFreshSession,
                 None,
                 None,
+                Vec::new(),
+                None,
             )
             .await
         {
             Ok(u) => Ok(self.publish_session(u).await),
-            Err((Some(adapter), err)) => {
+            Err((Some(adapter), err, _)) => {
                 self.bind_session(session.clone(), name, project, adapter, true);
                 self.events
                     .emit(WsEvent::AgentStatus {
@@ -992,7 +1176,7 @@ impl Agent {
                     .await;
                 Err(err)
             }
-            Err((None, err)) => Err(err),
+            Err((None, err, _)) => Err(err),
         }
     }
 
@@ -1009,6 +1193,17 @@ impl Agent {
             .iter()
             .map(|(id, entry)| (id.clone(), entry.ready() && entry.adapter.is_alive()))
             .collect()
+    }
+
+    /// Native process liveness of the exact retained adapter, independent of usable readiness.
+    /// An errored or awaiting-setup session can still own a living process; lifecycle recovery
+    /// must not mistake that projection state for permission to replace the native owner.
+    pub fn native_owner_alive(&self, session: &SessionId) -> Option<bool> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(session)
+            .and_then(|entry| entry.adapter.native_owner_alive())
     }
 
     /// True only if the session has a USABLE (non-errored) adapter — i.e. a turn can actually be
@@ -1039,6 +1234,78 @@ impl Agent {
             removed.adapter.kill().await;
         }
         true
+    }
+
+    /// Acquire exclusive turn serialization for a live ACP session and positively verify that its
+    /// exact current binding is `VerifiedIdle` (refusing `NativeOpen`, `Unknown`, `Unavailable`,
+    /// busy turns, dead adapters, or replaced bindings).
+    pub fn try_acquire_idle_teardown_guard(
+        &self,
+        session: &SessionId,
+    ) -> Result<AcpIdleTeardownGuard, String> {
+        let (adapter, captured_binding) = {
+            let sessions = self.sessions.lock().unwrap();
+            let Some(entry) = sessions.get(session) else {
+                return Err(format!("live ACP session {} is not registered", session.0));
+            };
+            if !entry.ready() {
+                return Err(format!(
+                    "live ACP session {} is not ready for mode switch",
+                    session.0
+                ));
+            }
+            (entry.adapter.clone(), entry.binding.clone())
+        };
+        let Some(turn_guard) = adapter.try_lock_turn_for_teardown() else {
+            return Err(
+                "an active turn or operator prompt holds turn serialization; wait until the agent is idle"
+                    .into(),
+            );
+        };
+        // Re-validate exact binding identity, liveness, active turns, and positive VerifiedIdle
+        // observation while holding the exclusive turn guard.
+        {
+            let sessions = self.sessions.lock().unwrap();
+            let Some(entry) = sessions.get(session) else {
+                return Err(
+                    "live ACP session binding disappeared before teardown admission".into(),
+                );
+            };
+            if !Arc::ptr_eq(&entry.binding, &captured_binding) || !entry.ready() {
+                return Err("live ACP session binding changed before teardown admission".into());
+            }
+        }
+        if self.active_turns.sessions().contains(session) {
+            return Err(
+                "an active turn or operator prompt is in flight; wait until the agent is idle"
+                    .into(),
+            );
+        }
+        if !adapter.is_alive() {
+            return Err("live ACP adapter is no longer alive".into());
+        }
+        match adapter.observe_turn().state {
+            nexus_contracts::TurnState::VerifiedIdle => {}
+            nexus_contracts::TurnState::Unknown if adapter.is_idle_for_teardown() => {}
+            nexus_contracts::TurnState::NativeOpen => {
+                return Err(
+                    "an active native turn is in flight; wait until the agent is idle".into(),
+                );
+            }
+            nexus_contracts::TurnState::Unknown => {
+                return Err(
+                    "ACP turn state is unknown; refusing mode switch without verified idle evidence"
+                        .into(),
+                );
+            }
+            nexus_contracts::TurnState::Unavailable => {
+                return Err("ACP turn state is unavailable; refusing mode switch".into());
+            }
+        }
+        Ok(AcpIdleTeardownGuard {
+            _turn_guard: turn_guard,
+            _binding: captured_binding,
+        })
     }
 
     /// Detach a specific session binding after the caller has already resolved the project-scoped
@@ -1327,6 +1594,14 @@ async fn settle_bus_at_first_model_event<G: Send + 'static>(
     match receipt {
         Some(joined) => match joined {
             Ok((result, completed)) => {
+                if matches!(result, Err(InjectError::Deferred { .. })) {
+                    if has_bus_batch {
+                        if let Some(observer) = bus_turn_observer.get() {
+                            observer.on_bus_turn_aborted(&session, turn_token);
+                        }
+                    }
+                    return result;
+                }
                 if let (Some(completed), Some(observer)) = (completed, bus_turn_observer.get()) {
                     let mut completion_abort = AbortTokenOnDrop {
                         observer: Some(observer.clone()),
@@ -1415,6 +1690,11 @@ fn env_value(env: &[(String, String)], key: &str) -> Option<String> {
     env.iter()
         .find_map(|(k, v)| (k == key).then(|| v.clone()))
         .filter(|v| !v.is_empty())
+}
+
+pub(crate) fn ensure_session_id_env(env: &mut Vec<(String, String)>, session: &SessionId) {
+    env.retain(|(k, _)| k != "NEXUS_SESSION_ID");
+    env.push(("NEXUS_SESSION_ID".to_string(), session.0.clone()));
 }
 
 /// Discriminates the two injection paths so `relay_turn` knows whether to emit a `user_input`
@@ -1636,16 +1916,16 @@ async fn relay_turn(
 
     // TURN-END marker: the reply is complete (StopReason / quiescence). Emit it ALWAYS — success or
     // error — so the web console closes its streaming row (the gateway maps this to AG-UI
-    // `RUN_FINISHED`). Direct Agent Session input has no bus `message.created` to end the turn, so
-    // without this the UI's row streams forever. Session-scoped like every `agent.update`, so only
-    // this agent's pane sees it.
-    events
-        .emit(WsEvent::AgentUpdate {
-            session_id: recipient.clone(),
-            kind: AgentUpdateKind::TurnEnd,
-            data: serde_json::json!({}),
-        })
-        .await;
+    // `RUN_FINISHED`). Skip only on pre-write `Deferred`, where no turn ever started.
+    if !matches!(result, Err(InjectError::Deferred { .. })) {
+        events
+            .emit(WsEvent::AgentUpdate {
+                session_id: recipient.clone(),
+                kind: AgentUpdateKind::TurnEnd,
+                data: serde_json::json!({}),
+            })
+            .await;
+    }
     let final_text = std::mem::take(&mut *captured_text.lock().unwrap());
     (result, outcome, final_text)
 }
@@ -1877,7 +2157,7 @@ impl AgentTurnExecutionPort for Agent {
     /// killing background subagents. Wait for the turn boundary instead (matching
     /// `PtyTransport::steer_capability` for non-queued harnesses); explicit operator steer still
     /// reads `observe_turn()` / `adapter.steer_capability()` and uses `steer_observed()`, and
-    /// explicit Stop still uses `interrupt_active_turn()`.
+    /// explicit Stop uses `stop_active_turn()`.
     fn steer_capability(&self, recipient: &SessionId) -> SteerCapability {
         match self
             .adapter_for(recipient)
@@ -2081,14 +2361,201 @@ impl AgentTurnExecutionPort for Agent {
                         Ok(ProjectionCommand::Start) => {
                             proj_slot.wait_for_predecessor().await;
                             caller_events.emit(accepted_event).await;
-                            while let Some(ev) = relay_rx.recv().await {
-                                service_events
-                                    .emit(WsEvent::AgentUpdate {
-                                        session_id: session_id.clone(),
-                                        kind: ev.kind,
-                                        data: ev.data,
-                                    })
-                                    .await;
+                            // Coalesce bursty contiguous text/thinking deltas within a short
+                            // streaming frame window while preserving exact ordering around
+                            // tool calls, blockId boundaries, metadata-bearing events, and TurnEnd.
+                            const STREAM_DELTA_COALESCE_WINDOW: std::time::Duration =
+                                std::time::Duration::from_millis(35);
+                            const STREAM_DELTA_COALESCE_MAX_BYTES: usize = 4096;
+
+                            fn extract_coalesceable_delta(
+                                ev: &StreamEvent,
+                            ) -> Option<(AgentUpdateKind, Option<String>, Option<String>, &str)>
+                            {
+                                if !matches!(
+                                    ev.kind,
+                                    AgentUpdateKind::Text | AgentUpdateKind::Thinking
+                                ) {
+                                    return None;
+                                }
+                                let obj = ev.data.as_object()?;
+                                let text = obj.get("text")?.as_str()?;
+                                let mut item_id: Option<String> = None;
+                                let mut block_id: Option<String> = None;
+                                for (key, value) in obj {
+                                    match key.as_str() {
+                                        "text" => {}
+                                        "itemId" => match value {
+                                            serde_json::Value::String(id) => {
+                                                item_id = Some(id.clone());
+                                            }
+                                            serde_json::Value::Null => {}
+                                            _ => return None,
+                                        },
+                                        "blockId" => match value {
+                                            serde_json::Value::String(id) => {
+                                                block_id = Some(id.clone());
+                                            }
+                                            serde_json::Value::Null => {}
+                                            _ => return None,
+                                        },
+                                        _ => return None,
+                                    }
+                                }
+                                Some((ev.kind.clone(), item_id, block_id, text))
+                            }
+
+                            async fn flush_coalesced(
+                                pending: &mut Option<(
+                                    AgentUpdateKind,
+                                    Option<String>,
+                                    Option<String>,
+                                    String,
+                                )>,
+                                flush_deadline: &mut Option<tokio::time::Instant>,
+                                service_events: &Arc<dyn EventSink>,
+                                session_id: &SessionId,
+                            ) {
+                                if let Some((kind, item_id, block_id, text)) = pending.take() {
+                                    *flush_deadline = None;
+                                    let mut obj = serde_json::Map::with_capacity(3);
+                                    obj.insert("text".into(), serde_json::Value::String(text));
+                                    if let Some(id) = item_id {
+                                        obj.insert("itemId".into(), serde_json::Value::String(id));
+                                    }
+                                    if let Some(id) = block_id {
+                                        obj.insert("blockId".into(), serde_json::Value::String(id));
+                                    }
+                                    service_events
+                                        .emit(WsEvent::AgentUpdate {
+                                            session_id: session_id.clone(),
+                                            kind,
+                                            data: serde_json::Value::Object(obj),
+                                        })
+                                        .await;
+                                }
+                            }
+
+                            let mut pending: Option<(
+                                AgentUpdateKind,
+                                Option<String>,
+                                Option<String>,
+                                String,
+                            )> = None;
+                            let mut flush_deadline: Option<tokio::time::Instant> = None;
+                            loop {
+                                let next_ev = if let Some(deadline) = flush_deadline {
+                                    tokio::select! {
+                                        biased;
+                                        ev = relay_rx.recv() => Some(ev),
+                                        () = tokio::time::sleep_until(deadline) => None,
+                                    }
+                                } else {
+                                    Some(relay_rx.recv().await)
+                                };
+                                match next_ev {
+                                    None => {
+                                        flush_coalesced(
+                                            &mut pending,
+                                            &mut flush_deadline,
+                                            &service_events,
+                                            &session_id,
+                                        )
+                                        .await;
+                                    }
+                                    Some(None) => {
+                                        flush_coalesced(
+                                            &mut pending,
+                                            &mut flush_deadline,
+                                            &service_events,
+                                            &session_id,
+                                        )
+                                        .await;
+                                        break;
+                                    }
+                                    Some(Some(ev)) => {
+                                        if let Some((kind, item_id, block_id, text)) =
+                                            extract_coalesceable_delta(&ev)
+                                        {
+                                            let can_merge = pending.as_ref().is_some_and(
+                                                |(p_kind, p_item, p_block, _)| {
+                                                    *p_kind == kind
+                                                        && *p_item == item_id
+                                                        && *p_block == block_id
+                                                },
+                                            );
+                                            if can_merge {
+                                                let should_flush = {
+                                                    let (_, _, _, p_text) =
+                                                        pending.as_mut().expect("pending checked");
+                                                    p_text.push_str(text);
+                                                    p_text.len() >= STREAM_DELTA_COALESCE_MAX_BYTES
+                                                        || flush_deadline.is_some_and(|d| {
+                                                            tokio::time::Instant::now() >= d
+                                                        })
+                                                };
+                                                if should_flush {
+                                                    flush_coalesced(
+                                                        &mut pending,
+                                                        &mut flush_deadline,
+                                                        &service_events,
+                                                        &session_id,
+                                                    )
+                                                    .await;
+                                                }
+                                            } else {
+                                                flush_coalesced(
+                                                    &mut pending,
+                                                    &mut flush_deadline,
+                                                    &service_events,
+                                                    &session_id,
+                                                )
+                                                .await;
+                                                if text.len() >= STREAM_DELTA_COALESCE_MAX_BYTES {
+                                                    pending = Some((
+                                                        kind,
+                                                        item_id,
+                                                        block_id,
+                                                        text.to_owned(),
+                                                    ));
+                                                    flush_coalesced(
+                                                        &mut pending,
+                                                        &mut flush_deadline,
+                                                        &service_events,
+                                                        &session_id,
+                                                    )
+                                                    .await;
+                                                } else {
+                                                    pending = Some((
+                                                        kind,
+                                                        item_id,
+                                                        block_id,
+                                                        text.to_owned(),
+                                                    ));
+                                                    flush_deadline = Some(
+                                                        tokio::time::Instant::now()
+                                                            + STREAM_DELTA_COALESCE_WINDOW,
+                                                    );
+                                                }
+                                            }
+                                        } else {
+                                            flush_coalesced(
+                                                &mut pending,
+                                                &mut flush_deadline,
+                                                &service_events,
+                                                &session_id,
+                                            )
+                                            .await;
+                                            service_events
+                                                .emit(WsEvent::AgentUpdate {
+                                                    session_id: session_id.clone(),
+                                                    kind: ev.kind,
+                                                    data: ev.data,
+                                                })
+                                                .await;
+                                        }
+                                    }
+                                }
                             }
                             let turn_end_data = match native_done_rx.await {
                                 Ok(TurnTerminalOutcome::Ok) => serde_json::json!({}),
@@ -2270,6 +2737,18 @@ impl AgentTurnExecutionPort for Agent {
             .map_err(|error| error.to_contract_error())
     }
 
+    async fn stop_active_turn(
+        &self,
+        recipient: &SessionId,
+        _mode: nexus_contracts::ports::StopMode,
+    ) -> Result<(), ContractError> {
+        self.adapter_for(recipient)
+            .map_err(to_contract)?
+            .stop_active_turn()
+            .await
+            .map_err(|error| error.to_contract_error())
+    }
+
     async fn compact(&self, recipient: &SessionId) -> Result<(), ContractError> {
         self.adapter_for(recipient)
             .map_err(to_contract)?
@@ -2278,14 +2757,89 @@ impl AgentTurnExecutionPort for Agent {
             .map_err(|error| error.into_contract_error(recipient))
     }
 
+    async fn queue_prompt_observed(
+        &self,
+        recipient: &SessionId,
+        text: String,
+        events: Arc<dyn EventSink>,
+        accepted_event: WsEvent,
+    ) -> Result<nexus_contracts::BusPromptAdmission, ContractError> {
+        use crate::adapter::{NativeSteerError, NativeSteerOutcome};
+
+        let accepted_stream = stream_event_from_observed_update(accepted_event.clone())?;
+        let adapter = self.adapter_for(recipient).map_err(to_contract)?;
+        if adapter.steer_capability() != SteerCapability::NativeSteer {
+            return Err(ContractError {
+                code: nexus_contracts::codes::ACTIVE_TURN_REQUIRED,
+                message: "adapter does not support native mid-turn steering".into(),
+            });
+        }
+        match adapter.steer_active_turn(text).await {
+            Ok(NativeSteerOutcome::Injected | NativeSteerOutcome::StartedNewTurn) => {
+                if !adapter.relay_mid_turn_user_input(accepted_stream) {
+                    events.emit(accepted_event).await;
+                }
+                Ok(nexus_contracts::BusPromptAdmission::Submitted)
+            }
+            Ok(NativeSteerOutcome::PromptRequired) => Err(ContractError {
+                code: nexus_contracts::codes::ACTIVE_TURN_REQUIRED,
+                message: "no active turn to steer; retry on idle boundary".into(),
+            }),
+            Err(NativeSteerError::Unsupported) => Err(ContractError {
+                code: nexus_contracts::codes::ACTIVE_TURN_REQUIRED,
+                message: "adapter refused _session/steering as unsupported; falling back to turn boundary".into(),
+            }),
+            Err(NativeSteerError::RejectedBeforeWrite(error)) => Err(error),
+            Err(NativeSteerError::Uncertain(message)) => Err(ContractError {
+                code: nexus_contracts::codes::DELIVERY_UNCERTAIN,
+                message,
+            }),
+        }
+    }
+
     async fn steer_observed(
         &self,
         recipient: &SessionId,
         text: String,
-        _events: Arc<dyn EventSink>,
+        events: Arc<dyn EventSink>,
         accepted_event: WsEvent,
     ) -> Result<SteerResponse, ContractError> {
+        use crate::adapter::{NativeSteerError, NativeSteerOutcome};
+
+        let accepted_stream = stream_event_from_observed_update(accepted_event.clone())?;
         let adapter = self.adapter_for(recipient).map_err(to_contract)?;
+        if adapter.steer_capability() == SteerCapability::NativeSteer {
+            match adapter.steer_active_turn(text.clone()).await {
+                Ok(NativeSteerOutcome::Injected | NativeSteerOutcome::StartedNewTurn) => {
+                    if !adapter.relay_mid_turn_user_input(accepted_stream) {
+                        events.emit(accepted_event).await;
+                    }
+                    return Ok(SteerResponse {
+                        session_id: Some(recipient.clone()),
+                        accepted: true,
+                        delivery: SteerDelivery::Steered,
+                        turn_id: None,
+                    });
+                }
+                Ok(NativeSteerOutcome::PromptRequired) => {
+                    return Err(ContractError {
+                        code: nexus_contracts::codes::ACTIVE_TURN_REQUIRED,
+                        message: "no active turn to steer".into(),
+                    });
+                }
+                Err(NativeSteerError::Unsupported) => {
+                    // Adapter returned -32601 (zero side effect) and latched unsupported.
+                    // Fall through to InterruptAndSend only if the adapter still offers it.
+                }
+                Err(NativeSteerError::RejectedBeforeWrite(error)) => return Err(error),
+                Err(NativeSteerError::Uncertain(message)) => {
+                    return Err(ContractError {
+                        code: nexus_contracts::codes::DELIVERY_UNCERTAIN,
+                        message,
+                    });
+                }
+            }
+        }
         if adapter.steer_capability() != SteerCapability::InterruptAndSend {
             return Err(ContractError {
                 code: nexus_contracts::codes::METHOD_NOT_FOUND,
@@ -2296,7 +2850,6 @@ impl AgentTurnExecutionPort for Agent {
             .interrupt_active_turn()
             .await
             .map_err(|error| error.to_contract_error())?;
-        let accepted_event = stream_event_from_observed_update(accepted_event)?;
         // Keep the durable redirect command in `started` until the replacement turn completes.
         // `AcpEngine` serializes this prompt behind the cancelled turn while allowing the cancel
         // notification to use the same connection concurrently.
@@ -2304,7 +2857,7 @@ impl AgentTurnExecutionPort for Agent {
             recipient,
             text,
             InjectSource::Bus,
-            Some(accepted_event),
+            Some(accepted_stream),
             None,
         )
         .await
@@ -2326,12 +2879,8 @@ impl AgentTurnExecutionPort for Agent {
 
         // Mint the adapter (factory always exists for a known harness).
         let resolved_memory = self.resolve_agent_memory(&[], Some(req.kind.as_str()));
-        let env: Vec<(String, String)> = resolved_memory
-            .env
-            .iter()
-            .filter(|(k, v)| nexus_common::validate_launch_env_entry(k, v).is_ok())
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        let mut env = Self::merge_resolved_memory_env(&resolved_memory, Vec::new());
+        ensure_session_id_env(&mut env, &session);
         let adapter = self
             .registry
             .get(
@@ -2341,6 +2890,7 @@ impl AgentTurnExecutionPort for Agent {
                     env,
                     memory_limits: resolved_memory.scope_limits(),
                     env_remove: resolved_memory.unset_env,
+                    launch_config: req.launch_config.clone(),
                     ..Default::default()
                 },
             )

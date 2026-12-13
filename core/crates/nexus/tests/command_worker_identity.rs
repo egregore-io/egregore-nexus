@@ -1018,21 +1018,84 @@ async fn command_worker_rejects_mismatched_kind_and_tier_metadata() {
     let error = assert_rejected(&state, "cmd_bad_kind", "forged-kind").await;
     assert!(error.message.contains("kind"));
 
-    let mut bad_tier = create_thread_intent(
-        "cmd_bad_tier",
-        "agent",
-        None,
-        Some("ck_agent".into()),
-        "forged-tier",
-    );
-    bad_tier.caller_kind = Some("agent".into());
-    bad_tier.caller_tier = Some("admin".into());
+    // T-1261: a registered caller's tier always comes from its session, never `row.caller_tier`.
+    // Over-claiming `caller_tier = "admin"` for an `agent` session must NOT escalate privileges
+    // on an admin-guarded command, while a stale `caller_tier = "agent"` after `grant-tier admin`
+    // must still succeed under the session's new `admin` tier.
+    let overclaim_admin = NewCommandIntent {
+        command_id: "cmd_bad_tier".into(),
+        kind: command_kinds::agent::CREATE.into(),
+        project: "default".into(),
+        caller_name: "agent".into(),
+        caller_session_id: None,
+        caller_agent_id: None,
+        caller_runtime_id: None,
+        caller_client_key: Some("ck_agent".into()),
+        caller_principal_id: None,
+        caller_kind: Some("agent".into()),
+        caller_tier: Some("admin".into()),
+        idempotency_key: None,
+        request_json: serde_json::json!({ "name": "forged-tier-agent" }).to_string(),
+        created_at: nexus_common::now(),
+    };
     CommandIntents::new(&state.store)
-        .insert_pending(bad_tier)
+        .insert_pending(overclaim_admin)
         .await
         .unwrap();
-    let error = assert_rejected(&state, "cmd_bad_tier", "forged-tier").await;
-    assert!(error.message.contains("tier"));
+    process_next_command(&state).await;
+    let overclaim_row = CommandIntents::new(&state.store)
+        .get("cmd_bad_tier")
+        .await
+        .unwrap()
+        .expect("overclaim command row");
+    assert_eq!(
+        overclaim_row.status, "error",
+        "over-claiming admin tier must be rejected by tier_guard"
+    );
+    let overclaim_err: ContractError =
+        serde_json::from_str(overclaim_row.error_json.as_deref().unwrap()).unwrap();
+    assert_eq!(overclaim_err.code, nexus_contracts::codes::UNAUTHORIZED);
+
+    let session = Sessions::new(&state.store)
+        .find_by_client_key_any_project("ck_agent")
+        .await
+        .unwrap()
+        .expect("registered agent session");
+    Sessions::new(&state.store)
+        .set_tier(&session.session_id, "admin")
+        .await
+        .unwrap();
+    let stale_after_grant = NewCommandIntent {
+        command_id: "cmd_stale_tier_after_grant".into(),
+        kind: command_kinds::agent::CREATE.into(),
+        project: "default".into(),
+        caller_name: "agent".into(),
+        caller_session_id: None,
+        caller_agent_id: None,
+        caller_runtime_id: None,
+        caller_client_key: Some("ck_agent".into()),
+        caller_principal_id: None,
+        caller_kind: Some("agent".into()),
+        caller_tier: Some("agent".into()),
+        idempotency_key: None,
+        request_json: serde_json::json!({ "name": "t1261-created-with-stale-row-tier" }).to_string(),
+        created_at: nexus_common::now(),
+    };
+    CommandIntents::new(&state.store)
+        .insert_pending(stale_after_grant)
+        .await
+        .unwrap();
+    process_next_command(&state).await;
+    let granted_row = CommandIntents::new(&state.store)
+        .get("cmd_stale_tier_after_grant")
+        .await
+        .unwrap()
+        .expect("stale-tier-after-grant command row");
+    assert_eq!(
+        granted_row.status, "done",
+        "stale row.caller_tier after session tier grant must succeed: {:?}",
+        granted_row.error_json
+    );
 }
 
 #[tokio::test]

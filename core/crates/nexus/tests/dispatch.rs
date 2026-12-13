@@ -913,6 +913,7 @@ async fn admin_method_from_agent_returns_unauthorized() {
         headless: false,
         backend: None,
         auto_reply: None,
+        launch_config: None,
     })
     .unwrap();
     let resp = dispatch(
@@ -940,6 +941,7 @@ async fn admin_spawn_uses_appstate_launch_path_not_admin_delegate() {
         headless: true,
         backend: None,
         auto_reply: None,
+        launch_config: None,
     })
     .unwrap();
 
@@ -1084,6 +1086,7 @@ async fn every_admin_method_from_agent_returns_unauthorized_before_lookup() {
                 headless: false,
                 backend: None,
                 auto_reply: None,
+                launch_config: None,
             })
             .unwrap(),
         ),
@@ -1636,6 +1639,7 @@ async fn admin_spawn_uses_daemon_launch_path_and_registers_member() {
                     headless: true,
                     backend: None,
                     auto_reply: None,
+                    launch_config: None,
                 })
                 .unwrap(),
             ),

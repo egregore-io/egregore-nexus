@@ -17,6 +17,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { platformTarget } from "../lib/platform-target.mjs";
+import { acpFixture } from "./acp-fixture.mjs";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
 const target = platformTarget({
@@ -114,7 +115,7 @@ function packCliAssembly(root, packs) {
   const executable = join(nativeAssembly, "bin", "nexus");
   mkdirSync(dirname(executable), { recursive: true });
   writeFileSync(join(nativeAssembly, "package.json"), JSON.stringify({ name: platformName, version: manifest.version, type: "module",
-    os: [process.platform], cpu: [process.arch], files: ["bin", "integrity.json"],
+    os: [process.platform], cpu: [process.arch], files: ["bin", "acp", "integrity.json"],
     ...(process.platform === "linux" ? { libc: ["glibc"] } : {}) }));
   writeFileSync(
     executable,
@@ -131,6 +132,7 @@ fs.appendFileSync(process.env.NEXUS_PACKAGE_SMOKE_LOG, JSON.stringify({
   );
   chmodSync(executable, 0o755);
   writeFileSync(join(nativeAssembly, "integrity.json"), JSON.stringify({ version: manifest.version, target,
+    acpSha256: acpFixture(join(nativeAssembly, "acp")),
     sha256: createHash("sha256").update(readFileSync(executable)).digest("hex") }));
   return { cliTarball: npmPack(assembly, packs), nativeTarball: npmPack(nativeAssembly, packs) };
 }

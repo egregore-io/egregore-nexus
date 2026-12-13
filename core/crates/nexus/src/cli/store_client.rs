@@ -322,6 +322,33 @@ impl StoreClient {
             .map_err(serde_err)
     }
 
+    pub(crate) async fn bus(
+        &self,
+        operation: super::commands::bus::Operation,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, ContractError> {
+        if !body.is_object() {
+            return Err(ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "bus request must be a JSON object".into(),
+            });
+        }
+        let StoreClientBackend::Daemon(home) = &self.backend else {
+            return Err(ContractError {
+                code: codes::INTERNAL_ERROR,
+                message: "bus operations require the local Gateway".into(),
+            });
+        };
+        let gateway = GatewayReadClient::discover(home)?;
+        let auth = self.gateway_local_auth()?;
+        tokio::time::timeout(self.timeout, gateway.bus(operation, body, &auth))
+            .await
+            .map_err(|_| ContractError {
+                code: codes::INTERNAL_ERROR,
+                message: "bus request timed out; outcome unknown, not retried".into(),
+            })?
+    }
+
     async fn send_remote_dm_via_gateway(
         &self,
         home: &std::path::Path,
@@ -412,7 +439,11 @@ impl StoreClient {
         let command_id = new_command_id(kind);
         let timeout = if matches!(
             kind,
-            command_kinds::harness::LAUNCH | command_kinds::harness::REVIVE
+            command_kinds::harness::LAUNCH
+                | command_kinds::harness::RECOVER
+                | command_kinds::harness::REVIVE
+                | command_kinds::harness::SWITCH_MODE
+                | command_kinds::harness::RESTART
         ) && self.timeout == DEFAULT_TIMEOUT
         {
             DEFAULT_HARNESS_LAUNCH_TIMEOUT
@@ -566,7 +597,11 @@ impl StoreClient {
     ) -> Result<Res, ContractError> {
         let timeout = if matches!(
             kind,
-            command_kinds::harness::LAUNCH | command_kinds::harness::REVIVE
+            command_kinds::harness::LAUNCH
+                | command_kinds::harness::RECOVER
+                | command_kinds::harness::REVIVE
+                | command_kinds::harness::SWITCH_MODE
+                | command_kinds::harness::RESTART
         ) && self.timeout == DEFAULT_TIMEOUT
         {
             DEFAULT_HARNESS_LAUNCH_TIMEOUT
@@ -747,6 +782,7 @@ impl StoreCaller {
             access: self.access.clone(),
             principal_id: self.principal_id.clone(),
             tier: self.tier,
+            device_authority: None,
         }
     }
 
@@ -818,17 +854,11 @@ fn ipc_err(e: std::io::Error) -> ContractError {
 }
 
 fn tier_token(tier: Tier) -> &'static str {
-    match tier {
-        Tier::Agent => "agent",
-        Tier::Admin => "admin",
-    }
+    tier.token()
 }
 
 fn tier_from_store(tier: &str) -> Tier {
-    match tier {
-        "admin" => Tier::Admin,
-        _ => Tier::Agent,
-    }
+    Tier::from_stored(tier)
 }
 
 #[cfg(test)]

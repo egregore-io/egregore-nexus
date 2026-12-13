@@ -31,8 +31,8 @@ use nexus_contracts::{HarnessId, SteerCapability};
 use nexus_agent::adapter::engine::{AcpEngine, HarnessCommand, LaunchCtx};
 use nexus_agent::{Adapter, AdapterInjectError, StreamEvent};
 use nexus_harness_core::{
-    first_non_empty_env_in_context, native_acp_adapter_names, native_harness_program,
-    native_npm_runner, resolve_acp_cmd_override, resolve_executable_in_context,
+    first_non_empty_env_in_context, native_harness_program,
+    native_npm_runner, resolve_acp_cmd_override,
     NativeProcessPlatform,
 };
 
@@ -130,6 +130,106 @@ impl CodexAdapter {
             };
         command.env = ctx.env.clone();
         let preparation_error = (|| {
+            let suppressed: &[String] = ctx
+                .mcp_hub
+                .as_ref()
+                .map(|h| h.suppressed_servers.as_slice())
+                .unwrap_or(&[]);
+            if let Some(cfg) = ctx.launch_config.as_ref() {
+                cfg.validate(suppressed)?;
+                if let Some(caller_settings) = cfg.settings.as_ref() {
+                    let sanitized = crate::headed::sanitize_caller_codex_settings(caller_settings);
+                    update_codex_config_env(&mut command, |object| {
+                        let existing = std::mem::take(object);
+                        let mut merged = sanitized.clone();
+                        nexus_contracts::deep_merge_json_overlay(&mut merged, existing);
+                        *object = merged;
+                        Ok(())
+                    })?;
+                }
+                if ctx.suppress_acp_mcp && !cfg.mcp_servers.is_empty() {
+                    update_codex_config_env(&mut command, |object| {
+                        let mcp_servers = object
+                            .entry("mcp_servers")
+                            .or_insert_with(|| serde_json::json!({}))
+                            .as_object_mut()
+                            .ok_or("CODEX_CONFIG mcp_servers must be an object")?;
+                        for (name, spec) in &cfg.mcp_servers {
+                            let entry = match spec {
+                                nexus_contracts::LaunchMcpServerSpec::Stdio {
+                                    command,
+                                    args,
+                                    env,
+                                } => {
+                                    let mut obj = serde_json::Map::new();
+                                    obj.insert(
+                                        "command".to_string(),
+                                        serde_json::Value::String(command.clone()),
+                                    );
+                                    if !args.is_empty() {
+                                        obj.insert(
+                                            "args".to_string(),
+                                            serde_json::Value::Array(
+                                                args.iter()
+                                                    .cloned()
+                                                    .map(serde_json::Value::String)
+                                                    .collect(),
+                                            ),
+                                        );
+                                    }
+                                    if !env.is_empty() {
+                                        obj.insert(
+                                            "env".to_string(),
+                                            serde_json::Value::Object(
+                                                env.iter()
+                                                    .map(|(k, v)| {
+                                                        (
+                                                            k.clone(),
+                                                            serde_json::Value::String(v.clone()),
+                                                        )
+                                                    })
+                                                    .collect(),
+                                            ),
+                                        );
+                                    }
+                                    serde_json::Value::Object(obj)
+                                }
+                                nexus_contracts::LaunchMcpServerSpec::Http { url, headers } => {
+                                    let mut obj = serde_json::Map::new();
+                                    obj.insert(
+                                        "url".to_string(),
+                                        serde_json::Value::String(url.clone()),
+                                    );
+                                    if !headers.is_empty() {
+                                        obj.insert(
+                                            "http_headers".to_string(),
+                                            serde_json::Value::Object(
+                                                headers
+                                                    .iter()
+                                                    .map(|(k, v)| {
+                                                        (
+                                                            k.clone(),
+                                                            serde_json::Value::String(v.clone()),
+                                                        )
+                                                    })
+                                                    .collect(),
+                                            ),
+                                        );
+                                    }
+                                    serde_json::Value::Object(obj)
+                                }
+                            };
+                            mcp_servers.insert(name.clone(), entry);
+                        }
+                        Ok(())
+                    })?;
+                }
+                if let Some(cwd) = ctx.cwd.as_deref() {
+                    let skills_root = Path::new(cwd).join(".codex").join("skills");
+                    nexus_common::materialize_managed_launch_skills(&skills_root, &cfg.skills)
+                        .map_err(|e| format!("materialize Codex launch skills: {e}"))?;
+                }
+            }
             if let Some(cwd) = ctx.cwd.as_deref() {
                 add_launch_hooks(&mut command, cwd)?;
             }
@@ -147,6 +247,25 @@ impl CodexAdapter {
         adapter.preparation_error = preparation_error;
         adapter.require_model_catalog = true;
         adapter
+    }
+
+    async fn check_bundled_cli(&self) -> Result<(), NexusError> {
+        if nexus_common::acp_bundle::selected("codex", &self.command.args)
+            .map_err(NexusError::Adapter)?
+        {
+            let (_, cli) = self
+                .command
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == CODEX_PATH_ENV)
+                .ok_or_else(|| NexusError::Adapter("missing installed Codex executable".into()))?;
+            let probe = self.engine.cli_probe(cli, &self.command);
+            nexus_common::acp_bundle::check_native("codex", probe)
+                .await
+                .map_err(NexusError::Adapter)?;
+        }
+        Ok(())
     }
 
     /// Construct a Codex adapter over an explicit [`HarnessCommand`] (the hermetic tests point
@@ -427,6 +546,7 @@ fn add_mcp_hub_codex_config(
             serde_json::json!({
                 "url": hub.hub_url,
                 "bearer_token_env_var": nexus_common::NEXUS_MCP_TOKEN_ENV,
+                "tools": crate::app_server::supervisor::nexus_bus_tools_approval_json(),
             }),
         );
         for name in &suppressed {
@@ -526,8 +646,7 @@ fn default_codex_acp_program() -> String {
 ///    `NEXUS_CODEX_ACP_ARGS`). Empty or whitespace-only values are ignored as unset.
 /// 2. Explicit opt-in non-empty `NEXUS_CODEX_ACP_PACKAGE`, launched via `npx -y <package>`.
 /// 3. User-installed `codex-acp` resolved from launch-context `PATH`.
-/// 4. Clear fail-closed error when `codex-acp` is not installed on `PATH` (never invokes
-///    `npx -y` with a pinned package version by default).
+/// 4. Version-matched runtime bridge, or a clear error if not packaged.
 pub fn codex_command_in_context(
     cwd: Option<&Path>,
     env: &[(String, String)],
@@ -551,35 +670,15 @@ pub fn codex_command_in_context(
             ..Default::default()
         });
     }
-    let names = native_acp_adapter_names(
-        CODEX_ACP_ADAPTER_BINARY,
-        NativeProcessPlatform::current(),
-    );
-    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    let adapter_path =
-        resolve_executable_in_context("Codex ACP adapter", &name_refs, &[], cwd, env).map_err(
-            |_| {
-                format!(
-                    "Codex ACP adapter `{CODEX_ACP_ADAPTER_BINARY}` was not found on PATH; \
-                     install `@agentclientprotocol/codex-acp` so `{CODEX_ACP_ADAPTER_BINARY}` is on PATH, \
-                     or set `NEXUS_CODEX_ACP_CMD` (or explicit opt-in `NEXUS_CODEX_ACP_PACKAGE`)"
-                )
-            },
-        )?;
-    Ok(HarnessCommand {
-        program: adapter_path.to_string_lossy().into_owned(),
-        args: Vec::new(),
-        cwd: cwd_string,
-        ..Default::default()
-    })
+    HarnessCommand::external_bridge("codex", CODEX_ACP_ADAPTER_BINARY, cwd, env)
 }
 
 /// Resolve the exact subprocess to put **Codex** into ACP mode using the current process
 /// environment.
 ///
 /// Prefers `NEXUS_CODEX_ACP_CMD`, then explicit opt-in `NEXUS_CODEX_ACP_PACKAGE`, then the
-/// user-installed `codex-acp` binary on `PATH` (falling back to the bare `codex-acp` program
-/// name if not yet present on `PATH`).
+/// user-installed `codex-acp` on `PATH`, then the packaged adapter. Only this
+/// preview helper uses the bare program name if resolution fails.
 pub fn codex_command(cwd: Option<String>) -> HarnessCommand {
     codex_command_in_context(cwd.as_deref().map(Path::new), &[]).unwrap_or_else(|_| {
         HarnessCommand {
@@ -643,11 +742,15 @@ impl Adapter for CodexAdapter {
         if let Some(error) = &self.preparation_error {
             return Err(NexusError::Adapter(error.clone()));
         }
+        self.check_bundled_cli().await?;
         self.engine.spawn_and_initialize(&self.command).await?;
         self.new_session_only().await
     }
 
     async fn resume(&self, resume_key: &str) -> Result<(), NexusError> {
+        if self.preparation_error.is_none() {
+            self.check_bundled_cli().await?;
+        }
         if let Some(hint) = &self.ctx.resume_configured_model {
             let result = async {
                 if hint.native_session_id() != resume_key || self.preparation_error.is_some() {
@@ -688,13 +791,30 @@ impl Adapter for CodexAdapter {
     }
 
     fn steer_capability(&self) -> SteerCapability {
-        // The ACP adapter has session/cancel but no native turn/steer. Headed Codex app-server
-        // advertises NativeSteer from its separate transport implementation.
-        SteerCapability::InterruptAndSend
+        if self.engine.supports_native_steer() {
+            SteerCapability::NativeSteer
+        } else {
+            SteerCapability::InterruptAndSend
+        }
+    }
+
+    async fn steer_active_turn(
+        &self,
+        prompt: String,
+    ) -> Result<nexus_agent::NativeSteerOutcome, nexus_agent::NativeSteerError> {
+        self.engine.steer_active_turn(prompt).await
+    }
+
+    fn relay_mid_turn_user_input(&self, event: StreamEvent) -> bool {
+        self.engine.relay_mid_turn_user_input(event)
     }
 
     async fn interrupt_active_turn(&self) -> Result<(), NexusError> {
         self.engine.cancel_active_turn().await
+    }
+
+    async fn stop_active_turn(&self) -> Result<(), NexusError> {
+        self.engine.stop_active_turn_native().await
     }
 
     fn observe_turn(&self) -> nexus_contracts::TurnObservation {
@@ -733,6 +853,14 @@ impl Adapter for CodexAdapter {
 
     async fn kill(&self) {
         self.engine.kill().await
+    }
+
+    fn is_alive(&self) -> bool {
+        self.engine.native_owner_alive().unwrap_or(true)
+    }
+
+    fn native_owner_alive(&self) -> Option<bool> {
+        self.engine.native_owner_alive()
     }
 
     fn install_live(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>> {
@@ -779,12 +907,22 @@ impl Adapter for CodexAdapter {
         self.validate_model_catalog().await
     }
 
+    fn try_lock_turn_for_teardown(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        self.engine
+            .try_lock_turn_owned()
+            .map(|guard| Box::new(guard) as Box<dyn std::any::Any + Send + Sync>)
+    }
+
     fn is_turn_busy(&self) -> bool {
         self.engine.is_turn_busy()
     }
 
     async fn wait_for_turn_idle(&self) {
         self.engine.wait_for_turn_idle().await
+    }
+
+    fn settles_bus_at_first_model_event(&self) -> bool {
+        true
     }
 
     async fn inject_with_owned_live_relay(

@@ -174,7 +174,8 @@ impl AppState {
             }
         };
         if outcome != Unconfirmed {
-            self.revoke_mcp_hub_tokens_for_session(&row.session_id).await;
+            self.revoke_mcp_hub_tokens_for_session(&row.session_id)
+                .await;
             self.subagents.clear_runtime(&row.session_id.0);
             if let Some(gw) = self.ws.gateway_stream_publisher() {
                 gw.remove_session(&row.session_id);
@@ -294,6 +295,11 @@ impl AppState {
 
         let mut torn_down = 0;
         for row in agent_rows {
+            let _lease = self.acquire_revive_gate(&row).await;
+            // Shutdown's repeated metadata retirement advances binding epochs even for an
+            // already-absent owner. Carry only its existing exact cleanup receipt; do not
+            // manufacture absence for an untracked or uncertain native owner.
+            let absence = self.confirmed_native_absence_revision(&row).await;
             if let Some(w) = &self.loop_wiring {
                 w.teardown_session_transports(&row.session_id);
             }
@@ -327,6 +333,10 @@ impl AppState {
                         "daemon shutdown transport sweep could not stop runtime row"
                     );
                 }
+            }
+            if let Some(revision) = absence {
+                self.carry_native_absence_after_retirement(&row, revision)
+                    .await;
             }
             torn_down += 1;
         }
@@ -511,13 +521,61 @@ impl AppState {
         let row = self
             .resolve_session_for_agent_request(project, agent_id, name)
             .await?;
-        let Some(mut row) = row else {
+        let Some(row) = row else {
             return Ok(nexus_contracts::RemoveResponse {
                 name: Some(name.to_string()),
                 status: "not_found".to_string(),
             });
         };
-        if protected_remove_target(&row) && !self.caller_is_human_admin(caller).await? {
+        self.remove_selected_agent(caller, row, agent_id, kill, false)
+            .await
+    }
+
+    /// STOP (`harness.stop`) — operator stop of one exact session. Same operator-stop record,
+    /// teardown, offline marking and native-session archive as `admin.remove --kill`, but keeps
+    /// access grants and announces a `stopped` lifecycle instead of `AgentRemoved`.
+    pub async fn stop_agent_session(
+        &self,
+        caller: &Caller,
+        session: &SessionId,
+    ) -> Result<nexus_contracts::RemoveResponse, nexus_contracts::ContractError> {
+        let row = Sessions::new(&self.store)
+            .find_by_session_id(session)
+            .await
+            .map_err(|e| e.to_contract_error())?
+            .ok_or_else(|| {
+                NexusError::NotFound(format!("stop target session {session}")).to_contract_error()
+            })?;
+        if !row.is_agent() {
+            return Err(NexusError::Invalid(format!(
+                "cannot stop {session}: target is not an agent runtime"
+            ))
+            .to_contract_error());
+        }
+        self.remove_selected_agent(caller, row, None, true, true)
+            .await
+    }
+
+    async fn remove_selected_agent(
+        &self,
+        caller: &Caller,
+        mut row: SessionRow,
+        agent_id: Option<&AgentId>,
+        kill: bool,
+        stop_only: bool,
+    ) -> Result<nexus_contracts::RemoveResponse, nexus_contracts::ContractError> {
+        // T-1296: stop is operator authority (a privileged agent may stop any session, protected
+        // ones included); agent removal stays with the human operator.
+        if !stop_only {
+            self.refuse_agent_caller_for_removal(caller, "agent remove")
+                .await?;
+        }
+        let authorized = if stop_only {
+            self.caller_has_operator_authority(caller).await?
+        } else {
+            self.caller_is_human_admin(caller).await?
+        };
+        if protected_remove_target(&row) && !authorized {
             return Err(NexusError::Unauthorized.to_contract_error());
         }
         self.stamp_selected_session_agent_id(&mut row, agent_id)
@@ -556,12 +614,29 @@ impl AppState {
             .mark_transport_offline(&row.session_id)
             .await
             .map_err(|e| e.to_contract_error())?;
-        AgentAccessGrants::new(&self.store)
-            .purge_actor(&row.project, row.name.as_deref(), purge_agent_id.as_deref())
-            .await
-            .map_err(|e| e.to_contract_error())?;
+        if !stop_only {
+            AgentAccessGrants::new(&self.store)
+                .purge_actor(&row.project, row.name.as_deref(), purge_agent_id.as_deref())
+                .await
+                .map_err(|e| e.to_contract_error())?;
+        }
         self.archive_native_session_for_stop(&row.session_id)
             .await?;
+        if stop_only {
+            if let Some(name) = row.name.as_deref() {
+                self.append_agent_lifecycle_best_effort(
+                    name,
+                    &row.session_id,
+                    "stopped",
+                    "harness.stop",
+                )
+                .await;
+            }
+            return Ok(nexus_contracts::RemoveResponse {
+                name: row.name,
+                status: "stopped".to_string(),
+            });
+        }
         if let Some(name) = row.name.as_deref() {
             self.append_agent_lifecycle_best_effort(
                 name,
@@ -588,12 +663,33 @@ impl AppState {
     /// thread memberships, in_flight rows, and messages from the daemon store. Id-capable callers
     /// purge the exact resolved row/session instead of re-resolving by name. (The gateway separately
     /// purges the web console's own Turso conversation/messages/logs.)
+    /// T-1296 exclusion: agent delete and remove are reserved to the human operator. A non-human
+    /// caller with an agent identity is refused whatever its tier, including a privileged
+    /// (admin-tier) agent. A human admin keeps it even when its session carries a durable id.
+    async fn refuse_agent_caller_for_removal(
+        &self,
+        caller: &Caller,
+        action: &str,
+    ) -> Result<(), ContractError> {
+        if (caller.agent_id.is_some() || self.caller_is_admin_agent(caller).await?)
+            && !self.caller_is_human_admin(caller).await?
+        {
+            return Err(ContractError {
+                code: nexus_contracts::codes::UNAUTHORIZED,
+                message: format!("{action} is reserved to the human operator"),
+            });
+        }
+        Ok(())
+    }
+
     pub async fn delete_agent(
         &self,
         caller: &Caller,
         agent_id: Option<&AgentId>,
         name: &str,
     ) -> Result<nexus_contracts::RemoveResponse, nexus_contracts::ContractError> {
+        self.refuse_agent_caller_for_removal(caller, "agent delete")
+            .await?;
         let project = &caller.project;
         let preview = self
             .resolve_session_for_agent_request(project, agent_id, name)
@@ -674,6 +770,10 @@ impl AppState {
                 )
                 .to_contract_error());
             }
+            let _ = nexus_common::remove_launch_config_snapshot(
+                std::path::Path::new(&self.nexus_home),
+                &r.session_id,
+            );
             // The managed purge task projects its committed receipt before transport cleanup.
             // The standalone legacy route has no exact receipt: never project a name prelookup.
             return Ok(nexus_contracts::RemoveResponse {

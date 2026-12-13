@@ -9,8 +9,12 @@
 //! to, not a closed list.
 
 pub mod admin;
+pub mod admin_scripts;
 pub mod agents;
 pub mod attach;
+pub mod bus;
+pub mod desktop;
+pub mod device;
 pub mod discover;
 pub mod gateway;
 pub mod lifecycle;
@@ -22,11 +26,14 @@ pub mod mcp_hub_broker;
 pub mod mcp_proxy;
 pub mod memory;
 pub mod notify;
+pub mod plugin;
 pub mod presence;
 pub mod pty_attach;
+pub mod remote_access;
 pub mod resume;
 pub mod send;
 pub mod source;
+pub mod switch;
 pub mod terminal_client;
 pub(crate) mod terminal_viewport;
 pub mod threads;
@@ -81,6 +88,13 @@ pub mod parse {
             "co_owner" | "coowner" => Ok(AgentAccessRole::CoOwner),
             other => Err(format!("unknown access role '{other}' (viewer|co_owner)")),
         }
+    }
+
+    /// Parse a default approval mode (`auto`|`accept-edits`|`ask`|`skip-all`).
+    pub fn approval_mode(s: &str) -> Result<nexus_contracts::ApprovalMode, String> {
+        nexus_contracts::ApprovalMode::parse(s).ok_or_else(|| {
+            format!("unknown approval mode '{s}' (auto|accept-edits|ask|skip-all)")
+        })
     }
 
     /// Parse an auto-reply policy token (`off`|`humans`|`all`).

@@ -141,8 +141,25 @@ struct WireResponse<'a> {
 // JsonRpc — the public client handle
 // ---------------------------------------------------------------------------
 
-type PendingMap =
-    Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<Result<Value, CodexRpcError>>>>>;
+#[derive(Default)]
+struct PendingState {
+    closed: bool,
+    entries: HashMap<u64, oneshot::Sender<Result<Value, CodexRpcError>>>,
+}
+
+impl PendingState {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+type PendingMap = Arc<std::sync::Mutex<PendingState>>;
 pub(super) type NativeIngress = Arc<dyn Fn(&Notification) + Send + Sync>;
 
 type CloseObserver = Arc<dyn Fn() + Send + Sync>;
@@ -196,7 +213,7 @@ struct PendingRequest {
 
 impl Drop for PendingRequest {
     fn drop(&mut self) {
-        self.pending.lock().unwrap().remove(&self.id);
+        self.pending.lock().unwrap().entries.remove(&self.id);
     }
 }
 
@@ -225,10 +242,18 @@ pub struct JsonRpc {
     reader: tokio::task::AbortHandle,
     close_observation: Arc<std::sync::Mutex<CloseObservation>>,
     pub(super) raw_lane: super::raw_requests::SharedRawLane,
+    peer_pid: Option<u32>,
 }
 
 impl Drop for JsonRpc {
     fn drop(&mut self) {
+        {
+            let mut pending = self.pending.lock().unwrap();
+            pending.closed = true;
+            for (_, tx) in pending.entries.drain() {
+                let _ = tx.send(Err(CodexRpcError::Closed));
+            }
+        }
         observe_closed(&self.close_observation);
         super::raw_requests::RawRequestLane::close(&self.raw_lane);
         self.reader.abort();
@@ -236,6 +261,9 @@ impl Drop for JsonRpc {
 }
 
 impl JsonRpc {
+    pub(super) fn peer_pid(&self) -> Option<u32> {
+        self.peer_pid
+    }
     /// Install once. This is opt-in and independent of the legacy close/ingress
     /// observers. Installation after EOF reports closure immediately; no frames
     /// are replayed and replacing another owner's observer is not permitted.
@@ -279,7 +307,19 @@ impl JsonRpc {
             let stream = UnixStream::connect(endpoint)
                 .await
                 .map_err(|e| CodexRpcError::Connect(e.to_string()))?;
-            Self::connect_stream(UDS_WEBSOCKET_HANDSHAKE_URL, Box::new(stream), ingress).await
+            let peer_pid = stream
+                .peer_cred()
+                .ok()
+                .and_then(|cred| cred.pid())
+                .and_then(|pid| u32::try_from(pid).ok())
+                .filter(|&pid| pid > 0);
+            Self::connect_stream_with_peer_pid(
+                UDS_WEBSOCKET_HANDSHAKE_URL,
+                Box::new(stream),
+                ingress,
+                peer_pid,
+            )
+            .await
         }
         #[cfg(not(unix))]
         {
@@ -304,14 +344,32 @@ impl JsonRpc {
             .and_then(|cred| cred.pid())
             .and_then(|pid| u32::try_from(pid).ok())
             .filter(|&pid| pid > 0);
-        let rpc = Self::connect_stream(UDS_WEBSOCKET_HANDSHAKE_URL, Box::new(stream), None).await?;
+        let rpc = Self::connect_stream_with_peer_pid(
+            UDS_WEBSOCKET_HANDSHAKE_URL,
+            Box::new(stream),
+            None,
+            peer_pid,
+        )
+        .await?;
         Ok((rpc, peer_pid))
     }
 
     /// Upgrade an already-connected Unix stream into a JSON-RPC client.
     #[cfg(unix)]
     pub(super) async fn connect_unix_stream(stream: UnixStream) -> Result<Self, CodexRpcError> {
-        Self::connect_stream(UDS_WEBSOCKET_HANDSHAKE_URL, Box::new(stream), None).await
+        let peer_pid = stream
+            .peer_cred()
+            .ok()
+            .and_then(|cred| cred.pid())
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|&pid| pid > 0);
+        Self::connect_stream_with_peer_pid(
+            UDS_WEBSOCKET_HANDSHAKE_URL,
+            Box::new(stream),
+            None,
+            peer_pid,
+        )
+        .await
     }
 
     /// Connect to a codex app-server socket at `path`.
@@ -323,8 +381,20 @@ impl JsonRpc {
         let stream = UnixStream::connect(path)
             .await
             .map_err(|e| CodexRpcError::Connect(e.to_string()))?;
+        let peer_pid = stream
+            .peer_cred()
+            .ok()
+            .and_then(|cred| cred.pid())
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|&pid| pid > 0);
 
-        Self::connect_stream(UDS_WEBSOCKET_HANDSHAKE_URL, Box::new(stream), None).await
+        Self::connect_stream_with_peer_pid(
+            UDS_WEBSOCKET_HANDSHAKE_URL,
+            Box::new(stream),
+            None,
+            peer_pid,
+        )
+        .await
     }
 
     async fn connect_websocket(
@@ -352,6 +422,15 @@ impl JsonRpc {
         stream: BoxedWebSocketIo,
         ingress: Option<NativeIngress>,
     ) -> Result<Self, CodexRpcError> {
+        Self::connect_stream_with_peer_pid(handshake_url, stream, ingress, None).await
+    }
+
+    async fn connect_stream_with_peer_pid(
+        handshake_url: &str,
+        stream: BoxedWebSocketIo,
+        ingress: Option<NativeIngress>,
+        peer_pid: Option<u32>,
+    ) -> Result<Self, CodexRpcError> {
         let ws_config = WebSocketConfig {
             max_frame_size: Some(MAX_WS_MESSAGE_SIZE),
             max_message_size: Some(MAX_WS_MESSAGE_SIZE),
@@ -364,7 +443,7 @@ impl JsonRpc {
 
         let (sink, stream) = ws.split();
         let writer = Arc::new(Mutex::new(sink));
-        let pending: PendingMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let pending: PendingMap = Arc::new(std::sync::Mutex::new(PendingState::default()));
         let ingress = Arc::new(std::sync::Mutex::new(ingress));
         let close_observation = Arc::new(std::sync::Mutex::new(CloseObservation::default()));
         let raw_lane = Arc::new(std::sync::Mutex::new(
@@ -405,6 +484,7 @@ impl JsonRpc {
             reader,
             close_observation,
             raw_lane,
+            peer_pid,
         })
     }
 
@@ -493,7 +573,13 @@ impl JsonRpc {
     ) -> Result<Value, CodexRpcError> {
         let id = self.allocate_id()?;
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        {
+            let mut pending = self.pending.lock().unwrap();
+            if pending.closed {
+                return Err(CodexRpcError::Closed);
+            }
+            pending.entries.insert(id, tx);
+        }
         let _pending = PendingRequest {
             pending: self.pending.clone(),
             id,
@@ -634,7 +720,7 @@ async fn reader_task(
                 // Try to extract a u64 id for pending lookup.
                 if let Some(id_u64) = id_val.as_u64() {
                     let mut map = pending.lock().unwrap();
-                    if let Some(tx) = map.remove(&id_u64) {
+                    if let Some(tx) = map.entries.remove(&id_u64) {
                         let result = if let Some(err) = wire.error {
                             Err(CodexRpcError::Rpc {
                                 code: err.code,
@@ -669,9 +755,10 @@ async fn reader_task(
         }
     }
 
-    // Connection closed: fail all pending requests.
+    // Connection closed: reject subsequent requests and fail all pending requests atomically.
     let mut map = pending.lock().unwrap();
-    for (_, tx) in map.drain() {
+    map.closed = true;
+    for (_, tx) in map.entries.drain() {
         let _ = tx.send(Err(CodexRpcError::Closed));
     }
 }

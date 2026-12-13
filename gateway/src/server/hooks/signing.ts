@@ -7,8 +7,9 @@ import {
   verify,
   type KeyObject,
 } from "node:crypto";
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { writePrivateFileExclusive } from "../../../../packages/nexus/lib/private-file.mjs";
 
 import type { HookExecutedBy } from "@shared/types";
 
@@ -63,7 +64,8 @@ export class HookSigner {
         }),
       );
       try {
-        await writeFile(privatePath, generated, { encoding: "utf8", flag: "wx", mode: 0o600 });
+        // Preserve this caller's existing no-fsync policy; stricter setup durability is opt-in.
+        await writePrivateFileExclusive(privatePath, generated, { syncFile: false });
         pem = generated;
       } catch (writeError) {
         if (!hasCode(writeError, "EEXIST")) throw writeError;

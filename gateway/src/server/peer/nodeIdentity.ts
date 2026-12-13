@@ -1,8 +1,17 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import {
+  createHash,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  randomBytes,
+  sign as cryptoSign,
+  verify as cryptoVerify,
+  type KeyObject,
+} from "node:crypto";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 /**
  * Fixed RFC 4122 namespace UUID used to hash OS machine IDs into Nexus node IDs.
@@ -257,4 +266,264 @@ export function parseWindowsMachineGuid(output: string): string | undefined {
     }
   }
   return undefined;
+}
+
+export const NODE_SIGNING_KEY_FILENAME = "node-signing-key.json";
+
+export class NodeSigningIdentityError extends Error {
+  readonly code: "node_signing_identity_error" | "node_signing_identity_mismatch";
+
+  constructor(
+    message: string,
+    code: "node_signing_identity_error" | "node_signing_identity_mismatch" = "node_signing_identity_error",
+  ) {
+    super(message);
+    this.name = "NodeSigningIdentityError";
+    this.code = code;
+  }
+}
+
+export interface NodeSigningIdentity {
+  readonly nodeId: string;
+  readonly keyEpoch: number;
+  readonly publicKeySpkiB64: string;
+  readonly fingerprint: string;
+  signNodeStatement(bytes: Uint8Array | string): string;
+  verifyNodeStatement(bytes: Uint8Array | string, signatureB64: string): boolean;
+}
+
+export interface NodeSigningIdentityOptions extends DeriveLocalNodeIdOptions {
+  nexusHome?: string;
+  keyPath?: string;
+  env?: NodeJS.ProcessEnv;
+  now?: () => number;
+}
+
+interface PersistedNodeSigningKeyRecord {
+  version: 1;
+  nodeId: string;
+  keyEpoch: number;
+  algorithm: "ed25519";
+  publicKeySpkiB64: string;
+  privateKeyPkcs8B64: string;
+  createdAt: number;
+  rotatedAt: number | null;
+}
+
+/** Compute canonical SHA-256 hex fingerprint over DER-encoded SPKI public key bytes. */
+export function computeSpkiFingerprint(publicKeySpkiB64: string): string {
+  const der = decodeB64(publicKeySpkiB64);
+  if (der.length === 0) {
+    throw new NodeSigningIdentityError("invalid empty SPKI public key");
+  }
+  const key = createPublicKey({ key: der, format: "der", type: "spki" });
+  const canonicalDer = key.export({ format: "der", type: "spki" }) as Buffer;
+  return createHash("sha256").update(canonicalDer).digest("hex");
+}
+
+/** Verify an Ed25519 node statement signature against a SPKI base64/base64url public key. */
+export function verifyNodeStatement(
+  bytes: Uint8Array | string,
+  signatureB64: string,
+  publicKeySpkiB64: string,
+): boolean {
+  try {
+    const payload = typeof bytes === "string" ? Buffer.from(bytes, "utf8") : Buffer.from(bytes);
+    const sig = decodeB64(signatureB64);
+    const der = decodeB64(publicKeySpkiB64);
+    if (sig.length === 0 || der.length === 0) return false;
+    const publicKey = createPublicKey({ key: der, format: "der", type: "spki" });
+    if (publicKey.asymmetricKeyType !== "ed25519") return false;
+    return cryptoVerify(null, payload, publicKey, sig);
+  } catch {
+    return false;
+  }
+}
+
+export function resolveNodeSigningKeyPath(
+  options: Pick<NodeSigningIdentityOptions, "nexusHome" | "keyPath" | "env"> = {},
+): string {
+  if (options.keyPath) return options.keyPath;
+  const home = options.nexusHome?.trim() || resolveNexusHome(options.env);
+  return join(home, NODE_SIGNING_KEY_FILENAME);
+}
+
+/**
+ * Load or initialize the durable Ed25519 node signing identity bound to `deriveLocalNodeId()`.
+ * Persists the private key with strict `0600` permissions and never exposes it on the returned handle.
+ */
+export function loadOrCreateNodeSigningIdentity(
+  options: NodeSigningIdentityOptions = {},
+): NodeSigningIdentity {
+  const nodeId = deriveLocalNodeId(options);
+  const keyPath = resolveNodeSigningKeyPath(options);
+  if (existsSync(keyPath)) {
+    const record = readPersistedSigningKey(keyPath, nodeId);
+    return buildSigningIdentityHandle(record);
+  }
+  const created = generateSigningKeyRecord(nodeId, 1, (options.now ?? Date.now)(), null);
+  writePersistedSigningKey(keyPath, created);
+  return buildSigningIdentityHandle(created);
+}
+
+/**
+ * Rotate the durable Ed25519 node signing identity to `keyEpoch + 1` (or epoch `1` if absent).
+ * Fails closed if an existing key file is bound to a different `nodeId`.
+ */
+export function rotateNodeSigningIdentity(
+  options: NodeSigningIdentityOptions = {},
+): NodeSigningIdentity {
+  const nodeId = deriveLocalNodeId(options);
+  const keyPath = resolveNodeSigningKeyPath(options);
+  let nextEpoch = 1;
+  if (existsSync(keyPath)) {
+    const existing = readPersistedSigningKey(keyPath, nodeId);
+    nextEpoch = existing.keyEpoch + 1;
+  }
+  const now = (options.now ?? Date.now)();
+  const rotated = generateSigningKeyRecord(nodeId, nextEpoch, now, now);
+  writePersistedSigningKey(keyPath, rotated);
+  return buildSigningIdentityHandle(rotated);
+}
+
+function generateSigningKeyRecord(
+  nodeId: string,
+  keyEpoch: number,
+  createdAt: number,
+  rotatedAt: number | null,
+): PersistedNodeSigningKeyRecord {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const publicDer = publicKey.export({ format: "der", type: "spki" }) as Buffer;
+  const privateDer = privateKey.export({ format: "der", type: "pkcs8" }) as Buffer;
+  return {
+    version: 1,
+    nodeId,
+    keyEpoch,
+    algorithm: "ed25519",
+    publicKeySpkiB64: publicDer.toString("base64"),
+    privateKeyPkcs8B64: privateDer.toString("base64"),
+    createdAt,
+    rotatedAt,
+  };
+}
+
+function readPersistedSigningKey(
+  keyPath: string,
+  expectedNodeId: string,
+): PersistedNodeSigningKeyRecord {
+  let raw: string;
+  try {
+    raw = readFileSync(keyPath, "utf8");
+  } catch (error) {
+    throw new NodeSigningIdentityError(
+      `failed to read node signing key: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new NodeSigningIdentityError("corrupt node signing key JSON");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new NodeSigningIdentityError("invalid node signing key record");
+  }
+  const rec = parsed as Partial<PersistedNodeSigningKeyRecord>;
+  if (rec.version !== 1 || rec.algorithm !== "ed25519") {
+    throw new NodeSigningIdentityError("unsupported node signing key format");
+  }
+  if (typeof rec.nodeId !== "string" || rec.nodeId !== expectedNodeId) {
+    throw new NodeSigningIdentityError(
+      `node signing key nodeId mismatch (expected ${expectedNodeId}, found ${String(rec.nodeId ?? "")})`,
+      "node_signing_identity_mismatch",
+    );
+  }
+  if (!Number.isSafeInteger(rec.keyEpoch) || (rec.keyEpoch as number) < 1) {
+    throw new NodeSigningIdentityError("invalid node signing keyEpoch");
+  }
+  if (typeof rec.publicKeySpkiB64 !== "string" || typeof rec.privateKeyPkcs8B64 !== "string") {
+    throw new NodeSigningIdentityError("missing node signing key material");
+  }
+  const privKey = createPrivateKey({
+    key: decodeB64(rec.privateKeyPkcs8B64),
+    format: "der",
+    type: "pkcs8",
+  });
+  if (privKey.asymmetricKeyType !== "ed25519") {
+    throw new NodeSigningIdentityError("node signing private key is not Ed25519");
+  }
+  const derivedPubDer = createPublicKey(privKey).export({ format: "der", type: "spki" }) as Buffer;
+  const storedPubDer = createPublicKey({
+    key: decodeB64(rec.publicKeySpkiB64),
+    format: "der",
+    type: "spki",
+  }).export({ format: "der", type: "spki" }) as Buffer;
+  if (!derivedPubDer.equals(storedPubDer)) {
+    throw new NodeSigningIdentityError("node signing public/private key mismatch");
+  }
+  return {
+    version: 1,
+    nodeId: rec.nodeId,
+    keyEpoch: rec.keyEpoch as number,
+    algorithm: "ed25519",
+    publicKeySpkiB64: storedPubDer.toString("base64"),
+    privateKeyPkcs8B64: rec.privateKeyPkcs8B64,
+    createdAt: typeof rec.createdAt === "number" ? rec.createdAt : 0,
+    rotatedAt: typeof rec.rotatedAt === "number" ? rec.rotatedAt : null,
+  };
+}
+
+function writePersistedSigningKey(
+  keyPath: string,
+  record: PersistedNodeSigningKeyRecord,
+): void {
+  const dir = dirname(keyPath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tempPath = `${keyPath}.tmp-${process.pid}-${randomBytes(6).toString("hex")}`;
+  const serialized = `${JSON.stringify(record, null, 2)}\n`;
+  writeFileSync(tempPath, serialized, { encoding: "utf8", mode: 0o600 });
+  try {
+    chmodSync(tempPath, 0o600);
+  } catch {
+    // Best-effort on non-POSIX filesystems.
+  }
+  renameSync(tempPath, keyPath);
+  try {
+    chmodSync(keyPath, 0o600);
+  } catch {
+    // Best-effort on non-POSIX filesystems.
+  }
+}
+
+function buildSigningIdentityHandle(record: PersistedNodeSigningKeyRecord): NodeSigningIdentity {
+  const privateKey: KeyObject = createPrivateKey({
+    key: decodeB64(record.privateKeyPkcs8B64),
+    format: "der",
+    type: "pkcs8",
+  });
+  const publicKeySpkiB64 = record.publicKeySpkiB64;
+  const fingerprint = computeSpkiFingerprint(publicKeySpkiB64);
+  const { nodeId, keyEpoch } = record;
+  return Object.freeze({
+    nodeId,
+    keyEpoch,
+    publicKeySpkiB64,
+    fingerprint,
+    signNodeStatement(bytes: Uint8Array | string): string {
+      const payload = typeof bytes === "string" ? Buffer.from(bytes, "utf8") : Buffer.from(bytes);
+      return cryptoSign(null, payload, privateKey).toString("base64url");
+    },
+    verifyNodeStatement(bytes: Uint8Array | string, signatureB64: string): boolean {
+      return verifyNodeStatement(bytes, signatureB64, publicKeySpkiB64);
+    },
+  });
+}
+
+function decodeB64(value: string): Buffer {
+  const cleaned = value.trim();
+  if (!cleaned) return Buffer.alloc(0);
+  if (cleaned.includes("-") || cleaned.includes("_")) {
+    return Buffer.from(cleaned, "base64url");
+  }
+  return Buffer.from(cleaned, "base64");
 }

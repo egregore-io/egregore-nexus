@@ -3,14 +3,58 @@
 //! agy queues natively (queued receipt, never failed), Alt+M sends a queued input now, Lens prompts
 //! go first, and an open question holds input unwritten.
 use super::*;
+use crate::daemon::AppState;
+
+#[path = "../support/delivery.rs"]
+mod delivery_case;
+
+#[tokio::test]
+async fn agent_bus_headed_agy_pre_invocation_receipt() {
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::wire_pty(store, &nexus_common::Config::default());
+    state.wait_for_runtime_identity_ready().await.unwrap();
+    let sid = SessionId("s_agy".into());
+    delivery_case::seed(&state, "agy", "a_agy", &sid).await;
+    let rig = agy_rig(false, &[]).await;
+    state
+        .pty_supervisor()
+        .unwrap()
+        .transport()
+        .bind(sid.clone(), rig.harness.clone());
+    let message = delivery_case::deliver(&state, "a_agy", &sid).await;
+    let pastes = rig.fake.snapshot(|s| s.pastes.clone());
+    let submitted: Vec<_> = pastes
+        .into_iter()
+        .map(|p| String::from_utf8(p).unwrap())
+        .collect();
+    delivery_case::check(&submitted, &message);
+    assert!(rig.completion.has_open_turn());
+    assert_eq!(rig.fake.snapshot(|s| s.enters), 1);
+    state
+        .freeze_background_presence_writers_for_shutdown()
+        .await;
+}
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::OnceLock;
 
 use nexus_harness_antigravity::native::forwarder::AntigravityHookObservationSink;
 use nexus_harness_antigravity::native::input_queue::{
-    native_queue_entries, send_now_available, SEND_NOW_HINT, SEND_NOW_KEY,
+    native_queue_entries, native_queue_screen_state, send_now_available, SENDING_TO_AGENT_HINT,
+    SEND_NOW_HINT, SEND_NOW_KEY,
 };
 use nexus_harness_antigravity::native::transcript::parse_hook_record;
+
+fn antigravity_stop_queue_key(
+    terminal: &ScreenModelBackend,
+    text: &str,
+    queue_row: &nexus_harness_antigravity::native::input_queue::QueueEntry,
+) -> Option<&'static [u8]> {
+    match antigravity_stop_queue_view(terminal, text, queue_row) {
+        StopQueueView::Ready(key) => Some(key),
+        StopQueueView::WaitForRedraw | StopQueueView::Refuse => None,
+    }
+}
 
 const RULE: &str = "────────────────────────────────────────────────────────────";
 const CONV: &str = "conv-1";
@@ -35,6 +79,12 @@ struct AgyState {
     open_composer: bool,
     omit_border_on_paste: bool,
     scroll_cap_rows: Option<usize>,
+    sending: bool,
+    /// Let a returned-composer submit echo arrive after the fenced writer returns, as the
+    /// external native process does (Stop admission holds the native fact lock during enqueue).
+    defer_submit_echo: bool,
+    hide_composer: bool,
+    hide_composer_on_escape: bool,
 }
 
 /// An agy-shaped TUI: transcript, activity line, native queue rows, `>` composer between rules.
@@ -88,6 +138,9 @@ impl FakeAgy {
     fn frame(&self, cols: usize) -> String {
         let state = self.state.lock().unwrap();
         let mut frame = String::from("\x1b[2J\x1b[H● earlier reply\r\n\r\n");
+        if state.hide_composer {
+            return frame;
+        }
         let mut row = 3;
         if state.busy {
             frame.push_str(" Running command...\r\n");
@@ -97,12 +150,16 @@ impl FakeAgy {
             let mut lines = entry.lines();
             let first = lines.next().unwrap_or_default();
             let more = if lines.next().is_some() { "..." } else { "" };
-            let hint = if index + 1 == state.queue.len() {
+            let hint = if !state.sending && index + 1 == state.queue.len() {
                 format!(" {SEND_NOW_HINT}")
             } else {
                 String::new()
             };
             frame.push_str(&format!("▸ {first}{more}{hint}\r\n"));
+            row += 1;
+        }
+        if state.sending && !state.queue.is_empty() {
+            frame.push_str(&format!("  ⎿  {SENDING_TO_AGENT_HINT}\r\n"));
             row += 1;
         }
         if state.startup_warning {
@@ -181,6 +238,15 @@ impl FakeAgy {
             return;
         };
         let record = pre_invocation(&text, 0, self.next_offset());
+        if self.state.lock().unwrap().defer_submit_echo {
+            tokio::spawn(async move {
+                completion.observe_hooks(std::slice::from_ref(&record), None, true);
+                completion.credit_transcript_user_inputs(std::slice::from_ref(&text));
+                completion.accept_native_user_input(&record).await;
+                completion.accept_drained_inputs().await;
+            });
+            return;
+        }
         completion.observe_hooks(std::slice::from_ref(&record), None, true);
         completion.credit_transcript_user_inputs(std::slice::from_ref(&text));
         tokio::runtime::Handle::current().spawn(async move {
@@ -239,6 +305,14 @@ impl nexus_pty::TerminalWriter for FakeAgy {
         }
         let mut submitted = None;
         match bytes {
+            b"\x1b" => {
+                let mut state = self.state.lock().unwrap();
+                if state.hide_composer_on_escape {
+                    state.hide_composer = true;
+                } else {
+                    state.other_writes += 1;
+                }
+            }
             b"\r" => {
                 let mut state = self.state.lock().unwrap();
                 state.enters += 1;
@@ -369,7 +443,7 @@ async fn agy_rig_sized(
     let question = Arc::new(AtomicBool::new(false));
     let probe = question.clone();
     completion.set_question_probe(Arc::new(move || probe.load(Ordering::SeqCst)));
-    // As bound in production: agy's queue rows above the composer.
+    // As bound in production: agy's queue rows and structured tray state above the composer.
     let queue_screen = screen.clone();
     completion.set_queue_rows_probe(Arc::new(move || {
         let screen = queue_screen.contents_for_input()?;
@@ -379,6 +453,11 @@ async fn agy_rig_sized(
                 .map(|entry| entry.preview)
                 .collect(),
         )
+    }));
+    let tray_screen = screen.clone();
+    completion.set_queue_screen_probe(Arc::new(move || {
+        let screen = tray_screen.contents_for_input()?;
+        Some(native_queue_screen_state(&screen))
     }));
     if busy {
         // A human turn is running in agy.
@@ -1032,6 +1111,369 @@ async fn agy_send_now_presses_alt_m_only_while_agy_offers_it() {
     assert_eq!(rig.fake.snapshot(|s| s.send_now), 1);
 }
 
+async fn agy_stop_rig() -> (AgyRig, Arc<CountAcceptance>) {
+    let rig = agy_rig(true, &["owned queued agy input"]).await;
+    prepare_agy_stop_rig(rig)
+}
+
+fn prepare_agy_stop_rig(rig: AgyRig) -> (AgyRig, Arc<CountAcceptance>) {
+    let screen = rig.screen.clone();
+    rig.completion.set_stop_queue_probe(Arc::new(move || {
+        super::super::antigravity_stop_queue_row(&screen)
+    }));
+    let observer = Arc::new(CountAcceptance::default());
+    let pending = rig
+        .completion
+        .register_accepted_input("owned queued agy input", observer.clone());
+    let keys = rig.screen.key_input_probe();
+    let mark = keys();
+    rig.completion
+        .hold_receipts_until_enter("owned queued agy input", Arc::new(move || keys() != mark));
+    rig.completion
+        .release_receipts_after_enter("owned queued agy input");
+    assert!(pending.retain_after_queue_admission());
+    (rig, observer)
+}
+
+#[tokio::test]
+async fn agy_stop_waits_across_absent_and_incoherent_redraw_until_exact_composer() {
+    for incoherent in [false, true] {
+        let mut rig = agy_rig(true, &["owned queued agy input"]).await;
+        let epoch_control = if incoherent {
+            let (screen, epoch, tx) = super::t539_delivery::t963_epoch_screen(
+                rig.fake.clone(),
+                rig.fake.frame(AGY_TEST_COLS).into_bytes(),
+            );
+            wait_until(|| screen.input_screen_available()).await;
+            rig.screen = screen.clone();
+            rig.harness = Arc::new(AntigravityNativeHarness {
+                model_choice: Default::default(),
+                input: Arc::new(AntigravityRawPtyInput {
+                    input: Arc::new(LivenessProbeInput { alive: true }),
+                    terminal: screen.clone(),
+                    completion: rig.completion.clone(),
+                }),
+                completion: rig.completion.clone(),
+                terminal: Some(screen),
+            });
+            Some((epoch, tx))
+        } else {
+            None
+        };
+        let (rig, observer) = prepare_agy_stop_rig(rig);
+        let offered = super::super::antigravity_stop_queue_row(&rig.screen).unwrap();
+        rig.fake.state.lock().unwrap().hide_composer_on_escape = !incoherent;
+        rig.harness.stop_active_turn().await.unwrap();
+        if let Some((epoch, _)) = &epoch_control {
+            epoch.require_epoch(2);
+        }
+        {
+            let mut state = rig.fake.state.lock().unwrap();
+            state.queue.clear();
+            state.composer = "owned queued agy input".into();
+            state.busy = false;
+            state.defer_submit_echo = true;
+        }
+        wait_until(|| {
+            super::super::antigravity_stop_queue_view(
+                &rig.screen,
+                "owned queued agy input",
+                &offered,
+            ) == super::super::StopQueueView::WaitForRedraw
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            rig.fake
+                .snapshot(|s| (s.enters, s.pastes.len(), s.send_now)),
+            (0, 0, 0)
+        );
+        rig.completion
+            .observe_hooks(&[agy_stop(rig.fake.next_offset())], None, true);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            rig.fake
+                .snapshot(|s| (s.enters, s.pastes.len(), s.send_now)),
+            (0, 0, 0),
+            "native Stop does not authorize a key on an incoherent or missing composer"
+        );
+        // Keep the epoch transport connected through the continuation assertions.
+        if let Some((_, tx)) = &epoch_control {
+            tx.send(nexus_pty::LosslessChunk::Seed {
+                epoch: 2,
+                cols: 120,
+                rows: 38,
+                bytes: rig.fake.frame(AGY_TEST_COLS).into_bytes(),
+            })
+            .await
+            .unwrap();
+        } else {
+            rig.fake.state.lock().unwrap().hide_composer = false;
+            rig.fake.paint();
+        }
+        wait_until(|| observer.count.load(Ordering::SeqCst) == 1).await;
+        assert_eq!(
+            rig.fake
+                .snapshot(|s| (s.enters, s.pastes.len(), s.send_now)),
+            (1, 0, 0)
+        );
+        drop(epoch_control);
+    }
+}
+
+#[tokio::test]
+async fn agy_stop_never_reacquires_text_after_explicit_edit_or_dialog() {
+    for dialog in [false, true] {
+        let (rig, observer) = agy_stop_rig().await;
+        let offered = super::super::antigravity_stop_queue_row(&rig.screen).unwrap();
+        rig.harness.stop_active_turn().await.unwrap();
+        {
+            let mut state = rig.fake.state.lock().unwrap();
+            state.queue.clear();
+            state.composer = if dialog {
+                "owned queued agy input"
+            } else {
+                "changed operator draft"
+            }
+            .into();
+            state.dialog = dialog;
+        }
+        rig.fake.paint();
+        wait_until(|| {
+            super::super::antigravity_stop_queue_view(
+                &rig.screen,
+                "owned queued agy input",
+                &offered,
+            ) == super::super::StopQueueView::Refuse
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        {
+            let mut state = rig.fake.state.lock().unwrap();
+            state.dialog = false;
+            state.composer = "owned queued agy input".into();
+            state.busy = false;
+            state.defer_submit_echo = true;
+        }
+        rig.fake.paint();
+        rig.completion
+            .observe_hooks(&[agy_stop(rig.fake.next_offset())], None, true);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            rig.fake
+                .snapshot(|s| (s.enters, s.pastes.len(), s.send_now)),
+            (0, 0, 0)
+        );
+        assert_eq!(observer.count.load(Ordering::SeqCst), 0);
+        rig.completion.invalidate();
+    }
+}
+
+#[tokio::test]
+async fn agy_stop_waits_for_native_terminal_then_uses_owned_offered_alt_m_once() {
+    let (rig, observer) = agy_stop_rig().await;
+    tokio::time::timeout(Duration::from_secs(1), rig.harness.stop_active_turn())
+        .await
+        .expect("Stop acknowledgement precedes native terminal proof")
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        rig.fake
+            .snapshot(|s| (s.enters, s.send_now, s.pastes.len())),
+        (0, 0, 0)
+    );
+    rig.completion
+        .observe_hooks(&[agy_stop(rig.fake.next_offset())], None, true);
+    wait_until(|| rig.fake.snapshot(|s| s.send_now) == 1).await;
+    assert_eq!(rig.fake.snapshot(|s| (s.enters, s.pastes.len())), (0, 0));
+    // The key is not a receipt. agy's own later input fact credits the original observer.
+    assert_eq!(observer.count.load(Ordering::SeqCst), 0);
+    rig.fake.drain_one(0).await;
+    wait_until(|| observer.count.load(Ordering::SeqCst) == 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        rig.fake
+            .snapshot(|s| (s.enters, s.send_now, s.pastes.len())),
+        (0, 1, 0)
+    );
+}
+
+#[tokio::test]
+async fn agy_stop_truncated_multiline_queue_reuses_native_admission_without_repaste() {
+    let rig = agy_rig(true, &[]).await;
+    let screen = rig.screen.clone();
+    rig.completion.set_stop_queue_probe(Arc::new(move || {
+        super::super::antigravity_stop_queue_row(&screen)
+    }));
+    let observer = Arc::new(CountAcceptance::default());
+    let text =
+        "this first line uniquely identifies an owned queued agy input\nsecond line\nthird line";
+    assert_eq!(
+        rig.harness
+            .admit_operator_prompt(text, observer.clone())
+            .await
+            .unwrap(),
+        nexus_contracts::OperatorPromptAdmission::NativeQueued
+    );
+    assert!(
+        super::super::antigravity_stop_queue_row(&rig.screen)
+            .unwrap()
+            .truncated
+    );
+    assert_eq!(rig.fake.snapshot(|s| (s.enters, s.pastes.len())), (1, 1));
+    rig.harness.stop_active_turn().await.unwrap();
+    assert_eq!(rig.fake.snapshot(|s| s.send_now), 0);
+    rig.completion
+        .observe_hooks(&[agy_stop(rig.fake.next_offset())], None, true);
+    wait_until(|| rig.fake.snapshot(|s| s.send_now) == 1).await;
+    assert_eq!(rig.fake.snapshot(|s| (s.enters, s.pastes.len())), (1, 1));
+    rig.fake.drain_one(0).await;
+    wait_until(|| observer.count.load(Ordering::SeqCst) == 1).await;
+    assert_eq!(rig.fake.snapshot(|s| s.send_now), 1);
+}
+
+#[tokio::test]
+async fn agy_stop_exact_returned_composer_waits_for_native_stop_then_submits_once() {
+    let (rig, observer) = agy_stop_rig().await;
+    let offered = super::super::antigravity_stop_queue_row(&rig.screen).unwrap();
+    rig.harness.stop_active_turn().await.unwrap();
+    {
+        let mut state = rig.fake.state.lock().unwrap();
+        state.queue.clear();
+        state.composer = "owned queued agy input".into();
+        state.busy = false;
+        state.defer_submit_echo = true;
+    }
+    rig.fake.paint();
+    wait_until(|| {
+        antigravity_stop_queue_key(&rig.screen, "owned queued agy input", &offered)
+            == Some(b"\r".as_slice())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        rig.fake
+            .snapshot(|s| (s.enters, s.send_now, s.pastes.len())),
+        (0, 0, 0)
+    );
+    assert_eq!(observer.count.load(Ordering::SeqCst), 0);
+    rig.completion
+        .observe_hooks(&[agy_stop(rig.fake.next_offset())], None, true);
+    wait_until(|| observer.count.load(Ordering::SeqCst) == 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        rig.fake
+            .snapshot(|s| (s.enters, s.send_now, s.pastes.len())),
+        (1, 0, 0)
+    );
+    assert!(rig.fake.snapshot(|s| s.composer.is_empty()));
+}
+
+#[tokio::test]
+async fn agy_stop_never_guesses_enter_or_releases_changed_queue() {
+    for scenario in [
+        "selfdrain",
+        "draft",
+        "placeholder",
+        "unreadable",
+        "viewer",
+        "question",
+        "permission",
+        "replacement",
+        "successor",
+        "foreign",
+        "truncated",
+        "duplicate",
+        "prior-edit",
+    ] {
+        let (rig, observer) = agy_stop_rig().await;
+        if scenario == "truncated" {
+            rig.fake.state.lock().unwrap().queue[0].push_str("...");
+            rig.fake.paint();
+            wait_until(|| {
+                super::super::antigravity_stop_queue_row(&rig.screen)
+                    .is_some_and(|row| row.truncated)
+            })
+            .await;
+        } else if scenario == "duplicate" {
+            assert!(rig
+                .completion
+                .register_accepted_input(
+                    "owned queued agy input",
+                    Arc::new(CountAcceptance::default()),
+                )
+                .retain_after_queue_admission());
+        } else if scenario == "prior-edit" {
+            rig.screen.record_key_input();
+        }
+        rig.harness.stop_active_turn().await.unwrap();
+        match scenario {
+            "selfdrain" => {
+                rig.fake.state.lock().unwrap().queue.clear();
+                rig.fake.paint();
+            }
+            "draft" => {
+                rig.fake.state.lock().unwrap().composer = "operator draft".into();
+                rig.fake.paint();
+            }
+            "placeholder" => {
+                let mut state = rig.fake.state.lock().unwrap();
+                state.queue.clear();
+                state.composer = "[Pasted text #1 +3 lines]".into();
+                drop(state);
+                rig.fake.paint();
+            }
+            "unreadable" => {
+                let mut state = rig.fake.state.lock().unwrap();
+                state.queue.clear();
+                state.composer = "owned queued agy input\nhidden tail".into();
+                state.open_composer = true;
+                drop(state);
+                rig.fake.paint();
+            }
+            "viewer" => rig.screen.record_human_input(),
+            "question" => rig.question.store(true, Ordering::SeqCst),
+            "permission" => {
+                rig.fake.state.lock().unwrap().dialog = true;
+                rig.fake.paint();
+            }
+            "replacement" => rig.completion.invalidate(),
+            "successor" => rig.completion.observe_hooks(
+                &[pre_invocation("successor", 0, rig.fake.next_offset())],
+                None,
+                true,
+            ),
+            "foreign" => {
+                let foreign = hook(
+                    serde_json::json!({"event":"Stop", "payload":{"hookEventName":"Stop", "conversationId":"other-conversation", "fullyIdle":true}}),
+                    rig.fake.next_offset(),
+                );
+                rig.completion.observe_hooks(&[foreign], None, true);
+            }
+            _ => {}
+        }
+        if matches!(
+            scenario,
+            "selfdrain" | "draft" | "placeholder" | "unreadable" | "permission"
+        ) {
+            wait_until(|| super::super::antigravity_stop_queue_row(&rig.screen).is_none()).await;
+        }
+        if scenario != "foreign" {
+            rig.completion
+                .observe_hooks(&[agy_stop(rig.fake.next_offset())], None, true);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            rig.fake
+                .snapshot(|s| (s.enters, s.send_now, s.pastes.len())),
+            (0, 0, 0),
+            "{scenario}"
+        );
+        assert_eq!(observer.count.load(Ordering::SeqCst), 0, "{scenario}");
+        rig.completion.invalidate();
+    }
+}
+
 #[tokio::test]
 async fn agy_question_hold_writes_nothing() {
     let rig = agy_rig(false, &[]).await;
@@ -1152,13 +1594,13 @@ fn agy_stop(offset: u64) -> nexus_harness_antigravity::native::transcript::Antig
     )
 }
 
-// Finding 4 (agy): a bus message to a busy agy returns at agy's queue row with a settlement;
-// the next message pastes at once; each settles on its own later receipt (raw PTY and tmux).
+// T-1095 (agy): a bus message confirmed in agy's queue tray counts as DELIVERED immediately
+// (BusPromptAdmission::Submitted), while staying retained in completion for tray cap/state
+// tracking and single-emission PreInvocation acceptance.
 #[tokio::test]
 async fn agy_busy_bus_returns_at_the_queue_row_and_settles_on_its_later_receipt() {
     let rig = agy_rig(true, &[]).await;
     let observer = Arc::new(CountAcceptance::default());
-    let mut settlements = Vec::new();
     for text in [
         "<nexus id=\"m_first\">first queued</nexus>",
         "<nexus id=\"m_second\">second queued</nexus>",
@@ -1171,33 +1613,31 @@ async fn agy_busy_bus_returns_at_the_queue_row_and_settles_on_its_later_receipt(
         .await
         .expect("queued bus input returns at agy's queue row, not at its receipt")
         .expect("admitted");
-        let nexus_contracts::BusPromptAdmission::NativeQueued(settlement) = admission else {
-            panic!("a busy agy queues bus input natively");
-        };
-        settlements.push(settlement);
+        assert!(
+            matches!(admission, nexus_contracts::BusPromptAdmission::Submitted),
+            "T-1095: a bus message confirmed in agy's queue tray counts as delivered immediately"
+        );
     }
-        // Both were written before either receipt: message two never waited for message one.
-        assert_eq!(
-            rig.fake.snapshot(|s| (s.pastes.len(), s.queue.len())),
-            (2, 2)
-        );
-        assert_eq!(observer.count.load(Ordering::SeqCst), 0);
-        let mut settlements = settlements.into_iter();
-        let first = tokio::spawn(settlements.next().unwrap());
-        let second = settlements.next().unwrap();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(!first.is_finished(), "queued is not delivered");
-        rig.fake.drain_one(2).await;
-        assert_eq!(first.await.unwrap(), Ok(()));
-        rig.fake.drain_one(3).await;
-        assert_eq!(
-            tokio::time::timeout(Duration::from_secs(3), second)
-                .await
-                .unwrap(),
-            Ok(())
-        );
-        assert_eq!(observer.count.load(Ordering::SeqCst), 2);
-        assert!(!rig.completion.native_queue_is_full());
+    // Both were written before either receipt: message two never waited for message one.
+    assert_eq!(
+        rig.fake.snapshot(|s| (s.pastes.len(), s.queue.len())),
+        (2, 2)
+    );
+    assert_eq!(
+        observer.count.load(Ordering::SeqCst),
+        0,
+        "transcript user_input acceptance still waits for agy's native PreInvocation receipt"
+    );
+    let tray_state = rig.completion.observe_native_queue("s_agy_bus");
+    assert_eq!(tray_state.tray_count, 2);
+    assert_eq!(tray_state.tray_message_count, 2);
+    assert_eq!(tray_state.tray[0].message_ids, vec!["m_first".to_string()]);
+    assert_eq!(tray_state.tray[1].message_ids, vec!["m_second".to_string()]);
+    rig.fake.drain_one(2).await;
+    rig.fake.drain_one(3).await;
+    assert_eq!(observer.count.load(Ordering::SeqCst), 2);
+    assert_eq!(rig.completion.observe_native_queue("s_agy_bus").tray_count, 0);
+    assert!(!rig.completion.native_queue_is_full());
 }
 
 // Finding 4 (agy), end to end through dispatch: a bus message queued behind a long agy turn is
@@ -2073,4 +2513,339 @@ async fn agy_explicit_send_now_keeps_its_own_alt_m_path_when_bus_steer_is_none()
     );
     assert_eq!(transport.send_queued_now(&session).await.unwrap(), true);
     assert_eq!(rig.fake.snapshot(|s| (s.send_now, s.other_writes)), (1, 0));
+}
+
+#[tokio::test]
+async fn legacy_fogacf() {
+    use nexus_contracts::{
+        CommandQueueEntry, CommandQueueState, Kind, Message, MessageId, NativeQueueItemOrigin,
+        NativeQueueSendNowTrigger, ProjectId, Provenance, Scope,
+    };
+    use nexus_store::{
+        repos::{Inbox, Messages},
+        Store,
+    };
+
+    // Taller terminal so all 16 tray rows stay cleanly visible above the composer.
+    let rig = agy_rig_sized(true, &[], false, false, (AGY_TEST_COLS as u16, 48), None).await;
+    let transport = PtyTransport::default();
+    let session = SessionId("s_t1095_r2".into());
+    transport.bind(session.clone(), rig.harness.clone());
+    let observer = Arc::new(CountAcceptance::default());
+
+    // 1. Messages #1..#3 land in agy's tray -> immediately marked delivered (Submitted), 0 Alt+M.
+    for i in 1..=3 {
+        let text = format!("<nexus id=\"m_tray_{i:02}\">bus msg {i}</nexus>");
+        let admission = tokio::time::timeout(
+            Duration::from_secs(3),
+            rig.harness
+                .submit_bus_prompt_observed(&text, observer.clone()),
+        )
+        .await
+        .expect("tray admission returns quickly")
+        .expect("tray admission succeeds");
+        assert!(matches!(
+            admission,
+            nexus_contracts::BusPromptAdmission::Submitted
+        ));
+    }
+    assert_eq!(rig.fake.snapshot(|s| (s.queue.len(), s.send_now)), (3, 0));
+    let state3 = transport
+        .observe_native_queue(&session)
+        .expect("headed agy publishes NativeQueueState");
+    assert!(state3.tray_observable);
+    assert_eq!(state3.tray_count, 3);
+    assert_eq!(state3.tray_message_count, 3);
+    assert_eq!(state3.tray_capacity, 16);
+    assert_eq!(state3.auto_send_now_threshold, 10);
+    assert!(state3.send_now_available);
+    assert!(!state3.sending);
+    assert!(state3.last_send_now.is_none());
+    assert_eq!(state3.tray[0].origin, NativeQueueItemOrigin::Bus);
+    assert_eq!(state3.tray[0].message_ids, vec!["m_tray_01".to_string()]);
+    assert_eq!(state3.tray[2].message_ids, vec!["m_tray_03".to_string()]);
+    assert!(state3.tray[2].send_now);
+
+    // 2. Messages #4..#9 stay below threshold (still 0 Alt+M); #10 auto-presses Alt+M once!
+    for i in 4..=9 {
+        let text = format!("<nexus id=\"m_tray_{i:02}\">bus msg {i}</nexus>");
+        let admission = rig
+            .harness
+            .submit_bus_prompt_observed(&text, observer.clone())
+            .await
+            .expect("admitted");
+        assert!(matches!(
+            admission,
+            nexus_contracts::BusPromptAdmission::Submitted
+        ));
+    }
+    assert_eq!(
+        rig.fake.snapshot(|s| (s.queue.len(), s.send_now)),
+        (9, 0),
+        "must not auto-press Alt+M before 10 waiting messages"
+    );
+
+    let tenth = "<nexus id=\"m_tray_10\">bus msg 10 triggers alt+m</nexus>";
+    let admission10 = rig
+        .harness
+        .submit_bus_prompt_observed(tenth, observer.clone())
+        .await
+        .expect("10th admitted");
+    assert!(matches!(
+        admission10,
+        nexus_contracts::BusPromptAdmission::Submitted
+    ));
+    assert_eq!(
+        rig.fake.snapshot(|s| (s.queue.len(), s.send_now)),
+        (10, 1),
+        "reaching 10 waiting messages in agy's tray must automatically press Alt+M once"
+    );
+    let state10 = transport
+        .observe_native_queue(&session)
+        .expect("NativeQueueState after auto Alt+M");
+    let auto_ev = state10
+        .last_send_now
+        .as_ref()
+        .expect("auto Alt+M must record last_send_now event");
+    assert_eq!(auto_ev.seq, 1);
+    assert_eq!(auto_ev.trigger, NativeQueueSendNowTrigger::AutoThreshold);
+    assert_eq!(auto_ev.tray_count, 10);
+    assert_eq!(auto_ev.message_count, 10);
+
+    // 3. While agy paints `⎿  Sending to agent...`, observe_native_queue reports sending=true,
+    //    send_now_available=false, and does not corrupt tray previews.
+    {
+        rig.fake.state.lock().unwrap().sending = true;
+    }
+    rig.fake.paint();
+    wait_until(|| {
+        transport
+            .observe_native_queue(&session)
+            .is_some_and(|s| s.sending)
+    })
+    .await;
+    let sending_state = transport.observe_native_queue(&session).unwrap();
+    assert!(sending_state.sending);
+    assert!(!sending_state.send_now_available);
+    assert_eq!(sending_state.tray_count, 10);
+    assert!(!sending_state.tray[9].preview.contains("Sending to agent"));
+
+    // Clear sending indicator and verify manual send_queued_now records seq=2 (Manual).
+    {
+        rig.fake.state.lock().unwrap().sending = false;
+    }
+    rig.fake.paint();
+    wait_until(|| {
+        transport
+            .observe_native_queue(&session)
+            .is_some_and(|s| s.send_now_available)
+    })
+    .await;
+    assert_eq!(transport.send_queued_now(&session).await.unwrap(), true);
+    let manual_state = transport.observe_native_queue(&session).unwrap();
+    let manual_ev = manual_state.last_send_now.as_ref().unwrap();
+    assert_eq!(manual_ev.seq, 2);
+    assert_eq!(manual_ev.trigger, NativeQueueSendNowTrigger::Manual);
+
+    // 4. Fill remaining bus tray slots #11..#16, then verify #17 is deferred pre-write (overflow)
+    //    and enrich_native_queue_state surfaces both FIFO bus overflow and operator correlation.
+    for i in 11..=16 {
+        let text = format!("<nexus id=\"m_tray_{i:02}\">bus msg {i}</nexus>");
+        let admission = rig
+            .harness
+            .submit_bus_prompt_observed(&text, observer.clone())
+            .await
+            .expect("slot up to 16 admitted");
+        assert!(matches!(
+            admission,
+            nexus_contracts::BusPromptAdmission::Submitted
+        ));
+    }
+    assert_eq!(rig.fake.snapshot(|s| s.queue.len()), 16);
+    let overflow_err = rig
+        .harness
+        .submit_bus_prompt_observed(
+            "<nexus id=\"m_ov_17\">overflow 17</nexus>",
+            observer.clone(),
+        )
+        .await
+        .expect_err("17th bus entry must defer pre-write into Nexus overflow");
+    assert!(
+        overflow_err.starts_with("headed_pre_entry_deferred:"),
+        "expected pre-entry defer, got: {overflow_err}"
+    );
+    assert_eq!(
+        rig.fake.snapshot(|s| s.queue.len()),
+        16,
+        "overflow deferral must never overwrite or evict tray items #1..#16"
+    );
+
+    // Also admit one operator prompt (operator has its own tray capacity) and enrich with store.
+    let op_admission = rig
+        .harness
+        .admit_operator_prompt("owner follow up prompt", observer.clone())
+        .await
+        .expect("operator prompt admitted into tray");
+    assert_eq!(
+        op_admission,
+        nexus_contracts::OperatorPromptAdmission::NativeQueued
+    );
+
+    let store = Store::open(":memory:").await.unwrap();
+    store.migrate().await.unwrap();
+    for (id, body, ts) in [
+        ("m_ov_17", "overflow message 17", 1700),
+        ("m_ov_18", "overflow message 18", 1800),
+    ] {
+        Messages::new(&store)
+            .insert(&Message {
+                id: MessageId(id.into()),
+                project: ProjectId("p_t1095".into()),
+                from: "triage".into(),
+                scope: Scope::Dm,
+                thread: None,
+                topic: None,
+                body: body.into(),
+                summary: None,
+                provenance: Provenance {
+                    from: "triage".into(),
+                    kind: Kind::Agent,
+                    locality: Default::default(),
+                    access: None,
+                    thread: None,
+                    topic: None,
+                    stamp: None,
+                },
+                created_at: ts,
+                auto_reply: false,
+            })
+            .await
+            .unwrap();
+        Inbox::new(&store)
+            .enqueue(&MessageId(id.into()), &session)
+            .await
+            .unwrap();
+    }
+    let commands = vec![
+        CommandQueueEntry {
+            command_id: "cmd_op_tray".into(),
+            client_message_id: Some("cm_op_tray".into()),
+            session_id: Some(session.0.clone()),
+            text: "owner follow up prompt".into(),
+            state: CommandQueueState::Completed,
+            mode: "queue".into(),
+            revision: 2,
+            seq: 2,
+            created_at: 1650,
+            claimed_at: Some(1651),
+            started_at: Some(1652),
+            completed_at: Some(1653),
+            error: None,
+            error_code: None,
+            error_reason: None,
+            correlation_owned: Some(true),
+            native_queued: Some(true),
+        },
+        CommandQueueEntry {
+            command_id: "cmd_op_overflow".into(),
+            client_message_id: Some("cm_op_overflow".into()),
+            session_id: Some(session.0.clone()),
+            text: "owner overflow prompt".into(),
+            state: CommandQueueState::Queued,
+            mode: "queue".into(),
+            revision: 3,
+            seq: 3,
+            created_at: 1750,
+            claimed_at: None,
+            started_at: None,
+            completed_at: None,
+            error: None,
+            error_code: None,
+            error_reason: None,
+            correlation_owned: Some(true),
+            native_queued: None,
+        },
+    ];
+    let enriched = crate::daemon::antigravity_native_forwarder::enrich_native_queue_state(
+        &store,
+        &session,
+        transport.observe_native_queue(&session).unwrap(),
+        Some(&commands),
+    )
+    .await;
+    assert_eq!(enriched.tray_count, 17);
+    let op_tray = enriched
+        .tray
+        .iter()
+        .find(|item| item.command_id.as_deref() == Some("cmd_op_tray"))
+        .expect("operator tray item correlated with commandId");
+    assert_eq!(op_tray.origin, NativeQueueItemOrigin::Operator);
+    assert_eq!(op_tray.client_message_id.as_deref(), Some("cm_op_tray"));
+    assert_eq!(enriched.overflow_count, 3);
+    assert_eq!(
+        enriched
+            .overflow
+            .iter()
+            .map(|item| (item.index, item.origin, item.id.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (0, NativeQueueItemOrigin::Bus, "m_ov_17"),
+            (1, NativeQueueItemOrigin::Operator, "cmd_op_overflow"),
+            (2, NativeQueueItemOrigin::Bus, "m_ov_18"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn mixed_coalesced_batch_and_terminal_rows_count_additively_for_auto_alt_m() {
+    let rig = agy_rig_sized(
+        true,
+        &[
+            "terminal prompt one",
+            "terminal prompt two",
+            "terminal prompt three",
+        ],
+        false,
+        false,
+        (AGY_TEST_COLS as u16, 48),
+        None,
+    )
+    .await;
+    let transport = PtyTransport::default();
+    let session = SessionId("s_t1095_mixed".into());
+    transport.bind(session.clone(), rig.harness.clone());
+    let observer = Arc::new(CountAcceptance::default());
+
+    let mut batch = String::from("<nexus-batch>");
+    for i in 1..=8 {
+        batch.push_str(&format!("<nexus id=\"m_mix_{i:02}\">msg {i}</nexus>"));
+    }
+    batch.push_str("</nexus-batch>");
+
+    let admission = tokio::time::timeout(
+        Duration::from_secs(3),
+        rig.harness
+            .submit_bus_prompt_observed(&batch, observer.clone()),
+    )
+    .await
+    .expect("mixed batch admission returns quickly")
+    .expect("mixed batch admission succeeds");
+    assert!(matches!(
+        admission,
+        nexus_contracts::BusPromptAdmission::Submitted
+    ));
+
+    let observed = transport
+        .observe_native_queue(&session)
+        .expect("headed agy publishes NativeQueueState");
+    assert_eq!(observed.tray_count, 4);
+    assert_eq!(
+        observed.tray_message_count, 11,
+        "1 tracked 8-message bus batch + 3 terminal rows must count as 11 waiting messages"
+    );
+    assert_eq!(
+        rig.fake.snapshot(|s| (s.queue.len(), s.send_now)),
+        (4, 1),
+        "crossing 10 waiting messages via mixed batch + terminal rows must trigger auto-Alt+M once"
+    );
 }

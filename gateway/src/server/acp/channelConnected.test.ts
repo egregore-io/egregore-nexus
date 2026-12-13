@@ -123,7 +123,7 @@ describe.skipIf(!binary)("native Core → Gateway ACP permission proof", () => {
       ws.send('{"jsonrpc":"2.0","id":"pending","method":"session/prompt","params":{"sessionId":"primary","prompt":[]}}');
       await vi.waitFor(() => expect(frames.some(raw => parseAcpWire(raw).method === "session/request_permission")).toBe(true));
       const callback = JSON.parse(frames.find(raw => parseAcpWire(raw).method === "session/request_permission")!);
-      if (mode === "revoked") await f.db.execute("UPDATE rest_bearer_token SET revoked_at=1");
+      if (mode === "revoked") await f.db.execute("UPDATE credentials SET revoked_at=1 WHERE kind='bearer'");
       ws.send(JSON.stringify({ jsonrpc: "2.0", id: callback.id, result: { outcome: { outcome: "selected", optionId: mode === "not-offered" ? "unoffered-approval" : "allow-once" } } }));
       await vi.waitFor(() => expect(ws.readyState).toBe(WebSocket.CLOSED));
       expect(frames.filter(raw => parseAcpWire(raw).kind === "response").some(raw => JSON.parse(raw).result?.stopReason === "end_turn")).toBe(false);

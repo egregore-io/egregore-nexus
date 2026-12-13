@@ -21,6 +21,8 @@ pub enum GatewayHookBridgeError {
     Unavailable,
     #[error("Gateway hook provider does not support event {0}")]
     UnsupportedEvent(String),
+    #[error("Gateway hook provider has no enabled hooks for event {0}")]
+    NoActiveHooks(String),
     #[error("Gateway hook request queue is full")]
     Backpressure,
     #[error("Gateway hook provider disconnected")]
@@ -152,6 +154,14 @@ impl GatewayHookBridge {
                     .any(|value| value == event)
             {
                 return Err(GatewayHookBridgeError::UnsupportedEvent(event.to_string()));
+            }
+            if provider
+                .capabilities
+                .active_events
+                .as_ref()
+                .is_some_and(|active| !active.iter().any(|value| value == event))
+            {
+                return Err(GatewayHookBridgeError::NoActiveHooks(event.to_string()));
             }
             let provider_id = provider.id;
             let requests = provider.requests.clone();

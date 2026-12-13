@@ -12,6 +12,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { platformTarget } from "../lib/platform-target.mjs";
+import { acpFixture } from "./acp-fixture.mjs";
 
 const source = fileURLToPath(new URL("..", import.meta.url));
 const repository = resolve(source, "../..");
@@ -153,7 +154,8 @@ test("real npm installs only the host package from all five exact optional pins"
         writeFileSync(binary, target === hostTarget ? "#!/bin/sh\nprintf 'selected-host\\n'\n" : `foreign-payload:${target}\n`);
       }
       chmodSync(binary, 0o755);
-      writeFileSync(join(directory, "integrity.json"), JSON.stringify({ version: manifest.version, target, sha256: sha("sha256", readFileSync(binary)) }));
+      writeFileSync(join(directory, "integrity.json"), JSON.stringify({ version: manifest.version, target,
+        sha256: sha("sha256", readFileSync(binary)), acpSha256: acpFixture(join(directory, "acp")) }));
       await add(manifest, directory);
     }
     await new Promise((ready, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", ready); });
@@ -182,6 +184,7 @@ test("real npm installs only the host package from all five exact optional pins"
       else {
         assert.deepEqual(readdirSync(join(installedFacade, "native")), [hostTarget]);
         assert.ok(existsSync(capturedCompatibility));
+        acpFixture(join(dirname(capturedCompatibility), "acp"), "original", true);
       }
       const args = process.platform === "win32" ? ["/d", "/c", "echo selected-host"] : ["--version"];
       const launched = await run(process.execPath, [join(installedFacade, "bin/nexus.mjs"), ...args], { cwd: install, env });

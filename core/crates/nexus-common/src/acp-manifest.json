@@ -1,0 +1,29 @@
+{
+  "agy": {
+    "builtin": "acp",
+    "min": "1.5.14",
+    "before": "2.0.0"
+  },
+  "claude": {
+    "bridge": "claude-agent-acp",
+    "version": "0.58.1",
+    "min": "2.1.205",
+    "before": "3.0.0"
+  },
+  "codex": {
+    "bridge": "codex-acp",
+    "version": "1.1.2",
+    "min": "0.144.0",
+    "before": "1.0.0"
+  },
+  "hermes": {
+    "builtin": "acp --accept-hooks",
+    "min": "0.17.0",
+    "before": "1.0.0"
+  },
+  "opencode": {
+    "builtin": "acp",
+    "min": "1.17.17",
+    "before": "3.0.0"
+  }
+}

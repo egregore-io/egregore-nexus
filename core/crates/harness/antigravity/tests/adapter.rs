@@ -630,3 +630,392 @@ async fn model_configuration_stays_unverified_in_the_antigravity_factory() {
         "native_model_configuration_unverified"
     );
 }
+
+#[tokio::test]
+async fn agy_acp_version_steers_via_prompt_without_cancel_and_never_interrupt_and_send() {
+    use nexus_agent::NativeSteerOutcome;
+    use nexus_contracts::SteerCapability;
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Real agy 1.5.14 fixture (>= 1.5.0) must advertise NativeSteer, NEVER InterruptAndSend.
+    let adapter_15 = AntigravityAdapter::with_command(fake_command(vec![
+        (
+            "FAKE_ACP_RAW_INITIALIZE".into(),
+            AGY_1_5_14_INITIALIZE.into(),
+        ),
+        (
+            "FAKE_ACP_RAW_RESUME".into(),
+            AGY_1_5_14_SESSION_RESUME.into(),
+        ),
+    ]));
+    adapter_15
+        .resume(AGY_1_5_14_SESSION_ID)
+        .await
+        .expect("resume via agy 1.5.14 fixture");
+    assert_eq!(
+        adapter_15.steer_capability(),
+        SteerCapability::NativeSteer,
+        "agy acp >= 1.5.0 must advertise NativeSteer (non-destructive mid-turn prompt steer), never InterruptAndSend"
+    );
+    assert_eq!(
+        adapter_15.observe_turn().steer_capability,
+        SteerCapability::NativeSteer,
+    );
+    adapter_15.kill().await;
+
+    // 2. Older agy 1.4.9 (< 1.5.0, no _meta.steering) must report None (queue-only), NEVER InterruptAndSend.
+    let mut init_14: serde_json::Value = serde_json::from_str(AGY_1_5_14_INITIALIZE).unwrap();
+    init_14["agentInfo"]["version"] = json!("1.4.9");
+    let adapter_14 = AntigravityAdapter::with_command(fake_command(vec![
+        ("FAKE_ACP_RAW_INITIALIZE".into(), init_14.to_string()),
+        (
+            "FAKE_ACP_RAW_RESUME".into(),
+            AGY_1_5_14_SESSION_RESUME.into(),
+        ),
+    ]));
+    adapter_14
+        .resume(AGY_1_5_14_SESSION_ID)
+        .await
+        .expect("resume via agy 1.4.9 fixture");
+    assert_eq!(
+        adapter_14.steer_capability(),
+        SteerCapability::None,
+        "agy acp < 1.5.0 must report None (queue-only), never destructive InterruptAndSend"
+    );
+    adapter_14.kill().await;
+
+    // 3. Mid-turn steer_active_turn on agy >= 1.5.0 must send a second session/prompt WITHOUT
+    // sending session/cancel, and Turn 1 must finish cleanly (end_turn), not cancelled.
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "t1168-agy-steer-{}-{}",
+        std::process::id(),
+        nexus_common::now()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let log_path = tmp_dir.join("agy-steer-frames.jsonl");
+    let turn1_entered = tmp_dir.join("turn1.entered");
+    let script_path = tmp_dir.join("fake-agy-steer.py");
+    std::fs::write(
+        &script_path,
+        r#"#!/usr/bin/env python3
+import json, os, sys, threading
+
+log_path = os.environ["STEER_LOG"]
+entered_path = os.environ["TURN1_ENTERED"]
+init_result = json.loads(os.environ["INIT_RESULT"])
+resume_result = json.loads(os.environ["RESUME_RESULT"])
+lock = threading.Lock()
+turn1_id = None
+
+def send(obj):
+    with lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    with open(log_path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(msg) + "\n")
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": init_result})
+    elif method == "session/resume":
+        send({"jsonrpc": "2.0", "id": req_id, "result": resume_result})
+    elif method == "session/set_mode":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        sid = msg["params"]["sessionId"]
+        if turn1_id is None:
+            turn1_id = req_id
+            with open(entered_path, "w", encoding="utf-8") as f:
+                f.write("entered")
+        else:
+            # Mid-turn steer arrived on agy >= 1.5.0: emit steer text and finish both cleanly!
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": sid,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "steered-without-cancel"}
+                    }
+                }
+            })
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+            send({"jsonrpc": "2.0", "id": turn1_id, "result": {"stopReason": "end_turn"}})
+"#,
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).unwrap();
+
+    let adapter_live = Arc::new(AntigravityAdapter::with_command(HarnessCommand {
+        program: script_path.to_string_lossy().into_owned(),
+        args: vec![],
+        env: vec![
+            ("STEER_LOG".into(), log_path.to_string_lossy().into_owned()),
+            (
+                "TURN1_ENTERED".into(),
+                turn1_entered.to_string_lossy().into_owned(),
+            ),
+            ("INIT_RESULT".into(), AGY_1_5_14_INITIALIZE.into()),
+            ("RESUME_RESULT".into(), AGY_1_5_14_SESSION_RESUME.into()),
+        ],
+        cwd: Some(tmp_dir.to_string_lossy().into_owned()),
+        ..Default::default()
+    }));
+    adapter_live
+        .resume(AGY_1_5_14_SESSION_ID)
+        .await
+        .expect("resume live fake agy 1.5.14");
+
+    let t1_adapter = adapter_live.clone();
+    let t1 = tokio::spawn(async move { t1_adapter.inject("first busy turn".into()).await });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !turn1_entered.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for Turn 1 to reach fake agy"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let steer_res = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        adapter_live.steer_active_turn("follow-up steer".into()),
+    )
+    .await
+    .expect("mid-turn steer timed out")
+    .expect("mid-turn steer on agy 1.5.14 must succeed via prompt without cancel");
+    assert_eq!(steer_res, NativeSteerOutcome::Injected);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), t1)
+        .await
+        .expect("Turn 1 join timed out")
+        .unwrap()
+        .expect("Turn 1 must finish cleanly without cancellation");
+
+    let frames: Vec<serde_json::Value> = std::fs::read_to_string(&log_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let methods: Vec<&str> = frames
+        .iter()
+        .filter_map(|v| v.get("method").and_then(|m| m.as_str()))
+        .collect();
+    assert!(
+        !methods.contains(&"session/cancel"),
+        "mid-turn steer on agy >= 1.5.0 must NEVER send session/cancel; methods={methods:?}"
+    );
+    assert_eq!(
+        methods.iter().filter(|&&m| m == "session/prompt").count(),
+        2,
+        "expected Turn 1 prompt + mid-turn steer prompt; methods={methods:?}"
+    );
+    adapter_live.kill().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn agy_open_and_resume_apply_auto_session_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "t1167-agy-mode-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let script = tmp_dir.join("agy_mode_bridge.py");
+    let log_open = tmp_dir.join("open.jsonl");
+    let log_resume = tmp_dir.join("resume.jsonl");
+    let init_path = tmp_dir.join("init.json");
+    let new_path = tmp_dir.join("new.json");
+    let resume_path = tmp_dir.join("resume.json");
+    std::fs::write(&init_path, AGY_1_5_14_INITIALIZE).unwrap();
+    std::fs::write(&new_path, AGY_1_5_14_SESSION_NEW).unwrap();
+    std::fs::write(&resume_path, AGY_1_5_14_SESSION_RESUME).unwrap();
+
+    let py = r#"#!/usr/bin/env python3
+import json, os, sys
+
+log_path = os.environ["TEST_FRAME_LOG"]
+init_body = json.loads(open(os.environ["TEST_INIT_PATH"]).read())
+new_body = json.loads(open(os.environ["TEST_NEW_PATH"]).read())
+resume_body = json.loads(open(os.environ["TEST_RESUME_PATH"]).read())
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    with open(log_path, "a") as f:
+        f.write(json.dumps(msg) + "\n")
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": req_id, "result": init_body})
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": req_id, "result": new_body})
+    elif method == "session/resume":
+        send({"jsonrpc": "2.0", "id": req_id, "result": resume_body})
+    elif method == "session/set_mode":
+        mode_id = msg["params"]["modeId"]
+        sid = msg["params"]["sessionId"]
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "current_mode_update",
+                    "currentModeId": mode_id,
+                },
+            },
+        })
+        send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+"#;
+    std::fs::write(&script, py).unwrap();
+    let mut perms = std::fs::metadata(&script).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script, perms).unwrap();
+
+    let mk_cmd = |log_path: &std::path::Path| HarnessCommand {
+        program: "python3".into(),
+        args: vec![script.display().to_string()],
+        cwd: Some(tmp_dir.display().to_string()),
+        env: vec![
+            ("TEST_FRAME_LOG".into(), log_path.display().to_string()),
+            ("TEST_INIT_PATH".into(), init_path.display().to_string()),
+            ("TEST_NEW_PATH".into(), new_path.display().to_string()),
+            ("TEST_RESUME_PATH".into(), resume_path.display().to_string()),
+        ],
+    };
+
+    // 1. Fresh open_session on agy must apply default "auto" mode via session/set_mode.
+    let adapter_open = AntigravityAdapter::with_command(mk_cmd(&log_open));
+    adapter_open.open_session().await.unwrap();
+    let open_frames: Vec<Value> = std::fs::read_to_string(&log_open)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let open_set_modes: Vec<&Value> = open_frames
+        .iter()
+        .filter(|m| m.get("method").and_then(Value::as_str) == Some("session/set_mode"))
+        .collect();
+    assert_eq!(
+        open_set_modes.len(),
+        1,
+        "agy open_session must invoke session/set_mode(auto) once, got {open_set_modes:?}"
+    );
+    assert_eq!(open_set_modes[0]["params"]["modeId"], "auto");
+    assert_eq!(
+        adapter_open.acp_state().await.unwrap()["session"]["modes"]["currentModeId"],
+        "auto"
+    );
+    adapter_open.kill().await;
+
+    // 2. Resumed headless agy session must also apply "auto" mode via session/set_mode.
+    let adapter_resume = AntigravityAdapter::with_command(mk_cmd(&log_resume));
+    adapter_resume.resume(AGY_1_5_14_SESSION_ID).await.unwrap();
+    let resume_frames: Vec<Value> = std::fs::read_to_string(&log_resume)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let resume_set_modes: Vec<&Value> = resume_frames
+        .iter()
+        .filter(|m| m.get("method").and_then(Value::as_str) == Some("session/set_mode"))
+        .collect();
+    assert_eq!(
+        resume_set_modes.len(),
+        1,
+        "agy resume must invoke session/set_mode(auto) once, got {resume_set_modes:?}"
+    );
+    assert_eq!(resume_set_modes[0]["params"]["modeId"], "auto");
+    assert_eq!(
+        adapter_resume.acp_state().await.unwrap()["session"]["modes"]["currentModeId"],
+        "auto"
+    );
+    adapter_resume.kill().await;
+
+    // 3. Explicit initial_session_mode (e.g. "plan") overrides the default "auto" mode.
+    let log_plan = tmp_dir.join("plan.jsonl");
+    let ctx_plan = LaunchCtx {
+        cwd: Some(tmp_dir.display().to_string()),
+        initial_session_mode: Some("plan".into()),
+        ..Default::default()
+    };
+    let adapter_plan =
+        AntigravityAdapter::with_command_and_context(mk_cmd(&log_plan), ctx_plan);
+    adapter_plan.resume(AGY_1_5_14_SESSION_ID).await.unwrap();
+    let plan_frames: Vec<Value> = std::fs::read_to_string(&log_plan)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .collect();
+    let plan_set_modes: Vec<&Value> = plan_frames
+        .iter()
+        .filter(|m| m.get("method").and_then(Value::as_str) == Some("session/set_mode"))
+        .collect();
+    assert_eq!(plan_set_modes.len(), 1);
+    assert_eq!(plan_set_modes[0]["params"]["modeId"], "plan");
+    assert_eq!(
+        adapter_plan.acp_state().await.unwrap()["session"]["modes"]["currentModeId"],
+        "plan"
+    );
+    adapter_plan.kill().await;
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+fn text_chunks(events: Vec<nexus_agent::StreamEvent>) -> Vec<String> {
+    events
+        .into_iter()
+        .filter(|e| e.kind == AgentUpdateKind::Text)
+        .filter_map(|e| e.data.get("text").and_then(|v| v.as_str()).map(str::to_owned))
+        .collect()
+}
+
+// T-1050: agy 1.5.27 advertises `compact` through ACP `available_commands_update` right after
+// `session/new`. Headless compact must send that advertised command, not fail closed.
+#[tokio::test]
+async fn agy_compact_sends_the_advertised_acp_compact_command() {
+    let adapter = AntigravityAdapter::with_command(fake_command(vec![(
+        "FAKE_ACP_ADVERTISE_COMMANDS".into(),
+        "1".into(),
+    )]));
+    adapter.open_session().await.expect("open_session");
+
+    adapter.compact().await.expect("advertised compact");
+
+    let chunks = text_chunks(adapter.stream_updates().await.expect("stream_updates"));
+    assert_eq!(chunks, vec!["echo: ".to_string(), "/compact".to_string()]);
+    adapter.kill().await;
+}
+
+// Without an advertised `compact`, compact fails closed and nothing reaches the model.
+#[tokio::test]
+async fn agy_compact_fails_closed_when_the_session_does_not_advertise_compact() {
+    let adapter = AntigravityAdapter::with_command(fake_command(vec![]));
+    adapter.open_session().await.expect("open_session");
+
+    assert!(adapter.compact().await.is_err(), "unadvertised compact must fail closed");
+
+    let chunks = text_chunks(adapter.stream_updates().await.expect("stream_updates"));
+    assert!(chunks.iter().all(|c| !c.contains("/compact")), "{chunks:?}");
+    adapter.kill().await;
+}

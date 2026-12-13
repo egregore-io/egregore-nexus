@@ -20,6 +20,8 @@ export interface ConversationView {
   /** Pane head. */
   title: string;
   topic?: string;
+  /** One-line status under the title on the phone header (e.g. "Working · Building the layout"). */
+  subtitle?: string;
   /** A leading glyph (channels/teams). Mutually exclusive with `presence`. */
   glyph?: string;
   /** A leading presence dot (DMs). Mutually exclusive with `glyph`. */

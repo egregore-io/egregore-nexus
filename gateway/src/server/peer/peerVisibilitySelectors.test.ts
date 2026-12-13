@@ -1,6 +1,9 @@
 // @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from "vitest";
-vi.mock("../daemon/ipc", () => ({ callDaemonQuery: vi.fn() }));
+vi.mock("../daemon/ipc", async (importActual) => ({
+  GATEWAY_SERVICE_IPC_CALLER: (await importActual<typeof import("../daemon/ipc")>()).GATEWAY_SERVICE_IPC_CALLER,
+  callDaemonQuery: vi.fn(),
+}));
 import { callDaemonQuery } from "../daemon/ipc";
 import type { PeerAgentSnapshot } from "./protocol";
 import {
@@ -148,12 +151,13 @@ describe("local peer visibility selectors", () => {
     expect(resolver).not.toHaveBeenCalled();
   });
 
-  it("queries only the read-only existing Core group method using the exact operator envelope and one-second bound", async () => {
+  it("queries only the read-only existing Core group method using the exact gateway service envelope and one-second bound", async () => {
     vi.mocked(callDaemonQuery).mockResolvedValueOnce({ exists: true, agentIds: ["opaque-id-b", "agent-a", "agent-a"] });
     expect(await resolvePeerVisibilityGroup("old-team")).toEqual({ exists: true, agentIds: ["agent-a", "opaque-id-b"] });
     expect(callDaemonQuery).toHaveBeenCalledExactlyOnceWith("local.peerVisibility.resolveGroup", { group: "old-team" }, {
-      name: "operator", project: "default", sessionId: "local-operator", runtimeId: "local-operator",
-      kind: "human", locality: "local", tier: "admin",
+      // T-1234: the Gateway's own service principal, not the human local operator.
+      name: "Nexus Gateway", project: "default", sessionId: "gateway-service", runtimeId: "gateway-service",
+      kind: "app", locality: "local", access: "gateway", principalId: "gateway", tier: "admin",
     }, { timeoutMs: 1000, signal: expect.any(AbortSignal) });
   });
 

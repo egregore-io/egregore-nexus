@@ -14,6 +14,7 @@ pub(crate) fn spec<'a>(topic_id: &TopicId, subscribers: &'a [Recipient]) -> Writ
         thread: None,
         topic: Some(topic_id.clone()),
         dm_name: None,
+        dm_agent_id: None,
         thread_name: None,
         topic_name: Some(topic_id.0.clone()),
         project: None,

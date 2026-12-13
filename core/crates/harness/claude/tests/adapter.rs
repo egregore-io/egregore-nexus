@@ -175,3 +175,20 @@ async fn adapter_kill_dispatches_to_engine() {
     adapter.kill().await;
     adapter.kill().await;
 }
+
+// T-1050: claude-agent-acp 0.114.0 advertises `compact` after `session/new`; headless compact
+// sends that advertised command instead of failing closed.
+#[tokio::test]
+async fn claude_compact_sends_the_advertised_acp_compact_command() {
+    let adapter = ClaudeAdapter::with_command(HarnessCommand {
+        env: vec![("FAKE_ACP_ADVERTISE_COMMANDS".to_string(), "1".to_string())],
+        ..fake_command()
+    });
+    adapter.open_session().await.expect("open_session");
+
+    adapter.compact().await.expect("advertised compact");
+
+    let chunks = reply_chunks(adapter.stream_updates().await.expect("stream_updates"));
+    assert_eq!(chunks, vec!["echo: ".to_string(), "/compact".to_string()]);
+    adapter.kill().await;
+}

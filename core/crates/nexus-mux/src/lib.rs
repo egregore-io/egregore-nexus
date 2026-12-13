@@ -44,11 +44,41 @@ pub const PROTOCOL_VERSION: u32 = 2;
 /// with surviving pre-upgrade `mux-host` processes (automated fenced writes fail closed).
 pub const LEGACY_PROTOCOL_VERSION: u32 = 1;
 
-/// Default headless PTY width (columns) when no active driver has resized yet.
-pub const DEFAULT_COLS: u16 = 120;
+/// Default headless PTY width (columns) when no active driver is attached.
+pub const DEFAULT_COLS: u16 = 200;
 
-/// Default headless PTY height (rows) when no active driver has resized yet.
-pub const DEFAULT_ROWS: u16 = 40;
+/// Default headless PTY height (rows) when no active driver is attached.
+pub const DEFAULT_ROWS: u16 = 50;
+
+/// Minimum PTY width (columns) a `Driver` client is permitted to resize an agent PTY to.
+/// Prevents narrow/mobile clients (e.g. 61x25) from shrinking the agent composer off-screen.
+pub const MIN_DRIVER_COLS: u16 = 100;
+
+/// Minimum PTY height (rows) a `Driver` client is permitted to resize an agent PTY to.
+pub const MIN_DRIVER_ROWS: u16 = 30;
+
+/// Environment variable overriding the detached PTY width (columns).
+pub const DETACHED_PTY_COLS_ENV: &str = "NEXUS_DETACHED_PTY_COLS";
+
+/// Environment variable overriding the detached PTY height (rows).
+pub const DETACHED_PTY_ROWS_ENV: &str = "NEXUS_DETACHED_PTY_ROWS";
+
+/// Resolve the sane detached PTY geometry (`(cols, rows)`), configurable via
+/// `NEXUS_DETACHED_PTY_COLS` and `NEXUS_DETACHED_PTY_ROWS` and clamped to at least
+/// `(MIN_DRIVER_COLS, MIN_DRIVER_ROWS)`.
+pub fn detached_pty_size() -> (u16, u16) {
+    let cols = std::env::var(DETACHED_PTY_COLS_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .unwrap_or(DEFAULT_COLS)
+        .max(MIN_DRIVER_COLS);
+    let rows = std::env::var(DETACHED_PTY_ROWS_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .unwrap_or(DEFAULT_ROWS)
+        .max(MIN_DRIVER_ROWS);
+    (cols, rows)
+}
 
 /// Default bounded scrollback history retained per agent inside `mux-host`.
 pub const DEFAULT_SCROLLBACK_LINES: usize = 10_000;

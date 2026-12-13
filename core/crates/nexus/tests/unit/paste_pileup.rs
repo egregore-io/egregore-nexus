@@ -200,6 +200,9 @@ impl TerminalWriter for Fakeclaude {
                             session_id: Some("native_t1030".into()),
                             prompt_id: Some(pid),
                             kind: Some("UserPromptSubmit".into()),
+                            source: None,
+                            trigger: None,
+                            custom_instructions: None,
                             valid: true,
                             prompt: Some(submitted_entry.clone()),
                             agent_id: None,
@@ -208,6 +211,7 @@ impl TerminalWriter for Fakeclaude {
                             model: None,
                             task: None,
                             model_switch: None,
+                            background_tasks: None,
                         };
                         completion.observe_hooks(&[hook], Some(offset), true);
                         let row = TranscriptUserInputRow {

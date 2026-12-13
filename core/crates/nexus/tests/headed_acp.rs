@@ -23,6 +23,7 @@ use tokio::sync::{broadcast, Notify};
 #[derive(Default)]
 struct Fake {
     stale: AtomicBool,
+    uses_native_result: AtomicBool,
     prompts: Mutex<Vec<String>>,
     observers: Mutex<Vec<Arc<dyn TurnAcceptanceObserver>>>,
     admit: Mutex<VecDeque<Result<OperatorPromptAdmission, String>>>,
@@ -36,6 +37,9 @@ struct Fake {
 impl HeadedTurnPort for Fake {
     fn is_current(&self) -> bool {
         !self.stale.load(Ordering::SeqCst)
+    }
+    fn uses_native_result(&self) -> bool {
+        self.uses_native_result.load(Ordering::SeqCst)
     }
     async fn admit_prompt(
         &self,
@@ -334,6 +338,68 @@ async fn cancel_interrupts_and_reports_cancelled_only_on_native_turn_end() {
         rig.next().await.value()["result"]["stopReason"],
         "cancelled"
     );
+}
+
+/// T-1050 (Nexus 7.3 real binary): an interrupted headed Claude turn has no `Stop` hook and so no
+/// `TurnEnd`; its native evidence is the transcript's structured interrupted record, which the
+/// daemon settles through `TurnAcceptanceObserver::input_interrupted`. The ACP prompt must resolve
+/// `cancelled` from that evidence instead of hanging forever.
+#[tokio::test]
+async fn cancel_settles_cancelled_on_native_interrupted_record_without_turn_end() {
+    let mut rig = rig();
+    rig.send(PROMPT).await;
+    rig.next().await;
+    let observer = rig.observer().await;
+    observer.accepted().await;
+    rig.next().await;
+    rig.send(r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"primary"}}"#)
+        .await;
+    for _ in 0..200 {
+        if rig.fake.interrupts.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(rig.fake.interrupts.load(Ordering::SeqCst), 1);
+    rig.quiet().await;
+    observer
+        .input_interrupted("prompt interrupted before reply", true)
+        .await
+        .unwrap();
+    let result = rig.next().await;
+    assert_eq!(result.value()["result"]["stopReason"], "cancelled");
+    assert_eq!(
+        result.value()["result"]["_meta"]["nexus"]["evidence"],
+        "native-interrupted-record"
+    );
+    // A late TurnEnd (or a repeated settlement) never produces a second result.
+    update(&rig.tx, "s_headed", AgentUpdateKind::TurnEnd, json!({}));
+    observer
+        .input_interrupted("prompt interrupted before reply", true)
+        .await
+        .unwrap();
+    rig.quiet().await;
+}
+
+/// An interrupt that did not come through ACP (Esc in the terminal, Lens Stop) still ends this
+/// prompt: the turn is over and the client must not wait forever.
+#[tokio::test]
+async fn native_interrupt_without_acp_cancel_settles_the_prompt_cancelled() {
+    let mut rig = rig();
+    rig.send(PROMPT).await;
+    rig.next().await;
+    let observer = rig.observer().await;
+    observer.accepted().await;
+    rig.next().await;
+    observer
+        .input_interrupted("prompt interrupted before reply", true)
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.next().await.value()["result"]["stopReason"],
+        "cancelled"
+    );
+    assert_eq!(rig.fake.interrupts.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -1563,6 +1629,44 @@ impl HeadedUpdateFeed for GatedUpdateFeed {
         }
         Ok(frame)
     }
+}
+
+#[tokio::test]
+async fn correlated_terminal_follows_already_published_text() {
+    let fake = Arc::new(Fake::default());
+    fake.uses_native_result.store(true, Ordering::SeqCst);
+    let publisher = GatewayStreamPublisher::new(16);
+    let tgt = target(None);
+    let gate = Arc::new(AtomicBool::new(true));
+    let parked = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let feed = Box::new(GatedUpdateFeed {
+        rx: publisher.subscribe(),
+        gate_before_recv: gate.clone(),
+        gate_after_recv: Arc::new(AtomicBool::new(false)),
+        parked: parked.clone(),
+        release: release.clone(),
+    });
+    let attachment = headed_acp::attach(
+        fake.clone(),
+        &tgt,
+        HeadedUpdateSource::from_publisher_with_feed(&publisher, &tgt.session_id.0, feed),
+    )
+    .unwrap();
+    let mut rig = Rig { fake, tx: publisher, attachment };
+    tokio::time::timeout(Duration::from_secs(2), parked.notified()).await.unwrap();
+    rig.send(PROMPT).await;
+    assert_eq!(rig.next().await.value()["params"]["stage"], "terminal_received");
+    let observer = rig.observer().await;
+    observer.accepted().await;
+    assert_eq!(rig.next().await.value()["params"]["stage"], "api_accepted");
+
+    update(&rig.tx, "s_headed", AgentUpdateKind::Text, json!({"text":"final text"}));
+    observer.native_result(nexus_pty::NativeTurnResult::Completed).await;
+    gate.store(false, Ordering::SeqCst);
+    release.notify_one();
+    assert_eq!(rig.next().await.value()["params"]["update"]["content"]["text"], "final text");
+    assert_eq!(rig.next().await.value()["result"]["stopReason"], "end_turn");
 }
 
 #[tokio::test]

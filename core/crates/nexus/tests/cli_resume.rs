@@ -192,6 +192,8 @@ async fn cli_resume_submits_exact_canonical_revive_without_launch_attach_or_prom
             &read,
             ResumeArgs {
                 target: "rex".into(),
+                headless: false,
+                headed: false,
             },
             false,
         )
@@ -251,7 +253,19 @@ async fn cli_resume_by_headed_opencode_session_keeps_that_exact_identity() {
     let target = registered.session_id.0.clone();
     let task =
         tokio::spawn(
-            async move { resume::resume(&store, &read, ResumeArgs { target }, false).await },
+            async move {
+                resume::resume(
+                    &store,
+                    &read,
+                    ResumeArgs {
+                        target,
+                        headless: false,
+                        headed: false,
+                    },
+                    false,
+                )
+                .await
+            },
         );
     let row = wait_for_nth_command(&state.store, 1).await;
     CommandIntents::new(&state.store)
@@ -283,7 +297,19 @@ async fn cli_resume_rejects_a_daemon_success_that_replaces_the_selected_session(
     let target = original.0.clone();
     let task =
         tokio::spawn(
-            async move { resume::resume(&store, &read, ResumeArgs { target }, true).await },
+            async move {
+                resume::resume(
+                    &store,
+                    &read,
+                    ResumeArgs {
+                        target,
+                        headless: false,
+                        headed: false,
+                    },
+                    true,
+                )
+                .await
+            },
         );
     let row = wait_for_nth_command(&state.store, 1).await;
     CommandIntents::new(&state.store)
@@ -335,6 +361,8 @@ async fn cli_resume_rejects_missing_resume_id_before_enqueue() {
         &read,
         ResumeArgs {
             target: "harbor".into(),
+            headless: false,
+            headed: false,
         },
         false,
     )
@@ -409,6 +437,8 @@ async fn cli_resume_preserves_headless_acp_agy_transport_and_cwd() {
             &read,
             ResumeArgs {
                 target: "kane".into(),
+                headless: false,
+                headed: false,
             },
             false,
         )
@@ -829,6 +859,7 @@ async fn daemon_headless_resume_fails_closed_when_unmatched_instead_of_fresh_ses
                 headless: true,
                 backend: Some("acp".into()),
                 auto_reply: None,
+                launch_config: None,
             },
             "default",
             None,
@@ -987,6 +1018,7 @@ async fn stable_agent_id_headless_resume_enforces_exact_key_and_transport() {
     );
 
     let state = AppState::wire_pty_with_registry(store.clone(), &Config::default(), registry);
+    state.skip_revive_readiness_for_test();
     state.wait_for_runtime_identity_ready().await.unwrap();
 
     let acp_sid = SessionId("s_aid_acp_158".into());
@@ -1072,6 +1104,7 @@ async fn stable_agent_id_headless_resume_enforces_exact_key_and_transport() {
                 headless: true,
                 backend: Some("acp".into()),
                 auto_reply: None,
+                launch_config: None,
             },
             "default",
             None,
@@ -1096,6 +1129,7 @@ async fn stable_agent_id_headless_resume_enforces_exact_key_and_transport() {
                 headless: true,
                 backend: Some("acp".into()),
                 auto_reply: None,
+                launch_config: None,
             },
             "default",
             None,
@@ -1120,6 +1154,7 @@ async fn stable_agent_id_headless_resume_enforces_exact_key_and_transport() {
                 headless: true,
                 backend: Some("acp".into()),
                 auto_reply: None,
+                launch_config: None,
             },
             "default",
             None,
@@ -1177,6 +1212,7 @@ async fn stable_agent_id_headless_resume_enforces_exact_key_and_transport() {
                 headless: true,
                 backend: Some("acp".into()),
                 auto_reply: None,
+                launch_config: None,
             },
             "default",
             None,
@@ -1208,6 +1244,7 @@ async fn stable_agent_id_headless_resume_enforces_exact_key_and_transport() {
                 headless: true,
                 backend: Some("acp".into()),
                 auto_reply: None,
+                launch_config: None,
             },
             "default",
             None,
@@ -1219,6 +1256,7 @@ async fn stable_agent_id_headless_resume_enforces_exact_key_and_transport() {
         log.lock().unwrap().resumed_keys,
         vec!["acp-key-158".to_string()]
     );
+    state.shutdown_startup_revive_coordinator().await;
 }
 
 #[tokio::test]
@@ -1246,6 +1284,7 @@ async fn acp_resume_checks_requested_key_under_lifecycle_lease_and_rejects_rebin
     );
 
     let state = AppState::wire_pty_with_registry(store.clone(), &Config::default(), registry);
+    state.skip_revive_readiness_for_test();
     state.wait_for_runtime_identity_ready().await.unwrap();
 
     let session = SessionId("s_rebind_158".into());
@@ -1311,6 +1350,7 @@ async fn acp_resume_checks_requested_key_under_lifecycle_lease_and_rejects_rebin
                     headless: true,
                     backend: Some("acp".into()),
                     auto_reply: None,
+                    launch_config: None,
                 },
                 "default",
                 None,
@@ -1366,6 +1406,7 @@ async fn acp_resume_checks_requested_key_under_lifecycle_lease_and_rejects_rebin
                 headless: true,
                 backend: Some("acp".into()),
                 auto_reply: None,
+                launch_config: None,
             },
             "default",
             None,
@@ -1381,6 +1422,7 @@ async fn acp_resume_checks_requested_key_under_lifecycle_lease_and_rejects_rebin
         recorded.resumed_keys,
         vec!["conv-successor-158".to_string()]
     );
+    state.shutdown_startup_revive_coordinator().await;
 }
 
 #[tokio::test]

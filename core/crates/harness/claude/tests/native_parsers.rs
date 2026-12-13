@@ -635,3 +635,377 @@ fn api_request_snapshot_records_are_not_conversation() {
         "message": {"role": "assistant", "content": [{"type": "text", "text": reply}]}}});
     assert!(parse_transcript_line(&wrapped.to_string()).is_none());
 }
+
+#[test]
+fn titled_composer_top_border_masks_reply_dialog_markers_and_preserves_native_queue() {
+    use nexus_harness_claude::native::input_recovery::{
+        blocking_dialog, is_queue_edit_hint, native_queue_entries,
+    };
+    use nexus_harness_claude::native::model_catalog::{command_surface, CommandSurface};
+
+    // Exact Claude Code 2.1.334 named-session layout: session title painted inside top border,
+    // with the assistant reply above containing a DIALOG_MARKERS phrase ("permission request").
+    let idle_titled_screen = "\
+  2. Ask @Plank to run ls /home/developer/Downloads/temp. It should run, and any permission request should appear in Lens.
+  3. Optional: ! nexus switch Plank --headed
+
+✽ Crunched for 7s · done 10:35 AM
+────────────────────────────────────────────────────────── Egregore lens (2) ──
+❯ 
+───────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+
+    assert_eq!(
+        blocking_dialog(idle_titled_screen),
+        None,
+        "reply prose above a live titled Claude composer must not trigger blocking_dialog"
+    );
+    assert_eq!(command_surface(idle_titled_screen), CommandSurface::EmptyComposer);
+
+    // Real dialog chrome BELOW the titled composer must still block.
+    let real_dialog_below = format!("{idle_titled_screen}\nEnter to select");
+    assert!(blocking_dialog(&real_dialog_below).is_some());
+
+    // Mid-turn queued prompt directly above a titled composer top border must be detected by
+    // native_queue_entries and is_queue_edit_hint must classify the queue-edit hint as empty.
+    let queued_titled_screen = "\
+❯ so the steps if plank is dead?
+  ⎿  Queued · ctrl+enter to send now
+
+✶ Caramelizing…
+────────────────────────────────────────────────────────── Egregore lens (2) ──
+❯ Press up to edit queued messages
+────────────────────────────────────────────────── esc to interrupt ───────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)";
+
+    assert_eq!(
+        blocking_dialog(queued_titled_screen),
+        None,
+        "mid-turn queued prompt above titled composer must not trigger blocking_dialog"
+    );
+    assert_eq!(
+        native_queue_entries(queued_titled_screen),
+        vec!["so the steps if plank is dead?"]
+    );
+    assert!(is_queue_edit_hint(queued_titled_screen, 5, 6));
+}
+
+#[test]
+fn is_composer_top_border_accepts_rules_and_titles_only() {
+    use nexus_harness_claude::native::input_recovery::is_composer_top_border;
+
+    assert!(is_composer_top_border("────────"));
+    assert!(is_composer_top_border(
+        "────────────────────────────────────────────────────────── Egregore lens (2) ──"
+    ));
+    assert!(is_composer_top_border("────── my session ──"));
+
+    // Rejects overflow borders, malformed rules, boxed tables, prompt glyphs, and dialog headers.
+    assert!(!is_composer_top_border("─── ↑ 3 more ───"));
+    assert!(!is_composer_top_border("────────Egregore──"));
+    assert!(!is_composer_top_border("──────── Egregore"));
+    assert!(!is_composer_top_border("─── x ──"));
+    assert!(!is_composer_top_border("────── │ title │ ──"));
+    assert!(!is_composer_top_border("────── ❯ hi ──"));
+    assert!(!is_composer_top_border("────── Permission request ──"));
+}
+
+#[test]
+fn unwrap_pasted_content_and_transcript_queue_state() {
+    use nexus_harness_claude::native::transcript::{
+        transcript_queue_operation, unwrap_claude_pasted_content, ClaudeTranscriptQueueState,
+        TranscriptQueueOperationKind,
+    };
+    use serde_json::json;
+
+    // 1. Pasted content unwrapping (whole wrapper + embedded + passthrough)
+    assert_eq!(
+        unwrap_claude_pasted_content(
+            "<pasted_content id=\"b8cf\">\n<nexus-batch>hi</nexus-batch>\n</pasted_content id=\"b8cf\">"
+        ),
+        "<nexus-batch>hi</nexus-batch>"
+    );
+    assert_eq!(
+        unwrap_claude_pasted_content(
+            "prefix <pasted_content id=\"a1\">\nmid\n</pasted_content id=\"a1\"> suffix"
+        ),
+        "prefix mid suffix"
+    );
+    assert_eq!(unwrap_claude_pasted_content("plain text"), "plain text");
+
+    // 2. Parsing queue-operation records (sidechains ignored)
+    let enq = transcript_queue_operation(&json!({
+        "type": "queue-operation",
+        "operation": "enqueue",
+        "sessionId": "s1",
+        "content": "<pasted_content id=\"x1\">\nhello\n</pasted_content id=\"x1\">"
+    }))
+    .expect("enqueue parsed");
+    assert_eq!(enq.kind, TranscriptQueueOperationKind::Enqueue);
+    assert!(transcript_queue_operation(&json!({
+        "type": "queue-operation",
+        "operation": "enqueue",
+        "isSidechain": true,
+        "content": "sidechain"
+    }))
+    .is_none());
+
+    // 3. State machine: unbound -> None, bind -> seed tail + dedup by end_offset
+    let mut state = ClaudeTranscriptQueueState::default();
+    assert_eq!(state.entries(), None);
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "t1165-2a-parser-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let path = tmp_dir.join("transcript.jsonl");
+    let line1 = json!({
+        "type": "queue-operation",
+        "operation": "enqueue",
+        "sessionId": "s1",
+        "content": "<task-notification>\n<task-id>bg1</task-id>\n</task-notification>"
+    });
+    let line2 = json!({
+        "type": "queue-operation",
+        "operation": "enqueue",
+        "sessionId": "s1",
+        "content": "<pasted_content id=\"x1\">\nseeded prompt\n</pasted_content id=\"x1\">"
+    });
+    let seeded_text = format!("{line1}\n{line2}\n");
+    std::fs::write(&path, &seeded_text).unwrap();
+
+    state.bind_source(&path, Some("fid_1"), seeded_text.len() as u64);
+    assert_eq!(state.entries(), Some(vec!["seeded prompt".to_string()]));
+
+    // P1-1: Dequeue must pop the internal <task-notification> FIFO slot ahead of "seeded prompt",
+    // leaving "seeded prompt" intact until a second Dequeue or reconcile consumes it!
+    let mut deq_internal = transcript_queue_operation(&json!({
+        "type": "queue-operation",
+        "operation": "dequeue",
+        "sessionId": "s1"
+    }))
+    .unwrap();
+    deq_internal.end_offset = seeded_text.len() as u64 + 10;
+    state.apply_operation(&deq_internal);
+    assert_eq!(
+        state.entries(),
+        Some(vec!["seeded prompt".to_string()]),
+        "dequeue of leading <task-notification> must not pop the user prompt behind it"
+    );
+
+    // Re-applying seeded record at its exact end_offset must be deduplicated (no duplicate).
+    let mut dup_op = transcript_queue_operation(&line2).unwrap();
+    dup_op.end_offset = seeded_text.len() as u64;
+    assert!(!state.apply_operation(&dup_op));
+    assert_eq!(state.entries(), Some(vec!["seeded prompt".to_string()]));
+
+    // Non-matching remove must NOT drop an unrelated live entry.
+    let mut unrelated_rm = transcript_queue_operation(&json!({
+        "type": "queue-operation",
+        "operation": "remove",
+        "content": "some older entry"
+    }))
+    .unwrap();
+    unrelated_rm.end_offset = seeded_text.len() as u64 + 50;
+    state.apply_operation(&unrelated_rm);
+    assert_eq!(state.entries(), Some(vec!["seeded prompt".to_string()]));
+
+    // User row reconciliation clears matching entry even without remove/dequeue.
+    state.reconcile_user_input(
+        "<pasted_content id=\"x1\">\nseeded prompt\n</pasted_content id=\"x1\">",
+    );
+    assert_eq!(state.entries(), Some(Vec::new()));
+
+    // P1-1: Remove of an internal <task-notification> removes that slot without disturbing a
+    // user prompt queued behind it.
+    let mut enq_notif = transcript_queue_operation(&line1).unwrap();
+    enq_notif.end_offset = seeded_text.len() as u64 + 60;
+    assert!(!state.apply_operation(&enq_notif));
+    let mut enq_user = transcript_queue_operation(&json!({
+        "type": "queue-operation",
+        "operation": "enqueue",
+        "content": "after notif"
+    }))
+    .unwrap();
+    enq_user.end_offset = seeded_text.len() as u64 + 80;
+    assert!(state.apply_operation(&enq_user));
+    let mut rm_notif = transcript_queue_operation(&json!({
+        "type": "queue-operation",
+        "operation": "remove",
+        "content": "<task-notification>\n<task-id>bg1</task-id>\n</task-notification>"
+    }))
+    .unwrap();
+    rm_notif.end_offset = seeded_text.len() as u64 + 90;
+    state.apply_operation(&rm_notif);
+    assert_eq!(state.entries(), Some(vec!["after notif".to_string()]));
+
+    // Rotation resets tracked queue state cleanly.
+    let mut enq2 = transcript_queue_operation(&json!({
+        "type": "queue-operation",
+        "operation": "enqueue",
+        "content": "before rotation"
+    }))
+    .unwrap();
+    enq2.end_offset = seeded_text.len() as u64 + 100;
+    assert!(state.apply_operation(&enq2));
+    assert_eq!(
+        state.entries(),
+        Some(vec!["after notif".to_string(), "before rotation".to_string()])
+    );
+
+    let path2 = tmp_dir.join("transcript-rotated.jsonl");
+    std::fs::write(&path2, "").unwrap();
+    assert!(!state.bind_source(&path2, Some("fid_2"), 0));
+    assert_eq!(state.entries(), Some(Vec::new()));
+
+    // P1-2a: Missing/NotFound transcript (`file_id = None`) unbinds so cold-boot screen fallback stays active.
+    assert!(!state.bind_source(&tmp_dir.join("missing.jsonl"), None, 0));
+    assert_eq!(state.entries(), None);
+
+    // P1-2b + P2-1: Same-`file_id` in-place truncation (`file_len < last_end_offset`) resets watermark
+    // and re-seeds / accepts lower-offset ops, returning `true` when visible entries are seeded.
+    let seeded_after_trunc = format!("{line2}\n");
+    std::fs::write(&path2, &seeded_after_trunc).unwrap();
+    assert!(state.bind_source(&path2, Some("fid_2"), seeded_after_trunc.len() as u64));
+    assert_eq!(state.entries(), Some(vec!["seeded prompt".to_string()]));
+
+    // Advance watermark to 1000, then truncate file in-place to 0 bytes with same fid_2.
+    let mut high_op = transcript_queue_operation(&json!({
+        "type": "queue-operation",
+        "operation": "dequeue"
+    }))
+    .unwrap();
+    high_op.end_offset = 1000;
+    state.apply_operation(&high_op);
+    assert_eq!(state.entries(), Some(Vec::new()));
+
+    std::fs::write(&path2, "").unwrap();
+    assert!(!state.bind_source(&path2, Some("fid_2"), 0));
+    let mut low_op = transcript_queue_operation(&json!({
+        "type": "queue-operation",
+        "operation": "enqueue",
+        "content": "post-truncation prompt"
+    }))
+    .unwrap();
+    low_op.end_offset = 42;
+    assert!(state.apply_operation(&low_op));
+    assert_eq!(
+        state.entries(),
+        Some(vec!["post-truncation prompt".to_string()])
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn claude_ctrl_x_ctrl_s_queued_chrome_recognized() {
+    let screen = "\
+────────────────────────────────────────
+❯ ALPHA_SHOULD_NOT_RUN
+  ⎿  Queued · ctrl+x ctrl+s to send now
+────────────────────────────────────────
+❯
+────────────────────────────────────────
+  Press up to edit queued messages
+";
+    let entries = nexus_harness_claude::native::input_recovery::native_queue_entries(screen);
+    assert_eq!(
+        entries,
+        vec!["ALPHA_SHOULD_NOT_RUN".to_string()],
+        "Claude v2.1.334 ctrl+x ctrl+s queued chrome must be recognized by native_queue_entries"
+    );
+}
+
+#[test]
+fn queued_status_parses_ctrl_x_ctrl_s_and_legacy_ctrl_enter_strictly() {
+    use nexus_harness_claude::native::input_recovery::{
+        is_queue_edit_hint, native_queue_entries, QUEUED_STATUS, QUEUED_STATUS_LEGACY,
+        QUEUE_EDIT_HINT,
+    };
+
+    assert_eq!(QUEUED_STATUS, "⎿  Queued · ctrl+x ctrl+s to send now");
+    assert_eq!(QUEUED_STATUS_LEGACY, "⎿  Queued · ctrl+enter to send now");
+
+    let modern_queued_screen = format!(
+        "\
+ ▐▛███▛█   Claude Code v2.1.334
+
+❯ running tool turn
+
+❯ queued prompt A
+  {QUEUED_STATUS}
+
+✶ Caramelizing…
+  ⎿ \u{a0}Tip: Start small, ask Claude for a plan, and check its edits
+
+────────────────────────────────────────────────────────────────
+❯\u{a0}{QUEUE_EDIT_HINT}
+────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt"
+    );
+    assert_eq!(
+        native_queue_entries(&modern_queued_screen),
+        vec!["queued prompt A"]
+    );
+    let modern_queued_lines: Vec<&str> = modern_queued_screen.lines().collect();
+    let prompt_idx = modern_queued_lines
+        .iter()
+        .position(|line| line.starts_with("❯\u{a0}Press"))
+        .unwrap();
+    assert!(is_queue_edit_hint(
+        &modern_queued_screen,
+        prompt_idx,
+        prompt_idx + 1
+    ));
+
+    // Legacy v2.1.328 and mixed queues + todo activity chrome continue to parse.
+    let screen_mixed = format!(
+        "\
+❯ first legacy
+  {QUEUED_STATUS_LEGACY}
+❯ second v21334
+  {QUEUED_STATUS}
+
+✶ Caramelizing… (esc to interrupt · ctrl+t to hide todos)
+  ⎿  ☐ Check build
+     ☒ Write tests
+
+────────────────────────────────────────────────────────────────
+❯\u{a0}{QUEUE_EDIT_HINT}
+────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt"
+    );
+    assert_eq!(
+        native_queue_entries(&screen_mixed),
+        vec!["first legacy", "second v21334"]
+    );
+    let lines_mixed: Vec<&str> = screen_mixed.lines().collect();
+    let prompt_mixed = lines_mixed
+        .iter()
+        .position(|line| line.starts_with("❯\u{a0}Press"))
+        .unwrap();
+    assert!(is_queue_edit_hint(
+        &screen_mixed,
+        prompt_mixed,
+        prompt_mixed + 1
+    ));
+
+    // Negative controls: arbitrary prose, missing ⎿ chrome, or non-matching shortcut must NOT match.
+    for non_chrome in [
+        "❯ fake\n  Queued · ctrl+x ctrl+s to send now\n────────\n❯ \n────────",
+        "❯ fake\n  ● Queued · ctrl+x ctrl+s to send now\n────────\n❯ \n────────",
+        "❯ fake\n  ⎿  Queued · alt+enter to send now\n────────\n❯ \n────────",
+        "❯ fake\n  ⎿  Queued · ctrl+x ctrl+s to send later\n────────\n❯ \n────────",
+        "● Quoted transcript:\n❯ quoted\n  ⎿  Queued · ctrl+x ctrl+s to send now\n● reply\n────────\n❯ \n────────",
+        "❯ orphan without composer\n  ⎿  Queued · ctrl+x ctrl+s to send now",
+    ] {
+        assert!(
+            native_queue_entries(non_chrome).is_empty(),
+            "non-chrome input must not parse as native queue: {non_chrome}"
+        );
+    }
+}

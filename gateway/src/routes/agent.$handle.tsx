@@ -13,8 +13,11 @@
 //
 // Lane B: observes `/api/agui/observe?session=<name>` (agent.update stream).
 // Composer: session input (`POST /api/conversation/prompt`) — NOT a bus send.
+import { useState } from "react";
 import { createFileRoute } from "@tanstack/react-router";
-import { useIdentityName } from "@app/identity";
+import { hasDeviceScope } from "@app/deviceAuth";
+import { gatewayFetch } from "@app/gatewayClient";
+import { useCurrentIdentity, useIdentityName } from "@app/identity";
 
 import {
   AgentContext,
@@ -24,6 +27,7 @@ import {
   useAgentSessionView,
 } from "@modules/pane";
 import { ContextPanelContent } from "@modules/shell";
+import { cn } from "@shared/ui";
 
 export const Route = createFileRoute("/agent/$handle")({ component: AgentSessionRoute });
 
@@ -39,10 +43,27 @@ function AgentSessionRoute() {
   const { name, sessionId } = parseHandle(handle);
   const header = useAgentSessionView(name, sessionId || undefined);
   const { facts } = useAgentFacts(name);
+  const identity = useCurrentIdentity().data;
   const operator = useIdentityName();
+  const [interruptPending, setInterruptPending] = useState(false);
+  const [interruptError, setInterruptError] = useState<string | null>(null);
+
   const you = operator
     ? { who: operator, glyph: operator.charAt(0).toUpperCase() }
     : undefined;
+
+  const isDevice = Boolean(identity?.devicePrincipal);
+  const canMessage = hasDeviceScope(identity, "message");
+  const canOperate = hasDeviceScope(identity, "operate");
+  const composerDisabledReason =
+    header.composerDisabledReason ??
+    (isDevice && !canMessage
+      ? "Read-only device — enable Message scope on the host to send messages."
+      : undefined);
+  const operateDisabledReason =
+    isDevice && !canOperate
+      ? "Enable Operate scope on the host to control sessions."
+      : undefined;
 
   const { messages, send, modelStatus } = useAgentSession({
     name,
@@ -58,6 +79,32 @@ function AgentSessionRoute() {
     you,
   });
 
+  async function handleInterrupt() {
+    if (!sessionId || !header.agentId || operateDisabledReason || interruptPending) return;
+    setInterruptPending(true);
+    setInterruptError(null);
+    try {
+      const res = await gatewayFetch("/api/conversation/interrupt", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          name,
+          agentId: header.agentId,
+          expectedSessionId: sessionId,
+          ...(header.remoteNode ? { node: header.remoteNode } : {}),
+        }),
+      });
+      if (!res.ok) {
+        const body = (await res.json().catch(() => null)) as { error?: string } | null;
+        setInterruptError(body?.error ?? `Stop failed (HTTP ${res.status})`);
+      }
+    } catch {
+      setInterruptError("Network error while stopping session.");
+    } finally {
+      setInterruptPending(false);
+    }
+  }
+
   return (
     <>
       <ConversationPane
@@ -67,17 +114,43 @@ function AgentSessionRoute() {
           presence: header.presence,
           topic: header.topic,
           remoteNode: header.remoteNode,
-          composerDisabledReason: header.composerDisabledReason,
+          composerDisabledReason,
           composerPlaceholder: header.composerPlaceholder,
           composerLabel: header.composerLabel,
         }}
         items={messages}
         onSend={send}
-        composerStatus={modelStatus}
+        composerStatus={interruptError ?? modelStatus}
         textRenderer="streamdown"
+        actions={
+          <div className="flex items-center gap-2">
+            {operateDisabledReason && (
+              <span className="text-[11px] text-text-faint">
+                {operateDisabledReason}
+              </span>
+            )}
+            <button
+              type="button"
+              disabled={Boolean(operateDisabledReason) || !sessionId || !header.agentId || interruptPending}
+              title={operateDisabledReason ?? "Interrupt active turn"}
+              onClick={() => { void handleInterrupt(); }}
+              className={cn(
+                "rounded-pill border border-border-subtle bg-[color:var(--lens-fill-active)] px-3 py-1 text-[12px] font-semibold text-text-normal outline-none transition-colors",
+                "hover:border-[color:var(--lens-focus-halo)] hover:bg-bg-hover focus-visible:ring-2 focus-visible:ring-white/20 disabled:cursor-not-allowed disabled:opacity-50",
+              )}
+            >
+              {interruptPending ? "Stopping…" : "Stop"}
+            </button>
+          </div>
+        }
       />
       <ContextPanelContent>
-        <AgentContext facts={facts} session={sessionId || undefined} />
+        <AgentContext
+          facts={facts}
+          session={sessionId || undefined}
+          permissionNotice={isDevice ? "Permission approvals require local host access." : undefined}
+          operateNotice={operateDisabledReason}
+        />
       </ContextPanelContent>
     </>
   );

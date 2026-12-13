@@ -10,6 +10,9 @@ pub fn installed_service_definition_needs_refresh(
     // A refused read-only preflight must not write shutdown-attribution files either.
     ensure_operator_supervision()?;
     let paths = DaemonPaths::resolve();
+    if !is_default_nexus_home(&paths.home) {
+        return Ok(false);
+    }
     #[cfg(target_os = "linux")]
     {
         let supervisor = SystemdUserSupervisor {
@@ -59,6 +62,9 @@ pub fn repair_installed_service_definition_for_upgrade(
 ) -> Result<bool, LifecycleError> {
     ensure_operator_supervision_for("update")?;
     let paths = DaemonPaths::resolve();
+    if !is_default_nexus_home(&paths.home) {
+        return Ok(false);
+    }
     #[cfg(target_os = "linux")]
     {
         let supervisor = SystemdUserSupervisor {

@@ -47,11 +47,15 @@ impl AppState {
                     // previous daemon process. Its outcome is unknowable after restart, so fail closed:
                     // terminal DLQ evidence, never an automatic duplicate prompt.
                     match Inbox::new(&st.store).recover_stale_injecting().await {
-                        Ok(recovered) if recovered.count > 0 => tracing::warn!(
-                            target: "nexus::delivery",
-                            count = recovered.count,
-                            "settled stale delivery attempts as delivery_outcome_unknown"
-                        ),
+                        Ok(recovered) if recovered.count > 0 => {
+                            st.project_delivery_settlements_for_ids(&recovered.in_flight_ids)
+                                .await;
+                            tracing::warn!(
+                                target: "nexus::delivery",
+                                count = recovered.count,
+                                "settled stale delivery attempts as delivery_outcome_unknown"
+                            );
+                        }
                         Ok(_) => {}
                         Err(error) => tracing::error!(
                             target: "nexus::delivery",
@@ -139,6 +143,16 @@ impl AppState {
     #[doc(hidden)]
     pub async fn wait_for_runtime_identity_ready(&self) -> Result<(), NexusError> {
         self.boot_readiness.wait_ingress().await
+    }
+
+    /// Ensure the node's durable human owner identity (`h_*`) exists in `nexus-identity`,
+    /// is bound to `"local-operator"`, and has been projected to Gateway.
+    pub async fn ensure_owner_identity(&self) -> Result<Option<nexus_contracts::AgentId>, NexusError> {
+        let display_name = crate::local_operator::display_name();
+        self.identity
+            .ensure_owner_identity(&self.project, &display_name)
+            .await
+            .map_err(NexusError::from)
     }
 
     /// Run one automatic Claude resume-id harvest pass.
@@ -237,7 +251,7 @@ impl AppState {
     /// heartbeat makes a raw `online`/`busy` row effectively offline. The durable pass also stops
     /// active runtime rows whose corresponding session has gone stale so rosters and runtime admin
     /// views converge after daemon restarts. Each stale row is applied through [`PresenceWriter`]
-    /// so the durable transition and its ordered `sys.fleet.status` fact cannot diverge.
+    /// so the durable transition and its ordered presence projection cannot diverge.
     pub async fn reconcile_stale_presence_once(&self) -> Result<(), NexusError> {
         if self.is_startup_revive_degraded() || self.presence.is_background_offline_fenced() {
             return Ok(());
@@ -609,10 +623,19 @@ impl AppState {
                 _ = shutdown.cancelled() => return,
                 _ = tick.tick() => {}
             }
+            // Child reaping is physical ownership, not restart policy. Keep this kernel-only
+            // pass independent of the slower durable presence/mail cadence.
+            let mut reap_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+            reap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => break,
+                    _ = reap_tick.tick() => {
+                        if st.presence.is_background_offline_fenced() { break; }
+                        if let Some(supervisor) = &st.pty { supervisor.reap_exited_owned_children(); }
+                        continue;
+                    }
                     _ = tick.tick() => {}
                 }
                 if shutdown.is_cancelled() || st.presence.is_background_offline_fenced() {
@@ -845,6 +868,7 @@ impl AppState {
             setup_monitor_kick: self.setup_monitor_kick.clone(),
             setup_screen_active: self.setup_screen_active.clone(),
             prompt_retry_not_before: self.prompt_retry_not_before.clone(),
+            compact_retry_not_before: self.compact_retry_not_before.clone(),
             bell: self.loop_wiring.as_ref().map(|w| w.bell.clone()),
             registry: self.loop_wiring.as_ref().map(|w| w.registry.clone()),
             pty: self
@@ -892,6 +916,7 @@ struct SetupWakeContext {
     setup_monitor_kick: Arc<tokio::sync::Notify>,
     setup_screen_active: Arc<Mutex<HashSet<SessionId>>>,
     prompt_retry_not_before: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    compact_retry_not_before: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     bell: Option<Bell>,
     registry: Option<AgentRegistry>,
     pty: std::sync::Weak<PtySupervisor>,
@@ -947,6 +972,7 @@ impl SetupWakeContext {
         }
 
         crate::daemon::app::clear_prompt_retry_hold_in(&self.prompt_retry_not_before, session);
+        crate::daemon::app::clear_prompt_retry_hold_in(&self.compact_retry_not_before, session);
         self.store.notify_command_intent_inserted();
 
         if let Some(registry) = &self.registry {

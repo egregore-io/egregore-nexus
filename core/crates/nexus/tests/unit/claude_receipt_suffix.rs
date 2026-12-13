@@ -22,12 +22,13 @@ impl HarnessInput for SuffixedNativeInput {
     async fn send_turn(&self, text: &str) -> Result<(), String> {
         let offset = self.sequence.fetch_add(2, Ordering::SeqCst) + 1;
         let prompt = format!("{text}\n");
-        let submit = native_hook("UserPromptSubmit", &prompt, offset);
-        self.completion.observe_hooks(
-            &[submit.clone(), native_hook("Stop", &prompt, offset + 1)],
-            Some(offset + 1),
-            true,
-        );
+        let pid = format!("P{offset}");
+        let mut submit = native_hook("UserPromptSubmit", &prompt, offset);
+        submit.prompt_id = Some(pid.clone());
+        let mut stop = native_hook("Stop", &prompt, offset + 1);
+        stop.prompt_id = Some(pid);
+        self.completion
+            .observe_hooks(&[submit.clone(), stop], Some(offset + 1), true);
         self.completion.accept_native_user_input(&submit).await;
         // A repeated hook must not absorb twice.
         assert!(!self.completion.accept_native_user_input(&submit).await);
@@ -197,7 +198,9 @@ async fn raw_writer_payload_roundtrips_through_observed_wrapper_receipt() {
                         .to_vec(),
                 );
                 let offset = ordinal as u64 * 2 - 1;
-                let submit = native_hook("UserPromptSubmit", prompt, offset);
+                let pid = format!("P{ordinal}");
+                let mut submit = native_hook("UserPromptSubmit", prompt, offset);
+                submit.prompt_id = Some(pid.clone());
                 completion.observe_hooks(&[submit.clone()], Some(offset), true);
                 assert!(completion.accept_native_user_input(&submit).await);
                 assert!(!completion.accept_native_user_input(&submit).await);
@@ -206,11 +209,9 @@ async fn raw_writer_payload_roundtrips_through_observed_wrapper_receipt() {
                     .accept_transcript_inputs(&[transcript_user(prompt, offset)])
                     .await;
                 assert_eq!(observer.count.load(Ordering::SeqCst), ordinal);
-                completion.observe_hooks(
-                    &[native_hook("Stop", "", offset + 1)],
-                    Some(offset + 1),
-                    true,
-                );
+                let mut stop = native_hook("Stop", "", offset + 1);
+                stop.prompt_id = Some(pid);
+                completion.observe_hooks(&[stop], Some(offset + 1), true);
             };
             let (sent, ()) =
                 tokio::join!(input.send_turn_observed(text, observer.clone()), receipt);

@@ -1,5 +1,6 @@
 import type { Client, Row } from "@libsql/client";
 
+import { isClientMessageId } from "@server/messagePost/validate";
 import type { GatewayChangeBus } from "../changeBus";
 
 export interface CanonicalGatewayMessage {
@@ -16,14 +17,27 @@ export interface CanonicalGatewayMessage {
   provenance: Record<string, unknown>;
   createdAt: number;
   autoReply?: boolean;
+  /** Origin correlation; exposed on history only after proving row authorship. */
+  clientMessageId?: string;
+  metadata?: Record<string, unknown>;
+}
+
+export interface OperatorFailureTarget {
+  agentId?: string;
+  qualifiedName?: string;
 }
 
 export type CanonicalMessageTarget =
   | { threadId: string }
   | { threadName: string }
   | { toAgentId: string }
-  | { dmAgentId: string; callerName: string }
-  | { dmName: string; callerName: string }
+  | { dmAgentId: string; callerName: string; callerAgentId?: string }
+  | {
+      dmName: string;
+      callerName: string;
+      callerAgentId?: string;
+      operatorFailureTarget?: OperatorFailureTarget;
+    }
   | { topic: string };
 
 export interface MessagePageOptions {
@@ -90,6 +104,23 @@ function targetClause(target: CanonicalMessageTarget): TargetClause {
     return { sql: "to_agent_id = ?", args: [target.toAgentId], key: `dm:${target.toAgentId}` };
   }
   if ("dmAgentId" in target) {
+    if (target.callerAgentId) {
+      return {
+        sql: `kind = 'dm' AND (
+              (to_agent_id = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
+              OR (from_agent_id = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?)))
+            )`,
+        args: [
+          target.dmAgentId,
+          target.callerAgentId,
+          target.callerName,
+          target.dmAgentId,
+          target.callerAgentId,
+          target.callerName,
+        ],
+        key: `dm:${target.dmAgentId}:with-id:${target.callerAgentId}`,
+      };
+    }
     return {
       sql: `kind = 'dm' AND ((from_name = ? AND to_agent_id = ?)
             OR (from_agent_id = ? AND to_name = ?))`,
@@ -103,16 +134,70 @@ function targetClause(target: CanonicalMessageTarget): TargetClause {
     };
   }
   if ("dmName" in target) {
+    const baseSql = target.callerAgentId
+      ? `((to_name = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
+            OR (from_name = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?))))`
+      : `((from_name = ? AND to_name = ?)
+            OR (from_name = ? AND to_name = ?))`;
+    const baseArgs = target.callerAgentId
+      ? [
+          target.dmName,
+          target.callerAgentId,
+          target.callerName,
+          target.dmName,
+          target.callerAgentId,
+          target.callerName,
+        ]
+      : [
+          target.callerName,
+          target.dmName,
+          target.dmName,
+          target.callerName,
+        ];
+    const failure = target.operatorFailureTarget;
+    if (failure?.agentId || failure?.qualifiedName) {
+      const failurePredicate = target.callerAgentId
+        ? `from_name = 'peer.delivery.failure' AND from_agent_id IS NULL
+            AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?))
+            AND json_extract(provenance_json, '$.kind') = 'notification'
+            AND json_extract(provenance_json, '$.locality') = 'trusted'`
+        : `from_name = 'peer.delivery.failure' AND from_agent_id IS NULL
+            AND to_name = ? AND to_agent_id IS NULL
+            AND json_extract(provenance_json, '$.kind') = 'notification'
+            AND json_extract(provenance_json, '$.locality') = 'trusted'`;
+      const failureRecipientArgs = target.callerAgentId
+        ? [target.callerAgentId, target.callerName]
+        : [target.callerName];
+      if (failure.agentId && !failure.qualifiedName) {
+        return {
+          sql: `kind = 'dm' AND (${baseSql}
+            OR (${failurePredicate}
+              AND (json_extract(metadata_json, '$.peerDeliveryFailure.failedRecipientAgentId') = ?
+                OR (json_extract(metadata_json, '$.peerDeliveryFailure.failedRecipientAgentId') IS NULL
+                  AND json_valid(body)
+                  AND json_extract(body, '$.failedRecipientAgentId') = ?))))`,
+          args: [...baseArgs, ...failureRecipientArgs, failure.agentId, failure.agentId],
+          key: `dm-name:${target.dmName}:with:${target.callerAgentId ?? target.callerName}`,
+        };
+      }
+      const matchAgentId = failure.agentId ?? failure.qualifiedName!;
+      const matchName = failure.qualifiedName ?? failure.agentId!;
+      return {
+        sql: `kind = 'dm' AND (${baseSql}
+            OR (${failurePredicate}
+              AND (json_extract(metadata_json, '$.peerDeliveryFailure.failedRecipientAgentId') = ?
+                OR json_extract(metadata_json, '$.peerDeliveryFailure.failedRecipientName') = ?
+                OR (json_extract(metadata_json, '$.peerDeliveryFailure.failedRecipientAgentId') IS NULL
+                  AND json_valid(body)
+                  AND json_extract(body, '$.failedRecipientAgentId') = ?))))`,
+        args: [...baseArgs, ...failureRecipientArgs, matchAgentId, matchName, matchAgentId],
+        key: `dm-name:${target.dmName}:with:${target.callerAgentId ?? target.callerName}`,
+      };
+    }
     return {
-      sql: `kind = 'dm' AND ((from_name = ? AND to_name = ?)
-            OR (from_name = ? AND to_name = ?))`,
-      args: [
-        target.callerName,
-        target.dmName,
-        target.dmName,
-        target.callerName,
-      ],
-      key: `dm-name:${target.dmName}:with:${target.callerName}`,
+      sql: `kind = 'dm' AND ${baseSql}`,
+      args: baseArgs,
+      key: `dm-name:${target.dmName}:with:${target.callerAgentId ?? target.callerName}`,
     };
   }
   return { sql: "topic = ?", args: [target.topic], key: `topic:${target.topic}` };
@@ -160,7 +245,7 @@ export async function insertCanonicalMessage(
       message.summary ?? null,
       message.body,
       JSON.stringify(message.provenance),
-      message.autoReply ? JSON.stringify({ auto_reply: true }) : "{}",
+      serializeMetadata(message),
       message.createdAt,
     ],
   });
@@ -253,7 +338,9 @@ function toPage(messages: CanonicalGatewayMessage[], rebased: boolean): Canonica
 }
 
 function mapMessage(row: Row): CanonicalGatewayMessage {
-  const autoReply = isAutoReplyMetadata(row.metadata_json);
+  const metadata = parseMessageMetadata(row.metadata_json);
+  const autoReply = metadata?.auto_reply === true || metadata?.autoReply === true;
+  const clientMessageId = row.kind === "thread" ? metadata?.clientMessageId : undefined;
   return {
     messageId: String(row.message_id),
     kind: String(row.kind),
@@ -268,17 +355,26 @@ function mapMessage(row: Row): CanonicalGatewayMessage {
     provenance: JSON.parse(String(row.provenance_json)) as Record<string, unknown>,
     createdAt: Number(row.created_at),
     ...(autoReply ? { autoReply: true } : {}),
+    ...(isClientMessageId(clientMessageId) ? { clientMessageId } : {}),
   };
 }
 
-function isAutoReplyMetadata(value: unknown): boolean {
-  if (typeof value !== "string" || !value.trim()) return false;
+function parseMessageMetadata(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
   try {
-    const parsed = JSON.parse(value) as Record<string, unknown> | null;
-    return parsed?.auto_reply === true || parsed?.autoReply === true;
+    const parsed = JSON.parse(value) as unknown;
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
   } catch {
-    return false;
+    return undefined;
   }
+}
+
+function serializeMetadata(message: CanonicalGatewayMessage): string {
+  const base = message.metadata ? { ...message.metadata } : {};
+  if (message.autoReply) base.auto_reply = true;
+  return JSON.stringify(base);
 }
 
 function optionalString(value: unknown): string | undefined {

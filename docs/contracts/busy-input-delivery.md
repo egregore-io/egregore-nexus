@@ -44,6 +44,15 @@ grant. Existing fixture tests establish bounded transport behavior only.
 | Headless ACP Codex | `AgentService`: NexusMainTurnQueue; not headed Codex steering | Queue at main-idle unless this exact ACP mechanism is separately proven safe | Unqualified | LIVE PENDING: main-idle drain with background child; no cancel |
 | Headless ACP agy | `AgentService`: NexusMainTurnQueue; not headed agy composer queue | Queue at main-idle unless this exact ACP mechanism is separately proven safe | Unqualified | LIVE PENDING: main-idle drain with background child; no cancel |
 
+After a restart, an adopted Codex app-server can still be running a turn with its
+previous launch configuration. If reconciliation must wait for that turn, ordinary
+mail remains in the existing Nexus inbox. Nexus retries after the native boundary.
+If archive restoration is still unresolved for that exact server and thread, the
+same unsent inbox row stays retryable; the existing restoration fence must clear
+before a successor starts. Nexus waits for the native input receipt before marking
+delivery. This does not retry arbitrary reconciliation failures or input that may
+already have been submitted, and does not change explicit operator steer refusals.
+
 An explicit operator Stop is a different action. Explicit send-now may interrupt
 the **main** turn only according to that harness's own observed semantics. If an
 interrupt destroys background agents, keep the message queued while they run and
@@ -51,6 +60,17 @@ push at main-idle (or after they finish), rather than cancelling them. Unknown
 interrupt impact is not a positive safety witness. The existing explicit steer
 APIs and their child-safety enforcement remain a separate qualification gate;
 this change establishes no live clearance for them.
+
+## Explicit Stop with queued input (T-963)
+
+Stop is distinct from ordinary mail and explicit redirect. It keeps the existing wire
+request and prompt acknowledgment. The adapter-specific native settlement and bounded
+single-receipt continuation are specified in [Stop observation](stop-observation.md#queued-work-after-explicit-stop).
+Headless ACP retains its native turn admission until terminal proof, then wakes the
+existing ordered Nexus queue. A verified local operator can additionally authorize
+headed Claude or agy to submit one captured owned native input after terminal proof.
+Already-admitted Codex steer is never replayed. Multiple ambiguous native queue rows
+and unqualified native TUI keys remain held; no universal live qualification is implied.
 
 ## Evidence requirements
 

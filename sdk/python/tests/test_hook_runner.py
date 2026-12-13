@@ -6,8 +6,8 @@ import tempfile
 import unittest
 
 from test_hooks import fixture, producers
-from egregore_nexus.hooks import HookEvent, HookResult
-from egregore_nexus.hooks.runner import _validate_result
+from egregore.nexus.hooks import HookEvent, HookResult
+from egregore.nexus.hooks.runner import _validate_result
 
 
 class RunnerTests(unittest.TestCase):
@@ -61,7 +61,7 @@ class RunnerTests(unittest.TestCase):
             request['requestId'] = f'producer_{index}'
             request['document'] = original
             requests.append(request)
-        source = f"""from egregore_nexus.hooks import output_hook, HookResult
+        source = f"""from egregore.nexus.hooks import output_hook, HookResult
 documents = {[document for _, document, _ in cases]!r}
 @output_hook
 def output(event):
@@ -84,7 +84,7 @@ def output(event):
         with tempfile.TemporaryDirectory(prefix='nexus-hook-test-') as directory:
             entry = Path(directory) / 'entry.py'
             entry.write_text(source)
-            result = subprocess.run([sys.executable, '-I', '-m', 'egregore_nexus.hooks.runner',
+            result = subprocess.run([sys.executable, '-I', '-m', 'egregore.nexus.hooks.runner',
                                      '--script', str(entry), '--generation', generation],
                                     input=(b''.join(raw_frames) if raw_frames is not None else
                                            b''.join((json.dumps(request, ensure_ascii=False) + '\n').encode()
@@ -93,7 +93,7 @@ def output(event):
             return result, [json.loads(line) for line in result.stdout.splitlines()]
 
     def test_installed_isolated_runner_loads_once_two_invocations_one_pid_sync_async(self):
-        source = """from egregore_nexus.hooks import input_hook, output_hook
+        source = """from egregore.nexus.hooks import input_hook, output_hook
 import os
 count = 0
 @output_hook
@@ -120,12 +120,12 @@ async def input(event):
         self.assertEqual(replies[1]['requestId'], 'attempt_2')
 
     def test_no_callback_is_identity_and_no_client_loop(self):
-        result, replies = self.run_entry("from egregore_nexus.hooks import HookEvent\n")
+        result, replies = self.run_entry("from egregore.nexus.hooks import HookEvent\n")
         self.assertEqual(result.returncode, 0)
         self.assertEqual(replies[0]['result'], {'action': 'continue'})
 
     def test_python_and_native_stdout_are_not_protocol(self):
-        source = """from egregore_nexus.hooks import output_hook
+        source = """from egregore.nexus.hooks import output_hook
 import os
 print('private source text')
 os.write(1, b'native diagnostic\\n')
@@ -141,7 +141,7 @@ def output(event):
         self.assertNotIn(b'private', result.stdout)
 
     def test_native_output_overcapacity_does_not_deadlock(self):
-        source = """from egregore_nexus.hooks import output_hook
+        source = """from egregore.nexus.hooks import output_hook
 import os
 @output_hook
 def output(event):
@@ -153,7 +153,7 @@ def output(event):
         self.assertEqual(replies[0]['result'], {'action': 'continue'})
 
     def test_duplicate_registration_and_bad_entry_are_visible_startup_failures(self):
-        for source in ["raise RuntimeError('secret source')", """from egregore_nexus.hooks import output_hook
+        for source in ["raise RuntimeError('secret source')", """from egregore.nexus.hooks import output_hook
 @output_hook
 def one(event): pass
 @output_hook
@@ -178,7 +178,7 @@ def two(event): pass
     def test_missing_unknown_and_unsafe_results_are_not_silent_continue(self):
         for result in ['None', "{'action': 'continue'}", "HookResult({'action': 'unknown'})",
                        "HookResult({'action': 'continue', 'secret': 'source'})"]:
-            source = f"""from egregore_nexus.hooks import output_hook, HookResult
+            source = f"""from egregore.nexus.hooks import output_hook, HookResult
 @output_hook
 def output(event):
     return {result}
@@ -188,7 +188,7 @@ def output(event):
             self.assertEqual(replies[0]['error'], {'code': 'invalid_result'})
 
     def test_callback_exception_is_unavailable_not_exception_text(self):
-        process, replies = self.run_entry("""from egregore_nexus.hooks import output_hook
+        process, replies = self.run_entry("""from egregore.nexus.hooks import output_hook
 @output_hook
 def output(event):
     raise RuntimeError('secret source')
@@ -199,7 +199,7 @@ def output(event):
     def test_protected_metadata_type_cannot_change_boolean_to_number(self):
         request = fixture()
         request['document']['data']['protected'] = True
-        process, replies = self.run_entry("""from egregore_nexus.hooks import output_hook, HookResult
+        process, replies = self.run_entry("""from egregore.nexus.hooks import output_hook, HookResult
 @output_hook
 def output(event):
     data = dict(event.document['data'])

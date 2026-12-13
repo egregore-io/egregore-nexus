@@ -3,11 +3,13 @@
 // status, evict/kill). Presentational: the live agent rows are
 // fetched at the route (`useAdminAgents`) and passed in; with none, the table
 // shows an honest empty state. Tokens only.
-import { useState } from "react";
+import { useContext, useState } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
 import * as Dialog from "@radix-ui/react-dialog";
 
 import { cn } from "@shared/ui";
 
+import { DevicesRemoteAccessSection } from "./DevicesRemoteAccessSection";
 import { PaneHead } from "./PaneHead";
 import type { AdminRow } from "./liveData";
 import { MEMBER_NAME_CLASS, NodeBadge, unreachableReason } from "./remoteMember";
@@ -180,6 +182,7 @@ export function AdminView({
   const [modalOpen, setModalOpen] = useState(false);
   // A destructive op awaiting confirmation: kill or delete (evict is non-destructive, no confirm).
   const [pending, setPending] = useState<{ name: string; op: "kill" | "delete" } | null>(null);
+  const hasQueryClient = Boolean(useContext(QueryClientContext));
 
   const headers = [
     "Name",
@@ -355,6 +358,8 @@ export function AdminView({
             </tbody>
           </table>
         )}
+
+        {hasQueryClient && <DevicesRemoteAccessSection />}
       </div>
 
       {/* Launch modal */}

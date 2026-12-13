@@ -1,4 +1,4 @@
-import { callDaemonQuery } from "../daemon/ipc";
+import { callDaemonQuery, GATEWAY_SERVICE_IPC_CALLER } from "../daemon/ipc";
 import type { PeerAgentSnapshot } from "./protocol";
 import type { PeerVisibility } from "./store";
 
@@ -47,10 +47,7 @@ function groupResult(raw: unknown): PeerVisibilityGroup {
 export async function resolvePeerVisibilityGroup(group: string): Promise<PeerVisibilityGroup> {
   if (!selector(group)) return invalid();
   try {
-    const result = await callDaemonQuery<unknown>("local.peerVisibility.resolveGroup", { group }, {
-      name: "operator", project: "default", sessionId: "local-operator", runtimeId: "local-operator",
-      kind: "human", locality: "local", tier: "admin",
-    }, { timeoutMs: 1000, signal: AbortSignal.timeout(1000) });
+    const result = await callDaemonQuery<unknown>("local.peerVisibility.resolveGroup", { group }, GATEWAY_SERVICE_IPC_CALLER, { timeoutMs: 1000, signal: AbortSignal.timeout(1000) });
     return groupResult(result);
   } catch { return invalid(); }
 }

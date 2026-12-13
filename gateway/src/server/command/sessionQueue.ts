@@ -12,16 +12,40 @@ import {
   type DaemonIpcCaller,
 } from "@server/daemon/ipc";
 import { currentHuman } from "@server/identity/human";
+import { clientKeyLookupForms, clientKeyMatches } from "@server/identity/clientKeyHandle";
 import { principalIdForHumanUserId } from "@server/store/repos/principals";
-import type { GatewayCallerIdentity } from "@server/api/http";
+import type { DevicePrincipalScope, GatewayCallerIdentity } from "@server/api/http";
 import { parseEntityKind } from "@server/identity/entityKind";
 import { parseCookies } from "@server/http/cookies";
 import {
-  localOperatorCaller,
-  isLocalOperatorWebAuthMode,
-  webAuthModeFromEnv,
-} from "@server/auth/webAuthMode";
+  resolveGatewayCaller,
+  type GatewayIdentityDeps,
+} from "@server/auth/requestIdentity";
+import {
+  checkDeviceOperateGrant,
+  deviceScopeFailureResponse,
+  isDeviceResourceAllowed,
+} from "@server/devices/auth";
+import {
+  createDaemonDeviceAuthoritySync,
+  toDeviceDaemonIpcCaller,
+  type DeviceAuthoritySync,
+} from "@server/devices/coreSync";
+import {
+  DeviceStoreError,
+  reconcilePendingCoreDeviceAuthoritySync,
+} from "@server/devices/store";
+import { webAuthModeFromEnv } from "@server/auth/webAuthMode";
+import type { PeerLinkManager } from "@server/peer/manager";
 import { parseQualifiedRemoteAddress } from "@server/peer/protocol";
+import { gatewayPeerLinkManager } from "@server/peer/registry";
+import {
+  authorizeOriginRemoteSessionCaller,
+  proxyRemoteSessionQueueSnapshot,
+  resolveRemoteSessionTarget,
+  type PeerHomeAuthorizedContext,
+} from "@server/peer/sessionProxy";
+import { getGatewayStore } from "@server/store/client";
 import {
   CommandQueueAction,
   CommandQueueState,
@@ -172,10 +196,22 @@ export interface ConversationQueueDeps {
   ) => Promise<QueueMutationWireResponse>;
   /** Test seam for daemon-owned queue snapshots and reconnect transitions. */
   daemonQueueRead?: (input: QueueReadInput) => Promise<QueueReadWireResponse>;
+  /** Test seam for daemon IPC query calls. */
+  daemonQuery?: typeof callDaemonQuery;
+  /** Gateway canonical DB getter for resolving device target resources. */
+  canonicalDb?: () => Client | Promise<Client>;
   /** Injected direct-DB fixture only. Production observation belongs to the daemon adapter. */
   observeTurn?: (sessionId: string) => NonNullable<CommandQueueSnapshot["observation"]>;
   nexusHome?: string;
   now?: () => number;
+  /** Optional verifier for daemon-minted `nx_op_...` operator tokens. */
+  verifyLocalOperatorToken?: GatewayIdentityDeps["verifyLocalOperatorToken"];
+  /** Optional Core device-authority sync client for pending reduction reconciliation. */
+  syncDeviceAuthority?: DeviceAuthoritySync;
+  /** Process-local peer link manager for Owner-link remote queue snapshot proxying. */
+  peerLinks?: () => PeerLinkManager | undefined;
+  /** Verified home-side delegated peer caller context (Owner-only). */
+  peerAuth?: PeerHomeAuthorizedContext;
 }
 
 function json(body: unknown, status = 200): Response {
@@ -188,48 +224,85 @@ function json(body: unknown, status = 200): Response {
 export async function authorizedProject(
   request: Request,
   deps: ConversationQueueDeps,
-): Promise<{ project: string; requester: DaemonIpcCaller } | Response> {
+  requiredDeviceScope: DevicePrincipalScope = "operate",
+): Promise<{ project: string; requester: DaemonIpcCaller; caller: GatewayCallerIdentity } | Response> {
+  if (deps.peerAuth) {
+    if (deps.peerAuth.linkMode !== "owner") {
+      return json({ error: "queue operations are restricted to owner links" }, 403);
+    }
+    const caller = deps.peerAuth.caller;
+    return {
+      project: caller.project,
+      requester: {
+        name: caller.name,
+        project: caller.project,
+        ...(caller.sessionId ? { sessionId: caller.sessionId } : {}),
+        ...(caller.runtimeId ? { runtimeId: caller.runtimeId } : {}),
+        kind: caller.kind as DaemonIpcCaller["kind"],
+        locality: caller.locality,
+        access: "peer:owner",
+        ...(caller.principalId ? { principalId: caller.principalId } : {}),
+        tier: caller.tier as DaemonIpcCaller["tier"],
+      },
+      caller,
+    };
+  }
   const mode = webAuthModeFromEnv(deps.env ?? process.env);
   const token = parseCookies(request.headers.get("cookie")).get("nexus_human");
-  const identityDb = token
-    ? await (deps.getIdentityDb ?? getIdentityDbLazy)()
-    : undefined;
-  const cookieIdentity = token
-    ? await currentHuman(token, {
-        db: identityDb!,
-      }).catch(() => null)
-    : null;
-  if (cookieIdentity) {
-    // A cookie row cannot choose a different account principal or project.
-    const account = await identityDb!.execute({
-      sql: "SELECT project FROM human_user WHERE client_key = ? AND human_user_id = ?",
-      args: [cookieIdentity.clientKey!, cookieIdentity.humanUserId],
-    });
-    let consistent = false;
-    try {
-      consistent =
-        account.rows.length === 1 &&
-        account.rows[0]?.project === cookieIdentity.project &&
-        principalIdForHumanUserId(cookieIdentity.humanUserId) ===
-          cookieIdentity.principalId;
-    } catch {
-      /* Malformed stored account identity is not requester evidence. */
+  const identityDb = deps.getIdentityDb ?? deps.getWriteDb ?? getIdentityDbLazy;
+  if (token) {
+    const db = await identityDb();
+    const cookieIdentity = await currentHuman(token, { db, now: deps.now }).catch(() => null);
+    if (cookieIdentity) {
+      // A cookie row cannot choose a different account principal or project.
+      const account = await db.execute({
+        sql: "SELECT project FROM human_user WHERE client_key = ? AND human_user_id = ?",
+        args: [cookieIdentity.clientKey!, cookieIdentity.humanUserId],
+      });
+      let consistent = false;
+      try {
+        consistent =
+          account.rows.length === 1 &&
+          account.rows[0]?.project === cookieIdentity.project &&
+          principalIdForHumanUserId(cookieIdentity.humanUserId) ===
+            cookieIdentity.principalId;
+      } catch {
+        /* Malformed stored account identity is not requester evidence. */
+      }
+      if (!consistent) return json({ error: "invalid requester identity" }, 401);
     }
-    if (!consistent) return json({ error: "invalid requester identity" }, 401);
   }
-  const identity =
-    cookieIdentity ??
-    (isLocalOperatorWebAuthMode(mode) ? localOperatorCaller() : null);
+
+  const resolved = await resolveGatewayCaller(
+    request,
+    {
+      authMode: mode,
+      db: identityDb,
+      canonicalDb: deps.canonicalDb,
+      now: deps.now,
+      verifyLocalOperatorToken: deps.verifyLocalOperatorToken,
+    },
+    { rejectInvalidExplicit: true, requireIdentity: true },
+  );
+  if ("rejection" in resolved) return resolved.rejection;
+  const identity = resolved.caller;
   if (!identity) return json({ error: "not logged in" }, 401);
-  return { project: identity.project, requester: queueRequester(identity) };
+  // T-1234: never guess what is calling. A principal without a kind and tier is not evidence.
+  if (!identity.kind || !identity.tier) return json({ error: "caller kind is unknown" }, 401);
+  const scopeDenied = deviceScopeFailureResponse(identity, requiredDeviceScope);
+  if (scopeDenied) return scopeDenied;
+  return { project: identity.project, requester: queueRequester(identity), caller: identity };
 }
 
 function queueRequester(identity: GatewayCallerIdentity): DaemonIpcCaller {
+  if (identity.devicePrincipal) {
+    return toDeviceDaemonIpcCaller(identity);
+  }
   return {
     name: identity.name,
     project: identity.project,
-    kind: identity.kind ?? "human",
-    tier: identity.tier ?? "admin",
+    kind: identity.kind!,
+    tier: identity.tier!,
     ...(identity.locality ? { locality: identity.locality } : {}),
     ...(identity.principalId ? { principalId: identity.principalId } : {}),
     ...(identity.clientKey
@@ -241,15 +314,57 @@ function queueRequester(identity: GatewayCallerIdentity): DaemonIpcCaller {
   };
 }
 
+async function resolveDeviceQueueTargetAgentId(
+  target: { agentId?: string; name?: string },
+  deps: ConversationQueueDeps,
+): Promise<string | undefined> {
+  if (target.agentId?.trim()) return target.agentId.trim();
+  const name = target.name?.trim();
+  if (!name) return undefined;
+  const dbGetter = deps.canonicalDb ?? deps.getIdentityDb ?? deps.getWriteDb;
+  if (!dbGetter) return undefined;
+  try {
+    const db = await dbGetter();
+    const byId = await db.execute({
+      sql: "SELECT agent_id FROM identities WHERE agent_id = ? OR name = ? LIMIT 1",
+      args: [name, name],
+    });
+    const row = byId.rows[0];
+    if (row && typeof row.agent_id === "string" && row.agent_id.trim()) {
+      return row.agent_id.trim();
+    }
+  } catch {
+    // Fail closed if target agent cannot be resolved.
+  }
+  return undefined;
+}
+
+/**
+ * T-1234: the daemon caller for a queue read or mutation. A paired device is forwarded as its own
+ * evidence. A human is the operator of this Gateway and keeps today's local-operator mapping under
+ * its own name. Anything else (agent, script, app) is forwarded as itself, so the daemon's
+ * operator-only check refuses it instead of seeing the operator.
+ */
+function queueIpcCaller(requester: DaemonIpcCaller, project: string): DaemonIpcCaller {
+  if (requester.deviceAuthority) return requester;
+  if (requester.kind === "human") {
+    return { ...gatewayCaller, name: requester.name || "operator", project };
+  }
+  return requester;
+}
+
 async function daemonQueueMutation(
   input: QueueMutationInput,
+  requester: DaemonIpcCaller,
   deps: ConversationQueueDeps,
 ): Promise<QueueMutationWireResponse> {
   if (deps.daemonQueueMutation) return deps.daemonQueueMutation(input);
-  return callDaemonQuery<QueueMutationWireResponse>(
+  const queryFn = deps.daemonQuery ?? callDaemonQuery;
+  const ipcCaller = queueIpcCaller(requester, input.project);
+  return queryFn<QueueMutationWireResponse>(
     "local.sessionQueue.mutate",
     input,
-    { ...gatewayCaller, project: input.project },
+    ipcCaller,
     {
       ...(deps.nexusHome ? { nexusHome: deps.nexusHome } : {}),
     },
@@ -258,13 +373,16 @@ async function daemonQueueMutation(
 
 async function daemonQueueRead(
   input: QueueReadInput,
+  requester: DaemonIpcCaller,
   deps: ConversationQueueDeps,
 ): Promise<QueueReadWireResponse> {
   if (deps.daemonQueueRead) return deps.daemonQueueRead(input);
-  return callDaemonQuery<QueueReadWireResponse>(
+  const queryFn = deps.daemonQuery ?? callDaemonQuery;
+  const ipcCaller = queueIpcCaller(requester, input.project);
+  return queryFn<QueueReadWireResponse>(
     "local.sessionQueue.read",
     input,
-    { ...gatewayCaller, project: input.project },
+    ipcCaller,
     {
       ...(deps.nexusHome ? { nexusHome: deps.nexusHome } : {}),
     },
@@ -537,7 +655,10 @@ function correlationOwned(
   }
   if (requester.clientKey)
     return (
-      row.caller_client_key === requester.clientKey &&
+      clientKeyMatches(
+        row.caller_client_key == null ? null : String(row.caller_client_key),
+        requester.clientKey,
+      ) &&
       Boolean(requester.principalId) &&
       row.caller_principal_id === requester.principalId
     );
@@ -558,9 +679,10 @@ async function registeredReadRequester(
 ): Promise<DaemonIpcCaller | undefined> {
   if (!evidence.clientKey) return evidence;
   if (!evidence.principalId || evidence.kind !== "human") return undefined;
+  const [hashedKey, legacyKey] = clientKeyLookupForms(evidence.clientKey);
   const result = await db.execute({
-    sql: "SELECT * FROM sessions WHERE client_key = ?",
-    args: [evidence.clientKey],
+    sql: "SELECT * FROM sessions WHERE client_key = ? OR client_key = ?",
+    args: [hashedKey, legacyKey],
   });
   const row = result.rows[0];
   if (
@@ -830,13 +952,61 @@ export async function handleConversationQueueGet(
 ): Promise<Response> {
   const url = new URL(request.url);
   const requestedName = url.searchParams.get("name")?.trim();
-  if (
+  const hasRemoteHint =
     url.searchParams.has("node") ||
-    (requestedName && Boolean(parseQualifiedRemoteAddress(requestedName)))
-  ) {
-    return json({ error: "queue operations are not supported on remote peer sessions" }, 501);
+    Boolean(requestedName && parseQualifiedRemoteAddress(requestedName));
+  if (!deps.peerAuth && hasRemoteHint) {
+    const peerManager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+    if (!peerManager) {
+      return json({ error: "queue operations are not supported on remote peer sessions" }, 501);
+    }
+    const auth = await authorizedProject(request, deps, "read");
+    if (isResponse(auth)) return auth;
+    const db = await Promise.resolve()
+      .then(() => (deps.canonicalDb ?? getGatewayStore)())
+      .catch(() => undefined);
+    if (!db) {
+      return json({ error: "queue operations are not supported on remote peer sessions" }, 501);
+    }
+    const remoteNode = url.searchParams.has("node")
+      ? (url.searchParams.get("node") ?? "")
+      : undefined;
+    const remoteLookup = await resolveRemoteSessionTarget(db, {
+      node: remoteNode,
+      name: requestedName || undefined,
+      agentId: url.searchParams.get("agentId")?.trim() || undefined,
+      sessionId: url.searchParams.get("expectedSessionId")?.trim() || undefined,
+    }).catch(() => null);
+    if (!remoteLookup || "notFound" in remoteLookup) {
+      return json({ error: "queue operations are not supported on remote peer sessions" }, 501);
+    }
+    if (peerManager.currentLinkMode(remoteLookup.target.node) !== "owner") {
+      return json({ error: "queue operations are not supported on remote peer sessions" }, 501);
+    }
+    const originAuth = authorizeOriginRemoteSessionCaller(
+      auth.caller,
+      peerManager.localNodeName,
+      "session.read",
+    );
+    if (!originAuth.ok) {
+      return json({ error: originAuth.message }, originAuth.status);
+    }
+    return proxyRemoteSessionQueueSnapshot(
+      peerManager,
+      remoteLookup.target,
+      originAuth.peerCaller,
+      { clientMessageId: url.searchParams.get("clientMessageId") },
+    );
   }
-  const auth = await authorizedProject(request, deps);
+  const withPeerBinding = (res: Response): Response => {
+    if (!deps.peerAuth || !res.ok) return res;
+    const headers = new Headers(res.headers);
+    headers.set("x-nexus-agent-id", deps.peerAuth.target.agentId);
+    headers.set("x-nexus-session-id", deps.peerAuth.target.sessionId);
+    headers.set("x-nexus-runtime-id", deps.peerAuth.target.runtimeId);
+    return new Response(res.body, { status: res.status, headers });
+  };
+  const auth = await authorizedProject(request, deps, "read");
   if (isResponse(auth)) return auth;
   const clientMessageId = url.searchParams.get("clientMessageId");
   if (clientMessageId !== null) {
@@ -848,17 +1018,29 @@ export async function handleConversationQueueGet(
     }
     const target = targetFromUrl(request);
     if (isResponse(target)) return target;
+    if (auth.caller.devicePrincipal) {
+      const agentId = await resolveDeviceQueueTargetAgentId(target, deps);
+      if (!agentId || !isDeviceResourceAllowed(auth.caller.devicePrincipal, "agent", agentId)) {
+        return json({ error: { code: "resource_not_granted", message: "agent resource is not granted to owner device" } }, 403);
+      }
+    }
     try {
       // Lookup is a daemon read, never an enqueue/retry or a viewport scan.
-      return json(await daemonQueueRead({
-        ...auth, agentId: target.agentId, expectedSessionId: target.expectedSessionId,
+      return withPeerBinding(json(await daemonQueueRead({
+        project: auth.project, requester: auth.requester, agentId: target.agentId, expectedSessionId: target.expectedSessionId,
         clientMessageId,
-      }, deps));
+      }, auth.requester, deps)));
     } catch (error) {
       return daemonQueueErrorResponse(error, Boolean(target.expectedSessionId));
     }
   }
   if (url.searchParams.has("eventsAfter")) {
+    if (auth.caller.devicePrincipal) {
+      return json(
+        { error: { code: "resource_not_granted", message: "global queue stream read is forbidden for owner devices" } },
+        403,
+      );
+    }
     if (url.searchParams.has("expectedSessionId"))
       return json(
         {
@@ -870,10 +1052,22 @@ export async function handleConversationQueueGet(
     if (!Number.isInteger(afterSeq) || afterSeq < 0) {
       return json({ error: "eventsAfter must be a non-negative integer" }, 400);
     }
+    const filterPeerEvents = (payload: QueueReadWireResponse): QueueReadWireResponse => {
+      if (!deps.peerAuth || !("events" in payload) || !Array.isArray(payload.events)) {
+        return payload;
+      }
+      const allowedSessionId = deps.peerAuth.target.sessionId;
+      return {
+        ...payload,
+        events: payload.events.filter((ev) => ev?.sessionId === allowedSessionId),
+      };
+    };
     if (!deps.getWriteDb) {
       try {
         return json(
-          await daemonQueueRead({ ...auth, eventsAfter: afterSeq }, deps),
+          filterPeerEvents(
+            await daemonQueueRead({ project: auth.project, requester: auth.requester, eventsAfter: afterSeq }, auth.requester, deps),
+          ),
         );
       } catch (error) {
         return badGatewayResponse(error);
@@ -892,30 +1086,38 @@ export async function handleConversationQueueGet(
     const nextSeq = Number(bounds.rows[0]?.next_seq ?? 0);
     const latestSeq = Number(bounds.rows[0]?.max_seq ?? 0);
     const gap = afterSeq > 0 && nextSeq > afterSeq + 1;
-    return json({
+    return json(filterPeerEvents({
       events: gap ? [] : events.events,
       nextSeq: gap ? nextSeq : events.scannedSeq,
       latestSeq,
       gap,
-    });
+    }));
   }
   const target = targetFromUrl(request);
   if (isResponse(target)) return target;
+  if (auth.caller.devicePrincipal) {
+    const agentId = await resolveDeviceQueueTargetAgentId(target, deps);
+    if (!agentId || !isDeviceResourceAllowed(auth.caller.devicePrincipal, "agent", agentId)) {
+      return json({ error: { code: "resource_not_granted", message: "agent resource is not granted to owner device" } }, 403);
+    }
+  }
   if (!deps.getWriteDb) {
     try {
-      return json(
+      return withPeerBinding(json(
         await daemonQueueRead(
           {
-            ...auth,
+            project: auth.project,
+            requester: auth.requester,
         ...(target.name ? { name: target.name } : {}),
         ...(target.agentId ? { agentId: target.agentId } : {}),
     ...(target.expectedSessionId
       ? { expectedSessionId: target.expectedSessionId }
       : {}),
           },
+          auth.requester,
           deps,
         ),
-      );
+      ));
     } catch (error) {
       return daemonQueueErrorResponse(error, Boolean(target.expectedSessionId));
     }
@@ -987,13 +1189,54 @@ export async function handleConversationQueuePost(
       ? { expectedSessionId: body.expectedSessionId }
       : {}),
   };
-  const auth = await authorizedProject(request, deps);
+  const auth = await authorizedProject(request, deps, "operate");
   if (isResponse(auth)) return auth;
   const now = (deps.now ?? Date.now)();
+  if (auth.caller.devicePrincipal) {
+    if (body.action !== CommandQueueAction.Cancel) {
+      return json(
+        { error: { code: "operate_action_not_granted", message: "owner device queue mutation only permits cancel" } },
+        403,
+      );
+    }
+    const opCheck = checkDeviceOperateGrant(auth.caller.devicePrincipal, "stop", now);
+    if (!opCheck.ok) {
+      return json({ error: { code: opCheck.code, message: opCheck.message } }, 403);
+    }
+    const targetAgentId = await resolveDeviceQueueTargetAgentId(target, deps);
+    if (!targetAgentId || !isDeviceResourceAllowed(auth.caller.devicePrincipal, "agent", targetAgentId)) {
+      return json(
+        { error: { code: "resource_not_granted", message: "agent resource is not granted to owner device" } },
+        403,
+      );
+    }
+    const dbGetter = deps.canonicalDb ?? deps.getIdentityDb ?? deps.getWriteDb;
+    if (dbGetter) {
+      const sync =
+        deps.syncDeviceAuthority ??
+        (deps.daemonQueueMutation || deps.daemonQuery
+          ? undefined
+          : createDaemonDeviceAuthoritySync({
+              ...(deps.nexusHome ? { nexusHome: deps.nexusHome } : {}),
+            }));
+      try {
+        await reconcilePendingCoreDeviceAuthoritySync(await dbGetter(), sync);
+      } catch (error) {
+        if (error instanceof DeviceStoreError) {
+          return json({ error: { code: error.code, message: error.message } }, error.status);
+        }
+        return json(
+          { error: { code: "device_authority_sync_failed", message: "daemon device authority sync failed" } },
+          503,
+        );
+      }
+    }
+  }
   if (!deps.getWriteDb) {
     try {
       const result = await daemonQueueMutation(
         { project: auth.project, now, request: body },
+        auth.requester,
         deps,
       );
       const resultError =

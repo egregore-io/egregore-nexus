@@ -1035,6 +1035,47 @@ mod inbox {
     }
 
     #[tokio::test]
+    async fn restore_deferred_pre_entry_does_not_inflate_attempt_count() {
+        let store = migrated().await;
+        let recipient = SessionId("s_deferred_attempt".into());
+        let message = MessageId("m_deferred_attempt".into());
+        Messages::new(&store)
+            .insert(&msg(&message.0, "deferred pre-entry"))
+            .await
+            .unwrap();
+        let inbox = Inbox::new(&store);
+        inbox.enqueue(&message, &recipient).await.unwrap();
+        inbox.mark_notified(&recipient).await.unwrap();
+
+        for _ in 0..5 {
+            assert_eq!(inbox.mark_injecting(&message, &recipient).await.unwrap(), 1);
+            assert_eq!(
+                inbox
+                    .restore_deferred_pre_entry(&message, &recipient)
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+
+        let mut rows = store
+            .conn
+            .query(
+                "SELECT state, attempt_count FROM in_flight WHERE message_id = 'm_deferred_attempt'",
+                (),
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<String>(0).unwrap(), "notified");
+        assert_eq!(
+            row.get::<i64>(1).unwrap(),
+            0,
+            "restore_deferred_pre_entry must undo the pre-entry claim attempt increment"
+        );
+    }
+
+    #[tokio::test]
     async fn structured_delivery_errors_are_terminal_before_or_after_attempt_claim() {
         let store = migrated().await;
         let recipient = SessionId("s_ana".into());
@@ -1180,11 +1221,16 @@ mod inbox {
             .unwrap();
         assert_eq!(requeued.count, 0);
         assert_eq!(inbox.dead_letter_summary().await.unwrap().count, 0);
-        assert!(inbox
+        let unknown_effect = inbox
             .gateway_delivery_effect(&message, &recipient)
             .await
             .unwrap()
-            .is_none());
+            .expect("delivery_outcome_unknown projects as Gateway state=unknown");
+        assert_eq!(unknown_effect.payload["state"], "unknown");
+        assert_eq!(
+            unknown_effect.payload["errorCode"],
+            nexus_store::repos::inbox::DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE
+        );
     }
 
     #[tokio::test]
@@ -2178,8 +2224,10 @@ mod inbox {
         use nexus_store::repos::DeliveryObligations;
         let store = split_ttl_fixture().await;
         let inbox = Inbox::new(&store);
+        // Same cutoff (9000), but dead-letter today, within the new 24h retry window.
+        let ts = nexus_common::now();
         inbox
-            .dead_letter_expired_deliveries(10_000, 1_000)
+            .dead_letter_expired_deliveries(ts, ts - 9_000)
             .await
             .unwrap();
         store.conn.execute("UPDATE in_flight SET attempt_count = 3, delivery_timing = 'after_tool_loop' WHERE in_flight_id = 'if_ttl_shared'", ()).await.unwrap();
@@ -2224,6 +2272,23 @@ mod inbox {
             .any(|row| row.message_id == "m_ttl_fallback"
                 && row.recipient_agent_id == "s_legacy"
                 && row.recipient_runtime_id.as_deref() == Some("s_legacy")));
+        assert_eq!(
+            inbox
+                .dead_letter_expired_deliveries(ts + 1, ts - 9_000)
+                .await
+                .unwrap()
+                .count,
+            0
+        );
+        let mut rows = store
+            .identity_conn()
+            .query("SELECT count(*) FROM bus_dead", ())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            0
+        );
     }
 
     #[tokio::test]
@@ -2291,8 +2356,9 @@ mod inbox {
         use nexus_store::repos::DeliveryObligations;
         let store = split_ttl_fixture().await;
         let inbox = Inbox::new(&store);
+        let ts = nexus_common::now();
         inbox
-            .dead_letter_expired_deliveries(10_000, 1_000)
+            .dead_letter_expired_deliveries(ts, ts - 9_000)
             .await
             .unwrap();
         store

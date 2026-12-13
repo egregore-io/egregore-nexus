@@ -534,6 +534,12 @@ pub trait ModelObservationSink: Send + Sync {
         false
     }
     fn bind_native_root(&self, native_session_id: &str) -> bool;
+    /// Explicitly rotate the bound native root after a verified root-level session switch (e.g.
+    /// Antigravity root `SessionStart` with `rootConversationId == conversationId`). Regular
+    /// observations must still call `bind_native_root`, which never overwrites an existing root.
+    fn rotate_native_root(&self, native_session_id: &str) -> bool {
+        self.bind_native_root(native_session_id)
+    }
     fn observe(&self, update: NativeModelUpdate) -> bool;
     /// Legacy model-only sinks explicitly decline telemetry. Acceptance is not a durable write.
     fn observe_telemetry(&self, _update: crate::telemetry::NativeTelemetryUpdate) -> bool {

@@ -33,7 +33,7 @@ use nexus_contracts::{HarnessId, SteerCapability};
 use nexus_agent::adapter::engine::{AcpEngine, HarnessCommand, LaunchCtx};
 use nexus_agent::{Adapter, AdapterInjectError, StreamEvent};
 use nexus_harness_core::{
-    first_non_empty_env_in_context, native_acp_adapter_names, native_npm_runner,
+    first_non_empty_env_in_context, native_npm_runner,
     resolve_acp_cmd_override, resolve_executable_in_context, resolve_harness_executable_in_context,
     NativeProcessPlatform,
 };
@@ -139,6 +139,14 @@ impl ClaudeAdapter {
             if let Some(hub) = ctx.mcp_hub.as_ref() {
                 hub.validate()?;
             }
+            let suppressed: Vec<String> = ctx
+                .mcp_hub
+                .as_ref()
+                .map(|h| h.suppressed_servers.clone())
+                .unwrap_or_default();
+            if let Some(cfg) = ctx.launch_config.as_ref() {
+                cfg.validate(&suppressed)?;
+            }
             if ctx.cwd.is_some() {
                 add_launch_settings(&mut ctx)?;
             }
@@ -153,6 +161,71 @@ impl ClaudeAdapter {
                     .as_object_mut()
                     .ok_or("Claude launch settings must be an object")?;
                 crate::headed::apply_mcp_hub_settings(settings, &hub)?;
+            }
+            if let Some(cfg) = ctx.launch_config.clone() {
+                if let Some(caller_settings) = cfg.settings.as_ref() {
+                    let options = ensure_claude_options(&mut ctx)?;
+                    if matches!(options.get("settings"), Some(serde_json::Value::Null)) {
+                        options.remove("settings");
+                    }
+                    let existing_nexus = match options.remove("settings") {
+                        Some(serde_json::Value::Object(map)) => map,
+                        Some(_) => return Err("Claude launch settings must be an object".into()),
+                        None => serde_json::Map::new(),
+                    };
+                    let mut merged =
+                        crate::native::bridge::sanitize_caller_claude_settings(caller_settings);
+                    nexus_contracts::deep_merge_json_overlay(&mut merged, existing_nexus);
+                    options.insert("settings".into(), serde_json::Value::Object(merged));
+                }
+                let bridge_paths = ctx
+                    .env
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == "NEXUS_HOME")
+                    .zip(
+                        ctx.env
+                            .iter()
+                            .rev()
+                            .find(|(k, _)| k == "NEXUS_SESSION_ID"),
+                    )
+                    .filter(|((_, home), (_, sid))| !home.trim().is_empty() && !sid.trim().is_empty())
+                    .map(|((_, home), (_, sid))| {
+                        crate::native::bridge::ClaudeNativeBridgePaths::new(
+                            Path::new(home),
+                            &nexus_contracts::SessionId(sid.clone()),
+                        )
+                    })
+                    .or_else(|| {
+                        ctx.cwd.as_deref().map(|cwd| {
+                            crate::native::bridge::ClaudeNativeBridgePaths::from_bridge_dir(
+                                Path::new(cwd).join(".nexus").join("claude-launch-bridge"),
+                            )
+                        })
+                    });
+                if let Some(paths) = bridge_paths {
+                    if let Some(plugin_dir) =
+                        crate::native::bridge::materialize_launch_skills_plugin(&paths, &cfg.skills)
+                            .map_err(|e| format!("materialize Claude launch skills: {e}"))?
+                    {
+                        let options = ensure_claude_options(&mut ctx)?;
+                        let plugins = options
+                            .entry("plugins")
+                            .or_insert_with(|| serde_json::json!([]))
+                            .as_array_mut()
+                            .ok_or("Claude launch options.plugins must be an array")?;
+                        let plugin_path = plugin_dir.to_string_lossy().into_owned();
+                        if !plugins
+                            .iter()
+                            .any(|p| p.get("path").and_then(|v| v.as_str()) == Some(plugin_path.as_str()))
+                        {
+                            plugins.push(serde_json::json!({
+                                "type": "local",
+                                "path": plugin_path,
+                            }));
+                        }
+                    }
+                }
             }
             Ok(())
         })()
@@ -227,7 +300,14 @@ impl ClaudeAdapter {
         let launch_cwd = command.cwd.as_deref().map(Path::new);
         if self.resolve_installed_claude {
             let executable = resolve_claude_code_executable_in_context(launch_cwd, &command.env)?;
-            if let Some(declared_min) =
+            if nexus_common::acp_bundle::selected("claude", &command.args)
+                .map_err(NexusError::Adapter)?
+            {
+                let probe = self.engine.cli_probe(&executable.to_string_lossy(), &command);
+                nexus_common::acp_bundle::check_native("claude", probe)
+                    .await
+                    .map_err(NexusError::Adapter)?;
+            } else if let Some(declared_min) =
                 command_declared_min_claude_version(&command, launch_cwd, &command.env)
             {
                 if parse_min_semver_requirement(&declared_min).is_some() {
@@ -366,8 +446,7 @@ fn default_claude_acp_program() -> String {
 ///    `NEXUS_CLAUDE_ACP_ARGS`). Empty or whitespace-only values are ignored as unset.
 /// 2. Explicit opt-in non-empty `NEXUS_CLAUDE_ACP_PACKAGE`, launched via `npx -y <package>`.
 /// 3. User-installed `claude-agent-acp` resolved from launch-context `PATH`.
-/// 4. Clear fail-closed error when `claude-agent-acp` is not installed on `PATH` (never invokes
-///    `npx -y` with a pinned package version by default).
+/// 4. Version-matched runtime bridge, or a clear error if not packaged.
 pub fn claude_command_in_context(
     cwd: Option<&Path>,
     env: &[(String, String)],
@@ -391,35 +470,16 @@ pub fn claude_command_in_context(
             ..Default::default()
         });
     }
-    let names = native_acp_adapter_names(
-        CLAUDE_ACP_ADAPTER_BINARY,
-        NativeProcessPlatform::current(),
-    );
-    let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    let adapter_path =
-        resolve_executable_in_context("Claude ACP adapter", &name_refs, &[], cwd, env).map_err(
-            |_| {
-                NexusError::Adapter(format!(
-                    "Claude ACP adapter `{CLAUDE_ACP_ADAPTER_BINARY}` was not found on PATH; \
-                     run `npm install -g @agentclientprotocol/claude-agent-acp`, \
-                     or set `NEXUS_CLAUDE_ACP_CMD` (or explicit opt-in `NEXUS_CLAUDE_ACP_PACKAGE`)"
-                ))
-            },
-        )?;
-    Ok(HarnessCommand {
-        program: adapter_path.to_string_lossy().into_owned(),
-        args: Vec::new(),
-        cwd: cwd_string,
-        ..Default::default()
-    })
+    HarnessCommand::external_bridge("claude", CLAUDE_ACP_ADAPTER_BINARY, cwd, env)
+        .map_err(NexusError::Adapter)
 }
 
 /// Resolve the exact subprocess to put **Claude Code** into ACP mode using the current process
 /// environment.
 ///
 /// Prefers `NEXUS_CLAUDE_ACP_CMD`, then explicit opt-in `NEXUS_CLAUDE_ACP_PACKAGE`, then the
-/// user-installed `claude-agent-acp` binary on `PATH` (falling back to the bare
-/// `claude-agent-acp` program name if not yet present on `PATH`).
+/// user-installed `claude-agent-acp` on `PATH`, then the packaged adapter. Only
+/// this preview helper uses the bare program name if resolution fails.
 pub fn claude_command(cwd: Option<String>) -> HarnessCommand {
     claude_command_in_context(cwd.as_deref().map(Path::new), &[]).unwrap_or_else(|_| {
         HarnessCommand {
@@ -1690,11 +1750,32 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn steer_capability(&self) -> SteerCapability {
-        SteerCapability::InterruptAndSend
+        if self.engine.supports_native_steer() {
+            SteerCapability::NativeSteer
+        } else {
+            SteerCapability::InterruptAndSend
+        }
     }
 
     async fn interrupt_active_turn(&self) -> Result<(), NexusError> {
         self.engine.cancel_active_turn().await
+    }
+
+    async fn compact(&self) -> Result<(), AdapterInjectError> {
+        // The session advertises `compact` through ACP `available_commands_update`; the engine
+        // sends it only then, so `/compact` never reaches the model as chat text.
+        self.engine.compact_via_advertised_command().await
+    }
+
+    async fn steer_active_turn(
+        &self,
+        prompt: String,
+    ) -> Result<nexus_agent::NativeSteerOutcome, nexus_agent::NativeSteerError> {
+        self.engine.steer_active_turn(prompt).await
+    }
+
+    async fn stop_active_turn(&self) -> Result<(), NexusError> {
+        self.engine.stop_active_turn_native().await
     }
 
     fn observe_turn(&self) -> nexus_contracts::TurnObservation {
@@ -1727,6 +1808,14 @@ impl Adapter for ClaudeAdapter {
 
     async fn kill(&self) {
         self.engine.kill().await
+    }
+
+    fn is_alive(&self) -> bool {
+        self.engine.native_owner_alive().unwrap_or(true)
+    }
+
+    fn native_owner_alive(&self) -> Option<bool> {
+        self.engine.native_owner_alive()
     }
 
     fn install_live(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>> {
@@ -1771,8 +1860,18 @@ impl Adapter for ClaudeAdapter {
         self.engine.is_turn_busy()
     }
 
+    fn try_lock_turn_for_teardown(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        self.engine
+            .try_lock_turn_owned()
+            .map(|guard| Box::new(guard) as Box<dyn std::any::Any + Send + Sync>)
+    }
+
     async fn wait_for_turn_idle(&self) {
         self.engine.wait_for_turn_idle().await
+    }
+
+    fn settles_bus_at_first_model_event(&self) -> bool {
+        true
     }
 
     async fn inject_with_owned_live_relay(

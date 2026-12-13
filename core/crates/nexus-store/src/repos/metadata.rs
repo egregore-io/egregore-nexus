@@ -11,7 +11,7 @@
 use libsql::params;
 
 use nexus_common::NexusError;
-use nexus_contracts::AutoReplyMode;
+use nexus_contracts::{ApprovalMode, AutoReplyMode};
 
 use crate::error::{store_err, store_msg};
 use crate::repos::sessions::{get_opt_int, get_opt_text, get_text};
@@ -70,9 +70,71 @@ pub const AGENT_ACL_AUDIT_METADATA_KEY: &str = "nexusAclAudit";
 /// Most recent ACL audit events kept on one agent.
 pub const AGENT_ACL_AUDIT_MAX_EVENTS: usize = 20;
 
+/// Agent-metadata key carrying the daemon-owned system-identity record (`{ key, state,
+/// fingerprint, activity }`) for an SDK program's own identity (T-898). Like
+/// [`AGENT_ACL_AUDIT_METADATA_KEY`], only the daemon's internal writers change it: external
+/// `metadata.set` callers (operators included) can neither write nor remove it, so a revoked
+/// identity cannot be flipped back to active outside `local.system.restore`.
+pub const AGENT_SYSTEM_IDENTITY_METADATA_KEY: &str = "nexusSystem";
+
+/// The agent-metadata `role` value that marks a system identity.
+pub const AGENT_SYSTEM_ROLE: &str = "system";
+
+/// `true` when serialized agent `metadata_json` marks a system identity: role `system` (an
+/// operator-only key) plus the daemon-owned [`AGENT_SYSTEM_IDENTITY_METADATA_KEY`] record.
+pub fn agent_metadata_is_system_identity(metadata_json: Option<&str>) -> bool {
+    let Some(raw) = metadata_json else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return false;
+    };
+    value
+        .get(AGENT_ROLE_METADATA_KEY)
+        .and_then(serde_json::Value::as_str)
+        == Some(AGENT_SYSTEM_ROLE)
+        && value
+            .get(AGENT_SYSTEM_IDENTITY_METADATA_KEY)
+            .is_some_and(serde_json::Value::is_object)
+}
+
 /// Canonical agent-metadata key configuring the daemon auto-reply policy (`off` | `humans` | `all`).
 pub const AGENT_AUTO_REPLY_METADATA_KEY: &str = "auto_reply";
 const AGENT_AUTO_REPLY_CAMEL_KEY: &str = "autoReply";
+
+/// Canonical agent-metadata key holding the per-agent default approval mode (`T-1234`):
+/// `auto` | `accept-edits` | `ask` | `skip-all`. Operator-only to set, change or clear.
+pub const AGENT_DEFAULT_MODE_METADATA_KEY: &str = "default_mode";
+const AGENT_DEFAULT_MODE_CAMEL_KEY: &str = "defaultMode";
+
+/// Canonical agent-metadata key holding the live per-agent auto-approve toggle (`bool`).
+/// Defaults to `true` (auto-accept ON) when unset. Human-operator-only; self-toggle is refused.
+pub const AGENT_AUTO_APPROVE_PERMISSIONS_METADATA_KEY: &str = "autoApprovePermissions";
+const AGENT_AUTO_APPROVE_PERMISSIONS_SNAKE_KEY: &str = "auto_approve_permissions";
+
+/// Parse an explicit `autoApprovePermissions` boolean from serialized agent `metadata_json`.
+pub fn parse_agent_auto_approve_permissions(metadata_json: Option<&str>) -> Option<bool> {
+    let parsed: serde_json::Value = serde_json::from_str(metadata_json?).ok()?;
+    let obj = parsed.as_object()?;
+    obj.get(AGENT_AUTO_APPROVE_PERMISSIONS_METADATA_KEY)
+        .or_else(|| obj.get(AGENT_AUTO_APPROVE_PERMISSIONS_SNAKE_KEY))
+        .and_then(serde_json::Value::as_bool)
+}
+
+/// Resolve the effective `autoApprovePermissions` toggle for an agent (default ON = `true`).
+pub fn resolve_agent_auto_approve_permissions(metadata_json: Option<&str>) -> bool {
+    parse_agent_auto_approve_permissions(metadata_json).unwrap_or(true)
+}
+
+/// The agent's stored default approval mode, if any, from serialized agent `metadata_json`.
+pub fn parse_agent_default_mode(metadata_json: Option<&str>) -> Option<ApprovalMode> {
+    let parsed: serde_json::Value = serde_json::from_str(metadata_json?).ok()?;
+    let obj = parsed.as_object()?;
+    obj.get(AGENT_DEFAULT_MODE_METADATA_KEY)
+        .or_else(|| obj.get(AGENT_DEFAULT_MODE_CAMEL_KEY))
+        .and_then(serde_json::Value::as_str)
+        .and_then(ApprovalMode::parse)
+}
 
 /// Canonical message-metadata key marking daemon-emitted automatic replies (`T-954`).
 pub const MESSAGE_AUTO_REPLY_METADATA_KEY: &str = "auto_reply";
@@ -189,8 +251,12 @@ pub fn agent_acl_audit_with_event(
 /// checked against this inside the write transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentMetadataWriter {
-    /// True only for a local human operator (local, human, Admin tier).
+    /// Operator authority: a local human operator (local, human, Admin tier) or, since T-1296, a
+    /// privileged agent (local admin-tier agent with its own credential). Gates `role`.
     pub operator: bool,
+    /// T-1296: true only for the local human operator. Gates `default_mode`: removing approvals
+    /// (skip-all) is the human's oversight, kept from privileged agents like tier grants.
+    pub human_operator: bool,
     /// Display name of the caller, recorded in the role-change audit event.
     pub actor: String,
     /// Stable caller identity (`agent:<id>`, `principal:<id>` or `session:<id>`).
@@ -466,6 +532,7 @@ impl<'a> Metadata<'a> {
                 value.clone()
             };
             normalize_and_validate_agent_auto_reply(&mut next_metadata)?;
+            normalize_and_validate_agent_default_mode(&mut next_metadata)?;
             let next_revision = current_revision
                 .checked_add(1)
                 .ok_or_else(|| NexusError::Store("agent metadata revision exhausted".into()))?;
@@ -530,6 +597,7 @@ impl<'a> Metadata<'a> {
         }
 
         let txn = self.store.begin_write_txn("hook.metadata.merge").await?;
+        let split_authority = self.store.has_split_authority();
         let result = async {
             let mut rows = txn
                 .query(
@@ -537,22 +605,53 @@ impl<'a> Metadata<'a> {
                     params![id],
                 )
                 .await?;
-            let Some(row) = rows.next().await.map_err(store_err)? else {
-                return Err(NexusError::NotFound(format!("message:{id}")));
-            };
-            let mut metadata = get_opt_text(&row, 0)?
-                .map(|raw| serde_json::from_str::<serde_json::Value>(&raw))
-                .transpose()
-                .map_err(store_msg)?
-                .unwrap_or_else(|| serde_json::json!({}));
-            merge_hook_value(&mut metadata, patch, &mut Vec::new());
-            let raw = serde_json::to_string(&metadata).map_err(store_msg)?;
-            txn.execute(
-                "UPDATE messages SET metadata_json = ?2 WHERE message_id = ?1",
-                params![id, raw],
-            )
-            .await?;
-            Ok(metadata)
+            if let Some(row) = rows.next().await.map_err(store_err)? {
+                let mut metadata = get_opt_text(&row, 0)?
+                    .map(|raw| serde_json::from_str::<serde_json::Value>(&raw))
+                    .transpose()
+                    .map_err(store_msg)?
+                    .unwrap_or_else(|| serde_json::json!({}));
+                drop(rows);
+                merge_hook_value(&mut metadata, patch, &mut Vec::new());
+                let raw = serde_json::to_string(&metadata).map_err(store_msg)?;
+                txn.execute(
+                    "UPDATE messages SET metadata_json = ?2 WHERE message_id = ?1",
+                    params![id, raw],
+                )
+                .await?;
+                return Ok(metadata);
+            }
+            drop(rows);
+
+            if split_authority {
+                let mut settled_rows = txn
+                    .query(
+                        "SELECT metadata_json FROM settled_message_hook_metadata \
+                         WHERE message_id = ?1 LIMIT 1",
+                        params![id],
+                    )
+                    .await?;
+                if let Some(row) = settled_rows.next().await.map_err(store_err)? {
+                    let mut metadata = get_opt_text(&row, 0)?
+                        .map(|raw| serde_json::from_str::<serde_json::Value>(&raw))
+                        .transpose()
+                        .map_err(store_msg)?
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    drop(settled_rows);
+                    merge_hook_value(&mut metadata, patch, &mut Vec::new());
+                    let raw = serde_json::to_string(&metadata).map_err(store_msg)?;
+                    txn.execute(
+                        "UPDATE settled_message_hook_metadata \
+                         SET metadata_json = ?2, merged_at = ?3 \
+                         WHERE message_id = ?1",
+                        params![id, raw, nexus_common::now()],
+                    )
+                    .await?;
+                    return Ok(metadata);
+                }
+            }
+
+            Err(NexusError::NotFound(format!("message:{id}")))
         }
         .await;
         match result {
@@ -675,6 +774,37 @@ fn normalize_and_validate_agent_auto_reply(
     Ok(())
 }
 
+fn normalize_and_validate_agent_default_mode(
+    metadata: &mut serde_json::Value,
+) -> Result<(), NexusError> {
+    let Some(map) = metadata.as_object_mut() else {
+        return Ok(());
+    };
+    if let Some(camel_val) = map.remove(AGENT_DEFAULT_MODE_CAMEL_KEY) {
+        if !camel_val.is_null() && !map.contains_key(AGENT_DEFAULT_MODE_METADATA_KEY) {
+            map.insert(AGENT_DEFAULT_MODE_METADATA_KEY.to_string(), camel_val);
+        }
+    }
+    let Some(raw) = map.get(AGENT_DEFAULT_MODE_METADATA_KEY) else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        map.remove(AGENT_DEFAULT_MODE_METADATA_KEY);
+        return Ok(());
+    }
+    let Some(mode) = raw.as_str().and_then(ApprovalMode::parse) else {
+        return Err(NexusError::Invalid(format!(
+            "invalid `{AGENT_DEFAULT_MODE_METADATA_KEY}` value {raw} \
+             (expected auto|accept-edits|ask|skip-all)"
+        )));
+    };
+    map.insert(
+        AGENT_DEFAULT_MODE_METADATA_KEY.to_string(),
+        serde_json::Value::String(mode.as_str().to_string()),
+    );
+    Ok(())
+}
+
 /// Compare the protected agent-metadata keys before and after an external write (see
 /// [`Metadata::write_agent_metadata_as`]). Runs inside the write transaction, so the comparison
 /// and the write see the same stored document.
@@ -690,22 +820,63 @@ fn guard_protected_agent_metadata(
              written or removed through metadata.set"
         )));
     }
-    let role_before = current.get(AGENT_ROLE_METADATA_KEY);
-    let role_after = next.get(AGENT_ROLE_METADATA_KEY);
-    if role_before == role_after {
+    if next.get(AGENT_SYSTEM_IDENTITY_METADATA_KEY)
+        != current.get(AGENT_SYSTEM_IDENTITY_METADATA_KEY)
+    {
+        return Err(NexusError::Forbidden(format!(
+            "agent metadata key `{AGENT_SYSTEM_IDENTITY_METADATA_KEY}` is daemon-owned and cannot \
+             be written or removed through metadata.set"
+        )));
+    }
+    // Operator-only keys: an agent's role, and its default approval mode (skip-all escalates).
+    for (key, what, allowed) in [
+        (AGENT_ROLE_METADATA_KEY, "role", writer.operator),
+        (
+            AGENT_DEFAULT_MODE_METADATA_KEY,
+            "default approval mode",
+            writer.human_operator,
+        ),
+        (
+            AGENT_AUTO_APPROVE_PERMISSIONS_METADATA_KEY,
+            "auto-approve permissions",
+            writer.human_operator,
+        ),
+        (
+            AGENT_AUTO_APPROVE_PERMISSIONS_SNAKE_KEY,
+            "auto-approve permissions",
+            writer.human_operator,
+        ),
+    ] {
+        guard_operator_only_agent_key(current, next, writer, allowed, next_revision, key, what)?;
+    }
+    Ok(())
+}
+
+fn guard_operator_only_agent_key(
+    current: &serde_json::Value,
+    next: &mut serde_json::Value,
+    writer: &AgentMetadataWriter,
+    allowed: bool,
+    next_revision: i64,
+    key: &str,
+    what: &str,
+) -> Result<(), NexusError> {
+    let before = current.get(key).cloned();
+    let after = next.get(key).cloned();
+    if before == after {
         return Ok(());
     }
-    if !writer.operator {
+    if !allowed {
         return Err(NexusError::Forbidden(format!(
-            "agent metadata key `{AGENT_ROLE_METADATA_KEY}` is operator-only: only a local \
-             operator can set, change or clear an agent's role"
+            "agent metadata key `{key}` is operator-only: only a local operator can set, change \
+             or clear an agent's {what}"
         )));
     }
     let event = serde_json::json!({
-        "op": "role",
-        "kind": "role",
-        "from": role_before.cloned().unwrap_or(serde_json::Value::Null),
-        "to": role_after.cloned().unwrap_or(serde_json::Value::Null),
+        "op": key,
+        "kind": key,
+        "from": before.unwrap_or(serde_json::Value::Null),
+        "to": after.unwrap_or(serde_json::Value::Null),
         "actor": writer.actor,
         "actorId": writer.actor_id,
         "actorProject": writer.actor_project,

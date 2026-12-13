@@ -555,21 +555,41 @@ impl AppState {
             return;
         }
         let inbox = nexus_store::repos::Inbox::new(&self.store);
-        let dead_letter_result = match created_before {
-            Some(cutoff) => {
-                inbox
-                    .dead_letter_undeliverable_for_dead_recipients_before(cutoff)
-                    .await
-            }
-            None => inbox.dead_letter_undeliverable_for_dead_recipients().await,
-        };
+        let dead_letter_result = inbox
+            .dead_letter_undeliverable_for_dead_recipients_before_with_rows(created_before)
+            .await;
         match dead_letter_result {
-            Ok(0) => {}
-            Ok(failed) => tracing::warn!(
-                target: "nexus::revive",
-                failed,
-                "respawn_pending_agents: preserved dead-recipient backlog as target_dead"
-            ),
+            Ok(rows) if rows.is_empty() => {}
+            Ok(rows) => {
+                let failed = rows.len();
+                let mut by_recipient: std::collections::BTreeMap<
+                    String,
+                    Vec<nexus_contracts::MessageId>,
+                > = std::collections::BTreeMap::new();
+                let mut in_flight_ids = Vec::with_capacity(failed);
+                for row in rows {
+                    in_flight_ids.push(row.in_flight_id);
+                    if let Some(session) = row.recipient_session {
+                        by_recipient.entry(session.0).or_default().push(row.message_id);
+                    }
+                }
+                for (session_id, msg_ids) in by_recipient {
+                    self.notify_local_senders_for_settled_messages(
+                        &SessionId(session_id),
+                        &msg_ids,
+                        nexus_store::repos::inbox::TARGET_DEAD_ERROR_CODE,
+                        "target no longer has a delivery runtime",
+                    )
+                    .await;
+                }
+                self.project_delivery_settlements_for_ids(&in_flight_ids)
+                    .await;
+                tracing::warn!(
+                    target: "nexus::revive",
+                    failed,
+                    "respawn_pending_agents: preserved dead-recipient backlog as target_dead"
+                );
+            }
             Err(e) => tracing::warn!(
                 target: "nexus::revive",
                 error = %e,
@@ -601,43 +621,9 @@ impl AppState {
                 let Ok(Some(row)) = sessions.find_by_session_id(&sid).await else {
                     return;
                 };
-                if matches!(
-                    row.presence.as_deref(),
-                    Some("not_responding") | Some("needs_setup")
-                ) {
-                    tracing::debug!(
-                        target: "nexus::revive",
-                        session = %row.session_id,
-                        presence = ?row.presence,
-                        "respawn_pending_agents: skipping degraded session so pending mail is preserved until operator recovery"
-                    );
-                    return;
-                }
-                if this.startup_revive.enabled
-                    && row.is_agent()
-                    && matches!(
-                        row.transport.as_deref(),
-                        Some("acp" | "pty" | "codex-appserver" | "opencode-plugin")
-                    )
-                {
-                    match this.admit_supervision_failure(&row).await {
-                        Ok(true) => {
-                            if this.supervised_process_alive(&row) {
-                                this.make_live_agent_wakeable(
-                                    &row.session_id,
-                                    &row.project,
-                                    row.paused,
-                                )
-                                .await;
-                            }
-                        }
-                        Ok(false) => {}
-                        Err(error) => {
-                            tracing::warn!(target:"nexus::revive", session=%row.session_id, %error, "pending-mail supervision admission failed closed")
-                        }
-                    }
+                if this.handle_supervision_owned_wake(&row).await {
                     // No third mailbox-specific retry budget or permanent lifecycle DEAD
-                    // marking for runtimes owned by continuous supervision.
+                    // marking for runtimes owned by continuous supervision or degraded presence.
                     return;
                 }
                 if this
@@ -821,6 +807,9 @@ impl AppState {
             }
             return;
         }
+        if self.handle_supervision_owned_wake(&row).await {
+            return;
+        }
         let Some(_recovery) = self
             .runtime_revive_gate
             .try_background_recovery(row.agent_id.as_deref(), &row.session_id)
@@ -845,7 +834,7 @@ impl AppState {
             }
             Err(error) => {
                 if self
-                    .is_operator_stopped_revive_error(
+                    .is_non_terminal_revive_hold_error(
                         &error,
                         &row.session_id.0,
                         row.agent_id.as_deref(),
@@ -854,14 +843,28 @@ impl AppState {
                 {
                     return;
                 }
-                let _ = inbox
-                    .mark_recipient_pending_error(
+                let reason = format!("explicit retry could not revive target: {}", error.message);
+                if let Ok(settled_messages) = inbox
+                    .mark_recipient_pending_error_returning_messages(
                         &session,
                         TARGET_UNREACHABLE_ERROR_CODE,
-                        &format!("explicit retry could not revive target: {}", error.message),
+                        &reason,
                         Some("{\"source\":\"explicit_dlq_requeue\"}"),
                     )
-                    .await;
+                    .await
+                {
+                    if !settled_messages.is_empty() {
+                        self.notify_local_senders_for_settled_messages(
+                            &session,
+                            &settled_messages,
+                            TARGET_UNREACHABLE_ERROR_CODE,
+                            &reason,
+                        )
+                        .await;
+                        self.project_delivery_settlements_for_recipient(&session)
+                            .await;
+                    }
+                }
             }
         }
     }
@@ -918,6 +921,10 @@ impl AppState {
                 return;
             }
 
+            if this.handle_supervision_owned_wake(&target).await {
+                return;
+            }
+
             let revive = match target.agent_id.as_deref() {
                 Some(agent_id) => this.ensure_alive_agent(agent_id).await,
                 None => match target.name.as_deref() {
@@ -925,29 +932,32 @@ impl AppState {
                     None => return,
                 },
             };
-            if let Err(error) = revive {
-                if this
-                    .is_operator_stopped_revive_error(
-                        &error,
-                        &target.session_id.0,
-                        target.agent_id.as_deref(),
-                    )
-                    .await
-                {
-                    return;
-                }
-                let reason = format!("target could not be revived: {}", error.message);
-                if !this
-                    .settle_delivery_if_target_dead(&message_id, &target, &reason, "bus_dm_revive")
-                    .await
-                {
-                    this.record_revive_failure_or_terminalize(
-                        Some(&message_id),
-                        &target.session_id,
-                        &reason,
-                        "bus_dm_revive",
-                    )
-                    .await;
+            match revive {
+                Ok(_) => this.clear_pending_respawn_backoff(&target.session_id),
+                Err(error) => {
+                    if this
+                        .is_non_terminal_revive_hold_error(
+                            &error,
+                            &target.session_id.0,
+                            target.agent_id.as_deref(),
+                        )
+                        .await
+                    {
+                        return;
+                    }
+                    let reason = format!("target could not be revived: {}", error.message);
+                    if !this
+                        .settle_delivery_if_target_dead(&message_id, &target, &reason, "bus_dm_revive")
+                        .await
+                    {
+                        this.record_revive_failure_or_terminalize(
+                            Some(&message_id),
+                            &target.session_id,
+                            &reason,
+                            "bus_dm_revive",
+                        )
+                        .await;
+                    }
                 }
             }
         });
@@ -1096,69 +1106,64 @@ impl AppState {
                         continue;
                     }
                     let this = self.clone();
-                    let member_project = m.project.clone();
-                    let member_agent_id = m.agent_id.clone();
-                    let member_session = m.session_id.clone();
+                    let member_row = m;
+                    let member_project = member_row.project.clone();
+                    let member_agent_id = member_row.agent_id.clone();
+                    let member_session = member_row.session_id.clone();
                     let message_id = message_id.clone();
                     tokio::spawn(async move {
+                        if this
+                            .settle_delivery_if_target_dead(
+                                &message_id,
+                                &member_row,
+                                "thread target is durably dead",
+                                "thread_member_dead_target",
+                            )
+                            .await
+                        {
+                            return;
+                        }
+                        if this.handle_supervision_owned_wake(&member_row).await {
+                            return;
+                        }
                         // Revive the dead agent via the correct backend for its transport.
                         let revive = match member_agent_id.as_deref() {
                             Some(agent_id) => this.ensure_alive_agent(agent_id).await,
                             None => this.ensure_alive(&name, &member_project).await,
                         };
-                        if let Err(e) = revive {
-                            if this
-                                .is_operator_stopped_revive_error(
-                                    &e,
-                                    &member_session.0,
-                                    member_agent_id.as_deref(),
-                                )
-                                .await
-                            {
-                                return;
-                            }
-                            tracing::warn!(target: "nexus::thread", member = %name, error = ?e, "wake_thread_agents: ensure_alive failed");
-                            let is_dead = match member_agent_id.as_deref() {
-                                Some(agent_id) => {
-                                    Agents::new(&this.store)
-                                        .lifecycle_for_id(agent_id)
-                                        .await
-                                        .ok()
-                                        .and_then(|(state, _)| state)
-                                        .as_deref()
-                                        == Some("dead")
-                                }
-                                None => false,
-                            };
-                            let reason =
-                                format!("thread target could not be revived: {}", e.message);
-                            if is_dead {
-                                if let Err(settle_error) = Inbox::new(&this.store)
-                                    .mark_delivery_error(
-                                        &message_id,
-                                        &member_session,
-                                        nexus_store::repos::inbox::TARGET_DEAD_ERROR_CODE,
-                                        &reason,
-                                        Some("{\"source\":\"thread_member_revive\"}"),
+                        match revive {
+                            Ok(_) => this.clear_pending_respawn_backoff(&member_session),
+                            Err(e) => {
+                                if this
+                                    .is_non_terminal_revive_hold_error(
+                                        &e,
+                                        &member_session.0,
+                                        member_agent_id.as_deref(),
                                     )
                                     .await
                                 {
-                                    tracing::error!(
-                                        target: "nexus::delivery",
-                                        error = %settle_error,
-                                        message = %message_id,
-                                        session = %member_session,
-                                        "failed to persist dead thread-target delivery error"
-                                    );
+                                    return;
                                 }
-                            } else {
-                                this.record_revive_failure_or_terminalize(
-                                    Some(&message_id),
-                                    &member_session,
-                                    &reason,
-                                    "thread_member_revive",
-                                )
-                                .await;
+                                tracing::warn!(target: "nexus::thread", member = %name, error = ?e, "wake_thread_agents: ensure_alive failed");
+                                let reason =
+                                    format!("thread target could not be revived: {}", e.message);
+                                if !this
+                                    .settle_delivery_if_target_dead(
+                                        &message_id,
+                                        &member_row,
+                                        &reason,
+                                        "thread_member_revive",
+                                    )
+                                    .await
+                                {
+                                    this.record_revive_failure_or_terminalize(
+                                        Some(&message_id),
+                                        &member_session,
+                                        &reason,
+                                        "thread_member_revive",
+                                    )
+                                    .await;
+                                }
                             }
                         }
                     });

@@ -456,7 +456,8 @@ export async function pruneProjectionEventsBatch(
               sql: `SELECT rowid, occurred_at
                     FROM projection_events
                     WHERE occurred_at < ?
-                      AND (occurred_at > ? OR (occurred_at = ? AND rowid > ?))
+                      AND occurred_at >= ?
+                      AND (occurred_at > ? OR rowid > ?)
                     ORDER BY occurred_at ASC, rowid ASC
                     LIMIT ?`,
               args: [
@@ -511,7 +512,8 @@ export async function pruneProjectionEventsBatch(
             ? {
                 sql: `SELECT rowid, occurred_at
                       FROM projection_events
-                      WHERE occurred_at > ? OR (occurred_at = ? AND rowid > ?)
+                      WHERE occurred_at >= ?
+                        AND (occurred_at > ? OR rowid > ?)
                       ORDER BY occurred_at ASC, rowid ASC
                       LIMIT ?`,
                 args: [

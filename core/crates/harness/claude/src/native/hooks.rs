@@ -21,6 +21,8 @@ pub const HOOK_EVENTS: &[&str] = &[
     "SubagentStart",
     "SubagentStop",
     "MessageDisplay",
+    "PreToolUse",
+    "PostToolUse",
 ];
 
 /// Synchronous Claude request hook events bridged to the daemon's hook decision broker.

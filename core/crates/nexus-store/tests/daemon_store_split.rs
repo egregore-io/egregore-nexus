@@ -234,7 +234,10 @@ async fn restart_preserves_identity_and_unsettled_delivery_but_drops_live_transp
         identity.native_resume_key.as_deref(),
         Some("thread_native_1")
     );
-    assert_eq!(identity.client_key.as_deref(), Some("stable-runtime-key"));
+    assert_eq!(
+        identity.client_key,
+        Some(nexus_store::client_key::hash("stable-runtime-key"))
+    );
     assert_eq!(
         DeliveryObligations::new(reopened.identity())
             .pending()

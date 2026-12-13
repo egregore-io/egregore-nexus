@@ -279,7 +279,7 @@ export async function readSqliteStorageMetrics(
  * Must be executed outside any active transaction (autocommit).
  */
 export async function runIncrementalVacuumBatch(
-  db: Pick<Client, "execute">,
+  db: Pick<Client, "execute"> & Partial<Pick<Client, "executeMultiple">>,
   pages: number,
 ): Promise<{ ran: boolean; reclaimedPages: number }> {
   const boundedPages = Math.max(1, Math.floor(pages));
@@ -294,7 +294,16 @@ export async function runIncrementalVacuumBatch(
   if (beforeFreelist === 0) {
     return { ran: false, reclaimedPages: 0 };
   }
-  await db.execute(`PRAGMA incremental_vacuum(${boundedPages})`);
+  // `PRAGMA incremental_vacuum(N)` steps once per reclaimed page; `@libsql/client`'s
+  // `execute()` invokes `stmt.run()` (reclaiming only 1 page and leaving an active cursor
+  // that causes `SQLITE_LOCKED` on subsequent `wal_checkpoint`), whereas `executeMultiple()`
+  // uses `sqlite3_exec` to step to completion and finalize cleanly.
+  const vacuumSql = `PRAGMA incremental_vacuum(${boundedPages})`;
+  if (typeof db.executeMultiple === "function") {
+    await db.executeMultiple(vacuumSql);
+  } else {
+    await db.execute(vacuumSql);
+  }
   const afterFreelist = Math.max(
     0,
     readPragmaInt(await db.execute("PRAGMA freelist_count"), "freelist_count"),

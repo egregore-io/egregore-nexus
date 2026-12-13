@@ -38,6 +38,34 @@ use nexus_store::Store;
 use portable_pty::{CommandBuilder, PtySize};
 use serde_json::json;
 
+#[path = "support/delivery.rs"]
+mod delivery_case;
+
+#[tokio::test]
+async fn agent_bus_headless_native_acp_receipts() {
+    for harness in ["claude", "codex", "agy"] {
+        let dir = TempDir::new(harness);
+        let log = dir.path().join("frames.jsonl");
+        let command = py_command(dir.path(), &log, None, 0);
+        let adapter: Arc<dyn Adapter> = match harness {
+            "claude" => Arc::new(ClaudeAdapter::with_command(command)),
+            "codex" => Arc::new(CodexAdapter::with_command(command)),
+            "agy" => Arc::new(AntigravityAdapter::with_command(command)),
+            _ => unreachable!(),
+        };
+        let (state, agent, _pty, sid, id, _) =
+            setup_routed_state(adapter.clone(), harness, "acp").await;
+        state.wait_for_runtime_identity_ready().await.unwrap();
+        let message = delivery_case::deliver(&state, &id, &sid).await;
+        agent.wait_for_turn_completion(&sid).await.unwrap();
+        delivery_case::check(&logged_prompts(&log), &message);
+        adapter.kill().await;
+        state
+            .freeze_background_presence_writers_for_shutdown()
+            .await;
+    }
+}
+
 const FAKE_ACP_DAEMON_PY: &str = r#"
 import json, os, sys, time
 

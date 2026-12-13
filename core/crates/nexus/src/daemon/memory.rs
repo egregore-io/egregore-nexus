@@ -199,7 +199,7 @@ pub struct DaemonStoreMemory {
     pub stream_events_sessions: usize,
 }
 
-/// In-memory projection, tool-call, and fleet ring buffer accounting.
+/// In-memory projection and tool-call buffer accounting.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonBufferMemory {
@@ -313,7 +313,8 @@ pub async fn collect_daemon_memory_report(state: &AppState) -> DaemonMemoryRepor
                 projection_dropped: proj.dropped,
                 tool_call_topics: tool.topics,
                 tool_call_events: tool.events,
-                fleet_events: gw.fleet_retained_events(),
+                // Wire-compat field: fleet status no longer has its own ring.
+                fleet_events: 0,
             }
         }
         None => DaemonBufferMemory::default(),

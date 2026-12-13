@@ -8,8 +8,7 @@ use nexus_contracts::events::WsEvent;
 use nexus_contracts::ids::{AgentId, SessionId, ThreadId};
 use nexus_contracts::ports::{Caller, EventSink, IdentityPort};
 use nexus_contracts::register::{RegisterRequest, RenameRequest, StatusRequest, StatusState};
-use nexus_contracts::HarnessId;
-use nexus_contracts::MemberListRequest;
+use nexus_contracts::{GatewayProjectionEffect, GatewayProjectionKind, HarnessId, MemberListRequest};
 use nexus_identity::{tier_guard, Identity};
 use nexus_store::repos::{
     AgentCredentials, AgentGroups, AgentRuntimes, Agents, DeveloperEvents, NewAgent,
@@ -22,12 +21,17 @@ use nexus_store::{DaemonStore, Store};
 struct RecordingSink {
     events: Mutex<Vec<WsEvent>>,
     bindings: Mutex<Vec<(SessionId, AgentId)>>,
+    projections: Mutex<Vec<GatewayProjectionEffect>>,
 }
 
 #[async_trait]
 impl EventSink for RecordingSink {
     async fn emit(&self, event: WsEvent) {
         self.events.lock().unwrap().push(event);
+    }
+
+    async fn project(&self, effect: GatewayProjectionEffect) {
+        self.projections.lock().unwrap().push(effect);
     }
 
     async fn project_runtime_binding(&self, session: &SessionId, agent: &AgentId) {
@@ -1724,6 +1728,52 @@ async fn admin_rename_first_names_staged_agent_without_session() {
 }
 
 #[tokio::test]
+async fn admin_rename_with_no_session_emits_identity_upserted_projection() {
+    let (identity, store, sink) = fixture().await;
+    create_staged_agent(&store, "a_unbound").await;
+
+    let first = identity
+        .admin_rename(
+            &caller(Tier::Admin),
+            AdminRenameRequest {
+                source: "a_unbound".into(),
+                target: "zelda".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.session_id, None);
+    assert_eq!(first.name, "zelda");
+
+    let second = identity
+        .admin_rename(
+            &caller(Tier::Admin),
+            AdminRenameRequest {
+                source: "zelda".into(),
+                target: "zelda-two".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.previous.as_deref(), Some("zelda"));
+    assert_eq!(second.session_id, None);
+    assert_eq!(second.name, "zelda-two");
+
+    assert!(
+        sink.events.lock().unwrap().is_empty(),
+        "unbound admin_rename must not emit session-scoped WsEvent::AgentSpawned"
+    );
+    let projections = sink.projections.lock().unwrap();
+    assert_eq!(projections.len(), 2);
+    assert_eq!(projections[0].kind, GatewayProjectionKind::IdentityUpserted);
+    assert_eq!(projections[0].payload["agentId"], "a_unbound");
+    assert_eq!(projections[0].payload["name"], "zelda");
+    assert_eq!(projections[1].kind, GatewayProjectionKind::IdentityUpserted);
+    assert_eq!(projections[1].payload["agentId"], "a_unbound");
+    assert_eq!(projections[1].payload["name"], "zelda-two");
+}
+
+#[tokio::test]
 async fn admin_rename_rejects_collision_by_agent_id_source() {
     let (identity, _store, _sink) = fixture().await;
     let olive = identity.register(req("olive", "ck_olive")).await.unwrap();
@@ -2650,4 +2700,338 @@ async fn noop_resumed_register_skips_project_runtime_binding_until_state_changes
         sink.bindings.lock().unwrap().is_empty(),
         "repeating the updated register request must be a no-op"
     );
+}
+
+#[derive(Default)]
+struct ProjectionConsumerSink {
+    events: Mutex<Vec<WsEvent>>,
+    projections: Mutex<Vec<GatewayProjectionEffect>>,
+    projected_identities: Mutex<std::collections::HashMap<String, Option<String>>>,
+}
+
+#[async_trait]
+impl EventSink for ProjectionConsumerSink {
+    async fn emit(&self, event: WsEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+
+    async fn project(&self, effect: GatewayProjectionEffect) {
+        {
+            let mut table = self.projected_identities.lock().unwrap();
+            match effect.kind {
+                GatewayProjectionKind::IdentityUpserted => {
+                    if let Some(agent_id) = effect.payload["agentId"].as_str() {
+                        let name = effect.payload["name"].as_str().map(str::to_string);
+                        table.insert(agent_id.to_string(), name);
+                    }
+                }
+                GatewayProjectionKind::IdentityRemoved => {
+                    if let Some(agent_id) = effect.payload["agentId"].as_str() {
+                        table.remove(agent_id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.projections.lock().unwrap().push(effect);
+    }
+}
+
+async fn setup_stopped_agent_consumer(
+    agent_id: &str,
+    name: &str,
+) -> (Arc<Identity>, Arc<Store>, Arc<ProjectionConsumerSink>) {
+    let store = Store::open(":memory:").await.unwrap();
+    store.migrate().await.unwrap();
+    let store = Arc::new(store);
+    create_agent(&store, agent_id, name).await;
+    let sink = Arc::new(ProjectionConsumerSink::default());
+    let identity = Arc::new(Identity::new(store.clone(), sink.clone(), &Config::default()));
+    (identity, store, sink)
+}
+
+#[tokio::test]
+async fn admin_rename_stopped_before_reload_barrier_keeps_newer_name() {
+    let (identity, store, sink) = setup_stopped_agent_consumer("a_r2_reload", "A").await;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let identity_first = identity.clone();
+    let first_task = tokio::spawn(async move {
+        let mut entered = Some(entered_tx);
+        let mut release = Some(release_rx);
+        identity_first
+            .admin_rename_with_hooks(
+                &caller(Tier::Admin),
+                AdminRenameRequest {
+                    source: "a_r2_reload".into(),
+                    target: "B".into(),
+                },
+                move || {
+                    let entered = entered.take();
+                    let release = release.take();
+                    Box::pin(async move {
+                        if let Some(tx) = entered {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release {
+                            let _ = rx.await;
+                        }
+                    })
+                },
+                || Box::pin(std::future::ready(())),
+            )
+            .await
+    });
+
+    entered_rx.await.unwrap();
+    assert_eq!(
+        Agents::new(&store)
+            .find_by_id("a_r2_reload")
+            .await
+            .unwrap()
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("B")
+    );
+
+    let second = identity
+        .admin_rename(
+            &caller(Tier::Admin),
+            AdminRenameRequest {
+                source: "B".into(),
+                target: "C".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.name, "C");
+
+    let _ = release_tx.send(());
+    let first = first_task.await.unwrap().unwrap();
+    assert_eq!(first.name, "B");
+
+    assert_eq!(
+        Agents::new(&store)
+            .find_by_id("a_r2_reload")
+            .await
+            .unwrap()
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("C")
+    );
+    assert_eq!(
+        sink.projected_identities
+            .lock()
+            .unwrap()
+            .get("a_r2_reload")
+            .and_then(|v| v.as_deref()),
+        Some("C")
+    );
+    let emitted_names: Vec<Option<String>> = sink
+        .projections
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == GatewayProjectionKind::IdentityUpserted)
+        .map(|e| e.payload["name"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(emitted_names.last().cloned().flatten().as_deref(), Some("C"));
+    assert!(
+        sink.events.lock().unwrap().is_empty(),
+        "stopped rename must not emit session-scoped AgentSpawned"
+    );
+    assert_eq!(identity.active_identity_lock_count_for_test(), 0);
+}
+
+#[tokio::test]
+async fn admin_rename_stopped_before_emit_barrier_keeps_newer_name() {
+    let (identity, store, sink) = setup_stopped_agent_consumer("a_r2_emit", "A").await;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let identity_first = identity.clone();
+    let first_task = tokio::spawn(async move {
+        let entered = Arc::new(Mutex::new(Some(entered_tx)));
+        let release = Arc::new(Mutex::new(Some(release_rx)));
+        identity_first
+            .admin_rename_with_hooks(
+                &caller(Tier::Admin),
+                AdminRenameRequest {
+                    source: "a_r2_emit".into(),
+                    target: "B".into(),
+                },
+                || Box::pin(std::future::ready(())),
+                move || {
+                    let entered = entered.lock().unwrap().take();
+                    let release = release.lock().unwrap().take();
+                    Box::pin(async move {
+                        if let Some(tx) = entered {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release {
+                            let _ = rx.await;
+                        }
+                    })
+                },
+            )
+            .await
+    });
+
+    entered_rx.await.unwrap();
+
+    let second = identity
+        .admin_rename(
+            &caller(Tier::Admin),
+            AdminRenameRequest {
+                source: "B".into(),
+                target: "C".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.name, "C");
+
+    let _ = release_tx.send(());
+    let first = first_task.await.unwrap().unwrap();
+    assert_eq!(first.name, "B");
+
+    assert_eq!(
+        Agents::new(&store)
+            .find_by_id("a_r2_emit")
+            .await
+            .unwrap()
+            .unwrap()
+            .name
+            .as_deref(),
+        Some("C")
+    );
+    assert_eq!(
+        sink.projected_identities
+            .lock()
+            .unwrap()
+            .get("a_r2_emit")
+            .and_then(|v| v.as_deref()),
+        Some("C")
+    );
+    let emitted_names: Vec<Option<String>> = sink
+        .projections
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.kind == GatewayProjectionKind::IdentityUpserted)
+        .map(|e| e.payload["name"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(emitted_names, vec![Some("C".to_string())]);
+    assert!(
+        sink.events.lock().unwrap().is_empty(),
+        "stopped rename must not emit session-scoped AgentSpawned"
+    );
+    assert_eq!(identity.active_identity_lock_count_for_test(), 0);
+}
+
+#[tokio::test]
+async fn admin_rename_stopped_concurrent_delete_never_resurrects_identity() {
+    let (identity, store, sink) = setup_stopped_agent_consumer("a_r2_del", "A").await;
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let identity_first = identity.clone();
+    let first_task = tokio::spawn(async move {
+        let entered = Arc::new(Mutex::new(Some(entered_tx)));
+        let release = Arc::new(Mutex::new(Some(release_rx)));
+        identity_first
+            .admin_rename_with_hooks(
+                &caller(Tier::Admin),
+                AdminRenameRequest {
+                    source: "a_r2_del".into(),
+                    target: "B".into(),
+                },
+                || Box::pin(std::future::ready(())),
+                move || {
+                    let entered = entered.lock().unwrap().take();
+                    let release = release.lock().unwrap().take();
+                    Box::pin(async move {
+                        if let Some(tx) = entered {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release {
+                            let _ = rx.await;
+                        }
+                    })
+                },
+            )
+            .await
+    });
+
+    entered_rx.await.unwrap();
+
+    store
+        .conn
+        .execute("DELETE FROM agents WHERE agent_id = 'a_r2_del'", ())
+        .await
+        .unwrap();
+    sink.project(GatewayProjectionEffect {
+        event_id: "identity.removed:a_r2_del".into(),
+        occurred_at: now(),
+        kind: GatewayProjectionKind::IdentityRemoved,
+        payload: serde_json::json!({ "agentId": "a_r2_del" }),
+    })
+    .await;
+
+    let _ = release_tx.send(());
+    first_task.await.unwrap().unwrap();
+
+    assert!(Agents::new(&store)
+        .find_by_id("a_r2_del")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(
+        !sink
+            .projected_identities
+            .lock()
+            .unwrap()
+            .contains_key("a_r2_del"),
+        "stale rename emission after delete must never recreate the identity"
+    );
+    let upserts_after_remove = sink
+        .projections
+        .lock()
+        .unwrap()
+        .iter()
+        .skip_while(|e| e.kind != GatewayProjectionKind::IdentityRemoved)
+        .filter(|e| e.kind == GatewayProjectionKind::IdentityUpserted)
+        .count();
+    assert_eq!(upserts_after_remove, 0);
+    assert_eq!(identity.active_identity_lock_count_for_test(), 0);
+}
+
+#[tokio::test]
+async fn admin_rename_stopped_grant_read_failure_skips_stale_upsert() {
+    let (identity, store, sink) = setup_stopped_agent_consumer("a_r2_grant_err", "A").await;
+    store
+        .conn
+        .execute("DROP TABLE agent_acl_grants", ())
+        .await
+        .unwrap();
+
+    let renamed = identity
+        .admin_rename(
+            &caller(Tier::Admin),
+            AdminRenameRequest {
+                source: "a_r2_grant_err".into(),
+                target: "B".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed.name, "B");
+    assert!(
+        sink.projections.lock().unwrap().is_empty(),
+        "unknown grant-read failure must not publish a partial empty-grants replacement"
+    );
+    assert_eq!(identity.active_identity_lock_count_for_test(), 0);
 }

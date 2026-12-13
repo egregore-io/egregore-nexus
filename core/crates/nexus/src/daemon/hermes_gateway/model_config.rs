@@ -110,50 +110,54 @@ impl ModelConfiguration {
     }
 }
 
+pub(super) fn model_state_from_guard(state: &BridgeState) -> Value {
+    let root = state.model_root();
+    let config = &state.config;
+    let available = root.is_some() && !config.catalog.is_empty();
+    let methods: Vec<_> = available
+        .then_some(nexus_contracts::headed_models::QUEUE_MODEL_SWITCH)
+        .into_iter()
+        .collect();
+    let owner = state
+        .adapter_owner
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+    let catalog = available.then(|| {
+        let options: Vec<_> = config
+            .catalog
+            .iter()
+            .map(|entry| {
+                let effort_availability = if !entry.efforts.is_empty() {
+                    "available"
+                } else if entry.supports_reasoning == Some(false) {
+                    "unsupported"
+                } else {
+                    "unavailable"
+                };
+                json!({
+                    "modelId": entry.id(),
+                    "name": entry.model,
+                    "efforts": entry.efforts,
+                    "effortAvailability": effort_availability,
+                })
+            })
+            .collect();
+        json!({
+            "source": nexus_harness_hermes::GATEWAY_MODEL_CATALOG_SOURCE,
+            "options": options,
+            "effortAvailability": "available",
+        })
+    });
+    json!({"backend":"headed","revision":config.revision,"initialize":null,"session":null,
+           "methods":methods,"reason":(!available).then_some("native_model_catalog_unavailable"),
+           "modelCatalog":catalog,"nativeSessionId":root,"modelSwitch":config.facts(&owner),
+           "reportedActive":config.confirmed})
+}
+
 impl HermesGatewayBridge {
     pub(crate) fn model_state(&self) -> Value {
         let state = self.state.0.lock().unwrap();
-        let root = state.model_root();
-        let config = &state.config;
-        let available = root.is_some() && !config.catalog.is_empty();
-        let methods: Vec<_> = available
-            .then_some(nexus_contracts::headed_models::QUEUE_MODEL_SWITCH)
-            .into_iter()
-            .collect();
-        let owner = state
-            .adapter_owner
-            .map(|id| id.to_string())
-            .unwrap_or_default();
-        let catalog = available.then(|| {
-            let options: Vec<_> = config
-                .catalog
-                .iter()
-                .map(|entry| {
-                    let effort_availability = if !entry.efforts.is_empty() {
-                        "available"
-                    } else if entry.supports_reasoning == Some(false) {
-                        "unsupported"
-                    } else {
-                        "unavailable"
-                    };
-                    json!({
-                        "modelId": entry.id(),
-                        "name": entry.model,
-                        "efforts": entry.efforts,
-                        "effortAvailability": effort_availability,
-                    })
-                })
-                .collect();
-            json!({
-                "source": nexus_harness_hermes::GATEWAY_MODEL_CATALOG_SOURCE,
-                "options": options,
-                "effortAvailability": "available",
-            })
-        });
-        json!({"backend":"headed","revision":config.revision,"initialize":null,"session":null,
-               "methods":methods,"reason":(!available).then_some("native_model_catalog_unavailable"),
-               "modelCatalog":catalog,"nativeSessionId":root,"modelSwitch":config.facts(&owner),
-               "reportedActive":config.confirmed})
+        model_state_from_guard(&state)
     }
 
     pub(crate) fn model_methods(&self) -> std::collections::BTreeSet<&'static str> {
@@ -185,7 +189,7 @@ impl HermesGatewayBridge {
     ) -> Result<Value, ContractError> {
         let authorized = super::super::services::acp_session::capture_configure_check()?;
         authorized().map_err(refusal)?;
-        let (binding, root, request_id, request, reply, frame) = {
+        let ((binding, root, request_id, request, reply, frame), queued_notify) = {
             let mut state = self.state.0.lock().unwrap();
             if state.config.active.is_some() {
                 return Err(refusal("a native model switch is already pending"));
@@ -221,8 +225,15 @@ impl HermesGatewayBridge {
             let frame = json!({"t":"model_config","requestId":id,"sessionId":root,
                                "provider":selected.provider,"model":selected.model,"effort":params.effort});
             let reply = json!({"modelSwitch":config.facts(&binding.to_string())});
-            (binding, root, id, request, reply, frame)
+            let queued_notify = state
+                .model_state_publisher
+                .clone()
+                .map(|cb| (cb, model_state_from_guard(&state)));
+            ((binding, root, id, request, reply, frame), queued_notify)
         };
+        if let Some((cb, snapshot)) = queued_notify {
+            cb(snapshot);
+        }
         let bridge = self.clone();
         tokio::spawn(async move {
             let settled =
@@ -238,37 +249,46 @@ impl HermesGatewayBridge {
                     }
                     Err(_) => Err("native_turn_still_open"),
                 };
-            let mut state = bridge.state.0.lock().unwrap();
-            if state.adapter_owner != Some(binding) || state.config.active != Some(request_id) {
-                return;
-            }
-            state.config.active = None;
-            state.config.revision += 1;
-            let mut fact = request;
-            fact["observedAt"] = json!(nexus_common::now());
-            match settled {
-                Ok(receipt) => {
-                    if receipt == ModelReceipt::ModelConfiguredEffortUnconfirmed {
-                        let mut unconfirmed = fact.clone();
-                        unconfirmed["reason"] = json!("native_effort_unconfirmed");
-                        state.config.rejected = unconfirmed;
-                    }
-                    if let Value::Object(fields) = &mut fact {
-                        if receipt == ModelReceipt::ModelConfiguredEffortUnconfirmed
-                            || fields.get("effort").is_some_and(Value::is_null)
-                        {
-                            fields.remove("effort");
+            let settled_notify = {
+                let mut state = bridge.state.0.lock().unwrap();
+                if state.adapter_owner != Some(binding) || state.config.active != Some(request_id) {
+                    return;
+                }
+                state.config.active = None;
+                state.config.revision += 1;
+                let mut fact = request;
+                fact["observedAt"] = json!(nexus_common::now());
+                match settled {
+                    Ok(receipt) => {
+                        if receipt == ModelReceipt::ModelConfiguredEffortUnconfirmed {
+                            let mut unconfirmed = fact.clone();
+                            unconfirmed["reason"] = json!("native_effort_unconfirmed");
+                            state.config.rejected = unconfirmed;
                         }
+                        if let Value::Object(fields) = &mut fact {
+                            if receipt == ModelReceipt::ModelConfiguredEffortUnconfirmed
+                                || fields.get("effort").is_some_and(Value::is_null)
+                            {
+                                fields.remove("effort");
+                            }
+                        }
+                        fact["source"] = json!(nexus_harness_hermes::GATEWAY_MODEL_CONFIG_SOURCE);
+                        fact["kind"] = json!("configured");
+                        fact["nativeSessionId"] = json!(root);
+                        state.config.confirmed = fact;
                     }
-                    fact["source"] = json!(nexus_harness_hermes::GATEWAY_MODEL_CONFIG_SOURCE);
-                    fact["kind"] = json!("configured");
-                    fact["nativeSessionId"] = json!(root);
-                    state.config.confirmed = fact;
+                    Err(reason) => {
+                        fact["reason"] = json!(reason);
+                        state.config.rejected = fact;
+                    }
                 }
-                Err(reason) => {
-                    fact["reason"] = json!(reason);
-                    state.config.rejected = fact;
-                }
+                state
+                    .model_state_publisher
+                    .clone()
+                    .map(|cb| (cb, model_state_from_guard(&state)))
+            };
+            if let Some((cb, snapshot)) = settled_notify {
+                cb(snapshot);
             }
         });
         Ok(reply)

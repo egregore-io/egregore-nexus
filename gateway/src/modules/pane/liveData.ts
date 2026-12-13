@@ -6,7 +6,7 @@
 // server-only module is pulled into the client bundle; only `fetch` + mappers
 // live here. When a source is empty the hooks return `[]` — callers render an
 // honest empty state, never a placeholder.
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import type {
   Source,
@@ -20,8 +20,13 @@ import { gatewayFetch } from "@app/gatewayClient";
 import { qk } from "@shared/queryKeys";
 import { isAgentMember } from "@shared/entityKind";
 import type {
+  DeviceScope,
+  DevicesOverviewDto,
+  IssuedEnrollmentDto,
   MemberRow,
   NotificationRow,
+  RemoteAccessPolicyDto,
+  RemoteDeviceResourcesDto,
   RouteRuleRow,
   ThreadRow,
 } from "@shared/readView";
@@ -29,9 +34,12 @@ import type {
 import type { ConversationView } from "./conversationView";
 import {
   gatewayError,
+  GatewayRequestError,
   isUnreachable,
+  memberPresence,
   normalizePresence,
   parseQualifiedName,
+  presenceLabel,
   remoteNodeOf,
   unreachableReason,
 } from "./remoteMember";
@@ -784,7 +792,14 @@ export function useDmView(agentReference: string): ConversationView {
       name: displayName,
       ...(m?.agentId ? { agentId: m.agentId } : {}),
     },
-    presence: presenceOf(m?.presence),
+    presence: m ? memberPresence(m.presence) : presenceOf(undefined),
+    ...(m
+      ? {
+          subtitle: [presenceLabel(memberPresence(m.presence)), m.currentWork?.trim()]
+            .filter(Boolean)
+            .join(" · "),
+        }
+      : {}),
     ...(node
       ? {
           remoteNode: node,
@@ -795,6 +810,164 @@ export function useDmView(agentReference: string): ConversationView {
     composerPlaceholder: `Message ${displayName}`,
     composerLabel: `Message ${displayName}`,
   };
+}
+
+// ── needs you: pending permission requests (owner sessions only) ─────────────
+
+/** One pending `session/request_permission` an agent is waiting on. */
+export interface PendingPermission {
+  agentId: string;
+  name: string;
+  sessionId: string;
+  runtimeId: string;
+  requestId: string;
+  /** What the agent asks to do (the tool call title). */
+  title: string;
+  /** The one-time allow option, or the request's only allow option (then `allowAlways`). */
+  allowOptionId?: string;
+  /** The only allow option the request offers is permanent: the button must say so. */
+  allowAlways?: boolean;
+  /** The one-time reject option, or the request's only reject option (then `denyAlways`). */
+  denyOptionId?: string;
+  /** The only reject option the request offers is permanent: the button must say "Always deny". */
+  denyAlways?: boolean;
+}
+
+/**
+ * Pick the answer a plain Allow / Deny sends: always the one-time option (`allow_once`,
+ * `reject_once`) when the request offers it. A permanent option is used only when it is the
+ * request's sole allow (or reject) option, and is then flagged so its button reads "Always allow"
+ * (or "Always deny"). A plain Deny with no one-time reject cancels the request instead.
+ */
+export function permissionChoices(options: Array<{ optionId?: string; kind?: string }>): {
+  allowOptionId?: string;
+  allowAlways?: boolean;
+  denyOptionId?: string;
+  denyAlways?: boolean;
+} {
+  const pick = (kinds: string[]) => {
+    for (const kind of kinds) {
+      const found = options.find((o) => o.kind === kind && o.optionId);
+      if (found) return found;
+    }
+    return undefined;
+  };
+  const allow = pick(["allow_once", "allow_always"]);
+  const deny = pick(["reject_once", "reject_always"]);
+  return {
+    ...(allow?.optionId ? { allowOptionId: allow.optionId } : {}),
+    ...(allow?.kind === "allow_always" ? { allowAlways: true } : {}),
+    ...(deny?.optionId ? { denyOptionId: deny.optionId } : {}),
+    ...(deny?.kind === "reject_always" ? { denyAlways: true } : {}),
+  };
+}
+
+interface AcpRequestOption {
+  optionId?: string;
+  kind?: string;
+}
+
+interface AcpRequestItem {
+  requestId?: string;
+  runtimeId?: string;
+  method?: string;
+  params?: {
+    toolCall?: { title?: string; kind?: string };
+    options?: AcpRequestOption[];
+  };
+}
+
+const NEEDS_YOU_REFETCH_MS = 15_000;
+
+/**
+ * Pending permission/approval requests across the local agents, read from the existing
+ * per-session `GET /api/v1/sessions/:id/acp-requests` (one call per present agent; the members
+ * row carries no pending count yet). Only an owner (passkey or local operator) may read them:
+ * the Gateway refuses scoped device keys, so pass `enabled = false` for those and nothing is sent.
+ * Agent questions (`elicitation/create`) are answered in the DM, so they are not listed here.
+ */
+export function useNeedsYou(enabled: boolean): PendingPermission[] {
+  const members = useMembers();
+  const agents = (members.data ?? []).filter(
+    (m) =>
+      isAgentMember(m) &&
+      !m.remote &&
+      typeof m.agentId === "string" &&
+      m.agentId.length > 0 &&
+      typeof m.sessionId === "string" &&
+      m.sessionId.length > 0 &&
+      normalizePresence(m.presence) !== "offline",
+  );
+  const results = useQueries({
+    queries: agents.map((m) => ({
+      queryKey: [...qk.members("all"), "acp-requests", m.sessionId],
+      enabled,
+      refetchInterval: () => (enabled ? visibleFallbackIntervalFor(NEEDS_YOU_REFETCH_MS) : false),
+      retry: false,
+      queryFn: async (): Promise<PendingPermission[]> => {
+        const res = await gatewayFetch(
+          `/api/v1/sessions/${encodeURIComponent(m.sessionId)}/acp-requests?agentId=${encodeURIComponent(m.agentId!)}`,
+          { headers: { accept: "application/json" } },
+        );
+        if (!res.ok) return [];
+        const body = (await res.json()) as { runtimeId?: string; items?: AcpRequestItem[] };
+        return (body.items ?? [])
+          .filter((item) => item.method === "session/request_permission" && item.requestId)
+          .map((item) => {
+            const choices = permissionChoices(item.params?.options ?? []);
+            return {
+              agentId: m.agentId!,
+              name: m.name,
+              sessionId: m.sessionId,
+              runtimeId: item.runtimeId ?? body.runtimeId ?? m.sessionId,
+              requestId: item.requestId!,
+              title: item.params?.toolCall?.title?.trim() || "Permission request",
+              ...choices,
+            };
+          });
+      },
+    })),
+  });
+  return enabled ? results.flatMap((r) => r.data ?? []) : [];
+}
+
+function visibleFallbackIntervalFor(ms: number): number | false {
+  return typeof document !== "undefined" && document.hidden ? false : ms;
+}
+
+/** Allow or deny a pending permission request (`POST …/acp-requests/:id/respond`). */
+export function useRespondPermission() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ request, allow }: { request: PendingPermission; allow: boolean }) => {
+      const optionId = allow ? request.allowOptionId : request.denyOptionId;
+      // Allow only ever sends an allow option the request offered. Deny without a reject option
+      // cancels the request, which the agent treats as not allowed.
+      if (allow && !optionId) throw new Error("This request has no allow option.");
+      const outcome = optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" };
+      const res = await gatewayFetch(
+        `/api/v1/sessions/${encodeURIComponent(request.sessionId)}/acp-requests/${encodeURIComponent(request.requestId)}/respond?agentId=${encodeURIComponent(request.agentId)}`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ runtimeId: request.runtimeId, method: "session/request_permission", outcome }),
+        },
+      );
+      if (!res.ok) throw await gatewayError(res, `respond → HTTP ${res.status}`);
+      return res.json().catch(() => ({}));
+    },
+    onSuccess: (_data, { request }) => {
+      void queryClient.invalidateQueries({
+        queryKey: [...qk.members("all"), "acp-requests", request.sessionId],
+      });
+    },
+    onError: (_err, { request }) => {
+      // Re-bind to the live request/runtime snapshot after WS reconnect or stale card 404/409.
+      void queryClient.invalidateQueries({
+        queryKey: [...qk.members("all"), "acp-requests", request.sessionId],
+      });
+    },
+  });
 }
 
 /**
@@ -834,4 +1007,208 @@ export function useAgentSessionView(name: string, sessionId?: string): {
     composerPlaceholder: `Message ${name}`,
     composerLabel: `Message ${name}`,
   };
+}
+
+// ── owner devices & remote access (T-956 / T-957) ─────────────────────────────
+
+export function useDevicesOverview(enabled = true) {
+  return useQuery({
+    queryKey: qk.devices(),
+    enabled,
+    queryFn: async (): Promise<DevicesOverviewDto> => {
+      const res = await gatewayFetch("/api/v1/devices", {
+        headers: { accept: "application/json" },
+      });
+      if (!res.ok) throw await gatewayError(res, `devices → HTTP ${res.status}`);
+      return (await res.json()) as DevicesOverviewDto;
+    },
+    refetchInterval: visibleFallbackInterval,
+    refetchOnWindowFocus: true,
+    retry: (count, error) => {
+      if (error instanceof GatewayRequestError && (error.status === 401 || error.status === 403)) {
+        return false;
+      }
+      return count < 1;
+    },
+  });
+}
+
+export function useRemoteAccess(enabled = true) {
+  return useQuery({
+    queryKey: qk.remoteAccess(),
+    enabled,
+    queryFn: async (): Promise<RemoteAccessPolicyDto> => {
+      const res = await gatewayFetch("/api/v1/admin/settings/remote-access", {
+        headers: { accept: "application/json" },
+      });
+      if (!res.ok) throw await gatewayError(res, `remote-access → HTTP ${res.status}`);
+      return (await res.json()) as RemoteAccessPolicyDto;
+    },
+    retry: (count, error) => {
+      if (error instanceof GatewayRequestError && (error.status === 401 || error.status === 403)) {
+        return false;
+      }
+      return count < 1;
+    },
+  });
+}
+
+export function useIssueEnrollment() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (opts: { ttlMs?: number } = {}): Promise<IssuedEnrollmentDto> => {
+      const res = await gatewayFetch("/api/v1/devices/enrollments", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(opts.ttlMs !== undefined ? { ttlMs: opts.ttlMs } : {}),
+      });
+      if (!res.ok) throw await gatewayError(res, `issue-enrollment → HTTP ${res.status}`);
+      return (await res.json()) as IssuedEnrollmentDto;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: qk.devices() });
+    },
+  });
+}
+
+export function useApproveEnrollment() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      enrollmentId,
+      confirmationCode,
+      role,
+      ownerName,
+    }: {
+      enrollmentId: string;
+      confirmationCode: string;
+      role?: "device" | "owner";
+      ownerName?: string;
+    }) => {
+      const res = await gatewayFetch(
+        `/api/v1/devices/enrollments/${encodeURIComponent(enrollmentId)}/approve`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            confirmationCode,
+            ...(role ? { role } : {}),
+            ...(ownerName ? { ownerName } : {}),
+          }),
+        },
+      );
+      if (!res.ok) throw await gatewayError(res, `approve-enrollment → HTTP ${res.status}`);
+      return res.json();
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: qk.devices() });
+    },
+  });
+}
+
+export function useRefuseEnrollment() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ enrollmentId, reason }: { enrollmentId: string; reason?: string }) => {
+      const res = await gatewayFetch(
+        `/api/v1/devices/enrollments/${encodeURIComponent(enrollmentId)}/refuse`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(reason ? { reason } : {}),
+        },
+      );
+      if (!res.ok) throw await gatewayError(res, `refuse-enrollment → HTTP ${res.status}`);
+      return res.json();
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: qk.devices() });
+    },
+  });
+}
+
+export function useUpdateDeviceGrants() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      deviceId,
+      scopes,
+      resources,
+      operateTtlMs,
+    }: {
+      deviceId: string;
+      scopes: DeviceScope[];
+      resources?: RemoteDeviceResourcesDto;
+      operateTtlMs?: number;
+    }) => {
+      const res = await gatewayFetch(`/api/v1/devices/${encodeURIComponent(deviceId)}/grants`, {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          scopes,
+          ...(resources !== undefined ? { resources } : {}),
+          ...(operateTtlMs !== undefined ? { operateTtlMs } : {}),
+        }),
+      });
+      if (!res.ok) throw await gatewayError(res, `update-grants → HTTP ${res.status}`);
+      return res.json();
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: qk.devices() });
+    },
+  });
+}
+
+export function useRevokeDevice() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async ({
+      deviceId,
+      reason,
+      scope,
+    }: {
+      deviceId: string;
+      reason?: string;
+      scope?: "everywhere" | "local";
+    }) => {
+      const res = await gatewayFetch(`/api/v1/devices/${encodeURIComponent(deviceId)}/revoke`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          ...(reason ? { reason } : {}),
+          ...(scope ? { scope } : {}),
+        }),
+      });
+      if (!res.ok) throw await gatewayError(res, `revoke-device → HTTP ${res.status}`);
+      return res.json();
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: qk.devices() });
+    },
+  });
+}
+
+export function useUpdateRemoteAccess() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: {
+      enabled: boolean;
+      carrierMode?: "none" | "direct" | "proxy" | "relay";
+      publicUrl?: string | null;
+      relayUrl?: string | null;
+      relayConsentAccepted?: boolean;
+    }): Promise<RemoteAccessPolicyDto> => {
+      const res = await gatewayFetch("/api/v1/admin/settings/remote-access", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(input),
+      });
+      if (!res.ok) throw await gatewayError(res, `update-remote-access → HTTP ${res.status}`);
+      return (await res.json()) as RemoteAccessPolicyDto;
+    },
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: qk.devices() });
+      void queryClient.invalidateQueries({ queryKey: qk.remoteAccess() });
+    },
+  });
 }

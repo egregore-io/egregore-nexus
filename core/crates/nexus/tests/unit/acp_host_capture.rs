@@ -109,3 +109,18 @@ async fn daemon_acp_host_capture_serializes_behind_split_identity_writer_fence()
 
     state.teardown_owned_transports_for_shutdown().await;
 }
+
+#[test]
+fn headless_acp_bus_mcp_allowlist_excludes_destructive_bus_management() {
+    let registry_names: Vec<&str> = crate::cli::commands::mcp::tools::registry()
+        .into_iter()
+        .map(|def| def.name)
+        // The general bus tool includes force-expire and discard, never auto-approve it.
+        .filter(|name| *name != "bus")
+        .collect();
+    assert_eq!(
+        crate::daemon::hook_decisions::NEXUS_BUS_MCP_AUTO_ALLOW_TOOLS,
+        registry_names.as_slice(),
+        "Only the established conversation tools are auto-allowed"
+    );
+}

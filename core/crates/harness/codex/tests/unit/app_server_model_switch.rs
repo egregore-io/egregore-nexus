@@ -279,12 +279,23 @@ async fn interrupted_start_wait_preserves_local_admission_without_replay_or_conf
         "turn_start_outcome_unknown"
     );
     assert!(state["modelSwitch"]["confirmed"].is_null());
-    let (res, ()) = tokio::join!(transport.prompt(&session, "again".into()), async {
-        let next = wire.recv().await.unwrap();
-        assert!(next.params.get("model").is_none());
-        next.respond.send(vec![json!({"result":{}})]).unwrap();
-    });
-    res.unwrap();
+    // The production uncertainty fence preserves the unsettled queued-start guard after
+    // cancellation/unknown acknowledgement: a follow-up prompt must be refused locally
+    // without replaying or emitting any wire request.
+    let err = transport
+        .prompt(&session, "again".into())
+        .await
+        .expect_err("unsettled prior native start must fence follow-up prompt");
+    assert!(
+        err.message.contains("unsettled"),
+        "expected unsettled start fence refusal, got: {err:?}"
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), wire.recv())
+            .await
+            .is_err(),
+        "fenced follow-up prompt must not emit a wire request"
+    );
 }
 
 #[tokio::test]

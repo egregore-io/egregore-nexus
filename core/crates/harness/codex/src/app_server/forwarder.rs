@@ -1637,6 +1637,9 @@ fn notification_turn_id(params: &Value) -> Option<&str> {
         .get("turnId")
         .and_then(Value::as_str)
         .or_else(|| params.get("turn")?.get("id").and_then(Value::as_str))
+        .or_else(|| params.get("turn_id").and_then(Value::as_str))
+        .or_else(|| params.get("msg")?.get("turn_id").and_then(Value::as_str))
+        .filter(|id| !id.is_empty())
 }
 
 fn mark_turn_complete_if_needed(tracker: &CodexTurnTracker, method: &str, params: &Value) {
@@ -1685,15 +1688,45 @@ fn mark_delivery_receipt_if_needed(
 }
 
 fn observe_turn_authority(tracker: &CodexTurnTracker, method: &str, params: &Value) {
-    let (Some(thread_id), Some(turn_id)) = (
-        params.get("threadId").and_then(Value::as_str),
-        notification_turn_id(params),
-    ) else {
+    let Some(thread_id) = params.get("threadId").and_then(Value::as_str) else {
         return;
     };
-    if method == method::TURN_COMPLETED
-        || (method == method::TURN_FAILED && !turn_error_will_retry(params))
-    {
+    if method == method::TOKEN_USAGE_UPDATED {
+        return;
+    }
+    match method {
+        method::THREAD_STATUS_CHANGED => {
+            if matches!(
+                params.pointer("/status/type").and_then(Value::as_str),
+                Some("idle" | "systemError" | "notLoaded")
+            ) {
+                if let Some(active) = tracker.active_turn_id(thread_id) {
+                    tracker.observe_terminal_turn(thread_id, &active);
+                }
+            }
+            return;
+        }
+        method::THREAD_ARCHIVED | method::THREAD_CLOSED => {
+            if let Some(active) = tracker.active_turn_id(thread_id) {
+                tracker.observe_terminal_turn(thread_id, &active);
+            }
+            return;
+        }
+        _ => {}
+    }
+    let is_terminal = method == method::TURN_COMPLETED
+        || method == method::LEGACY_TASK_COMPLETE
+        || method == method::LEGACY_TURN_ABORTED
+        || (method == method::TURN_FAILED && !turn_error_will_retry(params));
+    let Some(turn_id) = notification_turn_id(params) else {
+        if is_terminal {
+            if let Some(active) = tracker.active_turn_id(thread_id) {
+                tracker.observe_terminal_turn(thread_id, &active);
+            }
+        }
+        return;
+    };
+    if is_terminal {
         // Routing truth follows the consumed native terminal, not the completion of display
         // writes. Receipt/waiter settlement remains after accepted events and ordered output.
         tracker.observe_terminal_turn(thread_id, turn_id);

@@ -14,6 +14,7 @@ import { EventType } from "@ag-ui/client";
 import type { BaseEvent } from "@ag-ui/client";
 
 import type { SendTarget } from "@shared/types";
+import { notifyAuthRevoked } from "@app/deviceAuth";
 import { logEvent } from "@app/log";
 import {
   gatewayFetch,
@@ -21,6 +22,7 @@ import {
   gatewayWebSocketProtocols,
 } from "@app/gatewayClient";
 
+import { systemRowFor } from "./messageHistory";
 import type { Block, ChipLabel, Inline, PaneMessage } from "./types";
 
 type PendingEcho = {
@@ -332,6 +334,31 @@ function insertUserRow(
   return { ...state, messages, openIndex: state.openIndex + 1 };
 }
 
+/**
+ * Insert a closed system row (a delivered `<nexus-batch>` or a notification) at the same place a
+ * user row would go. Never the operator's own row, whoever the stream says sent it (T-1205).
+ */
+function insertSystemRow(
+  state: AguiConversationState,
+  id: string,
+  system: NonNullable<PaneMessage["system"]>,
+  opts: { durableId?: boolean; name?: string } = {},
+): AguiConversationState {
+  const who = opts.name || (system.kind === "batch" ? "nexus" : system.items[0]?.who ?? "nexus");
+  const row: PaneMessage = {
+    id: opts.durableId ? id : `agui-user:${id}`,
+    who,
+    glyph: (who.trim()[0] ?? "?").toUpperCase(),
+    chip: "notification",
+    system,
+    blocks: [],
+  };
+  if (state.openIndex < 0) return { ...state, messages: [...state.messages, row] };
+  const messages = state.messages.slice();
+  messages.splice(state.openIndex, 0, row);
+  return { ...state, messages, openIndex: state.openIndex + 1 };
+}
+
 /** Compare committed Message Post echoes until that lane returns a daemon id at send-time. */
 function normalizedEchoText(text: string): string {
   return text.trim().replace(/\s+/g, " ");
@@ -527,6 +554,26 @@ export function reduceAguiEvents(
       const messageId = str(field(ev, "messageId"));
       if (state.openUserMessageId && messageId === state.openUserMessageId) {
         const text = state.userBuffer;
+        // A daemon-injected bus batch or a notification is a system row, never "you" (T-1205).
+        const system = systemRowFor({
+          from: state.openUserName ?? "",
+          fromKind: state.openUserKind ?? undefined,
+          body: text,
+        });
+        if (system) {
+          const committed = state.openUserCommittedMessageId;
+          return {
+            ...insertSystemRow(state, committed ?? messageId, system, {
+              durableId: !!committed,
+              name: state.openUserName ?? undefined,
+            }),
+            openUserMessageId: null,
+            openUserCommittedMessageId: null,
+            openUserName: null,
+            openUserKind: null,
+            userBuffer: "",
+          };
+        }
         const normalizedText = normalizedEchoText(text);
         const streamedIsSelf =
           !state.openUserKind ||
@@ -723,6 +770,8 @@ export interface UseAguiConversationOptions {
     you?: { who: string; glyph: string },
     cursor?: { after?: number | string; afterRowid?: number; waitMs?: number; signal?: AbortSignal },
   ) => Promise<PaneMessage[]>;
+  /** Called when the stream closes with 4401/4403 auth revocation (skips reconnect). */
+  onAuthRevoked?: (reason: string, code: number) => void;
 }
 
 const BACKLOG_PAGE_SIZE = 100;
@@ -731,6 +780,8 @@ const HISTORY_REFETCH_MS = 2500;
 export interface HistoryBacklogRow {
   messageId: string;
   from: string;
+  fromAgentId?: string;
+  fromSelf?: boolean;
   fromKind?: string;
   when?: number;
   body: string;
@@ -743,12 +794,31 @@ export function historyRowsToPaneMessages(
   you?: { who: string; glyph: string },
 ): PaneMessage[] {
   return rows.map((row) => {
-    const isYou = !!you && row.from.toLowerCase() === you.who.toLowerCase();
-    const who = isYou ? you.who : row.from;
+    const system = systemRowFor(row);
+    if (system) {
+      return {
+        id: row.messageId,
+        who: row.from,
+        glyph: (row.from.trim()[0] ?? "?").toUpperCase(),
+        chip: "notification",
+        system,
+        ...(row.cursor ? { messageCursor: row.cursor } : {}),
+        blocks: [],
+      } satisfies PaneMessage;
+    }
+    // A supplied `fromSelf` decides; without it, the name fallback applies only to a human sender
+    // (an agent that shares the operator's display name is never "you").
+    const nameFallback =
+      row.fromSelf === undefined &&
+      (row.fromKind === undefined || row.fromKind === "human") &&
+      !!you &&
+      row.from.toLowerCase() === you.who.toLowerCase();
+    const isYou = row.fromSelf === true || nameFallback;
+    const who = isYou && you ? you.who : row.from;
     return {
       id: row.messageId,
       who,
-      glyph: isYou ? you.glyph : (who.trim()[0] ?? "?").toUpperCase(),
+      glyph: isYou && you ? you.glyph : (who.trim()[0] ?? "?").toUpperCase(),
       chip: isYou ? "you" : row.fromKind === "human" ? "human" : "agent",
       ...(isYou ? { isYou: true } : {}),
       ...(row.cursor ? { messageCursor: row.cursor } : {}),
@@ -1005,6 +1075,22 @@ function sessionBackpressureResume(code: number, reason: string): SessionBackpre
 
 function backpressureResumeFromError(error: unknown): SessionBackpressureResume | null {
   return error instanceof AguiWebSocketCloseError ? error.backpressureResume : null;
+}
+
+const SESSION_REVOCATION_REASONS = new Set([
+  "device_revoked",
+  "remote_access_disabled",
+  "device_logout",
+  "device_session_expired",
+  "device_session_idle_timeout",
+  "device_grants_changed",
+]);
+
+export function isAuthCloseError(error: unknown): error is AguiWebSocketCloseError {
+  return (
+    error instanceof AguiWebSocketCloseError &&
+    (error.code === 4403 || error.code === 4401)
+  );
 }
 
 export class AguiWebSocketSource implements AguiEventSource {
@@ -1270,7 +1356,13 @@ export function observeCursorsFromEvent(
  */
 export function useAguiConversation(
   options: UseAguiConversationOptions = {},
-): { messages: PaneMessage[]; live: boolean; send: (text: string) => Promise<void>; modelStatus?: string } {
+): {
+  messages: PaneMessage[];
+  live: boolean;
+  send: (text: string) => Promise<void>;
+  modelStatus?: string;
+  revokedReason?: string;
+} {
   const {
     thread,
     agent,
@@ -1290,10 +1382,12 @@ export function useAguiConversation(
     observeEpoch,
     reconnectDelayMs = 750,
     historyPollIntervalMs: _historyPollIntervalMs = HISTORY_REFETCH_MS,
+    onAuthRevoked,
   } = options;
   const [messages, setMessages] = useState<PaneMessage[]>([]);
   const [live, setLive] = useState(false);
   const [modelNotice, setModelNotice] = useState<{ session?: string; text: string }>();
+  const [revokedReason, setRevokedReason] = useState<string | undefined>(undefined);
   const modelSession = sessionStreamId || sessionName;
   // Hold the reducer state across frames without re-subscribing on each event.
   const stateRef = useRef<AguiConversationState>(newConversationState(agent, you));
@@ -1340,6 +1434,7 @@ export function useAguiConversation(
       sessionAfterCursorRef.current = "";
       sessionPendingCursorRef.current = "";
       sessionCursorCheckpointRef.current = null;
+      setRevokedReason(undefined);
       setMessages([]);
     } else if (isSessionObserve && epochChanged) {
       // `streamEventId` belongs to the daemon's tmpfs stream-store file, whose
@@ -1506,6 +1601,26 @@ export function useAguiConversation(
       };
       source.onerror = (error) => {
         if (cancelled) return;
+        if (isAuthCloseError(error)) {
+          flushRender();
+          const reason = error.reason || (error.code === 4401 ? "unauthorized" : "device_revoked");
+          logEvent("observe", "warn", `stream closed by auth (${error.code}): ${reason}`, {
+            conversationId,
+          });
+          source?.close();
+          if (sourceRef.current === source) sourceRef.current = null;
+          source = null;
+          setLive(false);
+          setRevokedReason(reason);
+          if (error.code === 4401 || SESSION_REVOCATION_REASONS.has(reason)) {
+            if (onAuthRevoked) {
+              onAuthRevoked(reason, error.code);
+            } else {
+              notifyAuthRevoked(reason);
+            }
+          }
+          return;
+        }
         const resume = isSessionObserve ? backpressureResumeFromError(error) : null;
         if (resume && sessionCursorCheckpointRef.current) {
           cancelRenderFlush();
@@ -1671,7 +1786,13 @@ export function useAguiConversation(
     ],
   );
 
-  return { messages, live, send, modelStatus: modelNotice && modelNotice.session === modelSession ? modelNotice.text : undefined };
+  return {
+    messages,
+    live,
+    send,
+    modelStatus: modelNotice && modelNotice.session === modelSession ? modelNotice.text : undefined,
+    revokedReason,
+  };
 }
 
 // --- useAgentSession --------------------------------------------------------
@@ -1701,6 +1822,8 @@ export interface UseAgentSessionOptions {
   observeEpoch?: string | number | null;
   /** Delay before explicitly reopening `observe` after a transport error. Tests set this to `0`. */
   reconnectDelayMs?: number;
+  /** Called when the stream closes with 4401/4403 auth revocation (skips reconnect). */
+  onAuthRevoked?: (reason: string, code: number) => void;
 }
 
 /**
@@ -1715,8 +1838,14 @@ export interface UseAgentSessionOptions {
  */
 export function useAgentSession(
   options: UseAgentSessionOptions,
-): { messages: PaneMessage[]; live: boolean; send: (text: string) => Promise<void>; modelStatus?: string } {
-  const { name, sessionId, agentId, node, agent, you, openSource, postPrompt, observeEpoch, reconnectDelayMs } = options;
+): {
+  messages: PaneMessage[];
+  live: boolean;
+  send: (text: string) => Promise<void>;
+  modelStatus?: string;
+  revokedReason?: string;
+} {
+  const { name, sessionId, agentId, node, agent, you, openSource, postPrompt, observeEpoch, reconnectDelayMs, onAuthRevoked } = options;
 
   return useAguiConversation({
     thread: name,
@@ -1732,5 +1861,6 @@ export function useAgentSession(
     postPrompt,
     observeEpoch,
     reconnectDelayMs,
+    onAuthRevoked,
   });
 }

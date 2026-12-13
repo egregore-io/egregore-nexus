@@ -149,10 +149,7 @@ pub fn hermes_hook_capabilities(mode: HarnessMode) -> HarnessHookCapabilities {
                 HookCapabilityEntry {
                     kind: HookKind::Request,
                     event: "elicitation/create".to_string(),
-                    support: CapabilitySupport::Unavailable {
-                        reason: "headless ACP engine does not wire elicitation/create yet"
-                            .to_string(),
-                    },
+                    support: CapabilitySupport::Native,
                     acp_mapping: AcpMapping::ElicitationCreate,
                 },
                 HookCapabilityEntry {

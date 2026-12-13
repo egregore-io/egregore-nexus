@@ -5,10 +5,15 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { removeTempPath } from "../../test/removeTempPath";
+import { createGatewayStore } from "../store/client";
 import { migrateGatewayStore } from "../store/migrations";
+import { ThreadClient } from "../store/threadClient";
 import { GatewayStoreConfigError, MAX_NODE_TIMER_DELAY_MS } from "../store/config";
 import { getProjectionEventsRowCount, pruneProjectionEventsBatch } from "../store/repos/events";
+import { AfterReceiptProcessor } from "../hooks/afterReceipt";
+import { applyCanonicalProjection } from "./apply";
 import type { ProjectionFrame } from "./consumer";
+import { HotCacheStore } from "../recording/hotCacheSqlite";
 import { GatewayProjectionService } from "./service";
 
 function messageFrame(seq: number, overrides: Record<string, unknown> = {}): ProjectionFrame {
@@ -104,7 +109,8 @@ describe("Gateway projection service", () => {
     await service.close();
     expect(acks).toEqual(Array.from({ length: 96 }, (_, i) => i + 1));
     console.info("96 canonical descriptors committed in", transactions.mock.calls.length, "write transactions");
-    expect((await db.execute("SELECT count(*) AS n FROM projection_events")).rows[0]?.n).toBe(96);
+    expect((await db.execute("SELECT count(*) AS n FROM projection_events")).rows[0]?.n).toBe(0);
+    expect((await db.execute("SELECT count(*) AS n FROM durable_events")).rows[0]?.n).toBe(0);
     expect(transactions.mock.calls.length).toBeLessThan(12);
     expect(transactions.mock.calls.length).toBeGreaterThan(1);
     expect((await db.execute("SELECT count(*) AS n FROM identity_writes")).rows[0]?.n).toBeLessThan(12);
@@ -126,7 +132,8 @@ describe("Gateway projection service", () => {
     }
     await service.close();
     expect(acks).toEqual([1, 2, 3, 4, 5, 6]);
-    expect((await db.execute("SELECT seq FROM projection_events ORDER BY seq")).rows.map(row => row.seq)).toEqual([1, 2, 3, 5, 6]);
+    expect((await db.execute("SELECT seq FROM projection_events ORDER BY seq")).rows.map(row => row.seq)).toEqual([]);
+    expect((await db.execute("SELECT seq FROM projection_quarantine ORDER BY seq")).rows.map(row => row.seq)).toEqual([4]);
     expect((await db.execute("SELECT name FROM identities")).rows[0]?.name).toBe("6");
   });
 
@@ -305,6 +312,103 @@ describe("Gateway projection service", () => {
     await service.close();
   });
 
+  // batch7 live freeze (19:00:20): a frame past the cursor was recorded as a sequence gap and then
+  // dropped with no ACK and no resync. The daemon's projection window waits for an ACK that never
+  // comes, so both sides went idle with health "ok". A gap must request a replay, never end silently.
+  it("requests a daemon resync on a sequence gap and stays degraded until the replay closes it", async () => {
+    const db = await testDb();
+    let receive!: (frame: ProjectionFrame) => void;
+    const acks: number[] = [];
+    let resyncs = 0;
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(), close() {},
+      subscribeProjections(handlers) { receive = handlers.onFrame; return () => {}; },
+      ackProjection({ throughSeq }) { acks.push(throughSeq); },
+      resyncProjections() {
+        resyncs += 1;
+        // The daemon replays its unacknowledged backlog from the last ACK (2) on reconnect.
+        queueMicrotask(() => { receive(messageFrame(3)); receive(messageFrame(4)); });
+      },
+    }));
+    await service.start();
+    receive(messageFrame(1));
+    receive(messageFrame(2));
+    await waitFor(() => acks.includes(2));
+    receive(messageFrame(4)); // seq 3 never arrived: a sequence gap
+    await waitFor(() => resyncs > 0);
+    await waitFor(() => acks.includes(4));
+    expect(resyncs).toBe(1);
+    expect(service.status()).toMatchObject({ status: "ok", throughSeq: 4 });
+    expect((await db.execute("SELECT through_seq FROM projection_cursors")).rows[0]?.through_seq).toBe(4);
+  });
+
+  // T-1004 (pop-os, 25,705 gap rows): the daemon's backlog overflowed, so it declares the loss and
+  // replays that same gap plus later events on every resync until the Gateway ACKs past the gap.
+  it("recovers from a daemon-declared loss gap instead of resyncing forever", async () => {
+    const db = await testDb();
+    let receive!: (frame: ProjectionFrame) => void;
+    const acks: number[] = [];
+    let resyncs = 0;
+    const lossGap: ProjectionFrame = {
+      t: "projection.gap",
+      gap: { daemonEpoch: "boot-1", afterSeq: 2, throughSeq: 5, reason: "backlog_overflow" },
+    };
+    const replay = () => { receive(lossGap); receive(messageFrame(6)); receive(messageFrame(7)); };
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(), close() {},
+      subscribeProjections(handlers) { receive = handlers.onFrame; return () => {}; },
+      ackProjection({ throughSeq }) { acks.push(throughSeq); },
+      resyncProjections() {
+        resyncs += 1;
+        if (resyncs < 50) queueMicrotask(replay);
+      },
+    }));
+    await service.start();
+    receive(messageFrame(1));
+    receive(messageFrame(2));
+    await waitFor(() => acks.includes(2));
+    replay();
+    await waitFor(() => acks.includes(7));
+    expect(resyncs).toBe(0);
+    expect(acks).toContain(5);
+    expect(service.status()).toMatchObject({ status: "ok", throughSeq: 7 });
+    expect((await db.execute("SELECT count(*) AS n FROM projection_gaps")).rows[0]?.n).toBe(1);
+  });
+
+  it("reports a stalled projection plainly while a sequence gap is unresolved", async () => {
+    const db = await testDb();
+    let receive!: (frame: ProjectionFrame) => void;
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(), close() {},
+      subscribeProjections(handlers) { receive = handlers.onFrame; return () => {}; },
+      ackProjection() {},
+      resyncProjections() {},
+    }));
+    await service.start();
+    receive(messageFrame(1));
+    await waitFor(() => service.status().throughSeq === 1);
+    receive(messageFrame(3));
+    await waitFor(() => service.status().status === "degraded");
+    expect(service.status()).toMatchObject({ lastError: "projection_stalled", throughSeq: 1 });
+  });
+
+  it("reports degraded while a sequence gap is unresolved", async () => {
+    const db = await testDb();
+    let receive!: (frame: ProjectionFrame) => void;
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(), close() {},
+      subscribeProjections(handlers) { receive = handlers.onFrame; return () => {}; },
+      ackProjection() {},
+      resyncProjections() {}, // replay has not arrived yet
+    }));
+    await service.start();
+    receive(messageFrame(1));
+    await waitFor(() => service.status().throughSeq === 1);
+    receive(messageFrame(3));
+    await waitFor(() => service.status().status === "degraded");
+    expect(service.status()).toMatchObject({ status: "degraded", throughSeq: 1 });
+  });
+
   it("triggers resyncProjections when degraded queue overflows and replays from cursor with zero gaps", async () => {
     const db = await testDb();
     let onFrame: ((frame: ProjectionFrame) => void) | undefined;
@@ -371,7 +475,7 @@ describe("Gateway projection service", () => {
     await service.close();
   });
 
-  it("still quarantines genuinely malformed domain events and records genuine non-degraded gaps", async () => {
+  it("still quarantines genuinely malformed domain events and records sequence gaps as degraded", async () => {
     const db = await testDb();
     let onFrame: ((frame: ProjectionFrame) => void) | undefined;
     const acked: number[] = [];
@@ -390,15 +494,17 @@ describe("Gateway projection service", () => {
 
     // Malformed domain payload -> quarantined and settled cleanly.
     onFrame?.(messageFrame(1, { payload: { messageId: "missing_body" } }));
-    // Genuine non-degraded sequence gap (seq 3 when cursor is 1) -> recorded in projection_gaps.
+    // Sequence gap (seq 3 when cursor is 1) -> recorded in projection_gaps. Since the batch7 freeze
+    // (a silent gap deadlocked the daemon's ACK window) a gap is degraded until a replay closes it;
+    // this fixture's connection has no resync, so it stays degraded.
     onFrame?.(messageFrame(3));
     await waitFor(() => acked.length === 1);
+    await waitFor(() => service.status().status === "degraded");
     await service.close();
 
     expect(service.status()).toMatchObject({
-      status: "ok",
-      lastError: null,
-      since: null,
+      status: "degraded",
+      lastError: "projection_stalled",
       throughSeq: 1,
     });
     expect((await db.execute("SELECT event_id FROM projection_quarantine")).rows)
@@ -1490,6 +1596,55 @@ describe("Gateway projection service", () => {
     await service.close();
   });
 
+  it("publishes fleet-roster changeBus wakes for identity.upserted, runtime.upserted, presence.changed, and runtime.stopped", async () => {
+    const db = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    const wakes: string[] = [];
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }, {
+      publish: (key: string) => {
+        wakes.push(key);
+      },
+    } as never));
+    await service.start();
+
+    const cases: Array<{ seq: number; kind: "identity.upserted" | "runtime.upserted" | "presence.changed" | "runtime.stopped"; payload: Record<string, unknown> }> = [
+      { seq: 1, kind: "identity.upserted", payload: { agentId: "a_fleet", name: "fleet-alpha" } },
+      { seq: 2, kind: "runtime.upserted", payload: { runtimeId: "r_fleet", sessionId: "r_fleet", agentId: "a_fleet", harness: "claude", presence: "online", active: true } },
+      { seq: 3, kind: "presence.changed", payload: { runtimeId: "r_fleet", agentId: "a_fleet", presence: "busy" } },
+      { seq: 4, kind: "runtime.stopped", payload: { runtimeId: "r_fleet", agentId: "a_fleet" } },
+    ];
+    for (const item of cases) {
+      wakes.length = 0;
+      onFrame?.({
+        t: "projection",
+        event: {
+          eventId: `fleet-${item.seq}`,
+          daemonEpoch: "boot-1",
+          seq: item.seq,
+          occurredAt: 100 + item.seq,
+          kind: item.kind,
+          version: 1,
+          payload: item.payload,
+        },
+      });
+      await waitFor(() => acked.includes(item.seq));
+      expect(wakes).toContain("runtime-snapshots");
+      expect(wakes).toContain("fleet-roster");
+    }
+    await service.close();
+  });
+
   it("emits runtime-snapshots only for runtime/identity kinds or cross-epoch transitions, never same-epoch chat/thread/topic events", async () => {
     const db = await testDb();
     let onFrame: ((frame: ProjectionFrame) => void) | undefined;
@@ -1816,7 +1971,9 @@ describe("Gateway projection service", () => {
       },
     });
     await waitFor(() => acked.length === 6);
-    expect(wakes).toEqual(["topic:fence"]);
+    // topic.declared never emits a change wake: topic:<name> keys index a topic's message stream
+    // (store/repos/messages.ts, messagePost/readView.ts), and a bare declaration changes none.
+    expect(wakes).toEqual([]);
     expect(receipts).toEqual([]);
     expect(acked.at(-1)).toEqual({ daemonEpoch: "boot-2", throughSeq: 2 });
     expect(service.status().daemonEpoch).toBe("boot-2");
@@ -2175,5 +2332,313 @@ describe("Gateway projection service", () => {
           retention: { pruneIntervalMs: MAX_NODE_TIMER_DELAY_MS + 1 },
         }),
     ).toThrow(GatewayStoreConfigError);
+  });
+
+  it("executes full retention pass with incremental_vacuum and wal_checkpoint via ThreadClient without SQLITE_LOCKED", async () => {
+    const dbPath = join(tmpdir(), `nexus-gateway-t1153-ret-${randomUUID()}.db`);
+    paths.push(dbPath);
+    const db = await createGatewayStore({ url: `file:${dbPath}` }, (config) => new ThreadClient(config));
+    const nowMs = 10_000_000;
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: () => () => undefined,
+      ackProjection: vi.fn(async () => undefined),
+      close: vi.fn(),
+    }, undefined, {
+      now: () => nowMs,
+      enableRetention: true,
+      startupPruneDelayMs: 60_000,
+      vacuumMinFreelistPages: 64,
+      retention: {
+        retentionDays: 1,
+        retentionMs: 1_000,
+        maxRows: 50,
+        maxBytes: 256 * 1024 * 1024,
+        pruneIntervalMs: 60_000,
+        pruneBatchSize: 200,
+        pruneBatchYieldMs: 0,
+        pruneMaxBatchesPerPass: 10,
+        vacuumBatchPages: 256,
+        vacuumMaxBatchesPerPass: 16,
+      },
+    }));
+
+    try {
+      const tx = await db.transaction("write");
+      for (let seq = 1; seq <= 300; seq += 1) {
+        await tx.execute({
+          sql: `INSERT INTO projection_events
+                (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
+                VALUES (?, 'boot-1', ?, 'message.accepted', ?, ?)`,
+          args: [`ev-${seq}`, seq, 1_000 + seq, "p".repeat(4000)],
+        });
+      }
+      await tx.execute({
+        sql: `INSERT INTO projection_events
+              (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
+              VALUES ('head-301', 'boot-1', 301, 'message.accepted', ?, '{}')`,
+        args: [nowMs - 10],
+      });
+      await tx.execute(
+        `INSERT INTO projection_cursors (source, daemon_epoch, through_seq, updated_at)
+         VALUES ('daemon', 'boot-1', 301, 9999999)`,
+      );
+      await tx.commit();
+
+      await service.start();
+      await service.runRetentionPass();
+
+      const storageStatus = service.storageStatus();
+      expect(storageStatus.storage.autoVacuum).toBe("incremental");
+      expect(storageStatus.retention.lastPruneError).toBeNull();
+      expect(storageStatus.retention.lastPrunedAt).toBe(nowMs);
+      expect(storageStatus.retention.prunedRowsTotal).toBe(300);
+      expect(storageStatus.retention.reclaimedPagesTotal).toBeGreaterThanOrEqual(64);
+      expect((await db.execute("SELECT event_id FROM projection_events")).rows).toEqual([
+        { event_id: "head-301" },
+      ]);
+    } finally {
+      await service.close();
+      await db.closeAndJoin();
+    }
+  });
+
+  it("settles live and pre-existing failed scope=notification obligations without degrading projection or hooks", async () => {
+    const dbPath = join(tmpdir(), `nexus-gateway-t1153-notif-${randomUUID()}.db`);
+    paths.push(dbPath);
+    const db = await createGatewayStore({ url: `file:${dbPath}` }, (config) => new ThreadClient(config));
+    const execute = vi.fn();
+    const mergeDaemon = vi.fn();
+    const processor = new AfterReceiptProcessor(db, {
+      execute,
+      mergeDaemon,
+      now: () => 1_700_000_000_000,
+    });
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      close: vi.fn(),
+    }, undefined, {
+      afterReceipt: (event) => processor.accept(event),
+      now: () => 1_700_000_000_000,
+    }));
+
+    try {
+      await applyCanonicalProjection(
+        db,
+        {
+          eventId: "message:m_notif_failed",
+          daemonEpoch: "boot-1",
+          seq: 1,
+          occurredAt: 100,
+          kind: "message.accepted",
+          version: 1,
+          payload: {
+            messageId: "m_notif_failed",
+            scope: "notification",
+            fromName: "github",
+            body: "build green",
+            createdAt: 100,
+          },
+        },
+        { recordAfterCommitObligation: true },
+      );
+      await db.execute(
+        `UPDATE projection_after_commit_obligations
+         SET state = 'failed', attempts = 31, last_error = 'projection_error'
+         WHERE event_id = 'message:m_notif_failed'`,
+      );
+
+      await service.start();
+      await processor.retryPending();
+
+      expect(service.status().status).toBe("ok");
+      expect(service.status().lastError).toBeNull();
+      expect(processor.status()).toMatchObject({
+        status: "ok",
+        lastError: null,
+        pendingCount: 0,
+      });
+      expect((await db.execute("SELECT * FROM projection_after_commit_obligations")).rows).toHaveLength(0);
+      expect((await db.execute("SELECT * FROM hook_receipt_completion")).rows).toHaveLength(0);
+
+      onFrame?.({
+        t: "projection",
+        event: {
+          eventId: "message:m_notif_live",
+          daemonEpoch: "boot-1",
+          seq: 2,
+          occurredAt: 200,
+          kind: "message.accepted",
+          version: 1,
+          payload: {
+            messageId: "m_notif_live",
+            scope: "notification",
+            fromName: "github",
+            body: "deploy done",
+            createdAt: 200,
+          },
+        },
+      });
+      await waitFor(() => acked.includes(2));
+
+      expect(service.status().status).toBe("ok");
+      expect(processor.status()).toMatchObject({
+        status: "ok",
+        lastError: null,
+        pendingCount: 0,
+      });
+      expect((await db.execute("SELECT * FROM projection_after_commit_obligations")).rows).toHaveLength(0);
+      expect((await db.execute("SELECT * FROM hook_receipt_completion")).rows).toHaveLength(0);
+      expect(execute).not.toHaveBeenCalled();
+      expect(mergeDaemon).not.toHaveBeenCalled();
+    } finally {
+      await service.close();
+      await processor.close();
+      await db.closeAndJoin();
+    }
+  });
+
+  it("preserves strict FIFO order across Class B and Class A numbered frames when hotCache is active (no false sequence_gap)", async () => {
+    const db = await testDb();
+    const hotCache = new HotCacheStore({ inMemory: true });
+    let onFrame!: (frame: ProjectionFrame) => void;
+    const acked: number[] = [];
+    const resyncProjections = vi.fn();
+
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      resyncProjections,
+      close: vi.fn(),
+    }, undefined, { hotCache }));
+
+    try {
+      await service.start();
+
+      // Exact live sequence pattern (B, B, B, A, B): numbered Class A frame immediately
+      // follows a burst of Class B frames while hotCache is enabled.
+      onFrame(messageFrame(1));
+      onFrame({
+        t: "projection",
+        event: {
+          eventId: "delivery:d_2",
+          daemonEpoch: "boot-1",
+          seq: 2,
+          occurredAt: 20,
+          kind: "delivery.settled",
+          version: 1,
+          payload: { messageId: "m_1", recipientAgentId: "a_1", state: "delivered" },
+        },
+      });
+      onFrame(messageFrame(3));
+      onFrame({
+        t: "projection",
+        event: {
+          eventId: "presence:p_4",
+          daemonEpoch: "boot-1",
+          seq: 4,
+          occurredAt: 40,
+          kind: "presence.changed",
+          version: 1,
+          payload: { runtimeId: "r_1", presence: "busy" },
+        },
+      });
+      onFrame(messageFrame(5));
+
+      await waitFor(
+        () => acked.includes(5) || resyncProjections.mock.calls.length > 0,
+        2000,
+      ).catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      const gaps = (await db.execute("SELECT after_seq, through_seq, reason FROM projection_gaps")).rows.map((r) => ({ ...r }));
+      expect(gaps).toEqual([]);
+      expect(resyncProjections).toHaveBeenCalledTimes(0);
+      expect((await db.execute("SELECT daemon_epoch, through_seq FROM projection_cursors")).rows.map((r) => ({ ...r }))).toEqual([
+        { daemon_epoch: "boot-1", through_seq: 5 },
+      ]);
+      expect(acked).toEqual([1, 2, 3, 4, 5]);
+      expect(service.status()).toEqual({
+        status: "ok",
+        lastError: null,
+        since: null,
+        throughSeq: 5,
+        daemonEpoch: "boot-1",
+        consecutiveFailures: 0,
+      });
+    } finally {
+      await service.close();
+      hotCache.close();
+    }
+  });
+
+  it("default pending frame capacity absorbs a full daemon replay batch (1000 events) without overflow or resync teardown", async () => {
+    const db = await testDb();
+    let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+    const acked: number[] = [];
+    const resyncs: number[] = [];
+
+    const service = trackService(new GatewayProjectionService(db, {
+      ready: Promise.resolve(),
+      subscribeProjections: (handlers) => {
+        onFrame = handlers.onFrame;
+        return () => undefined;
+      },
+      ackProjection: async (ack) => {
+        acked.push(ack.throughSeq);
+      },
+      resyncProjections: () => {
+        resyncs.push(acked.length);
+      },
+      close: vi.fn(),
+    }));
+    await service.start();
+
+    // Daemon default GatewayProjectionBacklogConfig::batch_events is 1_000 (plus up to 1 gap
+    // frame). Deliver a full 1_000-frame startup/replay burst synchronously as the daemon socket
+    // does before awaiting ACK of the window's terminal sequence.
+    const batchSize = 1_000;
+    for (let seq = 1; seq <= batchSize; seq += 1) {
+      onFrame?.({
+        t: "projection",
+        event: {
+          eventId: `id_startup_${seq}`,
+          daemonEpoch: "boot-1",
+          seq,
+          occurredAt: seq,
+          kind: "identity.upserted",
+          version: 1,
+          payload: {
+            agentId: `a_${seq}`,
+            name: `agent_${seq}`,
+            owner: "local-operator",
+            role: "builder",
+            tier: "agent",
+          },
+        },
+      });
+    }
+
+    await waitFor(() => acked.at(-1) === batchSize || resyncs.length > 0, 5_000);
+    expect(resyncs).toEqual([]);
+    expect(acked.at(-1)).toBe(batchSize);
+    expect(service.status().throughSeq).toBe(batchSize);
+    expect((await db.execute("SELECT count(*) AS n FROM projection_gaps")).rows[0]?.n).toBe(0);
+    await service.close();
   });
 });

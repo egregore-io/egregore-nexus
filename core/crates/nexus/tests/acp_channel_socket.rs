@@ -562,6 +562,7 @@ fn request() -> DaemonIpcRequest {
             access: None,
             principal_id: None,
             tier: Tier::Agent,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "agent.acp.channel.open".into(),
@@ -2567,11 +2568,16 @@ async fn wrong_direction_requests_are_correlated_without_native_effects() {
 }
 
 #[tokio::test]
-async fn unsupported_and_unowned_cancel_notifications_close_without_answer_or_effect() {
+async fn unsupported_and_malformed_cancel_notifications_close_without_answer_or_effect() {
     use tokio::io::AsyncReadExt;
+    // T-1214: a well-formed unowned `session/cancel` is now a no-op that keeps the channel open
+    // (idle_and_after_turn_cancel_notifications_are_noops_that_keep_the_channel_open). Unsupported
+    // notifications and malformed cancels still fail-close.
     for raw in [
         r#"{"jsonrpc":"2.0","method":"_unsupported_notice"}"#,
-        r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"primary"}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/cancel","params":{}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":""}}"#,
+        r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":7}}"#,
     ] {
         let (state, driver, _incoming, mut observed) = live().await;
         let (mut client, server) = tokio::io::duplex(1024);
@@ -2602,6 +2608,78 @@ async fn unsupported_and_unowned_cancel_notifications_close_without_answer_or_ef
         assert!(observed.try_recv().is_err());
         assert_eq!(driver.closed.load(Ordering::SeqCst), 1);
     }
+}
+
+/// T-1214 (Owner 12-10): ACP `session/cancel` is a notification. With nothing of ours in flight (an
+/// idle attachment, or a turn that has already ended: a Stop racing the turn end) it is a no-op:
+/// never forwarded to native, never answered, and the channel stays open for the next prompt.
+#[tokio::test]
+async fn idle_and_after_turn_cancel_notifications_are_noops_that_keep_the_channel_open() {
+    let (state, driver, incoming, mut observed) = live().await;
+    let (mut client, server) = tokio::io::duplex(1024);
+    let task = tokio::spawn(serve_connection(server, state, "boot".into()));
+    daemon_ipc::write_request_frame(&mut client, &request())
+        .await
+        .unwrap();
+    assert!(daemon_ipc::read_response_frame(&mut client)
+        .await
+        .unwrap()
+        .error
+        .is_none());
+    let cancel = r#"{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"primary"}}"#;
+    // Round 1: cancel while idle. Round 2: cancel right after round 1's turn ended.
+    for (round, text) in [(1, "after idle cancel"), (2, "after post-turn cancel")] {
+        write_raw(&mut client, cancel).await;
+        write_raw(&mut client, &format!(r#"{{"jsonrpc":"2.0","id":"p{round}","method":"session/prompt","params":{{"sessionId":"primary","prompt":[{{"type":"text","text":"{text}"}}]}}}}"#)).await;
+        let forwarded = tokio::time::timeout(std::time::Duration::from_secs(2), observed.recv())
+            .await
+            .expect("the channel must stay open and admit the next prompt")
+            .unwrap();
+        assert_eq!(
+            forwarded.method(),
+            Some("session/prompt"),
+            "an unowned cancel must never reach native (round {round})"
+        );
+        incoming
+            .send(AcpDriverMessage::Message(
+                AcpMessage::parse(
+                    1,
+                    &format!(
+                        r#"{{"jsonrpc":"2.0","id":{},"result":{{"stopReason":"end_turn"}}}}"#,
+                        forwarded.id().unwrap()
+                    ),
+                )
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), read_raw(&mut client))
+            .await
+            .expect("prompt result, never a reply to the cancel notification");
+        assert_eq!(
+            result.id(),
+            Some(&json!(format!("p{round}"))),
+            "{}",
+            result.raw_json()
+        );
+        assert_eq!(result.value()["result"]["stopReason"], "end_turn");
+    }
+    assert!(
+        observed.try_recv().is_err(),
+        "no native effect from either cancel"
+    );
+    assert_eq!(
+        driver.closed.load(Ordering::SeqCst),
+        0,
+        "channel must still be open"
+    );
+    drop(client);
+    tokio::time::timeout(std::time::Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(driver.closed.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]
@@ -2745,6 +2823,7 @@ async fn delegate(state: &AppState, role: &str) -> DaemonIpcCaller {
         access: None,
         principal_id: None,
         tier: Tier::Agent,
+        device_authority: None,
     }
 }
 
@@ -2835,6 +2914,7 @@ async fn exact_trusted_local_operator_proof_reaches_native_but_lookalikes_do_not
         access: None,
         principal_id: None,
         tier: Tier::Admin,
+        device_authority: None,
     };
     req.caller = Some(proof.clone());
     assert!(exchange(state.clone(), req.clone()).await.error.is_some());
@@ -2897,9 +2977,11 @@ async fn hold_lifecycle_boundary(
     let task = tokio::spawn(async move {
         state
             .acp_session_state(
+                // The local operator (a human admin): since T-1234 2(b) a non-human admin's reach
+                // stops at protected agents, and this fixture's runtime is admin-tier.
                 &Caller {
                     agent_id: None,
-                    session: SessionId("operator".into()),
+                    session: SessionId("local-operator".into()),
                     name: "operator".into(),
                     project: "demo".into(),
                     tier: Tier::Admin,
@@ -3910,4 +3992,139 @@ async fn session_queue_is_refused_on_bootstrap_channel() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+// --- T-1234: agent.acp.channel.open is served before the ordinary request path, so it must apply
+// the same session-handle process binding. A handle copied into an unrelated process (plus the
+// IPC token, which any same-user process can read) must not open a control channel.
+
+struct HandleTreeProbe {
+    parents: std::collections::HashMap<u32, u32>,
+}
+
+impl nexus::operator_provenance::ProcessProvenanceProbe for HandleTreeProbe {
+    fn current_euid(&self) -> Option<u32> {
+        Some(1000)
+    }
+    fn inspect_process(
+        &self,
+        pid: u32,
+    ) -> Result<nexus::operator_provenance::ProcessSnapshot, String> {
+        let ppid = *self
+            .parents
+            .get(&pid)
+            .ok_or_else(|| format!("no such process {pid}"))?;
+        Ok(nexus::operator_provenance::ProcessSnapshot {
+            pid,
+            ppid: Some(ppid),
+            comm: Some("bash".into()),
+            cmdline: Vec::new(),
+            cgroup_text: None,
+        })
+    }
+}
+
+async fn exchange_from(
+    state: AppState,
+    request: DaemonIpcRequest,
+    peer_pid: u32,
+) -> DaemonIpcResponse {
+    let (mut client, server) = tokio::io::duplex(1024);
+    let probe: Arc<dyn nexus::operator_provenance::ProcessProvenanceProbe> =
+        Arc::new(HandleTreeProbe {
+            parents: [(1, 0), (4000, 1), (4050, 4000), (9000, 1)].into(),
+        });
+    let task = tokio::spawn(daemon_ipc::serve_connection_with_provenance(
+        server,
+        state,
+        "boot".into(),
+        nexus::operator_provenance::PeerProvenance::UnixSocket {
+            pid: Some(peer_pid),
+            uid: Some(1000),
+        },
+        probe,
+    ));
+    daemon_ipc::write_request_frame(&mut client, &request)
+        .await
+        .unwrap();
+    let response = daemon_ipc::read_response_frame(&mut client).await.unwrap();
+    drop(client);
+    task.await.unwrap().unwrap();
+    response
+}
+
+async fn bound_fixture() -> (AppState, Arc<Native>) {
+    let (state, native) = fixture().await;
+    AgentRuntimes::new(&state.store)
+        .set_process_ids(
+            "channel-runtime",
+            nexus_common::RuntimeProcessIds {
+                os_pid: 4000,
+                os_pgid: 4000,
+            },
+        )
+        .await
+        .unwrap();
+    (state, native)
+}
+
+#[tokio::test]
+async fn channel_open_refuses_a_bound_handle_from_outside_the_launched_tree() {
+    let (state, native) = bound_fixture().await;
+    let response = exchange_from(state, request(), 9000).await;
+    let error = response
+        .error
+        .expect("a copied handle must not open an ACP channel");
+    assert!(
+        error.message.contains("session handle refused"),
+        "{}",
+        error.message
+    );
+    assert_eq!(native.attaches.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn channel_open_accepts_a_bound_handle_from_inside_the_launched_tree() {
+    let (state, native) = bound_fixture().await;
+    let _ = exchange_from(state, request(), 4050).await;
+    assert_eq!(native.attaches.load(Ordering::SeqCst), 1);
+}
+
+/// T-1234 security hold: send-now presses a harness key in the agent's terminal, an operator
+/// control like the `send_now` RPC. Over the daemon ACP channel it is refused from anyone but the
+/// verified local operator, even a controller with full channel access whose profile offers it.
+#[tokio::test]
+async fn send_queued_now_over_the_daemon_channel_is_operator_only() {
+    let (state, _driver, _incoming, mut observed, _accepts) =
+        offered(&["initialize", "_nexus/session/send_queued_now"], None).await;
+    let (mut client, server) = tokio::io::duplex(1024);
+    let task = tokio::spawn(serve_connection(server, state, "boot".into()));
+    // The default request is the target agent itself, with control access.
+    daemon_ipc::write_request_frame(&mut client, &request())
+        .await
+        .unwrap();
+    assert!(daemon_ipc::read_response_frame(&mut client)
+        .await
+        .unwrap()
+        .error
+        .is_none());
+    write_raw(
+        &mut client,
+        r#"{"jsonrpc":"2.0","id":"now","method":"_nexus/session/send_queued_now","params":{"sessionId":"primary"}}"#,
+    )
+    .await;
+    // Bounded: without the guard the frame reaches the harness, which never answers here.
+    let rejected = tokio::time::timeout(std::time::Duration::from_secs(2), read_raw(&mut client))
+        .await
+        .unwrap_or_else(|_| {
+            panic!("send-now from a non-operator was not refused (it was forwarded to the harness)")
+        });
+    assert_eq!(rejected.id(), Some(&json!("now")));
+    assert_eq!(rejected.value()["error"]["code"], -32601);
+    assert!(
+        observed.try_recv().is_err(),
+        "send-now must never reach the harness for a non-operator"
+    );
+    drop(client);
+    task.await.unwrap().unwrap();
 }

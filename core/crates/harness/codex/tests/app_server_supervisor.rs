@@ -1582,3 +1582,32 @@ fn production_bounded_runner_cancellation_before_budget_kills_group_and_reaps() 
         ticker.abort();
     });
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn owned_child_reaping_preserves_live_owner_and_reaps_exact_exit() {
+    let dir = tempdir("t636-owned-reap");
+    let mut server = CodexAppServer::start(SupervisorOpts {
+        codex_exe: FAKE_BIN.to_string(), session_dir: dir.clone(),
+        codex_home: Some(dir.join("private-home")), model: None, bus_mcp: None,
+        mcp_hub: None, cwd: None,
+        env: vec![("NEXUS_NO_SYSTEMD_SCOPE".into(), "1".into())],
+    }).await.unwrap();
+    let pid = server.process_ledger().unwrap().os_pid;
+    for _ in 0..3 {
+        assert!(!server.reap_exited_owned_child(), "a live native owner must never be killed");
+        assert!(server.try_is_alive());
+    }
+    // Only the test-created owned root is signalled; the production reaper receives no PID input.
+    unsafe { assert_eq!(libc::kill(pid as libc::pid_t, libc::SIGTERM), 0); }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while server.try_is_alive() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!server.try_is_alive(), "the exact root must have exited before reaping");
+    assert!(server.reap_exited_owned_child());
+    assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists(), "owned child must be reaped without another launch");
+    assert!(!server.reap_exited_owned_child(), "the same exit cannot be reaped twice");
+    drop(server);
+    cleanup(&dir);
+}

@@ -6,6 +6,7 @@ import {
   callDaemonQuery,
   type DaemonIpcCallOptions,
   type DaemonIpcCaller,
+  GATEWAY_SERVICE_IPC_CALLER,
 } from "../daemon/ipc";
 import { formatErrorForLog } from "../store/storageErrors";
 import { purgeIdentityProjectionRows } from "./apply";
@@ -14,14 +15,7 @@ const EXPORT_PAGE_LIMIT = 500;
 const MAX_EXPORT_PAGES = 1_000;
 const DEFAULT_EXPORT_TIMEOUT_MS = 5_000;
 
-const LOCAL_OPERATOR_CALLER: DaemonIpcCaller = {
-  name: "Nexus Gateway",
-  project: "default",
-  sessionId: "local-operator",
-  runtimeId: "local-operator",
-  kind: "human",
-  tier: "admin",
-};
+const LOCAL_OPERATOR_CALLER: DaemonIpcCaller = GATEWAY_SERVICE_IPC_CALLER;
 
 export interface ReconcileDurableAgentsOptions {
   now?: () => number;

@@ -79,6 +79,23 @@ describe("hook execution signing", () => {
 
     expect(await digestHookArtifact(hook)).not.toBe(first);
   });
+
+  it("preserves an existing signing key across concurrent load-or-create callers", async () => {
+    const directory = await temporaryDirectory();
+    const keys = join(directory, "keys");
+    const winner = await HookSigner.loadOrCreate(keys);
+    const path = join(keys, HOOK_PRIVATE_KEY_FILE);
+    const before = await stat(path, { bigint: true });
+    const bytes = await readFile(path);
+
+    const reopened = await Promise.all(Array.from({ length: 12 }, () => HookSigner.loadOrCreate(keys)));
+
+    expect(reopened.map(signer => signer.keyId)).toEqual(Array(12).fill(winner.keyId));
+    expect(await readFile(path)).toEqual(bytes);
+    const after = await stat(path, { bigint: true });
+    expect(after.ino).toBe(before.ino);
+    expect(after.mtimeNs).toBe(before.mtimeNs);
+  });
 });
 
 function manifest(entry: string): HookManifest {

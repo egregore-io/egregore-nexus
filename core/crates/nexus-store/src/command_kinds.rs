@@ -97,6 +97,14 @@ pub mod harness {
     pub const REMOVE: &str = "harness.remove";
     /// Revive or resume a harness runtime.
     pub const REVIVE: &str = "harness.revive";
+    /// Conditional native recovery; never clears operator stop or resets policy budgets.
+    pub const RECOVER: &str = "harness.recover";
+    /// Switch a harness runtime between headed (`pty`) and headless (`acp`) modes in place.
+    pub const SWITCH_MODE: &str = "harness.switch_mode";
+    /// Operator restart: cycle a live harness runtime in its current mode under the same session.
+    pub const RESTART: &str = "harness.restart";
+    /// Operator stop: tear down a harness runtime while keeping its grants and membership.
+    pub const STOP: &str = "harness.stop";
     /// Inject one operator prompt into an existing or revived harness runtime.
     pub const PROMPT: &str = "harness.prompt";
     /// Explicitly steer a native Codex turn without entering the normal prompt boundary queue.
@@ -179,4 +187,25 @@ pub mod source {
     pub const REMOVE: &str = "source.remove";
     /// Push a signed notification source payload.
     pub const PUSH: &str = "source.push";
+}
+
+/// Nexus-owned MCP Hub access grant command kinds (T-921, local human operator only).
+pub mod mcp_hub {
+    /// Grant an agent access to an MCP provider or tool.
+    pub const GRANT: &str = "mcp_hub.grant";
+    /// Revoke (deny) an agent's access to an MCP provider or tool.
+    pub const REVOKE: &str = "mcp_hub.revoke";
+    /// Reset (remove) explicit MCP access override(s) for an agent.
+    pub const RESET: &str = "mcp_hub.reset";
+    /// List Nexus-owned MCP access grants.
+    pub const LIST: &str = "mcp_hub.list";
+    /// Explain effective MCP access for one agent.
+    pub const EFFECTIVE: &str = "mcp_hub.effective";
+    /// Inspect the MCP grant mutation audit trail.
+    pub const AUDIT: &str = "mcp_hub.audit";
+}
+
+/// Operator-authorized separate plugin registration, through the existing command queue.
+pub mod plugin {
+    pub const REGISTER: &str = "plugin.register";
 }

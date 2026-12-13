@@ -156,6 +156,15 @@ fn spawn_child_case(test_name: &str, case: &str, scoped: bool) {
     install_fake_codex_wrapper(&bin);
     write_resume_rollout(&codex_home, THREAD_ID);
 
+    let resume_responses = serde_json::json!({
+        THREAD_ID: { "thread": { "id": THREAD_ID, "status": { "type": "idle" }, "turns": [] } },
+        "019d0000-0000-7000-8000-00000000624a": { "thread": { "id": "019d0000-0000-7000-8000-00000000624a", "status": { "type": "idle" }, "turns": [] } },
+        "019d0000-0000-7000-8000-00000000624b": { "thread": { "id": "019d0000-0000-7000-8000-00000000624b", "status": { "type": "idle" }, "turns": [] } },
+        "019d0000-0000-7000-8000-00000000624c": { "thread": { "id": "019d0000-0000-7000-8000-00000000624c", "status": { "type": "idle" }, "turns": [] } },
+        "019d0000-0000-7000-8000-00000000624d": { "thread": { "id": "019d0000-0000-7000-8000-00000000624d", "status": { "type": "idle" }, "turns": [] } },
+    })
+    .to_string();
+
     let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
     cmd.args(["--exact", test_name, "--nocapture", "--test-threads=1"])
         .env_clear()
@@ -166,6 +175,7 @@ fn spawn_child_case(test_name: &str, case: &str, scoped: bool) {
         .env("TMPDIR", &tmp)
         .env("NEXUS_NO_AUTOSTART", "1")
         .env("NEXUS_E2E_BIN", NEXUS_BIN)
+        .env("FAKE_CODEX_RESUME_RESPONSES", resume_responses)
         .env(ENV_ROOT, root.path())
         .env(ENV_CASE, case);
     if scoped {
@@ -328,6 +338,7 @@ fn scoped_codex_survives_shutdown_for_dual_adoption_while_non_scoped_kills_both(
                     headless: false,
                     backend: Some("pty".into()),
                     auto_reply: None,
+                    launch_config: None,
                 },
                 PROJECT,
                 None,
@@ -503,6 +514,7 @@ fn adopted_codex_appserver_crash_is_detected_and_autorecovered_by_supervision() 
                     headless: false,
                     backend: Some("pty".into()),
                     auto_reply: None,
+                    launch_config: None,
                 },
                 PROJECT,
                 None,
@@ -833,8 +845,10 @@ fn stale_current_mux_viewer_holds_fail_closed_on_missing_malformed_unreadable_an
         let state = AppState::wire_pty(store.clone(), &fast_config(true));
         state.wait_for_runtime_identity_ready().await.unwrap();
 
+        // Boot adoption and startup_revive each run a bounded 3s upstream probe after
+        // wait_for_runtime_identity_ready returns, so stalled_probe needs > 6s headroom.
         wait_for(
-            Duration::from_secs(6),
+            Duration::from_secs(10),
             "unknown/stalled upstream holds fail-closed",
             || async {
                 state
@@ -1797,6 +1811,7 @@ fn shared_codex_appserver_serves_two_agents_survives_restart_and_spares_sibling_
                     headless: false,
                     backend: Some("pty".into()),
                     auto_reply: None,
+                    launch_config: None,
                 },
                 PROJECT,
                 None,
@@ -1818,6 +1833,7 @@ fn shared_codex_appserver_serves_two_agents_survives_restart_and_spares_sibling_
                     headless: false,
                     backend: Some("pty".into()),
                     auto_reply: None,
+                    launch_config: None,
                 },
                 PROJECT,
                 None,

@@ -85,6 +85,7 @@ mod admin {
             headless: false,
             backend: None,
             auto_reply: None,
+            launch_config: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["kind"], "codex");
@@ -135,6 +136,7 @@ mod admin {
             headless: true,
             backend: None,
             auto_reply: None,
+            launch_config: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["headless"], true);
@@ -157,6 +159,7 @@ mod admin {
             headless: false,
             backend: Some("pty".into()),
             auto_reply: None,
+            launch_config: None,
         };
 
         let json = serde_json::to_value(&req).unwrap();
@@ -510,6 +513,7 @@ mod agents {
             disabled: false,
             active_runtime: Some(runtime()),
             auto_reply: None,
+            default_mode: Some(nexus_contracts::ApprovalMode::AcceptEdits),
         };
         let list = AgentRuntimeListResponse {
             agent_id: AgentId("a_1".into()),

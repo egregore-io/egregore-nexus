@@ -309,6 +309,13 @@ The upgrade does not rewrite already-running clients' environments or generated 
 configuration. Regenerate those with `agy` before re-registering against the new runtime;
 the generic registration/storage API is not a legacy-token normalization layer.
 
+When a managed `agy acp` launch has the Nexus MCP bridge and an explicit workspace,
+Nexus offers its bundled instructions at `.agents/skills/nexus-bus/SKILL.md`. It
+does not overwrite an existing regular skill, traverse linked skill directories,
+or install headed hooks. Set `NEXUS_SKIP_AGENT_SKILL_INSTALL=1` (or
+`NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL=1`) to opt out of the installation. ACP permission
+requests continue through the existing daemon decision broker and operator UI.
+
 On opening a supported store, exact prototype `antigravity` harness values are changed to
 `agy` in typed agent, runtime, resurrection, launch and native-binding fields in one transaction.
 A binding-key collision refuses the upgrade and rolls it all back; no binding is merged or

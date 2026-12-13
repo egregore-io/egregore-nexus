@@ -115,7 +115,7 @@ pub fn parse_native_turn_record(value: &Value) -> Option<ClaudeNativeTurnRecord>
                 message_id: id(value.pointer("/message/id")?)?,
             }
         }
-        "system" => ClaudeNativeTurnRecordKind::Link,
+        "system" | "attachment" => ClaudeNativeTurnRecordKind::Link,
         _ => return None,
     };
     Some(ClaudeNativeTurnRecord {

@@ -144,7 +144,21 @@ mod screen_model_containment {
         assert!(model.snapshot().is_none());
         let mut viewers = model.attach().reader;
         backend.outputs.send(b"\x1b[?2004h".to_vec()).unwrap();
-        assert_eq!(viewers.blocking_recv().unwrap(), b"\x1b[?2004h");
+        let mut received = None;
+        assert!(
+            wait_for(Duration::from_secs(2), || {
+                match viewers.try_recv() {
+                    Ok(chunk) => {
+                        received = Some(chunk);
+                        true
+                    }
+                    Err(broadcast::error::TryRecvError::Empty) => false,
+                    Err(err) => panic!("viewer broadcast receive failed: {err:?}"),
+                }
+            }),
+            "timed out waiting for viewer broadcast chunk after parser fault"
+        );
+        assert_eq!(received.unwrap(), b"\x1b[?2004h");
         backend.outputs.send(b"\x1b[6n".to_vec()).unwrap();
 
         other.outputs.send(b"other session".to_vec()).unwrap();

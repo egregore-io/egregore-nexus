@@ -124,10 +124,30 @@ export async function pruneWebconsoleOperationalRows(
     args: [cutoff],
   });
   const restBearerTokens = await db.execute({
-    sql: `DELETE FROM rest_bearer_token
-          WHERE refresh_expires_at <= ?
-             OR (revoked_at IS NOT NULL AND revoked_at <= ?)`,
+    sql: `DELETE FROM credentials
+          WHERE kind = 'bearer'
+            AND (COALESCE(json_extract(metadata_json, '$.refresh_expires_at'), expires_at) <= ?
+                 OR (revoked_at IS NOT NULL AND revoked_at <= ?))`,
     args: [cutoff, cutoff],
+  });
+  // Refresh credentials follow their access credential; spent human sessions go with their cookie.
+  await db.execute({
+    sql: `DELETE FROM credentials
+          WHERE kind = 'refresh'
+            AND (expires_at <= ? OR (revoked_at IS NOT NULL AND revoked_at <= ?))`,
+    args: [cutoff, cutoff],
+  });
+  await db.execute({
+    sql: `DELETE FROM credentials
+          WHERE kind = 'human'
+            AND ((expires_at IS NOT NULL AND expires_at <= ?)
+                 OR (revoked_at IS NOT NULL AND revoked_at <= ?))`,
+    args: [cutoff, cutoff],
+  });
+  await db.execute({
+    sql: `DELETE FROM human_session
+          WHERE cookie_token NOT IN (SELECT credential_id FROM credentials WHERE kind = 'human')`,
+    args: [],
   });
   return {
     logs: Number(logs.rowsAffected ?? 0),

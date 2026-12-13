@@ -36,6 +36,17 @@ export { isTransientStorageError };
 export type ProjectionFrame =
   | { t: "projection"; event: CanonicalProjectionEvent }
   | {
+      t: "durable.event" | "raw.durable";
+      event?: CanonicalProjectionEvent;
+      eventId?: string;
+      daemonEpoch?: string;
+      seq?: number;
+      occurredAt?: number;
+      kind?: CanonicalProjectionEvent["kind"];
+      version?: number;
+      payload?: unknown;
+    }
+  | {
       t: "projection.gap";
       gap: {
         daemonEpoch: string;
@@ -88,10 +99,18 @@ export interface GatewayProjectionConsumerOptions {
   maxAckRetries?: number;
   /** Optional observer invoked when a non-transient afterCommit or ACK failure is recorded. */
   onSkippedFailure?: (failure: ProjectionSkippedFailure) => void;
+  /** Skip writing Class A status churn into `projection_events` (default false unless enabled by GatewayProjectionService). */
+  skipClassAProjectionEventLog?: boolean;
+  /** Skip writing Class B durable facts into legacy `projection_events` (e.g. when `rawEventQueue` is active). */
+  skipLegacyProjectionEventLog?: boolean | (() => boolean);
 }
 
 export interface ProjectionFrameOutcome {
   outcome: "applied" | "duplicate" | "quarantined" | "gap";
+  /** The consumer saw a frame past its cursor: frames the daemon still holds are missing. */
+  sequenceGap?: boolean;
+  /** A daemon-declared loss boundary was accepted: state carried by the lost events needs backfill. */
+  lossAccepted?: boolean;
   daemonEpoch?: string;
   throughSeq?: number;
   afterCommitSkipped?: boolean;
@@ -340,7 +359,11 @@ export class GatewayProjectionConsumer {
     if (events.length < 2) return;
     let attemptedCommit = false;
     try {
-      if (await commitDescriptorBurst(this.db, events, () => { attemptedCommit = true; })) {
+      if (
+        await commitDescriptorBurst(this.db, events, () => { attemptedCommit = true; }, {
+          skipClassAProjectionEventLog: this.options.skipClassAProjectionEventLog ?? false,
+        })
+      ) {
         for (const event of events) this.precommitted.add(event);
       }
     } catch (error) {
@@ -356,17 +379,15 @@ export class GatewayProjectionConsumer {
 
   async handleFrame(frame: ProjectionFrame): Promise<ProjectionFrameOutcome> {
     if (frame.t === "projection.gap") {
-      await recordProjectionGap(this.db, {
-        daemonEpoch: frame.gap.daemonEpoch,
-        afterSeq: frame.gap.afterSeq,
-        throughSeq: frame.gap.throughSeq,
-        reason: frame.gap.reason,
-        recordedAt: frame.gap.recordedAt ?? this.now(),
-      });
-      return { outcome: "gap" };
+      return this.handleDeclaredGap(frame.gap);
     }
 
-    const event = frame.event;
+    const optSkipLegacy = typeof this.options.skipLegacyProjectionEventLog === "function"
+      ? this.options.skipLegacyProjectionEventLog()
+      : (this.options.skipLegacyProjectionEventLog ?? false);
+    const skipLegacyProjectionEventLog =
+      frame.t === "durable.event" || frame.t === "raw.durable" || optSkipLegacy;
+    const event = frame.t === "projection" ? frame.event : extractDurableEvent(frame);
     if (!isProjectionEvent(event)) {
       await this.quarantine(event, "malformed projection envelope");
       return { outcome: "quarantined" };
@@ -393,7 +414,7 @@ export class GatewayProjectionConsumer {
         reason: "sequence_gap",
         recordedAt: this.now(),
       });
-      return { outcome: "gap" };
+      return { outcome: "gap", sequenceGap: true };
     }
 
     let result: "applied" | "duplicate";
@@ -404,6 +425,8 @@ export class GatewayProjectionConsumer {
     try {
       result = await applyCanonicalProjection(this.db, event, {
         recordAfterCommitObligation: true,
+        skipClassAProjectionEventLog: this.options.skipClassAProjectionEventLog ?? false,
+        skipLegacyProjectionEventLog,
         onBeforeNewCommit: () => {
           attemptedNewCommit = true;
         },
@@ -542,6 +565,97 @@ export class GatewayProjectionConsumer {
       ...(afterCommitSkipped ? { afterCommitSkipped: true, afterCommitErrorClass } : {}),
       ...(!ackResult.acked ? { ackSkipped: true, ackErrorClass: ackResult.errorClass } : {}),
     };
+  }
+
+  /**
+   * A daemon-declared gap is a loss boundary: the daemon evicted events afterSeq+1..throughSeq
+   * and will never replay them. It resends the same gap until it is ACKed at or past throughSeq,
+   * so refusing it stalls both sides forever (T-1004). Accept it when it starts at or before our
+   * cursor (no unreported event is skipped): move the cursor to throughSeq, ACK it, and report
+   * `lossAccepted` so the service can backfill authoritative state the lost events carried.
+   */
+  private async handleDeclaredGap(gap: {
+    daemonEpoch: string;
+    afterSeq?: number;
+    throughSeq?: number;
+    reason: string;
+    recordedAt?: number;
+  }): Promise<ProjectionFrameOutcome> {
+    const recordedAt = gap.recordedAt ?? this.now();
+    const { afterSeq, throughSeq } = gap;
+    const bounded =
+      Number.isSafeInteger(afterSeq)
+      && Number.isSafeInteger(throughSeq)
+      && afterSeq! >= 0
+      && throughSeq! > afterSeq!;
+    if (!bounded || (await isRetiredProjectionEpoch(this.db, "daemon", gap.daemonEpoch))) {
+      await recordProjectionGap(this.db, { ...gap, recordedAt });
+      return { outcome: "gap" };
+    }
+    const cursor = await getProjectionCursor(this.db, "daemon");
+    const sameEpoch = cursor?.daemonEpoch === gap.daemonEpoch;
+    const cursorSeq = sameEpoch ? cursor!.throughSeq : 0;
+    if (sameEpoch && throughSeq! <= cursorSeq) {
+      // Already accepted (reconnect replay) or stale. Re-ACK so the daemon drops its pending gap.
+      await this.ackBoundary(gap.daemonEpoch, throughSeq!);
+      return { outcome: "duplicate", daemonEpoch: gap.daemonEpoch, throughSeq: cursorSeq };
+    }
+    if (afterSeq! > cursorSeq) {
+      // Events cursorSeq+1..afterSeq were never declared lost; wait for their replay.
+      await recordProjectionGap(this.db, { ...gap, recordedAt });
+      return { outcome: "gap" };
+    }
+    const tx = await this.db.transaction("write");
+    try {
+      await tx.execute({
+        sql: `INSERT INTO projection_gaps
+              (daemon_epoch, after_seq, through_seq, reason, recorded_at)
+              VALUES (?, ?, ?, ?, ?)`,
+        args: [gap.daemonEpoch, afterSeq!, throughSeq!, gap.reason, recordedAt],
+      });
+      if (cursor && !sameEpoch) {
+        // Same invalidation an ordinary epoch change applies: prior-epoch runtimes are gone.
+        await tx.execute({
+          sql: `UPDATE runtime_descriptors
+                SET status = 'stopped', updated_at = ?
+                WHERE lower(status) NOT IN ('stopped', 'offline')`,
+          args: [recordedAt],
+        });
+      }
+      await advanceProjectionCursor(tx, "daemon", {
+        eventId: `gap:${gap.daemonEpoch}:${afterSeq}:${throughSeq}`,
+        daemonEpoch: gap.daemonEpoch,
+        seq: throughSeq!,
+        kind: "projection.gap",
+        occurredAt: recordedAt,
+        payload: null,
+      });
+      await tx.commit();
+    } catch (error) {
+      try { await tx.rollback(); } catch {}
+      throw error;
+    }
+    const acked = await this.ackBoundary(gap.daemonEpoch, throughSeq!);
+    return {
+      outcome: "gap",
+      lossAccepted: true,
+      daemonEpoch: gap.daemonEpoch,
+      throughSeq: throughSeq!,
+      ...(!acked.acked ? { ackSkipped: true, ackErrorClass: acked.errorClass } : {}),
+    };
+  }
+
+  private async ackBoundary(
+    daemonEpoch: string,
+    throughSeq: number,
+  ): Promise<{ acked: boolean; errorClass?: SafeStatusErrorClass }> {
+    try {
+      await this.transport.ack({ daemonEpoch, throughSeq });
+      return { acked: true };
+    } catch (error) {
+      // The cursor is durable; the next event's cumulative ACK supersedes this one.
+      return { acked: false, errorClass: sanitizeStatusErrorClass(error, "projection_error") };
+    }
   }
 
   private async ackWithBoundedRetry(
@@ -706,6 +820,21 @@ export class GatewayProjectionConsumer {
       ],
     });
   }
+}
+
+function extractDurableEvent(
+  frame: Extract<ProjectionFrame, { t: "durable.event" | "raw.durable" }>,
+): unknown {
+  if (frame.event && typeof frame.event === "object") return frame.event;
+  return {
+    eventId: frame.eventId,
+    daemonEpoch: frame.daemonEpoch,
+    seq: frame.seq,
+    occurredAt: frame.occurredAt,
+    kind: frame.kind,
+    version: frame.version ?? 1,
+    payload: frame.payload,
+  };
 }
 
 function isProjectionEvent(value: unknown): value is CanonicalProjectionEvent {

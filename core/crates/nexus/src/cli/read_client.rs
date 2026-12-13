@@ -243,6 +243,44 @@ impl ReadClient {
         serde_json::from_value(response.result.unwrap_or(serde_json::Value::Null)).map_err(json_err)
     }
 
+    /// Inspect proxy registration through daemon IPC without opening or creating its database.
+    pub async fn proxy_status(
+        &self,
+        req: nexus_contracts::ProxyStatusRequest,
+    ) -> Result<nexus_contracts::ProxyPluginStatus, ContractError> {
+        if req.plugin_id != "egregore.proxy" {
+            return Err(ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "unsupported plugin id; expected egregore.proxy".into(),
+            });
+        }
+        let ReadClientBackend::Daemon(home) = &self.backend else {
+            return Err(ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "plugin status requires authenticated daemon IPC".into(),
+            });
+        };
+        // Only a genuinely nonexistent home proves no registration. An existing home with a
+        // missing/stale daemon is unavailable, never inferred absent by probing its database.
+        match std::fs::symlink_metadata(home) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(nexus_contracts::ProxyPluginStatus::absent(req.plugin_id));
+            }
+            Err(_) => {
+                return Ok(nexus_contracts::ProxyPluginStatus::unavailable(
+                    req.plugin_id,
+                    "Nexus Proxy registration authority is unavailable.",
+                ))
+            }
+            Ok(_) => {}
+        }
+        match self.daemon_query("plugin.status", &req).await {
+            Ok(value) => Ok(value),
+            Err(error) if error.code == codes::UNAUTHORIZED || error.code == codes::INVALID_PARAMS => Err(error),
+            Err(_) => Ok(nexus_contracts::ProxyPluginStatus::unavailable(req.plugin_id,"The Nexus daemon is unavailable; proxy registration cannot be inspected without authenticated daemon IPC.")),
+        }
+    }
+
     /// Resolve the current caller's identity.
     pub async fn whoami(&self) -> Result<Whoami, ContractError> {
         if matches!(self.backend, ReadClientBackend::Daemon(_)) {
@@ -578,7 +616,10 @@ impl ReadClient {
         self.pty_attach_descriptor_for_row(&row).await
     }
 
-    /// Return the daemon launch request needed to revive a dead headed runtime for `nexus attach`.
+    /// Return the daemon launch request that would revive a dead headed runtime.
+    ///
+    /// `nexus attach` no longer consumes this plan: attach never revives. It remains the headed
+    /// revivability read used by the daemon IPC surface.
     ///
     /// The plan is deliberately built from durable store metadata: the compatibility row gives the
     /// name/project/cwd/transport, while harness-native sidecar state provides native resume ids
@@ -683,6 +724,7 @@ impl ReadClient {
             headless,
             backend,
             auto_reply: None,
+            launch_config: None,
         };
         Ok(AttachRevivePlan {
             session_id: row.session_id,
@@ -1149,6 +1191,31 @@ impl ReadClient {
         }
     }
 
+    /// Resolve a target name, `a_*` agent id, or `s_*` session id to the exact canonical Nexus
+    /// session id for `nexus switch`. Refuses non-agent targets before submitting any command.
+    pub async fn resolve_switch_session(&self, target: &str) -> Result<SessionId, ContractError> {
+        if matches!(self.backend, ReadClientBackend::Daemon(_)) {
+            return self
+                .daemon_query(
+                    "local.terminal.switchSession",
+                    &serde_json::json!({ "target": target }),
+                )
+                .await;
+        }
+        let row = self.attach_row(target).await?;
+        if !row.is_agent() {
+            return Err(ContractError {
+                code: codes::INVALID_PARAMS,
+                message: format!(
+                    "{}:{} is not an agent runtime",
+                    row.display_name(),
+                    row.session_id.0
+                ),
+            });
+        }
+        Ok(row.session_id)
+    }
+
     async fn resolve_agent(&self, name: &str) -> Result<AgentRow, ContractError> {
         let agents = Agents::new(self.store());
         let agent_ref = AgentRef::parse(name);
@@ -1206,7 +1273,8 @@ fn mux_attach_descriptor(session: &SessionId) -> PtyAttachDescriptor {
     }
 }
 
-/// Transports that `nexus attach` may repair by submitting a headed daemon launch.
+/// Transports whose dead runtime a headed daemon launch could repair (the headed revive plan).
+/// `nexus attach` itself never submits that launch.
 ///
 /// Direct tmux attach remains stricter: `acp` rows have no local terminal. Harnesses whose
 /// contract opts into [`ResumeStyle`]-backed ACP repair (`acp_attach_revivable`) may replace a
@@ -1396,15 +1464,13 @@ impl ReadCaller {
             access: self.access.clone(),
             principal_id: self.principal_id.clone(),
             tier: self.tier,
+            device_authority: None,
         }
     }
 }
 
 fn tier_from_store(value: &str) -> Tier {
-    match value {
-        "admin" => Tier::Admin,
-        _ => Tier::Agent,
-    }
+    Tier::from_stored(value)
 }
 
 fn source_from_row(row: nexus_store::repos::SourceRow) -> Source {
@@ -1434,6 +1500,7 @@ fn agent_summary_from_row(row: AgentRow, active_runtime: Option<AgentRuntimeRow>
         tier: Some(row.tier),
         disabled: row.disabled_at.is_some(),
         auto_reply,
+        default_mode: nexus_store::repos::parse_agent_default_mode(row.metadata_json.as_deref()),
         active_runtime: active_runtime.map(runtime_summary_from_row),
     }
 }

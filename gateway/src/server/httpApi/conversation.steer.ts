@@ -13,18 +13,25 @@ import {
 } from "@server/command/ingress";
 import { GatewayError } from "@server/api/http";
 import { getConversationStore } from "@server/conversation/store";
-import { currentHuman } from "@server/identity/human";
-import { parseCookies } from "@server/http/cookies";
+import { resolveGatewayCaller } from "@server/auth/requestIdentity";
+import { deviceScopeFailureResponse } from "@server/devices/auth";
 import type { SteerResponse } from "@shared/types";
 import {
   exactSessionError,
   exactSessionResultError,
 } from "@server/command/sessionQueue";
 import {
-  localOperatorCaller,
-  isLocalOperatorWebAuthMode,
   webAuthModeFromEnv,
 } from "@server/auth/webAuthMode";
+import { getGatewayStore } from "@server/store/client";
+import { gatewayPeerLinkManager } from "@server/peer/registry";
+import type { PeerLinkManager } from "@server/peer/manager";
+import {
+  authorizeOriginRemoteSessionCaller,
+  proxyRemoteSessionSteer,
+  resolveRemoteSessionTarget,
+  type PeerHomeAuthorizedContext,
+} from "@server/peer/sessionProxy";
 import { parseQualifiedRemoteAddress } from "@server/peer/protocol";
 
 // Stable Nexus application error for an active-turn operation that raced with completion.
@@ -51,8 +58,14 @@ function getWriteDbLazy(): Promise<Client> {
 
 export interface ConversationSteerDeps {
   env?: NodeJS.ProcessEnv;
+  now?: () => number;
   getWriteDb?: () => Promise<Client>;
+  canonicalDb?: () => Client | Promise<Client>;
   commandIngress?: CommandIngressOptions;
+  peerLinks?: () => PeerLinkManager | undefined;
+  peerAuth?: PeerHomeAuthorizedContext;
+  /** Optional verifier for daemon-minted `nx_op_...` operator tokens. */
+  verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
 }
 
 function statusForError(err: unknown): number {
@@ -87,12 +100,12 @@ export async function handleConversationSteerPost(
 
   const selectorError = exactSessionError(body);
   if (selectorError) return json({ error: selectorError }, 400);
-  if (
-    body.node !== undefined ||
-    (typeof body.name === "string" && Boolean(parseQualifiedRemoteAddress(body.name)))
-  ) {
-    return json({ error: "steer is not supported on remote peer sessions" }, 501);
+  if (body.node !== undefined && (typeof body.node !== "string" || !body.node.trim())) {
+    return json({ error: "invalid node selector" }, 400);
   }
+  const hasRemoteHint =
+    body.node !== undefined ||
+    (typeof body.name === "string" && Boolean(parseQualifiedRemoteAddress(body.name)));
   for (const option of ["delivery", "modelSelection"] as const) {
     if (body[option] != null)
       return json({ error: `${option} is not supported by this steer endpoint` }, 400);
@@ -107,15 +120,76 @@ export async function handleConversationSteerPost(
       : {}),
   };
 
-  const mode = webAuthModeFromEnv(deps.env ?? process.env);
-  const token = parseCookies(request.headers.get("cookie")).get("nexus_human");
-  const getWriteDb = deps.getWriteDb ?? getWriteDbLazy;
-  const cookieIdentity = token
-    ? await currentHuman(token, { db: await getWriteDb() }).catch(() => null)
-    : null;
-  const identity =
-    cookieIdentity ?? (isLocalOperatorWebAuthMode(mode) ? localOperatorCaller() : null);
-  if (!identity) return json({ error: "not logged in" }, 401);
+  let identity;
+  if (deps.peerAuth) {
+    if (deps.peerAuth.linkMode !== "owner" || deps.peerAuth.operation !== "session.control") {
+      return json({ error: "steer is restricted to owner links" }, 403);
+    }
+    identity = deps.peerAuth.caller;
+  } else {
+    const mode = webAuthModeFromEnv(deps.env ?? process.env);
+    const getWriteDb = deps.getWriteDb ?? getWriteDbLazy;
+    const resolvedIdentity = await resolveGatewayCaller(
+      request,
+      {
+        authMode: mode,
+        now: deps.now,
+        db: getWriteDb,
+        canonicalDb: deps.canonicalDb,
+        verifyLocalOperatorToken: deps.verifyLocalOperatorToken,
+      },
+      { rejectInvalidExplicit: false, requireIdentity: false },
+    );
+    if ("rejection" in resolvedIdentity) return resolvedIdentity.rejection;
+    identity = resolvedIdentity.caller;
+    if (!identity) return json({ error: "not logged in" }, 401);
+    if (identity.devicePrincipal) {
+      return json(
+        { error: { code: "direct_harness_input_forbidden", message: "direct harness steer is forbidden for owner devices" } },
+        403,
+      );
+    }
+    const scopeDenied = deviceScopeFailureResponse(identity, "operate");
+    if (scopeDenied) return scopeDenied;
+
+    if (hasRemoteHint) {
+      const db = await Promise.resolve()
+        .then(() => (deps.canonicalDb ?? getGatewayStore)())
+        .catch(() => undefined);
+      if (!db) {
+        return json({ error: "agent directory unavailable for remote target" }, 503);
+      }
+      const remoteLookup = await resolveRemoteSessionTarget(db, {
+        node: typeof body.node === "string" ? body.node : undefined,
+        name: body.name,
+        agentId: body.agentId,
+        sessionId: body.expectedSessionId,
+      }).catch(() => ({
+        notFound: `remote agent not found${body.node !== undefined ? ` on node ${String(body.node)}` : ""}`,
+      }));
+      if (remoteLookup) {
+        if ("notFound" in remoteLookup) {
+          return json({ error: remoteLookup.notFound }, 404);
+        }
+        const peerManager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+        if (!peerManager) {
+          return json({ error: "peer link manager is unavailable" }, 503);
+        }
+        const originAuth = authorizeOriginRemoteSessionCaller(
+          identity,
+          peerManager.localNodeName,
+          "session.control",
+        );
+        if (!originAuth.ok) {
+          return json({ error: originAuth.message }, originAuth.status);
+        }
+        return proxyRemoteSessionSteer(peerManager, remoteLookup.target, originAuth.peerCaller, {
+          text: body.text,
+          clientMessageId: body.clientMessageId,
+        });
+      }
+    }
+  }
 
   try {
     const result = await submitCommandIntent<SteerResponse>(
@@ -134,7 +208,13 @@ export async function handleConversationSteerPost(
     );
     const resultError = exactSessionResultError(body.expectedSessionId, result);
     if (resultError) return json({ error: resultError }, 502);
-    return json({ ok: true, result }, 201);
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (deps.peerAuth) {
+      headers["x-nexus-agent-id"] = deps.peerAuth.target.agentId;
+      headers["x-nexus-session-id"] = deps.peerAuth.target.sessionId;
+      headers["x-nexus-runtime-id"] = deps.peerAuth.target.runtimeId;
+    }
+    return new Response(JSON.stringify({ ok: true, result }), { status: 201, headers });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     return json({ error: message }, statusForError(err));

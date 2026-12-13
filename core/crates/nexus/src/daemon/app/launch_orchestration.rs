@@ -8,6 +8,86 @@ fn is_passive_test_program(program: &str) -> bool {
 }
 
 impl AppState {
+    async fn apply_optional_launch_config_for_row(
+        &self,
+        row: &nexus_store::types::SessionRow,
+        launch_config: Option<&nexus_contracts::LaunchConfig>,
+    ) -> Result<
+        Option<crate::daemon::launch_config::LaunchConfigSnapshotGuard>,
+        nexus_contracts::ContractError,
+    > {
+        let Some(cfg) = launch_config else {
+            return Ok(None);
+        };
+        let agent_id = row
+            .agent_id
+            .as_deref()
+            .unwrap_or(row.session_id.0.as_str());
+        let guard = crate::daemon::launch_config::apply_launch_config_before_spawn(
+            std::path::Path::new(&self.nexus_home),
+            &row.session_id,
+            agent_id,
+            cfg,
+        )
+        .await?;
+        Ok(Some(guard))
+    }
+
+    /// Enforce [`nexus_contracts::SpawnIdentityPolicy::FreshName`]: the requested name must not belong to any
+    /// existing agent (matched case-insensitively, in any project, online or not) or session.
+    /// Other policies pass through untouched. Performs reads only.
+    async fn refuse_existing_name_for_fresh_launch(
+        &self,
+        req: &SpawnRequest,
+        requests_native_resume: bool,
+    ) -> Result<(), nexus_contracts::ContractError> {
+        if spawn_identity_policy(req) != nexus_contracts::SpawnIdentityPolicy::FreshName {
+            return Ok(());
+        }
+        let invalid = |message: &str| nexus_contracts::ContractError {
+            code: nexus_contracts::codes::INVALID_PARAMS,
+            message: message.into(),
+        };
+        let name = match req.name.as_deref().map(AgentRef::parse) {
+            Some(AgentRef::Name(name)) if !name.is_empty() => name,
+            Some(AgentRef::Id(_)) => {
+                return Err(invalid(
+                    "a fresh-only launch needs a new name, not an existing agent id",
+                ))
+            }
+            _ => return Err(invalid("a fresh-only launch requires a name")),
+        };
+        if requests_native_resume || req.resume.as_deref().is_some_and(|key| !key.is_empty()) {
+            return Err(invalid(
+                "a fresh-only launch cannot resume a native session",
+            ));
+        }
+        let existing_agent = Agents::new(&self.store)
+            .find_all_by_name_case_insensitive(&name)
+            .await
+            .map_err(|e| e.to_contract_error())?
+            .into_iter()
+            .next()
+            .map(|agent| agent.agent_id);
+        let existing = match existing_agent {
+            Some(agent_id) => Some(agent_id),
+            None => Sessions::new(&self.store)
+                .find_by_name_any_project(&name)
+                .await
+                .map_err(|e| e.to_contract_error())?
+                .map(|row| row.session_id.0),
+        };
+        match existing {
+            Some(owner) => Err(nexus_contracts::ContractError {
+                code: nexus_contracts::codes::DUPLICATE_NAME,
+                message: format!(
+                    "{name} already exists ({owner}); a fresh-only launch never reuses an existing name"
+                ),
+            }),
+            None => Ok(()),
+        }
+    }
+
     pub(super) async fn launch_agent_inner(
         &self,
         mut req: SpawnRequest,
@@ -26,6 +106,10 @@ impl AppState {
         if req.initial_prompt.is_some() && req.resume.is_some() {
             return Err(Self::initial_prompt_not_fresh_error());
         }
+        // Fresh-only launches are refused here, before any reuse, reclaim, resume or spawn path
+        // can run for an existing name.
+        self.refuse_existing_name_for_fresh_launch(&req, requested_native_key.is_some())
+            .await?;
         let mut project = req
             .project
             .clone()
@@ -42,7 +126,16 @@ impl AppState {
                             if req.initial_prompt.is_some() {
                                 return Err(Self::initial_prompt_not_fresh_error());
                             }
+                            let mut launch_cfg_guard = self
+                                .apply_optional_launch_config_for_row(
+                                    &row,
+                                    req.launch_config.as_ref(),
+                                )
+                                .await?;
                             let session = self.explicit_resume_codex_row(row, thread_id).await?;
+                            if let Some(ref mut guard) = launch_cfg_guard {
+                                guard.commit();
+                            }
                             return Ok(SpawnResponse {
                                 session_id: session,
                             });
@@ -64,9 +157,18 @@ impl AppState {
                         ));
                     }
                     if !req.headless {
+                        let mut launch_cfg_guard = self
+                            .apply_optional_launch_config_for_row(
+                                &owner,
+                                req.launch_config.as_ref(),
+                            )
+                            .await?;
                         let session = self
                             .explicit_resume_codex_appserver_row(owner, thread_id)
                             .await?;
+                        if let Some(ref mut guard) = launch_cfg_guard {
+                            guard.commit();
+                        }
                         return Ok(SpawnResponse {
                             session_id: session,
                         });
@@ -111,9 +213,15 @@ impl AppState {
                             });
                         }
                     }
+                    let mut launch_cfg_guard = self
+                        .apply_optional_launch_config_for_row(&row, req.launch_config.as_ref())
+                        .await?;
                     let session = self
                         .explicit_resume_row(row, effective_requested_key.as_deref())
                         .await?;
+                    if let Some(ref mut guard) = launch_cfg_guard {
+                        guard.commit();
+                    }
                     return Ok(SpawnResponse {
                         session_id: session,
                     });
@@ -124,9 +232,15 @@ impl AppState {
             }
         }
         if let Some(row) = self.same_identity_resume_row(&req, &project).await? {
+            let mut launch_cfg_guard = self
+                .apply_optional_launch_config_for_row(&row, req.launch_config.as_ref())
+                .await?;
             let session = self
                 .explicit_resume_row(row, effective_requested_key.as_deref())
                 .await?;
+            if let Some(ref mut guard) = launch_cfg_guard {
+                guard.commit();
+            }
             return Ok(SpawnResponse {
                 session_id: session,
             });
@@ -176,6 +290,19 @@ impl AppState {
         req.name = identity.name.clone();
         req.project = Some(identity.project.clone());
         let launch_label = identity.launch_label().to_string();
+        let mut launch_cfg_guard = if let Some(cfg) = req.launch_config.as_ref() {
+            Some(
+                crate::daemon::launch_config::apply_launch_config_before_spawn(
+                    std::path::Path::new(&self.nexus_home),
+                    &session,
+                    &identity.agent_id,
+                    cfg,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
 
         let prepared_adapter = agent.prepare_adapter(&req.kind)?;
         let mut observation = self.reserve_adapter_observation(
@@ -188,6 +315,7 @@ impl AppState {
         // Build the per-agent launch context before registration so the persisted runtime cwd
         // matches the actual adapter cwd, including the daemon default when `req.cwd` is omitted.
         let (cwd, env) = self.agent_launch_ctx(
+            &session,
             &identity.agent_id,
             identity.name.as_deref(),
             &identity.project,
@@ -281,6 +409,10 @@ impl AppState {
             &registered,
             observation.take(),
         ));
+        // T-1234: the agent's default approval mode, applied once the ACP session is open.
+        let initial_session_mode = self
+            .acp_initial_mode(Some(identity.agent_id.as_str()), req.kind.as_str(), None)
+            .await;
         let opened = match committed {
             Ok(()) => {
                 agent
@@ -295,6 +427,7 @@ impl AppState {
                         req.initial_prompt.is_some(),
                         lifecycle.clone(),
                         mcp_hub,
+                        initial_session_mode,
                     )
                     .await
             }
@@ -309,6 +442,9 @@ impl AppState {
                 // Addressable is not Ready. Do not wake delivery or replay an initial prompt.
                 // Pending auth owns the open session and teardown will revoke its token.
                 hub_guard.disarm();
+                if let Some(ref mut guard) = launch_cfg_guard {
+                    guard.commit();
+                }
                 return Ok(SpawnResponse {
                     session_id: session,
                 });
@@ -376,6 +512,9 @@ impl AppState {
             .await;
         if result.is_ok() {
             hub_guard.disarm();
+            if let Some(ref mut guard) = launch_cfg_guard {
+                guard.commit();
+            }
         }
         result
     }
@@ -418,9 +557,15 @@ impl AppState {
                     .await?
                 {
                     if let Some(row) = self.codex_resume_session_row(&identity).await? {
+                        let mut resume_cfg_guard = self
+                            .apply_optional_launch_config_for_row(&row, req.launch_config.as_ref())
+                            .await?;
                         let session = self
                             .explicit_resume_codex_appserver_row(row, thread_id)
                             .await?;
+                        if let Some(ref mut guard) = resume_cfg_guard {
+                            guard.commit();
+                        }
                         return Ok(SpawnResponse {
                             session_id: session,
                         });
@@ -438,9 +583,15 @@ impl AppState {
                             &owner,
                         ));
                     }
+                    let mut resume_cfg_guard = self
+                        .apply_optional_launch_config_for_row(&owner, req.launch_config.as_ref())
+                        .await?;
                     let session = self
                         .explicit_resume_codex_appserver_row(owner, thread_id)
                         .await?;
+                    if let Some(ref mut guard) = resume_cfg_guard {
+                        guard.commit();
+                    }
                     return Ok(SpawnResponse {
                         session_id: session,
                     });
@@ -454,6 +605,20 @@ impl AppState {
                 .await
                 .map_err(|e| e.to_contract_error())?,
         };
+        let mut launch_cfg_guard = if let Some(cfg) = req.launch_config.as_ref() {
+            Some(
+                crate::daemon::launch_config::apply_launch_config_before_spawn(
+                    std::path::Path::new(&self.nexus_home),
+                    &session,
+                    &identity.agent_id,
+                    cfg,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
         let name = identity.name.clone();
         let project = identity.project.clone();
         // Per-harness launch policy (daemon::harness_launch): Claude fresh
@@ -480,6 +645,14 @@ impl AppState {
             .cloned()
             .chain(launch_spec.extra_args.iter().cloned())
             .collect();
+        // T-1234: the agent's default approval mode, unless the tail chose one explicitly.
+        let effective_harness_args = self
+            .launch_tail_with_default_mode(
+                Some(identity.agent_id.as_str()),
+                req.kind.as_str(),
+                &effective_harness_args,
+            )
+            .await;
 
         if req.initial_prompt.is_some()
             && (claude_resume_session_id(&req.harness_args).is_some()
@@ -508,7 +681,13 @@ impl AppState {
                     }
                     // Durable ownership survives a stopped process or daemon restart. Reuse
                     // the owner identity only after its actual transport has been restored.
+                    let mut resume_cfg_guard = self
+                        .apply_optional_launch_config_for_row(&owner, req.launch_config.as_ref())
+                        .await?;
                     let session = self.explicit_resume_row(owner, Some(native_key)).await?;
+                    if let Some(ref mut guard) = resume_cfg_guard {
+                        guard.commit();
+                    }
                     return Ok(SpawnResponse {
                         session_id: session,
                     });
@@ -623,6 +802,31 @@ impl AppState {
                 )
                 .await?;
             let mut hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
+            let mut codex_proxy_attached = false;
+            if crate::daemon::proxy_control::codex_route::proxy_codex_enabled() {
+                match crate::daemon::proxy_control::codex_route::prepare_codex_proxy_route(
+                    self,
+                    &identity.agent_id,
+                    &session.0,
+                    &session.0,
+                )
+                .await
+                {
+                    Ok(route) => {
+                        supervisor.attach_codex_proxy_route(session.clone(), route);
+                        codex_proxy_attached = true;
+                    }
+                    Err(error) => {
+                        hub_guard.revoke_now().await;
+                        if initial_prompt.is_some() {
+                            self.mark_initial_prompt_failed(&registered, &error.message)
+                                .await;
+                        }
+                        self.fail_initial_prompt_runtime(&registered).await;
+                        return Err(error);
+                    }
+                }
+            }
             let launch_result = supervisor
                 .launch_codex_appserver_with_mcp_hub(
                     &session,
@@ -661,6 +865,11 @@ impl AppState {
                 )
                 .await;
             if let Err(failure) = launch_result {
+                if codex_proxy_attached {
+                    if let Some(route) = supervisor.detach_codex_proxy_route(&session) {
+                        let _ = route.retire().await;
+                    }
+                }
                 hub_guard.revoke_now().await;
                 let session_cleanup = failure.requires_session_cleanup();
                 let error = nexus_contracts::ContractError {
@@ -711,6 +920,9 @@ impl AppState {
                 .await;
             if result.is_ok() {
                 hub_guard.disarm();
+                if let Some(ref mut guard) = launch_cfg_guard {
+                    guard.commit();
+                }
             }
             return result;
         }
@@ -779,6 +991,31 @@ impl AppState {
                 )
                 .await?;
             let mut hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
+            let mut opencode_proxy_attached = false;
+            if crate::daemon::proxy_control::opencode_route::proxy_opencode_enabled() {
+                match crate::daemon::proxy_control::opencode_route::prepare_opencode_proxy_route(
+                    self,
+                    &identity.agent_id,
+                    &session.0,
+                    &session.0,
+                )
+                .await
+                {
+                    Ok(route) => {
+                        supervisor.attach_opencode_proxy_route(session.clone(), route);
+                        opencode_proxy_attached = true;
+                    }
+                    Err(error) => {
+                        hub_guard.revoke_now().await;
+                        if req.initial_prompt.is_some() {
+                            self.mark_initial_prompt_failed(&registered, &error.message)
+                                .await;
+                        }
+                        self.fail_initial_prompt_runtime(&registered).await;
+                        return Err(error);
+                    }
+                }
+            }
             let launch_result = supervisor
                 .launch_opencode_plugin_with_mcp_hub(
                     &session,
@@ -803,6 +1040,11 @@ impl AppState {
                     message: format!("opencode native-plugin launch failed: {e}"),
                 });
             if let Err(error) = launch_result {
+                if opencode_proxy_attached {
+                    if let Some(route) = supervisor.detach_opencode_proxy_route(&session) {
+                        let _ = route.retire().await;
+                    }
+                }
                 hub_guard.revoke_now().await;
                 if req.initial_prompt.is_some() {
                     self.mark_initial_prompt_failed(&registered, &error.message)
@@ -887,6 +1129,9 @@ impl AppState {
                 .await;
             if result.is_ok() {
                 hub_guard.disarm();
+                if let Some(ref mut guard) = launch_cfg_guard {
+                    guard.commit();
+                }
             }
             return result;
         }
@@ -967,6 +1212,114 @@ impl AppState {
                 )
                 .await?;
             hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
+            let mut claude_proxy_attached = false;
+            let mut agy_proxy_attached = false;
+            let mut hermes_proxy_attached = false;
+            let mut pi_proxy_attached = false;
+            if req.kind.as_str() == "claude"
+                && crate::daemon::proxy_control::claude_route::proxy_claude_enabled()
+            {
+                match crate::daemon::proxy_control::claude_route::prepare_claude_proxy_route(
+                    self,
+                    &identity.agent_id,
+                    &session.0,
+                    &session.0,
+                )
+                .await
+                {
+                    Ok(route) => {
+                        supervisor.attach_claude_proxy_route(session.clone(), route);
+                        claude_proxy_attached = true;
+                    }
+                    Err(error) => {
+                        hub_guard.revoke_now().await;
+                        if let Some((registered, _)) = &registered {
+                            self.mark_initial_prompt_failed(registered, &error.message)
+                                .await;
+                            self.fail_initial_prompt_runtime(registered).await;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            if req.kind.as_str() == "agy"
+                && crate::daemon::proxy_control::agy_route::proxy_agy_enabled()
+            {
+                match crate::daemon::proxy_control::agy_route::prepare_agy_proxy_route(
+                    self,
+                    &identity.agent_id,
+                    &session.0,
+                    &session.0,
+                )
+                .await
+                {
+                    Ok(route) => {
+                        supervisor.attach_agy_proxy_route(session.clone(), route);
+                        agy_proxy_attached = true;
+                    }
+                    Err(error) => {
+                        hub_guard.revoke_now().await;
+                        if let Some((registered, _)) = &registered {
+                            self.mark_initial_prompt_failed(registered, &error.message)
+                                .await;
+                            self.fail_initial_prompt_runtime(registered).await;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            if req.kind.as_str() == "hermes"
+                && crate::daemon::proxy_control::hermes_route::proxy_hermes_enabled()
+            {
+                match crate::daemon::proxy_control::hermes_route::prepare_hermes_proxy_route(
+                    self,
+                    &identity.agent_id,
+                    &session.0,
+                    &session.0,
+                )
+                .await
+                {
+                    Ok(route) => {
+                        supervisor.attach_hermes_proxy_route(session.clone(), route);
+                        hermes_proxy_attached = true;
+                    }
+                    Err(error) => {
+                        hub_guard.revoke_now().await;
+                        if let Some((registered, _)) = &registered {
+                            self.mark_initial_prompt_failed(registered, &error.message)
+                                .await;
+                            self.fail_initial_prompt_runtime(registered).await;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
+            if req.kind.as_str() == "pi"
+                && crate::daemon::proxy_control::pi_route::proxy_pi_enabled()
+            {
+                match crate::daemon::proxy_control::pi_route::prepare_pi_proxy_route(
+                    self,
+                    &identity.agent_id,
+                    &session.0,
+                    &session.0,
+                )
+                .await
+                {
+                    Ok(route) => {
+                        supervisor.attach_pi_proxy_route(session.clone(), route);
+                        pi_proxy_attached = true;
+                    }
+                    Err(error) => {
+                        hub_guard.revoke_now().await;
+                        if let Some((registered, _)) = &registered {
+                            self.mark_initial_prompt_failed(registered, &error.message)
+                                .await;
+                            self.fail_initial_prompt_runtime(registered).await;
+                        }
+                        return Err(error);
+                    }
+                }
+            }
             let launch_result = supervisor
                 .launch_headed_pty_observed_with_mcp_hub(
                     &session,
@@ -991,6 +1344,26 @@ impl AppState {
                     code: -32004,
                     message: format!("headed mux harness launch failed: {e}"),
                 });
+            if launch_result.is_err() && claude_proxy_attached {
+                if let Some(route) = supervisor.detach_claude_proxy_route(&session) {
+                    let _ = route.retire().await;
+                }
+            }
+            if launch_result.is_err() && agy_proxy_attached {
+                if let Some(route) = supervisor.detach_agy_proxy_route(&session) {
+                    let _ = route.retire().await;
+                }
+            }
+            if launch_result.is_err() && hermes_proxy_attached {
+                if let Some(route) = supervisor.detach_hermes_proxy_route(&session) {
+                    let _ = route.retire().await;
+                }
+            }
+            if launch_result.is_err() && pi_proxy_attached {
+                if let Some(route) = supervisor.detach_pi_proxy_route(&session) {
+                    let _ = route.retire().await;
+                }
+            }
             // Structured native harnesses stream from their stores; do not scrape their
             // full-screen TUIs. Generic screen harnesses still use pty_output + ScreenText.
             launch_result.map(|()| {
@@ -1161,6 +1534,9 @@ impl AppState {
             .await;
         if result.is_ok() {
             hub_guard.disarm();
+            if let Some(ref mut guard) = launch_cfg_guard {
+                guard.commit();
+            }
         }
         result
     }

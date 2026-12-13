@@ -1,10 +1,15 @@
 import { ProcessingAdapterError, validatePreparedProcessing, validateProcessingFinish } from "../hooks/processingAdapter";
 import type { ProcessingDestination, ProcessingHandoff, ProcessingOptionalExecutor } from "../hooks/processingTypes";
+import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
 import { acquireRecordingRoot, RecordingError, type RecordingConfig } from "./config";
 import type { RecordingRootOwner } from "./ownership";
 import { RecorderProcess, type WorkerOptions } from "./worker";
 
-export interface RecordingDestinationOptions { maxChildren?: number; worker?: Omit<WorkerOptions, "module"> }
+export interface RecordingDestinationOptions {
+  maxChildren?: number;
+  worker?: Omit<WorkerOptions, "module">;
+  onCommitted?: (event: { agentId: string; sessionId: string; seq?: number }) => void;
+}
 
 // These codes, not exception text or broad native_* prefixes, permit retry. Every
 // failed operation joins its writer before the generic owner can retry a handoff.
@@ -145,6 +150,14 @@ export async function createRecordingDestination(config: RecordingConfig, destin
       // Python. This boundary accepts only the minimal exact acknowledgement.
       fields(result, ["handoffId", "committed"], "invalid_result");
       if (result.handoffId !== payload.handoffId || result.committed !== true) throw new ProcessingAdapterError("invalid_result");
+      const receipt = payload.core?.receipt as Record<string, unknown> | undefined;
+      const rawSeq = receipt?.seq;
+      const seq = typeof rawSeq === "number" && Number.isSafeInteger(rawSeq) && rawSeq > 0 ? rawSeq : undefined;
+      (options.onCommitted ?? ((committed) => gatewayPushEvents.publishTranscriptUpdated(committed)))({
+        agentId: payload.binding.agentId,
+        sessionId: payload.binding.sessionId,
+        ...(seq !== undefined ? { seq } : {}),
+      });
     } catch (error) {
       if (lane) await retire(lane, true);
       throw failure(error);

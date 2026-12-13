@@ -5,18 +5,23 @@
 //! [`now`], in-band provenance rendering ([`render_nexus`]/[`render_batch`]/[`is_plain_user_dm`]),
 //! the figment-loaded [`Config`], and tracing init [`init_tracing`].
 
+pub mod acp_bundle;
 pub mod agent_memory;
 pub mod config;
 pub mod credential;
 pub mod error;
 pub mod ids;
 pub mod input_receipt;
+pub mod keyring;
+pub mod launch_config;
 pub mod log;
 pub mod mcp_hub;
 pub mod node_identity;
 pub mod presence;
 pub mod process_ids;
 pub mod provenance;
+pub mod proxy;
+pub mod secret_store;
 pub mod systemd_scope;
 pub mod time;
 
@@ -45,6 +50,16 @@ pub use error::NexusError;
 pub use ids::{
     new_binding_id, new_message_id, new_project_id, new_session_id, new_source_token, new_thread_id,
 };
+pub use keyring::{
+    isolate_child_session_keyring_for_pre_exec, operator_secret_key_desc,
+    publish_session_operator_secret, read_session_operator_secret,
+};
+#[cfg(target_os = "linux")]
+pub use keyring::join_anonymous_session_keyring;
+pub use launch_config::{
+    launch_config_snapshot_path, load_launch_config_snapshot, materialize_managed_launch_skills,
+    remove_launch_config_snapshot, save_launch_config_snapshot,
+};
 pub use log::init_tracing;
 pub use mcp_hub::{
     is_loopback_http_url, mcp_hub_allow_stub_from_env, mcp_hub_discovery_path,
@@ -66,3 +81,8 @@ pub use provenance::{
     render_injected_turn_for, render_nexus, OutboundMsg, OutboundTarget,
 };
 pub use time::now;
+
+pub use proxy::{
+    new_proxy_opaque_id, proxy_owned_path_metadata, read_proxy_owned_file, sha256_hex,
+    validate_proxy_id_segment, ProxyCapability, MAX_PROXY_INSTALLATION_FILE_BYTES,
+};

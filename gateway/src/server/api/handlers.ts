@@ -12,20 +12,26 @@
 // Command-ingress params are contract-shaped: if a Zod schema stops matching the
 // DTO the daemon expects, this file fails to compile instead of silently
 // drifting from the wire contract.
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import type { RecoverRequest, RecoverySnapshot } from "@shared/types";
+import { gatewayPushEvents } from "@server/agui/pushEventsBus.mjs";
 import type { Client } from "@libsql/client";
 import { boundAcpGrants } from "@server/acp/authority";
 import { isLocalOperatorCaller } from "@server/auth/webAuthMode";
+import { isPrivilegedAgent } from "@server/permissions/authorize";
+import { isDeviceResourceAllowed, isOwnerPasskeyCaller } from "@server/devices/auth";
 import {
   extractPeerStamp,
   type PeerDmRouteWitness,
   type PeerMessageStamp,
   type ResolvedRemoteMember,
 } from "@server/peer/busBridge";
-import { PeerLinkError } from "@server/peer/manager";
-import { isValidNodeName } from "@server/peer/protocol";
+import { PeerLinkError, resolveLocalNodeName } from "@server/peer/manager";
+import { isValidNodeName, parseQualifiedRemoteAddress } from "@server/peer/protocol";
 import { emptyPeerRelayStats } from "@server/peer/relay";
 import { gatewayPeerBusBridge, gatewayPeerLinkManager, gatewayPeerRelay } from "@server/peer/registry";
+import { gatewayTunnelRelay } from "@server/remote/registry";
+import { emptyTunnelRelayStats } from "@server/remote/tunnelRelay";
 import {
   authorizeOriginRemoteSessionCaller,
   proxyRemoteSessionHitlStatus,
@@ -109,10 +115,22 @@ import {
   peerRelayMemberCreateSchema,
   mcpAclPutSchema,
   mcpAclPreviewSchema,
+  mcpGrantResetSchema,
+  mcpGrantSetSchema,
   MCP_ACL_AGENT_ID_PATTERN,
   MCP_ACL_PRINCIPAL_ID_PATTERN,
   mcpAclResourceKind,
+  agentLifecycleSchema,
+  agentLifecycleStatusQuerySchema,
+  recoverySnapshotSchema,
+  lifecycleExactIdSchema,
+  systemIdentityEnsureSchema,
 } from "./schemas";
+import {
+  issueScriptCredential,
+  latestScriptBinding,
+  revokeScriptCredentials,
+} from "@server/identity/script";
 import {
   listThreads,
   threadHistory,
@@ -137,11 +155,12 @@ import {
   entityMetadata,
   type MetadataEntityKind,
 } from "@server/read/metadata";
-import { COMMAND_KINDS } from "@server/command/ingress";
+import { assertLifecycleOperator, COMMAND_KINDS } from "@server/command/ingress";
 import {
   canonicalAgentAccessGrantsByAgentId,
   canonicalDmChangeKeys,
   canonicalDmHistory,
+  canonicalOwnerIdentity,
   canonicalAgentRuntimesFor,
   canonicalAgentSessionTarget,
   canonicalAgentShow,
@@ -174,7 +193,10 @@ import {
   Tier,
   type Ack,
   type NotifySendRequest,
+  type RestartRequest,
+  type ReviveRequest,
   type RuntimeSubagentSummary,
+  type StopRequest,
   type SendRequest,
 } from "@shared/types";
 import { dottedEntityKind } from "@server/identity/entityKind";
@@ -216,18 +238,114 @@ function requireHooks(deps: ApiDeps) {
 // that ever constructs it. Never call rpc; never write.
 // ════════════════════════════════════════════════════════════════════════════
 
-export const getThreads: Handler = async ({ deps }) =>
-  ok(deps.canonicalDb
+async function resolveRawSqlClient(deps: ApiDeps): Promise<{ execute: Client["execute"] } | undefined> {
+  if (deps.canonicalDb) {
+    return await deps.canonicalDb();
+  }
+  const readDb = (await deps.db()) as { $client?: { execute?: Client["execute"] } };
+  if (readDb?.$client?.execute) {
+    return readDb.$client as { execute: Client["execute"] };
+  }
+  return undefined;
+}
+
+async function resolveDeviceAgentId(deps: ApiDeps, agentIdOrName: string): Promise<string | undefined> {
+  const client = await resolveRawSqlClient(deps);
+  if (!client) return undefined;
+  const clean = agentIdOrName.trim();
+  if (!clean) return undefined;
+  try {
+    const res = await client.execute({
+      sql: "SELECT agent_id FROM identities WHERE agent_id = ? OR name = ? LIMIT 1",
+      args: [clean, clean],
+    });
+    const found = res.rows[0]?.agent_id;
+    if (typeof found === "string" && found.trim()) return found.trim();
+  } catch {
+    // Fallback below if identities table is absent in legacy test fixtures.
+  }
+  return undefined;
+}
+
+async function resolveDeviceThreadId(deps: ApiDeps, threadIdOrName: string): Promise<string | undefined> {
+  const client = await resolveRawSqlClient(deps);
+  if (!client) return undefined;
+  const clean = threadIdOrName.trim();
+  if (!clean) return undefined;
+  try {
+    const res = await client.execute({
+      sql: "SELECT thread_id FROM threads WHERE (thread_id = ? OR name = ?) AND archived_at IS NULL LIMIT 1",
+      args: [clean, clean],
+    });
+    const found = res.rows[0]?.thread_id;
+    if (typeof found === "string" && found.trim()) return found.trim();
+  } catch {
+    // Fail closed if thread cannot be resolved.
+  }
+  return undefined;
+}
+
+async function resolveDeviceSessionAgentId(deps: ApiDeps, sessionId: string): Promise<string | undefined> {
+  const client = await resolveRawSqlClient(deps);
+  if (!client) return undefined;
+  const clean = sessionId.trim();
+  if (!clean) return undefined;
+  try {
+    const res = await client.execute({
+      sql: "SELECT agent_id FROM runtime_descriptors WHERE session_id = ? OR runtime_id = ? LIMIT 1",
+      args: [clean, clean],
+    });
+    const found = res.rows[0]?.agent_id;
+    if (typeof found === "string" && found.trim()) return found.trim();
+  } catch {
+    // Fail closed if session agent cannot be resolved.
+  }
+  return undefined;
+}
+
+export const getThreads: Handler = async ({ deps, req }) => {
+  const rows = deps.canonicalDb
     ? await canonicalThreads(await deps.canonicalDb())
-    : await listThreads(await deps.db()));
+    : await listThreads(await deps.db());
+  const dp = req.caller?.devicePrincipal;
+  if (!dp) return ok(rows);
+  return ok(
+    rows.filter((row) => Boolean(row.threadId) && isDeviceResourceAllowed(dp, "thread", row.threadId!)),
+  );
+};
+
+async function resolveHistoryCallerContext(
+  db: Client,
+  caller: GatewayCallerIdentity | undefined,
+): Promise<{ isHumanOwner: boolean; callerAgentId?: string }> {
+  if (!caller) return { isHumanOwner: false };
+  const isHumanOwner =
+    caller.kind === Kind.Human
+    && (caller.locality === Locality.Local || isOwnerPasskeyCaller(caller))
+    && !caller.agentId
+    && !caller.devicePrincipal
+    && !caller.clientKey;
+  const callerAgentId = caller.agentId
+    ?? (isHumanOwner ? (await canonicalOwnerIdentity(db))?.agentId : undefined);
+  return { isHumanOwner, callerAgentId };
+}
 
 export const getThreadHistory: Handler = async ({ deps, params, req }) => {
+  const dp = req.caller?.devicePrincipal;
+  if (dp) {
+    const threadId = await resolveDeviceThreadId(deps, params.name!);
+    if (!threadId || !isDeviceResourceAllowed(dp, "thread", threadId)) {
+      return fail(403, "thread resource is not granted to owner device", "resource_not_granted");
+    }
+  }
   if (deps.canonicalDb) {
     const db = await deps.canonicalDb();
+    const { callerAgentId } = await resolveHistoryCallerContext(db, req.caller);
     const read = () => canonicalThreadHistory(db, params.name!, {
       limit: intParam(req.query.limit) ?? 50,
       before: req.query.before,
       after: req.query.after,
+      ...(callerAgentId ? { callerAgentId } : {}),
     });
     const page = await longPollCanonicalPage({
       key: `thread-name:${params.name!}`,
@@ -264,12 +382,22 @@ export const getHookAudit: Handler = async ({ deps, req }) =>
 export const getDmHistory: Handler = async ({ deps, params, req }) => {
   const caller = req.caller;
   if (!caller) return fail(401, "not logged in", "unauthorized");
+  if (caller.devicePrincipal) {
+    const agentId = await resolveDeviceAgentId(deps, params.name!);
+    if (!agentId || !isDeviceResourceAllowed(caller.devicePrincipal, "agent", agentId)) {
+      return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
+    }
+  }
   if (deps.canonicalDb) {
     const db = await deps.canonicalDb();
+    const { isHumanOwner, callerAgentId } = await resolveHistoryCallerContext(db, caller);
+    const includeOperatorFailureNotices = isHumanOwner;
     const read = () => canonicalDmHistory(db, params.name!, caller.name, {
       limit: intParam(req.query.limit) ?? 50,
       before: req.query.before,
       after: req.query.after,
+      includeOperatorFailureNotices,
+      ...(callerAgentId ? { callerAgentId } : {}),
     });
     const keys = await canonicalDmChangeKeys(db, params.name!);
     const page = await longPollCanonicalPage({
@@ -305,17 +433,31 @@ async function loadSubagentsByRuntimeId(
   }
 }
 
-export const getMembers: Handler = async ({ deps, req }) =>
-  ok(
-    deps.canonicalDb ? await canonicalMembers(await deps.canonicalDb(), {
+async function waitIfBootstrapping(deps: ApiDeps): Promise<void> {
+  if (deps.nowStore?.bootstrapping && !deps.nowStore.hydrated) {
+    await deps.nowStore.waitUntilHydrated(2_000);
+  }
+}
+
+export const getMembers: Handler = async ({ deps, req }) => {
+  await waitIfBootstrapping(deps);
+  const rows = deps.canonicalDb
+    ? await canonicalMembers(await deps.canonicalDb(), {
       includeOffline: boolParam(req.query.includeOffline) ?? false,
       project: req.query.project,
       subagentsByRuntimeId: await loadSubagentsByRuntimeId(deps),
-    }) : await listMembers(await deps.db(), {
+      nowStore: deps.nowStore,
+    })
+    : await listMembers(await deps.db(), {
       includeOffline: boolParam(req.query.includeOffline) ?? false,
       project: req.query.project,
-    }),
+    });
+  const dp = req.caller?.devicePrincipal;
+  if (!dp) return ok(rows);
+  return ok(
+    rows.filter((row) => Boolean(row.agentId) && isDeviceResourceAllowed(dp, "agent", row.agentId!)),
   );
+};
 
 /**
  * The name a read runs as. `?me=` may only name the authenticated caller, except for a local
@@ -328,7 +470,7 @@ export function readerName(req: Parameters<Handler>[0]["req"]): string | undefin
   if (!me || me === caller?.name) return caller?.name ?? me;
   const localHumanOperator = !!caller
     && (caller.kind ?? Kind.Human) === Kind.Human
-    && (caller.locality ?? Locality.Local) === Locality.Local
+    && ((caller.locality ?? Locality.Local) === Locality.Local || isOwnerPasskeyCaller(caller))
     && caller.tier === Tier.Admin
     && caller.agentId === undefined;
   if (!localHumanOperator) {
@@ -337,11 +479,29 @@ export function readerName(req: Parameters<Handler>[0]["req"]): string | undefin
   return me;
 }
 
+async function resolveCallerDurableIdentityId(
+  db: Client,
+  caller: GatewayCallerIdentity | undefined,
+): Promise<string | undefined> {
+  if (!caller) return undefined;
+  if (caller.agentId) return caller.agentId;
+  const isHumanOwner =
+    caller.kind === Kind.Human
+    && (caller.locality === Locality.Local || isOwnerPasskeyCaller(caller))
+    && !caller.devicePrincipal
+    && !caller.clientKey;
+  return isHumanOwner ? (await canonicalOwnerIdentity(db))?.agentId : undefined;
+}
+
 export const getSearch: Handler = async ({ deps, req }) => {
   const query = req.query.q ?? req.query.query ?? "";
   const caller = readerName(req);
-  return ok(
-    deps.canonicalDb ? await canonicalSearch(await deps.canonicalDb(), {
+  if (deps.canonicalDb) {
+    const db = await deps.canonicalDb();
+    const callerAgentId = !req.query.me?.trim() || req.query.me.trim() === req.caller?.name
+      ? await resolveCallerDurableIdentityId(db, req.caller)
+      : undefined;
+    return ok(await canonicalSearch(db, {
       query,
       mode: req.query.mode ?? (req.query.semantic ? "semantic" : req.query.hybrid ? "hybrid" : "fts"),
       thread: req.query.thread,
@@ -349,25 +509,33 @@ export const getSearch: Handler = async ({ deps, req }) => {
       with: req.query.with,
       since: intParam(req.query.since),
       caller,
+      ...(callerAgentId ? { callerAgentId } : {}),
       limit: intParam(req.query.limit) ?? 50,
-    }) : await searchMessages(await deps.db(), {
-      query,
-      mode: req.query.mode ?? (req.query.semantic ? "semantic" : req.query.hybrid ? "hybrid" : "fts"),
-      thread: req.query.thread,
-      topic: req.query.topic,
-      with: req.query.with,
-      since: intParam(req.query.since),
-      project: req.query.project ?? req.caller?.project,
-      caller,
-      limit: intParam(req.query.limit),
-    }),
-  );
+    }));
+  }
+  return ok(await searchMessages(await deps.db(), {
+    query,
+    mode: req.query.mode ?? (req.query.semantic ? "semantic" : req.query.hybrid ? "hybrid" : "fts"),
+    thread: req.query.thread,
+    topic: req.query.topic,
+    with: req.query.with,
+    since: intParam(req.query.since),
+    project: req.query.project ?? req.caller?.project,
+    caller,
+    limit: intParam(req.query.limit),
+  }));
 };
 
 export const getHistory: Handler = async ({ deps, req }) => {
   if (!deps.canonicalDb) return fail(503, "Gateway canonical history is unavailable");
-  return ok(await canonicalHistory(await deps.canonicalDb(), {
-    caller: readerName(req),
+  const db = await deps.canonicalDb();
+  const caller = readerName(req);
+  const callerAgentId = !req.query.me?.trim() || req.query.me.trim() === req.caller?.name
+    ? await resolveCallerDurableIdentityId(db, req.caller)
+    : undefined;
+  return ok(await canonicalHistory(db, {
+    caller,
+    ...(callerAgentId ? { callerAgentId } : {}),
     thread: req.query.thread,
     with: req.query.with,
     topic: req.query.topic,
@@ -384,8 +552,8 @@ export const getTopics: Handler = async ({ deps }) =>
     ? await canonicalTopics(await deps.canonicalDb())
     : await listTopics(await deps.db()));
 
-export const getNotifications: Handler = async ({ deps, req }) =>
-  ok(deps.canonicalDb
+export const getNotifications: Handler = async ({ deps, req }) => {
+  const rows = deps.canonicalDb
     ? await canonicalNotifications(await deps.canonicalDb(), {
       limit: intParam(req.query.limit) ?? 100,
       before: intParam(req.query.before),
@@ -393,7 +561,28 @@ export const getNotifications: Handler = async ({ deps, req }) =>
     : await listNotifications(await deps.db(), {
       limit: intParam(req.query.limit),
       before: intParam(req.query.before),
-    }));
+    });
+  const dp = req.caller?.devicePrincipal;
+  if (!dp) return ok(rows);
+  const client = await resolveRawSqlClient(deps);
+  if (!client || (dp.resources.agentIds.length === 0 && dp.resources.threadIds.length === 0)) {
+    return ok([]);
+  }
+  const allowedNames = new Set<string>();
+  for (const agentId of dp.resources.agentIds) {
+    if (!isDeviceResourceAllowed(dp, "agent", agentId)) continue;
+    const res = await client.execute({ sql: "SELECT name FROM identities WHERE agent_id = ? LIMIT 1", args: [agentId] }).catch(() => null);
+    const name = res?.rows[0]?.name;
+    if (typeof name === "string" && name.trim()) allowedNames.add(name.trim());
+  }
+  for (const threadId of dp.resources.threadIds) {
+    if (!isDeviceResourceAllowed(dp, "thread", threadId)) continue;
+    const res = await client.execute({ sql: "SELECT name FROM threads WHERE thread_id = ? LIMIT 1", args: [threadId] }).catch(() => null);
+    const name = res?.rows[0]?.name;
+    if (typeof name === "string" && name.trim()) allowedNames.add(name.trim());
+  }
+  return ok(rows.filter((row) => row.routedTo.some((target) => allowedNames.has(target))));
+};
 
 export const getRoutingRules: Handler = async ({ deps }) =>
   ok(deps.canonicalDb
@@ -410,6 +599,11 @@ export const getWhoami: Handler = async ({ req }) => {
   if (!caller) return fail(401, "not logged in", "unauthorized");
   const kind = caller.kind ?? Kind.Human;
   const locality = caller.locality ?? Locality.Local;
+  const role = isOwnerPasskeyCaller(caller)
+    ? "owner"
+    : caller.devicePrincipal
+      ? "device"
+      : undefined;
   return ok({
     name: caller.name,
     ...(caller.agentId ? { agentId: caller.agentId } : {}),
@@ -418,10 +612,28 @@ export const getWhoami: Handler = async ({ req }) => {
     locality,
     entityKind: dottedEntityKind(locality, kind),
     ...(caller.access ? { access: caller.access } : {}),
+    ...(role ? { role } : {}),
+    ...(caller.ownerSession?.ownerName ? { ownerName: caller.ownerSession.ownerName } : {}),
     ...(caller.principalId ? { principalId: caller.principalId } : {}),
+    ...(caller.devicePrincipal
+      ? {
+          devicePrincipal: {
+            deviceId: caller.devicePrincipal.deviceId,
+            sessionId: caller.devicePrincipal.sessionId,
+            keyEpoch: caller.devicePrincipal.keyEpoch,
+            policyRevision: caller.devicePrincipal.policyRevision,
+            grantRevision: caller.devicePrincipal.grantRevision,
+            scopes: [...caller.devicePrincipal.scopes],
+            resources: caller.devicePrincipal.resources,
+            operateExpiresAt: caller.devicePrincipal.operateExpiresAt,
+          },
+        }
+      : {}),
     tier: caller.tier ?? Tier.Agent,
     project: caller.project,
     presence: "online",
+    // Exact authenticated grants; absent legacy grants are []. Never inferred from tier.
+    scopes: [...(caller.scopes ?? [])],
   });
 };
 
@@ -597,18 +809,27 @@ async function lookupReplyParentById(
   return mapReplyParentRow(res.rows[0] as Record<string, unknown> | undefined);
 }
 
-function isDmParticipant(parent: ReplyParentRow, caller: GatewayCallerIdentity): {
+function isDmParticipant(
+  parent: ReplyParentRow,
+  caller: GatewayCallerIdentity,
+  durableCallerAgentId?: string,
+): {
   allowed: boolean;
   matchesRecipient: boolean;
 } {
-  const callerAgentId = caller.agentId?.trim() || undefined;
+  const directAgentId = caller.agentId?.trim() || undefined;
+  const resolvedDurableId = !directAgentId ? durableCallerAgentId?.trim() || undefined : undefined;
   const callerName = caller.name.trim();
-  const matchesRecipient = callerAgentId
-    ? parent.toAgentId === callerAgentId
-    : !parent.toAgentId && parent.toName === callerName;
-  const matchesSender = callerAgentId
-    ? parent.fromAgentId === callerAgentId
-    : !parent.fromAgentId && parent.fromName === callerName;
+  const matchesRecipient = directAgentId
+    ? parent.toAgentId === directAgentId
+    : resolvedDurableId
+      ? parent.toAgentId === resolvedDurableId || (!parent.toAgentId && parent.toName === callerName)
+      : !parent.toAgentId && parent.toName === callerName;
+  const matchesSender = directAgentId
+    ? parent.fromAgentId === directAgentId
+    : resolvedDurableId
+      ? parent.fromAgentId === resolvedDurableId || (!parent.fromAgentId && parent.fromName === callerName)
+      : !parent.fromAgentId && parent.fromName === callerName;
   if (isLocalOperatorCaller(caller)) {
     return { allowed: true, matchesRecipient: matchesRecipient || !matchesSender };
   }
@@ -633,12 +854,15 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
     ? { ...body, idempotencyKey }
     : body;
   const peerBus = deps.peerBus?.() ?? gatewayPeerBusBridge();
-  const { expectedThreadId: rawExpectedThreadId, ...requestBodyBase } = requestBody;
+  const { expectedThreadId: rawExpectedThreadId, clientMessageId, ...requestBodyBase } = requestBody;
   let effectiveRequestBody: SendRequest = requestBodyBase as SendRequest;
   let mirrorThreadName: string | undefined =
     effectiveRequestBody.to.verb === "post" ? effectiveRequestBody.to.thread : undefined;
   let pinnedThreadId: string | undefined;
   let replyPeerWitness: PeerDmRouteWitness | undefined;
+  if (clientMessageId !== undefined && effectiveRequestBody.to.verb !== "post") {
+    return fail(400, "clientMessageId is only valid for thread posts", "bad_request");
+  }
   if (rawExpectedThreadId !== undefined) {
     if (effectiveRequestBody.to.verb !== "post") {
       return fail(400, "expectedThreadId is only valid for thread posts", "bad_request");
@@ -682,12 +906,11 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
         }
         if (resolved.kind === "dm") {
           if (resolved.messageId && deps.canonicalDb) {
-            const parent = await lookupReplyParentById(
-              await deps.canonicalDb(),
-              resolved.messageId,
-            );
+            const db = await deps.canonicalDb();
+            const parent = await lookupReplyParentById(db, resolved.messageId);
             if (parent && parent.kind === "dm") {
-              const participant = isDmParticipant(parent, rest.req.caller);
+              const durableCallerId = await resolveCallerDurableIdentityId(db, rest.req.caller);
+              const participant = isDmParticipant(parent, rest.req.caller, durableCallerId);
               replyPeerWitness = replyPeerWitnessForParent(parent, participant.matchesRecipient);
             }
           }
@@ -728,7 +951,8 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
         return fail(404, `reply parent message not found: ${explicitMessageId}`, "not_found");
       }
       if (parent.kind === "dm") {
-        const participant = isDmParticipant(parent, rest.req.caller);
+        const durableCallerId = await resolveCallerDurableIdentityId(db, rest.req.caller);
+        const participant = isDmParticipant(parent, rest.req.caller, durableCallerId);
         if (!participant.allowed) {
           return fail(403, "cannot reply to a private DM you are not a participant of", "forbidden");
         }
@@ -836,6 +1060,7 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
           ...effectiveRequestBody,
           ...(resolvedExpectedThreadId ? { expectedThreadId: resolvedExpectedThreadId } : {}),
           metadata: {
+            ...(clientMessageId === undefined ? {} : { clientMessageId }),
             peerTargets: sharedThreadTarget
               ? {
                   originThreadId: sharedThreadTarget.localThreadId,
@@ -848,6 +1073,34 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
           },
         } as SendRequest)
       : effectiveRequestBody;
+  if (rest.req.caller.devicePrincipal) {
+    const dp = rest.req.caller.devicePrincipal;
+    if (!isDeviceResourceAllowed(dp, "project", rest.req.caller.project)) {
+      return fail(403, "project resource is not granted to owner device", "resource_not_granted");
+    }
+    if (effectiveRequestBody.to.verb === "dm") {
+      const explicitAgentId =
+        typeof effectiveRequestBody.to.agentId === "string" && effectiveRequestBody.to.agentId.trim()
+          ? effectiveRequestBody.to.agentId.trim()
+          : undefined;
+      const targetName =
+        typeof effectiveRequestBody.to.name === "string" && effectiveRequestBody.to.name.trim()
+          ? effectiveRequestBody.to.name.trim()
+          : undefined;
+      const agentId = explicitAgentId ?? (targetName ? await resolveDeviceAgentId(deps, targetName) : undefined);
+      if (!agentId || !isDeviceResourceAllowed(dp, "agent", agentId)) {
+        return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
+      }
+    } else if (effectiveRequestBody.to.verb === "post") {
+      const threadId = pinnedThreadId ?? (await resolveDeviceThreadId(deps, effectiveRequestBody.to.thread));
+      if (!threadId || !isDeviceResourceAllowed(dp, "thread", threadId)) {
+        return fail(403, "thread resource is not granted to owner device", "resource_not_granted");
+      }
+    } else {
+      return fail(403, "owner devices may only send DMs or thread posts", "device_command_not_allowed");
+    }
+  }
+
   // `to` is the SendTarget union; the parsed shape is the contract SendRequest.
   const ack = deps.messagePost
     ? await deps.messagePost.send(
@@ -896,12 +1149,40 @@ function messagePostIdempotencyKey(req: { headers: Record<string, string | undef
 }
 
 export const getMessage: Handler = async ({ deps, params, req }) => {
+  if (req.caller?.devicePrincipal) {
+    const dp = req.caller.devicePrincipal;
+    const client = await resolveRawSqlClient(deps);
+    if (!client) {
+      return fail(403, "message resource is not granted to owner device", "resource_not_granted");
+    }
+    const rowRes = await client.execute({
+      sql: "SELECT kind, thread_id, to_agent_id, from_agent_id FROM bus_messages WHERE message_id = ? LIMIT 1",
+      args: [params.id!],
+    }).catch(() => null);
+    const msgRow = rowRes?.rows[0];
+    if (!msgRow) {
+      return fail(404, `message not found: ${params.id}`);
+    }
+    const threadId = typeof msgRow.thread_id === "string" ? msgRow.thread_id : undefined;
+    const toAgentId = typeof msgRow.to_agent_id === "string" ? msgRow.to_agent_id : undefined;
+    const fromAgentId = typeof msgRow.from_agent_id === "string" ? msgRow.from_agent_id : undefined;
+    const allowed =
+      (threadId && isDeviceResourceAllowed(dp, "thread", threadId)) ||
+      (toAgentId && isDeviceResourceAllowed(dp, "agent", toAgentId)) ||
+      (fromAgentId && isDeviceResourceAllowed(dp, "agent", fromAgentId));
+    if (!allowed) {
+      return fail(403, "message resource is not granted to owner device", "resource_not_granted");
+    }
+  }
   const message = deps.canonicalDb
-    ? await canonicalMessageById(
-      await deps.canonicalDb(),
-      params.id!,
-      readerName(req),
-    )
+    ? await (async () => {
+      const db = await deps.canonicalDb!();
+      const caller = readerName(req);
+      const callerAgentId = !req.query.me?.trim() || req.query.me.trim() === req.caller?.name
+        ? await resolveCallerDurableIdentityId(db, req.caller)
+        : undefined;
+      return canonicalMessageById(db, params.id!, caller, callerAgentId);
+    })()
     : await messageById(await deps.db(), params.id!, req.caller?.project);
   if (!message) return fail(404, `message not found: ${params.id}`);
   await markHumanReadMessages(deps, req, [message.id]);
@@ -1140,7 +1421,8 @@ async function protectedAgentMetadataFailure(
   metadata: Record<string, unknown>,
   replace: boolean,
 ): Promise<ApiResponse | undefined> {
-  const operator = isLocalOperator(ctx.req.caller);
+  // T-1296: a privileged agent has operator authority over the operator-only role key.
+  const operator = isLocalOperator(ctx.req.caller) || isPrivilegedAgent(ctx.req.caller);
   const protectedKeys = operator ? [AGENT_ACL_AUDIT_METADATA_KEY] : [MCP_ROLE_METADATA_KEY, AGENT_ACL_AUDIT_METADATA_KEY];
   const named = protectedKeys.filter((key) => Object.prototype.hasOwnProperty.call(metadata, key));
   if (!replace && named.length === 0) return undefined;
@@ -1308,9 +1590,18 @@ export const patchAgentMetadata: Handler = async (ctx) =>
 // --- agents (admin spawn/remove; presentation labels use opaque metadata) ---
 
 export const getAgent: Handler = async ({ deps, params, req }) => {
+  const dp = req.caller?.devicePrincipal;
+  if (dp) {
+    const agentId = await resolveDeviceAgentId(deps, params.id!);
+    if (!agentId || !isDeviceResourceAllowed(dp, "agent", agentId)) {
+      return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
+    }
+  }
+  await waitIfBootstrapping(deps);
   const row = deps.canonicalDb ? await canonicalAgentShow(await deps.canonicalDb(), params.id!, {
     includeStopped: boolParam(req.query.includeStopped) ?? true,
     subagentsByRuntimeId: await loadSubagentsByRuntimeId(deps),
+    nowStore: deps.nowStore,
   }) : await agentShow(await deps.db(), params.id!, {
     includeStopped: boolParam(req.query.includeStopped) ?? true,
   });
@@ -1318,9 +1609,18 @@ export const getAgent: Handler = async ({ deps, params, req }) => {
 };
 
 export const getAgentRuntimes: Handler = async ({ deps, params, req }) => {
+  const dp = req.caller?.devicePrincipal;
+  if (dp) {
+    const agentId = await resolveDeviceAgentId(deps, params.id!);
+    if (!agentId || !isDeviceResourceAllowed(dp, "agent", agentId)) {
+      return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
+    }
+  }
+  await waitIfBootstrapping(deps);
   const row = deps.canonicalDb ? await canonicalAgentRuntimesFor(await deps.canonicalDb(), params.id!, {
     includeStopped: boolParam(req.query.includeStopped) ?? false,
     subagentsByRuntimeId: await loadSubagentsByRuntimeId(deps),
+    nowStore: deps.nowStore,
   }) : await agentRuntimesFor(await deps.db(), {
     id: params.id!,
     includeStopped: boolParam(req.query.includeStopped) ?? false,
@@ -1329,6 +1629,8 @@ export const getAgentRuntimes: Handler = async ({ deps, params, req }) => {
 };
 
 export const getRuntimes: Handler = async ({ deps, req }) => {
+  await waitIfBootstrapping(deps);
+  const dp = req.caller?.devicePrincipal;
   const id = req.query.agentId ?? req.query.agent ?? req.query.name;
   // No target query = the fleet view: every runtime across all agents.
   if (!id) {
@@ -1336,15 +1638,28 @@ export const getRuntimes: Handler = async ({ deps, req }) => {
       project: req.query.project,
       includeStopped: boolParam(req.query.includeStopped) ?? false,
       subagentsByRuntimeId: await loadSubagentsByRuntimeId(deps),
+      nowStore: deps.nowStore,
     }) : await listRuntimes(await deps.db(), {
       project: req.query.project,
       includeStopped: boolParam(req.query.includeStopped) ?? false,
     });
+    if (dp) {
+      return ok({
+        runtimes: runtimes.filter((r) => Boolean(r.agentId) && isDeviceResourceAllowed(dp, "agent", r.agentId)),
+      });
+    }
     return ok({ runtimes });
+  }
+  if (dp) {
+    const agentId = await resolveDeviceAgentId(deps, id);
+    if (!agentId || !isDeviceResourceAllowed(dp, "agent", agentId)) {
+      return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
+    }
   }
   const row = deps.canonicalDb ? await canonicalAgentRuntimesFor(await deps.canonicalDb(), id, {
     includeStopped: boolParam(req.query.includeStopped) ?? false,
     subagentsByRuntimeId: await loadSubagentsByRuntimeId(deps),
+    nowStore: deps.nowStore,
   }) : await agentRuntimesFor(await deps.db(), {
     id,
     includeStopped: boolParam(req.query.includeStopped) ?? false,
@@ -1354,6 +1669,9 @@ export const getRuntimes: Handler = async ({ deps, req }) => {
 
 export const postAgent: Handler = async ({ deps, ...rest }) => {
   const body = parseBody({ deps, ...rest }, spawnSchema);
+  if (body.launchConfig !== undefined && rest.req.caller?.devicePrincipal) {
+    return fail(403, "launchConfig is restricted to owner operator launches");
+  }
   return ok(
     await requireCommands(deps).submit(
       COMMAND_KINDS.adminSpawn,
@@ -1368,6 +1686,379 @@ function agentCommandTarget(id: string): { name: string; agentId?: string } {
   return id.startsWith("a_") ? { name: id, agentId: id } : { name: id };
 }
 
+// --- operator runtime lifecycle (POST/GET /agents/:id/lifecycle) ---
+
+const LIFECYCLE_KIND_BY_ACTION = {
+  stop: COMMAND_KINDS.harnessStop,
+  restart: COMMAND_KINDS.harnessRestart,
+  resume: COMMAND_KINDS.harnessRevive,
+  recover: COMMAND_KINDS.harnessRecover,
+} as const;
+type LifecycleAction = keyof typeof LIFECYCLE_KIND_BY_ACTION;
+const LIFECYCLE_ACTION_BY_KIND: Record<string, LifecycleAction> = Object.fromEntries(
+  Object.entries(LIFECYCLE_KIND_BY_ACTION).map(([action, kind]) => [kind, action as LifecycleAction]),
+);
+/** Daemon error reasons forwarded as typed lifecycle reasons; anything else is omitted. */
+const LIFECYCLE_REASONS = new Set([
+  "busy", "draft_present", "subagents", "approval_pending", "not_running", "wait_timed_out",
+]);
+
+/** True when `sessionId` is a (live or retained) runtime of exactly `agentId`. */
+async function lifecycleTargetOwned(deps: ApiDeps, agentId: string, sessionId: string): Promise<boolean> {
+  const row = deps.canonicalDb
+    ? await canonicalAgentRuntimesFor(await deps.canonicalDb(), agentId, { includeStopped: true })
+    : await agentRuntimesFor(await deps.db(), { id: agentId, includeStopped: true });
+  // A projected remote agent is never a local lifecycle target (T-1084 forwards those).
+  return row?.agentId === agentId && row.runtimes.some((r) => !r.remote && r.runtimeId === sessionId);
+}
+
+function lifecycleIdempotencyKey(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  if (!lifecycleExactIdSchema.safeParse(raw).success) {
+    throw new GatewayError(400, "Idempotency-Key must be nonempty, at most 256 characters and contain no controls");
+  }
+  return raw;
+}
+
+export const postAgentLifecycle: Handler = async (ctx) => {
+  assertLifecycleOperator(ctx.req.caller);
+  const agentId = ctx.params.id!;
+  const idempotencyKey = lifecycleIdempotencyKey(ctx.req.headers["idempotency-key"]);
+  const body = parseBody(ctx, agentLifecycleSchema);
+  if (!(await lifecycleTargetOwned(ctx.deps, agentId, body.sessionId))) {
+    return fail(404, `session ${body.sessionId} is not a runtime of agent ${agentId}`, "not_found");
+  }
+  const commands = requireCommands(ctx.deps);
+  if (!commands.enqueue) return fail(503, "durable lifecycle command ingress unavailable");
+  const request: StopRequest | RestartRequest | ReviveRequest | RecoverRequest = body.action === "recover"
+    ? { sessionId: body.sessionId, expectedRevision: body.expectedRevision }
+    : { sessionId: body.sessionId };
+  const receipt = await commands.enqueue(
+    LIFECYCLE_KIND_BY_ACTION[body.action],
+    request,
+    ctx.req.caller,
+    idempotencyKey === undefined ? {} : { idempotencyKey },
+  );
+  watchLifecycleSettlement(ctx.deps, ctx.req.caller, receipt.commandId, agentId, body.sessionId, body.action);
+  return ok({ ...receipt, sessionId: body.sessionId }, 202);
+};
+
+/** Push action names for the operator lifecycle actions (resume has no push action of its own). */
+const LIFECYCLE_PUSH_ACTION = { stop: "stop", restart: "restart", resume: "start", recover: "start" } as const;
+const LIFECYCLE_SETTLE_WATCH_MS = 10 * 60_000;
+const LIFECYCLE_SETTLE_MAX_INTERVAL_MS = 2_000;
+const watchedLifecycleCommands = new Set<string>();
+
+/**
+ * Lens reads a lifecycle command's status once after submit, then re-reads only when an
+ * `agent.lifecycle` frame is pushed (T-1161, no polling). A command can settle with no runtime
+ * presence change (Resume of an already-live runtime), so the route pushes one frame for its own
+ * command when it settles, read through the same `local.lifecycle.status` query as GET status.
+ */
+function watchLifecycleSettlement(
+  deps: ApiDeps,
+  caller: GatewayCallerIdentity | undefined,
+  commandId: string,
+  agentId: string,
+  sessionId: string,
+  action: LifecycleAction,
+): void {
+  // T-1234 (2c): the watch reads as the operator who submitted the command, never as a stand-in.
+  if (!deps.daemonQuery || !caller || watchedLifecycleCommands.has(commandId)) return;
+  watchedLifecycleCommands.add(commandId);
+  const deadline = Date.now() + LIFECYCLE_SETTLE_WATCH_MS;
+  let delay = 100;
+  const schedule = () => {
+    const timer = setTimeout(() => { void tick(); }, delay);
+    (timer as { unref?: () => void }).unref?.();
+  };
+  const tick = async () => {
+    let command: LifecycleCommandRow | null | undefined;
+    try {
+      command = (await deps.daemonQuery!<{ command: LifecycleCommandRow | null }>(
+        "local.lifecycle.status",
+        { commandId },
+        caller,
+      ))?.command;
+    } catch {
+      command = undefined; // transient daemon/IPC failure: retry until the deadline
+    }
+    if (command === null || (command && command.sessionId !== sessionId)) {
+      watchedLifecycleCommands.delete(commandId);
+      return;
+    }
+    const status = command ? String(command.status ?? "") : "";
+    const settled = status === "done" || status === "error" || status.startsWith("cancel");
+    if (settled) {
+      watchedLifecycleCommands.delete(commandId);
+      gatewayPushEvents.emitAgentLifecycle({
+        commandId,
+        agentId,
+        sessionId,
+        action: LIFECYCLE_PUSH_ACTION[action],
+        phase: status === "error" ? "failed" : action === "stop" ? "stopped" : "completed",
+        detail: status,
+      });
+      return;
+    }
+    if (Date.now() >= deadline) {
+      watchedLifecycleCommands.delete(commandId);
+      return;
+    }
+    delay = Math.min(delay * 2, LIFECYCLE_SETTLE_MAX_INTERVAL_MS);
+    schedule();
+  };
+  schedule();
+}
+
+/** Row shape returned by the daemon `local.lifecycle.status` query (T-795). */
+type LifecycleCommandRow = {
+  commandId: string;
+  kind: string;
+  status: string;
+  sessionId: unknown;
+  error: unknown;
+  revision: number;
+};
+
+function lifecyclePhase(action: LifecycleAction, status: string): string {
+  switch (status) {
+    case "pending": return "queued";
+    case "claimed": return action === "resume" || action === "recover" ? "resuming" : "stopping";
+    case "done": return action === "stop" ? "stopped" : "resumed";
+    case "error": return "failed";
+    default: return status.startsWith("cancel") ? "cancelled" : "unknown";
+  }
+}
+
+// ── System identities (T-898): operator-only thin proxies to the daemon `local.system.*` queries ──
+
+// Mirrors the daemon's canonical-name rule (system_identities.rs storage_name/validate_name):
+// a name of up to 128 characters, or an absolute path of up to 4096 bytes (a default script
+// name), with no surrounding whitespace and no control characters.
+const SYSTEM_IDENTITY_NAME_MAX_CHARS = 128;
+const SYSTEM_IDENTITY_PATH_MAX_BYTES = 4096;
+
+function parseSystemIdentityName(raw: string | undefined): string {
+  const name = raw ?? "";
+  // eslint-disable-next-line no-control-regex
+  if (name.trim() === "" || name.trim() !== name || /[\u0000-\u001f\u007f-\u009f]/.test(name)) {
+    throw new GatewayError(400, "system identity name must be non-empty, have no surrounding whitespace and contain no control characters");
+  }
+  const absolutePath = name.startsWith("/") && Buffer.byteLength(name, "utf8") <= SYSTEM_IDENTITY_PATH_MAX_BYTES;
+  if ([...name].length > SYSTEM_IDENTITY_NAME_MAX_CHARS && !absolutePath) {
+    throw new GatewayError(400, `system identity name exceeds ${SYSTEM_IDENTITY_NAME_MAX_CHARS} characters`);
+  }
+  return name;
+}
+
+function assertSystemIdentityOperator(
+  caller: GatewayCallerIdentity | undefined,
+  allowPrivilegedAgent = false,
+): asserts caller is GatewayCallerIdentity {
+  assertLifecycleOperator(caller);
+  // T-1296: a privileged agent may list, show, revoke and restore system identities (the daemon
+  // checks it from its registered session). `ensure` mints a credential and stays operator-only.
+  if (allowPrivilegedAgent && isPrivilegedAgent(caller)) return;
+  // The daemon requires its own local-operator proof, so an admin that is not the verified
+  // local operator can never reach these routes.
+  if (!isLocalOperatorCaller(caller)) {
+    throw new GatewayError(403, "system identities require the local operator");
+  }
+}
+
+async function systemIdentityQuery(
+  { deps, req }: Pick<HandlerCtx, "deps" | "req">,
+  method: string,
+  params: Record<string, unknown>,
+  name?: string,
+) {
+  assertSystemIdentityOperator(req.caller, true);
+  if (name !== undefined) parseSystemIdentityName(name);
+  if (!deps.daemonQuery) throw new GatewayError(503, "daemon IPC query is unavailable");
+  try {
+    return ok(await deps.daemonQuery(method, params, req.caller));
+  } catch (err) {
+    const mapped = mapDaemonQueryError(err);
+    // The daemon's NOT_FOUND (-32003) is a missing identity name: surface it as 404, not 502.
+    throw mapped.code === -32003 ? new GatewayError(404, mapped.message) : mapped;
+  }
+}
+
+export const listSystemIdentities: Handler = (ctx) =>
+  systemIdentityQuery(ctx, "local.system.list", {});
+
+export const getSystemIdentity: Handler = (ctx) =>
+  systemIdentityQuery(ctx, "local.system.show", { name: ctx.params.name ?? "" }, ctx.params.name);
+
+export const revokeSystemIdentity: Handler = async (ctx) => {
+  // The daemon revokes its own credentials; the Gateway revokes the script credentials it issued.
+  // Check the credentials store first so a revoke never half-applies.
+  assertSystemIdentityOperator(ctx.req.caller, true);
+  const credentialDb = requireCredentialDb(ctx.deps);
+  const res = await systemIdentityQuery(
+    ctx, "local.system.revoke", { name: ctx.params.name ?? "" }, ctx.params.name,
+  );
+  const agentId = (res.body as { agentId?: unknown } | undefined)?.agentId;
+  if (typeof agentId !== "string" || !agentId) {
+    throw new GatewayError(502, "daemon revoke returned no agentId");
+  }
+  await revokeScriptCredentials(await credentialDb(), agentId, nowMs(ctx.deps));
+  return res;
+};
+
+/**
+ * Create or refresh a system identity and hand its script one Gateway `script` credential. The
+ * daemon runtime credential that `local.system.ensure` returns is spent here to register the
+ * identity's daemon session and is never returned.
+ */
+export const ensureSystemIdentity: Handler = async (ctx) => {
+  const { deps, req } = ctx;
+  assertSystemIdentityOperator(req.caller);
+  const name = parseSystemIdentityName(ctx.params.name);
+  const body = parseBody(ctx, systemIdentityEnsureSchema);
+  const credentialDb = requireCredentialDb(deps);
+  if (!deps.daemonQuery) throw new GatewayError(503, "daemon IPC query is unavailable");
+  let ensured: { agentId?: unknown; name?: unknown; credential?: unknown };
+  try {
+    ensured = await deps.daemonQuery("local.system.ensure", { name, fingerprint: body.fingerprint }, req.caller);
+  } catch (err) {
+    const mapped = mapDaemonQueryError(err);
+    throw mapped.code === -32003 ? new GatewayError(404, mapped.message) : mapped;
+  }
+  const agentId = typeof ensured?.agentId === "string" ? ensured.agentId : "";
+  const displayName = typeof ensured?.name === "string" ? ensured.name : name;
+  if (!agentId) throw new GatewayError(502, "daemon ensure returned no agentId");
+  const db = await credentialDb();
+  const now = nowMs(deps);
+  let binding: { sessionId: string; clientKey: string } | null;
+  if (typeof ensured.credential === "string" && ensured.credential) {
+    // Re-register the identity's existing daemon session when there is one (the daemon resumes it
+    // by client key); a new key would collide with that still-registered session's name.
+    const previous = await latestScriptBinding(db, agentId, now, { includeRevoked: true });
+    const clientKey = previous?.clientKey ?? `ck_${randomBytes(24).toString("base64url")}`;
+    const registered = await requireCommands(deps).submit(
+      COMMAND_KINDS.identityRegister,
+      {
+        agentId,
+        name: displayName,
+        harness: "other",
+        harnessSessionId: `hs_${clientKey}`,
+        project: req.caller.project,
+        clientKey,
+        runtimeCredential: ensured.credential,
+        tier: Tier.System,
+        // The daemon grants tier system only to an app registration that proves the identity's
+        // runtime credential (nexus-identity register); kind agent is refused.
+        kind: Kind.App,
+      },
+      req.caller,
+    ) as { sessionId?: unknown };
+    if (typeof registered?.sessionId !== "string" || !registered.sessionId) {
+      throw new GatewayError(502, "daemon registration returned no sessionId");
+    }
+    binding = { sessionId: registered.sessionId, clientKey };
+  } else {
+    binding = await latestScriptBinding(db, agentId, now);
+  }
+  if (!binding) {
+    throw new GatewayError(
+      409,
+      "system identity already has a daemon credential the Gateway did not issue; revoke and restore it, then ensure again",
+    );
+  }
+  const issued = await issueScriptCredential(
+    db,
+    { agentId, name: displayName, project: req.caller.project, ...binding },
+    { now },
+  );
+  return ok({ agentId, name: displayName, token: issued.token }, 201);
+};
+
+function requireCredentialDb(deps: ApiDeps): NonNullable<ApiDeps["credentialDb"]> {
+  if (!deps.credentialDb) throw new GatewayError(503, "the Gateway credential store is unavailable");
+  return deps.credentialDb;
+}
+
+function nowMs(deps: ApiDeps): number {
+  return (deps.now ?? Date.now)();
+}
+
+export const restoreSystemIdentity: Handler = (ctx) =>
+  systemIdentityQuery(ctx, "local.system.restore", { name: ctx.params.name ?? "" }, ctx.params.name);
+
+export const getAgentLifecycleStatus: Handler = async ({ deps, params, req }) => {
+  assertLifecycleOperator(req.caller);
+  const query = agentLifecycleStatusQuerySchema.safeParse(req.query);
+  if (!query.success) return fail(400, "lifecycle status requires one exact sessionId query");
+  const agentId = params.id!;
+  const commandId = params.commandId!;
+  const { sessionId } = query.data;
+  // command_intents is daemon-owned. `local.store.read` is refused under split store authority
+  // (every production daemon), so read the exact lifecycle command through its dedicated query.
+  if (!deps.daemonQuery) throw new GatewayError(503, "daemon IPC query is unavailable");
+  let fetched: { command: LifecycleCommandRow | null };
+  try {
+    fetched = await deps.daemonQuery<{ command: LifecycleCommandRow | null }>(
+      "local.lifecycle.status",
+      { commandId },
+      req.caller,
+    );
+  } catch (err) {
+    throw mapDaemonQueryError(err);
+  }
+  const row = fetched?.command ?? undefined;
+  const action = row ? LIFECYCLE_ACTION_BY_KIND[String(row.kind)] : undefined;
+  if (
+    !row || !action
+    || row.sessionId !== sessionId
+    || !(await lifecycleTargetOwned(deps, agentId, sessionId))
+  ) {
+    return fail(404, `lifecycle command not found: ${commandId}`, "not_found");
+  }
+  const status = String(row.status ?? "");
+  const error = status === "error" && row.error && typeof row.error === "object"
+    ? row.error as Record<string, unknown>
+    : undefined;
+  const reason = typeof error?.reason === "string" && LIFECYCLE_REASONS.has(error.reason)
+    ? error.reason
+    : undefined;
+  return ok({
+    commandId,
+    agentId,
+    sessionId,
+    action,
+    phase: lifecyclePhase(action, status),
+    ...(reason ? { reason } : {}),
+    revision: Number(row.revision ?? 1),
+  });
+};
+
+/** One exact, node-local observation for an explicitly authenticated operator policy. */
+export const getAgentRecoverySnapshot: Handler = async ({ deps, params, req }) => {
+  assertLifecycleOperator(req.caller);
+  const query = agentLifecycleStatusQuerySchema.safeParse(req.query);
+  if (!query.success) return fail(400, "recovery snapshot requires one exact sessionId query");
+  const agentId = params.id!;
+  const { sessionId } = query.data;
+  if (!(await lifecycleTargetOwned(deps, agentId, sessionId))) {
+    return fail(404, "recovery runtime not found", "not_found");
+  }
+  if (!deps.daemonQuery) throw new GatewayError(503, "daemon IPC query is unavailable");
+  let raw: unknown;
+  try {
+    raw = await deps.daemonQuery("recoverySnapshot", { sessionId }, req.caller);
+  } catch (error) {
+    throw mapDaemonQueryError(error);
+  }
+  const parsed = recoverySnapshotSchema.safeParse(raw);
+  if (!parsed.success || parsed.data.agentId !== agentId || parsed.data.sessionId !== sessionId) {
+    return fail(502, "daemon returned invalid recovery evidence", "bad_gateway");
+  }
+  const snapshot: RecoverySnapshot = parsed.data;
+  return ok(snapshot);
+};
+
 export const deleteAgent: Handler = async ({ deps, params, req }) => {
   const id = params.id!;
   const target = agentCommandTarget(id);
@@ -1376,6 +2067,11 @@ export const deleteAgent: Handler = async ({ deps, params, req }) => {
   //   ?evict=1  → leave every thread (session + process kept)
   //   default / ?kill=1 → kill the process (kill=1) or detach (kill=0); record kept, resumable
   const commands = requireCommands(deps);
+  // T-1296 exclusion: agent delete and remove are reserved to the human operator. An agent
+  // caller (a privileged admin-tier agent included) may evict but never delete or remove.
+  if (!boolParam(req.query.evict) && (req.caller?.kind === Kind.Agent || isPrivilegedAgent(req.caller))) {
+    throw new GatewayError(403, "agent delete and remove are reserved to the human operator");
+  }
   if (boolParam(req.query.delete)) {
     let result: unknown;
     try {
@@ -1632,14 +2328,28 @@ export const patchThread: Handler = async ({ deps, params, ...rest }) => {
   );
 };
 
-export const getThreadMembers: Handler = async ({ deps, params }) => {
+export const getThreadMembers: Handler = async ({ deps, params, req }) => {
+  const dp = req.caller?.devicePrincipal;
+  if (dp) {
+    const threadId = await resolveDeviceThreadId(deps, params.name!);
+    if (!threadId || !isDeviceResourceAllowed(dp, "thread", threadId)) {
+      return fail(403, "thread resource is not granted to owner device", "resource_not_granted");
+    }
+  }
   const row = deps.canonicalDb
     ? await canonicalThreadMembers(await deps.canonicalDb(), params.name!)
     : await threadMembersFor(await deps.db(), { thread: params.name! });
   return row ? ok(row) : fail(404, `thread not found: ${params.name!}`);
 };
 
-export const getThreadHeader: Handler = async ({ deps, params }) => {
+export const getThreadHeader: Handler = async ({ deps, params, req }) => {
+  const dp = req.caller?.devicePrincipal;
+  if (dp) {
+    const threadId = await resolveDeviceThreadId(deps, params.name!);
+    if (!threadId || !isDeviceResourceAllowed(dp, "thread", threadId)) {
+      return fail(403, "thread resource is not granted to owner device", "resource_not_granted");
+    }
+  }
   const row = deps.canonicalDb
     ? await canonicalThreadHeader(await deps.canonicalDb(), params.name!)
     : await threadHeader(await deps.db(), { thread: params.name! });
@@ -1919,6 +2629,77 @@ export const deleteTransportSecret: Handler = async ({ deps, params }) => {
   return ok(await removeTransportSecret(await deps.canonicalDb(), params.key ?? ""));
 };
 
+/** HTTP and socket subscriptions share this handler. Only the destination resolves a name. */
+export function consumerOperation(operation: string): Handler {
+  return async ({ req, deps }) => {
+    const caller = req.caller;
+    if (!caller) throw new GatewayError(401, "bus caller required");
+    if (caller.devicePrincipal || caller.access === "peer") {
+      throw new GatewayError(403, "consumer authority required");
+    }
+    if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+      throw new ValidationError("bus request requires a JSON object");
+    }
+    let body = req.body as Record<string, unknown>;
+    if (["origin", "from", "caller", "targetAgentId"].some(field => Object.hasOwn(body, field))) {
+      throw new ValidationError("transport identity is not an application field");
+    }
+    const links = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+    const localNode = links?.localNodeName ?? resolveLocalNodeName();
+    const routeField = operation === "send" && body.to != null ? "to"
+      : operation === "receive" || operation === "send" ? "channel" : undefined;
+    const address = routeField && body[routeField];
+    if (operation === "send" && body.to != null && body.channel != null) {
+      throw new ValidationError("choose one destination");
+    }
+    let remote: string | undefined;
+    if (routeField && typeof address === "string" && address.includes("@")) {
+      const target = parseQualifiedRemoteAddress(address);
+      if (!target || address !== address.trim()) throw new ValidationError("invalid qualified destination");
+      body = { ...body, [routeField]: target.name };
+      if (target.node !== localNode) remote = target.node;
+    }
+    const status =
+      operation === "receive" &&
+      (body.channel === "sys.agent.status" || body.channel === "sys.permissions");
+    if (remote && routeField === "channel" && !status && String(body.channel).startsWith("sys.")) {
+      throw new GatewayError(403, "channel is not exported");
+    }
+    let result: unknown;
+    if (remote) {
+      if (!links) throw new GatewayError(503, "peer transport unavailable");
+      try {
+        result = await links.callRpc(remote, "bus." + operation, {
+          from: caller.name, kind: caller.kind, body,
+        });
+      } catch (err) {
+        if (err instanceof PeerLinkError) throw new GatewayError(err.status, err.message);
+        throw new GatewayError(503, "peer transport unavailable");
+      }
+    } else {
+      if (!deps.daemonQuery) throw new GatewayError(503, "daemon IPC query is unavailable");
+      try {
+        result = await deps.daemonQuery("bus." + operation, body, caller);
+      } catch (error) {
+        throw mapDaemonQueryError(error);
+      }
+    }
+    if (status) {
+      const page = result as { deliveries: { key: string; expiresAt: number }[] };
+      if (!Array.isArray(page?.deliveries)) throw new GatewayError(502, "invalid status response");
+      const now = Date.now();
+      const deliveries = page.deliveries
+        .filter(row => typeof row.key === "string" && row.expiresAt > now
+          && deps.nowStore?.canObserveTopicPayloadSync(caller, "now.agent.status", {
+            agentId: row.key, remote: Boolean(remote),
+          }))
+        .map(row => ({ ...row, origin: "nexus@" + (remote ?? localNode) }));
+      return ok({ ...page, deliveries });
+    }
+    return ok(result);
+  };
+}
+
 function mapDaemonQueryError(err: unknown): GatewayError {
   if (err instanceof GatewayError) return err;
   const code =
@@ -1941,66 +2722,66 @@ function parseAgentMemoryId(raw: string | undefined): string {
   return raw;
 }
 
-export const getAdminAgentMemory: Handler = async ({ deps }) => {
+export const getAdminAgentMemory: Handler = async ({ deps, req }) => {
   if (!deps.daemonQuery) {
     throw new GatewayError(503, "daemon IPC query is unavailable");
   }
   try {
-    return ok(await deps.daemonQuery("local.settings.agentMemory.get", {}));
+    return ok(await deps.daemonQuery("local.settings.agentMemory.get", {}, req.caller));
   } catch (err) {
     throw mapDaemonQueryError(err);
   }
 };
 
-export const putAdminAgentMemory: Handler = async ({ deps, ...rest }) => {
+export const putAdminAgentMemory: Handler = async ({ deps, req, ...rest }) => {
   if (!deps.daemonQuery) {
     throw new GatewayError(503, "daemon IPC query is unavailable");
   }
-  const body = parseBody({ deps, ...rest }, agentMemorySettingsSchema);
+  const body = parseBody({ deps, req, ...rest }, agentMemorySettingsSchema);
   try {
-    return ok(await deps.daemonQuery("local.settings.agentMemory.set", body));
+    return ok(await deps.daemonQuery("local.settings.agentMemory.set", body, req.caller));
   } catch (err) {
     throw mapDaemonQueryError(err);
   }
 };
 
-export const getAdminAgentMemoryAgent: Handler = async ({ deps, params }) => {
+export const getAdminAgentMemoryAgent: Handler = async ({ deps, req, params }) => {
   if (!deps.daemonQuery) {
     throw new GatewayError(503, "daemon IPC query is unavailable");
   }
   const agentId = parseAgentMemoryId(params.agentId);
   try {
-    return ok(await deps.daemonQuery("local.settings.agentMemory.getAgent", { agentId }));
+    return ok(await deps.daemonQuery("local.settings.agentMemory.getAgent", { agentId }, req.caller));
   } catch (err) {
     throw mapDaemonQueryError(err);
   }
 };
 
-export const putAdminAgentMemoryAgent: Handler = async ({ deps, params, ...rest }) => {
+export const putAdminAgentMemoryAgent: Handler = async ({ deps, req, params, ...rest }) => {
   if (!deps.daemonQuery) {
     throw new GatewayError(503, "daemon IPC query is unavailable");
   }
   const agentId = parseAgentMemoryId(params.agentId);
-  const body = parseBody({ deps, params, ...rest }, agentMemoryAgentOverrideSchema);
+  const body = parseBody({ deps, req, params, ...rest }, agentMemoryAgentOverrideSchema);
   try {
     return ok(
       await deps.daemonQuery("local.settings.agentMemory.setAgent", {
         agentId,
         ...body,
-      }),
+      }, req.caller),
     );
   } catch (err) {
     throw mapDaemonQueryError(err);
   }
 };
 
-export const deleteAdminAgentMemoryAgent: Handler = async ({ deps, params }) => {
+export const deleteAdminAgentMemoryAgent: Handler = async ({ deps, req, params }) => {
   if (!deps.daemonQuery) {
     throw new GatewayError(503, "daemon IPC query is unavailable");
   }
   const agentId = parseAgentMemoryId(params.agentId);
   try {
-    return ok(await deps.daemonQuery("local.settings.agentMemory.deleteAgent", { agentId }));
+    return ok(await deps.daemonQuery("local.settings.agentMemory.deleteAgent", { agentId }, req.caller));
   } catch (err) {
     throw mapDaemonQueryError(err);
   }
@@ -2435,6 +3216,12 @@ export const getSessionPresence: Handler = async ({ deps, params, req }) => {
   const sessionId = params.id?.trim() ?? "";
   const agentId = req.query.agentId?.trim() || undefined;
   if (!sessionId) return fail(400, "sessionId is required", "bad_request");
+  if (req.caller?.devicePrincipal) {
+    const resolvedAgentId = agentId ?? (await resolveDeviceSessionAgentId(deps, sessionId));
+    if (!resolvedAgentId || !isDeviceResourceAllowed(req.caller.devicePrincipal, "agent", resolvedAgentId)) {
+      return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
+    }
+  }
   if (!manager) {
     return ok({ sessionId, inUse: [], lastPrompter: null });
   }
@@ -2493,10 +3280,16 @@ export const getSessionHitlStatus: Handler = async ({ deps, params, req }) => {
   if (!target?.sessionId || target.sessionId !== sessionId) {
     return fail(404, "agent session not found", "not_found");
   }
-  const grants = await canonicalAgentAccessGrantsByAgentId(db, target.owner.agentId).catch(() => []);
-  const permitted = boundAcpGrants(grants, req.caller, false);
-  if (!canObserveAgentSession(target.owner, req.caller, permitted)) {
-    return fail(403, "agent session access required", "forbidden");
+  if (req.caller.devicePrincipal) {
+    if (!isDeviceResourceAllowed(req.caller.devicePrincipal, "agent", target.owner.agentId)) {
+      return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
+    }
+  } else {
+    const grants = await canonicalAgentAccessGrantsByAgentId(db, target.owner.agentId).catch(() => []);
+    const permitted = boundAcpGrants(grants, req.caller, false);
+    if (!canObserveAgentSession(target.owner, req.caller, permitted)) {
+      return fail(403, "agent session access required", "forbidden");
+    }
   }
   const observedRuntimeId = await canonicalSessionRuntimeId(
     db,
@@ -2643,8 +3436,24 @@ export const deleteRelayMember: Handler = async ({ deps, params }) => {
 };
 
 export const getRelayStatus: Handler = async ({ deps }) => {
-  const relay = deps.peerRelay?.() ?? gatewayPeerRelay();
-  return ok(relay ? relay.getStats() : emptyPeerRelayStats(false));
+  const peerRelay = deps.peerRelay?.() ?? gatewayPeerRelay();
+  const tunnelRelay = deps.tunnelRelay?.() ?? gatewayTunnelRelay();
+  const peerStats = peerRelay ? peerRelay.getStats() : emptyPeerRelayStats(false);
+  const tunnelStats = tunnelRelay ? tunnelRelay.getStats() : emptyTunnelRelayStats(false);
+  return ok({
+    ...peerStats,
+    tunnel: tunnelStats,
+    requestsPerMinute: tunnelStats.requestsPerMinute,
+    activeTunnels: tunnelStats.activeTunnels,
+    bytesIn: tunnelStats.bytesIn,
+    bytesOut: tunnelStats.bytesOut + peerStats.totalBytesForwarded,
+    refusedCount: tunnelStats.refusedCount,
+    failedCount:
+      tunnelStats.failedCount +
+      peerStats.abnormalCloses +
+      peerStats.totalDialerTimeouts +
+      peerStats.totalSocketErrors,
+  });
 };
 
 // ── MCP hub provider registry proxy (`/mcp/providers`) ───────────────────────
@@ -2735,10 +3544,10 @@ function mcpAclOperatorFailure(caller: GatewayCallerIdentity | undefined): ApiRe
   if ((caller.locality ?? Locality.Local) !== Locality.Local) {
     return fail(403, "requires a local operator", "forbidden");
   }
-  // Same operator notion as the metadata.role guard: a local human, never an agent, even an
-  // Admin-tier agent holding admin:*, so no agent can edit the ACL to grant itself access.
-  if (!isLocalOperator(caller)) {
-    return fail(403, "requires a local human operator", "forbidden");
+  // Same operator notion as the metadata.role guard: a local human or (T-1296) a privileged agent,
+  // never another agent. A privileged agent already holds operator authority.
+  if (!isLocalOperator(caller) && !isPrivilegedAgent(caller)) {
+    return fail(403, "requires a local human operator or a privileged agent", "forbidden");
   }
   return undefined;
 }
@@ -3042,4 +3851,98 @@ export const postMcpAclPreview: Handler = async (ctx) => {
     },
     truncated,
   });
+};
+
+// ── Nexus-owned MCP Hub grants (`/mcp/grants`, T-921) ────────────────────────
+// Thin local-human-operator-only pass-through to Nexus daemon; Gateway and Lens
+// hold zero grant storage or evaluation logic.
+
+export const getMcpGrants: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  const agent = ctx.req.query.agent?.trim();
+  const provider = ctx.req.query.provider?.trim();
+  return ok(
+    await requireCommands(ctx.deps).submit(
+      COMMAND_KINDS.mcpHubList,
+      {
+        ...(agent ? { agent } : {}),
+        ...(provider ? { provider } : {}),
+      },
+      ctx.req.caller,
+    ),
+  );
+};
+
+export const postMcpGrant: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  const body = parseBody(ctx, mcpGrantSetSchema);
+  return ok(
+    await requireCommands(ctx.deps).submit(
+      COMMAND_KINDS.mcpHubGrant,
+      body,
+      ctx.req.caller,
+    ),
+  );
+};
+
+export const postMcpRevoke: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  const body = parseBody(ctx, mcpGrantSetSchema);
+  return ok(
+    await requireCommands(ctx.deps).submit(
+      COMMAND_KINDS.mcpHubRevoke,
+      body,
+      ctx.req.caller,
+    ),
+  );
+};
+
+export const postMcpGrantReset: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  const body = parseBody(ctx, mcpGrantResetSchema);
+  return ok(
+    await requireCommands(ctx.deps).submit(
+      COMMAND_KINDS.mcpHubReset,
+      body,
+      ctx.req.caller,
+    ),
+  );
+};
+
+export const getMcpGrantEffective: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  const agent = ctx.req.query.agent?.trim();
+  if (!agent) return fail(400, "agent query parameter is required");
+  return ok(
+    await requireCommands(ctx.deps).submit(
+      COMMAND_KINDS.mcpHubEffective,
+      { agent },
+      ctx.req.caller,
+    ),
+  );
+};
+
+export const getMcpGrantAudit: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  let limit: number | undefined;
+  if (ctx.req.query.limit !== undefined) {
+    const raw = ctx.req.query.limit;
+    if (!/^[0-9]{1,3}$/.test(raw) || Number(raw) < 1 || Number(raw) > 200) {
+      return fail(400, "limit must be an integer from 1 to 200");
+    }
+    limit = Number(raw);
+  }
+  return ok(
+    await requireCommands(ctx.deps).submit(
+      COMMAND_KINDS.mcpHubAudit,
+      { ...(limit !== undefined ? { limit } : {}) },
+      ctx.req.caller,
+    ),
+  );
 };

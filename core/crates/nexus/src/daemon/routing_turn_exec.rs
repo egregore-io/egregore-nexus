@@ -482,6 +482,11 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
             .accepts_prompt_while_busy(recipient)
     }
 
+    fn admits_operator_prompt_while_busy(&self, recipient: &SessionId) -> bool {
+        self.turn_backend(recipient)
+            .admits_operator_prompt_while_busy(recipient)
+    }
+
     fn settles_bus_turn_at_receipt(&self, recipient: &SessionId) -> bool {
         self.turn_backend(recipient)
             .settles_bus_turn_at_receipt(recipient)
@@ -496,6 +501,14 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
         self.observation_backend(recipient).observe_turn(recipient)
     }
 
+    fn observe_native_queue(
+        &self,
+        recipient: &SessionId,
+    ) -> Option<nexus_contracts::NativeQueueState> {
+        self.observation_backend(recipient)
+            .observe_native_queue(recipient)
+    }
+
     async fn interrupt_active_turn(&self, recipient: &SessionId) -> PortResult<()> {
         self.observation_backend(recipient)
             .interrupt_active_turn(recipient)
@@ -504,6 +517,16 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
 
     async fn compact(&self, recipient: &SessionId) -> PortResult<()> {
         self.turn_backend(recipient).compact(recipient).await
+    }
+
+    async fn stop_active_turn(
+        &self,
+        recipient: &SessionId,
+        mode: nexus_contracts::ports::StopMode,
+    ) -> PortResult<()> {
+        self.turn_backend(recipient)
+            .stop_active_turn(recipient, mode)
+            .await
     }
 
     async fn send_queued_now(&self, recipient: &SessionId) -> PortResult<bool> {
@@ -1147,6 +1170,7 @@ mod tests {
                 headless: false,
                 backend: None,
                 auto_reply: None,
+                launch_config: None,
             })
             .await
             .unwrap_err();

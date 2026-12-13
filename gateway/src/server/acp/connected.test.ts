@@ -67,7 +67,7 @@ it.skipIf(!enabled)("real Core IPC and native ACP through Gateway and both SDK w
     } finally { client.close(); }
     const python = await promisify(execFile)(process.env.ACP_PROOF_PYTHON!, ["-c", `
 import asyncio, os
-from egregore_nexus import Client
+from egregore.nexus import Client
 async def main():
     async with Client(os.environ['PROOF_GATEWAY'], os.environ['PROOF_TOKEN']) as client:
         acp = client.sessions.bind('agent-config', 'runtime-config').acp

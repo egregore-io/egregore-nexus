@@ -28,9 +28,6 @@ use crate::daemon::gateway_projection_backlog::{
     AppendProjection, GatewayProjectionBacklog, GatewayProjectionBacklogError,
     GatewayProjectionBacklogStats, GatewayProjectionGap, GatewayProjectionModeTransition,
 };
-use crate::daemon::services::fleet_events::{
-    FleetEventService, FleetStatusObservation, FLEET_SESSION_KEY,
-};
 use crate::daemon::services::tool_call_events::ToolCallEventService;
 use nexus_store::{repos::StreamEvents, Store};
 use serde::{Deserialize, Serialize};
@@ -131,6 +128,20 @@ pub enum GatewayStreamFrame {
         observation: nexus_contracts::prompt::QueueTurnObservation,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stop_id: Option<String>,
+    },
+    /// Live TUI native queue tray, Nexus overflow queue, and send-now snapshot (T-1095/T-1120).
+    #[serde(rename = "queue.state", rename_all = "camelCase")]
+    NativeQueueState {
+        session_id: String,
+        native_queue: nexus_contracts::NativeQueueState,
+    },
+    /// Best-effort live ACP/model state push when model catalog or switch state changes (T-1161).
+    #[serde(rename = "session.model_state", rename_all = "camelCase")]
+    SessionModelState {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        state: Value,
     },
     #[serde(rename = "raw", rename_all = "camelCase")]
     Raw {
@@ -250,10 +261,11 @@ pub struct GatewayStreamPublisher {
     /// capacity eviction during high session churn.
     pinned_agent_update_sessions: Arc<std::sync::Mutex<HashMap<String, usize>>>,
     tool_call_events: ToolCallEventService,
-    fleet_events: FleetEventService,
     projection_backlog: GatewayProjectionBacklog,
     hook_bridge: crate::daemon::gateway_hook_bridge::GatewayHookBridge,
     agent_hook: GatewayAgentHook,
+    /// Wakes the durable state republisher after the Gateway accepts a loss boundary (T-1004).
+    state_resync: Arc<tokio::sync::Notify>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -322,10 +334,10 @@ impl GatewayStreamPublisher {
                 tool_call_ring_cap,
                 tool_call_start_cache_cap,
             ),
-            fleet_events: FleetEventService::default(),
             projection_backlog,
             hook_bridge: crate::daemon::gateway_hook_bridge::GatewayHookBridge::default(),
             agent_hook: GatewayAgentHook::default(),
+            state_resync: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -377,7 +389,8 @@ impl GatewayStreamPublisher {
                     self.projection_backlog.note_live_drop();
                 }
             }
-            AppendProjection::Duplicate => {}
+            // A deferred republish is retried after the next ACK frees capacity.
+            AppendProjection::Duplicate | AppendProjection::Deferred => {}
         }
         outcome
     }
@@ -389,11 +402,6 @@ impl GatewayStreamPublisher {
     /// Snapshot retained tool-call topic and event counts (for daemon memory diagnostics).
     pub fn tool_call_stats(&self) -> crate::daemon::services::tool_call_events::ToolCallEventStats {
         self.tool_call_events.stats()
-    }
-
-    /// Number of fleet-status events retained in the in-memory ring.
-    pub fn fleet_retained_events(&self) -> usize {
-        self.fleet_events.retained_events()
     }
 
     /// Release per-session in-memory tracking maps when a session is torn down.
@@ -409,7 +417,24 @@ impl GatewayStreamPublisher {
         &self,
         mode: GatewayProjectionDeliveryMode,
     ) -> GatewayProjectionModeTransition {
-        self.projection_backlog.set_delivery_mode(mode)
+        let transition = self.projection_backlog.set_delivery_mode(mode);
+        self.request_state_resync_if_required();
+        transition
+    }
+
+    /// The notifier [`crate::daemon::projection_state_resync`] waits on.
+    pub fn state_resync_notifier(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.state_resync)
+    }
+
+    /// Wake the state republisher once if the backlog lost events the Gateway can no longer
+    /// receive (an ACKed overflow gap, or a switch into buffered mode with a fresh epoch).
+    pub fn request_state_resync_if_required(&self) -> bool {
+        let required = self.projection_backlog.take_resync_required();
+        if required {
+            self.state_resync.notify_one();
+        }
+        required
     }
 
     fn projection_replay_batch(
@@ -468,6 +493,32 @@ impl GatewayStreamPublisher {
                 session_id.to_string(),
                 observed,
             ),
+        });
+    }
+
+    /// Best-effort live push of a headed harness's TUI queue tray + Nexus overflow + send-now state.
+    pub fn publish_native_queue_state(
+        &self,
+        session_id: &str,
+        native_queue: nexus_contracts::NativeQueueState,
+    ) {
+        let _ = self.tx.send(GatewayStreamFrame::NativeQueueState {
+            session_id: session_id.to_string(),
+            native_queue,
+        });
+    }
+
+    /// Best-effort live push of ACP/model catalog and modelSwitch transition state (T-1161).
+    pub fn publish_session_model_state(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        state: Value,
+    ) {
+        let _ = self.tx.send(GatewayStreamFrame::SessionModelState {
+            session_id: session_id.to_string(),
+            agent_id: agent_id.map(str::to_string),
+            state,
         });
     }
 
@@ -556,28 +607,6 @@ impl GatewayStreamPublisher {
 
     fn tool_call_events(&self) -> ToolCallEventService {
         self.tool_call_events.clone()
-    }
-
-    /// Publish one fleet-wide agent status change as an ephemeral developer event on the
-    /// `sys.fleet.status` topic (pseudo session [`FLEET_SESSION_KEY`]).
-    ///
-    /// Like tool-call events this records only in the in-memory ring and broadcasts a
-    /// `developer.event` frame to subscribed gateway connections — no store writes, no bells,
-    /// no turn injection. The durable `sys.agent.lifecycle` topic remains the record of truth.
-    pub fn publish_fleet_status(
-        &self,
-        observation: FleetStatusObservation,
-    ) -> DeveloperEventEnvelope {
-        let event = self.fleet_events.publish(observation);
-        let _ = self.tx.send(GatewayStreamFrame::DeveloperEvent {
-            session_id: FLEET_SESSION_KEY.to_string(),
-            event: event.clone(),
-        });
-        event
-    }
-
-    fn fleet_events(&self) -> FleetEventService {
-        self.fleet_events.clone()
     }
 }
 
@@ -819,6 +848,7 @@ where
                         Ok(GatewayStreamClientFrame::ProjectionAck { ack }) => {
                             match publisher.ack_projection(&ack) {
                                 Ok(_) => {
+                                    publisher.request_state_resync_if_required();
                                     // One replay window may contain many events. An ACK inside that
                                     // window only trims its settled prefix; replaying immediately would
                                     // resend the unacknowledged tail after every event and grow the
@@ -935,7 +965,9 @@ where
                                     projection_batch_in_flight =
                                         send_projection_batch(&mut writer, &publisher).await?;
                                 }
-                            } else if subscriptions.matches(&frame) {
+                            } else if matches!(frame, GatewayStreamFrame::SessionModelState { .. })
+                                || subscriptions.matches(&frame)
+                            {
                                 write_gateway_stream_frame(&mut writer, &frame)
                                     .await
                                     .map_err(|e| NexusError::Internal(format!("gateway stream write live frame: {e}")))?;
@@ -1266,51 +1298,6 @@ where
                 NexusError::Internal(format!("gateway stream write raw catch-up end: {e}"))
             })?;
         }
-        GatewayStreamLane::DeveloperEvent if sub.session_id == FLEET_SESSION_KEY => {
-            let replay = publisher.fleet_events().replay(sub.after_id);
-            if replay.gap.is_some() {
-                write_gateway_stream_frame(
-                    writer,
-                    &GatewayStreamFrame::Gap {
-                        lane: GatewayStreamLane::DeveloperEvent,
-                        session_id: sub.session_id.clone(),
-                        after_id: sub.after_id,
-                        retry: "ephemeral".to_string(),
-                    },
-                )
-                .await
-                .map_err(|e| {
-                    NexusError::Internal(format!("gateway stream write fleet gap: {e}"))
-                })?;
-            }
-            for event in replay.events {
-                write_gateway_stream_frame(
-                    writer,
-                    &GatewayStreamFrame::DeveloperEvent {
-                        session_id: sub.session_id.clone(),
-                        event,
-                    },
-                )
-                .await
-                .map_err(|e| {
-                    NexusError::Internal(format!("gateway stream write fleet catch-up: {e}"))
-                })?;
-            }
-            // The bounded, boot-scoped replay is not a complete-state contract. End every fresh
-            // subscribe/reconnect catch-up with an ordered resync fact and reset the connection's
-            // cursor to its seq even when the caller supplied an ahead-of-boot cursor.
-            let resync = fleet_resync_event(replay.current_seq);
-            last_id = resync.seq;
-            write_gateway_stream_frame(
-                writer,
-                &GatewayStreamFrame::DeveloperEvent {
-                    session_id: sub.session_id.clone(),
-                    event: resync,
-                },
-            )
-            .await
-            .map_err(|e| NexusError::Internal(format!("gateway stream write fleet resync: {e}")))?;
-        }
         GatewayStreamLane::DeveloperEvent => {
             let replay = publisher
                 .tool_call_events()
@@ -1352,33 +1339,6 @@ where
     Ok(last_id)
 }
 
-/// Build a connection-local fleet reconciliation boundary at the replay's atomic current seq.
-/// It is deliberately not inserted into the global ring or broadcast: one reconnect must never
-/// force already-current subscribers to refresh, while the next global fact remains `seq + 1`.
-fn fleet_resync_event(seq: i64) -> DeveloperEventEnvelope {
-    DeveloperEventEnvelope {
-        kind: nexus_contracts::DeveloperEventKind::AgentLifecycle,
-        topic: crate::daemon::services::fleet_events::FLEET_STATUS_TOPIC.to_string(),
-        seq,
-        ts: now(),
-        thread: None,
-        dm: None,
-        from: None,
-        message_id: None,
-        agent: None,
-        session_id: Some(SessionId(FLEET_SESSION_KEY.to_string())),
-        lifecycle: Some("resync".to_string()),
-        current_work: None,
-        data: Some(json!({
-            "reason": "subscribe",
-            "source": "members",
-        })),
-        tool: None,
-        phase: None,
-        ok: None,
-    }
-}
-
 fn stamp_stream_event_id(data: &mut Value, stream_event_id: i64) {
     if let Value::Object(object) = data {
         object.insert("streamEventId".to_string(), json!(stream_event_id));
@@ -1412,7 +1372,8 @@ impl SubscriptionSet {
 
     fn matches(&mut self, frame: &GatewayStreamFrame) -> bool {
         match frame {
-            GatewayStreamFrame::TurnObservation { session_id, .. } => self
+            GatewayStreamFrame::TurnObservation { session_id, .. }
+            | GatewayStreamFrame::NativeQueueState { session_id, .. } => self
                 .by_key
                 .contains_key(&(GatewayStreamLane::TurnObservation, session_id.clone())),
             GatewayStreamFrame::AgentUpdate {

@@ -415,6 +415,7 @@ async fn agent_metadata_concurrent_sibling_writes_survive() {
 fn agent_writer() -> AgentMetadataWriter {
     AgentMetadataWriter {
         operator: false,
+        human_operator: false,
         actor: "bianca".into(),
         actor_id: "agent:a_1".into(),
         actor_project: "nexus".into(),
@@ -425,6 +426,7 @@ fn agent_writer() -> AgentMetadataWriter {
 fn operator_writer() -> AgentMetadataWriter {
     AgentMetadataWriter {
         operator: true,
+        human_operator: true,
         actor: "operator".into(),
         actor_id: "session:local-operator".into(),
         actor_project: "nexus".into(),
@@ -795,4 +797,38 @@ async fn agent_metadata_by_id(store: &Store, agent_id: &str) -> serde_json::Valu
         .unwrap();
     let row = rows.next().await.unwrap().unwrap();
     serde_json::from_str(&row.get::<String>(0).unwrap()).unwrap()
+}
+
+/// T-1296: a privileged agent writer (operator authority, not the human operator) may change an
+/// agent's role, audited as itself, but never its default approval mode.
+#[tokio::test]
+async fn privileged_writer_sets_role_but_not_default_mode() {
+    let store = migrated().await;
+    seed_entities(&store, "nexus").await;
+    let repo = Metadata::new(&store);
+    let privileged = AgentMetadataWriter {
+        operator: true,
+        human_operator: false,
+        actor: "triage".into(),
+        actor_id: "agent:a_triage".into(),
+        actor_project: "nexus".into(),
+        at: 3_000,
+    };
+    let set = repo
+        .write_agent_metadata_as("a_1", &serde_json::json!({ "role": "lead" }), Some(0), false, &privileged)
+        .await
+        .unwrap();
+    assert_eq!(set.metadata["role"], "lead");
+    assert_eq!(set.metadata["nexusAclAudit"]["last"]["actorId"], "agent:a_triage");
+    let refused = repo
+        .write_agent_metadata_as(
+            "a_1",
+            &serde_json::json!({ "default_mode": "skip-all" }),
+            Some(1),
+            false,
+            &privileged,
+        )
+        .await
+        .expect_err("a privileged agent never changes the approval mode");
+    assert_forbidden(refused);
 }

@@ -62,6 +62,7 @@ export function run(
   const createMessageSource =
     deps.createMessageSource ?? createReadViewMessagePostSource;
   const selfName = deps.selfName;
+  const selfAgentId = deps.selfAgentId;
 
   const threadId = input.threadId || targetThreadId(target);
   const runId = input.runId || nextRunId();
@@ -99,12 +100,13 @@ export function run(
         source = createMessageSource({
           target,
           selfName,
+          ...(selfAgentId ? { selfAgentId } : {}),
           project: deps.project,
           pollIntervalMs: deps.pollIntervalMs,
           onMessage: (msg) => {
             if (finished) return true;
             if (!hasCapacity() && source?.pause && source.resume) return false;
-            const body = messageToAguiEvents(msg, selfName);
+            const body = messageToAguiEvents(msg, selfName, selfAgentId);
             emit([...body, runFinished(threadId, runId)]);
             finish();
             return true;

@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { inspect } from 'node:util';
 import WebSocket from 'ws';
 import { FRAME_BYTES, JsonNumber, AcpProtocolError, parseAcpMessage, stringifyAcpJson, jsonObject } from './acp-json.mjs';
+import { NEXUS_SESSION_METHODS, controlOutcome, queueMutateParams, queueResult } from './acp-extensions.mjs';
 
 const BYTES = 32 * 1024 * 1024, FRAMES = 16, REQUESTS = 8, CALLBACKS = 8;
 export class AcpChannelError extends Error {
@@ -268,6 +269,12 @@ export class AcpChannel {
         return result;
       },
       cancel(options) { return channel.notifyRaw('{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"primary"}}', options); },
+      // Nexus extensions. Each is one request with no retry; an unadvertised or refused method
+      // surfaces as AcpRemoteError, exactly as the peer answered it.
+      async sendQueuedNow(options) { return controlOutcome(await channel.request(NEXUS_SESSION_METHODS.sendQueuedNow, { sessionId: 'primary' }, options)); },
+      async backgroundTask(options) { return controlOutcome(await channel.request(NEXUS_SESSION_METHODS.backgroundTask, { sessionId: 'primary' }, options)); },
+      async queueSnapshot(options) { return queueResult(await channel.request(NEXUS_SESSION_METHODS.queueSnapshot, { sessionId: 'primary' }, options)); },
+      async queueMutate(mutation, options) { return queueResult(await channel.request(NEXUS_SESSION_METHODS.queueMutate, queueMutateParams(mutation), options)); },
     });
   }
   registerCallback(method, handler) {

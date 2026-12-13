@@ -27,6 +27,29 @@ export type Block =
 
 export type ChipLabel = "you" | "human" | "agent" | "notification" | "app";
 
+/** One message carried inside a system row (a delivered batch), under its real sender. */
+export interface SystemItem {
+  who: string;
+  glyph: string;
+  body: string;
+  /** Where it was addressed (`dm` or `#thread`), when the envelope says so. */
+  where?: string;
+}
+
+/**
+ * A system row: a Gateway notification (`fromKind: notification`, e.g. `nexus` or
+ * `peer.delivery.failure`) or a delivered `<nexus-batch>`. Rendered as a dashed, centred row that
+ * opens to its contents; never as anyone's own message.
+ */
+export interface SystemRow {
+  kind: "batch" | "notification";
+  /** The one-line summary shown on the collapsed row. */
+  label: string;
+  items: SystemItem[];
+  /** A delivery-failure notice (alert tone). */
+  alert?: boolean;
+}
+
 /** A single message row in a thread. */
 export interface PaneMessage {
   id: string;
@@ -46,6 +69,10 @@ export interface PaneMessage {
   streaming?: boolean;
   /** Internal canonical Message Post resume cursor; never rendered or sent back to the daemon. */
   messageCursor?: { createdAt: number; rowid: number; opaque?: string };
+  /** Present on system rows (notifications, delivered batches). */
+  system?: SystemRow;
+  /** The agent's reply was sent by headless auto-reply. */
+  autoReply?: boolean;
   blocks: Block[];
 }
 

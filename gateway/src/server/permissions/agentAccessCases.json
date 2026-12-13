@@ -1,0 +1,489 @@
+{
+  "$comment": "T-1234 2(b): the one agent-access rule (self, reach, owner, grant, unowned). Both evaluators run every case: gateway/src/server/permissions/agentAccess.ts (agentAccess.test.ts) and core/crates/nexus-identity/src/agent_access.rs (tests/agent_access_cases.rs). Modes: observe (legacy session observation; an unowned agent is open), read and control (ACP; never open by default). expect is the decision: self | reach | owner | grant | unowned | deny.",
+  "defaults": {
+    "caller": {
+      "human": false,
+      "device": false,
+      "tier": "agent",
+      "agentId": "a_caller",
+      "sessionId": "s_caller",
+      "project": "default",
+      "name": "caller"
+    },
+    "target": {
+      "agentId": "a_target",
+      "sessionId": "s_target",
+      "ownerAgentId": "a_owner"
+    }
+  },
+  "cases": [
+    {
+      "name": "a human admin reaches a protected target",
+      "mode": "control",
+      "caller": {
+        "human": true,
+        "tier": "admin",
+        "agentId": null,
+        "sessionId": "s_op",
+        "name": "op"
+      },
+      "target": {
+        "sessionKind": "human"
+      },
+      "expect": "reach"
+    },
+    {
+      "name": "an admin agent reaches an unprotected target",
+      "mode": "control",
+      "caller": {
+        "tier": "admin"
+      },
+      "expect": "reach"
+    },
+    {
+      "name": "T-1296: an admin agent reaches a human session",
+      "mode": "control",
+      "caller": {
+        "tier": "admin"
+      },
+      "target": {
+        "sessionKind": "human"
+      },
+      "expect": "reach"
+    },
+    {
+      "name": "T-1296: an admin agent reaches an admin-tier agent",
+      "mode": "read",
+      "caller": {
+        "tier": "admin"
+      },
+      "target": {
+        "agentTier": "admin"
+      },
+      "expect": "reach"
+    },
+    {
+      "name": "T-1296: an admin agent reaches an admin-tier session",
+      "mode": "observe",
+      "caller": {
+        "tier": "admin"
+      },
+      "target": {
+        "sessionTier": "admin"
+      },
+      "expect": "reach"
+    },
+    {
+      "name": "T-1296: an admin agent reaches a lead",
+      "mode": "control",
+      "caller": {
+        "tier": "admin"
+      },
+      "target": {
+        "role": "Lead"
+      },
+      "expect": "reach"
+    },
+    {
+      "name": "a system identity reaches an unprotected target to observe",
+      "mode": "observe",
+      "caller": {
+        "tier": "system"
+      },
+      "expect": "reach"
+    },
+    {
+      "name": "a system identity does not reach an admin-tier agent",
+      "mode": "control",
+      "caller": {
+        "tier": "system"
+      },
+      "target": {
+        "agentTier": "admin"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "an agent-tier caller has no reach",
+      "mode": "read",
+      "expect": "deny"
+    },
+    {
+      "name": "a device never has reach, even as a human admin",
+      "mode": "control",
+      "caller": {
+        "human": true,
+        "device": true,
+        "tier": "admin",
+        "agentId": null,
+        "sessionId": "dvs_phone",
+        "name": "owner"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "the target agent itself",
+      "mode": "control",
+      "caller": {
+        "agentId": "a_target",
+        "sessionId": "s_other"
+      },
+      "expect": "self"
+    },
+    {
+      "name": "the target session itself",
+      "mode": "control",
+      "caller": {
+        "agentId": null,
+        "sessionId": "s_target"
+      },
+      "expect": "self"
+    },
+    {
+      "name": "owner by agent id",
+      "mode": "control",
+      "caller": {
+        "agentId": "a_owner"
+      },
+      "expect": "owner"
+    },
+    {
+      "name": "owner by agent id holds across projects",
+      "mode": "control",
+      "caller": {
+        "agentId": "a_owner",
+        "project": "elsewhere"
+      },
+      "expect": "owner"
+    },
+    {
+      "name": "an owner agent id binding beats a matching owner name",
+      "mode": "control",
+      "caller": {
+        "name": "owner-name"
+      },
+      "target": {
+        "ownerName": "owner-name",
+        "ownerProject": "default"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "owner by session id",
+      "mode": "control",
+      "caller": {
+        "agentId": null,
+        "sessionId": "s_owner"
+      },
+      "target": {
+        "ownerAgentId": null,
+        "ownerSessionId": "s_owner",
+        "ownerName": "someone",
+        "ownerProject": "default"
+      },
+      "expect": "owner"
+    },
+    {
+      "name": "owner by name in the same project",
+      "mode": "control",
+      "caller": {
+        "agentId": null,
+        "name": "lead-human"
+      },
+      "target": {
+        "ownerAgentId": null,
+        "ownerName": "lead-human",
+        "ownerProject": "default"
+      },
+      "expect": "owner"
+    },
+    {
+      "name": "an owner name in another project is not the owner (control)",
+      "mode": "control",
+      "caller": {
+        "agentId": null,
+        "name": "lead-human",
+        "project": "other"
+      },
+      "target": {
+        "ownerAgentId": null,
+        "ownerName": "lead-human",
+        "ownerProject": "default"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "an owner name in another project still owns for observation (project is metadata)",
+      "mode": "observe",
+      "caller": {
+        "agentId": null,
+        "name": "lead-human",
+        "project": "other"
+      },
+      "target": {
+        "ownerAgentId": null,
+        "ownerName": "lead-human",
+        "ownerProject": "default"
+      },
+      "expect": "owner"
+    },
+    {
+      "name": "a viewer grant reads",
+      "mode": "read",
+      "grants": [
+        {
+          "role": "viewer",
+          "principalProject": "default",
+          "principalName": "caller"
+        }
+      ],
+      "expect": "grant"
+    },
+    {
+      "name": "a viewer grant observes",
+      "mode": "observe",
+      "grants": [
+        {
+          "role": "viewer",
+          "principalProject": "default",
+          "principalName": "caller"
+        }
+      ],
+      "expect": "grant"
+    },
+    {
+      "name": "a viewer grant does not control",
+      "mode": "control",
+      "grants": [
+        {
+          "role": "viewer",
+          "principalProject": "default",
+          "principalName": "caller"
+        }
+      ],
+      "expect": "deny"
+    },
+    {
+      "name": "a co-owner grant controls",
+      "mode": "control",
+      "grants": [
+        {
+          "role": "co_owner",
+          "principalProject": "default",
+          "principalName": "caller"
+        }
+      ],
+      "expect": "grant"
+    },
+    {
+      "name": "an unknown grant role grants nothing",
+      "mode": "read",
+      "grants": [
+        {
+          "role": "admin",
+          "principalProject": "default",
+          "principalName": "caller"
+        }
+      ],
+      "expect": "deny"
+    },
+    {
+      "name": "a grant in another project does not match",
+      "mode": "read",
+      "grants": [
+        {
+          "role": "co_owner",
+          "principalProject": "other",
+          "principalName": "caller"
+        }
+      ],
+      "expect": "deny"
+    },
+    {
+      "name": "a grant pinned to an agent id needs that agent, even with the same project",
+      "mode": "read",
+      "grants": [
+        {
+          "role": "co_owner",
+          "principalProject": "default",
+          "principalName": "caller",
+          "principalAgentId": "a_someone"
+        }
+      ],
+      "expect": "deny"
+    },
+    {
+      "name": "a grant pinned to the caller's agent id matches despite a renamed caller",
+      "mode": "control",
+      "caller": {
+        "name": "renamed"
+      },
+      "grants": [
+        {
+          "role": "co_owner",
+          "principalProject": "default",
+          "principalName": "caller",
+          "principalAgentId": "a_caller"
+        }
+      ],
+      "expect": "grant"
+    },
+    {
+      "name": "a grant pinned to an agent id in another project does not match",
+      "mode": "control",
+      "caller": {
+        "project": "other"
+      },
+      "grants": [
+        {
+          "role": "co_owner",
+          "principalProject": "default",
+          "principalName": "caller",
+          "principalAgentId": "a_caller"
+        }
+      ],
+      "expect": "deny"
+    },
+    {
+      "name": "a grant pinned to a session needs that session",
+      "mode": "read",
+      "grants": [
+        {
+          "role": "viewer",
+          "principalProject": "default",
+          "principalName": "caller",
+          "principalSessionId": "s_elsewhere"
+        }
+      ],
+      "expect": "deny"
+    },
+    {
+      "name": "a name-only grant needs the same name",
+      "mode": "read",
+      "grants": [
+        {
+          "role": "viewer",
+          "principalProject": "default",
+          "principalName": "somebody-else"
+        }
+      ],
+      "expect": "deny"
+    },
+    {
+      "name": "the first matching grant wins",
+      "mode": "read",
+      "grants": [
+        {
+          "role": "viewer",
+          "principalProject": "other",
+          "principalName": "caller"
+        },
+        {
+          "role": "viewer",
+          "principalProject": "default",
+          "principalName": "caller"
+        }
+      ],
+      "expect": "grant",
+      "grantIndex": 1
+    },
+    {
+      "name": "an unowned agent is open to observation",
+      "mode": "observe",
+      "target": {
+        "ownerAgentId": null
+      },
+      "expect": "unowned"
+    },
+    {
+      "name": "an unowned agent is never open to ACP read",
+      "mode": "read",
+      "target": {
+        "ownerAgentId": null
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "an unowned agent is never open to ACP control",
+      "mode": "control",
+      "target": {
+        "ownerAgentId": null
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "an owner session alone still makes the agent owned",
+      "mode": "observe",
+      "target": {
+        "ownerAgentId": null,
+        "ownerSessionId": "s_owner"
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "a name grant in another project observes (project is metadata)",
+      "mode": "observe",
+      "grants": [
+        {
+          "role": "viewer",
+          "principalProject": "default",
+          "principalName": "caller"
+        }
+      ],
+      "caller": {
+        "project": "ops"
+      },
+      "expect": "grant"
+    },
+    {
+      "name": "a grant pinned to the caller's agent id observes from a stale project",
+      "mode": "observe",
+      "caller": {
+        "name": "renamed",
+        "project": "other"
+      },
+      "grants": [
+        {
+          "role": "viewer",
+          "principalProject": "stale",
+          "principalName": "old",
+          "principalAgentId": "a_caller"
+        }
+      ],
+      "expect": "grant"
+    },
+    {
+      "name": "self is not considered when the site withholds the target identity (respond)",
+      "mode": "control",
+      "caller": {
+        "agentId": "a_target",
+        "sessionId": "s_target"
+      },
+      "target": {
+        "agentId": null,
+        "sessionId": null,
+        "ownerAgentId": null
+      },
+      "expect": "deny"
+    },
+    {
+      "name": "a grant pinned to the caller's session observes despite a rename",
+      "mode": "observe",
+      "caller": {
+        "agentId": null,
+        "sessionId": "s_delegate",
+        "name": "renamed",
+        "project": "other"
+      },
+      "grants": [
+        {
+          "role": "viewer",
+          "principalProject": "default",
+          "principalName": "old",
+          "principalSessionId": "s_delegate"
+        }
+      ],
+      "expect": "grant"
+    }
+  ]
+}

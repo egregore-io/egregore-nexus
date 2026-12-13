@@ -30,6 +30,16 @@ const MAX_DLQ_LIMIT: u32 = 500;
 const DLQ_PREVIEW_CHARS: usize = 80;
 pub const DELIVERY_TIMEOUT_REASON: &str = "delivery_timeout";
 pub const DELIVERY_TIMEOUT_TTL_MS: i64 = 30 * 60 * 1_000;
+// The per-send TTL is fixed at destination admission. Requeue resets the admission
+// clock, not the immutable history timestamp. Older messages retain the daemon
+// retention policy and the existing ambiguous-outcome fence for native writes.
+const AGENT_DEADLINE: &str = "CASE
+    WHEN json_type(m.metadata_json,'$.busEnvelope.payload') = 'text'
+     AND json_type(m.metadata_json,'$.busEnvelope.ttlMs') = 'integer'
+     AND json_extract(m.metadata_json,'$.busEnvelope.ttlMs') > 0
+    THEN COALESCE(json_extract(m.metadata_json,'$.busEnvelope.acceptedAt'),m.created_at)
+       + json_extract(m.metadata_json,'$.busEnvelope.ttlMs')
+    END";
 pub const TARGET_DEAD_ERROR_CODE: &str = "target_dead";
 pub const TARGET_UNREACHABLE_ERROR_CODE: &str = "target_unreachable";
 pub const PROVIDER_LIMIT_ERROR_CODE: &str = "provider_limit";
@@ -82,6 +92,14 @@ pub enum DeadLetterSelector {
     Filter(DeadLetterFilter),
 }
 
+/// One row settled as `target_dead` during boot reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootDeadLetteredRow {
+    pub in_flight_id: String,
+    pub message_id: MessageId,
+    pub recipient_session: Option<SessionId>,
+}
+
 /// Result of a dead-letter mutation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeadLetterMutation {
@@ -118,13 +136,20 @@ fn delivery_effect_from_row(row: &libsql::Row) -> Result<GatewayProjectionEffect
     let delivered_at = get_opt_int(row, 6)?;
     let acked_at = get_opt_int(row, 7)?;
     let failed_at = get_opt_int(row, 8)?;
+    let error_code = get_opt_text(row, 9)?;
+    let projected_state =
+        if state == "error" && error_code.as_deref() == Some(DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE) {
+            "unknown".to_string()
+        } else {
+            state
+        };
     let occurred_at = acked_at.or(delivered_at).or(failed_at).unwrap_or_else(now);
     let error_details = get_opt_text(row, 11)?.map(|raw| {
         serde_json::from_str::<serde_json::Value>(&raw)
             .unwrap_or_else(|_| serde_json::json!({ "unparsed": raw }))
     });
     Ok(GatewayProjectionEffect {
-        event_id: format!("delivery:{in_flight_id}:{attempt_count}:{state}"),
+        event_id: format!("delivery:{in_flight_id}:{attempt_count}:{projected_state}"),
         occurred_at,
         kind: GatewayProjectionKind::DeliverySettled,
         payload: serde_json::json!({
@@ -132,12 +157,12 @@ fn delivery_effect_from_row(row: &libsql::Row) -> Result<GatewayProjectionEffect
             "messageId": message_id,
             "recipientSessionId": get_opt_text(row, 2)?,
             "recipientAgentId": get_opt_text(row, 3)?,
-            "state": state,
+            "state": projected_state,
             "attempt": attempt_count,
             "deliveredAt": delivered_at,
             "ackedAt": acked_at,
             "failedAt": failed_at,
-            "errorCode": get_opt_text(row, 9)?,
+            "errorCode": error_code,
             "errorReason": get_opt_text(row, 10)?,
             "errorDetails": error_details,
         }),
@@ -347,9 +372,10 @@ impl<'a> Inbox<'a> {
                  OR (f.recipient_agent_id IS NULL AND f.recipient_session = ?1) \
                  OR (?3 IS NOT NULL AND f.recipient_agent_id = ?3)) \
                  AND f.state IN {eligible_states} \
+                 AND COALESCE(({AGENT_DEADLINE}) > ?4, 1) \
                  ORDER BY m.created_at ASC LIMIT ?2"
                 ),
-                params![recipient.0.clone(), limit as i64, agent_id],
+                params![recipient.0.clone(), limit as i64, agent_id, now()],
             )
             .await
             .map_err(store_err)?;
@@ -437,7 +463,8 @@ impl<'a> Inbox<'a> {
             .store
             .conn
             .execute(
-                "UPDATE in_flight SET state = 'injecting', \
+                &format!(
+                    "UPDATE in_flight SET state = 'injecting', \
                  attempt_count = attempt_count + 1, attempt_started_at = ?3, failed_at = NULL, \
                  error_code = NULL, error_reason = NULL, error_details_json = NULL, \
                  delivered_at = NULL, acked_at = NULL \
@@ -445,10 +472,13 @@ impl<'a> Inbox<'a> {
                    AND state = 'notified' \
                    AND (recipient_session = ?2 OR (?4 IS NOT NULL AND recipient_agent_id = ?4)) \
                    AND (SELECT COUNT(*) FROM in_flight candidate \
+                        JOIN messages m ON m.message_id = candidate.message_id \
                         WHERE candidate.message_id IN (SELECT value FROM json_each(?1)) \
                           AND candidate.state = 'notified' \
+                          AND COALESCE(({AGENT_DEADLINE}) > ?3, 1) \
                           AND (candidate.recipient_session = ?2 OR \
-                               (?4 IS NOT NULL AND candidate.recipient_agent_id = ?4))) = ?5",
+                               (?4 IS NOT NULL AND candidate.recipient_agent_id = ?4))) = ?5"
+                ),
                 params![
                     ids_json.as_str(),
                     recipient.0.clone(),
@@ -508,14 +538,35 @@ impl<'a> Inbox<'a> {
     }
 
     /// Return an `injecting` row to `notified` ONLY when pre-entry delivery was explicitly
-    /// deferred before any payload was submitted to the harness (for example, active human typing
-    /// or an uncertain/unreadable headed composer). Post-submit errors must NEVER call this.
+    /// deferred before any payload was submitted to the harness (for example, active human typing,
+    /// an uncertain/unreadable headed composer, or pending Codex launch-config reconciliation).
+    /// Post-submit errors must NEVER call this. Undoes the pre-entry claim attempt increment so
+    /// deferred retries do not inflate `attempt_count`.
     pub async fn restore_deferred_pre_entry(
         &self,
         message: &MessageId,
         recipient: &SessionId,
     ) -> Result<u64, NexusError> {
-        self.restore_rejected_steer(message, recipient).await
+        let agent_id = self.agent_id_for_runtime(recipient).await?;
+        if self.store.has_split_authority() {
+            DeliveryObligations::new(self.store)
+                .restore_deferred_pre_entry(&message.0, &recipient.0)
+                .await?;
+        }
+        self.store
+            .conn
+            .execute(
+                "UPDATE in_flight SET state = 'notified', \
+                 attempt_count = CASE WHEN attempt_count > 0 THEN attempt_count - 1 ELSE 0 END, \
+                 attempt_started_at = NULL, delivered_at = NULL, acked_at = NULL, \
+                 failed_at = NULL, error_code = NULL, error_reason = NULL, \
+                 error_details_json = NULL \
+                 WHERE message_id = ?1 AND state = 'injecting' \
+                 AND (recipient_session = ?2 OR (?3 IS NOT NULL AND recipient_agent_id = ?3))",
+                params![message.0.clone(), recipient.0.clone(), agent_id],
+            )
+            .await
+            .map_err(store_err)
     }
 
     /// Mark a successful model turn delivered after a durable `injecting` claim.
@@ -532,16 +583,18 @@ impl<'a> Inbox<'a> {
             .store
             .conn
             .execute(
-                "UPDATE in_flight SET state = 'delivered', delivered_at = ?3, acked_at = NULL, \
+                &format!("UPDATE in_flight SET state = 'delivered', delivered_at = ?3, acked_at = NULL, \
                  failed_at = NULL, error_code = NULL, error_reason = NULL, \
                  error_details_json = NULL \
                  WHERE message_id = ?1 AND state = 'injecting' \
-                 AND (recipient_session = ?2 OR (?4 IS NOT NULL AND recipient_agent_id = ?4))",
+                 AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = ?1 \
+                                 AND ({AGENT_DEADLINE}) <= ?3) \
+                 AND (recipient_session = ?2 OR (?4 IS NOT NULL AND recipient_agent_id = ?4))"),
                 params![message.0.clone(), recipient.0.clone(), now(), agent_id],
             )
             .await
             .map_err(store_err)?;
-        if self.store.has_split_authority() {
+        if changed > 0 && self.store.has_split_authority() {
             DeliveryObligations::new(self.store)
                 .remove_for_runtime(&message.0, &recipient.0)
                 .await?;
@@ -655,7 +708,7 @@ impl<'a> Inbox<'a> {
             )
             .await
             .map_err(store_err)?;
-        if self.store.has_split_authority() {
+        if changed > 0 && self.store.has_split_authority() {
             DeliveryObligations::new(self.store)
                 .remove_for_runtime(&message.0, &recipient.0)
                 .await?;
@@ -744,7 +797,7 @@ impl<'a> Inbox<'a> {
                  error_details_json FROM in_flight WHERE message_id = ?1 \
                  AND (recipient_session = ?2 OR (?3 IS NOT NULL AND recipient_agent_id = ?3)) \
                  AND state IN ('delivered','acked','error') \
-                 AND error_code IS NOT 'delivery_outcome_unknown' ORDER BY rowid DESC LIMIT 1",
+                 ORDER BY rowid DESC LIMIT 1",
                 params![message.0.clone(), recipient.0.clone(), agent_id],
             )
             .await
@@ -770,7 +823,7 @@ impl<'a> Inbox<'a> {
                  error_details_json FROM in_flight WHERE (recipient_session = ?1 OR \
                  (?2 IS NOT NULL AND recipient_agent_id = ?2)) \
                  AND state IN ('delivered','acked','error') \
-                 AND error_code IS NOT 'delivery_outcome_unknown' ORDER BY rowid",
+                 ORDER BY rowid",
                 params![recipient.0.clone(), agent_id],
             )
             .await
@@ -798,7 +851,7 @@ impl<'a> Inbox<'a> {
                  error_details_json FROM in_flight WHERE in_flight_id IN \
                  (SELECT value FROM json_each(?1)) \
                  AND state IN ('delivered','acked','error') \
-                 AND error_code IS NOT 'delivery_outcome_unknown' ORDER BY rowid",
+                 ORDER BY rowid",
                 params![ids_json],
             ).await.map_err(store_err)?;
             while let Some(row) = rows.next().await.map_err(store_err)? {
@@ -806,6 +859,111 @@ impl<'a> Inbox<'a> {
             }
         }
         Ok(effects)
+    }
+
+    /// Drop ONLY the exact projected recipient `in_flight` row matching `effect` (`inFlightId`,
+    /// `messageId`, `attempt`, and terminal `state`), then delete the parent `messages` row only
+    /// when zero `in_flight` rows remain for that message.
+    ///
+    /// Scoped cleanup prevents one recipient's projection on a shared thread/topic broadcast from
+    /// erasing a sibling recipient's unprojected terminal row, and the exact attempt/state guard
+    /// prevents discarding a concurrently requeued retry.
+    pub async fn discard_projected_delivery_effect(
+        &self,
+        effect: &GatewayProjectionEffect,
+    ) -> Result<bool, NexusError> {
+        if !self.store.has_split_authority()
+            || effect.kind != GatewayProjectionKind::DeliverySettled
+        {
+            return Ok(false);
+        }
+        let Some(in_flight_id) = effect.payload.get("inFlightId").and_then(|v| v.as_str()) else {
+            return Ok(false);
+        };
+        let Some(message_id) = effect.payload.get("messageId").and_then(|v| v.as_str()) else {
+            return Ok(false);
+        };
+        let Some(attempt) = effect.payload.get("attempt").and_then(|v| v.as_i64()) else {
+            return Ok(false);
+        };
+        let Some(projected_state) = effect.payload.get("state").and_then(|v| v.as_str()) else {
+            return Ok(false);
+        };
+        if !matches!(projected_state, "delivered" | "acked" | "error" | "unknown") {
+            return Ok(false);
+        }
+
+        let txn = self
+            .store
+            .begin_write_txn("discard_projected_delivery_row")
+            .await?;
+        let result = async {
+            let changed = if projected_state == "unknown" {
+                txn.execute(
+                    "DELETE FROM in_flight \
+                     WHERE in_flight_id = ?1 \
+                       AND message_id = ?2 \
+                       AND attempt_count = ?3 \
+                       AND state = 'error' \
+                       AND error_code = ?4",
+                    params![
+                        in_flight_id,
+                        message_id,
+                        attempt,
+                        DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE
+                    ],
+                )
+                .await?
+            } else {
+                txn.execute(
+                    "DELETE FROM in_flight \
+                     WHERE in_flight_id = ?1 \
+                       AND message_id = ?2 \
+                       AND attempt_count = ?3 \
+                       AND state = ?4 \
+                       AND state IN ('delivered','acked','error') \
+                       AND (?4 != 'error' OR error_code IS NOT ?5)",
+                    params![
+                        in_flight_id,
+                        message_id,
+                        attempt,
+                        projected_state,
+                        DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE
+                    ],
+                )
+                .await?
+            };
+            if changed == 0 {
+                return Ok(false);
+            }
+            txn.execute(
+                "INSERT OR IGNORE INTO settled_message_hook_metadata \
+                   (message_id, metadata_json, settled_at, merged_at) \
+                 SELECT message_id, COALESCE(metadata_json, '{}'), ?2, NULL \
+                 FROM messages WHERE message_id = ?1 \
+                   AND NOT EXISTS (SELECT 1 FROM in_flight WHERE message_id = ?1)",
+                params![message_id, now()],
+            )
+            .await?;
+            txn.execute(
+                "DELETE FROM messages WHERE message_id = ?1 \
+                 AND NOT EXISTS (SELECT 1 FROM in_flight WHERE message_id = ?1)",
+                params![message_id],
+            )
+            .await?;
+            Ok(true)
+        }
+        .await;
+        match result {
+            Ok(discarded) => {
+                txn.commit().await?;
+                Ok(discarded)
+            }
+            Err(error) => {
+                txn.rollback(&error).await?;
+                Err(error)
+            }
+        }
     }
 
     /// Drop the boot-scoped rich message and recipient attempt rows once every recipient is
@@ -857,6 +1015,15 @@ impl<'a> Inbox<'a> {
                 return Ok(false);
             }
             txn.execute(
+                "INSERT OR IGNORE INTO settled_message_hook_metadata \
+                   (message_id, metadata_json, settled_at, merged_at) \
+                 SELECT message_id, COALESCE(metadata_json, '{}'), ?2, NULL \
+                 FROM messages WHERE message_id = ?1 \
+                   AND NOT EXISTS (SELECT 1 FROM in_flight WHERE message_id = ?1)",
+                params![message.0.clone(), now()],
+            )
+            .await?;
+            txn.execute(
                 "DELETE FROM messages WHERE message_id = ?1 \
                  AND NOT EXISTS (SELECT 1 FROM in_flight WHERE message_id = ?1)",
                 params![message.0.clone()],
@@ -880,6 +1047,11 @@ impl<'a> Inbox<'a> {
     /// Settle every still-eligible row for one runtime when the daemon cannot establish a
     /// delivery transport. This is the cold-target counterpart to per-message injection errors:
     /// the target failure is durable and the rows are no longer boot- or bell-retryable.
+    ///
+    /// Captures the exact mutated `(message_id, agent_id, runtime_id, attempt_count)` rows
+    /// atomically via `UPDATE ... RETURNING` inside the transport write transaction and retires
+    /// only those proven pending obligations before commit so concurrent `pending -> injecting`
+    /// transitions, newly admitted messages, and newer retry attempts are never mis-settled.
     pub async fn mark_recipient_pending_error(
         &self,
         recipient: &SessionId,
@@ -887,25 +1059,78 @@ impl<'a> Inbox<'a> {
         reason: &str,
         details_json: Option<&str>,
     ) -> Result<u64, NexusError> {
-        let agent_id = self.agent_id_for_runtime(recipient).await?;
-        self.store
-            .conn
-            .execute(
-                "UPDATE in_flight SET state = 'error', failed_at = ?2, error_code = ?3, \
-                 error_reason = ?4, error_details_json = ?5, delivered_at = NULL, acked_at = NULL \
-                 WHERE state IN ('pending','notified') AND (recipient_session = ?1 \
-                 OR (?6 IS NOT NULL AND recipient_agent_id = ?6))",
-                params![
-                    recipient.0.clone(),
-                    now(),
-                    code,
-                    reason,
-                    details_json,
-                    agent_id
-                ],
-            )
+        self.mark_recipient_pending_error_returning_messages(recipient, code, reason, details_json)
             .await
-            .map_err(store_err)
+            .map(|ids| ids.len() as u64)
+    }
+
+    /// Settle every pending/notified row for `recipient` as terminal error and return the exact
+    /// settled [`MessageId`]s so callers can notify local senders before projection discard.
+    pub async fn mark_recipient_pending_error_returning_messages(
+        &self,
+        recipient: &SessionId,
+        code: &str,
+        reason: &str,
+        details_json: Option<&str>,
+    ) -> Result<Vec<MessageId>, NexusError> {
+        let agent_id = self.agent_id_for_runtime(recipient).await?;
+        let txn = self
+            .store
+            .begin_write_txn("mark_recipient_pending_error")
+            .await?;
+        let result = async {
+            let mut rows = txn
+                .query(
+                    "UPDATE in_flight SET state = 'error', failed_at = ?2, error_code = ?3, \
+                     error_reason = ?4, error_details_json = ?5, delivered_at = NULL, acked_at = NULL \
+                     WHERE state IN ('pending','notified') AND (recipient_session = ?1 \
+                     OR (?6 IS NOT NULL AND recipient_agent_id = ?6)) \
+                     RETURNING message_id, recipient_agent_id, recipient_session, attempt_count",
+                    params![
+                        recipient.0.clone(),
+                        now(),
+                        code,
+                        reason,
+                        details_json,
+                        agent_id
+                    ],
+                )
+                .await?;
+            let mut settled = Vec::new();
+            while let Some(row) = rows.next().await.map_err(store_err)? {
+                settled.push((
+                    get_text(&row, 0)?,
+                    get_opt_text(&row, 1)?,
+                    get_opt_text(&row, 2)?,
+                    get_opt_int(&row, 3)?.unwrap_or(0),
+                ));
+            }
+            drop(rows);
+            Ok(settled)
+        }
+        .await;
+        match result {
+            Ok(settled) => {
+                if !settled.is_empty() && self.store.has_split_authority() {
+                    if let Err(error) = DeliveryObligations::new(self.store)
+                        .settle_pending_recipients(&settled)
+                        .await
+                    {
+                        txn.rollback(&error).await?;
+                        return Err(error);
+                    }
+                }
+                txn.commit().await?;
+                Ok(settled
+                    .into_iter()
+                    .map(|(message_id, _, _, _)| MessageId(message_id))
+                    .collect())
+            }
+            Err(error) => {
+                txn.rollback(&error).await?;
+                Err(error)
+            }
+        }
     }
 
     /// Fail closed every attempt currently owned by a harness runtime that has exited.
@@ -1186,32 +1411,98 @@ impl<'a> Inbox<'a> {
             .await
     }
 
+    /// Apply boot-time dead-letter settlement only to messages older than the captured boot start,
+    /// returning each settled row's `in_flight_id`, `message_id`, and `recipient_session`.
+    pub async fn dead_letter_undeliverable_for_dead_recipients_before_with_rows(
+        &self,
+        created_before: Option<i64>,
+    ) -> Result<Vec<BootDeadLetteredRow>, NexusError> {
+        self.dead_letter_undeliverable_for_dead_recipients_cutoff_with_rows(created_before)
+            .await
+    }
+
     async fn dead_letter_undeliverable_for_dead_recipients_cutoff(
         &self,
         created_before: Option<i64>,
     ) -> Result<u64, NexusError> {
+        self.dead_letter_undeliverable_for_dead_recipients_cutoff_with_rows(created_before)
+            .await
+            .map(|rows| rows.len() as u64)
+    }
+
+    async fn dead_letter_undeliverable_for_dead_recipients_cutoff_with_rows(
+        &self,
+        created_before: Option<i64>,
+    ) -> Result<Vec<BootDeadLetteredRow>, NexusError> {
         let dead = self.undeliverable_candidates(created_before).await?;
         if dead.is_empty() {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         let dead_json = serde_json::to_string(&dead).map_err(store_msg)?;
-        self.store
-            .conn
-            .execute(
-                "UPDATE in_flight SET state = 'error', failed_at = ?1, error_code = ?2, \
-                 error_reason = ?3, error_details_json = ?4, delivered_at = NULL, acked_at = NULL \
-                 WHERE state IN ('pending','notified') AND in_flight_id IN ( \
-                   SELECT value FROM json_each(?5))",
-                params![
-                    now(),
-                    TARGET_DEAD_ERROR_CODE,
-                    "target no longer has a delivery runtime",
-                    "{\"source\":\"boot_reconcile\"}",
-                    dead_json
-                ],
-            )
-            .await
-            .map_err(store_err)
+        let txn = self
+            .store
+            .begin_write_txn("dead_letter_undeliverable_boot")
+            .await?;
+        let result = async {
+            let mut rows = txn
+                .query(
+                    "UPDATE in_flight SET state = 'error', failed_at = ?1, error_code = ?2, \
+                     error_reason = ?3, error_details_json = ?4, delivered_at = NULL, acked_at = NULL \
+                     WHERE state IN ('pending','notified') AND in_flight_id IN ( \
+                       SELECT value FROM json_each(?5)) \
+                     RETURNING in_flight_id, message_id, recipient_agent_id, recipient_session, attempt_count",
+                    params![
+                        now(),
+                        TARGET_DEAD_ERROR_CODE,
+                        "target no longer has a delivery runtime",
+                        "{\"source\":\"boot_reconcile\"}",
+                        dead_json
+                    ],
+                )
+                .await?;
+            let mut settled_obligations = Vec::new();
+            let mut out = Vec::new();
+            while let Some(row) = rows.next().await.map_err(store_err)? {
+                let in_flight_id = get_text(&row, 0)?;
+                let message_id = get_text(&row, 1)?;
+                let recipient_agent_id = get_opt_text(&row, 2)?;
+                let recipient_session = get_opt_text(&row, 3)?;
+                let attempt_count = get_opt_int(&row, 4)?.unwrap_or(0);
+                settled_obligations.push((
+                    message_id.clone(),
+                    recipient_agent_id,
+                    recipient_session.clone(),
+                    attempt_count,
+                ));
+                out.push(BootDeadLetteredRow {
+                    in_flight_id,
+                    message_id: MessageId(message_id),
+                    recipient_session: recipient_session.map(SessionId),
+                });
+            }
+            drop(rows);
+            Ok((out, settled_obligations))
+        }
+        .await;
+        match result {
+            Ok((out, settled_obligations)) => {
+                if !settled_obligations.is_empty() && self.store.has_split_authority() {
+                    if let Err(error) = DeliveryObligations::new(self.store)
+                        .settle_pending_recipients(&settled_obligations)
+                        .await
+                    {
+                        txn.rollback(&error).await?;
+                        return Err(error);
+                    }
+                }
+                txn.commit().await?;
+                Ok(out)
+            }
+            Err(error) => {
+                txn.rollback(&error).await?;
+                Err(error)
+            }
+        }
     }
 
     async fn undeliverable_candidates(
@@ -1288,7 +1579,7 @@ impl<'a> Inbox<'a> {
             .map_err(store_err)
     }
 
-    /// Move old pending/notified deliveries to the operator-visible dead-letter queue.
+    /// Dead-letter old pending/notified deliveries and expired in-flight agent envelopes.
     ///
     /// `in_flight` rows do not carry their own creation timestamp; the durable message timestamp is
     /// the creation clock already shown by the DLQ surface.
@@ -1296,8 +1587,8 @@ impl<'a> Inbox<'a> {
     /// The expiry probe runs on the plain read path BEFORE any write transaction is opened. With
     /// no expired rows (the common case, every sweep tick), acquiring the serialized daemon writer
     /// would add needless contention. Only when expired
-    /// ids exist does a write transaction open; its UPDATEs re-check `state IN
-    /// ('pending','notified')`, so rows that changed state after the probe are skipped, and the
+    /// ids exist does a write transaction open; its UPDATEs re-check state and deadline
+    /// so rows requeued or settled after the probe are skipped, and the
     /// returned mutation counts only rows actually dead-lettered.
     /// In split storage, the exact updated recipient obligations are retired atomically before
     /// the volatile transaction commits. A durable failure rolls the staged errors back; once
@@ -1309,9 +1600,14 @@ impl<'a> Inbox<'a> {
         ttl_ms: i64,
     ) -> Result<DeadLetterMutation, NexusError> {
         let cutoff = now_ms.saturating_sub(ttl_ms.max(0));
+        let clock = if self.store.has_split_authority() {
+            "coalesce(in_flight.bus_requeued_at,m.created_at)"
+        } else {
+            "m.created_at"
+        };
         let mut dead_lettered = Vec::new();
         loop {
-            let candidates = self.expired_delivery_candidates(cutoff).await?;
+            let candidates = self.expired_delivery_candidates(cutoff, now_ms).await?;
             if candidates.is_empty() {
                 break;
             }
@@ -1321,13 +1617,16 @@ impl<'a> Inbox<'a> {
             let result = async {
                 let mut rows = txn
                     .query(
-                        "UPDATE in_flight SET state = 'error', failed_at = ?3, \
+                        &format!("UPDATE in_flight SET state = 'error', failed_at = ?3, \
                          error_code = ?2, error_reason = ?2, error_details_json = NULL, \
                          delivered_at = NULL, acked_at = NULL \
-                         WHERE state IN ('pending','notified') AND in_flight_id IN ( \
+                         WHERE state IN ('pending','notified','injecting') AND in_flight_id IN ( \
                            SELECT value FROM json_each(?1) \
-                         ) RETURNING in_flight_id, message_id, recipient_agent_id, recipient_session",
-                        params![candidates_json, DELIVERY_TIMEOUT_REASON, now_ms],
+                         ) AND EXISTS (SELECT 1 FROM messages m WHERE m.message_id = in_flight.message_id \
+                           AND COALESCE(({AGENT_DEADLINE}) <= ?3, \
+                               in_flight.state <> 'injecting' AND {clock} <= ?4)) \
+                         RETURNING in_flight_id, message_id, recipient_agent_id, recipient_session"),
+                        params![candidates_json, DELIVERY_TIMEOUT_REASON, now_ms, cutoff],
                     )
                     .await?;
                 let mut updated = HashSet::new();
@@ -1347,7 +1646,7 @@ impl<'a> Inbox<'a> {
                 Ok((updated, recipients)) => {
                     if self.store.has_split_authority() {
                         if let Err(error) = DeliveryObligations::new(self.store)
-                            .settle_expired_recipients(&recipients)
+                            .settle_expired_recipients(&recipients, now_ms)
                             .await
                         {
                             txn.rollback(&error).await?;
@@ -1376,18 +1675,26 @@ impl<'a> Inbox<'a> {
     /// Read-path probe for [`Self::dead_letter_expired_deliveries`]: expired pending/notified
     /// delivery ids as of `cutoff`. Deliberately OUTSIDE any write transaction so a no-op sweep
     /// never acquires the serialized embedded writer.
-    async fn expired_delivery_candidates(&self, cutoff: i64) -> Result<Vec<String>, NexusError> {
+    async fn expired_delivery_candidates(
+        &self,
+        cutoff: i64,
+        now_ms: i64,
+    ) -> Result<Vec<String>, NexusError> {
+        let clock = if self.store.has_split_authority() {
+            "coalesce(f.bus_requeued_at,m.created_at)"
+        } else {
+            "m.created_at"
+        };
         let mut rows = self
             .store
             .conn
             .query(
-                "SELECT f.in_flight_id \
+                &format!("SELECT f.in_flight_id \
                  FROM in_flight f JOIN messages m ON m.message_id = f.message_id \
-                 WHERE f.state IN ('pending','notified') \
-                   AND m.created_at IS NOT NULL \
-                   AND m.created_at <= ?1 \
-                 ORDER BY m.created_at ASC, f.in_flight_id ASC LIMIT ?2",
-                params![cutoff, i64::from(MAX_DLQ_LIMIT)],
+                 WHERE f.state IN ('pending','notified','injecting') \
+                   AND COALESCE(({AGENT_DEADLINE}) <= ?3, f.state <> 'injecting' AND {clock} <= ?1) \
+                 ORDER BY m.created_at ASC, f.in_flight_id ASC LIMIT ?2"),
+                params![cutoff, i64::from(MAX_DLQ_LIMIT), now_ms],
             )
             .await
             .map_err(store_err)?;
@@ -1521,15 +1828,67 @@ impl<'a> Inbox<'a> {
         &self,
         selector: DeadLetterSelector,
     ) -> Result<DeadLetterMutation, NexusError> {
+        self.mutate_dead_letters(selector, true).await
+    }
+
+    /// Delete selected dead-letter rows after explicit operator choice.
+    pub async fn purge_dead_letters(
+        &self,
+        selector: DeadLetterSelector,
+    ) -> Result<DeadLetterMutation, NexusError> {
+        self.mutate_dead_letters(selector, false).await
+    }
+
+    async fn mutate_dead_letters(
+        &self,
+        selector: DeadLetterSelector,
+        retry: bool,
+    ) -> Result<DeadLetterMutation, NexusError> {
         let selector = self.resolve_dead_letter_selector(selector).await?;
-        let txn = self.store.begin_write_txn("inbox_dlq_requeue").await?;
+        let label = if retry {
+            "inbox_dlq_requeue"
+        } else {
+            "inbox_dlq_purge"
+        };
+        let txn = self.store.begin_write_txn(label).await?;
+        let mut durable = None;
         let result = async {
-            let ids = self.selected_dead_letter_ids(&txn, &selector).await?;
-            if ids.is_empty() {
+            let selected = self.selected_dead_letter_ids(&txn, &selector).await?;
+            if selected.is_empty() {
                 return Ok(DeadLetterMutation::default());
             }
+            if self.store.has_split_authority() {
+                durable = Some(self.store.begin_identity_write_txn(label).await?);
+            }
+            let mut ids = Vec::new();
             let mut obligations = Vec::new();
-            for id in &ids {
+            for id in &selected {
+                if let Some(authority) = &durable {
+                    if !Self::authorize_legacy_dlq(&txn, authority, id, retry).await? {
+                        continue;
+                    }
+                }
+                ids.push(id.clone());
+                if !retry {
+                    txn.execute(
+                        "DELETE FROM in_flight WHERE in_flight_id = ?1 AND state = 'error'",
+                        params![id.clone()],
+                    ).await?;
+                    continue;
+                }
+                // Each managed envelope has its own local message. Renew its delivery clock
+                // without rewriting the message timestamp visible in history.
+                let admitted = now();
+                if durable.is_some() {
+                    txn.execute("UPDATE in_flight SET bus_requeued_at=?2 WHERE in_flight_id=?1",
+                                params![id.as_str(), admitted]).await?;
+                }
+                txn.execute(
+                    "UPDATE messages SET metadata_json = json_set(metadata_json, '$.busEnvelope.acceptedAt', ?2)
+                     WHERE message_id = (SELECT message_id FROM in_flight WHERE in_flight_id = ?1 AND state = 'error')
+                       AND kind IN ('dm','topic') AND json_type(metadata_json, '$.busEnvelope.payload') = 'text'",
+                    params![id.clone(), admitted],
+                ).await?;
                 if self.store.has_split_authority() {
                     let mut rows = txn.query(
                         "SELECT f.in_flight_id, m.message_id, m.from_name, m.kind, m.thread_id,
@@ -1549,17 +1908,27 @@ impl<'a> Inbox<'a> {
                     let runtime = get_opt_text(&row, 13)?;
                     let agent = get_opt_text(&row, 12)?.or_else(|| runtime.clone())
                         .ok_or_else(|| NexusError::Store(format!("missing requeue recipient for {id}")))?;
+                    let bus_envelope = get_opt_text(&row, 15)?
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                        .and_then(|meta| meta.get("busEnvelope").cloned());
+                    let mut capsule = serde_json::json!({
+                        "message": message, "deliveryTiming": timing, "retryAt": admitted,
+                    });
+                    let created_at = if let Some(envelope) = bus_envelope {
+                        capsule["busEnvelope"] = envelope;
+                        admitted
+                    } else {
+                        message.created_at
+                    };
                     obligations.push(crate::repos::NewDeliveryObligation {
                         message_id: message.id.0.clone(),
                         dedupe_key: format!("delivery:{}:{agent}", message.id.0),
                         recipient_agent_id: agent,
                         recipient_runtime_id: runtime,
-                        payload_json: serde_json::to_string(&serde_json::json!({
-                            "message": message, "deliveryTiming": timing,
-                        })).map_err(store_msg)?,
+                        payload_json: serde_json::to_string(&capsule).map_err(store_msg)?,
                         attempt: get_opt_int(&row, 14)?.unwrap_or_default(),
                         state: "pending".into(),
-                        created_at: message.created_at,
+                        created_at,
                     });
                 }
                 txn.execute(
@@ -1573,8 +1942,10 @@ impl<'a> Inbox<'a> {
             }
             // An explicit retry is new durable intent. Commit it before exposing
             // pending transport rows; a failed durable batch rolls all rows back.
-            if !obligations.is_empty() {
-                DeliveryObligations::new(self.store).restore_requeued(&obligations).await?;
+            if let Some(authority) = &durable {
+                if !obligations.is_empty() {
+                    authority.execute(&DeliveryObligations::upsert_sql(&obligations)?, ()).await?;
+                }
             }
             Ok(DeadLetterMutation {
                 count: ids.len() as u64,
@@ -1584,54 +1955,82 @@ impl<'a> Inbox<'a> {
         .await;
         match result {
             Ok(mutation) => {
+                if let Some(authority) = durable {
+                    if let Err(error) = authority.commit().await {
+                        txn.rollback(&error).await?;
+                        return Err(error);
+                    }
+                }
                 txn.commit().await?;
-                if mutation.count > 0 {
+                if retry && mutation.count > 0 {
                     self.store.events().inbox_enqueued().signal();
                 }
                 Ok(mutation)
             }
             Err(error) => {
+                if let Some(authority) = durable {
+                    authority.rollback(&error).await?;
+                }
                 txn.rollback(&error).await?;
                 Err(error)
             }
         }
     }
 
-    /// Delete selected dead-letter rows after explicit operator choice.
-    pub async fn purge_dead_letters(
-        &self,
-        selector: DeadLetterSelector,
-    ) -> Result<DeadLetterMutation, NexusError> {
-        let selector = self.resolve_dead_letter_selector(selector).await?;
-        let txn = self.store.begin_write_txn("inbox_dlq_purge").await?;
-        let result = async {
-            let ids = self.selected_dead_letter_ids(&txn, &selector).await?;
-            if ids.is_empty() {
-                return Ok(DeadLetterMutation::default());
-            }
-            for id in &ids {
-                txn.execute(
-                    "DELETE FROM in_flight WHERE in_flight_id = ?1 AND state = 'error'",
-                    params![id.clone()],
-                )
-                .await?;
-            }
-            Ok(DeadLetterMutation {
-                count: ids.len() as u64,
-                in_flight_ids: ids,
-            })
+    /// Split-store timeouts have exactly one durable owner. An old transport row is
+    /// not authority to revive a discarded entry, or to remove a later attempt.
+    /// Hold the identity transaction until the selected obligations are restored.
+    async fn authorize_legacy_dlq(
+        txn: &WriteTxn,
+        authority: &WriteTxn,
+        id: &str,
+        retry: bool,
+    ) -> Result<bool, NexusError> {
+        let mut rows = txn
+            .query(
+                "SELECT message_id, coalesce(recipient_agent_id, recipient_session), failed_at,recipient_agent_id IS NULL
+             FROM in_flight WHERE in_flight_id=?1 AND state='error' AND error_code=?2",
+                params![id, DELIVERY_TIMEOUT_REASON],
+            )
+            .await?;
+        let Some(row) = rows.next().await.map_err(store_err)? else {
+            // Provider failures and other non-timeout errors retain legacy retry semantics.
+            return Ok(true);
+        };
+        let message = get_text(&row, 0)?;
+        let consumer = get_text(&row, 1)?;
+        let failed = get_opt_int(&row, 2)?;
+        let runtime_only = row.get::<i64>(3).map_err(store_err)?;
+        let action = if retry { "requeue" } else { "discard" };
+        let count = authority
+            .execute(
+                "INSERT INTO bus_audit SELECT id,envelope_id,consumer,'legacy_inbox',?4,?5,origin
+             FROM bus_dead WHERE message_id=?1 AND
+               (consumer=?2 OR (?6 AND runtime=?2)) AND expired=?3
+               AND adapter!='queued' AND (?4='discard' OR expired>?5-86400000)",
+                params![
+                    message.as_str(),
+                    consumer.as_str(),
+                    failed,
+                    action,
+                    now(),
+                    runtime_only
+                ],
+            )
+            .await?;
+        if count > 1 {
+            return Err(NexusError::Conflict(
+                "ambiguous dead letter recipient".into(),
+            ));
         }
-        .await;
-        match result {
-            Ok(mutation) => {
-                txn.commit().await?;
-                Ok(mutation)
-            }
-            Err(error) => {
-                txn.rollback(&error).await?;
-                Err(error)
-            }
+        if retry && count == 0 {
+            return Ok(false);
         }
+        authority.execute(
+            "DELETE FROM bus_dead WHERE message_id=?1 AND (consumer=?2 OR (?4 AND runtime=?2)) AND expired=?3 AND adapter!='queued'",
+            params![message, consumer, failed, runtime_only],
+        ).await?;
+        Ok(true)
     }
 
     async fn selected_dead_letter_ids(

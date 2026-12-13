@@ -498,9 +498,17 @@ fn launchd_stop_bootouts_when_loaded_and_is_idempotent_when_absent() {
     let expected_target = format!("gui/{uid}/io.egregore.nexus.daemon");
 
     let mut loaded_calls = Vec::new();
+    let mut booted_out = false;
     supervisor
         .stop_with(|args| {
             loaded_calls.push(args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>());
+            if args.first().copied() == Some("bootout") {
+                booted_out = true;
+                return Ok(());
+            }
+            if booted_out && args.first().copied() == Some("print") {
+                return Err((Some(113), "Could not find service".into()));
+            }
             Ok(())
         })
         .unwrap();
@@ -509,6 +517,7 @@ fn launchd_stop_bootouts_when_loaded_and_is_idempotent_when_absent() {
         vec![
             vec!["print".to_string(), expected_target.clone()],
             vec!["bootout".to_string(), expected_target.clone()],
+            vec!["print".to_string(), expected_target.clone()],
         ]
     );
 
@@ -674,4 +683,22 @@ fn doctor_findings_flags_gateway_storage_and_retention_issues() {
         .iter()
         .any(|f| f.contains("exceeds retention max_bytes")));
     assert!(findings.iter().any(|f| f.contains("sqlite_full")));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn systemd_unit_enables_warn_logging_for_deferred_loop_and_codex_bridge() {
+    let paths = DaemonPaths {
+        home: PathBuf::from("/home/test/.nexus"),
+        pid_file: PathBuf::from("/home/test/.nexus/daemon.pid"),
+        lock_file: PathBuf::from("/home/test/.nexus/daemon.lock"),
+        log_file: PathBuf::from("/home/test/.nexus/daemon.log"),
+        gateway_file: PathBuf::from("/home/test/.nexus/gateway.json"),
+        shutdown_attribution_file: PathBuf::from("/home/test/.nexus/shutdown.json"),
+    };
+    let unit = systemd_unit_with_path(Path::new("/usr/local/bin/nexus"), &paths, "/usr/local/bin:/usr/bin");
+    assert!(
+        unit.contains("Environment=\"RUST_LOG=error,nexus_dispatch::loop=warn,nexus::codex_bridge=warn\""),
+        "nexus-daemon.service must enable warn logging for deferred_loop and codex_bridge:\n{unit}"
+    );
 }

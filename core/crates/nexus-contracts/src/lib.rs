@@ -82,6 +82,7 @@ pub mod hook_decisions;
 pub mod hook_ports;
 pub mod hooks;
 pub mod ids;
+pub mod launch_config;
 pub mod message;
 pub mod metadata;
 pub mod model_report;
@@ -91,6 +92,7 @@ pub mod processing;
 pub mod processing_ports;
 pub mod project;
 pub mod prompt;
+pub mod proxy;
 pub mod register;
 pub mod rpc;
 pub mod runtime_snapshot;
@@ -115,9 +117,15 @@ pub use admin::{
     AdminRenameRequest, AdminRenameResponse, AssignProjectRequest, AssignProjectResponse,
     AssignRoleRequest, AssignRoleResponse, ChannelOp, ChannelRequest, DlqEntry, DlqListRequest,
     DlqListResponse, DlqMutationResponse, DlqPurgeRequest, DlqRequeueRequest, GrantTierRequest,
-    GrantTierResponse, MonitorRequest, RemoveRequest, RemoveResponse, ReviveRequest,
+    GrantTierResponse, McpGrantAuditEntry, McpGrantAuditRequest, McpGrantAuditResponse,
+    McpGrantEffect, McpGrantEffectiveProvider, McpGrantEffectiveRequest, McpGrantEffectiveResponse,
+    McpGrantEffectiveTool, McpGrantEntry, McpGrantListRequest, McpGrantListResponse,
+    McpGrantMutationResponse, McpGrantResetRequest, McpGrantResetResponse, McpGrantSetRequest,
+    MonitorRequest, RecoverRequest, RecoveryDesired, RecoverySnapshot, RecoverySnapshotRequest,
+    RecoveryStatus, RemoveRequest, RemoveResponse, RestartRequest, ReviveRequest,
     RouteForwardRequest, SpawnIdentityPolicy, SpawnRequest, SpawnResponse,
-    StartupReviveCandidateSummary, StartupReviveStatus,
+    StartupReviveCandidateSummary, StartupReviveStatus, StopRequest, SwitchModeRequest,
+    SwitchModeResponse,
 };
 pub use agents::{
     AgentAccessGrantRequest, AgentAccessGrantResponse, AgentAccessRevokeRequest,
@@ -139,11 +147,11 @@ pub use child_streams::{
     ChildStreamPage, ChildStreamRow, ChildStreamsRequest, ChildStreamsResponse,
 };
 pub use daemon_ipc::{
-    DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, DaemonIpcResponse,
+    DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, DaemonIpcResponse, DeviceCallerAuthority,
     DAEMON_IPC_PROTOCOL_VERSION,
 };
 pub use enums::{
-    AgentAccessRole, AutoReplyMode, DeliveryState, Kind, Locality, Presence, Scope, Tier,
+    AgentAccessRole, ApprovalMode, AutoReplyMode, DeliveryState, Kind, Locality, Presence, Scope, Tier,
 };
 pub use events::{
     AgentUpdateKind, ChildResolution, ChildStream, DeveloperEventEnvelope, DeveloperEventKind,
@@ -163,6 +171,12 @@ pub use hooks::{
     HookExecutedBy, HookMessage, HookSender,
 };
 pub use ids::{AgentId, CredentialId, MessageId, ProjectId, SessionId, ThreadId, TopicId};
+pub use launch_config::{
+    deep_merge_json_overlay, LaunchConfig, LaunchGrantEffect, LaunchHubGrant, LaunchMcpServerSpec,
+    LaunchSkillSpec, LAUNCH_CONFIG_VERSION, MAX_LAUNCH_HUB_GRANTS, MAX_LAUNCH_MCP_ARGS,
+    MAX_LAUNCH_MCP_SERVERS, MAX_LAUNCH_SETTINGS_BYTES, MAX_LAUNCH_SETTINGS_DEPTH,
+    MAX_LAUNCH_SKILLS, MAX_LAUNCH_SKILL_BYTES,
+};
 pub use message::{Message, Provenance, ProvenanceStamp, ReadRequest};
 pub use metadata::{
     MessageMetadataMergeRequest, MetadataEntityKind, MetadataGetRequest, MetadataResponse,
@@ -191,10 +205,11 @@ pub use prompt::{
     BusPromptAdmission, CommandExpectedRevision, CommandQueueAction, CommandQueueEntry,
     CommandQueueMutationRequest, CommandQueueMutationResponse, CommandQueueReceipt,
     CommandQueueSnapshot, CommandQueueState, CommandQueueTransition, CompactRequest,
-    CompactResponse, InterruptRequest, InterruptResponse, NativeQueueSettlement,
-    OperatorPromptAdmission, PromptRequest, PromptResponse, SteerCapability, SteerDelivery,
-    SteerRequest, SteerResponse, TurnObservation, TurnObservationStamp, TurnState, WarmRequest,
-    WarmResponse,
+    CompactResponse, InterruptRequest, InterruptResponse, NativeQueueItemOrigin,
+    NativeQueueOverflowItem, NativeQueueSendNowEvent, NativeQueueSendNowTrigger,
+    NativeQueueSettlement, NativeQueueState, NativeQueueTrayItem, OperatorPromptAdmission,
+    PromptRequest, PromptResponse, SteerCapability, SteerDelivery, SteerRequest, SteerResponse,
+    TurnObservation, TurnObservationStamp, TurnState, WarmRequest, WarmResponse,
 };
 pub use register::{
     HeartbeatRequest, HeartbeatResponse, MemberListRequest, MemberListResponse, MemberSummary,
@@ -233,3 +248,11 @@ pub use agents::{
     RuntimeSupervisionReason, RuntimeSupervisionReport, RuntimeSupervisionState,
     MAX_RUNTIME_SUPERVISION_REVISION,
 };
+
+pub use proxy::{
+    PluginInterfaceVersion, ProxyControlOperation, ProxyControlRefusalCode, ProxyDiscoveryError,
+    ProxyDiscoveryHealth, ProxyErrorCode, ProxyPluginStatus, ProxyProtocol,
+    ProxyRegistrationSummary, ProxyStatusRequest,
+};
+
+pub use proxy::{PluginRegistration, ProxyCapability, RegisterPlugin};

@@ -14,7 +14,7 @@ describe("credential management scope", () => {
     const reader = await issueOperatorBearerToken({ name: "recorder", scopes: ["message:read", "agent:read"] }, deps);
     const admin = await issueOperatorBearerToken({ name: "admin", scopes: ["admin:*"] }, deps);
     const dispatch = makeDispatch({ db: async () => db, canonicalDb: () => db, authMode: "remote", now: deps.now });
-    const before = (await db.execute("SELECT * FROM rest_bearer_token ORDER BY token_id")).rows;
+    const before = (await db.execute("SELECT * FROM credentials ORDER BY credential_id")).rows;
     const responses: { status: number; body: unknown }[] = [];
     for (const [method, path, body] of [
       ["POST", "/api/v1/auth/tokens", { scopes: ["message:read"] }],
@@ -39,7 +39,7 @@ describe("credential management scope", () => {
     }));
     expect(refreshWithoutSecret.status).toBe(400);
     // Authentication usage timestamps may advance; credential authority cannot.
-    const after = (await db.execute("SELECT * FROM rest_bearer_token ORDER BY token_id")).rows;
+    const after = (await db.execute("SELECT * FROM credentials ORDER BY credential_id")).rows;
     expect(after.map(({ last_used_at: _, ...row }) => row)).toEqual(before.map(({ last_used_at: _, ...row }) => row));
     db.close();
   });
@@ -65,27 +65,37 @@ describe("credential management scope", () => {
     } finally { db.close(); }
   });
 
-  it("admin:* retains mint/revoke; local operator bootstrap remains explicit", async () => {
+  it("admin:* retains mint/revoke; legacy operator-token route is removed and daemon token mints scoped tokens", async () => {
     const db = createClient({ url: ":memory:" });
     await initSchema(db);
-    const dispatch = makeDispatch({ db: async () => db, authMode: "local", now: () => 1000 });
-    const bootstrap = await dispatch(new Request("http://localhost/api/v1/auth/operator-token", {
-      method: "POST", headers: { "content-type": "application/json" },
+    const dispatch = makeDispatch({
+      db: async () => db,
+      authMode: "local",
+      verifyLocalOperatorToken: async (token) => token === "nx_op_scope_admin",
+      now: () => 1000,
+    });
+    const removed = await dispatch(new Request("http://localhost/api/v1/auth/operator-token", {
+      method: "POST", headers: { "content-type": "application/json", "x-nexus-operator-token": "nx_op_scope_admin" },
       body: JSON.stringify({ name: "operator", scopes: ["admin:*"] }),
     }));
-    expect(bootstrap.status).toBe(201);
-    const admin = await bootstrap.json() as { accessToken: string };
+    expect(removed.status).toBe(404);
+    const mintAdmin = await dispatch(new Request("http://localhost/api/v1/auth/tokens", {
+      method: "POST", headers: { "x-nexus-operator-token": "nx_op_scope_admin", "content-type": "application/json" },
+      body: JSON.stringify({ name: "operator", scopes: ["admin:*"] }),
+    }));
+    expect(mintAdmin.status).toBe(201);
+    const admin = await mintAdmin.json() as { accessToken: string };
     const issued = await dispatch(new Request("http://localhost/api/v1/auth/tokens", {
       method: "POST", headers: { authorization: `Bearer ${admin.accessToken}`, "content-type": "application/json" },
       body: JSON.stringify({ scopes: ["message:read", "agent:read"] }),
     }));
     expect(issued.status).toBe(201);
     const child = await issued.json() as { tokenId: string; accessToken: string };
-    const forbiddenBootstrap = await dispatch(new Request("http://localhost/api/v1/auth/operator-token", {
+    const forbiddenMint = await dispatch(new Request("http://localhost/api/v1/auth/tokens", {
       method: "POST", headers: { authorization: `Bearer ${child.accessToken}`, "content-type": "application/json" },
       body: JSON.stringify({ name: "not-local", scopes: ["admin:*"] }),
     }));
-    expect(forbiddenBootstrap.status).toBe(403);
+    expect(forbiddenMint.status).toBe(403);
     const revoked = await dispatch(new Request(`http://localhost/api/v1/auth/tokens/${child.tokenId}`, {
       method: "DELETE", headers: { authorization: `Bearer ${admin.accessToken}` },
     }));

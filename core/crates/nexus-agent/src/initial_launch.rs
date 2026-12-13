@@ -442,6 +442,7 @@ impl Agent {
             initial_prompt,
             lifecycle,
             None,
+            None,
         )
     }
 
@@ -458,6 +459,7 @@ impl Agent {
         initial_prompt: bool,
         lifecycle: Arc<dyn DeferredInitialLaunchLifecycle>,
         mcp_hub: Option<nexus_common::McpHubLaunchConfig>,
+        initial_session_mode: Option<String>,
     ) -> impl std::future::Future<Output = Result<InitialLaunchOpen, ContractError>> + 'a {
         let mut guard = OpenGuard {
             pending: Some(PendingObservation(sink)),
@@ -473,7 +475,8 @@ impl Agent {
                 self.native_authentication
             };
             let resolved_memory = self.resolve_agent_memory(&env, None);
-            let env = Self::merge_resolved_memory_env(&resolved_memory, env);
+            let mut env = Self::merge_resolved_memory_env(&resolved_memory, env);
+            crate::service::ensure_session_id_env(&mut env, &session);
             let ctx = LaunchCtx {
                 cwd,
                 native_authentication: policy,
@@ -487,6 +490,7 @@ impl Agent {
                 memory_limits: resolved_memory.scope_limits(),
                 env_remove: resolved_memory.unset_env,
                 mcp_hub,
+                initial_session_mode,
                 ..Default::default()
             };
             let adapter = match guard.pending.as_ref().unwrap().0.as_ref() {

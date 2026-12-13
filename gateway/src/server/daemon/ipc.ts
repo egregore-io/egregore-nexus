@@ -13,7 +13,16 @@ const ENDPOINT_MANIFEST = "daemon-ipc-endpoint.json";
 
 export type DaemonCallerKind = "agent" | "human" | "app" | "notification";
 export type DaemonCallerLocality = "local" | "external" | "trusted";
-export type DaemonCallerTier = "agent" | "admin";
+export type DaemonCallerTier = "agent" | "admin" | "system";
+
+export interface DeviceCallerAuthority {
+  deviceId: string;
+  sessionId: string;
+  keyEpoch: number;
+  policyRevision: number;
+  grantRevision: number;
+  operationId?: string;
+}
 
 export interface DaemonIpcCaller {
   name?: string;
@@ -27,7 +36,29 @@ export interface DaemonIpcCaller {
   access?: string;
   principalId?: string;
   tier: DaemonCallerTier;
+  deviceAuthority?: DeviceCallerAuthority;
 }
+
+/** T-1234: session id of the Gateway's own service principal on daemon IPC. */
+export const GATEWAY_SERVICE_SESSION_ID = "gateway-service";
+
+/**
+ * T-1234: the Gateway's own principal for its background daemon calls (projection reads, device
+ * authority sync, hook metadata merge, delivery settlement, caller resolution). It is an app, not
+ * a human: the daemon admits it only for Gateway-internal methods and it never passes an operator
+ * check. Request-driven calls carry the request's caller instead (see api/daemonQueryCaller.ts).
+ */
+export const GATEWAY_SERVICE_IPC_CALLER: DaemonIpcCaller = Object.freeze({
+  name: "Nexus Gateway",
+  project: "default",
+  sessionId: GATEWAY_SERVICE_SESSION_ID,
+  runtimeId: GATEWAY_SERVICE_SESSION_ID,
+  kind: "app",
+  locality: "local",
+  access: "gateway",
+  principalId: "gateway",
+  tier: "admin",
+}) as DaemonIpcCaller;
 
 export type DaemonIpcCall =
   | {
@@ -115,6 +146,15 @@ export type ResolvedDaemonReplyTarget =
       messageId?: string;
     };
 
+const daemonOperatorTokenCache = new Map<string, { daemonBootId: string; token: string }>();
+
+function safeTokenEqual(expectedToken: string, actualToken: string): boolean {
+  const expected = Buffer.from(expectedToken, "utf8");
+  const actual = Buffer.from(actualToken, "utf8");
+  if (expected.length === 0 || expected.length !== actual.length) return false;
+  return timingSafeEqual(expected, actual);
+}
+
 /** Verify a local HTTP request's daemon IPC boot token in constant time. */
 export async function verifyDaemonIpcToken(
   presentedToken: string,
@@ -125,10 +165,44 @@ export async function verifyDaemonIpcToken(
   try {
     const nexusHome = options.nexusHome ?? resolveNexusHome();
     const endpoint = await readEndpoint(nexusHome, options.signal);
-    const expected = Buffer.from(endpoint.token, "utf8");
-    const actual = Buffer.from(clean, "utf8");
-    if (expected.length === 0 || expected.length !== actual.length) return false;
-    return timingSafeEqual(expected, actual);
+    return safeTokenEqual(endpoint.token, clean);
+  } catch {
+    return false;
+  }
+}
+
+/** Verify a loopback CLI/admin `nx_op_...` token against the daemon's authoritative `local.operator.token`. */
+export async function verifyDaemonOperatorToken(
+  presentedToken: string,
+  options: DaemonIpcCallOptions = {},
+): Promise<boolean> {
+  const clean = presentedToken.trim();
+  if (!clean) return false;
+  const nexusHome = options.nexusHome ?? resolveNexusHome();
+  try {
+    const endpoint = await readEndpoint(nexusHome, options.signal);
+    const cached = daemonOperatorTokenCache.get(nexusHome);
+    if (
+      cached &&
+      cached.daemonBootId === endpoint.daemonBootId &&
+      safeTokenEqual(cached.token, clean)
+    ) {
+      return true;
+    }
+    const res = await callDaemonQuery<{ token?: unknown; daemonBootId?: unknown }>(
+      "local.operator.token",
+      {},
+      GATEWAY_SERVICE_IPC_CALLER,
+      options,
+    );
+    const liveToken = typeof res?.token === "string" ? res.token.trim() : "";
+    if (!liveToken) return false;
+    const liveBootId =
+      typeof res?.daemonBootId === "string" && res.daemonBootId.trim()
+        ? res.daemonBootId.trim()
+        : endpoint.daemonBootId;
+    daemonOperatorTokenCache.set(nexusHome, { daemonBootId: liveBootId, token: liveToken });
+    return safeTokenEqual(liveToken, clean);
   } catch {
     return false;
   }
@@ -145,15 +219,7 @@ export async function resolveLocalCallerByClientKey(
     const resolved = await callDaemonQuery<ResolvedLocalCaller>(
       "local.caller.resolve",
       { clientKey: clean },
-      {
-        name: "operator",
-        project: "default",
-        sessionId: "local-operator",
-        runtimeId: "local-operator",
-        kind: "human",
-        locality: "local",
-        tier: "admin",
-      },
+      GATEWAY_SERVICE_IPC_CALLER,
       options,
     );
     if (!resolved || typeof resolved.name !== "string" || !resolved.name.trim()) {
@@ -200,13 +266,38 @@ export async function resolveDaemonReplyTarget(
 }
 
 function toDaemonIpcCaller(caller: GatewayCallerIdentity): DaemonIpcCaller {
-  const name = caller.name.trim();
   const project = caller.project.trim() || "default";
+  if (caller.devicePrincipal) {
+    const dp = caller.devicePrincipal;
+    const name = caller.name.trim() || dp.deviceId;
+    return {
+      name,
+      project,
+      sessionId: dp.sessionId,
+      runtimeId: dp.sessionId,
+      kind: "human",
+      locality: "external",
+      access: "device",
+      principalId: `device:${dp.deviceId}`,
+      tier: "agent",
+      deviceAuthority: {
+        deviceId: dp.deviceId,
+        sessionId: dp.sessionId,
+        keyEpoch: dp.keyEpoch,
+        policyRevision: dp.policyRevision,
+        grantRevision: dp.grantRevision,
+      },
+    };
+  }
+  const name = caller.name.trim();
   const sessionId = nonEmptyString(caller.sessionId);
   const runtimeId = nonEmptyString(caller.runtimeId);
   const agentId = nonEmptyString(caller.agentId);
   const clientKey = nonEmptyString(caller.clientKey);
-  const access = nonEmptyString(caller.access);
+  const access =
+    caller.access === "peer" && caller.peerLinkMode === "owner"
+      ? "peer:owner"
+      : nonEmptyString(caller.access);
   const principalId = nonEmptyString(caller.principalId);
   return {
     ...(name ? { name } : {}),
@@ -285,7 +376,7 @@ export async function readDaemonBootId(options: DaemonIpcCallOptions = {}): Prom
 export async function openDaemonAcpChannel(
   target: AcpChannelSelector,
   caller: DaemonIpcCaller,
-  options: DaemonIpcCallOptions & { intent?: "initial-launch-authentication"; contextDescriptor?: boolean } = {},
+  options: DaemonIpcCallOptions & { intent?: "initial-launch-authentication"; contextDescriptor?: boolean; backpressureTimeoutMs?: number } = {},
 ): Promise<DaemonAcpChannel> {
   if (options.intent !== undefined && options.intent !== "initial-launch-authentication") throw new TypeError("invalid ACP channel intent");
   // Initial-launch channels have no descriptor seam; never request one there.
@@ -299,7 +390,7 @@ export async function openDaemonAcpChannel(
     call: { mode: "query", method: "agent.acp.channel.open", params: { protocolVersion: 1, ...target, access: "control", ...(options.intent === undefined ? {} : { intent: options.intent }),
       ...(options.contextDescriptor ? { [ACP_SEAM_OPEN_FIELD]: true } : {}) } },
   };
-  return connectAcpChannel(endpoint.path, request, target, options.timeoutMs ?? DEFAULT_TIMEOUT_MS, options.signal);
+  return connectAcpChannel(endpoint.path, request, target, options.timeoutMs ?? DEFAULT_TIMEOUT_MS, options.signal, options.backpressureTimeoutMs);
 }
 
 export class DaemonIpcError extends Error {

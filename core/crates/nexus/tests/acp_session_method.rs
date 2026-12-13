@@ -297,6 +297,7 @@ async fn ipc_requires_boot_token_and_registered_caller() {
         access: None,
         principal_id: None,
         tier: Tier::Agent,
+        device_authority: None,
     };
     assert!(handle_request(&state, "boot", query("boot", Some(caller)))
         .await
@@ -482,4 +483,104 @@ async fn typed_and_picker_switch_share_bound_control_and_never_submit_a_turn() {
         assert!(result.get("delivered").is_none());
     }
     assert_eq!(*terminal.0.lock().unwrap(), vec![choice.clone(), choice]);
+}
+
+/// T-1234 2(b): the daemon applies the one shared agent-access rule, protection included.
+/// T-1296: an admin-tier (privileged) agent has operator authority and reaches protected agents
+/// too, as the local operator does; a system identity's reach still stops at them.
+#[tokio::test]
+async fn admin_agent_reaches_protected_agents_and_system_identity_stops_on_the_daemon() {
+    let (mut state, store, mut caller) = fixture().await;
+    state.agent = Arc::new(NativeFixture::default());
+    Agents::new(&store)
+        .create(NewAgent {
+            agent_id: "agent-protected".into(),
+            project: "demo".into(),
+            name: Some("protected".into()),
+            default_harness: Some("claude".into()),
+            role: None,
+            tier: Some("admin".into()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+    Sessions::new(&store)
+        .create(NewSession {
+            session_id: SessionId("runtime-protected".into()),
+            name: Some("protected".into()),
+            agent: Some("claude".into()),
+            kind: "agent".into(),
+            role: None,
+            tier: "admin".into(),
+            harness_session_id: None,
+            client_key: Some("protected-key".into()),
+            cwd: None,
+            project: "demo".into(),
+            transport: Some("acp".into()),
+        })
+        .await
+        .unwrap();
+    Sessions::new(&store)
+        .set_agent_id(&SessionId("runtime-protected".into()), "agent-protected")
+        .await
+        .unwrap();
+    AgentRuntimes::new(&store)
+        .create(NewAgentRuntime {
+            runtime_id: "runtime-protected".into(),
+            agent_id: "agent-protected".into(),
+            harness: "claude".into(),
+            cwd: None,
+            transport: Some("acp".into()),
+            presence: Some("online".into()),
+            active: true,
+        })
+        .await
+        .unwrap();
+    let protected = json!({"agentId":"agent-protected","expectedSessionId":"runtime-protected"});
+    let ordinary = json!({"agentId":"agent-config","expectedSessionId":"runtime-config"});
+    // An admin-tier agent (not a human): reaches the ordinary agent and the protected one.
+    caller.agent_id = Some(nexus_contracts::AgentId("agent-admin".into()));
+    caller.session = SessionId("admin-agent-session".into());
+    caller.name = "admin-agent".into();
+    assert!(dispatch(
+        &state,
+        Some(caller.clone()),
+        request("agent.acp.state", ordinary.clone())
+    )
+    .await
+    .error
+    .is_none());
+    assert!(dispatch(
+        &state,
+        Some(caller.clone()),
+        request("agent.acp.state", protected.clone())
+    )
+    .await
+    .error
+    .is_none());
+    // A system identity reaches the ordinary agent but not the protected one.
+    let mut system = caller.clone();
+    system.tier = nexus_contracts::Tier::System;
+    assert!(dispatch(&state, Some(system.clone()), request("agent.acp.state", ordinary))
+        .await
+        .error
+        .is_none());
+    assert_eq!(
+        dispatch(&state, Some(system), request("agent.acp.state", protected.clone()))
+            .await
+            .error
+            .unwrap()
+            .code,
+        codes::UNAUTHORIZED
+    );
+    // The local operator (a human admin) reaches it.
+    caller.agent_id = None;
+    caller.session = SessionId("local-operator".into());
+    caller.name = "operator".into();
+    assert!(
+        dispatch(&state, Some(caller), request("agent.acp.state", protected))
+            .await
+            .error
+            .is_none()
+    );
 }

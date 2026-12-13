@@ -20,6 +20,7 @@ import { GatewayChangeBus } from "@server/store/changeBus";
 import { createGatewayStore } from "@server/store/client";
 import { Kind, Locality, Tier, type SendRequest } from "@shared/types";
 import { makeDispatch } from "../../routes/api/v1/$";
+import { asLocalOperator, testLocalOperatorDeps } from "../../test/localOperator";
 import { PeerBusBridge } from "./busBridge";
 import { PeerLinkManager } from "./manager";
 import { PEER_WS_PATH, type PeerHitlStatusSummary } from "./protocol";
@@ -305,7 +306,8 @@ async function createTalkNode(name: string, ownerName: string): Promise<TalkNode
   } as unknown as SessionFanoutHub;
 
   let managerRef: PeerLinkManager | undefined;
-  const dispatch = makeDispatch({
+  const dispatch = asLocalOperator(makeDispatch({
+    ...testLocalOperatorDeps,
     db: async () => db,
     readDb: async () => {
       throw new Error("legacy read DB should not be queried in Talk-only tests");
@@ -329,7 +331,7 @@ async function createTalkNode(name: string, ownerName: string): Promise<TalkNode
     }),
     peerLinks: () => managerRef,
     peerBus: () => bridgeRef,
-  });
+  }));
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const chunks: Buffer[] = [];

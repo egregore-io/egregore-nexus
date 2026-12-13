@@ -5,7 +5,7 @@ from pathlib import Path
 import unittest
 
 import httpx
-import egregore_nexus as sdk
+import egregore.nexus as sdk
 
 
 BOOT = "boot-test"

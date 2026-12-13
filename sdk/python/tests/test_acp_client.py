@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from websockets.asyncio.server import serve
 
-from egregore_nexus import (AcpAuth, AcpClient, AcpClosedError, AcpRemoteError,
+from egregore.nexus import (AcpAuth, AcpClient, AcpClosedError, AcpRemoteError,
                             AcpProtocolError, AcpIncompleteCloseError, TransportError)
 
 
@@ -83,7 +83,7 @@ class AcpClientTests(unittest.IsolatedAsyncioTestCase):
                    dict(human_cookie='human\r\n', csrf='csrf'),
                    dict(human_cookie='human', csrf='bad,protocol'),
                    dict(human_cookie='human', csrf='bad protocol')]
-        with patch('egregore_nexus.acp_transport.connector') as connect:
+        with patch('egregore.nexus.acp_transport.connector') as connect:
             for value in invalid:
                 for mixed in (False, True):
                     params = dict(value)
@@ -122,7 +122,7 @@ class AcpClientTests(unittest.IsolatedAsyncioTestCase):
                    'https://example.com.', 'HTTPS://EXAMPLE.COM',
                    'https://%65xample.com', 'https://[fe80::1%25eth0]',
                    'https://example..com', 'https:///example.com']
-        with patch('egregore_nexus.acp_transport.connector') as connect:
+        with patch('egregore.nexus.acp_transport.connector') as connect:
             for gateway in invalid:
                 with self.subTest(gateway=gateway):
                     with self.assertRaises(ValueError):
@@ -156,7 +156,7 @@ class Deny(importlib.abc.MetaPathFinder):
         if fullname.split('.')[0] in ('httpx', 'websockets'):
             raise ImportError('dependency intentionally absent')
 sys.meta_path.insert(0, Deny())
-from egregore_nexus import AcpAuth, AcpClient, AcpClosedError
+from egregore.nexus import AcpAuth, AcpClient, AcpClosedError
 owner = AcpClient('https://example.com', auth=AcpAuth(human_cookie='human', csrf='csrf'))
 owner.agents.bind('agent', 'session').acp.connect()
 owner.revoke()
@@ -266,7 +266,7 @@ assert 'httpx' not in sys.modules and 'websockets' not in sys.modules
         await owner.wait_closed()
 
     async def test_revoke_during_ready_receive_drops_future_disclosure(self):
-        from egregore_nexus.acp_channel import AcpChannel
+        from egregore.nexus.acp_channel import AcpChannel
         receive_ready = asyncio.Event(); deliver = asyncio.Event(); finish_close = asyncio.Event()
         original_start = AcpChannel._start
         async def peer(ws):
@@ -299,7 +299,7 @@ assert 'httpx' not in sys.modules and 'websockets' not in sys.modules
             await ws.recv(); received.set(); await ws.wait_closed()
         owner, acp = await self.owner_peer(peer)
         channel = await acp.connect()
-        from egregore_nexus.acp_json import parse_acp
+        from egregore.nexus.acp_json import parse_acp
         # Settle the existing response future and revoke synchronously before the
         # application's shield waiter resumes: disclosure is a separate boundary.
         waiter = asyncio.create_task(channel.request_raw('{"jsonrpc":"2.0","id":"owned","method":"fixture/read","params":{}}'))
@@ -332,7 +332,7 @@ assert 'httpx' not in sys.modules and 'websockets' not in sys.modules
             release.set(); await asyncio.gather(acquiring, return_exceptions=True)
 
     async def test_late_ready_socket_is_owned_and_joined_after_revoke_and_close_waiter_cancel(self):
-        from egregore_nexus import acp_transport
+        from egregore.nexus import acp_transport
         ready = asyncio.Event(); cancelled = asyncio.Event(); release = asyncio.Event(); closed = asyncio.Event()
         async def peer(ws):
             await ws.wait_closed(); closed.set()
@@ -369,8 +369,8 @@ assert 'httpx' not in sys.modules and 'websockets' not in sys.modules
         self.assertFalse(owner._acp_channels or owner._acp_connections or owner._acp_connecting or owner._acp_socket_cleanups)
 
     async def test_caller_cancellation_during_owned_ready_socket_cleanup_does_not_lose_join(self):
-        import egregore_nexus.acp_channel as module
-        from egregore_nexus import acp_transport
+        import egregore.nexus.acp_channel as module
+        from egregore.nexus import acp_transport
         cleaning = asyncio.Event(); release = asyncio.Event(); closed = asyncio.Event()
         async def peer(ws):
             await ws.wait_closed(); closed.set()
@@ -409,7 +409,7 @@ assert 'httpx' not in sys.modules and 'websockets' not in sys.modules
                 observed.append(bool(owner._acp_connections))
                 owner.revoke()
             return original(coro, name=name, **kwargs)
-        with patch('egregore_nexus.acp_channel.asyncio.create_task', spawn):
+        with patch('egregore.nexus.acp_channel.asyncio.create_task', spawn):
             with self.assertRaises((AcpClosedError, asyncio.CancelledError)):
                 await acp.connect()
         await owner.wait_closed()
@@ -530,7 +530,7 @@ assert 'httpx' not in sys.modules and 'websockets' not in sys.modules
             release.set(); await owner.wait_closed()
 
     async def test_no_ambient_proxy_auth_or_refresh_is_used(self):
-        from egregore_nexus import acp_transport
+        from egregore.nexus import acp_transport
         selected = asyncio.get_running_loop().create_future()
         async def peer(ws):
             selected.set_result(dict(ws.request.headers)); await ws.wait_closed()
@@ -572,7 +572,7 @@ assert 'httpx' not in sys.modules and 'websockets' not in sys.modules
             loop.set_task_factory(asyncio.eager_task_factory)
             try: return create(coro, name=name, **kwargs)
             finally: loop.set_task_factory(previous)
-        with patch('egregore_nexus.acp_channel.asyncio.create_task', eager):
+        with patch('egregore.nexus.acp_channel.asyncio.create_task', eager):
             trigger.set()
             self.assertEqual(await asyncio.wait_for(observed, 1), 1, 'application handler polled before its owner/budget was registered')
 
@@ -609,7 +609,7 @@ assert 'httpx' not in sys.modules and 'websockets' not in sys.modules
         def fail(coro, *, name=None, **kwargs):
             if name == 'nexus-acp-connect': raise RuntimeError('fixture task construction failed')
             return create(coro, name=name, **kwargs)
-        with patch('egregore_nexus.acp_channel.asyncio.create_task', fail):
+        with patch('egregore.nexus.acp_channel.asyncio.create_task', fail):
             with self.assertRaisesRegex(RuntimeError, 'fixture task construction failed'):
                 await acquisition
         owner.revoke(); await owner.wait_closed()
@@ -645,7 +645,7 @@ assert 'httpx' not in sys.modules and 'websockets' not in sys.modules
         acquiring = closing = reached = None
         try:
             loop.set_task_factory(asyncio.eager_task_factory)
-            with patch('egregore_nexus.acp_channel.asyncio.create_task', reentrant):
+            with patch('egregore.nexus.acp_channel.asyncio.create_task', reentrant):
                 acquiring = create(acquire())
                 reached = create(entered.wait())
                 done, _ = await asyncio.wait((acquiring, reached), timeout=1, return_when=asyncio.FIRST_COMPLETED)
@@ -677,7 +677,7 @@ assert 'httpx' not in sys.modules and 'websockets' not in sys.modules
         loop = asyncio.get_running_loop(); previous = loop.get_task_factory()
         try:
             loop.set_task_factory(asyncio.eager_task_factory)
-            with patch('egregore_nexus.acp_channel.asyncio.create_task', fail):
+            with patch('egregore.nexus.acp_channel.asyncio.create_task', fail):
                 with self.assertRaisesRegex(RuntimeError, 'fixture task construction failed'):
                     await acquisition
             await asyncio.wait_for(owner.close(), 1)

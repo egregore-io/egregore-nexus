@@ -250,6 +250,7 @@ fn capabilities(version: u32, events: &[&str]) -> GatewayHookCapabilities {
         protocol_version: version,
         generation: "hook-fixture-v1".into(),
         events: events.iter().map(|event| (*event).into()).collect(),
+        active_events: None,
     }
 }
 

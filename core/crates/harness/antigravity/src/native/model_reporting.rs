@@ -563,9 +563,20 @@ pub fn capture_response_source_in_brain_root(
                     }
                     // Pin to the first valid conversation id seen so subagent hooks with a different
                     // conversationId cannot hijack model reporting onto a foreign transcript.
+                    // When no explicit `retained_root` was requested, a verified root `SessionStart`
+                    // (`rootConversationId == conversationId`) rotates the root (e.g. account switch
+                    // or new conversation after a 429) without letting subagents hijack it.
+                    let is_verified_root_start = record.event.as_deref() == Some("SessionStart")
+                        && record.root_conversation_id.as_deref() == Some(conv_id.as_str());
                     if let Some(root) = pinned_root.as_deref() {
                         if conv_id != root {
-                            continue;
+                            if retained_root.is_none() && is_verified_root_start {
+                                pinned_root = Some(conv_id.clone());
+                                saw_session_start = true;
+                                selected = None;
+                            } else {
+                                continue;
+                            }
                         }
                     } else {
                         pinned_root = Some(conv_id.clone());

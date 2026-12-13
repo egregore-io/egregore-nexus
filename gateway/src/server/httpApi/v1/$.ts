@@ -10,15 +10,17 @@
 // sender and command-intent writes. No cookie / unknown cookie → existing
 // behavior (no caller) for routes that require one.
 
+import { randomUUID } from "node:crypto";
 import { handle } from "@server/api/router";
 import { canonicalApiPath } from "@server/api/canonicalPath";
 import type { ApiRequest, ReadDbGetter } from "@server/api/router";
-import type {
-  CommandIntentSender,
-  HookDiagnosticsReader,
-  MessagePostSender,
-  PrincipalScope,
-  SourceRegistryReader,
+import {
+  GatewayError,
+  type CommandIntentSender,
+  type HookDiagnosticsReader,
+  type MessagePostSender,
+  type PrincipalScope,
+  type SourceRegistryReader,
 } from "@server/api/http";
 import { createReadDb, type ReadDb } from "@drizzle/client";
 import {
@@ -29,15 +31,11 @@ import {
   revokeBearerToken,
 } from "@server/identity/bearer";
 import type { GatewayCallerIdentity } from "@server/api/http";
-import {
-  AGENT_ATTACH_SCOPE,
-  AGENT_LIFECYCLE_SCOPE,
-  AGENT_LAUNCH_SCOPE,
-  MCP_PROVIDE_SCOPE,
-  principalHasScope,
-  principalMeetsTier,
-} from "@server/auth/principal";
+import { daemonIpcCallerFor } from "@server/api/daemonQueryCaller";
+import { authorize, type Action } from "@server/permissions/authorize";
 import { Kind, Locality, Tier, type RuntimeSubagentSummary } from "@shared/types";
+import { gatewayNowStore } from "@server/now/index";
+import type { GatewayNowStore } from "@server/now/nowStore.mjs";
 import {
   isLocalOperatorCaller,
   isLocalOperatorWebAuthMode,
@@ -59,6 +57,7 @@ import {
 } from "@server/messagePost/commandIngress";
 import {
   COMMAND_KINDS,
+  assertLifecycleOperator,
   createCommandIngressSubmitter,
   daemonQueryCaller,
   type CommandIngressOptions,
@@ -99,12 +98,17 @@ import type { PeerRelay } from "@server/peer/relay";
 import { getPeerLink, isPeerAuthorizedForAgent } from "@server/peer/store";
 import {
   authorizeOriginRemoteSessionCaller,
+  proxyRemoteAgentDelete,
+  proxyRemoteAgentLifecycleStatus,
+  proxyRemoteAgentLifecycleSubmit,
+  proxyRemoteAgentSpawn,
   proxyRemoteSessionAcpRequestRespond,
   proxyRemoteSessionAcpRequestsList,
   proxyRemoteSessionEvents,
   proxyRemoteSessionFacts,
   proxyRemoteSessionHistory,
   proxyRemoteSessionRecording,
+  proxyRemoteSessionSwitchMode,
   resolveRemoteSessionTarget,
   type PeerHomeAuthorizedContext,
 } from "@server/peer/sessionProxy";
@@ -120,10 +124,23 @@ import {
 } from "@server/mcp/acl";
 import { browserMutationCsrfFailure } from "@server/auth/browserMutationAuth.mjs";
 import { DaemonIpcError } from "@server/daemon/ipc";
-import { callDaemonQuery } from "@server/daemon/ipcQuery.mjs";
+import { callDaemonQuery, GATEWAY_SERVICE_IPC_CALLER } from "@server/daemon/ipcQuery.mjs";
 import { boundAcpGrants, canAccessAcpTarget } from "@server/acp/authority";
-import { QUEUE_MODEL_SWITCH, createSessionAcpBackend, parseSessionAcpState, projectSessionModels, parseAcpRequest,
-  acpInitialization, acpError, ACP_READ_METHODS, type SessionAcpBackend } from "@server/acp/session";
+import { isOperatorControlCaller } from "@server/permissions/authorize";
+import { gatewayChangeBus } from "@server/store/changeBus";
+import {
+  QUEUE_MODEL_SWITCH,
+  createSessionAcpBackend,
+  parseSessionAcpState,
+  projectSessionModels,
+  parseAcpRequest,
+  acpInitialization,
+  acpError,
+  ACP_READ_METHODS,
+  type SessionAcpBackend,
+} from "@server/acp/session";
+import { gatewayPushEvents } from "@server/agui/pushEventsBus.mjs";
+import { buildSessionModelFrame } from "@server/agui/sessionModels";
 import {
   canonicalAgentAccessGrantsByAgentId,
   canonicalAgentSessionTarget,
@@ -141,11 +158,48 @@ import {
   canObserveAgentSession,
   withAgentSessionBinding,
 } from "../agui.observe";
+import {
+  handleDeviceRoutes,
+  isDeviceAdminRoute,
+  isDeviceAuthPublicRoute,
+  isDeviceAuthRoute,
+  isRemoteAccessSettingsRoute,
+} from "@server/devices/routes";
+import {
+  abortableSseResponse,
+  bindDeviceSseStream,
+  checkDeviceOperateGrant,
+  checkDevicePrincipalApiRoute,
+  isDeviceResourceAllowed,
+  isOwnerPasskeyCaller,
+} from "@server/devices/auth";
+import {
+  createDaemonDeviceAuthoritySync,
+  toDeviceDaemonIpcCaller,
+  type DeviceAuthoritySync,
+} from "@server/devices/coreSync";
+import { sharedDeviceSessionHub, type DeviceSessionHub } from "@server/devices/sessionHub";
+import {
+  DeviceStoreError,
+  reconcilePendingCoreDeviceAuthoritySync,
+  type RemoteAccessPolicyState,
+} from "@server/devices/store";
+import type { NodeSigningIdentity } from "@server/peer/nodeIdentity";
+import type { TunnelRelay } from "@server/remote/tunnelRelay";
+import { gatewayTunnelClient, gatewayTunnelRelay } from "@server/remote/registry";
+import type { TunnelClient } from "@server/remote/tunnelClient";
+import { inspectTunnelAuthHeaders } from "@server/remote/tunnelProtocol";
 
 /** Methods that may carry a JSON body. */
 const BODY_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const MAX_ACP_RESPOND_BODY_BYTES = 48 * 1024;
+const MAX_AGENT_LIFECYCLE_BODY_BYTES = 4 * 1024;
 const ALLOWED_ELICITATION_ACTIONS = new Set(["accept", "decline", "cancel"]);
+
+/** Operator lifecycle submit/status; identity is checked before the body or target is read. */
+function isAgentLifecyclePath(path: string): boolean {
+  return /^\/api\/v1\/agents\/[^/]+\/(?:lifecycle(?:\/[^/]+)?|recovery)$/.test(path.replace(/\/+$/, ""));
+}
 
 function isAcpRequestRespondPath(path: string, method: string): boolean {
   return (
@@ -166,6 +220,10 @@ async function toApiRequest(
   if (url.searchParams.getAll("expectedThreadId").length > 1) {
     // Reject duplicate conditional delete fences instead of silently keeping the last value.
     query.expectedThreadId = "";
+  }
+  if (isAgentLifecyclePath(url.pathname) && url.searchParams.getAll("sessionId").length > 1) {
+    // Reject a duplicated exact-session status fence instead of keeping the last value.
+    query.sessionId = "";
   }
   if (url.searchParams.getAll("node").length > 1) {
     // Reject duplicate remote node selectors instead of silently keeping the last value.
@@ -238,8 +296,9 @@ export interface DispatchDeps {
   /** Typed daemon query seam for settings and authenticated canonical metadata backfill. */
   daemonQuery?: <T = unknown>(
     method: string,
-    params?: unknown,
-    caller?: GatewayCallerIdentity,
+    params: unknown,
+    /** Required: pass the request's caller even when the type allows undefined (refused with 401). */
+    caller: GatewayCallerIdentity | undefined,
   ) => Promise<T>;
   /** Getter for the write-capable webconsole DB (for currentHuman). */
   db: () => Promise<Client>;
@@ -259,6 +318,8 @@ export interface DispatchDeps {
   authMode?: WebAuthMode;
   /** Optional local Gateway bus-token verifier for local CLI/MCP bridge requests. */
   verifyLocalIpcToken?: (token: string) => Promise<boolean>;
+  /** Optional verifier for daemon-minted `nx_op_...` operator tokens. */
+  verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
   /** Optional local daemon client-key resolver for local CLI/MCP agent requests. */
   resolveLocalClientKey?: (clientKey: string) => Promise<ResolvedLocalCaller | null>;
   /** Authoritative daemon reply-context resolver for implicit `{ verb: "reply" }` sends. */
@@ -298,6 +359,8 @@ export interface DispatchDeps {
   peerBus?: () => PeerBusBridge | undefined;
   /** Process-local opt-in peer relay for NATed peer links. */
   peerRelay?: () => PeerRelay | undefined;
+  /** Process-local remote tunnel relay. */
+  tunnelRelay?: () => TunnelRelay | undefined;
   /** Process-owned recording service. Called only after exact-session authorization. */
   recording?: () => RecordingReader | undefined;
   /** Native ACP session state/configuration. No new agent or subscriber is opened. */
@@ -324,6 +387,20 @@ export interface DispatchDeps {
   mcpAcl?: McpAclStore;
   /** Role lookup for `role:` ACL entries; default reads `agent_metadata` behind `db`. */
   mcpRoles?: McpRoleResolver;
+  /** Optional node signing identity seam for device enrollment/auth tests. */
+  nodeSigningIdentity?: () => NodeSigningIdentity;
+  /** Optional override for remote_access gate in unit tests. */
+  remoteAccessEnabled?: () => Promise<boolean> | boolean;
+  /** Optional WebAuthn origin allowlist resolver for tests. */
+  allowedWebAuthnOrigins?: (request: Request, policy: RemoteAccessPolicyState) => readonly string[];
+  /** Optional live remote-device WS/SSE teardown registry. */
+  deviceSessionHub?: DeviceSessionHub;
+  /** Optional Core device-authority IPC sync client (defaulted in realDispatchDeps). */
+  syncDeviceAuthority?: DeviceAuthoritySync;
+  /** Optional outbound remote tunnel client status/policy hook. */
+  tunnelClient?: () => TunnelClient | undefined;
+  /** Gateway-primary RAM NowStore for synchronous Class A reads. */
+  nowStore?: GatewayNowStore;
 }
 
 // ── lazy real webconsole DB (mirrors the lazy read-DB pattern) ────────────────
@@ -339,13 +416,13 @@ function getWriteDbLazy(): Promise<Client> {
 const realDispatchDeps: DispatchDeps = {
   sendNowAvailable: async () =>
     (await callDaemonQuery<{ available?: unknown }>(
-      "local.daemon.sendNowCapability", {}, { timeoutMs: 500 },
+      "local.daemon.sendNowCapability", {}, { timeoutMs: 500, caller: GATEWAY_SERVICE_IPC_CALLER },
     ))?.available === true,
   fetchRuntimeSubagents: async () => {
     try {
       const result = await callDaemonQuery<{
         byRuntimeId?: Record<string, RuntimeSubagentSummary[]>;
-      }>("local.runtime.subagents", {}, { timeoutMs: 250 });
+      }>("local.runtime.subagents", {}, { timeoutMs: 250, caller: GATEWAY_SERVICE_IPC_CALLER });
       return result?.byRuntimeId && typeof result.byRuntimeId === "object"
         ? result.byRuntimeId
         : {};
@@ -355,14 +432,14 @@ const realDispatchDeps: DispatchDeps = {
   },
   daemonQuery: async <T = unknown>(
     method: string,
-    params: unknown = {},
-    caller?: GatewayCallerIdentity,
+    params: unknown,
+    caller: GatewayCallerIdentity | undefined,
   ): Promise<T> => {
-    const ipcCaller = caller?.clientKey
-      ? await daemonQueryCaller(caller)
-      : undefined;
-    return callDaemonQuery<T>(method, params, ipcCaller ? { caller: ipcCaller } : {});
+    // T-1234 (2c): always the request's own principal; no admin stand-in for a missing caller.
+    const ipcCaller = await daemonIpcCallerFor(caller);
+    return callDaemonQuery<T>(method, params, { caller: ipcCaller });
   },
+  syncDeviceAuthority: createDaemonDeviceAuthoritySync(),
   db: () => getWriteDbLazy(),
   canonicalDb: () => getGatewayStore(),
   sourceRegistry: createDaemonSourceRegistry(),
@@ -374,9 +451,12 @@ const realDispatchDeps: DispatchDeps = {
   peerLinks: gatewayPeerLinkManager,
   peerBus: gatewayPeerBusBridge,
   peerRelay: gatewayPeerRelay,
+  tunnelRelay: gatewayTunnelRelay,
   mcpHub: gatewayMcpHub,
   resolveReplyTarget: resolveDaemonReplyTarget,
   recording: gatewayRecordingReader,
+  tunnelClient: gatewayTunnelClient,
+  nowStore: gatewayNowStore,
   requireLocalSocket: true,
 };
 
@@ -413,6 +493,36 @@ export function makeDispatch(deps: DispatchDeps) {
       nexusHome: deps.commandIngress?.nexusHome,
     });
 
+  // Bounded in-memory operator lifecycle status tracker for `POST/GET /api/v1/agents/:id/lifecycle`.
+  interface LifecycleRecord {
+    commandId: string;
+    agentId: string;
+    sessionId: string;
+    action: "restart" | "stop" | "resume";
+    journalStatus: "pending" | "claimed" | "done" | "error";
+    phase: "queued" | "waiting_for_idle" | "stopping" | "resuming" | "stopped" | "resumed" | "failed" | "unknown" | "cancelled";
+    reason?: "busy" | "not_running" | "resume_failed" | "outcome_unconfirmed";
+    createdAt: number;
+    revision: number;
+    seq: number;
+  }
+  const lifecycleJobs = new Map<string, LifecycleRecord>();
+  const lifecycleIdemKeys = new Map<string, string>();
+  let lifecycleSeq = 0;
+  const rememberLifecycleJob = (rec: LifecycleRecord, idemKey?: string) => {
+    lifecycleJobs.set(rec.commandId, rec);
+    if (idemKey) lifecycleIdemKeys.set(idemKey, rec.commandId);
+    if (lifecycleJobs.size > 256) {
+      const oldest = lifecycleJobs.keys().next().value;
+      if (oldest) {
+        lifecycleJobs.delete(oldest);
+        for (const [k, v] of lifecycleIdemKeys) {
+          if (v === oldest) lifecycleIdemKeys.delete(k);
+        }
+      }
+    }
+  };
+
   return async function dispatch(
     request: Request,
     peerAuth?: PeerHomeAuthorizedContext,
@@ -433,13 +543,18 @@ export function makeDispatch(deps: DispatchDeps) {
       }
     }
     const mode = deps.authMode ?? webAuthModeFromEnv(process.env);
+    const socketLocality = currentSocketLocality();
+    const isTunneled = Boolean(socketLocality?.remoteAddress?.startsWith("tunnel:"));
     if (!peerAuth) {
       const csrfFailure = browserMutationCsrfFailure(request, {
         enforce: !isLocalOperatorWebAuthMode(mode),
+        tunneled: isTunneled,
+        expectedOrigin: socketLocality?.tunnelPublicOrigin,
       });
       if (csrfFailure) return csrfFailure;
     }
-    const skipBody = isAcpRequestRespondPath(canonicalPath, request.method);
+    const skipBody = isAcpRequestRespondPath(canonicalPath, request.method)
+      || isAgentLifecyclePath(canonicalPath);
     const apiReq = await toApiRequest(request, { skipBody });
     apiReq.path = canonicalPath;
 
@@ -452,53 +567,336 @@ export function makeDispatch(deps: DispatchDeps) {
     if (peerAuth) {
       apiReq.caller = peerAuth.caller;
     } else {
-      const publicHealth = apiReq.method === "GET"
+      const publicHealth = !isTunneled && apiReq.method === "GET"
         && (apiReq.path === "/api/v1/health" || apiReq.path === "/api/v1/health/live");
-      const identity = publicHealth ? { caller: undefined } : await resolveGatewayCaller(request, { ...deps, authMode: mode }, {
+      const publicDeviceAuth = isDeviceAuthPublicRoute(apiReq.method, apiReq.path);
+      const isDeviceAuthInfo = apiReq.method === "GET" && apiReq.path === "/api/v1/device-auth/info";
+      if (isTunneled && !isDeviceAuthRoute(apiReq.path)) {
+        const authCheck = inspectTunnelAuthHeaders(request.headers);
+        if (authCheck.hasDisallowedAuth) {
+          return json(
+            {
+              error: {
+                code: "forbidden",
+                message: "only owner device credentials are permitted over remote tunnel",
+              },
+            },
+            403,
+          );
+        }
+        if (!authCheck.hasDeviceCred) {
+          return json(
+            {
+              error: {
+                code: "unauthorized",
+                message: "owner device authentication required over remote tunnel",
+              },
+            },
+            401,
+          );
+        }
+      }
+      const identity = (publicHealth || (publicDeviceAuth && !isDeviceAuthInfo)) ? { caller: undefined } : await resolveGatewayCaller(request, { ...deps, authMode: mode }, {
         rejectInvalidExplicit:
-          isCredentialManagementRoute(apiReq) || isSessionAcpRoute(apiReq) || isRelayAdminRoute(apiReq),
-        requireIdentity: !isBearerRefreshRoute(apiReq) && requiresHumanLogin(apiReq.method, apiReq.path),
-        allowLocalIpc: isLocalIpcBusRoute(apiReq),
+          isDeviceAuthInfo
+            ? false
+            : isTunneled
+              || isCredentialManagementRoute(apiReq) || isSessionAcpRoute(apiReq) || isRelayAdminRoute(apiReq)
+              || isDeviceAdminRoute(apiReq.path) || isDeviceAuthRoute(apiReq.path)
+              || isRemoteAccessSettingsRoute(apiReq.path) || isAgentLifecyclePath(apiReq.path),
+        requireIdentity:
+          !isDeviceAuthInfo
+          && !isBearerRefreshRoute(apiReq)
+          && !isDeviceAuthRoute(apiReq.path)
+          && !(isLocalOperatorWebAuthMode(mode) && isLocalLinkAdminPath(apiReq.path))
+          && (isTunneled || requiresHumanLogin(apiReq.method, apiReq.path)),
+        allowLocalIpc: !isTunneled && isLocalIpcBusRoute(apiReq),
       });
       if ("rejection" in identity) return identity.rejection;
       apiReq.caller = identity.caller;
 
+      if (isTunneled && !isDeviceAuthRoute(apiReq.path)) {
+        if (!apiReq.caller) {
+          return json(
+            {
+              error: {
+                code: "unauthorized",
+                message: "owner device authentication required over remote tunnel",
+              },
+            },
+            401,
+          );
+        }
+        if (!apiReq.caller.devicePrincipal && !isOwnerPasskeyCaller(apiReq.caller)) {
+          return json(
+            {
+              error: {
+                code: "forbidden",
+                message: "only owner device credentials are permitted over remote tunnel",
+              },
+            },
+            403,
+          );
+        }
+      }
+
       const tokenRoute = await handleBearerTokenRoute(apiReq, deps);
       if (tokenRoute) return tokenRoute;
 
-      const policy = routePolicyFor(apiReq);
-      if (policy.tier && !principalMeetsTier(apiReq.caller, policy.tier)) {
+      const deviceRoute = await handleDeviceRoutes(request, apiReq, apiReq.caller, {
+        db: () => Promise.resolve().then(() => (deps.canonicalDb ?? deps.db)()),
+        now: deps.now,
+        nodeSigningIdentity: deps.nodeSigningIdentity,
+        remoteAccessEnabled: deps.remoteAccessEnabled,
+        allowedWebAuthnOrigins: deps.allowedWebAuthnOrigins,
+        nexusHome: deps.commandIngress?.nexusHome,
+        deviceSessionHub: deps.deviceSessionHub,
+        syncDeviceAuthority: deps.syncDeviceAuthority,
+        tunnelClient: deps.tunnelClient,
+        peerLinks: deps.peerLinks,
+        isLocalAdmin: (req, caller) => isLocalLinkAdminRequest(req, caller, deps, mode),
+      });
+      if (deviceRoute) return deviceRoute;
+
+      const deviceGate = checkDevicePrincipalApiRoute(
+        apiReq.caller,
+        apiReq.method,
+        apiReq.path,
+      );
+      if (deviceGate) {
         return json(
-          { error: { code: "forbidden", message: `requires ${policy.tier} tier` } },
-          403,
+          { error: { code: deviceGate.code, message: deviceGate.message } },
+          deviceGate.status,
         );
       }
-      if (policy.localOnly && (apiReq.caller?.locality ?? Locality.Local) !== Locality.Local) {
-        return json(
-          { error: { code: "forbidden", message: "requires a local operator" } },
-          403,
-        );
-      }
-      if (policy.scope && !principalHasScope(apiReq.caller, policy.scope)) {
-        if (apiReq.caller && apiReq.path.startsWith("/api/v1/mcp/providers")) {
-          await recordMcpDenial(mcpAcl, apiReq.caller, mcpProviderIdOf(apiReq), "provide", "scope");
+
+      // Operator lifecycle: an explicit human admin, before any body or target state is read.
+      if (isAgentLifecyclePath(apiReq.path)) {
+        try {
+          assertLifecycleOperator(apiReq.caller);
+        } catch (error) {
+          const status = error instanceof GatewayError ? error.code : 403;
+          return json({ error: { code: status === 401 ? "unauthorized" : "forbidden",
+            message: error instanceof Error ? error.message : "agent lifecycle refused" } }, status);
         }
+      }
+
+      const policy = routePolicyFor(apiReq);
+      if (policy.action) {
+        const decision = authorize(apiReq.caller, policy.action, {
+          localLinkAdmin: () => isLocalLinkAdminRequest(request, apiReq.caller, deps, mode),
+        });
+        if (!decision.allow) {
+          if (decision.reason === "scope" && apiReq.caller && apiReq.path.startsWith("/api/v1/mcp/providers")) {
+            await recordMcpDenial(mcpAcl, apiReq.caller, mcpProviderIdOf(apiReq), "provide", "scope");
+          }
+          return json({ error: { code: "forbidden", message: decision.message } }, decision.status);
+        }
+      }
+      if (
+        apiReq.caller?.devicePrincipal &&
+        apiReq.method.toUpperCase() !== "GET" &&
+        deps.syncDeviceAuthority
+      ) {
+        const deviceDb = deps.canonicalDb
+          ? await Promise.resolve().then(() => deps.canonicalDb!())
+          : await deps.db();
+        try {
+          await reconcilePendingCoreDeviceAuthoritySync(deviceDb, deps.syncDeviceAuthority);
+        } catch (error) {
+          if (error instanceof DeviceStoreError) {
+            return json({ error: { code: error.code, message: error.message } }, error.status);
+          }
+          return json(
+            {
+              error: {
+                code: "device_authority_sync_failed",
+                message: "daemon device authority sync failed",
+              },
+            },
+            503,
+          );
+        }
+      }
+    }
+
+    if (isAgentLifecyclePath(apiReq.path) && apiReq.method.toUpperCase() === "POST") {
+      const bounded = await readBoundedUtf8Body(request, MAX_AGENT_LIFECYCLE_BODY_BYTES);
+      if (bounded.tooLarge) {
+        return json({ error: { code: "payload_too_large", message: "lifecycle payload exceeds 4 KiB" } }, 413);
+      }
+      try {
+        apiReq.body = JSON.parse(bounded.text);
+      } catch {
+        return json({ error: { code: "bad_request", message: "invalid JSON lifecycle body" } }, 400);
+      }
+    }
+
+    if (apiReq.path === "/api/v1/permissions" && apiReq.method.toUpperCase() === "GET") {
+      if (!apiReq.caller) {
+        return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
+      }
+      const isAgentCaller =
+        Boolean(apiReq.caller.agentId) || apiReq.caller.credentialFacet === "agent";
+      const dp = apiReq.caller.devicePrincipal;
+      if (isAgentCaller) {
         return json(
-          { error: { code: "forbidden", message: `missing required scope: ${policy.scope}` } },
+          { error: { code: "forbidden", message: "agents cannot read global pending permissions" } },
           403,
         );
       }
-      if (policy.localLinkAdmin && !isLocalLinkAdminRequest(request, apiReq.caller, deps)) {
+      if (dp) {
+        if (!dp.scopes.has("read")) {
+          return json(
+            { error: { code: "scope_not_granted", message: "owner device lacks required scope: read" } },
+            403,
+          );
+        }
+      } else if (!isOperatorControlCaller(apiReq.caller)) {
+        return json(
+          { error: { code: "forbidden", message: "only operator or granted owner device can read global permissions" } },
+          403,
+        );
+      }
+      const query = new URL(request.url).searchParams;
+      const filterAgentId = query.get("agentId")?.trim() || undefined;
+      const filterSessionId = query.get("sessionId")?.trim() || undefined;
+      const hookDecisions = deps.hookDecisions ?? getSharedHookDecisionsClient();
+      const rawItems =
+        typeof (hookDecisions as any).listAllOpen === "function"
+          ? ((hookDecisions as any).listAllOpen() as Record<string, unknown>[])
+          : [];
+      const filtered = rawItems
+        .filter((item) => {
+          if (filterAgentId && item.agentId !== filterAgentId) return false;
+          if (filterSessionId && item.sessionId !== filterSessionId) return false;
+          if (dp) {
+            const itemAgentId = typeof item.agentId === "string" ? item.agentId : "";
+            if (!itemAgentId || !isDeviceResourceAllowed(dp, "agent", itemAgentId)) {
+              return false;
+            }
+          }
+          return true;
+        })
+        .map((item) => sanitizeHookRequestItem(item));
+      return json({
+        ok: true,
+        items: filtered,
+      });
+    }
+
+    const agentAutoApproveMatch = /^\/api\/v1\/agents\/([^/]+)\/permissions\/auto-approve$/.exec(apiReq.path);
+    if (agentAutoApproveMatch && (apiReq.method.toUpperCase() === "GET" || apiReq.method.toUpperCase() === "PUT")) {
+      if (!apiReq.caller) {
+        return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
+      }
+      let targetAgentId: string;
+      try {
+        targetAgentId = decodeURIComponent(agentAutoApproveMatch[1]!);
+      } catch {
+        return json({ error: { code: "bad_request", message: "invalid agentId encoding" } }, 400);
+      }
+      if (!targetAgentId.trim()) {
+        return json({ error: { code: "bad_request", message: "agentId is required" } }, 400);
+      }
+      if (apiReq.method.toUpperCase() === "GET") {
+        const isAgentCaller =
+          Boolean(apiReq.caller.agentId) || apiReq.caller.credentialFacet === "agent";
+        const dp = apiReq.caller.devicePrincipal;
+        const canRead =
+          !isAgentCaller &&
+          (dp
+            ? dp.scopes.has("read") && isDeviceResourceAllowed(dp, "agent", targetAgentId)
+            : isOperatorControlCaller(apiReq.caller));
+        if (!canRead) {
+          return json(
+            { error: { code: "forbidden", message: "cannot read agent auto-approve setting" } },
+            403,
+          );
+        }
+        let enabled = true;
+        if (deps.canonicalDb) {
+          const canonicalDb = await Promise.resolve().then(() => deps.canonicalDb!());
+          const rows = await canonicalDb
+            .execute({
+              sql: "SELECT metadata_json FROM identities WHERE agent_id = ? LIMIT 1",
+              args: [targetAgentId],
+            })
+            .catch(() => ({ rows: [] as any[] }));
+          const rawMeta = rows.rows[0]?.metadata_json;
+          if (typeof rawMeta === "string") {
+            try {
+              const parsed = JSON.parse(rawMeta);
+              if (typeof parsed?.autoApprovePermissions === "boolean") {
+                enabled = parsed.autoApprovePermissions;
+              } else if (typeof parsed?.auto_approve_permissions === "boolean") {
+                enabled = parsed.auto_approve_permissions;
+              }
+            } catch {
+              // Keep default ON on malformed JSON.
+            }
+          }
+        }
+        return json({ ok: true, agentId: targetAgentId, autoApprovePermissions: enabled });
+      }
+      // PUT: operator-only; ANY agent caller (including self-toggle) is strictly refused 403.
+      const isAgentCaller =
+        Boolean(apiReq.caller.agentId) || apiReq.caller.credentialFacet === "agent";
+      const dp = apiReq.caller.devicePrincipal;
+      const operatorAllowed =
+        !isAgentCaller &&
+        (dp
+          ? dp.scopes.has("operate") && isDeviceResourceAllowed(dp, "agent", targetAgentId)
+          : isOperatorControlCaller(apiReq.caller));
+      if (!operatorAllowed) {
+        console.warn("[gateway.permissions] auto-approve toggle refused", {
+          status: 403,
+          targetAgentId,
+          callerAgentId: apiReq.caller.agentId ?? null,
+          credentialFacet: apiReq.caller.credentialFacet ?? null,
+        });
         return json(
           {
             error: {
               code: "forbidden",
-              message: "peer link administration requires a local human admin or local operator",
+              message: "only operator may toggle auto-approve permissions",
             },
           },
           403,
         );
       }
+      const bounded = await readBoundedUtf8Body(request, 4096);
+      if (bounded.tooLarge) {
+        return json({ error: { code: "payload_too_large", message: "payload too large" } }, 413);
+      }
+      let parsedBody: any;
+      try {
+        parsedBody = JSON.parse(bounded.text);
+      } catch {
+        return json({ error: { code: "bad_request", message: "invalid JSON body" } }, 400);
+      }
+      if (typeof parsedBody?.enabled !== "boolean") {
+        return json({ error: { code: "bad_request", message: "enabled must be a boolean" } }, 400);
+      }
+      if (!deps.daemonQuery) {
+        return json({ error: { code: "unavailable", message: "daemon query unavailable" } }, 503);
+      }
+      await deps.daemonQuery(
+        "metadata.set",
+        {
+          entity: "agent",
+          id: targetAgentId,
+          patch: { autoApprovePermissions: parsedBody.enabled },
+        },
+        apiReq.caller,
+      );
+      gatewayChangeBus.publish("permissions");
+      gatewayChangeBus.publish("fleet-roster");
+      return json({
+        ok: true,
+        agentId: targetAgentId,
+        autoApprovePermissions: parsedBody.enabled,
+      });
     }
 
     const acpRequestsList = /^\/api\/v1\/sessions\/([^/]+)\/acp-requests$/.exec(apiReq.path);
@@ -750,10 +1148,45 @@ export function makeDispatch(deps: DispatchDeps) {
         if (observedRuntimeId !== peerAuth.target.runtimeId) {
           return json({ error: { code: "runtime_mismatch", message: "active home runtime changed" } }, 409);
         }
+      } else if (apiReq.caller.devicePrincipal) {
+        const dp = apiReq.caller.devicePrincipal;
+        if (!isDeviceResourceAllowed(dp, "agent", target.owner.agentId)) {
+          console.warn("[gateway.permissions] respond refused", {
+            status: 403,
+            code: "resource_not_granted",
+            sessionId,
+            requestId,
+            agentId: target.owner.agentId,
+          });
+          return json(
+            { error: { code: "resource_not_granted", message: "agent resource is not granted to owner device" } },
+            403,
+          );
+        }
+        if (!dp.scopes.has("operate")) {
+          console.warn("[gateway.permissions] respond refused", {
+            status: 403,
+            code: "scope_not_granted",
+            sessionId,
+            requestId,
+            agentId: target.owner.agentId,
+          });
+          return json(
+            { error: { code: "scope_not_granted", message: "owner device lacks required scope: operate" } },
+            403,
+          );
+        }
       } else {
         const grants = await canonicalAgentAccessGrantsByAgentId(canonicalDb, target.owner.agentId).catch(() => []);
         const writeGrants = boundAcpGrants(grants, apiReq.caller, true);
         if (!canAccessAcpTarget(target.owner, apiReq.caller, writeGrants, target.owner.ownerProject)) {
+          console.warn("[gateway.permissions] respond refused", {
+            status: 403,
+            code: "forbidden",
+            sessionId,
+            requestId,
+            agentId: target.owner.agentId,
+          });
           return json({ error: { code: "forbidden", message: "agent session control access required" } }, 403);
         }
       }
@@ -778,6 +1211,15 @@ export function makeDispatch(deps: DispatchDeps) {
       const hookDecisions = deps.hookDecisions ?? getSharedHookDecisionsClient();
       try {
         const result = await hookDecisions.respond(sessionId, requestId, cleanBody);
+        if (result.status >= 400) {
+          console.warn("[gateway.permissions] respond refused by broker", {
+            status: result.status,
+            sessionId,
+            requestId,
+            agentId: target.owner.agentId,
+            body: result.body,
+          });
+        }
         return withAgentSessionBinding(json(result.body, result.status), target, bindingRuntimeId);
       } catch (error) {
         if (error instanceof HookDecisionsUnavailableError) {
@@ -882,6 +1324,34 @@ export function makeDispatch(deps: DispatchDeps) {
         if (rawObservedRuntimeId !== peerAuth.target.runtimeId) {
           return json({ error: { code: "runtime_mismatch", message: "active home runtime changed" } }, 409);
         }
+      } else if (apiReq.caller.devicePrincipal) {
+        const dp = apiReq.caller.devicePrincipal;
+        if (!isDeviceResourceAllowed(dp, "agent", agentId)) {
+          return json({ error: { code: "resource_not_granted", message: "agent resource is not granted to owner device" } }, 403);
+        }
+        if (write) {
+          const rawMethod = recordBody(apiReq)?.method;
+          const rpcMethod = typeof rawMethod === "string" ? rawMethod.trim() : "";
+          if (rpcMethod !== "session/cancel") {
+            return json(
+              {
+                error: {
+                  code: "operate_action_not_granted",
+                  message: `ACP method '${rpcMethod}' is not a declared owner-device operate action`,
+                },
+              },
+              403,
+            );
+          }
+          const opCheck = checkDeviceOperateGrant(
+            dp,
+            "stop",
+            (deps.now ?? Date.now)(),
+          );
+          if (!opCheck.ok) {
+            return json({ error: { code: opCheck.code, message: opCheck.message } }, 403);
+          }
+        }
       } else {
         const grants = await canonicalAgentAccessGrantsByAgentId(canonicalDb, agentId).catch(() => []);
         const permitted = grants.filter(grant => grant.principalProject === apiReq.caller!.project && (!write || grant.role === "co_owner"));
@@ -916,6 +1386,48 @@ export function makeDispatch(deps: DispatchDeps) {
           }))()
           : backend.call(binding, rpc.method, rpc.params, apiReq.caller, request.signal);
         const value = await result;
+        if (write && rpc.method !== "session/cancel") {
+          void (async () => {
+            try {
+              const rawState = await backend.state(binding, apiReq.caller!, AbortSignal.timeout(5000));
+              const stateObj =
+                rawState && typeof rawState === "object" && !Array.isArray(rawState)
+                  ? { ...(rawState as Record<string, unknown>) }
+                  : undefined;
+              const callObj =
+                value && typeof value === "object" && !Array.isArray(value)
+                  ? (value as Record<string, unknown>)
+                  : undefined;
+              if (stateObj) {
+                if (callObj?.modelSwitch !== undefined && stateObj.modelSwitch === undefined) {
+                  stateObj.modelSwitch = callObj.modelSwitch;
+                }
+                const parsed = parseSessionAcpState(stateObj, binding);
+                const report =
+                  parsed.backend === "headed"
+                    ? await canonicalSessionModelReport(canonicalDb, parsed.binding).catch(() => undefined)
+                    : undefined;
+                const projected = projectSessionModels(parsed, report);
+                gatewayPushEvents.publishSessionModel(
+                  buildSessionModelFrame({
+                    agentId,
+                    sessionId,
+                    runtimeId: parsed.binding.runtimeId,
+                    projected,
+                  }),
+                );
+                return;
+              }
+            } catch {
+              // Fall back to invalidation so mounted sessionModel sources re-read.
+            }
+            gatewayPushEvents.invalidateSessionModel({
+              agentId,
+              sessionId,
+              runtimeId: observedRuntimeId,
+            });
+          })();
+        }
         if (rpc.id === undefined) return withAgentSessionBinding(new Response(null, { status: 204 }), target, observedRuntimeId);
         return bound({ jsonrpc: "2.0", id: rpc.id, result: value });
       } catch (error) {
@@ -996,6 +1508,9 @@ export function makeDispatch(deps: DispatchDeps) {
           if (!originAuth.ok) {
             return json({ error: { code: originAuth.code, message: originAuth.message } }, originAuth.status);
           }
+          const localGatewayUrl = (
+            process.env.NEXUS_RECORDING_GATEWAY_URL?.trim() || new URL(request.url).origin
+          ).replace(/\/+$/, "");
           if (sessionEvents[2] === "history") {
             const direction = query.get("direction") ?? "before";
             const rawLimit = query.get("limit") ?? "80";
@@ -1010,6 +1525,7 @@ export function makeDispatch(deps: DispatchDeps) {
               remoteLookup.target,
               originAuth.peerCaller,
               { cursor, direction, limit: rawLimit },
+              localGatewayUrl,
             );
           }
           const remoteLink = await getPeerLink(canonicalDb, remoteLookup.target.node).catch(() => undefined);
@@ -1020,7 +1536,12 @@ export function makeDispatch(deps: DispatchDeps) {
                 403,
               );
             }
-            return proxyRemoteSessionRecording(peerManager, remoteLookup.target, originAuth.peerCaller);
+            return proxyRemoteSessionRecording(
+              peerManager,
+              remoteLookup.target,
+              originAuth.peerCaller,
+              localGatewayUrl,
+            );
           }
           if (remoteLink?.mode === "talk") {
             const requestedView = (query.get("view") ?? "agui").trim();
@@ -1099,6 +1620,21 @@ export function makeDispatch(deps: DispatchDeps) {
             }
           }
         }
+      } else if (apiReq.caller.devicePrincipal) {
+        const dp = apiReq.caller.devicePrincipal;
+        if (!isDeviceResourceAllowed(dp, "agent", target.owner.agentId)) {
+          return json({
+            error: { code: "resource_not_granted", message: "agent resource is not granted to owner device" },
+          }, 403);
+        }
+        if (sessionEvents[2] === "events") {
+          const requestedView = (query.get("view") ?? "agui").trim();
+          if (requestedView !== "agui" && requestedView !== "nexus") {
+            return json({
+              error: { code: "forbidden_for_device_read", message: "raw terminal stream is forbidden for owner devices" },
+            }, 403);
+          }
+        }
       } else {
         let grants: AgentAccessGrantRow[] = [];
         if (!canObserveAgentSession(target.owner, apiReq.caller)) {
@@ -1138,13 +1674,516 @@ export function makeDispatch(deps: DispatchDeps) {
           return boundJson({ error: { code, message: "recording read unavailable" } }, status);
         }
       }
-      if (expected === undefined)
+      if (expected === undefined && !apiReq.caller.devicePrincipal)
       void commands.submit(
         COMMAND_KINDS.harnessWarm,
         { name: target.owner.name, agentId: target.owner.agentId },
         apiReq.caller,
       ).catch(() => {});
-      return withAgentSessionBinding(handleSessionEvents(request, target.sessionId, deps.sessionEvents), target, observedRuntimeId);
+      const boundRequest = await bindDeviceSseStream(
+        request,
+        apiReq.caller,
+        deps.deviceSessionHub ?? sharedDeviceSessionHub,
+        {
+          db: canonicalDb,
+          resourceKind: "agent",
+          resourceId: target.owner.agentId,
+          now: deps.now,
+        },
+      );
+      if (boundRequest.signal.aborted && !request.signal.aborted) {
+        return json({ error: { code: "device_revoked", message: "device session is no longer active" } }, 403);
+      }
+      const sessionEventsRes = withAgentSessionBinding(
+        handleSessionEvents(boundRequest, target.sessionId, deps.sessionEvents),
+        target,
+        observedRuntimeId,
+      );
+      return (apiReq.caller.devicePrincipal || apiReq.caller.ownerSession)
+        ? abortableSseResponse(sessionEventsRes, boundRequest.signal)
+        : sessionEventsRes;
+    }
+
+    // ── T-1084: POST /api/v1/sessions/:sessionId/switch-mode (local + Owner-peer border) ──
+    const switchModeMatch = /^\/api\/v1\/sessions\/([^/]+)\/switch-mode$/.exec(apiReq.path);
+    if (switchModeMatch && apiReq.method.toUpperCase() === "POST") {
+      if (!apiReq.caller) {
+        return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
+      }
+      if (apiReq.caller.devicePrincipal) {
+        return json(
+          { error: { code: "forbidden", message: "mode switch is forbidden for remote devices" } },
+          403,
+        );
+      }
+      let sessionId: string;
+      try {
+        sessionId = decodeURIComponent(switchModeMatch[1]!).trim();
+      } catch {
+        return json({ error: { code: "bad_request", message: "invalid sessionId encoding" } }, 400);
+      }
+      if (!sessionId) {
+        return json({ error: { code: "bad_request", message: "sessionId is required" } }, 400);
+      }
+      const body =
+        apiReq.body && typeof apiReq.body === "object" && !Array.isArray(apiReq.body)
+          ? (apiReq.body as Record<string, unknown>)
+          : null;
+      const modeVal = typeof body?.mode === "string" ? body.mode.trim().toLowerCase() : "";
+      if (modeVal !== "headed" && modeVal !== "headless") {
+        return json(
+          { error: { code: "bad_request", message: "mode must be 'headed' or 'headless'" } },
+          400,
+        );
+      }
+      const requestedAgentId =
+        typeof body?.agentId === "string" && body.agentId.trim() ? body.agentId.trim() : undefined;
+      const remoteNode =
+        typeof body?.node === "string" && body.node.trim()
+          ? body.node.trim()
+          : new URL(request.url).searchParams.get("node")?.trim() || undefined;
+      const canonicalDb = deps.canonicalDb
+        ? await Promise.resolve().then(() => deps.canonicalDb!())
+        : await deps.db();
+
+      if (!peerAuth && remoteNode) {
+        const remoteLookup = await resolveRemoteSessionTarget(canonicalDb, {
+          node: remoteNode,
+          sessionId,
+          agentId: requestedAgentId,
+        }).catch(() => ({ notFound: `remote agent not found on node ${remoteNode}` }));
+        if (!remoteLookup || "notFound" in remoteLookup) {
+          return json(
+            { error: { code: "not_found", message: remoteLookup && "notFound" in remoteLookup ? remoteLookup.notFound : "remote session not found" } },
+            404,
+          );
+        }
+        const peerManager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+        if (!peerManager) {
+          return json({ error: { code: "peer_unavailable", message: "peer link manager is unavailable" } }, 503);
+        }
+        const originAuth = authorizeOriginRemoteSessionCaller(
+          apiReq.caller,
+          peerManager.localNodeName,
+          "session.switchMode",
+        );
+        if (!originAuth.ok) {
+          return json({ error: { code: originAuth.code, message: originAuth.message } }, originAuth.status);
+        }
+        return proxyRemoteSessionSwitchMode(peerManager, remoteLookup.target, originAuth.peerCaller, modeVal);
+      }
+
+      if (peerAuth) {
+        if (peerAuth.linkMode !== "owner" || peerAuth.operation !== "session.switchMode") {
+          return json({ error: { code: "forbidden", message: "mode switch is restricted to owner links" } }, 403);
+        }
+        if (peerAuth.target.sessionId !== sessionId) {
+          return json({ error: { code: "forbidden", message: "peer target session mismatch" } }, 403);
+        }
+      }
+
+      const target = await canonicalAgentSessionTarget(canonicalDb, {
+        sessionId,
+        ...(requestedAgentId ? { agentId: requestedAgentId, exact: true } : {}),
+      }).catch(() => undefined);
+      if (!target?.sessionId || target.sessionId !== sessionId) {
+        return json({ error: { code: "not_found", message: "agent session not found" } }, 404);
+      }
+      const observedRuntimeId =
+        (await canonicalSessionRuntimeId(canonicalDb, target.owner.agentId, sessionId).catch(() => undefined)) ??
+        target.runtimeId ??
+        sessionId;
+
+      try {
+        const result = (await commands.submit(
+          COMMAND_KINDS.harnessSwitchMode,
+          { sessionId, headless: modeVal === "headless" },
+          apiReq.caller,
+        )) as Record<string, unknown>;
+        const outHeadless = typeof result?.headless === "boolean" ? result.headless : modeVal === "headless";
+        const outTransport =
+          typeof result?.transport === "string" && result.transport
+            ? result.transport
+            : outHeadless
+              ? "acp"
+              : "pty";
+        const outSessionId =
+          typeof result?.sessionId === "string" && result.sessionId ? result.sessionId : sessionId;
+        const outAgentId =
+          typeof result?.agentId === "string" && result.agentId ? result.agentId : target.owner.agentId;
+        return withAgentSessionBinding(
+          json(
+            {
+              ok: true,
+              sessionId: outSessionId,
+              agentId: outAgentId,
+              mode: outHeadless ? "headless" : "headed",
+              transportMode: outTransport,
+              runtimeId: outSessionId,
+              ...(typeof result?.switched === "boolean" ? { switched: result.switched } : {}),
+              ...(typeof result?.name === "string" ? { name: result.name } : {}),
+              ...(typeof result?.nativeSessionId === "string" ? { nativeSessionId: result.nativeSessionId } : {}),
+              ...(typeof result?.attachCommand === "string" ? { attachCommand: result.attachCommand } : {}),
+            },
+            200,
+          ),
+          target,
+          observedRuntimeId,
+        );
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const lower = message.toLowerCase();
+        let status = 502;
+        if (err instanceof GatewayError && err.code >= 400 && err.code <= 599) {
+          status = err.code;
+        } else if (err instanceof DaemonIpcError) {
+          status =
+            err.code === -32001 ? 401 : err.code === -32003 ? 404 : err.code === -32004 || err.code === -32006 ? 409 : err.code === -32602 ? 400 : 502;
+        } else if (lower.includes("busy") || lower.includes("conflict") || lower.includes("in flight")) {
+          status = 409;
+        } else if (lower.includes("unsupported")) {
+          status = 400;
+        }
+        return json({ error: { code: status === 409 ? "busy" : status === 400 ? "unsupported" : "switch_mode_failed", message } }, status);
+      }
+    }
+
+    // ── T-1084: Owner-peer fallback border handlers for /api/v1/sessions/:id/(steer|compact) ──
+    const sessionControlMatch = /^\/api\/v1\/sessions\/([^/]+)\/(steer|compact)$/.exec(apiReq.path);
+    if (sessionControlMatch && apiReq.method.toUpperCase() === "POST" && peerAuth) {
+      if (peerAuth.linkMode !== "owner" || peerAuth.operation !== "session.control") {
+        return json({ error: { code: "forbidden", message: "session control is restricted to owner links" } }, 403);
+      }
+      let sessionId: string;
+      try {
+        sessionId = decodeURIComponent(sessionControlMatch[1]!).trim();
+      } catch {
+        return json({ error: { code: "bad_request", message: "invalid sessionId encoding" } }, 400);
+      }
+      if (!sessionId || sessionId !== peerAuth.target.sessionId) {
+        return json({ error: { code: "forbidden", message: "sessionId does not match authorized peer target" } }, 403);
+      }
+      const action = sessionControlMatch[2]!;
+      const body =
+        apiReq.body && typeof apiReq.body === "object" && !Array.isArray(apiReq.body)
+          ? (apiReq.body as Record<string, unknown>)
+          : {};
+      const kind = action === "steer" ? COMMAND_KINDS.harnessSteer : COMMAND_KINDS.harnessCompact;
+      const result = await commands.submit(
+        kind,
+        {
+          name: typeof body.name === "string" && body.name ? body.name : peerAuth.target.agentId,
+          agentId: peerAuth.target.agentId,
+          expectedSessionId: sessionId,
+          ...(action === "steer" && typeof body.text === "string" ? { text: body.text } : {}),
+          ...(typeof body.clientMessageId === "string" ? { clientMessageId: body.clientMessageId } : {}),
+        },
+        apiReq.caller,
+      );
+      return json(
+        { ok: true, result },
+        201,
+        {
+          "x-nexus-agent-id": peerAuth.target.agentId,
+          "x-nexus-session-id": sessionId,
+          "x-nexus-runtime-id": peerAuth.target.runtimeId,
+        },
+      );
+    }
+
+    // ── T-1084: Remote/Owner-peer POST /api/v1/agents/:agentId/lifecycle (local requests fall through to T-795 durable router) ──
+    const lifecyclePostMatch = /^\/api\/v1\/agents\/([^/]+)\/lifecycle$/.exec(apiReq.path);
+    if (lifecyclePostMatch && apiReq.method.toUpperCase() === "POST") {
+      const body =
+        apiReq.body && typeof apiReq.body === "object" && !Array.isArray(apiReq.body)
+          ? (apiReq.body as Record<string, unknown>)
+          : null;
+      const lifecycleQuery = new URL(request.url).searchParams;
+      if (lifecycleQuery.has("node") && !(lifecycleQuery.get("node") ?? "").trim()) {
+        return json({ error: { code: "bad_request", message: "invalid node selector" } }, 400);
+      }
+      const remoteNode =
+        typeof body?.node === "string" && body.node.trim()
+          ? body.node.trim()
+          : lifecycleQuery.get("node")?.trim() || undefined;
+      if (peerAuth || remoteNode) {
+        if (!apiReq.caller) {
+          return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
+        }
+        if (apiReq.caller.devicePrincipal) {
+          return json({ error: { code: "forbidden", message: "agent lifecycle is forbidden for remote devices" } }, 403);
+        }
+        const agentId = decodeURIComponent(lifecyclePostMatch[1]!).trim();
+        const sessionId = typeof body?.sessionId === "string" ? body.sessionId.trim() : "";
+        const action = typeof body?.action === "string" ? body.action.trim() : "";
+        if (!agentId || !sessionId || (action !== "restart" && action !== "stop" && action !== "resume")) {
+          return json(
+            { error: { code: "bad_request", message: "agentId, sessionId, and action (restart|stop|resume) are required" } },
+            400,
+          );
+        }
+        const idemHeader = request.headers.get("idempotency-key")?.trim() || undefined;
+
+        if (!peerAuth && remoteNode) {
+          const peerManager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+          if (!peerManager) {
+            return json({ error: { code: "peer_unavailable", message: "peer link manager is unavailable" } }, 503);
+          }
+          const originAuth = authorizeOriginRemoteSessionCaller(
+            apiReq.caller,
+            peerManager.localNodeName,
+            "agent.lifecycle",
+          );
+          if (!originAuth.ok) {
+            return json({ error: { code: originAuth.code, message: originAuth.message } }, originAuth.status);
+          }
+          return proxyRemoteAgentLifecycleSubmit(peerManager, remoteNode, originAuth.peerCaller, {
+            agentId,
+            sessionId,
+            action,
+            ...(idemHeader ? { idempotencyKey: idemHeader } : {}),
+          });
+        }
+
+        if (peerAuth && (peerAuth.linkMode !== "owner" || peerAuth.operation !== "agent.lifecycle")) {
+          return json({ error: { code: "forbidden", message: "agent lifecycle is restricted to owner links" } }, 403);
+        }
+
+        const idemScope = idemHeader ? `${agentId}:${sessionId}:${action}:${idemHeader}` : undefined;
+        if (idemScope) {
+          const existingId = lifecycleIdemKeys.get(idemScope);
+          const existing = existingId ? lifecycleJobs.get(existingId) : undefined;
+          if (existing) {
+            return json(
+              {
+                commandId: existing.commandId,
+                status: existing.journalStatus,
+                createdAt: existing.createdAt,
+                revision: existing.revision,
+                seq: existing.seq,
+                sessionId: existing.sessionId,
+              },
+              202,
+            );
+          }
+        }
+
+        const nowMs = deps.now?.() ?? Date.now();
+        lifecycleSeq += 1;
+        const commandId = `cmd_lc_${randomUUID()}`;
+        const record: LifecycleRecord = {
+          commandId,
+          agentId,
+          sessionId,
+          action,
+          journalStatus: "pending",
+          phase: "queued",
+          createdAt: nowMs,
+          revision: 1,
+          seq: lifecycleSeq,
+        };
+        rememberLifecycleJob(record, idemScope);
+
+        const callerForJob = apiReq.caller;
+        void (async () => {
+          record.journalStatus = "claimed";
+          record.phase = action === "resume" ? "resuming" : "stopping";
+          record.revision += 1;
+          try {
+            if (action === "stop" || action === "restart") {
+              await commands.submit(
+                COMMAND_KINDS.adminRemove,
+                { name: agentId, agentId, kill: true },
+                callerForJob,
+              );
+            }
+            if (action === "resume" || action === "restart") {
+              record.phase = "resuming";
+              record.revision += 1;
+              await commands.submit(
+                COMMAND_KINDS.harnessRevive,
+                { sessionId },
+                callerForJob,
+              );
+            }
+            record.journalStatus = "done";
+            record.phase = action === "stop" ? "stopped" : "resumed";
+            record.revision += 1;
+          } catch {
+            record.journalStatus = "error";
+            record.phase = "failed";
+            record.reason = action === "resume" ? "resume_failed" : "outcome_unconfirmed";
+            record.revision += 1;
+          }
+        })();
+
+        return json(
+          {
+            commandId: record.commandId,
+            status: record.journalStatus,
+            createdAt: record.createdAt,
+            revision: record.revision,
+            seq: record.seq,
+            sessionId: record.sessionId,
+          },
+          202,
+        );
+      }
+    }
+
+    const lifecycleGetMatch = /^\/api\/v1\/agents\/([^/]+)\/lifecycle\/([^/]+)$/.exec(apiReq.path);
+    if (lifecycleGetMatch && apiReq.method.toUpperCase() === "GET") {
+      const query = new URL(request.url).searchParams;
+      if (query.has("node") && !(query.get("node") ?? "").trim()) {
+        return json({ error: { code: "bad_request", message: "invalid node selector" } }, 400);
+      }
+      const remoteNode = query.get("node")?.trim() || undefined;
+      if (peerAuth || remoteNode) {
+        if (!apiReq.caller) {
+          return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
+        }
+        if (apiReq.caller.devicePrincipal) {
+          return json({ error: { code: "forbidden", message: "agent lifecycle is forbidden for remote devices" } }, 403);
+        }
+        const agentId = decodeURIComponent(lifecycleGetMatch[1]!).trim();
+        const commandId = decodeURIComponent(lifecycleGetMatch[2]!).trim();
+        const sessionId = query.get("sessionId")?.trim() || "";
+        if (!agentId || !commandId || !sessionId) {
+          return json({ error: { code: "bad_request", message: "agentId, commandId, and sessionId are required" } }, 400);
+        }
+
+        if (!peerAuth && remoteNode) {
+          const peerManager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+          if (!peerManager) {
+            return json({ error: { code: "peer_unavailable", message: "peer link manager is unavailable" } }, 503);
+          }
+          const originAuth = authorizeOriginRemoteSessionCaller(
+            apiReq.caller,
+            peerManager.localNodeName,
+            "agent.lifecycle",
+          );
+          if (!originAuth.ok) {
+            return json({ error: { code: originAuth.code, message: originAuth.message } }, originAuth.status);
+          }
+          return proxyRemoteAgentLifecycleStatus(peerManager, remoteNode, originAuth.peerCaller, {
+            agentId,
+            commandId,
+            sessionId,
+          });
+        }
+
+        if (peerAuth && (peerAuth.linkMode !== "owner" || peerAuth.operation !== "agent.lifecycle")) {
+          return json({ error: { code: "forbidden", message: "agent lifecycle is restricted to owner links" } }, 403);
+        }
+
+        const rec = lifecycleJobs.get(commandId);
+        if (!rec || rec.agentId !== agentId || rec.sessionId !== sessionId) {
+          return json({ error: { code: "not_found", message: "lifecycle command not found" } }, 404);
+        }
+        return json(
+          {
+            commandId: rec.commandId,
+            agentId: rec.agentId,
+            sessionId: rec.sessionId,
+            action: rec.action,
+            phase: rec.phase,
+            ...(rec.reason ? { reason: rec.reason } : {}),
+            revision: rec.revision,
+          },
+          200,
+        );
+      }
+    }
+
+    // ── T-1084: Remote Owner-peer POST /api/v1/agents (spawn) & DELETE /api/v1/agents/:id ──
+    if (apiReq.method.toUpperCase() === "POST" && apiReq.path === "/api/v1/agents") {
+      const body =
+        apiReq.body && typeof apiReq.body === "object" && !Array.isArray(apiReq.body)
+          ? (apiReq.body as Record<string, unknown>)
+          : undefined;
+      const remoteNode =
+        typeof body?.node === "string" && body.node.trim()
+          ? body.node.trim()
+          : new URL(request.url).searchParams.get("node")?.trim() || undefined;
+      if (!peerAuth && remoteNode) {
+        if (!apiReq.caller) {
+          return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
+        }
+        const peerManager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+        if (!peerManager) {
+          return json({ error: { code: "peer_unavailable", message: "peer link manager is unavailable" } }, 503);
+        }
+        const originAuth = authorizeOriginRemoteSessionCaller(
+          apiReq.caller,
+          peerManager.localNodeName,
+          "agent.lifecycle",
+        );
+        if (!originAuth.ok) {
+          return json({ error: { code: originAuth.code, message: originAuth.message } }, originAuth.status);
+        }
+        return proxyRemoteAgentSpawn(peerManager, remoteNode, originAuth.peerCaller, body ?? {});
+      }
+      if (peerAuth && peerAuth.linkMode === "owner" && peerAuth.operation === "agent.lifecycle") {
+        const res = await handle(apiReq, {
+          db: deps.readDb ?? dbGetter,
+          canonicalDb: deps.canonicalDb,
+          commands,
+          messagePost,
+          now: deps.now ?? Date.now,
+          peerLinks: deps.peerLinks,
+          peerBus: deps.peerBus,
+          peerRelay: deps.peerRelay,
+      tunnelRelay: deps.tunnelRelay,
+        });
+        return json(res.body, res.status);
+      }
+    }
+
+    const deleteAgentMatch = /^\/api\/v1\/agents\/([^/]+)$/.exec(apiReq.path);
+    if (deleteAgentMatch && apiReq.method.toUpperCase() === "DELETE") {
+      const query = new URL(request.url).searchParams;
+      if (query.has("node") && !(query.get("node") ?? "").trim()) {
+        return json({ error: { code: "bad_request", message: "invalid node selector" } }, 400);
+      }
+      const remoteNode = query.get("node")?.trim() || undefined;
+      if (!peerAuth && remoteNode) {
+        if (!apiReq.caller) {
+          return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
+        }
+        const peerManager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+        if (!peerManager) {
+          return json({ error: { code: "peer_unavailable", message: "peer link manager is unavailable" } }, 503);
+        }
+        const originAuth = authorizeOriginRemoteSessionCaller(
+          apiReq.caller,
+          peerManager.localNodeName,
+          "agent.lifecycle",
+        );
+        if (!originAuth.ok) {
+          return json({ error: { code: originAuth.code, message: originAuth.message } }, originAuth.status);
+        }
+        const agentId = decodeURIComponent(deleteAgentMatch[1]!).trim();
+        return proxyRemoteAgentDelete(peerManager, remoteNode, originAuth.peerCaller, {
+          agentId,
+          kill: query.get("kill") === "1" || query.get("kill") === "true",
+          evict: query.get("evict") === "1" || query.get("evict") === "true",
+          delete: query.get("delete") === "1" || query.get("delete") === "true",
+        });
+      }
+      if (peerAuth && peerAuth.linkMode === "owner" && peerAuth.operation === "agent.lifecycle") {
+        const res = await handle(apiReq, {
+          db: deps.readDb ?? dbGetter,
+          canonicalDb: deps.canonicalDb,
+          commands,
+          messagePost,
+          now: deps.now ?? Date.now,
+          peerLinks: deps.peerLinks,
+          peerBus: deps.peerBus,
+          peerRelay: deps.peerRelay,
+      tunnelRelay: deps.tunnelRelay,
+        });
+        return json(res.body, res.status);
+      }
     }
 
     if (peerAuth) {
@@ -1163,7 +2202,22 @@ export function makeDispatch(deps: DispatchDeps) {
       if (!apiReq.caller) {
         return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
       }
-      return handleMemberEvents(request, {
+      const memberDb = deps.canonicalDb
+        ? await Promise.resolve().then(() => deps.canonicalDb!())
+        : await deps.db();
+      const boundRequest = await bindDeviceSseStream(
+        request,
+        apiReq.caller,
+        deps.deviceSessionHub ?? sharedDeviceSessionHub,
+        {
+          db: memberDb,
+          now: deps.now,
+        },
+      );
+      if (boundRequest.signal.aborted && !request.signal.aborted) {
+        return json({ error: { code: "device_revoked", message: "device session is no longer active" } }, 403);
+      }
+      return handleMemberEvents(boundRequest, {
         changeBus: deps.changeBus,
         heartbeatIntervalMs: deps.memberEventsHeartbeatMs,
         debounceMs: deps.memberEventsDebounceMs,
@@ -1177,6 +2231,7 @@ export function makeDispatch(deps: DispatchDeps) {
       messagePost,
       commands,
       daemonQuery: deps.daemonQuery,
+      credentialDb: deps.db,
       sourceRegistry: deps.sourceRegistry,
       hooks: deps.hookDiagnostics?.(),
       hookDecisions: deps.hookDecisions ?? getSharedHookDecisionsClient(),
@@ -1189,6 +2244,7 @@ export function makeDispatch(deps: DispatchDeps) {
       peerLinks: deps.peerLinks,
       peerBus: deps.peerBus,
       peerRelay: deps.peerRelay,
+      tunnelRelay: deps.tunnelRelay,
       resolveReplyTarget: deps.resolveReplyTarget,
       humanReads,
       notifyHmacSecret: deps.notifyHmacSecret ?? process.env.NEXUS_HMAC_SECRET,
@@ -1196,6 +2252,7 @@ export function makeDispatch(deps: DispatchDeps) {
       mcpHub: deps.mcpHub?.(),
       mcpAcl,
       mcpRoles,
+      nowStore: deps.nowStore,
     });
     // Null-body statuses (204 from the MCP provider proxy) must not carry a body.
     if (res.status === 204) return new Response(null, { status: 204, headers: res.headers ?? {} });
@@ -1212,59 +2269,26 @@ async function handleBearerTokenRoute(
 ): Promise<Response | null> {
   const path = apiReq.path.replace(/\/+$/, "") || "/";
   const method = apiReq.method.toUpperCase();
-  if (path === "/api/v1/auth/operator-token" && method === "POST") {
-    if (apiReq.caller?.credentialFacet !== "local") {
-      return json(
-        {
-          error: {
-            code: "forbidden",
-            message: "operator token bootstrap is available only in local mode",
-          },
-        },
-        403,
-      );
-    }
-    const body = recordBody(apiReq);
-    const name = stringField(body?.name);
-    if (!name) {
-      return json(
-        { error: { code: "bad_request", message: "name is required" } },
-        400,
-      );
-    }
-    try {
-      const issued = await issueOperatorBearerToken(
-        {
-          name,
-          project: stringField(body?.project) ?? apiReq.caller.project,
-          scopes: stringArray(body?.scopes),
-          ttlMs: numberField(body?.ttlMs),
-          refreshTtlMs: numberField(body?.refreshTtlMs),
-        },
-        await bearerDeps(deps),
-      );
-      return json(issued, 201);
-    } catch (err) {
-      return bearerError(err);
-    }
-  }
-
   if (path === "/api/v1/auth/tokens" && method === "POST") {
     if (!apiReq.caller) {
       return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
     }
-    if (!principalMeetsTier(apiReq.caller, Tier.Admin)) {
-      return json({ error: { code: "forbidden", message: "requires admin tier" } }, 403);
-    }
-    if (!principalHasScope(apiReq.caller, "admin:*")) {
-      return json({ error: { code: "forbidden", message: "requires admin tier and admin:* scope" } }, 403);
+    const tokenAdmin = authorize(apiReq.caller, "admin");
+    if (!tokenAdmin.allow) {
+      const message = tokenAdmin.reason === "scope" ? "requires admin tier and admin:* scope" : tokenAdmin.message;
+      return json({ error: { code: "forbidden", message } }, 403);
     }
     const body = recordBody(apiReq);
     const scopes = stringArray(body?.scopes);
+    const requestedName = isLocalOperatorCaller(apiReq.caller) ? stringField(body?.name)?.trim() : undefined;
+    const requestedProject = isLocalOperatorCaller(apiReq.caller) ? stringField(body?.project)?.trim() : undefined;
+    const actor = requestedName
+      ? { ...apiReq.caller, name: requestedName, ...(requestedProject ? { project: requestedProject } : {}) }
+      : apiReq.caller;
     try {
       const issued = await issueBearerToken(
         {
-          actor: apiReq.caller,
+          actor,
           scopes,
           ttlMs: numberField(body?.ttlMs),
           refreshTtlMs: numberField(body?.refreshTtlMs),
@@ -1299,11 +2323,10 @@ async function handleBearerTokenRoute(
     if (!apiReq.caller) {
       return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
     }
-    if (!principalMeetsTier(apiReq.caller, Tier.Admin)) {
-      return json({ error: { code: "forbidden", message: "requires admin tier" } }, 403);
-    }
-    if (!principalHasScope(apiReq.caller, "admin:*")) {
-      return json({ error: { code: "forbidden", message: "requires admin tier and admin:* scope" } }, 403);
+    const tokenAdmin = authorize(apiReq.caller, "admin");
+    if (!tokenAdmin.allow) {
+      const message = tokenAdmin.reason === "scope" ? "requires admin tier and admin:* scope" : tokenAdmin.message;
+      return json({ error: { code: "forbidden", message } }, 403);
     }
     const tokenId = decodeURIComponent(revokeMatch[1]!);
     const revoked = await revokeBearerToken(tokenId, await bearerDeps(deps));
@@ -1327,6 +2350,7 @@ function isLocalIpcBusRoute(apiReq: ApiRequest): boolean {
   const method = apiReq.method.toUpperCase();
   const path = apiReq.path.replace(/\/+$/, "") || "/";
   if (method === "POST" && path === "/api/v1/messages") return true;
+  if (method === "POST" && /^\/api\/v1\/bus\/(register|send|receive|ack|nack|create|subscribe|dlq)$/.test(path)) return true;
   if (
     method === "GET" &&
     (path === "/api/v1/members" || path === "/api/v1/search" || path === "/api/v1/history")
@@ -1340,7 +2364,7 @@ function isCredentialManagementRoute(apiReq: ApiRequest): boolean {
   const path = apiReq.path.replace(/\/+$/, "") || "/";
   const method = apiReq.method.toUpperCase();
   return (method === "POST" && [
-    "/api/v1/auth/operator-token", "/api/v1/auth/tokens", "/api/v1/auth/tokens/refresh",
+    "/api/v1/auth/tokens", "/api/v1/auth/tokens/refresh",
   ].includes(path)) || (method === "DELETE" && /^\/api\/v1\/auth\/tokens\/[^/]+$/.test(path));
 }
 
@@ -1356,6 +2380,18 @@ function isRelayAdminRoute(apiReq: ApiRequest): boolean {
   return path === "/api/v1/relay" || path.startsWith("/api/v1/relay/");
 }
 
+function isLocalLinkAdminPath(rawPath: string): boolean {
+  const path = rawPath.replace(/\/+$/, "") || "/";
+  return (
+    path === "/api/v1/links" ||
+    path.startsWith("/api/v1/links/") ||
+    path === "/api/v1/relay" ||
+    path.startsWith("/api/v1/relay/") ||
+    isDeviceAdminRoute(path) ||
+    isRemoteAccessSettingsRoute(path)
+  );
+}
+
 async function bearerDeps(deps: DispatchDeps) {
   return {
     db: await deps.db(),
@@ -1366,18 +2402,19 @@ async function bearerDeps(deps: DispatchDeps) {
 }
 
 interface RoutePolicy {
-  scope?: PrincipalScope;
-  tier?: Tier;
-  localOnly?: boolean;
-  localLinkAdmin?: boolean;
+  /** The permission-module action this route performs; absent = no permission gate. */
+  action?: Action;
 }
 
 function isLocalLinkAdminRequest(
   request: Request,
   caller: GatewayCallerIdentity | undefined,
   deps: Pick<DispatchDeps, "remoteAddress" | "requireLocalSocket">,
+  mode?: WebAuthMode,
 ): boolean {
   if (!caller) return false;
+  if (isOwnerPasskeyCaller(caller)) return true;
+  if (caller.credentialFacet === "device" || caller.devicePrincipal) return false;
   if (caller.kind !== Kind.Human || caller.tier !== Tier.Admin) return false;
   if (caller.locality !== Locality.Local) return false;
   if (caller.agentId) return false;
@@ -1399,7 +2436,7 @@ function isLocalLinkAdminRequest(
   }
 
   if (caller.credentialFacet === "human") {
-    return caller.sessionLocality === "local";
+    return !isLocalOperatorWebAuthMode(mode) && caller.sessionLocality === "local";
   }
   if (isLocalOperatorCaller(caller)) {
     return true;
@@ -1411,11 +2448,19 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
   const method = apiReq.method.toUpperCase();
   const path = apiReq.path.replace(/\/+$/, "") || "/";
 
-  if (method === "GET" && /^\/api\/v1\/sessions\/[^/]+\/(config|models|acp-requests|hitl-status)$/.test(path)) return { scope: "agent:read", tier: Tier.Agent };
-  if (method === "POST" && /^\/api\/v1\/sessions\/[^/]+\/acp-requests\/[^/]+\/respond$/.test(path)) return { scope: "agent:configure", tier: Tier.Agent };
+  if (method === "POST" && path.startsWith("/api/v1/bus/")) {
+    // Consumer registration binds a queue, not a process or runtime.
+    return { action: /\/(receive|subscribe|ack|nack|dlq)$/.test(path) ? "message.read" : "message.send" };
+  }
+
+  if (method === "GET" && path === "/api/v1/permissions") return { action: "agent.read" };
+  if (method === "GET" && /^\/api\/v1\/agents\/[^/]+\/permissions\/auto-approve$/.test(path)) return { action: "agent.read" };
+  if (method === "PUT" && /^\/api\/v1\/agents\/[^/]+\/permissions\/auto-approve$/.test(path)) return { action: "agent.configure" };
+  if (method === "GET" && /^\/api\/v1\/sessions\/[^/]+\/(config|models|acp-requests|hitl-status)$/.test(path)) return { action: "agent.read" };
+  if (method === "POST" && /^\/api\/v1\/sessions\/[^/]+\/acp-requests\/[^/]+\/respond$/.test(path)) return { action: "agent.configure" };
   if (method === "POST" && /^\/api\/v1\/sessions\/[^/]+\/acp$/.test(path)) {
     const read = ACP_READ_METHODS.includes((recordBody(apiReq)?.method ?? "") as any);
-    return { scope: read ? "agent:read" : "agent:configure", tier: Tier.Agent };
+    return { action: read ? "agent.read" : "agent.configure" };
   }
 
   if (
@@ -1427,7 +2472,7 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
     return {};
   }
   if (method === "GET" && /^\/api\/v1\/agents\/[^/]+\/terminal$/.test(path)) {
-    return { scope: AGENT_ATTACH_SCOPE, tier: Tier.Agent };
+    return { action: "agent.attach" };
   }
   if (
     /^(GET|PATCH)$/.test(method) &&
@@ -1440,77 +2485,95 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
     /^\/api\/v1\/agents\/[^/]+\/runtimes$/.test(path) ||
     path === "/api/v1/runtimes"
   )) {
-    return { scope: "agent:read", tier: Tier.Agent };
+    return { action: "agent.read" };
   }
   if (
     (method === "POST" && /^\/api\/v1\/agents\/[^/]+\/credentials$/.test(path)) ||
     (method === "DELETE" && /^\/api\/v1\/agents\/[^/]+\/credentials\/[^/]+$/.test(path))
   ) {
-    return { scope: "agent:admin", tier: Tier.Admin };
+    return { action: "agent.admin" };
+  }
+  if (method === "POST" && /^\/api\/v1\/sessions\/[^/]+\/switch-mode$/.test(path)) {
+    return { action: "agent.lifecycle" };
+  }
+  if (
+    (method === "POST" && /^\/api\/v1\/agents\/[^/]+\/lifecycle$/.test(path)) ||
+    (method === "GET" && /^\/api\/v1\/agents\/[^/]+\/lifecycle\/[^/]+$/.test(path))
+  ) {
+    return { action: "agent.lifecycle" };
   }
   if (method === "POST" && path === "/api/v1/agents") {
-    return { scope: AGENT_LAUNCH_SCOPE, tier: Tier.Admin };
+    return { action: "agent.launch" };
+  }
+  if (isAgentLifecyclePath(path)) {
+    // Operator restart/stop/resume submit and status; same narrow scope as DELETE /agents/:id.
+    return { action: "agent.lifecycle" };
   }
   if (method === "DELETE" && /^\/api\/v1\/agents\/[^/]+$/.test(path)) {
     // Kill / evict / delete one agent. A narrow scope so an operator control
     // credential (Lens) can manage agent lifecycle without holding admin:*.
     // The daemon still requires admin tier and a human admin for protected targets.
-    return { scope: AGENT_LIFECYCLE_SCOPE, tier: Tier.Admin };
+    return { action: "agent.lifecycle" };
   }
   if (method === "POST" && path === "/api/v1/register") {
-    return { scope: "runtime:register", tier: Tier.Agent };
+    return { action: "runtime.register" };
   }
   if (method === "POST" && path === "/api/v1/rename") {
-    return { scope: "message:send", tier: Tier.Agent };
+    return { action: "message.send" };
   }
   if (
     (method === "POST" && /^\/api\/v1\/threads\/[^/]+\/archive$/.test(path)) ||
     (method === "PATCH" && /^\/api\/v1\/threads\/[^/]+$/.test(path)) ||
     (method === "DELETE" && /^\/api\/v1\/threads\/[^/]+$/.test(path))
   ) {
-    return { scope: "thread:write", tier: Tier.Admin };
+    return { action: "thread.write" };
   }
   if (method === "POST" && path === "/api/v1/messages") {
-    return { scope: "message:send", tier: Tier.Agent };
+    return { action: "message.send" };
   }
   if (method === "POST" && path === "/api/v1/notifications") {
-    return { scope: "message:send", tier: Tier.Agent };
+    return { action: "message.send" };
   }
   if (method === "POST" && path === "/api/v1/notify") {
     return {};
   }
   if (method === "GET" && path === "/api/v1/members/events") {
-    return { scope: "message:read", tier: Tier.Agent };
+    return { action: "message.read" };
   }
-  if (path === "/api/v1/mcp/acl" || path.startsWith("/api/v1/mcp/acl/")) {
-    // MCP ACL read/edit/explain/preview/audit/denials: local operators only (a remote Admin
-    // must not edit the ACL to authorize itself). Must precede the provider catch-all below.
-    return { scope: "admin:*", tier: Tier.Admin, localOnly: true };
+  if (
+    path === "/api/v1/mcp/acl"
+    || path.startsWith("/api/v1/mcp/acl/")
+    || path === "/api/v1/mcp/grants"
+    || path.startsWith("/api/v1/mcp/grants/")
+  ) {
+    // MCP ACL and Nexus-owned MCP grant routes: local operators only (a remote Admin
+    // must not edit policy to authorize itself). Must precede the provider catch-all below.
+    return { action: "mcp.policy" };
   }
   if (path === "/api/v1/mcp" || path.startsWith("/api/v1/mcp/")) {
     // Hub provider proxy: needs mcp:provide; ownership is also enforced per provider id.
-    return { scope: MCP_PROVIDE_SCOPE, tier: Tier.Agent };
+    return { action: "mcp.provide" };
   }
   if (method === "GET" && path === "/api/v1/search") {
-    return { scope: "search:read", tier: Tier.Agent };
+    return { action: "search.read" };
   }
   if (path === "/api/v1/links" || path.startsWith("/api/v1/links/")) {
-    return { scope: "admin:*", tier: Tier.Admin, localLinkAdmin: true };
+    return { action: "peer.link" };
   }
   if (path === "/api/v1/relay" || path.startsWith("/api/v1/relay/")) {
-    return { scope: "admin:*", tier: Tier.Admin, localLinkAdmin: true };
+    return { action: "peer.link" };
   }
   if (path.startsWith("/api/v1/admin/settings/")) {
-    return { scope: "admin:*", tier: Tier.Admin };
+    return { action: "admin" };
   }
   if (method === "GET") {
-    return { scope: "message:read", tier: Tier.Agent };
+    return { action: "message.read" };
   }
   if (path.startsWith("/api/v1/admin/") || path.startsWith("/api/v1/agents")) {
-    return { scope: "admin:*", tier: Tier.Admin };
+    return { action: "admin" };
   }
   if (path.startsWith("/api/v1/sources") && !path.endsWith("/push")) {
-    return { scope: "source:manage", tier: Tier.Admin };
+    return { action: "source.manage" };
   }
   return {};
 }
@@ -1649,10 +2712,10 @@ function validateAcpRespondBody(raw: unknown): Record<string, unknown> | null {
   return null;
 }
 
-function json(body: unknown, status = 200): Response {
+function json(body: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json" },
+    headers: { "content-type": "application/json", ...extraHeaders },
   });
 }
 

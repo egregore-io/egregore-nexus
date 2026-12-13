@@ -17,8 +17,10 @@
 pub mod broker;
 pub mod browser_pool;
 pub mod builtin_bus;
+pub mod chrome_pool;
 pub mod dynamic;
 pub mod focus;
+pub mod grants;
 pub mod http;
 pub mod session;
 pub mod tokens;
@@ -44,11 +46,14 @@ use crate::dynamic::{
     RegisterDynamicProviderResponse, RegistrationEnd,
 };
 use crate::focus::FocusStore;
+use crate::grants::{
+    EffectiveGrantsReport, EffectiveProviderGrant, EffectiveToolGrant, GrantStore,
+};
 use crate::session::SessionTable;
 use crate::tokens::{generate_admin_token, TokenRegistry};
 use crate::types::{
-    validate_provider_id, HubError, McpProvider, ProviderKind, ProviderSummary, ToolSpec,
-    VerifiedCaller, BUILTIN_BUS_PROVIDER_ID,
+    validate_provider_id, CallerOrigin, HubError, McpProvider, ProviderKind, ProviderSummary,
+    ToolSpec, VerifiedCaller, BUILTIN_BUS_PROVIDER_ID,
 };
 use crate::vault::{open_default_vault, InMemoryVault, SecretVault};
 
@@ -67,6 +72,8 @@ pub struct HubConfig {
     pub admin_token: Option<String>,
     /// Optional shared Playwright browser pool registered lazily on hub bootstrap.
     pub playwright: Option<PlaywrightPoolConfig>,
+    /// Optional caller-fenced Chrome pool; opt-in until native qualification/cutover.
+    pub chrome_devtools: Option<chrome_pool::ChromePoolConfig>,
 }
 
 impl Default for HubConfig {
@@ -77,6 +84,7 @@ impl Default for HubConfig {
             state_dir: None,
             admin_token: None,
             playwright: None,
+            chrome_devtools: None,
         }
     }
 }
@@ -88,8 +96,9 @@ pub struct McpHub {
     broker_mode: BrokerMode,
     admin_token: String,
     tokens: TokenRegistry,
-    sessions: SessionTable,
+    sessions: Arc<SessionTable>,
     focus: FocusStore,
+    grants: Arc<GrantStore>,
     vault: Arc<dyn SecretVault>,
     providers: RwLock<BTreeMap<String, Arc<dyn McpProvider>>>,
     dynamic_providers: RwLock<BTreeMap<String, Arc<DynamicProvider>>>,
@@ -99,6 +108,8 @@ pub struct McpHub {
     /// Order: acquire `providers` first, then `dynamic_providers` if needed, then this lock.
     /// Publishing or clearing a tombstone on a registry change shares the provider write guard.
     removed_dynamic: std::sync::Mutex<std::collections::VecDeque<(String, std::time::Instant)>>,
+    /// Optional neutral tool-call admission seam (T-976). Default `None` (existing behavior).
+    admission_hook: RwLock<Option<Arc<dyn types::ToolAdmissionHook>>>,
 }
 
 /// How many removed dynamic provider ids are remembered, and for how long (T-896).
@@ -137,6 +148,30 @@ impl McpHub {
         focus: FocusStore,
         vault: Arc<dyn SecretVault>,
     ) -> Result<Arc<Self>, HubError> {
+        Self::with_all_components_and_grants(
+            node_name,
+            mcp_url,
+            admin_token,
+            broker,
+            tokens,
+            focus,
+            GrantStore::in_memory(),
+            vault,
+        )
+    }
+
+    /// Construct a hub with explicit advertised `/mcp` URL, `TokenRegistry`, and `GrantStore`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_all_components_and_grants(
+        node_name: impl Into<String>,
+        mcp_url: impl Into<String>,
+        admin_token: impl Into<String>,
+        broker: Arc<dyn BrokerClient>,
+        tokens: TokenRegistry,
+        focus: FocusStore,
+        grants: GrantStore,
+        vault: Arc<dyn SecretVault>,
+    ) -> Result<Arc<Self>, HubError> {
         let broker_mode = broker.broker_mode();
         let hub = Arc::new(Self {
             node_name: node_name.into(),
@@ -144,12 +179,14 @@ impl McpHub {
             broker_mode,
             admin_token: admin_token.into(),
             tokens,
-            sessions: SessionTable::new(),
+            sessions: Arc::new(SessionTable::new()),
             focus,
+            grants: Arc::new(grants),
             vault,
             providers: RwLock::new(BTreeMap::new()),
             dynamic_providers: RwLock::new(BTreeMap::new()),
             removed_dynamic: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            admission_hook: RwLock::new(None),
         });
         let bus_provider: Arc<dyn McpProvider> = Arc::new(NexusBusProvider::new(broker));
         hub.register_provider(bus_provider)?;
@@ -173,39 +210,54 @@ impl McpHub {
             .admin_token
             .clone()
             .unwrap_or_else(generate_admin_token);
-        let (tokens, focus, vault): (TokenRegistry, FocusStore, Arc<dyn SecretVault>) =
-            match &config.state_dir {
-                Some(dir) => {
-                    std::fs::create_dir_all(dir).map_err(|err| {
-                        HubError::Internal(format!(
-                            "failed to create hub state dir '{}': {err}",
-                            dir.display()
-                        ))
-                    })?;
-                    let tokens =
-                        TokenRegistry::from_file(config.node_name.clone(), dir.join("tokens.json"))?;
-                    let focus = FocusStore::from_file(dir.join("focus.json"));
-                    let vault = open_default_vault(Some(dir))?;
-                    (tokens, focus, vault)
-                }
-                None => (
-                    TokenRegistry::new(config.node_name.clone()),
-                    FocusStore::in_memory(),
-                    Arc::new(InMemoryVault::new()),
-                ),
-            };
-        let hub = Self::with_all_components(
+        let (tokens, focus, grants, vault): (
+            TokenRegistry,
+            FocusStore,
+            GrantStore,
+            Arc<dyn SecretVault>,
+        ) = match &config.state_dir {
+            Some(dir) => {
+                std::fs::create_dir_all(dir).map_err(|err| {
+                    HubError::Internal(format!(
+                        "failed to create hub state dir '{}': {err}",
+                        dir.display()
+                    ))
+                })?;
+                let tokens =
+                    TokenRegistry::from_file(config.node_name.clone(), dir.join("tokens.json"))?;
+                let focus = FocusStore::from_file(dir.join("focus.json"));
+                let grants = GrantStore::from_file(dir.join("grants.json"))?;
+                let vault = open_default_vault(Some(dir))?;
+                (tokens, focus, grants, vault)
+            }
+            None => (
+                TokenRegistry::new(config.node_name.clone()),
+                FocusStore::in_memory(),
+                GrantStore::in_memory(),
+                Arc::new(InMemoryVault::new()),
+            ),
+        };
+        let hub = Self::with_all_components_and_grants(
             config.node_name.clone(),
             format!("http://{}/mcp", config.bind_addr),
             admin_token,
             broker,
             tokens,
             focus,
+            grants,
             vault,
         )?;
         if let Some(ref pw_cfg) = config.playwright {
             let pw = SharedPlaywrightProvider::new(pw_cfg.clone())?;
             hub.register_provider(Arc::new(pw))?;
+        }
+        if let Some(ref chrome_cfg) = config.chrome_devtools {
+            let chrome = chrome_pool::SharedChromeProvider::new(
+                chrome_cfg.clone(),
+                hub.grants_arc(),
+                hub.sessions_arc(),
+            )?;
+            hub.register_provider(Arc::new(chrome))?;
         }
         Ok(hub)
     }
@@ -233,11 +285,17 @@ impl McpHub {
             .read()
             .expect("providers lock poisoned")
             .keys()
-            .filter(|id| self.broker_mode == BrokerMode::Live || id.as_str() != BUILTIN_BUS_PROVIDER_ID)
+            .filter(|id| {
+                self.broker_mode == BrokerMode::Live || id.as_str() != BUILTIN_BUS_PROVIDER_ID
+            })
             .cloned()
             .collect();
         if self.broker_mode == BrokerMode::Live {
             names.insert("nexus-bus".to_string());
+        }
+        if names.contains("chrome_devtools") {
+            names.insert("chrome-devtools".to_string());
+            names.insert("chrome-devtools-mcp".to_string());
         }
         names.into_iter().collect()
     }
@@ -254,12 +312,40 @@ impl McpHub {
         &self.sessions
     }
 
+    /// Canonical transport-session ownership for providers that queue before effects.
+    pub fn sessions_arc(&self) -> Arc<SessionTable> {
+        Arc::clone(&self.sessions)
+    }
+
     pub fn focus(&self) -> &FocusStore {
         &self.focus
     }
 
+    pub fn grants(&self) -> &GrantStore {
+        &self.grants
+    }
+
+    /// Same authoritative grant store for providers that queue work before dispatch.
+    pub fn grants_arc(&self) -> Arc<GrantStore> {
+        Arc::clone(&self.grants)
+    }
+
     pub fn vault(&self) -> &Arc<dyn SecretVault> {
         &self.vault
+    }
+
+    /// Install an optional neutral tool-call admission hook (T-976).
+    pub fn set_admission_hook(&self, hook: Option<Arc<dyn types::ToolAdmissionHook>>) {
+        let mut guard = self.admission_hook.write().unwrap_or_else(|e| e.into_inner());
+        *guard = hook;
+    }
+
+    /// Return the currently installed neutral tool-call admission hook, if any.
+    pub fn admission_hook(&self) -> Option<Arc<dyn types::ToolAdmissionHook>> {
+        self.admission_hook
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Register a provider into the hub, rejecting invalid IDs or duplicate provider IDs.
@@ -467,7 +553,8 @@ impl McpHub {
         tombstones.iter().any(|(id, _)| id == provider_id)
     }
 
-    /// List all tools visible to `caller` after applying the caller's soft focus toggle.
+    /// List all tools visible to `caller` after enforcing Nexus-owned access grants and then
+    /// applying the caller's soft focus toggle.
     pub async fn list_tools_for_caller(&self, caller: &VerifiedCaller) -> Vec<ToolSpec> {
         let providers: Vec<Arc<dyn McpProvider>> = self
             .providers
@@ -479,8 +566,19 @@ impl McpHub {
         let mut out = Vec::new();
         let mut seen_wire_names = HashSet::new();
         for provider in providers {
-            if !provider.online()
-                || !self.focus.is_provider_enabled_in_list(caller, provider.id())
+            if !provider.online() {
+                continue;
+            }
+            if !self.grants.is_provider_listable(caller, provider.id()) {
+                continue;
+            }
+            let explicit_grant = self
+                .grants
+                .has_explicit_provider_allow(caller, provider.id());
+            if !explicit_grant
+                && !self
+                    .focus
+                    .is_provider_enabled_in_list(caller, provider.id())
             {
                 continue;
             }
@@ -488,12 +586,19 @@ impl McpHub {
                 continue;
             };
             for tool in tools {
-                if !self.focus.is_visible_in_list(
-                    caller,
-                    &tool.provider_id,
-                    &tool.id,
-                    &tool.wire_name,
-                ) {
+                let decision = self.grants.evaluate(caller, &tool.provider_id, &tool.id);
+                if !decision.allowed {
+                    continue;
+                }
+                let tool_explicit_allow = decision.is_override;
+                if !tool_explicit_allow
+                    && !self.focus.is_visible_in_list(
+                        caller,
+                        &tool.provider_id,
+                        &tool.id,
+                        &tool.wire_name,
+                    )
+                {
                     continue;
                 }
                 if seen_wire_names.insert(tool.wire_name.clone()) {
@@ -502,6 +607,81 @@ impl McpHub {
             }
         }
         out
+    }
+
+    /// Explain effective MCP access for `agent_id` across every currently registered provider
+    /// and its known tools (without triggering lazy provider startup), evaluated against one
+    /// consistent immutable policy snapshot.
+    pub async fn effective_grants_for(
+        &self,
+        agent_id: &str,
+        origin: CallerOrigin,
+    ) -> Result<EffectiveGrantsReport, HubError> {
+        let agent_id = crate::grants::validate_agent_id(agent_id)?;
+        let providers: Vec<Arc<dyn McpProvider>> = self
+            .providers
+            .read()
+            .expect("providers lock poisoned")
+            .values()
+            .cloned()
+            .collect();
+        let mut catalog: Vec<(String, String, bool, Vec<ToolSpec>)> =
+            Vec::with_capacity(providers.len());
+        for provider in providers {
+            let online = provider.online();
+            let tools = if online && !provider.is_lazy_unstarted() {
+                provider.list_tools().await.unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            catalog.push((
+                provider.id().to_string(),
+                provider.display_name().to_string(),
+                online,
+                tools,
+            ));
+        }
+        // Snapshot the policy ONCE after async catalog reads so revision, overrides, and every
+        // provider/tool decision are guaranteed to come from the exact same policy revision.
+        let policy = self.grants.snapshot();
+        let mut out = Vec::with_capacity(catalog.len());
+        for (pid, display_name, online, list) in catalog {
+            let p_dec = policy.evaluate_provider(&agent_id, origin, &pid);
+            let tools = list
+                .into_iter()
+                .map(|t| {
+                    let t_dec = policy.evaluate_tool(&agent_id, origin, &t.provider_id, &t.id);
+                    EffectiveToolGrant {
+                        tool_id: t.id,
+                        wire_name: t.wire_name,
+                        allowed: t_dec.allowed,
+                        effect: t_dec.effect,
+                        reason: t_dec.reason,
+                        matched_target: t_dec.matched_target,
+                        is_override: t_dec.is_override,
+                    }
+                })
+                .collect();
+            out.push(EffectiveProviderGrant {
+                provider_id: pid,
+                display_name,
+                online,
+                allowed: p_dec.allowed,
+                effect: p_dec.effect,
+                reason: p_dec.reason,
+                matched_target: p_dec.matched_target,
+                is_override: p_dec.is_override,
+                tools,
+            });
+        }
+        Ok(EffectiveGrantsReport {
+            revision: policy.revision(),
+            agent_id: agent_id.clone(),
+            origin,
+            default_policy: policy.default_policy(),
+            overrides: policy.overrides_for(&agent_id),
+            providers: out,
+        })
     }
 
     /// Return provider status summaries for `/health` and `/providers`.

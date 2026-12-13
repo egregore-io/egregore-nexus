@@ -17,6 +17,14 @@ pub const PERSISTENT_CONTINUITY_TABLES: &[&str] = &[
     "agent_credentials",
     "agent_runtimes",
     "agents",
+    "bus_consumers",
+    "bus_channels",
+    "bus_subscribers",
+    "bus_positions",
+    "bus_latest",
+    "bus_receipts",
+    "bus_audit",
+    "bus_dead",
     "command_intent_events",
     "command_intents",
     "command_queue_mutations",
@@ -26,6 +34,8 @@ pub const PERSISTENT_CONTINUITY_TABLES: &[&str] = &[
     "initial_prompt_deliveries",
     "native_thread_bindings",
     "producer_identities",
+    "remote_device_policy",
+    "remote_devices",
     "retired_model_runtime_ids",
     "routing_thread_members",
     "routing_threads",
@@ -44,6 +54,7 @@ pub const VOLATILE_TRANSPORT_TABLES: &[&str] = &[
     "messages",
     "reply_contexts",
     "sessions",
+    "settled_message_hook_metadata",
     "stream_events",
     "stream_raw",
     "subscriptions",
@@ -87,6 +98,13 @@ impl DaemonStore {
             .await
             .map_err(store_error)?;
         identity
+            .conn
+            .execute_batch(include_str!(
+                "../../../migrations/identity/consumer_bus.sql"
+            ))
+            .await
+            .map_err(store_error)?;
+        identity
             .mark_schema_variant(IDENTITY_MODEL_REPORT_SCHEMA_NAME)
             .await?;
 
@@ -96,6 +114,16 @@ impl DaemonStore {
         transport
             .conn
             .execute_batch(TRANSPORT_SCHEMA)
+            .await
+            .map_err(store_error)?;
+        // This database is always new. An individual requeue must not rewrite the
+        // message timestamp shared by other recipients of the same broadcast.
+        transport
+            .conn
+            .execute(
+                "ALTER TABLE in_flight ADD COLUMN bus_requeued_at INTEGER",
+                (),
+            )
             .await
             .map_err(store_error)?;
         transport.mark_schema_variant(TRANSPORT_SCHEMA_NAME).await?;

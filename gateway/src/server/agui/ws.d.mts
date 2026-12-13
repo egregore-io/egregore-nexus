@@ -98,8 +98,8 @@ export interface AguiWsDeps {
   developerEvents?: AguiWsDeveloperEventSource;
   daemonToolCallEvents?: AguiWsDaemonToolCallEventSource | null;
   /** Ephemeral `sys.fleet.status` push source (agent presence/activity/spawned/removed plus the
-   *  ordered `resync` reconciliation boundary on every subscribe/reconnect). Defaults to the
-   *  daemon push socket under the pseudo session id `fleet`. */
+   *  ordered `resync` reconciliation boundary on every subscribe/reconnect). Defaults to a
+   *  compatibility view of the shared sys.agent.status consumer channel. */
   daemonFleetStatusEvents?: AguiWsDaemonToolCallEventSource | null;
   /** One gateway-wide poll cadence for the daemon-owned transition projection. */
   commandQueueEventPollMs?: number;
@@ -112,6 +112,31 @@ export interface AguiWsDeps {
   hookDecisions?: import("../hookDecisionsClient.mjs").HookDecisionsClient | null;
   peerLinkManager?: import("../peer/manager").PeerLinkManager;
   peerRelay?: import("../peer/relay").PeerRelay;
+  tunnelRelay?: import("../remote/tunnelRelay").TunnelRelay;
+  pushEvents?: import("./pushEventsBus.mjs").GatewayPushEvents;
+  sessionModels?: import("./sessionModels").SessionModelSource;
+  authorizeObserve?: (request: Request, target: { agentId?: string; sessionId?: string }) => Promise<boolean> | boolean;
+  resolveCaller?: (request: Request) => Promise<import("../now/nowStore.mjs").NowStoreCaller | undefined>;
+  caller?: import("../now/nowStore.mjs").NowStoreCaller;
+  canonicalDb?: () => import("@libsql/client").Client | undefined | Promise<import("@libsql/client").Client | undefined>;
+  nowStore?: import("../now/nowStore.mjs").GatewayNowStore;
+  durableCatchupPageSize?: number;
+  resolveFleetMember?: (target: { agentId?: string; sessionId?: string }) => Promise<Record<string, unknown> | null | undefined>;
+  deviceSessionHub?: import("../devices/sessionHub").DeviceSessionHub;
+  deviceDb?: () => Promise<import("@libsql/client").Client> | import("@libsql/client").Client;
+  canonicalDb?: () => Promise<import("@libsql/client").Client> | import("@libsql/client").Client;
+  authMode?: import("../auth/webAuthMode").WebAuthMode;
+  /** The upgrade's verified TCP locality (set by the upgrade dispatcher, never from headers).
+   *  Present only for non-tunneled upgrades; a direct-loopback local operator socket then acts
+   *  as the identity proven when it opened. */
+  socketLocality?: import("../auth/requestIdentity").SocketLocalityContext;
+  /** Verifier for daemon-minted `nx_op_...` operator tokens; ws.mjs already passes it to auth. */
+  verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
+  nexusHome?: string;
+  now?: () => number;
+  resolveDevicePrincipal?: (
+    request: Request,
+  ) => Promise<import("../devices/auth").DeviceCallerResolution>;
 }
 
 export interface CommandQueueHubHandlers {
@@ -151,7 +176,17 @@ export function handleWs(
 export function attachAguiWsUpgrade(
   server: unknown,
   options?: AguiWsDeps,
-): Promise<import("ws").WebSocketServer & { shutdown(): Promise<void> }>;
+): Promise<
+  import("ws").WebSocketServer & {
+    handleTunneledUpgrade(
+      req: import("node:http").IncomingMessage,
+      socket: import("node:stream").Duplex,
+      head: Buffer,
+      override?: { publicOrigin?: string; fromTunnel?: boolean },
+    ): void;
+    shutdown(): Promise<void>;
+  }
+>;
 
 export function toObserveRequest(request: Request, signal?: AbortSignal): Request;
 

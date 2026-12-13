@@ -15,7 +15,10 @@ pub(super) async fn handle_query(
     params: Value,
 ) -> DaemonIpcResponse {
     if !caller.as_ref().is_some_and(|caller| {
-        is_local_operator(caller) && caller.locality == Locality::Local && caller.agent_id.is_none()
+        (is_local_operator(caller)
+            && caller.locality == Locality::Local
+            && caller.agent_id.is_none())
+            || is_gateway_service(caller)
     }) {
         return failure(
             request_id,

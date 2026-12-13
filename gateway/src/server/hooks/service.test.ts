@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -270,6 +271,67 @@ describe("Gateway hook service", () => {
       if (completed?.event !== "before_send") throw new Error("missing result");
       expect(completed.result.message.metadata).toEqual({ first: 1, second: 2 });
       expect(completed.result.executedBy).toHaveLength(2);
+      await service.close();
+    } finally {
+      db.close();
+      await removeTempPath(root, { recursive: true });
+    }
+  });
+
+  it("evaluates direct before_send calls for prompt ingress with fast-path when no hooks are loaded", async () => {
+    const root = await mkdtemp(join(tmpdir(), "nexus-hook-prompt-"));
+    const hooks = join(root, "gateway", "hooks.d");
+    const db = await createGatewayStore({ url: `file:${join(root, "gateway.db")}` });
+    try {
+      const emptyService = await createGatewayHookService({ db, nexusHome: root });
+      const passthrough = await emptyService.evaluateBeforeSend({
+        sender: { name: "operator" },
+        target: { verb: "dm", name: "vector" },
+        body: "unchanged",
+        mention: [],
+        metadata: {},
+      });
+      expect(passthrough.action).toBe("continue");
+      expect(passthrough.message.body).toBe("unchanged");
+      expect(passthrough.executedBy).toEqual([]);
+      await emptyService.close();
+
+      await mkdir(hooks, { recursive: true });
+      await writeFile(join(hooks, "clean.mjs"), [
+        "let raw = '';",
+        "for await (const chunk of process.stdin) raw += chunk;",
+        "const input = JSON.parse(raw);",
+        "if (input.message?.metadata?.origin !== 'voice') {",
+        "  process.stdout.write(JSON.stringify({ action: 'continue' }));",
+        "} else {",
+        "  process.stdout.write(JSON.stringify({ action: 'continue', message: { body: 'Cleaned.' }, metadata: { cleaned: true } }));",
+        "}",
+      ].join("\n"));
+      await writeFile(join(hooks, "clean.toml"), [
+        "version = 1",
+        "id = \"clean\"",
+        "event = \"before_send\"",
+        "order = 10",
+        "[handler]",
+        "kind = \"local\"",
+        "entry = \"clean.mjs\"",
+        "run = [\"node\", \"{entry}\"]",
+      ].join("\n"));
+
+      const service = await createGatewayHookService({ db, nexusHome: root });
+      const altered = await service.evaluateBeforeSend({
+        sender: { name: "operator" },
+        target: { verb: "dm", name: "vector" },
+        body: "um raw",
+        mention: [],
+        metadata: { origin: "voice" },
+      });
+      expect(altered.action).toBe("continue");
+      expect(altered.message.body).toBe("Cleaned.");
+      expect(altered.message.metadata).toMatchObject({ origin: "voice", cleaned: true });
+      expect(altered.executedBy).toHaveLength(1);
+      expect(altered.executedBy[0]?.hookId).toBe("clean");
+      expect(altered.executedBy[0]?.attestation).toMatchObject({ algorithm: "ed25519" });
       await service.close();
     } finally {
       db.close();

@@ -5,7 +5,9 @@
 
 pub mod ambient;
 pub mod commands;
-pub(crate) mod gateway_read_client;
+#[doc(hidden)]
+pub mod gateway_read_client;
+pub mod qr;
 pub mod read_client;
 pub mod render;
 pub mod store_client;
@@ -62,6 +64,8 @@ pub enum Command {
     // interactive attach
     /// Bring a stopped runtime back (headed or headless ACP) using its stored transport, mode, and native resume id, without attaching.
     Resume(commands::resume::ResumeArgs),
+    /// Switch a registered runtime between headed (PTY) and headless (ACP) modes in place without changing its identity or conversation.
+    Switch(commands::switch::SwitchArgs),
     Attach(commands::attach::AttachArgs),
     /// Attach the terminal (raw mode) to a daemon-owned PTY session (`nexus pty-attach <session>`),
     /// the operator-facing twin of `attach`, for the native harness TUI.
@@ -74,6 +78,8 @@ pub enum Command {
     /// Messaging: send, read, search, listen, and topic subscriptions (`nexus msg <command>`).
     #[command(subcommand)]
     Msg(MsgCmd),
+    /// Register consumers, send opaque bytes, lease/ack deliveries and manage dead letters.
+    Bus(commands::bus::BusArgs),
     // Pre-1.0 flat messaging commands. Hidden aliases of `nexus msg <command>` (and
     // `nexus thread list` for `threads`) so existing skills, hooks, scripts, and Lens keep working.
     #[command(hide = true)]
@@ -118,12 +124,21 @@ pub enum Command {
     // agents roster (§3-ext)
     #[command(subcommand)]
     Agents(commands::agents::AgentsCmd),
+    /// Inspect separately installed, operator-registered Nexus plugins.
+    #[command(subcommand)]
+    Plugin(commands::plugin::PluginCmd),
     /// Manage the separately installed Nexus REST/WebSocket gateway.
     #[command(subcommand)]
     Gateway(commands::gateway::GatewayCmd),
     /// Manage peer links with other Nexus nodes.
     #[command(subcommand)]
     Link(commands::link::LinkCmd),
+    /// Manage paired owner devices for remote Nexus access.
+    #[command(subcommand)]
+    Device(commands::device::DeviceCmd),
+    /// Manage remote device access policy on the local Gateway.
+    #[command(name = "remote-access", subcommand)]
+    RemoteAccess(commands::remote_access::RemoteAccessCmd),
     /// Manage the on-demand Nexus browser console.
     #[command(subcommand)]
     Webconsole(commands::webconsole::WebconsoleCmd),
@@ -139,6 +154,9 @@ pub enum Command {
     /// Streamable HTTP MCP stdio proxy to the local Nexus MCP Hub.
     #[command(name = "mcp-proxy")]
     McpProxy(commands::mcp_proxy::McpProxyArgs),
+    /// Connect external desktop-app agents (OpenCode, Codex, Claude Desktop) to Nexus.
+    #[command(subcommand)]
+    Desktop(commands::desktop::DesktopCmd),
 }
 
 /// `nexus msg <command>`: every messaging command. Flags and output match the hidden pre-1.0 flat
@@ -219,6 +237,17 @@ pub async fn run(cli: Cli) -> ExitCode {
             };
             commands::resume::resume(&store, &read, a, json).await
         }
+        Command::Switch(a) => {
+            let store = match resolve_store_client().await {
+                Ok(store) => store,
+                Err(e) => return render::finish::<serde_json::Value>(Err(e), json),
+            };
+            let read = match resolve_read_client().await {
+                Ok(read) => read,
+                Err(e) => return render::finish::<serde_json::Value>(Err(e), json),
+            };
+            commands::switch::switch(&store, &read, a, json).await
+        }
         Command::TerminalClient(a) => commands::terminal_client::terminal_client(a).await,
         Command::PtyAttach(a) => {
             let store = match resolve_store_client().await {
@@ -232,6 +261,7 @@ pub async fn run(cli: Cli) -> ExitCode {
             commands::pty_attach::pty_attach(&store, &read, a).await
         }
         Command::Msg(c) => run_msg(c, json).await,
+        Command::Bus(args) => render::finish(args.run().await, json),
         Command::Members(a) => match resolve_read_client().await {
             Ok(read) => commands::discover::members(&read, a, json).await,
             Err(e) => render::finish::<serde_json::Value>(Err(e), json),
@@ -279,6 +309,11 @@ pub async fn run(cli: Cli) -> ExitCode {
         Command::Search(a) => run_msg(MsgCmd::Search(a), json).await,
         Command::History(a) => run_msg(MsgCmd::History(a), json).await,
         Command::Read(a) => run_msg(MsgCmd::Read(a), json).await,
+        // Script management is operator-only and talks to the daemon as the local operator, so
+        // it never resolves an agent store client.
+        Command::Admin(commands::admin::AdminCmd::Scripts { cmd }) => {
+            commands::admin_scripts::run(cmd, json).await
+        }
         Command::Admin(c) => match resolve_store_client().await {
             Ok(store) => commands::admin::run(&store, c, json).await,
             Err(e) => render::finish::<serde_json::Value>(Err(e), json),
@@ -294,14 +329,18 @@ pub async fn run(cli: Cli) -> ExitCode {
             };
             commands::agents::run(&store, &read, c, json).await
         }
+        Command::Plugin(c) => commands::plugin::run(c, json).await,
         Command::Gateway(c) => commands::gateway::run(c, json).await,
         Command::Link(c) => commands::link::run(c, json).await,
+        Command::Device(c) => commands::device::run(c, json).await,
+        Command::RemoteAccess(c) => commands::remote_access::run(c, json).await,
         Command::Webconsole(c) => commands::webconsole::run(c, json).await,
         Command::Update(a) => commands::update::run(a, json).await,
         Command::Listen(a) => run_msg(MsgCmd::Listen(a), json).await,
         Command::Mcp(a) => commands::mcp::run_mcp(a).await,
         Command::McpHub(a) => commands::mcp_hub::run(a, json).await,
         Command::McpProxy(a) => commands::mcp_proxy::run_mcp_proxy(a).await,
+        Command::Desktop(c) => commands::desktop::run(c, json).await,
     }
 }
 

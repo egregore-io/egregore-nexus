@@ -15,668 +15,16 @@
 //! - Proves `stopped-e2e` stays stopped and is never revived.
 #![cfg(unix)]
 
-use std::fs;
-use std::os::unix::fs::{symlink, PermissionsExt};
-use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    time::{Duration, Instant},
+};
 
-const NEXUS_BIN: &str = env!("CARGO_BIN_EXE_nexus");
-const FAKE_CODEX_BIN: &str = env!("CARGO_BIN_EXE_nexus_fake_codex_app_server");
-
-struct ScratchEnv {
-    root: tempfile::TempDir,
-    home: PathBuf,
-    nexus_home: PathBuf,
-    codex_home: PathBuf,
-    bin_dir: PathBuf,
-    sysbin_dir: PathBuf,
-    work_dir: PathBuf,
-    tmp_dir: PathBuf,
-    pid_log: PathBuf,
-    codex_pid_log: PathBuf,
-    dbus_address: Option<String>,
-    dbus_responder: Option<Child>,
-    dbus_daemon: Option<Child>,
-    daemons: Vec<Child>,
-}
-
-#[cfg(target_os = "linux")]
-fn start_private_unlocked_keyring_dbus(dbus_dir: &Path) -> (String, Child, Child) {
-    use std::io::{BufRead as _, BufReader, Read as _};
-
-    fs::create_dir_all(dbus_dir).unwrap();
-    let conf_path = dbus_dir.join("bus.conf");
-    fs::write(
-        &conf_path,
-        format!(
-            "<busconfig><type>session</type><listen>unix:tmpdir={}</listen><policy context=\"default\"><allow send_destination=\"*\"/><allow own=\"*\"/><allow receive_sender=\"*\"/></policy></busconfig>",
-            dbus_dir.display()
-        ),
-    )
-    .unwrap();
-    let mut daemon = Command::new("/usr/bin/dbus-daemon")
-        .arg("--nofork")
-        .arg(format!("--config-file={}", conf_path.display()))
-        .arg("--print-address=1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn private dbus-daemon for scratch keyring test");
-    let mut addr = String::new();
-    let stdout = daemon.stdout.take().unwrap();
-    BufReader::new(stdout)
-        .read_line(&mut addr)
-        .expect("read private dbus-daemon address");
-    let addr = addr.trim().to_string();
-    assert!(
-        !addr.is_empty(),
-        "private dbus-daemon printed empty address"
-    );
-
-    const RESPONDER: &str = r#"
-import os
-from gi.repository import Gio, GLib
-
-bus = Gio.DBusConnection.new_for_address_sync(
-    os.environ["DBUS_SESSION_BUS_ADDRESS"],
-    Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
-    None,
-    None,
-)
-xml = '<node><interface name="org.freedesktop.DBus.Properties"><method name="Get"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method></interface></node>'
-info = Gio.DBusNodeInfo.new_for_xml(xml)
-
-def get(conn, sender, path, interface, method, params, invocation):
-    if params.unpack() != ("org.freedesktop.Secret.Collection", "Locked"):
-        invocation.return_dbus_error("org.example.BadProperty", "unexpected property")
-        return
-    invocation.return_value(GLib.Variant("(v)", (GLib.Variant("b", False),)))
-
-bus.register_object("/org/freedesktop/secrets/collection/login", info.interfaces[0], get, None, None)
-bus.call_sync(
-    "org.freedesktop.DBus",
-    "/org/freedesktop/DBus",
-    "org.freedesktop.DBus",
-    "RequestName",
-    GLib.Variant("(su)", ("org.freedesktop.secrets", 0)),
-    None,
-    Gio.DBusCallFlags.NONE,
-    2000,
-    None,
-)
-print("READY", flush=True)
-GLib.MainLoop().run()
-"#;
-    let mut responder = Command::new("/usr/bin/python3")
-        .args(["-c", RESPONDER])
-        .env("DBUS_SESSION_BUS_ADDRESS", &addr)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn private unlocked secret-service responder");
-    let mut ready = String::new();
-    let resp_stdout = responder.stdout.take().unwrap();
-    BufReader::new(resp_stdout)
-        .read_line(&mut ready)
-        .expect("read responder READY line");
-    if ready.trim() != "READY" {
-        let mut err = String::new();
-        if let Some(mut stderr) = responder.stderr.take() {
-            let _ = stderr.read_to_string(&mut err);
-        }
-        let _ = responder.kill();
-        let _ = responder.wait();
-        let _ = daemon.kill();
-        let _ = daemon.wait();
-        panic!("private secret-service responder failed to start (ready={ready:?}): {err}");
-    }
-    (addr, responder, daemon)
-}
-
-impl ScratchEnv {
-    fn new() -> Self {
-        // Always root under `/tmp` with a short prefix regardless of nested outer `TMPDIR`, so
-        // Linux 108-byte `SUN_LEN` for Codex app-server Unix sockets never overflows.
-        let root = tempfile::Builder::new()
-            .prefix("nxr-")
-            .tempdir_in("/tmp")
-            .unwrap();
-        let p = root.path();
-        let home = p.join("h");
-        let nexus_home = p.join("n");
-        let codex_home = home.join(".codex");
-        let bin_dir = p.join("bin");
-        let sysbin_dir = p.join("sb");
-        let work_dir = p.join("w");
-        let tmp_dir = p.join("t");
-        let pid_log = p.join("fake-pids.log");
-        let codex_pid_log = p.join("codex-appserver-pids.log");
-        let worst_sock =
-            home.join(".nexus/codex-sessions/s_0123456789abcdef0123456789abcdef/codex.sock");
-        assert!(
-            worst_sock.as_os_str().len() < 100,
-            "scratch socket path too long for Linux SUN_LEN: {}",
-            worst_sock.display()
-        );
-        for d in [
-            &home,
-            &nexus_home,
-            &codex_home,
-            &bin_dir,
-            &sysbin_dir,
-            &work_dir,
-            &tmp_dir,
-        ] {
-            fs::create_dir_all(d).unwrap();
-        }
-        // Build a minimal PATH with ZERO `tmux` binary present anywhere on PATH.
-        for tool in [
-            "sh", "bash", "env", "python3", "sleep", "cat", "echo", "mkdir", "rm", "touch", "date",
-            "tr", "head", "tail", "grep", "kill",
-        ] {
-            for candidate in [format!("/usr/bin/{tool}"), format!("/bin/{tool}")] {
-                let cp = Path::new(&candidate);
-                if cp.exists() {
-                    let _ = symlink(cp, sysbin_dir.join(tool));
-                    break;
-                }
-            }
-        }
-        // Verify tmux is strictly absent from our test PATH.
-        assert!(
-            !sysbin_dir.join("tmux").exists() && !bin_dir.join("tmux").exists(),
-            "tmux must not exist on scratch PATH"
-        );
-        // Short crash-loop window (1s) so reboot acceptance runs fast & deterministically.
-        fs::write(
-            nexus_home.join("nexus.toml"),
-            "revive_on_startup = true\nrevive_crash_loop_window_ms = 1000\nrevive_base_backoff_ms = 200\nrevive_max_backoff_ms = 500\nrevive_attempt_timeout_ms = 15000\n",
-        )
-        .unwrap();
-        // Pre-seed Codex rollout for deterministic thread resume.
-        let rollout_dir = codex_home.join("sessions/2026/11");
-        fs::create_dir_all(&rollout_dir).unwrap();
-        fs::write(
-            rollout_dir.join("rollout-codex-e2e.jsonl"),
-            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-thread-e2e\"}}\n",
-        )
-        .unwrap();
-
-        #[cfg(target_os = "linux")]
-        let (dbus_address, dbus_responder, dbus_daemon) = {
-            let (addr, resp, daemon) = start_private_unlocked_keyring_dbus(&p.join("dbus"));
-            (Some(addr), Some(resp), Some(daemon))
-        };
-        #[cfg(not(target_os = "linux"))]
-        let (dbus_address, dbus_responder, dbus_daemon) = (None, None, None);
-
-        let env = Self {
-            root,
-            home,
-            nexus_home,
-            codex_home,
-            bin_dir,
-            sysbin_dir,
-            work_dir,
-            tmp_dir,
-            pid_log,
-            codex_pid_log,
-            dbus_address,
-            dbus_responder,
-            dbus_daemon,
-            daemons: Vec::new(),
-        };
-        env.install_fake_harnesses();
-        env
-    }
-
-    fn path_env(&self) -> String {
-        format!("{}:{}", self.bin_dir.display(), self.sysbin_dir.display())
-    }
-
-    fn base_cmd(&self, program: &str) -> Command {
-        let mut cmd = Command::new(program);
-        cmd.env_clear()
-            .env("PATH", self.path_env())
-            .env("HOME", &self.home)
-            .env("NEXUS_HOME", &self.nexus_home)
-            .env("CODEX_HOME", &self.codex_home)
-            .env("XDG_CONFIG_HOME", self.root.path().join("xdg"))
-            .env("TMPDIR", &self.tmp_dir)
-            .env("NEXUS_NO_AUTOSTART", "1")
-            .env("NEXUS_NO_SETUP", "1")
-            .env("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL", "1")
-            .env("NEXUS_SKIP_AGENT_HOOK_INSTALL", "1")
-            .env("NEXUS_E2E_BIN", NEXUS_BIN)
-            .current_dir(&self.work_dir);
-        if let Some(addr) = &self.dbus_address {
-            cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
-        }
-        cmd
-    }
-
-    fn cli(&self, args: &[&str]) -> Output {
-        self.base_cmd(NEXUS_BIN)
-            .env("NEXUS_PROJECT", "default")
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .expect("run nexus cli")
-    }
-
-    fn cli_as_operator(&self, args: &[&str]) -> Output {
-        self.base_cmd(NEXUS_BIN)
-            .env("NEXUS_NAME", "operator")
-            .env("NEXUS_CLIENT_KEY", "ck_operator_e2e")
-            .env("NEXUS_KIND", "app")
-            .env("NEXUS_PROJECT", "default")
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .expect("run nexus cli as operator")
-    }
-
-    fn cli_ok(&self, args: &[&str]) -> String {
-        let out = self.cli(args);
-        assert!(
-            out.status.success(),
-            "nexus {args:?} failed ({:?}):\nstdout: {}\nstderr: {}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    }
-
-    fn start_daemon(&mut self, log_name: &str) {
-        let log_path = self.root.path().join(log_name);
-        let log_file = fs::File::create(&log_path).unwrap();
-        let err_file = log_file.try_clone().unwrap();
-        let mut cmd = self.base_cmd(NEXUS_BIN);
-        cmd.args(["daemon", "run"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log_file))
-            .stderr(Stdio::from(err_file));
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setpgid(0, 0);
-                Ok(())
-            });
-        }
-        let child = cmd.spawn().expect("spawn scratch nexus daemon");
-        self.daemons.push(child);
-
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let mut last_status = String::new();
-        while Instant::now() < deadline {
-            let out = self.cli(&["daemon", "status"]);
-            let text = String::from_utf8_lossy(&out.stdout).into_owned();
-            last_status = format!(
-                "code={:?} out={} err={}",
-                out.status.code(),
-                text,
-                String::from_utf8_lossy(&out.stderr)
-            );
-            if out.status.success()
-                && text.contains("daemon: running")
-                && text.contains("startup_revive:")
-            {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let logs = fs::read_to_string(&log_path).unwrap_or_default();
-        panic!("scratch daemon ({log_name}) never became ready:\nlast_status: {last_status}\nlogs:\n{logs}");
-    }
-
-    fn stop_latest_daemon(&mut self) {
-        if let Some(mut child) = self.daemons.pop() {
-            let pid = child.id() as libc::pid_t;
-            unsafe {
-                libc::kill(pid, libc::SIGTERM);
-            }
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let mut exited = false;
-            while Instant::now() < deadline {
-                if let Ok(Some(_)) = child.try_wait() {
-                    exited = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            if !exited {
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-            } else {
-                // Reap any stray member still in the daemon's own process group.
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-            }
-        }
-    }
-
-    fn recorded_pids(path: &Path) -> Vec<libc::pid_t> {
-        fs::read_to_string(path)
-            .unwrap_or_default()
-            .lines()
-            .filter_map(|line| line.trim().parse::<libc::pid_t>().ok())
-            .filter(|pid| *pid > 1)
-            .collect()
-    }
-
-    fn pid_is_alive(pid: libc::pid_t) -> bool {
-        let rc = unsafe { libc::kill(pid, 0) };
-        if rc == 0 {
-            // Check Linux /proc/<pid>/stat to exclude zombies (`Z`).
-            if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
-                if let Some(after) = stat.rsplit(')').next() {
-                    if after.trim_start().starts_with('Z') {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        }
-        false
-    }
-
-    fn kill_recorded_fake_children(&self) {
-        let mut pids = Self::recorded_pids(&self.codex_pid_log);
-        pids.extend(Self::recorded_pids(&self.pid_log));
-        for &pid in &pids {
-            unsafe {
-                libc::kill(-pid, libc::SIGTERM);
-                libc::kill(pid, libc::SIGTERM);
-            }
-        }
-        let deadline = Instant::now() + Duration::from_millis(400);
-        while Instant::now() < deadline && pids.iter().any(|&p| Self::pid_is_alive(p)) {
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        for &pid in &pids {
-            if Self::pid_is_alive(pid) {
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                    libc::kill(pid, libc::SIGKILL);
-                }
-            }
-        }
-    }
-
-    fn install_fake_harnesses(&self) {
-        let pid_log = self.pid_log.display();
-        // 1. Fake `agy` (raw PTY TUI, no tmux at all, writes Antigravity hooks + replies via bus).
-        let agy_script = format!(
-            r#"#!/usr/bin/env python3
-import json, os, select, subprocess, sys, termios, tty
-with open("{pid_log}", "a", encoding="utf-8") as _pf:
-    _pf.write(f"{{os.getpid()}}\n")
-
-sid = os.environ.get("NEXUS_SESSION_ID", "")
-nhome = os.environ.get("NEXUS_HOME", "")
-nexus_bin = os.environ.get("NEXUS_E2E_BIN", "{NEXUS_BIN}")
-cwd = os.getcwd()
-conv_id = None
-args = sys.argv[1:]
-for i, a in enumerate(args):
-    if a == "--resume" and i + 1 < len(args):
-        conv_id = args[i + 1]
-    elif a.startswith("--resume="):
-        conv_id = a.split("=", 1)[1]
-if not conv_id:
-    conv_id = f"agy-native-{{sid}}"
-
-hook_path = os.path.join(nhome, "antigravity-sessions", sid, "bridge", "hooks.jsonl")
-os.makedirs(os.path.dirname(hook_path), exist_ok=True)
-def emit(ev, payload):
-    with open(hook_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps({{"event": ev, "payload": payload}}) + "\n")
-        f.flush()
-
-emit("SessionStart", {{"hookEventName": "SessionStart", "conversationId": conv_id, "cwd": cwd, "modelName": "fake-agy"}})
-emit("Stop", {{"hookEventName": "Stop", "conversationId": conv_id, "cwd": cwd, "fullyIdle": True, "modelName": "fake-agy"}})
-
-RULE = "────────────────────────────────────────────────────────────"
-def draw(draft=""):
-    col = min(3 + len(draft), 80)
-    sys.stdout.write("\x1b[2J\x1b[H")
-    sys.stdout.write(RULE + "\r\n")
-    sys.stdout.write(f"> {{draft}}\r\n")
-    sys.stdout.write(RULE + "\r\n  ? for shortcuts")
-    sys.stdout.write(f"\x1b[2;{{col}}H")
-    sys.stdout.flush()
-
-fd = sys.stdin.fileno()
-try:
-    tty.setraw(fd)
-except Exception:
-    pass
-
-draw("")
-buf = ""
-raw = ""
-in_paste = False
-paste_count = 0
-while True:
-    r, _, _ = select.select([fd], [], [], 0.2)
-    if not r:
-        continue
-    chunk = os.read(fd, 4096)
-    if not chunk:
-        break
-    raw += chunk.decode("utf-8", errors="ignore")
-    while raw:
-        if raw.startswith("\x1b[200~"):
-            in_paste = True
-            raw = raw[6:]
-        elif raw.startswith("\x1b[201~"):
-            in_paste = False
-            raw = raw[6:]
-            paste_count += 1
-            line_count = max(1, buf.count("\n") + 1)
-            draw(f"[Pasted text #{{paste_count}} +{{line_count}} lines]")
-        elif raw.startswith("\x1b") and len(raw) < 6:
-            break
-        else:
-            ch = raw[0]
-            raw = raw[1:]
-            if in_paste:
-                buf += ch
-            elif ch == "\r":
-                submitted = buf.strip()
-                buf = ""
-                draw("")
-                if submitted:
-                    emit("PreInvocation", {{"hookEventName": "PreInvocation", "conversationId": conv_id, "invocationNum": 0, "cwd": cwd, "lastUserInput": submitted, "modelName": "fake-agy"}})
-                    emit("Stop", {{"hookEventName": "Stop", "conversationId": conv_id, "cwd": cwd, "fullyIdle": True, "lastUserInput": submitted, "modelName": "fake-agy"}})
-                    if "PING_AGY" in submitted:
-                        subprocess.run([nexus_bin, "dm", "operator", "-m", "PONG_FROM_AGY"], check=False)
-            elif ch in ("\x01", "\x0b", "\x15", "\x7f"):
-                buf = ""
-                draw("")
-            elif ord(ch) >= 32:
-                buf += ch
-                draw(buf[-40:])
-"#
-        );
-        let agy_path = self.bin_dir.join("agy");
-        fs::write(&agy_path, agy_script).unwrap();
-        fs::set_permissions(&agy_path, fs::Permissions::from_mode(0o755)).unwrap();
-
-        // 2. Fake `claude` (raw PTY TUI, writes Claude hooks + replies via bus).
-        let claude_script = format!(
-            r#"#!/usr/bin/env python3
-import json, os, select, subprocess, sys, termios, tty
-with open("{pid_log}", "a", encoding="utf-8") as _pf:
-    _pf.write(f"{{os.getpid()}}\n")
-
-sid = os.environ.get("NEXUS_SESSION_ID", "")
-nhome = os.environ.get("NEXUS_HOME", "")
-nexus_bin = os.environ.get("NEXUS_E2E_BIN", "{NEXUS_BIN}")
-cwd = os.getcwd()
-csid = None
-args = sys.argv[1:]
-for i, a in enumerate(args):
-    if a == "--resume" and i + 1 < len(args):
-        csid = args[i + 1]
-    elif a.startswith("--resume="):
-        csid = a.split("=", 1)[1]
-if not csid:
-    csid = f"claude-native-{{sid}}"
-
-hook_path = os.path.join(nhome, "claude-sessions", sid, "bridge", "hooks.jsonl")
-os.makedirs(os.path.dirname(hook_path), exist_ok=True)
-transcript_path = os.path.join(nhome, "claude-sessions", sid, "bridge", "transcript.jsonl")
-if not os.path.exists(transcript_path):
-    open(transcript_path, "a", encoding="utf-8").close()
-
-def emit(ev, payload):
-    with open(hook_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps({{"event": ev, "payload": payload}}) + "\n")
-        f.flush()
-
-session_source = "resume" if any(a == "--resume" or a.startswith("--resume=") for a in args) else "startup"
-emit("SessionStart", {{"hook_event_name": "SessionStart", "session_id": csid, "source": session_source, "transcript_path": transcript_path, "cwd": cwd, "model": "claude-sonnet-4-6"}})
-
-RULE = "────────────────────────────────────────────────────────────"
-def draw(draft=""):
-    col = min(3 + len(draft), 80)
-    sys.stdout.write("\x1b[2J\x1b[H")
-    sys.stdout.write(RULE + "\r\n")
-    sys.stdout.write(f"❯ {{draft}}\r\n")
-    sys.stdout.write(RULE + "\r\n  ? for shortcuts")
-    sys.stdout.write(f"\x1b[2;{{col}}H")
-    sys.stdout.flush()
-
-fd = sys.stdin.fileno()
-try:
-    tty.setraw(fd)
-except Exception:
-    pass
-
-draw("")
-buf = ""
-raw = ""
-in_paste = False
-paste_count = 0
-while True:
-    r, _, _ = select.select([fd], [], [], 0.2)
-    if not r:
-        continue
-    chunk = os.read(fd, 4096)
-    if not chunk:
-        break
-    raw += chunk.decode("utf-8", errors="ignore")
-    while raw:
-        if raw.startswith("\x1b[200~"):
-            in_paste = True
-            raw = raw[6:]
-        elif raw.startswith("\x1b[201~"):
-            in_paste = False
-            raw = raw[6:]
-            paste_count += 1
-            line_count = max(1, buf.count("\n") + 1)
-            draw(f"[Pasted text #{{paste_count}} +{{line_count}} lines]")
-        elif raw.startswith("\x1b") and len(raw) < 6:
-            break
-        else:
-            ch = raw[0]
-            raw = raw[1:]
-            if in_paste:
-                buf += ch
-            elif ch == "\r":
-                submitted = buf.strip()
-                buf = ""
-                draw("")
-                if submitted:
-                    emit("UserPromptSubmit", {{"hook_event_name": "UserPromptSubmit", "session_id": csid, "prompt": submitted}})
-                    emit("Stop", {{"hook_event_name": "Stop", "session_id": csid}})
-                    if "PING_CLAUDE" in submitted:
-                        subprocess.run([nexus_bin, "dm", "operator", "-m", "PONG_FROM_CLAUDE"], check=False)
-            elif ch in ("\x01", "\x0b", "\x15", "\x7f"):
-                buf = ""
-                draw("")
-            elif ord(ch) >= 32:
-                buf += ch
-                draw(buf[-40:])
-"#
-        );
-        let claude_path = self.bin_dir.join("claude");
-        fs::write(&claude_path, claude_script).unwrap();
-        fs::set_permissions(&claude_path, fs::Permissions::from_mode(0o755)).unwrap();
-
-        // 3. Fake `codex`: real `nexus_fake_codex_app_server` for app-server + viewer that watches
-        //    for `PING_CODEX` in request log and sends `PONG_FROM_CODEX` back on the bus!
-        let codex_req_log = self.root.path().join("codex-requests.jsonl");
-        let codex_saved = self.root.path().join("codex-saved.json");
-        fs::write(&codex_saved, "saved").unwrap();
-        let script = serde_json::json!([
-            {"method":"item/agentMessage/delta","params":{"threadId":"THREAD_ID","turnId":"t1","itemId":"a1","delta":"codex-ok"}},
-            {"method":"turn/completed","params":{"threadId":"THREAD_ID","turnId":"t1"}}
-        ]);
-        let codex_wrapper = format!(
-            r#"#!/bin/sh
-if [ "$1" = "app-server" ]; then
-  echo "$$" >> '{codex_pid_log}'
-  export FAKE_CODEX_REQUEST_LOG='{req_log}'
-  export FAKE_CODEX_SAVED_READ='{saved}'
-  export FAKE_CODEX_SCRIPT='{script}'
-  exec '{fake_bin}' "$@"
-fi
-echo "$$" >> '{pid_log}'
-exec python3 -c '
-import os, subprocess, time
-req_log = "{req_log}"
-nexus_bin = os.environ.get("NEXUS_E2E_BIN", "{nexus_bin}")
-replied = False
-while True:
-    if not replied and os.path.exists(req_log):
-        try:
-            data = open(req_log, "r", encoding="utf-8").read()
-            if "PING_CODEX" in data:
-                subprocess.run([nexus_bin, "dm", "operator", "-m", "PONG_FROM_CODEX"], check=False)
-                replied = True
-        except Exception:
-            pass
-    time.sleep(0.1)
-'
-"#,
-            codex_pid_log = self.codex_pid_log.display(),
-            pid_log = self.pid_log.display(),
-            req_log = codex_req_log.display(),
-            saved = codex_saved.display(),
-            script = script,
-            fake_bin = FAKE_CODEX_BIN,
-            nexus_bin = NEXUS_BIN,
-        );
-        let codex_path = self.bin_dir.join("codex");
-        fs::write(&codex_path, codex_wrapper).unwrap();
-        fs::set_permissions(&codex_path, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-}
-
-impl Drop for ScratchEnv {
-    fn drop(&mut self) {
-        while !self.daemons.is_empty() {
-            self.stop_latest_daemon();
-        }
-        self.kill_recorded_fake_children();
-        for child in [&mut self.dbus_responder, &mut self.dbus_daemon] {
-            if let Some(mut c) = child.take() {
-                let _ = c.kill();
-                let _ = c.wait();
-            }
-        }
-    }
-}
+#[path = "support/shared_native_fixture.rs"]
+mod native_fixture;
+use native_fixture::{ScratchEnv, FAKE_CODEX_BIN};
 
 fn wait_until<F>(timeout: Duration, desc: &str, mut pred: F)
 where
@@ -699,21 +47,10 @@ fn scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stoppe
     // --- Boot Scratch Daemon #1 ---
     env.start_daemon("daemon1.log");
 
-    // Register operator identity so agents can DM replies back to `operator` on the bus.
-    let reg = env.cli_as_operator(&[
-        "register",
-        "--name",
-        "operator",
-        "--kind",
-        "app",
-        "--project",
-        "default",
-    ]);
-    assert!(
-        reg.status.success(),
-        "register operator failed: {}",
-        String::from_utf8_lossy(&reg.stderr)
-    );
+    // Use the real daemon-owned local operator; its reserved name cannot be registered as an app.
+    let operator: serde_json::Value =
+        serde_json::from_str(&env.cli_ok(&["whoami", "--json"])).unwrap();
+    assert_eq!(operator["sessionId"], "local-operator");
 
     // 1. Launch `agy-e2e` (headed PTY inside detached `nexus mux-host`, no tmux at all).
     let agy_out = env.cli_ok(&[
@@ -858,7 +195,20 @@ fn scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stoppe
     );
 
     // Intentionally stop the 4th agent on daemon #1.
+    let stopped_manifest = nexus_mux::read_manifest(&env.nexus_home, &stopped_sid)
+        .unwrap()
+        .expect("stopped fixture must initially own its mux host");
     env.cli_ok(&["admin", "remove", "stopped-e2e", "--kill"]);
+    wait_until(
+        Duration::from_secs(3),
+        "operator Stop releases exact native owners",
+        || {
+            !ScratchEnv::pid_is_alive(stopped_manifest.pid as libc::pid_t)
+                && stopped_manifest
+                    .child_pid
+                    .is_none_or(|pid| !ScratchEnv::pid_is_alive(pid as libc::pid_t))
+        },
+    );
 
     // --- Kill Scratch Daemon #1 ---
     let daemon1_codex_pids = ScratchEnv::recorded_pids(&env.codex_pid_log);
@@ -985,15 +335,27 @@ fn scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stoppe
     let cands = sr["candidates"].as_array().unwrap();
     assert_eq!(
         cands.len(),
-        3,
-        "expected exactly 3 surviving candidates: {sr}"
+        4,
+        "expected 3 surviving candidates plus the retained operator-stop fence: {sr}"
     );
-    assert!(
-        cands
-            .iter()
-            .all(|c| c["runtime_id"].as_str() != Some(stopped_sid.as_str())),
-        "intentionally stopped agent must NOT be revived: {sr}"
-    );
+    // Canonical merge_candidates retains the stopped candidate as a durable negative fact;
+    // its presence must never be confused with a revived owner or a charged launch attempt.
+    let stopped_cand = cands
+        .iter()
+        .find(|c| c["runtime_id"].as_str() == Some(stopped_sid.as_str()))
+        .unwrap_or_else(|| panic!("missing retained operator-stop fence: {sr}"));
+    assert_eq!(stopped_cand["state"], "skipped");
+    assert_eq!(stopped_cand["reason_code"], "operator_stopped");
+    assert_eq!(stopped_cand["attempts"], 0);
+    assert_eq!(stopped_cand["notice_status"], "none");
+    assert_eq!(stopped_cand["supervision"]["desired"], "operator_stopped");
+    assert_eq!(stopped_cand["supervision"]["report"]["state"], "disabled");
+    assert!(!ScratchEnv::pid_is_alive(
+        stopped_manifest.pid as libc::pid_t
+    ));
+    assert!(stopped_manifest
+        .child_pid
+        .is_none_or(|pid| !ScratchEnv::pid_is_alive(pid as libc::pid_t)));
     for adopted_sid in [&agy_sid, &claude_sid] {
         let c = cands
             .iter()
@@ -1010,54 +372,119 @@ fn scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stoppe
     assert_eq!(codex_cand["notice_status"].as_str(), Some("none"));
 
     // --- Prove all 3 revived agents RECEIVE and SEND messages on the bus ---
-    let reg2 = env.cli_as_operator(&[
-        "register",
-        "--name",
-        "operator",
-        "--kind",
-        "app",
-        "--project",
-        "default",
-    ]);
-    assert!(
-        reg2.status.success(),
-        "re-register operator on daemon #2 failed: {}",
-        String::from_utf8_lossy(&reg2.stderr)
-    );
-    for (target, body) in [
-        ("agy-e2e", "PING_AGY"),
-        ("claude-e2e", "PING_CLAUDE"),
-        ("codex-e2e", "PING_CODEX"),
+    let operator_after: serde_json::Value =
+        serde_json::from_str(&env.cli_ok(&["whoami", "--json"])).unwrap();
+    assert_eq!(operator_after["sessionId"], operator["sessionId"]);
+    assert_eq!(operator_after["name"], "operator");
+    let mut probes = Vec::new();
+    for (target, sid, body) in [
+        ("agy-e2e", agy_sid.as_str(), "PING_AGY"),
+        ("claude-e2e", claude_sid.as_str(), "PING_CLAUDE"),
+        ("codex-e2e", codex_sid.as_str(), "PING_CODEX"),
     ] {
-        let out = env.cli_as_operator(&["dm", target, "-m", body]);
+        let out = env.cli_as_operator(&["dm", target, "-m", body, "--json"]);
         assert!(
             out.status.success(),
             "dm {target} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        let ack: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let message_id = ack["messageId"].as_str().unwrap().to_owned();
+        assert!(message_id.starts_with("m_"));
+        probes.push((message_id, target, sid, body));
     }
 
-    let mut received = String::new();
+    // Local-operator DMs are committed read-view rows, deliberately without an in_flight
+    // runtime inbox (see command_intents_message_post's local-operator DM control). Preserve
+    // all three RECEIVE+SEND assertions against that authoritative representation.
+    let replies = [
+        ("agy-e2e", agy_sid.as_str(), "PONG_FROM_AGY"),
+        ("claude-e2e", claude_sid.as_str(), "PONG_FROM_CLAUDE"),
+        ("codex-e2e", codex_sid.as_str(), "PONG_FROM_CODEX"),
+    ];
+    let export = |kind: &str| {
+        let response = env.operator_ipc(
+            &rt,
+            nexus_contracts::DaemonIpcCall::Query {
+                method: "local.store.export".into(),
+                params: serde_json::json!({"kind":kind,"limit":100}),
+            },
+        );
+        assert!(
+            response.error.is_none(),
+            "canonical transport export failed: {:?}",
+            response.error
+        );
+        let result = response.result.unwrap();
+        assert_eq!(result["authority"], "transport");
+        assert!(
+            result["nextCursor"].is_null(),
+            "private fixture export must fit one bounded page"
+        );
+        result["rows"].as_array().unwrap().clone()
+    };
+    // IPC whoami intentionally leaves local-operator.agentId null. Resolve the durable
+    // human sender from these exact committed CLI message IDs, never from an arbitrary reply.
+    let ingress = export("messages");
+    let mut operator_ids = Vec::new();
+    for (message_id, target, sid, body) in &probes {
+        let rows: Vec<_> = ingress
+            .iter()
+            .filter(|m| m["message_id"] == message_id.as_str())
+            .collect();
+        assert_eq!(rows.len(), 1, "exact committed operator probe {message_id}");
+        let message = rows[0];
+        let candidate = cands.iter().find(|c| c["runtime_id"] == *sid).unwrap();
+        assert_eq!(message["from_name"], "operator");
+        assert_eq!(message["sender_session_id"], "local-operator");
+        assert_eq!(message["to_name"], *target);
+        assert_eq!(message["to_agent_id"], candidate["agent_id"]);
+        assert_eq!(message["kind"], "dm");
+        assert_eq!(message["body"], *body);
+        let human_id = message["from_agent_id"].as_str().unwrap();
+        assert!(human_id.starts_with("h_"));
+        operator_ids.push(human_id.to_owned());
+    }
+    assert_eq!(operator_ids.len(), 3);
+    assert!(operator_ids.iter().all(|id| id == &operator_ids[0]));
+    let operator_agent_id = operator_ids[0].as_str();
+    let mut committed_counts = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
-        let out = env.cli_as_operator(&["listen", "--once", "--timeout-ms", "1500", "--json"]);
-        if out.status.success() {
-            received.push_str(&String::from_utf8_lossy(&out.stdout));
-            received.push('\n');
-        }
-        if received.contains("PONG_FROM_AGY")
-            && received.contains("PONG_FROM_CLAUDE")
-            && received.contains("PONG_FROM_CODEX")
-        {
+        let messages = export("messages");
+        let deliveries = export("delivery_outcomes");
+        committed_counts = replies
+            .iter()
+            .map(|(sender, sid, body)| {
+                let candidate = cands.iter().find(|c| c["runtime_id"] == *sid).unwrap();
+                let aid = &candidate["agent_id"];
+                messages
+                    .iter()
+                    .filter(|m| {
+                        m["from_name"] == *sender
+                            && &m["from_agent_id"] == aid
+                            && m["to_name"] == "operator"
+                            && m["to_agent_id"] == operator_agent_id
+                            && m["kind"] == "dm"
+                            && m["body"] == *body
+                            && !deliveries
+                                .iter()
+                                .any(|d| d["message_id"] == m["message_id"])
+                    })
+                    .count()
+            })
+            .collect::<Vec<_>>();
+        if committed_counts.iter().all(|count| *count == 1) {
             break;
         }
+        std::thread::sleep(Duration::from_millis(100));
     }
-    for expected_reply in ["PONG_FROM_AGY", "PONG_FROM_CLAUDE", "PONG_FROM_CODEX"] {
-        assert!(
-            received.contains(expected_reply),
-            "operator never received {expected_reply} on daemon #2 bus:\nreceived:\n{received}"
-        );
-    }
+    assert_eq!(
+        committed_counts,
+        vec![1, 1, 1],
+        "each exact native agent must commit one operator reply"
+    );
+    eprintln!("T636_REBOOT_NATIVE_REPLIES exact_agent_ids=3 recipient=local-operator committed_once_each=3 runtime_inbox_rows=0");
 
     // Confirm the 4th intentionally stopped agent stayed offline / not active on the bus.
     let members_out = env.cli_ok(&["members", "--json"]);
@@ -1091,7 +518,7 @@ fn scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stoppe
 
 #[cfg(target_os = "linux")]
 #[test]
-fn owned_root_exit_is_reaped_and_auto_recovered() {
+fn owned_root_exit_is_reaped_and_conditionally_recovered() {
     let mut env = ScratchEnv::new();
     let config = env.nexus_home.join("nexus.toml");
     fs::write(&config, "heartbeat_ttl_ms = 2000\n").unwrap();
@@ -1108,7 +535,38 @@ fn owned_root_exit_is_reaped_and_auto_recovered() {
     });
     wait_until(
         Duration::from_secs(20),
-        "owned child reaped and heartbeat_keeper auto-recovered runtime",
+        "owned exited child reaped without implicit recovery",
+        || !Path::new(&format!("/proc/{pid}")).exists(),
+    );
+    assert_eq!(
+        ScratchEnv::recorded_pids(&env.codex_pid_log).len(),
+        1,
+        "steady-state exit must await the external controller"
+    );
+    let snapshot = env.operator_ipc(
+        &rt,
+        nexus_contracts::DaemonIpcCall::Query {
+            method: "recoverySnapshot".into(),
+            params: serde_json::json!({"sessionId":sid}),
+        },
+    );
+    assert!(snapshot.error.is_none(), "{:?}", snapshot.error);
+    let snapshot = snapshot.result.unwrap();
+    assert_eq!(snapshot["status"], "exited");
+    let recover = env.operator_ipc(
+        &rt,
+        nexus_contracts::DaemonIpcCall::Command {
+            command_id: "owned-root-explicit-recovery".into(),
+            kind: "harness.recover".into(),
+            params: serde_json::json!({"sessionId":sid,"expectedRevision":snapshot["revision"]}),
+            idempotency_key: None,
+        },
+    );
+    assert!(recover.error.is_none(), "{:?}", recover.error);
+    assert_eq!(recover.result.unwrap()["sessionId"], sid);
+    wait_until(
+        Duration::from_secs(20),
+        "owned child reaped and conditional recover restored exact runtime",
         || {
             let pids = ScratchEnv::recorded_pids(&env.codex_pid_log);
             !Path::new(&format!("/proc/{pid}")).exists()

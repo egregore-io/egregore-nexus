@@ -76,14 +76,125 @@ pub enum MuxOwnerProbe {
         manifest: MuxManifest,
         hello: MuxHello,
     },
+    /// Canonical socket has a live listener attested to match the valid same-session manifest
+    /// (`session_id`, `socket_path`, supported `protocol_version`, kernel peer PID, and live OS
+    /// host process), but the `Observer` handshake timed out (e.g. a memory-throttled or wedged
+    /// `mux-host`).
+    ///
+    /// Callers MUST NOT delete the manifest or fork a second `mux-host`. Core surfaces this
+    /// state as a read-only seam; any stop or revive policy stays outside core.
+    LiveUnresponsive {
+        socket_path: String,
+        manifest: MuxManifest,
+        peer_pid: Option<u32>,
+        reason: String,
+    },
     /// A live listener or indeterminate socket state exists, or the manifest/handshake could not
-    /// be verified as a healthy adoptable owner. Callers MUST NOT delete the manifest or fork a
-    /// second `mux-host`.
+    /// be verified as a healthy same-session owner. Callers MUST NOT delete the manifest or fork
+    /// a second `mux-host`.
     LiveUnverified {
         socket_path: String,
         manifest: Option<MuxManifest>,
         reason: String,
     },
+}
+
+impl MuxOwnerProbe {
+    /// Stable snake_case state name for structured diagnostics and external policy seams.
+    pub fn state_name(&self) -> &'static str {
+        match self {
+            Self::NoOwner { .. } => "no_owner",
+            Self::LiveVerified { .. } => "live_verified",
+            Self::LiveUnresponsive { .. } => "live_unresponsive",
+            Self::LiveUnverified { .. } => "live_unverified",
+        }
+    }
+
+    /// Return the parsed on-disk manifest when one was available during the probe.
+    pub fn manifest(&self) -> Option<&MuxManifest> {
+        match self {
+            Self::NoOwner { .. } => None,
+            Self::LiveVerified { manifest, .. } | Self::LiveUnresponsive { manifest, .. } => {
+                Some(manifest)
+            }
+            Self::LiveUnverified { manifest, .. } => manifest.as_ref(),
+        }
+    }
+}
+
+fn classify_timed_out_mux_owner(
+    manifest: MuxManifest,
+    peer_pid: Option<u32>,
+    timeout: Duration,
+) -> MuxOwnerProbe {
+    let socket_path = manifest.socket_path.clone();
+    if let Some(pid) = peer_pid {
+        if pid != manifest.pid {
+            return MuxOwnerProbe::LiveUnverified {
+                socket_path,
+                reason: format!(
+                    "mux owner probe timed out after {timeout:?} on foreign listener peer_pid={pid} (manifest pid={})",
+                    manifest.pid
+                ),
+                manifest: Some(manifest),
+            };
+        }
+    }
+    let attested_live = match nexus_common::process_ids::probe_process_identity(manifest.pid) {
+        nexus_common::process_ids::ProcessIdentityProbe::Found(ident) => {
+            if !ident.is_live {
+                return MuxOwnerProbe::LiveUnverified {
+                    socket_path,
+                    reason: format!(
+                        "mux owner probe timed out after {timeout:?} and manifest pid={} is not live",
+                        manifest.pid
+                    ),
+                    manifest: Some(manifest),
+                };
+            }
+            // On Unix, require kernel peer PID attestation matching manifest.pid so a foreign
+            // listener can never spoof an unrelated live PID.
+            #[cfg(unix)]
+            {
+                peer_pid == Some(manifest.pid)
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        }
+        nexus_common::process_ids::ProcessIdentityProbe::NotFound => {
+            return MuxOwnerProbe::LiveUnverified {
+                socket_path,
+                reason: format!(
+                    "mux owner probe timed out after {timeout:?} and manifest pid={} was not found",
+                    manifest.pid
+                ),
+                manifest: Some(manifest),
+            };
+        }
+        nexus_common::process_ids::ProcessIdentityProbe::Unavailable(_) => {
+            // Non-Linux Unix (e.g. macOS): kernel LOCAL_PEERPID still proves the live socket
+            // listener matches manifest.pid.
+            peer_pid == Some(manifest.pid)
+        }
+    };
+    if attested_live {
+        MuxOwnerProbe::LiveUnresponsive {
+            socket_path,
+            manifest,
+            peer_pid,
+            reason: format!("mux owner probe timed out after {timeout:?}"),
+        }
+    } else {
+        MuxOwnerProbe::LiveUnverified {
+            socket_path,
+            manifest: Some(manifest),
+            reason: format!(
+                "mux owner probe timed out after {timeout:?} without peer identity attestation"
+            ),
+        }
+    }
 }
 
 /// Read-only probe of canonical `mux-host` ownership for `session_id`.
@@ -97,157 +208,174 @@ pub async fn probe_canonical_owner(
     use crate::manifest::{manifest_path, mux_socket_path};
     use crate::transport::{probe_socket_owner, SocketOwnerProbe};
 
+    let deadline = tokio::time::Instant::now() + timeout;
     let canonical_socket = mux_socket_path(nexus_home, session_id);
-    let probe = async {
-        let canonical_probe = probe_socket_owner(&canonical_socket);
-        let manifest_file = manifest_path(nexus_home, session_id);
-        let manifest_exists = std::fs::symlink_metadata(&manifest_file).is_ok();
-        let manifest_res = read_manifest(nexus_home, session_id);
+    let canonical_probe = probe_socket_owner(&canonical_socket);
+    let manifest_file = manifest_path(nexus_home, session_id);
+    let manifest_exists = std::fs::symlink_metadata(&manifest_file).is_ok();
+    let manifest_res = read_manifest(nexus_home, session_id);
 
-        let (manifest, manifest_err) = match manifest_res {
-            Ok(Some(m)) => (Some(m), None),
-            Ok(None) => (None, None),
-            Err(e) => (None, Some(e.to_string())),
-        };
+    let (manifest, manifest_err) = match manifest_res {
+        Ok(Some(m)) => (Some(m), None),
+        Ok(None) => (None, None),
+        Err(e) => (None, Some(e.to_string())),
+    };
 
-        let manifest_sock_probe = manifest.as_ref().and_then(|m| {
-            if m.socket_path != canonical_socket {
-                Some((m.socket_path.clone(), probe_socket_owner(&m.socket_path)))
-            } else {
-                None
+    let manifest_sock_probe = manifest.as_ref().and_then(|m| {
+        if m.socket_path != canonical_socket {
+            Some((m.socket_path.clone(), probe_socket_owner(&m.socket_path)))
+        } else {
+            None
+        }
+    });
+
+    match canonical_probe {
+        SocketOwnerProbe::Indeterminate(reason) => {
+            return MuxOwnerProbe::LiveUnverified {
+                socket_path: canonical_socket,
+                manifest,
+                reason,
+            };
+        }
+        SocketOwnerProbe::NoListener => match manifest_sock_probe {
+            None | Some((_, SocketOwnerProbe::NoListener)) => {
+                return MuxOwnerProbe::NoOwner {
+                    stale_manifest: manifest_exists,
+                };
             }
-        });
-
-        match canonical_probe {
-            SocketOwnerProbe::Indeterminate(reason) => {
+            Some((sock_path, SocketOwnerProbe::Indeterminate(reason))) => {
                 return MuxOwnerProbe::LiveUnverified {
-                    socket_path: canonical_socket.clone(),
+                    socket_path: sock_path,
                     manifest,
                     reason,
                 };
             }
-            SocketOwnerProbe::NoListener => match manifest_sock_probe {
-                None | Some((_, SocketOwnerProbe::NoListener)) => {
-                    return MuxOwnerProbe::NoOwner {
-                        stale_manifest: manifest_exists,
-                    };
-                }
-                Some((sock_path, SocketOwnerProbe::Indeterminate(reason))) => {
-                    return MuxOwnerProbe::LiveUnverified {
-                        socket_path: sock_path,
-                        manifest,
-                        reason,
-                    };
-                }
-                Some((_sock_path, SocketOwnerProbe::ActiveListener)) => {}
-            },
-            SocketOwnerProbe::ActiveListener => {
-                if let Some((sock_path, sock_probe)) = &manifest_sock_probe {
-                    let reason = match sock_probe {
-                        SocketOwnerProbe::NoListener => format!(
-                            "canonical mux socket {canonical_socket} is live while manifest points to dead socket {sock_path}"
-                        ),
-                        SocketOwnerProbe::ActiveListener => format!(
-                            "canonical mux socket {canonical_socket} is live while manifest points to different live socket {sock_path}"
-                        ),
-                        SocketOwnerProbe::Indeterminate(err) => format!(
-                            "canonical mux socket {canonical_socket} is live while manifest socket {sock_path} is indeterminate: {err}"
-                        ),
-                    };
-                    return MuxOwnerProbe::LiveUnverified {
-                        socket_path: canonical_socket.clone(),
-                        manifest,
-                        reason,
-                    };
-                }
+            Some((_sock_path, SocketOwnerProbe::ActiveListener)) => {}
+        },
+        SocketOwnerProbe::ActiveListener => {
+            if let Some((sock_path, sock_probe)) = &manifest_sock_probe {
+                let reason = match sock_probe {
+                    SocketOwnerProbe::NoListener => format!(
+                        "canonical mux socket {canonical_socket} is live while manifest points to dead socket {sock_path}"
+                    ),
+                    SocketOwnerProbe::ActiveListener => format!(
+                        "canonical mux socket {canonical_socket} is live while manifest points to different live socket {sock_path}"
+                    ),
+                    SocketOwnerProbe::Indeterminate(err) => format!(
+                        "canonical mux socket {canonical_socket} is live while manifest socket {sock_path} is indeterminate: {err}"
+                    ),
+                };
+                return MuxOwnerProbe::LiveUnverified {
+                    socket_path: canonical_socket,
+                    manifest,
+                    reason,
+                };
             }
         }
+    }
 
-        let Some(manifest) = manifest else {
-            let reason = match manifest_err {
-                Some(err) => format!("live mux socket has invalid manifest: {err}"),
-                None => "live mux socket has no manifest on disk".to_owned(),
-            };
-            return MuxOwnerProbe::LiveUnverified {
-                socket_path: canonical_socket.clone(),
-                manifest: None,
-                reason,
-            };
+    let Some(manifest) = manifest else {
+        let reason = match manifest_err {
+            Some(err) => format!("live mux socket has invalid manifest: {err}"),
+            None => "live mux socket has no manifest on disk".to_owned(),
         };
-
-        if manifest.session_id != session_id {
-            return MuxOwnerProbe::LiveUnverified {
-                socket_path: manifest.socket_path.clone(),
-                manifest: Some(manifest.clone()),
-                reason: format!(
-                    "mux manifest owned by {}, expected {}",
-                    manifest.session_id, session_id
-                ),
-            };
-        }
-
-        if manifest.protocol_version != PROTOCOL_VERSION
-            && manifest.protocol_version != LEGACY_PROTOCOL_VERSION_V1
-        {
-            return MuxOwnerProbe::LiveUnverified {
-                socket_path: manifest.socket_path.clone(),
-                manifest: Some(manifest.clone()),
-                reason: format!(
-                    "unsupported mux protocol version {}",
-                    manifest.protocol_version
-                ),
-            };
-        }
-
-        match MuxClient::connect(&manifest.socket_path, &manifest.token, ClientRole::Observer).await
-        {
-            Ok((client, hello, _snapshot, _events)) => {
-                drop(client);
-                if hello.session_id != session_id {
-                    return MuxOwnerProbe::LiveUnverified {
-                        socket_path: manifest.socket_path.clone(),
-                        manifest: Some(manifest),
-                        reason: format!(
-                            "mux session owned by {}, expected {}",
-                            hello.session_id, session_id
-                        ),
-                    };
-                }
-                if hello.protocol_version != PROTOCOL_VERSION
-                    && hello.protocol_version != LEGACY_PROTOCOL_VERSION_V1
-                {
-                    return MuxOwnerProbe::LiveUnverified {
-                        socket_path: manifest.socket_path.clone(),
-                        manifest: Some(manifest),
-                        reason: format!(
-                            "unsupported mux hello protocol version {}",
-                            hello.protocol_version
-                        ),
-                    };
-                }
-                if !hello.child_alive {
-                    return MuxOwnerProbe::LiveUnverified {
-                        socket_path: manifest.socket_path.clone(),
-                        manifest: Some(manifest),
-                        reason: "mux host child process is no longer alive".to_owned(),
-                    };
-                }
-                MuxOwnerProbe::LiveVerified { manifest, hello }
-            }
-            Err(err) => MuxOwnerProbe::LiveUnverified {
-                socket_path: manifest.socket_path.clone(),
-                manifest: Some(manifest),
-                reason: format!("mux observer handshake failed: {err}"),
-            },
-        }
-    };
-    match tokio::time::timeout(timeout, probe).await {
-        Ok(res) => res,
-        Err(_) => MuxOwnerProbe::LiveUnverified {
+        return MuxOwnerProbe::LiveUnverified {
             socket_path: canonical_socket,
             manifest: None,
-            reason: format!("mux owner probe timed out after {timeout:?}"),
+            reason,
+        };
+    };
+
+    if manifest.session_id != session_id {
+        return MuxOwnerProbe::LiveUnverified {
+            socket_path: manifest.socket_path.clone(),
+            manifest: Some(manifest.clone()),
+            reason: format!(
+                "mux manifest owned by {}, expected {}",
+                manifest.session_id, session_id
+            ),
+        };
+    }
+
+    if manifest.protocol_version != PROTOCOL_VERSION
+        && manifest.protocol_version != LEGACY_PROTOCOL_VERSION_V1
+    {
+        return MuxOwnerProbe::LiveUnverified {
+            socket_path: manifest.socket_path.clone(),
+            manifest: Some(manifest.clone()),
+            reason: format!(
+                "unsupported mux protocol version {}",
+                manifest.protocol_version
+            ),
+        };
+    }
+
+    let stream = match tokio::time::timeout_at(deadline, MuxStream::connect(&manifest.socket_path))
+        .await
+    {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(err)) => {
+            return MuxOwnerProbe::LiveUnverified {
+                socket_path: manifest.socket_path.clone(),
+                manifest: Some(manifest),
+                reason: format!("mux observer handshake failed: {}", MuxError::Io(err)),
+            };
+        }
+        Err(_) => {
+            return MuxOwnerProbe::LiveUnverified {
+                socket_path: manifest.socket_path.clone(),
+                manifest: Some(manifest),
+                reason: format!("mux owner probe timed out after {timeout:?}"),
+            };
+        }
+    };
+    let peer_pid = stream.peer_pid();
+
+    match tokio::time::timeout_at(
+        deadline,
+        MuxClient::connect_stream(stream, &manifest.token, ClientRole::Observer),
+    )
+    .await
+    {
+        Ok(Ok((client, hello, _snapshot, _events))) => {
+            drop(client);
+            if hello.session_id != session_id {
+                return MuxOwnerProbe::LiveUnverified {
+                    socket_path: manifest.socket_path.clone(),
+                    manifest: Some(manifest),
+                    reason: format!(
+                        "mux session owned by {}, expected {}",
+                        hello.session_id, session_id
+                    ),
+                };
+            }
+            if hello.protocol_version != PROTOCOL_VERSION
+                && hello.protocol_version != LEGACY_PROTOCOL_VERSION_V1
+            {
+                return MuxOwnerProbe::LiveUnverified {
+                    socket_path: manifest.socket_path.clone(),
+                    manifest: Some(manifest),
+                    reason: format!(
+                        "unsupported mux hello protocol version {}",
+                        hello.protocol_version
+                    ),
+                };
+            }
+            if !hello.child_alive {
+                return MuxOwnerProbe::LiveUnverified {
+                    socket_path: manifest.socket_path.clone(),
+                    manifest: Some(manifest),
+                    reason: "mux host child process is no longer alive".to_owned(),
+                };
+            }
+            MuxOwnerProbe::LiveVerified { manifest, hello }
+        }
+        Ok(Err(err)) => MuxOwnerProbe::LiveUnverified {
+            socket_path: manifest.socket_path.clone(),
+            manifest: Some(manifest),
+            reason: format!("mux observer handshake failed: {err}"),
         },
+        Err(_) => classify_timed_out_mux_owner(manifest, peer_pid, timeout),
     }
 }
 
@@ -303,6 +431,14 @@ impl MuxClient {
         role: ClientRole,
     ) -> Result<(Self, MuxHello, MuxInitialSnapshot, mpsc::Receiver<MuxStreamEvent>), MuxError> {
         let stream = MuxStream::connect(socket_path).await?;
+        Self::connect_stream(stream, token, role).await
+    }
+
+    async fn connect_stream(
+        stream: MuxStream,
+        token: &str,
+        role: ClientRole,
+    ) -> Result<(Self, MuxHello, MuxInitialSnapshot, mpsc::Receiver<MuxStreamEvent>), MuxError> {
         let (mut reader, mut writer) = tokio::io::split(stream);
 
         write_client_frame(

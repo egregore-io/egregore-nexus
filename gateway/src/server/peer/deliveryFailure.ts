@@ -5,6 +5,7 @@ import type { GatewayChangeBus } from "@server/store/changeBus";
 import { insertCanonicalMessage } from "@server/store/repos/messages";
 import { Kind, Locality, Tier } from "@shared/types";
 import { PeerLinkError, type PeerLinkManager, type PeerLinkRequestContext } from "./manager";
+import { formatQualifiedRemoteName } from "./protocol";
 import { getPeerLink, getPeerLinkByLinkId } from "./store";
 
 export const DM_FAILURE_RPC = "bus.dm.failure";
@@ -23,6 +24,7 @@ interface FailureReport {
 }
 const text = (v: unknown): v is string => typeof v === "string" && v.length > 0 && v.length <= 256 && !/[\x00-\x1f\x7f]/.test(v);
 const positive = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v > 0 && v <= 1_000_000;
+const nonNegative = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= 1_000_000;
 export function failureReportId(report: Omit<FailureReport, "reportId">): string {
   return createHash("sha256").update(JSON.stringify([
     report.deliveryId, report.remoteMessageId, report.failedRecipientAgentId,
@@ -30,18 +32,50 @@ export function failureReportId(report: Omit<FailureReport, "reportId">): string
   ])).digest("hex");
 }
 
+function parseSettledAttempt(lastEventId: unknown, errorJson: unknown): number | null {
+  if (typeof lastEventId === "string") {
+    const match = /^delivery:(.+):(\d+):([^:]+)$/.exec(lastEventId);
+    if (match) {
+      const attempt = Number(match[2]);
+      if (nonNegative(attempt)) return attempt;
+    }
+  }
+  if (typeof errorJson === "string" && errorJson.trim().length > 0) {
+    try {
+      const code = (JSON.parse(errorJson) as { code?: unknown } | null)?.code;
+      if (code === "target_dead" || code === "target_unreachable") return 0;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 /** Called inside the canonical delivery.settled transaction. Never copies provider error text. */
-export async function enqueuePeerDeliveryFailure(tx: Transaction, payload: Record<string, unknown>, at: number): Promise<void> {
-  if (payload.state !== "error" || !text(payload.messageId) || !text(payload.recipientAgentId) || !positive(payload.attempt)) return;
+function jsonObject(raw: unknown): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(String(raw ?? "{}"));
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function enqueuePeerDeliveryFailure(tx: Transaction, payload: Record<string, unknown>, at: number): Promise<boolean> {
+  if (payload.state !== "error" || !text(payload.messageId) || !text(payload.recipientAgentId) || !nonNegative(payload.attempt)) return false;
   const rows = await tx.execute({
-    sql: "SELECT kind, to_agent_id, metadata_json FROM bus_messages WHERE message_id = ?",
+    sql: "SELECT kind, to_agent_id, provenance_json, metadata_json FROM bus_messages WHERE message_id = ?",
     args: [payload.messageId],
   });
   const row = rows.rows[0];
-  if (!row || row.kind !== "dm" || row.to_agent_id !== payload.recipientAgentId) return;
-  const peer = JSON.parse(String(row.metadata_json ?? "{}"))?.peer;
+  if (!row || row.kind !== "dm" || row.to_agent_id !== payload.recipientAgentId) return false;
+  const provenance = jsonObject(row.provenance_json);
+  if (provenance?.kind === "notification") return false;
+  const peer = jsonObject(row.metadata_json)?.peer as Record<string, unknown> | undefined;
   if (!peer || !text(peer.originLinkId) || !text(peer.originNodeId) || !text(peer.deliveryId) ||
-      !positive(peer.originLinkGeneration) || !positive(peer.originGeneration)) return;
+      !positive(peer.originLinkGeneration) || !positive(peer.originGeneration)) return false;
   const report: Omit<FailureReport, "reportId"> = {
     deliveryId: peer.deliveryId, remoteMessageId: payload.messageId,
     failedRecipientAgentId: payload.recipientAgentId, originGeneration: peer.originGeneration,
@@ -52,13 +86,49 @@ export async function enqueuePeerDeliveryFailure(tx: Transaction, payload: Recor
   const capacity = await tx.execute("SELECT COUNT(*) AS n FROM peer_delivery_failures WHERE state = 'pending'");
   const existing = await tx.execute({ sql: "SELECT 1 FROM peer_delivery_failures WHERE report_id = ?", args: [reportId] });
   if (Number(capacity.rows[0]?.n) >= 4096 && existing.rows.length === 0) throw new Error("peer delivery failure outbox full");
-  await tx.execute({
+  const inserted = await tx.execute({
     sql: `INSERT OR IGNORE INTO peer_delivery_failures
       (report_id, link_id, node_id, generation, report_json, state, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)`,
     args: [reportId, peer.originLinkId, peer.originNodeId, peer.originLinkGeneration, JSON.stringify({ ...report, reportId }), at],
   });
   await tx.execute(`DELETE FROM peer_delivery_failures WHERE state != 'pending' AND report_id NOT IN
     (SELECT report_id FROM peer_delivery_failures WHERE state != 'pending' ORDER BY created_at DESC LIMIT 4096)`);
+  return (inserted.rowsAffected ?? 0) > 0;
+}
+
+/** Reconcile a newly inserted bus_messages row if delivery.settled(error) already arrived first. */
+export async function reconcilePendingDeliveryFailureForMessage(
+  tx: Transaction,
+  messageId: string,
+  at: number,
+): Promise<boolean> {
+  if (!text(messageId)) return false;
+  const outcomes = await tx.execute({
+    sql: `SELECT recipient_agent_id, state, error_json, settled_at, last_event_id
+          FROM delivery_outcomes
+          WHERE message_id = ? AND state = 'error'`,
+    args: [messageId],
+  });
+  let enqueued = false;
+  for (const row of outcomes.rows) {
+    if (String(row.state) !== "error" || !text(row.recipient_agent_id)) continue;
+    const attempt = parseSettledAttempt(row.last_event_id, row.error_json);
+    if (attempt === null) continue;
+    const settledAt = Number(row.settled_at);
+    if (await enqueuePeerDeliveryFailure(
+      tx,
+      {
+        messageId,
+        recipientAgentId: row.recipient_agent_id,
+        state: "error",
+        attempt,
+      },
+      Number.isFinite(settledAt) ? settledAt : at,
+    )) {
+      enqueued = true;
+    }
+  }
+  return enqueued;
 }
 
 export class PeerDeliveryFailureReporter {
@@ -124,7 +194,7 @@ export class PeerDeliveryFailureReporter {
   async receive(raw: unknown, ctx: PeerLinkRequestContext): Promise<{ ok: true; messageId: string }> {
     const report = raw as Partial<FailureReport> | null;
     if (!report || !text(report.deliveryId) || !text(report.remoteMessageId) || !text(report.failedRecipientAgentId) ||
-        !positive(report.attempt) || !positive(report.originGeneration) || report.errorCode !== "receiver_delivery_failed" ||
+        !nonNegative(report.attempt) || !positive(report.originGeneration) || report.errorCode !== "receiver_delivery_failed" ||
         report.reportId !== failureReportId(report as FailureReport)) {
       throw new PeerLinkError("bad_request", "invalid delivery failure report", 400);
     }
@@ -134,11 +204,11 @@ export class PeerDeliveryFailureReporter {
       throw new PeerLinkError("forbidden", "delivery failure link changed", 403);
     }
     const rows = await db.execute({
-      sql: `SELECT d.origin_node, d.delivery_id, d.caller_key, d.peer_node, d.target_agent_id,
+      sql: `SELECT d.origin_node, d.delivery_id, d.caller_key, d.peer_node, d.target_name, d.target_agent_id,
                    d.remote_message_id, d.local_message_id,
                    d.peer_link_id, d.peer_node_id, d.peer_link_generation,
-                   d.sender_agent_id, d.sender_name, d.sender_kind, d.sender_locality,
-                   m.message_id AS m_message_id, m.kind AS m_kind, m.to_agent_id AS m_to_agent_id,
+                   d.sender_agent_id, d.sender_name, d.sender_kind, d.sender_locality, d.sender_access,
+                   m.message_id AS m_message_id, m.kind AS m_kind, m.to_name AS m_to_name, m.to_agent_id AS m_to_agent_id,
                    m.from_agent_id AS m_from_agent_id, m.from_name AS m_from_name, m.provenance_json AS m_provenance_json
         FROM peer_dm_deliveries d LEFT JOIN bus_messages m ON m.message_id = d.local_message_id
         WHERE d.delivery_id = ?`,
@@ -186,11 +256,13 @@ export class PeerDeliveryFailureReporter {
     }
     if (!row) throw new PeerLinkError("receipt_pending", "original committed DM receipt unavailable", 409);
     const provenance = row.m_provenance_json ? JSON.parse(String(row.m_provenance_json)) : undefined;
-    const agentId = typeof row.m_from_agent_id === "string"
+    const rawAgentId = typeof row.m_from_agent_id === "string"
       ? row.m_from_agent_id
       : typeof row.sender_agent_id === "string"
         ? row.sender_agent_id
         : undefined;
+    const isHumanOwnerSender = Boolean(rawAgentId?.startsWith("h_"));
+    const agentId = isHumanOwnerSender ? undefined : rawAgentId;
     const fromName = typeof row.m_from_name === "string"
       ? row.m_from_name
       : typeof row.sender_name === "string"
@@ -198,11 +270,17 @@ export class PeerDeliveryFailureReporter {
         : undefined;
     const senderKind = provenance?.kind ?? row.sender_kind;
     const senderLocality = provenance?.locality ?? row.sender_locality;
+    const senderAccess = provenance?.access
+      ?? (typeof row.sender_access === "string" ? row.sender_access : undefined);
     if (agentId && (row.caller_key !== agentId || senderKind !== Kind.Agent || senderLocality !== Locality.Local)) {
       throw new PeerLinkError("forbidden", "original sender is not a local agent", 403);
     }
-    const operator = !agentId && fromName === this.deps.localOperatorName() &&
-      senderKind === Kind.Human && senderLocality === Locality.Local;
+    const operator = !agentId
+      && senderKind === Kind.Human
+      && (
+        (fromName === this.deps.localOperatorName() && senderLocality === Locality.Local)
+        || (isHumanOwnerSender && (senderLocality === Locality.Local || senderAccess === "owner"))
+      );
     if (!agentId && !operator) throw new PeerLinkError("forbidden", "original sender is not a local notification target", 403);
     const id = `peer-delivery:${link.linkId}:${report.reportId}`;
     const caller: GatewayCallerIdentity = {
@@ -235,23 +313,48 @@ export class PeerDeliveryFailureReporter {
         );
       }
     }
-    const uncertainReceipt = row.m_message_id == null;
     const body = JSON.stringify({
       reportId: report.reportId, localMessageId: String(row.local_message_id), remoteMessageId: report.remoteMessageId,
       failedRecipientAgentId: report.failedRecipientAgentId, attempt: report.attempt,
       errorCode: report.errorCode, ...(agentId ? { senderAgentId: agentId } : { operatorName: this.deps.localOperatorName() }),
-      ...(uncertainReceipt ? { uncertainReceipt: true } : {}),
     });
     if (!agentId) {
       // The local operator sink is disjoint from agent name resolution, just like inbound
       // operator mail. Never let an agent acquiring that alias receive an old human notice.
+      const failedRecipientName =
+        typeof row.m_to_name === "string" && row.m_to_name.trim().length > 0
+          ? row.m_to_name.trim()
+          : typeof row.target_name === "string" && row.target_name.trim().length > 0
+            ? formatQualifiedRemoteName(row.target_name.trim(), link.node)
+            : undefined;
       const messageId = `peer_failure_${report.reportId}`;
-      await insertCanonicalMessage(db, {
+      const inserted = await insertCanonicalMessage(db, {
         messageId, kind: "dm", fromName: SOURCE, toName: this.deps.localOperatorName(),
+        ...(isHumanOwnerSender && rawAgentId ? { toAgentId: rawAgentId } : {}),
         body, summary: "Committed peer DM: receiver delivery failed",
         provenance: { from: SOURCE, kind: Kind.Notification, locality: Locality.Trusted },
+        metadata: {
+          peerDeliveryFailure: {
+            reportId: report.reportId,
+            localMessageId: String(row.local_message_id),
+            remoteMessageId: report.remoteMessageId,
+            failedRecipientAgentId: report.failedRecipientAgentId,
+            ...(failedRecipientName ? { failedRecipientName } : {}),
+            peerLinkId: link.linkId,
+            peerNodeId: link.remoteNodeId,
+            peerLinkGeneration: link.generation,
+            attempt: report.attempt,
+            errorCode: report.errorCode,
+          },
+        },
         createdAt: Date.now(),
       }, this.deps.changeBus);
+      if (inserted === "inserted" && this.deps.changeBus) {
+        this.deps.changeBus.publish(`dm:${report.failedRecipientAgentId}`);
+        if (failedRecipientName) {
+          this.deps.changeBus.publish(`dm-name:${failedRecipientName}`);
+        }
+      }
       return { ok: true, messageId };
     }
     const receipt = await this.deps.commands.submit<{ messageId?: string }>("notification.send", {

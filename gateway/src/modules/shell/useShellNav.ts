@@ -15,12 +15,13 @@ import { useEffect } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import type { PresenceValue } from "@shared/ui";
+import { notifyAuthRevoked } from "@app/deviceAuth";
 import { gatewayFetch, gatewayUrl } from "@app/gatewayClient";
 import { useCurrentIdentity } from "@app/identity";
 import { qk } from "@shared/queryKeys";
 import { isAgentMember } from "@shared/entityKind";
 import type { MemberCandidate } from "@modules/pane/liveData";
-import { normalizePresence, remoteNodeOf } from "@modules/pane/remoteMember";
+import { memberPresence, normalizePresence, remoteNodeOf } from "@modules/pane/remoteMember";
 import type {
   MemberRow,
   ProjectRow,
@@ -154,6 +155,27 @@ export function useDms() {
   });
 }
 
+/**
+ * Real members → the phone Agents list: every addressable agent (offline and unreachable
+ * included, so the list can fold them), with `idle` kept apart from `online` and the agent's
+ * current work. Same members query and row mapping as the DM rail.
+ */
+export function useAgentRoster() {
+  return useQuery({
+    ...ROSTER_REFRESH,
+    queryKey: qk.members("all"),
+    queryFn: () => getJson<MemberRow[]>("/api/v1/members?includeOffline=true"),
+    select: (rows) => localDmsFirst(rows
+      .filter((m): m is AddressableMember => m.kind !== "human" && isAddressableMember(m))
+      .map((m) => ({
+        ...toDm(m),
+        presence: memberPresence(m.presence),
+        ...(m.currentWork?.trim() ? { currentWork: m.currentWork.trim() } : {}),
+      }))),
+    staleTime: STALE,
+  });
+}
+
 /** Real members → the live-agents count. */
 export function useAgentsLive() {
   return useQuery({
@@ -220,6 +242,8 @@ export function useRosterEvents(): void {
     let seenOpen = false;
     let seenReady = false;
     let openHandledReady = false;
+    let closedByAuth = false;
+    let probingAuth = false;
 
     const invalidateRoster = (includeSharedThreads: boolean) => {
       void queryClient.invalidateQueries({ queryKey: qk.members("all") });
@@ -246,6 +270,27 @@ export function useRosterEvents(): void {
     source.onerror = () => {
       // EventSource automatically retries; keep openHandledReady accurate for next connect.
       openHandledReady = false;
+      if (closedByAuth || probingAuth) return;
+      probingAuth = true;
+      void gatewayFetch("/api/login", { method: "GET", credentials: "include" })
+        .then(async (res) => {
+          if (res.status === 401 || res.status === 403) {
+            closedByAuth = true;
+            source.close();
+            const body = (await res.json().catch(() => null)) as { code?: string } | null;
+            notifyAuthRevoked(
+              body?.code === "remote_access_disabled"
+                ? "remote_access_disabled"
+                : "device_revoked",
+            );
+          }
+        })
+        .catch(() => {
+          // Transient network error: allow EventSource to retry normally.
+        })
+        .finally(() => {
+          probingAuth = false;
+        });
     };
 
     source.onmessage = (event) => {

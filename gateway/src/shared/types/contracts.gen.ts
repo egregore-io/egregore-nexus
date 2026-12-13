@@ -8,6 +8,9 @@ export type DaemonIpcCall = DaemonIpcCallWire;
 /** Validated harness identifier (open set). Serializes as a bare string. */
 export type HarnessId = string;
 
+/** One agent-local (non-Hub) MCP server specification injected at launch. */
+export type LaunchMcpServerSpec = any;
+
 /**
  * One independent evidence slot. Only observed evidence carries an observation. The status-tagged
  * wire union is mirrored in gen/postamble.ts because typeshare cannot emit internal tags.
@@ -36,6 +39,12 @@ export type ModelReportBackend = string;
 export type NotifyTarget = NotifyTargetWire;
 
 export type ProcessingProgramResult = ProcessingProgramResultWire;
+
+/**
+ * Discovery distinguishes absence, a refused/unavailable registration and verified current health.
+ * Every use must recheck current authority; a status snapshot is not an execution capability.
+ */
+export type ProxyPluginStatus = ProxyPluginStatusWire;
 
 /**
  * A command-envelope request id — a number or a string (the two id forms JSON-RPC allows).
@@ -346,6 +355,18 @@ export interface AgentCreateRequest {
 	autoReply?: AutoReplyMode;
 }
 
+/**
+ * Per-agent default approval mode (`T-1234`), applied on every launch, resume and headed/headless
+ * switch through the harness's own flag or ACP `session/set_mode`. Unset keeps each harness's
+ * historical default.
+ */
+export enum ApprovalMode {
+	Auto = "auto",
+	AcceptEdits = "accept-edits",
+	Ask = "ask",
+	SkipAll = "skip-all",
+}
+
 /** Presence state (backend §8). */
 export enum Presence {
 	Online = "online",
@@ -512,6 +533,7 @@ export enum RuntimeSubagentKind {
 	CodexThread = "codex_thread",
 	CodexExec = "codex_exec",
 	AgySubagent = "agy_subagent",
+	OpenCodeSubagent = "opencode_subagent",
 }
 
 /** Live subagent or spawned worker currently attached to a runtime. */
@@ -558,6 +580,8 @@ export interface AgentSummary {
 	disabled: boolean;
 	/** Effective auto-reply policy (`off` | `humans` | `all`). */
 	autoReply?: AutoReplyMode;
+	/** Stored default approval mode (`T-1234`); `None` means each harness's historical default. */
+	defaultMode?: ApprovalMode;
 	activeRuntime?: AgentRuntimeSummary;
 }
 
@@ -1041,6 +1065,109 @@ export interface QueueTurnObservation {
 	steerCapability: SteerCapability;
 }
 
+/** Origin of an entry sitting in a harness's TUI queue tray or Nexus's overflow queue. */
+export enum NativeQueueItemOrigin {
+	/** Operator prompt sent via Lens / WebUI / `nexus prompt`. */
+	Operator = "operator",
+	/** Agent-to-agent bus message or coalesced bus batch. */
+	Bus = "bus",
+	/** Input typed directly in the TUI terminal (not originated through Nexus). */
+	Terminal = "terminal",
+}
+
+/** One entry visibly waiting in a headed harness's native TUI queue tray. */
+export interface NativeQueueTrayItem {
+	/** 0-based position in the TUI tray, top to bottom (oldest to newest). */
+	index: number;
+	/** Visible preview text painted in the TUI tray (without bullet or send-now hint). */
+	preview: string;
+	/** True when the TUI truncated the preview with `...`. */
+	truncated: boolean;
+	/** True on the entry carrying the TUI's send-now hint (`(alt+m to send immediately)`). */
+	sendNow: boolean;
+	/** Correlated origin (`operator`, `bus`, or `terminal`). */
+	origin: NativeQueueItemOrigin;
+	/** Number of logical messages carried by this tray row (`>= 1`; `> 1` for a coalesced batch). */
+	messageCount: number;
+	/** Bus message IDs carried by this tray row when `origin == "bus"`. */
+	messageIds?: string[];
+	/** Correlated operator `command_intents.id` when known. */
+	commandId?: string;
+	/** Correlated operator `client_message_id` when known. */
+	clientMessageId?: string;
+}
+
+/** One message waiting in Nexus's overflow queue (past the harness's tray cap or deferred). */
+export interface NativeQueueOverflowItem {
+	/** 0-based FIFO position in Nexus's overflow queue. */
+	index: number;
+	/** Origin (`bus` for inbox overflow, `operator` for pending operator command overflow). */
+	origin: NativeQueueItemOrigin;
+	/** Stable durable identifier (`message_id` for bus, `command_id` for operator). */
+	id: string;
+	/** Sender name for bus messages when available. */
+	from?: string;
+	/** Short single-line preview of the waiting message. */
+	preview: string;
+	/** Creation timestamp (epoch ms). */
+	createdAt: number;
+	/** Correlated `clientMessageId` for operator overflow items when known. */
+	clientMessageId?: string;
+}
+
+/** What triggered a harness send-now (`Alt+M`) action. */
+export enum NativeQueueSendNowTrigger {
+	/** Operator clicked Send now in Lens / invoked `send_now`. */
+	Manual = "manual",
+	/** Nexus automatically pressed `Alt+M` when waiting messages reached the threshold (`10`). */
+	AutoThreshold = "auto_threshold",
+}
+
+/** Most recent send-now (`Alt+M`) event observed on the current native binding. */
+export interface NativeQueueSendNowEvent {
+	/** Monotonic sequence number within the current native binding (starts at `1`). */
+	seq: number;
+	/** Whether manual or automatic (threshold = `10`). */
+	trigger: NativeQueueSendNowTrigger;
+	/** Number of visible TUI tray entries right before `Alt+M` was pressed. */
+	trayCount: number;
+	/** Number of logical waiting messages right before `Alt+M` was pressed. */
+	messageCount: number;
+	/** Wall-clock timestamp (epoch ms). */
+	triggeredAt: number;
+}
+
+/** Authoritative snapshot of a headed harness's TUI queue tray, Nexus overflow queue, and send-now state. */
+export interface NativeQueueState {
+	sessionId: string;
+	/** Binding owner ID (changes on respawn/restart so stale events never cross bindings). */
+	owner?: string;
+	/** Monotonic revision bumped whenever tray, sending, overflow, or send-now state changes. */
+	revision: number;
+	/** True when the live TUI tray screen could be read. */
+	trayObservable: boolean;
+	/** Number of visible rows currently in the TUI tray (`tray.len()`). */
+	trayCount: number;
+	/** Total logical messages currently in the TUI tray (sum of `tray[i].message_count`). */
+	trayMessageCount: number;
+	/** Harness tray capacity before Nexus holds overflow (`16` for headed agy). */
+	trayCapacity: number;
+	/** Waiting message threshold that triggers automatic `Alt+M` (`10` for headed agy). */
+	autoSendNowThreshold: number;
+	/** True when the TUI currently offers `(alt+m to send immediately)` and is not already sending. */
+	sendNowAvailable: boolean;
+	/** True when the TUI is actively painting `Sending to agent...` after `Alt+M`. */
+	sending: boolean;
+	/** Ordered entries currently visible in the agent's TUI queue tray (oldest to newest). */
+	tray: NativeQueueTrayItem[];
+	/** Number of messages waiting in Nexus's overflow queue (`overflow.len()`). */
+	overflowCount: number;
+	/** Ordered messages waiting in Nexus's overflow queue (FIFO). */
+	overflow: NativeQueueOverflowItem[];
+	/** Most recent `Alt+M` send-now event on this binding, if any. */
+	lastSendNow?: NativeQueueSendNowEvent;
+}
+
 /** Reconnect snapshot for one daemon-owned session lane. */
 export interface CommandQueueSnapshot {
 	target: string;
@@ -1055,6 +1182,8 @@ export interface CommandQueueSnapshot {
 	commands: CommandQueueEntry[];
 	/** Exact adapter evidence, independently versioned from the queue cursor. */
 	observation?: QueueTurnObservation;
+	/** Live TUI native queue tray, Nexus overflow queue, and send-now state (T-1095/T-1120). */
+	nativeQueue?: NativeQueueState;
 }
 
 /** One monotonic pushed transition from the durable command-event projection. */
@@ -1138,10 +1267,28 @@ export enum Locality {
 	Trusted = "trusted",
 }
 
-/** Privilege tier (overview §5). The human user sits above tiers and is not represented here. */
+/**
+ * Privilege tier (overview §5). The human user sits above tiers and is not represented here.
+ *
+ * `System` (T-898, Owner 12-10) is the tier of an SDK program's system identity. It is separate
+ * from `Agent` and `Admin`: it has the message-path reach an admin has (any thread, DMs across
+ * policy groups) but none of the admin commands. Only `local.system.ensure` creates it; an
+ * ordinary registration or a tier grant can never claim it.
+ */
 export enum Tier {
 	Agent = "agent",
 	Admin = "admin",
+	System = "system",
+}
+
+/** Typed remote owner-device authority evidence carried on daemon IPC requests. */
+export interface DeviceCallerAuthority {
+	deviceId: string;
+	sessionId: string;
+	keyEpoch: number;
+	policyRevision: number;
+	grantRevision: number;
+	operationId?: string;
 }
 
 /**
@@ -1167,6 +1314,7 @@ export interface DaemonIpcCaller {
 	access?: string;
 	principalId?: string;
 	tier: Tier;
+	deviceAuthority?: DeviceCallerAuthority;
 }
 
 /** One bounded request frame sent to the daemon-owned local endpoint. */
@@ -1345,6 +1493,12 @@ export interface GatewayHookCapabilities {
 	protocolVersion: number;
 	generation: string;
 	events: string[];
+	/**
+	 * Subset of `events` with at least one enabled hook handler in the active registry generation.
+	 * `None` preserves legacy behavior (evaluate every supported event over the bridge);
+	 * `Some(active)` lets the daemon bypass round-trips for supported events with zero hooks.
+	 */
+	activeEvents?: string[];
 }
 
 /** Event-specific payload carried by one correlated daemon-to-Gateway evaluation. */
@@ -1659,9 +1813,170 @@ export interface JoinThreadRequest {
 	name: string;
 }
 
+/** Effect of one resolved `T-921`/`T-913` MCP Hub grant rule. */
+export enum LaunchGrantEffect {
+	Allow = "allow",
+	Deny = "deny",
+}
+
+/** One resolved MCP Hub grant rule (`*`, `<provider>`, or `<provider>/<tool>`). */
+export interface LaunchHubGrant {
+	target: string;
+	effect: LaunchGrantEffect;
+}
+
+/** One resolved skill materialized launch-locally (`<skills_dir>/<name>/SKILL.md`). */
+export interface LaunchSkillSpec {
+	name: string;
+	content: string;
+}
+
+/** Bounded per-agent launch configuration handed from the Lens Nexus plugin (or CLI) to Nexus. */
+export interface LaunchConfig {
+	version: number;
+	/** Harness-scoped settings JSON object merged underneath Nexus-protected bridge keys. */
+	settings?: any;
+	/** Agent-local non-Hub MCP servers keyed by server name. */
+	mcpServers?: Record<string, LaunchMcpServerSpec>;
+	/** Resolved MCP Hub access rules (`T-921`/`T-913`) synced to `nexus-mcp-hub` before launch. */
+	hubGrants?: LaunchHubGrant[];
+	/** Resolved skills materialized launch-locally without polluting global config or shared repos. */
+	skills?: LaunchSkillSpec[];
+}
+
 /** `nexus thread leave <name>` (caller leaves). */
 export interface LeaveThreadRequest {
 	name: string;
+}
+
+/** Effect of an explicit Nexus-owned per-agent MCP access rule (`allow` or `deny`). */
+export enum McpGrantEffect {
+	Allow = "allow",
+	Deny = "deny",
+}
+
+/** One audit record for a Nexus-owned MCP grant mutation. */
+export interface McpGrantAuditEntry {
+	revision: number;
+	at: number;
+	actor: string;
+	op: string;
+	agentId: string;
+	agentName?: string;
+	target?: string;
+	effect?: McpGrantEffect;
+	removedCount?: number;
+	note?: string;
+}
+
+/** `nexus mcp-hub audit [--limit <n>]`. */
+export interface McpGrantAuditRequest {
+	limit?: number;
+}
+
+/** Response for `mcp_hub.audit`. */
+export interface McpGrantAuditResponse {
+	revision: number;
+	entries: McpGrantAuditEntry[];
+}
+
+/** Effective decision for one tool under a provider. */
+export interface McpGrantEffectiveTool {
+	toolId: string;
+	wireName: string;
+	allowed: boolean;
+	effect: McpGrantEffect;
+	reason: string;
+	matchedTarget?: string;
+	isOverride: boolean;
+}
+
+/** Effective decision summary for one provider. */
+export interface McpGrantEffectiveProvider {
+	providerId: string;
+	displayName: string;
+	online: boolean;
+	allowed: boolean;
+	effect: McpGrantEffect;
+	reason: string;
+	matchedTarget?: string;
+	isOverride: boolean;
+	tools: McpGrantEffectiveTool[];
+}
+
+/** `nexus mcp-hub effective <agent>` — explain effective provider/tool access for one agent. */
+export interface McpGrantEffectiveRequest {
+	agent: string;
+}
+
+/** One persisted Nexus-owned MCP access rule. */
+export interface McpGrantEntry {
+	agentId: string;
+	agentName?: string;
+	target: string;
+	effect: McpGrantEffect;
+	updatedAt: number;
+	updatedBy: string;
+	note?: string;
+}
+
+/** Response for `mcp_hub.effective`. */
+export interface McpGrantEffectiveResponse {
+	revision: number;
+	agentId: string;
+	agentName?: string;
+	origin: string;
+	defaultPolicy: string;
+	overrides: McpGrantEntry[];
+	providers: McpGrantEffectiveProvider[];
+}
+
+/** `nexus mcp-hub list [<agent>] [--provider <provider>]`. */
+export interface McpGrantListRequest {
+	agent?: string;
+	provider?: string;
+}
+
+/** Response for `mcp_hub.list`. */
+export interface McpGrantListResponse {
+	revision: number;
+	defaultPolicy: string;
+	updatedAt?: number;
+	grants: McpGrantEntry[];
+}
+
+/** Response for `mcp_hub.grant` / `mcp_hub.revoke`. */
+export interface McpGrantMutationResponse {
+	revision: number;
+	entry: McpGrantEntry;
+	changed: boolean;
+}
+
+/** `nexus mcp-hub reset <agent> [<target>]` — clear explicit per-agent MCP override(s). */
+export interface McpGrantResetRequest {
+	/** Durable `a_*` agent id or unique agent name. */
+	agent: string;
+	/** Optional single target (`*`, `<provider>`, or `<provider>/<tool>`). Omit to reset all. */
+	target?: string;
+	expectedRevision?: number;
+}
+
+/** Response for `mcp_hub.reset`. */
+export interface McpGrantResetResponse {
+	revision: number;
+	agentId: string;
+	agentName?: string;
+	removedCount: number;
+}
+
+/** `nexus mcp-hub grant|revoke <agent> <target>` — set an explicit per-agent MCP grant or deny. */
+export interface McpGrantSetRequest {
+	/** Durable `a_*` agent id or unique agent name (resolved to immutable `agent_id` by daemon). */
+	agent: string;
+	/** Target: `*`, `<provider>`, or `<provider>/<tool>` (`<provider>__<tool>` also accepted). */
+	target: string;
+	note?: string;
+	expectedRevision?: number;
 }
 
 /** `nexus members` request. */
@@ -1889,6 +2204,20 @@ export interface NotifySendRequest {
 	idempotencyKey?: string;
 }
 
+/** No key bytes or process authority are returned by registration. */
+export interface PluginRegistration {
+	schemaVersion: number;
+	kind: string;
+	pluginId: string;
+	grantId: string;
+	manifestSha256: string;
+	packageRoot: string;
+	manifestPath: string;
+	packageVersion: string;
+	interfaceVersion: number;
+	registryRevision: number;
+}
+
 export enum ProcessingProtocol {
 	V1 = "nexus.processing/v1",
 }
@@ -2110,6 +2439,45 @@ export interface PromptResponse {
 	sessionId?: SessionId;
 }
 
+/** Canonical proxy error codes surfaced by core and harness qualification seams. */
+export enum ProxyErrorCode {
+	ProxyNotInstalled = "proxy_not_installed",
+	ProxyUnavailable = "proxy_unavailable",
+}
+
+/** Sanitized discovery failure. The code is the canonical proxy error enum. */
+export interface ProxyDiscoveryError {
+	code: ProxyErrorCode;
+	message: string;
+}
+
+/** Closed v1 upstream model-traffic protocols supported by the Nexus proxy contract. */
+export enum ProxyProtocol {
+	AnthropicMessages = "anthropic.messages",
+	OpenaiResponses = "openai.responses",
+}
+
+/** Authenticated health snapshot, not a grant to start a model request or a native turn. */
+export interface ProxyDiscoveryHealth {
+	instanceId: string;
+	protocols: ProxyProtocol[];
+	interfaceVersion: number;
+	observedAtMs: number;
+}
+
+/** Redacted operator registration identity; private paths, endpoints and secrets are not public. */
+export interface ProxyRegistrationSummary {
+	grantId: string;
+	manifestSha256: string;
+	packageVersion: string;
+	interfaceVersion: number;
+}
+
+/** Read-only plugin discovery. No package installation, grant or process is created by this call. */
+export interface ProxyStatusRequest {
+	pluginId: string;
+}
+
 /**
  * `POST /push` body. Sent by an authenticated source to push an event onto the bus.
  * The source token is carried via [`SOURCE_SIGNATURE_HEADER`]; it is NOT a JSON field.
@@ -2149,6 +2517,62 @@ export interface QueuedModelSwitchParams {
  */
 export interface ReadRequest {
 	id: MessageId;
+}
+
+/** Closed v1 plugin capabilities. */
+export enum ProxyCapability {
+	ModelProxy = "model.proxy",
+	Health = "health",
+}
+
+/** Closed operator request; unknown fields/versions refuse before effects. */
+export interface RegisterPlugin {
+	schemaVersion: number;
+	kind: string;
+	manifestPath: string;
+	packageRoot: string;
+	manifestSha256: string;
+	grant: ProxyCapability[];
+	expectedRegistryRevision: number;
+}
+
+/**
+ * Attempt one same-conversation native recovery against exact, unchanged running intent.
+ * Never clears operator stop or resets a restart budget. Returns [`SpawnResponse`].
+ */
+export interface RecoverRequest {
+	sessionId: SessionId;
+	expectedRevision: number;
+}
+
+/** Durable lifecycle intent, independent of process presence and optional operator policy. */
+export enum RecoveryDesired {
+	Running = "running",
+	OperatorStopped = "operator_stopped",
+	Unmanaged = "unmanaged",
+}
+
+/** Native owner observation. Uncertain ownership never permits conditional recovery. */
+export enum RecoveryStatus {
+	Running = "running",
+	Exited = "exited",
+	Unverified = "unverified",
+}
+
+/** Neutral lifecycle evidence; no restart schedule, policy budget, or synthetic input. */
+export interface RecoverySnapshot {
+	agentId: AgentId;
+	sessionId: SessionId;
+	/** Positive JavaScript-safe durable revision, or zero for unmanaged intent. */
+	revision: number;
+	desired: RecoveryDesired;
+	status: RecoveryStatus;
+	resumable: boolean;
+}
+
+/** Exact canonical runtime whose neutral lifecycle intent is requested. */
+export interface RecoverySnapshotRequest {
+	sessionId: SessionId;
 }
 
 /**
@@ -2306,11 +2730,22 @@ export interface Response {
 }
 
 /**
+ * Restart one registered canonical Nexus agent runtime in its current mode (`harness.restart`):
+ * the same idle-wait, teardown guards and exact-session respawn as a mode switch, forced to cycle.
+ * Returns [`SwitchModeResponse`].
+ */
+export interface RestartRequest {
+	sessionId: SessionId;
+}
+
+/**
  * Resume one registered canonical Nexus session using only its stored conversation and
  * transport. This is an operator lifecycle action, never a fresh launch or native-id lookup.
  */
 export interface ReviveRequest {
 	sessionId: SessionId;
+	/** Optional freshly resolved per-agent launch config (`T-1103`) handed over on explicit resume. */
+	launchConfig?: LaunchConfig;
 }
 
 /** `nexus admin route <notif> --to <name|thread>` — ad-hoc, one-shot forward (NOT a standing rule). */
@@ -2501,6 +2936,12 @@ export enum SpawnIdentityPolicy {
 	ExplicitName = "explicitName",
 	/** The request name is an explicit stable `a_*` agent id. */
 	ExplicitAgentId = "explicitAgentId",
+	/**
+	 * The request name must create a brand-new identity. The daemon refuses the launch with
+	 * `DUPLICATE_NAME` when any existing agent or session already carries that name, instead of
+	 * reusing, reclaiming or resuming it. Requires a plain name and no native resume key.
+	 */
+	FreshName = "freshName",
 }
 
 export interface SpawnRequest {
@@ -2542,6 +2983,11 @@ export interface SpawnRequest {
 	backend?: string;
 	/** Optional per-agent automatic reply setting persisted at launch (`off` | `humans` | `all`). */
 	autoReply?: AutoReplyMode;
+	/**
+	 * Optional resolved per-agent launch configuration (`T-1103`) handed over by the Lens Nexus
+	 * plugin or CLI (settings, non-Hub MCP servers, Hub grants, and launch-local skills).
+	 */
+	launchConfig?: LaunchConfig;
 }
 
 /** Spawn result. */
@@ -2640,6 +3086,15 @@ export interface SteerResponse {
 	turnId?: string;
 }
 
+/**
+ * Stop one registered canonical Nexus agent runtime by exact session (`harness.stop`): records
+ * the operator stop and tears the runtime down, keeping access grants and identity. Returns
+ * [`RemoveResponse`] with status `"stopped"`.
+ */
+export interface StopRequest {
+	sessionId: SessionId;
+}
+
 /** `nexus msg subscribe <topic>` — `group` = competing-consumer group. */
 export interface SubscribeRequest {
 	topic: string;
@@ -2650,6 +3105,28 @@ export interface SubscribeRequest {
 export interface SubscribeResponse {
 	topic: string;
 	cursor: number;
+}
+
+/**
+ * Switch one registered canonical Nexus agent runtime between headed (`pty`) and headless (`acp`)
+ * modes while preserving its exact agent identity, canonical Nexus session id, and native
+ * conversation. Operator lifecycle action; never mints a new session or guesses by mutable name.
+ */
+export interface SwitchModeRequest {
+	sessionId: SessionId;
+	headless: boolean;
+}
+
+/** Result of a canonical runtime mode switch (`harness.switch_mode`). */
+export interface SwitchModeResponse {
+	sessionId: SessionId;
+	agentId: AgentId;
+	name: string;
+	headless: boolean;
+	transport: string;
+	nativeSessionId: string;
+	attachCommand: string;
+	switched: boolean;
 }
 
 /** One member row in a channel-open header read. */
@@ -2846,6 +3323,12 @@ export type MessageId = string;
 export type ThreadId = string;
 export type TopicId = string;
 export type ProjectId = string;
+
+/** Read-only discovery projection; matches src/proxy.rs and its golden fixtures. */
+export type ProxyPluginStatusWire =
+  | { state: "absent"; schemaVersion: 1; pluginId: string; error: ProxyDiscoveryError }
+  | { state: "unavailable"; schemaVersion: 1; pluginId: string; error: ProxyDiscoveryError }
+  | { state: "ready"; schemaVersion: 1; pluginId: string; registration: ProxyRegistrationSummary; health: ProxyDiscoveryHealth };
 
 /** JSON-RPC request id — a bare number or string ([`RequestId`], `#[serde(untagged)]`). */
 export type RequestIdWire = number | string;

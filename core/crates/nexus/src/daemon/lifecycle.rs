@@ -204,7 +204,83 @@ pub fn nexus_home() -> PathBuf {
     env::var_os("NEXUS_HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(expand_tilde("~/.nexus")))
+        .unwrap_or_else(default_nexus_home)
+}
+
+/// Return the user's default Nexus home (`~/.nexus`), independent of `NEXUS_HOME`.
+pub fn default_nexus_home() -> PathBuf {
+    PathBuf::from(expand_tilde("~/.nexus"))
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(component.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn normalize_home_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let lex = lexical_normalize(&absolute);
+    if let Ok(canonical) = fs::canonicalize(&lex) {
+        return canonical;
+    }
+    let mut suffix = Vec::new();
+    let mut current = lex.clone();
+    while let Some(name) = current.file_name().map(OsString::from) {
+        suffix.push(name);
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if let Ok(canonical_parent) = fs::canonicalize(parent) {
+            let mut out = canonical_parent;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        current = parent.to_path_buf();
+    }
+    lex
+}
+
+/// Whether `home` resolves to the user's default `~/.nexus` directory.
+/// Only the default home may manage the shared per-user service units (`nexus-daemon.service`,
+/// `nexus-gateway.service`, `nexus-mcp-hub.service`, `nexus-webconsole.service`).
+pub fn is_default_nexus_home(home: &Path) -> bool {
+    normalize_home_path(home) == normalize_home_path(&default_nexus_home())
+}
+
+/// Refuse any operation that would write, restart, stop, enable, disable, or reuse the shared
+/// default per-user service units when `NEXUS_HOME` is non-default.
+pub fn ensure_default_nexus_home_for_service(
+    home: &Path,
+    action: &str,
+) -> Result<(), LifecycleError> {
+    if is_default_nexus_home(home) {
+        return Ok(());
+    }
+    Err(LifecycleError::Command(format!(
+        "refusing to {action} default user service units for non-default NEXUS_HOME ({}; default is {}); run isolated homes directly (`nexus daemon run` or `nexus daemon start` without a systemd unit)",
+        home.display(),
+        default_nexus_home().display()
+    )))
 }
 
 /// Execute a non-foreground lifecycle command.
@@ -485,6 +561,7 @@ async fn install_service_inner(
 ) -> Result<(), LifecycleError> {
     ensure_operator_supervision_for("install")?;
     let paths = DaemonPaths::resolve();
+    ensure_default_nexus_home_for_service(&paths.home, "install")?;
     fs::create_dir_all(&paths.home)?;
     let binary = args.binary.unwrap_or(current_exe()?);
     let previous_supervisor = select_control_supervisor(&paths, binary.clone());
@@ -540,6 +617,8 @@ async fn install_service_inner(
 
 async fn uninstall_service() -> Result<(), LifecycleError> {
     ensure_operator_supervision_for("uninstall")?;
+    let paths = DaemonPaths::resolve();
+    ensure_default_nexus_home_for_service(&paths.home, "uninstall")?;
     // Also handles a partially installed stack whose Gateway service is absent.
     if crate::webconsole_service::installed() {
         crate::webconsole_service::uninstall().map_err(LifecycleError::Command)?;
@@ -552,7 +631,6 @@ async fn uninstall_service() -> Result<(), LifecycleError> {
             .map_err(|error| LifecycleError::Command(error.to_string()))?;
         println!("nexus gateway service uninstalled");
     }
-    let paths = DaemonPaths::resolve();
     let supervisor = select_platform_supervisor(&paths, current_exe()?);
     supervisor.uninstall()?;
     println!(
@@ -909,10 +987,11 @@ impl Supervisor for SystemdUserSupervisor {
     }
 
     fn installed(&self) -> bool {
-        self.unit_path().is_file()
+        is_default_nexus_home(&self.paths.home) && self.unit_path().is_file()
     }
 
     fn install(&self) -> Result<(), LifecycleError> {
+        ensure_default_nexus_home_for_service(&self.paths.home, "install")?;
         let unit = self.unit_path();
         if let Some(parent) = unit.parent() {
             fs::create_dir_all(parent)?;
@@ -934,6 +1013,7 @@ impl Supervisor for SystemdUserSupervisor {
     }
 
     fn uninstall(&self) -> Result<(), LifecycleError> {
+        ensure_default_nexus_home_for_service(&self.paths.home, "uninstall")?;
         let _ = CommandSpec::new("systemctl", ["--user", "stop", SYSTEMD_SERVICE]).run_capture();
         let _ = CommandSpec::new("systemctl", ["--user", "disable", SYSTEMD_SERVICE]).run_capture();
         let _ = CommandSpec::new("systemctl", ["--user", "stop", LEGACY_SYSTEMD_SQLD_SERVICE])
@@ -953,6 +1033,7 @@ impl Supervisor for SystemdUserSupervisor {
     }
 
     fn start(&self) -> Result<(), LifecycleError> {
+        ensure_default_nexus_home_for_service(&self.paths.home, "start")?;
         CommandSpec::new("systemctl", ["--user", "start", SYSTEMD_SERVICE]).run_checked()
     }
 
@@ -961,6 +1042,7 @@ impl Supervisor for SystemdUserSupervisor {
     }
 
     fn restart(&self, _force: bool) -> Result<(), LifecycleError> {
+        ensure_default_nexus_home_for_service(&self.paths.home, "restart")?;
         CommandSpec::new("systemctl", ["--user", "restart", SYSTEMD_SERVICE]).run_checked()
     }
 
@@ -1035,14 +1117,7 @@ impl Supervisor for LaunchdSupervisor {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let _ = CommandSpec::new_owned(
-            "launchctl",
-            vec![
-                "bootout".into(),
-                format!("gui/{}/{LAUNCHD_LABEL}", current_uid_label()),
-            ],
-        )
-        .run_capture();
+        let _ = self.stop_with(crate::gateway_service::launchd_command);
         fs::write(
             &path,
             launchd_service_plist(&self.binary, &self.paths.home, &self.paths.log_file),
@@ -1529,6 +1604,7 @@ async fn collect_store_status() -> (
                 access: None,
                 principal_id: None,
                 tier: Tier::Admin,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Query {
                 method: "local.daemon.storeStatus".into(),
@@ -2050,7 +2126,7 @@ fn wait_pid_down(pid: u32, timeout: Duration) -> bool {
     false
 }
 
-fn process_alive(pid: u32) -> bool {
+pub(crate) fn process_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
     }
@@ -2430,6 +2506,9 @@ impl SystemdSafeStopGuard {
     fn apply_if_legacy_unit() -> Result<Option<Self>, LifecycleError> {
         use std::io::Write;
 
+        if !is_default_nexus_home(&nexus_home()) {
+            return Ok(None);
+        }
         let user_dir = systemd_user_dir();
         let unit_path = user_dir.join(SYSTEMD_SERVICE);
         let existing_unit = match fs::read_to_string(&unit_path) {
@@ -2627,7 +2706,7 @@ fn systemd_unit_with_path(binary: &Path, paths: &DaemonPaths, service_path: &str
     // checked shutdown budget (30s command drain + 2s revive coordinator + 5s model reporting +
     // transport teardown / WAL checkpoint headroom = 60s).
     format!(
-        "[Unit]\nDescription=Nexus daemon\n\n[Service]\nType=simple\nExecStart={} daemon run\nRestart=on-failure\nKillMode=mixed\nTimeoutStopSec={}s\nEnvironment=NEXUS_HOME={}\nEnvironment=\"PATH={}\"\nWorkingDirectory={}\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Nexus daemon\n\n[Service]\nType=simple\nExecStart={} daemon run\nRestart=on-failure\nKillMode=mixed\nTimeoutStopSec={}s\nEnvironment=NEXUS_HOME={}\nEnvironment=\"RUST_LOG=error,nexus_dispatch::loop=warn,nexus::codex_bridge=warn\"\nEnvironment=\"PATH={}\"\nWorkingDirectory={}\n\n[Install]\nWantedBy=default.target\n",
         binary.display(),
         SYSTEMD_TIMEOUT_STOP_SECS,
         paths.home.display(),

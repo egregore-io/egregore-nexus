@@ -103,7 +103,7 @@ describe("runnable durable local processing service", () => {
   });
   it("aborts and joins a real active child before releasing ownership, retaining owned raw work", async () => {
     const f = await fixture(); const script = join(f.directory, "sleep.py"); const pidFile = join(f.directory, "pid");
-    writeFileSync(script, `from egregore_nexus.hooks import output_hook
+    writeFileSync(script, `from egregore.nexus.hooks import output_hook
 import pathlib, os, time
 @output_hook
 def output(event):
@@ -111,7 +111,7 @@ def output(event):
     time.sleep(10)
     return event.continue_()
 `);
-    await f.service.close(); f.definition.transform!.command = [python.executable, "-I", "-m", "egregore_nexus.hooks.runner", "--script", script, "--generation", request().generation];
+    await f.service.close(); f.definition.transform!.command = [python.executable, "-I", "-m", "egregore.nexus.hooks.runner", "--script", script, "--generation", request().generation];
     const service = new ProcessingService({ db: f.db, ownershipUrl: f.ownershipUrl, definitions: [f.definition] }); services.push(service); await service.start();
     const abort = new AbortController(); const pending = service.prepareJob(request(), { signal: abort.signal });
     const rejected = expect(pending).rejects.toMatchObject({ code: "unavailable" });
@@ -189,9 +189,9 @@ def output(event):
   });
   it("reuses nondeterministic installed Python preparation after SQLite close/reopen without SDK subscribers/dependencies", async () => {
     const f = await fixture(); const script = join(f.directory, "hook.py"); const counter = join(f.directory, "counter");
-    writeFileSync(script, `from egregore_nexus.hooks import output_hook
+    writeFileSync(script, `from egregore.nexus.hooks import output_hook
 import sys, pathlib, uuid, importlib.util
-assert 'egregore_nexus.reader' not in sys.modules
+assert 'egregore.nexus.reader' not in sys.modules
 assert importlib.util.find_spec('httpx') is None
 assert importlib.util.find_spec('pact') is None
 @output_hook
@@ -201,7 +201,7 @@ def output(event):
     path.write_text(str(count))
     return event.replace_text(f'{count}:{uuid.uuid4()}')
 `);
-    f.definition.transform!.command = [python.executable, "-I", "-m", "egregore_nexus.hooks.runner", "--script", script, "--generation", request().generation];
+    f.definition.transform!.command = [python.executable, "-I", "-m", "egregore.nexus.hooks.runner", "--script", script, "--generation", request().generation];
     await f.service.close(); const service = new ProcessingService({ db: f.db, ownershipUrl: f.ownershipUrl, definitions: [f.definition] });
     services.push(service); await service.start(); const prepared = await service.prepareJob(request());
     expect(readFileSync(counter, "utf8")).toBe("1"); await service.close(); f.db.close();
@@ -216,7 +216,7 @@ def output(event):
     const f = await fixture(); const server = createServer(socket => socket.on("error", () => {})); server.listen(0, "127.0.0.1"); await once(server, "listening");
     const address = server.address() as { port: number }; const connection = once(server, "connection");
     const script = join(f.directory, "latch.py");
-    writeFileSync(script, `from egregore_nexus.hooks import output_hook
+    writeFileSync(script, `from egregore.nexus.hooks import output_hook
 import socket
 @output_hook
 def output(event):
@@ -224,7 +224,7 @@ def output(event):
         latch.recv(1)
     return event.replace_text('transformed before Core')
 `);
-    f.definition.transform!.command = [python.executable, "-I", "-m", "egregore_nexus.hooks.runner", "--script", script, "--generation", request().generation];
+    f.definition.transform!.command = [python.executable, "-I", "-m", "egregore.nexus.hooks.runner", "--script", script, "--generation", request().generation];
     await f.service.close(); const service = new ProcessingService({ db: f.db, ownershipUrl: f.ownershipUrl, definitions: [f.definition] }); services.push(service); await service.start();
     let writes = 0; const pending = service.prepareJob(request()).then(async prepared => {
       writes++; expect(prepared.resolution.document.data.text).toBe("transformed before Core"); await service.finishJob(finish(prepared));
@@ -237,7 +237,7 @@ def output(event):
     const server = createServer(socket => socket.on("error", () => {})); server.listen(0, "127.0.0.1"); await once(server, "listening");
     const address = server.address() as { port: number }; const connection = once(server, "connection");
     const pidFile = join(f.directory, "child.pid");
-    writeFileSync(script, `from egregore_nexus.hooks import output_hook
+    writeFileSync(script, `from egregore.nexus.hooks import output_hook
 import socket, pathlib, os
 @output_hook
 def output(event):
@@ -246,7 +246,7 @@ def output(event):
         latch.recv(1)
     return event.continue_()
 `);
-    f.definition.transform!.command = [python.executable, "-I", "-m", "egregore_nexus.hooks.runner", "--script", script, "--generation", request().generation];
+    f.definition.transform!.command = [python.executable, "-I", "-m", "egregore.nexus.hooks.runner", "--script", script, "--generation", request().generation];
     const entry = join(f.directory, "owner.mts");
     writeFileSync(entry, `import {createRequire} from 'node:module';
 const require=createRequire(${JSON.stringify(join(processingRepository, "gateway/package.json"))});

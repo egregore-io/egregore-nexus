@@ -37,7 +37,10 @@ describe("POST /api/conversation/interrupt", () => {
     const response = await handleConversationInterruptPost(
       new Request("http://localhost/api/conversation/interrupt", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": "nx_op_conv_interrupt",
+        },
         body: JSON.stringify({
           name: "stale-name",
           agentId: "a_target",
@@ -46,6 +49,7 @@ describe("POST /api/conversation/interrupt", () => {
       }),
       {
         env: { NEXUS_WEB_AUTH_MODE: "local" },
+        verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_interrupt",
         commandIngress: {
           db,
           genCommandId: () => "cmd_interrupt",

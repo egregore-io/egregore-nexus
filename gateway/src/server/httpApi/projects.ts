@@ -11,6 +11,8 @@ export interface ProjectsHandlerDeps {
   authMode?: WebAuthMode;
   db?: () => Promise<Client>;
   projectsDb?: () => Promise<Client>;
+  /** Optional verifier for daemon-minted `nx_op_...` operator tokens (as the other routes). */
+  verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
 }
 
 function json(body: unknown, status = 200): Response {
@@ -52,7 +54,7 @@ export function makeProjectsHandler(deps: ProjectsHandlerDeps = {}) {
     const authMode = deps.authMode ?? webAuthModeFromEnv(process.env);
     const identity = await resolveGatewayCaller(
       request,
-      { authMode, db: deps.db ?? getConversationStore },
+      { authMode, db: deps.db ?? getConversationStore, verifyLocalOperatorToken: deps.verifyLocalOperatorToken },
       { requireIdentity: true, rejectInvalidExplicit: true },
     );
     if ("rejection" in identity) return identity.rejection;

@@ -185,82 +185,6 @@ impl WsSink {
         }
     }
 
-    /// Project one authoritative agent lifecycle event onto the ordered fleet-status lane.
-    ///
-    /// Status events intentionally carry only the stable wire fields. When the daemon store is
-    /// available, enrich the fleet fact after the mutation commits so subscribers receive the
-    /// current display name and activity (`current_work`) from the same authoritative row.
-    async fn fleet_status_observation(
-        &self,
-        event: &WsEvent,
-    ) -> Option<crate::daemon::services::fleet_events::FleetStatusObservation> {
-        use crate::daemon::services::fleet_events::FleetStatusObservation;
-
-        match event {
-            WsEvent::AgentStatus {
-                session_id,
-                presence,
-                paused,
-            } => {
-                let row = match &self.store {
-                    Some(store) => {
-                        match Sessions::new(store).find_by_session_id(session_id).await {
-                            Ok(Some(row)) if row.is_agent() => Some(row),
-                            Ok(Some(_)) | Ok(None) | Err(_) => return None,
-                        }
-                    }
-                    None => None,
-                };
-                Some(FleetStatusObservation {
-                    lifecycle: "status",
-                    agent: row.as_ref().and_then(|row| row.name.clone()),
-                    session_id: session_id.clone(),
-                    current_work: row.as_ref().and_then(|row| row.current_work.clone()),
-                    data: Some(serde_json::json!({
-                        "presence": presence,
-                        "paused": paused,
-                    })),
-                })
-            }
-            WsEvent::AgentSpawned {
-                session_id,
-                name,
-                agent_id,
-            } => {
-                let row = match &self.store {
-                    Some(store) => {
-                        match Sessions::new(store).find_by_session_id(session_id).await {
-                            Ok(Some(row)) if row.is_agent() => Some(row),
-                            Ok(Some(_)) | Ok(None) | Err(_) => return None,
-                        }
-                    }
-                    None => None,
-                };
-                Some(FleetStatusObservation {
-                    lifecycle: "spawned",
-                    agent: name
-                        .clone()
-                        .or_else(|| row.as_ref().and_then(|row| row.name.clone())),
-                    session_id: session_id.clone(),
-                    current_work: row.as_ref().and_then(|row| row.current_work.clone()),
-                    data: Some(serde_json::json!({
-                        "agentId": agent_id,
-                        "presence": row.as_ref().and_then(|row| row.presence.clone()),
-                        "paused": row.as_ref().map(|row| row.paused).unwrap_or(false),
-                    })),
-                })
-            }
-            WsEvent::AgentRemoved { session_id, name } => Some(FleetStatusObservation {
-                lifecycle: "removed",
-                agent: name.clone(),
-                session_id: session_id.clone(),
-                current_work: None,
-                data: None,
-            }),
-            _ => None,
-        }
-    }
-
     async fn lifecycle_projection_effects(&self, event: &WsEvent) -> Vec<GatewayProjectionEffect> {
         let Some(store) = &self.store else {
             return Vec::new();
@@ -482,8 +406,8 @@ impl WsSink {
         F: FnMut(usize) -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
-        // Reuse the exact canonical builder, but do not emit a duplicate spawn notification
-        // or ephemeral fleet event. Missing/mismatched store authority yields no projection.
+        // Reuse the exact canonical builder without emitting a duplicate spawn notification.
+        // Missing/mismatched store authority yields no projection.
         let binding = WsEvent::AgentSpawned {
             session_id: session.clone(),
             name: None,
@@ -593,6 +517,33 @@ impl EventSink for WsSink {
     ) {
         self.project_runtime_binding_inner(session, agent, |_| std::future::ready(()))
             .await;
+    }
+
+    async fn resync_runtime_binding(
+        &self,
+        session: &nexus_contracts::SessionId,
+        agent: &nexus_contracts::AgentId,
+    ) {
+        // Same canonical builder and store validation as a binding refresh, but never suppressed
+        // by the already-projected cache: the Gateway lost the earlier descriptor (T-1004). The
+        // resync id lets the bounded backlog defer it rather than evict a retained event.
+        let binding = WsEvent::AgentSpawned {
+            session_id: session.clone(),
+            name: None,
+            agent_id: Some(agent.0.clone()),
+        };
+        let _serial = self.projection_serial.lock().await;
+        for mut effect in self.lifecycle_projection_effects(&binding).await {
+            if effect.kind != GatewayProjectionKind::RuntimeUpserted {
+                continue;
+            }
+            effect.event_id = format!(
+                "{}{}",
+                crate::daemon::gateway_projection_backlog::RESYNC_EVENT_PREFIX,
+                effect.event_id
+            );
+            self.project(effect).await;
+        }
     }
 
     async fn project(&self, effect: GatewayProjectionEffect) {
@@ -742,25 +693,8 @@ impl EventSink for WsSink {
             }
         }
         let lifecycle_projection_effects = self.lifecycle_projection_effects(&event).await;
-        let lifecycle_projection_ready = !matches!(
-            event,
-            WsEvent::AgentSpawned { .. }
-                | WsEvent::AgentStatus { .. }
-                | WsEvent::AgentRemoved { .. }
-        ) || !lifecycle_projection_effects.is_empty();
-        // FLEET STATUS → GATEWAY PUSH: presence/spawn/remove changes also ride the ephemeral
-        // `sys.fleet.status` push topic so the web console gets realtime agent status without
-        // polling (frontend spec §3.4 — WS-driven presence). In-memory only; the durable
-        // `sys.agent.lifecycle` rows remain the record.
-        if lifecycle_projection_ready {
-            if let Some(gateway_stream) = &self.gateway_stream {
-                if let Some(observation) = self.fleet_status_observation(&event).await {
-                    gateway_stream.publish_fleet_status(observation);
-                }
-            }
-        }
-        // Keep the established fleet-status frame first for existing realtime consumers, then
-        // append the durable Gateway projection derived from the same committed lifecycle fact.
+        // Presence and lifecycle facts are projected once. Gateway publishes the
+        // current visible values through the same ephemeral bus as other status.
         for effect in lifecycle_projection_effects {
             self.project(effect).await;
         }

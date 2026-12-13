@@ -39,6 +39,7 @@ export function observeMessagePost(
   const createMessageSource =
     deps.createMessageSource ?? createReadViewMessagePostSource;
   const selfName = deps.selfName;
+  const selfAgentId = deps.selfAgentId;
   const threadId = targetThreadId(target);
   const textEncoder = new TextEncoder();
   let source: MessagePostSource | null = null;
@@ -69,7 +70,7 @@ export function observeMessagePost(
         if (finished) return true;
         if (!hasCapacity() && source?.pause && source.resume) return false;
         try {
-          const body = messageToAguiEvents(msg, selfName);
+          const body = messageToAguiEvents(msg, selfName, selfAgentId);
           if (body.length === 0) return true;
           const runId = nextRunId();
           emit([runStarted(threadId, runId), ...body, runFinished(threadId, runId)]);
@@ -84,6 +85,7 @@ export function observeMessagePost(
         source = createMessageSource({
           target,
           selfName,
+          ...(selfAgentId ? { selfAgentId } : {}),
           project: deps.project,
           after: deps.messageAfter,
           afterRowid: deps.messageAfterRowid,

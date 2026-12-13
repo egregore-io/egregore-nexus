@@ -40,6 +40,9 @@ Commands:
   logs           Tail the isolated daemon log.
   down           Stop and remove the isolated container.
   clean          Remove stopped nexus-test containers.
+  qualify-proxy  Run only the existing proxy qualifier in a fresh credential-free fixture.
+                 Requires explicit core/proxy roots, prebuilt binary/Node, qualifier, output root
+                 and separate --core-sha/--proxy-sha/--tool-sha. Existing image only; no build.
 
 Environment:
   NEXUS_DOCKER_TEST_NAME       Container name, default: nexus-v010-load51
@@ -789,6 +792,130 @@ cmd_clean() {
   done <<<"$ids"
 }
 
+cmd_qualify_proxy() {
+  local core_root='' proxy_root='' binary='' node_root='' qualifier='' output_root=''
+  local core_sha='' proxy_sha='' tool_sha='' image_id='' fixture_tmp='' fixture_id='' attach_pid=''
+  while [ $# -gt 0 ]; do
+    [ $# -ge 2 ] || die 'qualify-proxy requires explicit option values'
+    case "$1" in
+      --core-root) core_root=$2 ;; --proxy-root) proxy_root=$2 ;;
+      --binary) binary=$2 ;; --node-root) node_root=$2 ;;
+      --qualifier) qualifier=$2 ;; --output-root) output_root=$2 ;;
+      --core-sha) core_sha=$2 ;; --proxy-sha) proxy_sha=$2 ;; --tool-sha) tool_sha=$2 ;;
+      *) die "unknown qualify-proxy option: $1" ;;
+    esac
+    shift 2
+  done
+  [ -n "${NEXUS_DOCKER_TEST_NAME:-}" ] && [ "$NAME" != nexus-v010-load51 ] \
+    || die 'qualify-proxy requires an explicit unique NEXUS_DOCKER_TEST_NAME'
+  # Validate before contacting Docker. These are source/receipt labels, not invented remote Git proof.
+  python3 - "$core_root" "$proxy_root" "$binary" "$node_root" "$qualifier" "$output_root" "$core_sha" "$proxy_sha" "$tool_sha" <<'PY'
+import os,pathlib,re,sys
+paths=[pathlib.Path(x) for x in sys.argv[1:7]]
+for raw,p in zip(sys.argv[1:7],paths):
+    if not raw or any(c in raw for c in ',\n\r') or not p.is_absolute() or str(p.resolve(strict=True))!=raw or p.is_symlink():
+        raise SystemExit('invalid or symlink qualification input')
+for p in (paths[0],paths[1],paths[3],paths[5]):
+    if not p.is_dir():raise SystemExit('qualification directory missing')
+for p in (paths[2],paths[3]/'bin/node',paths[4]):
+    if not p.is_file() or p.is_symlink():raise SystemExit('qualification file missing/symlink')
+if not os.access(paths[2],os.X_OK) or not os.access(paths[3]/'bin/node',os.X_OK):raise SystemExit('prebuilt executable required')
+if paths[5].stat().st_uid!=os.getuid() or any(paths[5].iterdir()):raise SystemExit('output must be owned and empty')
+if any(paths[5].is_relative_to(p) for p in (paths[0],paths[1],paths[3])):raise SystemExit('output overlaps immutable input')
+if not all(re.fullmatch('[0-9a-f]{40}',x) for x in sys.argv[7:10]):raise SystemExit('exact source labels required')
+PY
+  if container_exists; then die 'qualify-proxy refuses any existing named container'; fi
+  image_id=$(docker image inspect --format '{{.Id}}' "$IMAGE") \
+    || die 'qualification image missing; no pull/build is permitted'
+  [[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]] || die 'immutable qualification image ID missing'
+  fixture_tmp=$(mktemp -d)
+  proxy_fixture_cleanup() {
+    local status=$? cleanup_status=0
+    trap - EXIT INT TERM
+    if [ -n "$attach_pid" ]; then
+      kill "$attach_pid" 2>/dev/null || true
+    fi
+    if [ -n "$fixture_id" ]; then
+      ( require_named_container_id "$fixture_id" &&
+        require_container_kind normal &&
+        proxy_fixture_inspect &&
+        docker rm -f "$fixture_id" >/dev/null ) || cleanup_status=$?
+    fi
+    if [ -n "$attach_pid" ]; then
+      wait "$attach_pid" 2>/dev/null || true
+    fi
+    rm -rf -- "$fixture_tmp"
+    [ "$cleanup_status" -eq 0 ] || status=1
+    exit "$status"
+  }
+  trap proxy_fixture_cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  python3 - "$core_sha" "$proxy_sha" "$tool_sha" "$image_id" "$SCRIPT_DIR/nexus-docker-test-env" "$binary" "$node_root/bin/node" >"$fixture_tmp/facts.json" <<'PY'
+import hashlib,json,os,pathlib,sys
+print(json.dumps({'authorityModel':'container-local-fixture','hostOperatorParity':False,
+ 'coreSourceLabel':sys.argv[1],'proxySourceLabel':sys.argv[2],'toolSourceLabel':sys.argv[3],
+ 'imageId':sys.argv[4],'validatorSha256':hashlib.sha256(pathlib.Path(sys.argv[5]).read_bytes()).hexdigest(),
+ 'binarySha256':hashlib.sha256(pathlib.Path(sys.argv[6]).read_bytes()).hexdigest(),
+ 'nodeBinarySha256':hashlib.sha256(pathlib.Path(sys.argv[7]).read_bytes()).hexdigest(),
+ 'outer':{'namespaces':{n:os.readlink('/proc/self/ns/'+n) for n in ('pid','mnt','user','cgroup')},
+ 'uid':os.getuid(),'gid':os.getgid(),'cgroup':pathlib.Path('/proc/self/cgroup').read_text(),
+ 'callerIdentityKeyNames':sorted(k for k in os.environ if k.startswith(('NEXUS_','CODEX_','CLAUDE_','ANTHROPIC_','EGREGORE_','LENS_','ANTIGRAVITY_','OPENCODE_','GEMINI_','HERMES_')))},
+ 'limitation':'Fresh explicit fixture authority; host identity is not converted, forwarded or claimed equivalent.'}))
+PY
+  proxy_fixture_inspect() {
+    local inspect
+    inspect=$(docker container inspect "$fixture_id") || die 'qualification inspect failed'
+    python3 - "$inspect" "$fixture_id" "$image_id" "$core_root" "$proxy_root" "$binary" "$node_root" "$qualifier" "$output_root" "$fixture_tmp/facts.json" <<'PY'
+import json,sys
+r=json.loads(sys.argv[1])[0]; h=r['HostConfig']; c=r['Config']; labels=c['Labels']
+if r['Id']!=sys.argv[2] or r['Image']!=sys.argv[3]:
+    raise SystemExit('qualification container ID or image mismatch')
+if labels.get('egregore-nexus-test')!='true' or labels.get('egregore-nexus-proxy-qualification')!='true':
+    raise SystemExit('qualification container ownership labels missing')
+if h['NetworkMode']!='none' or h['PidMode'] not in ('','private') or h['Privileged'] is not False or h['ReadonlyRootfs'] is not True:
+    raise SystemExit('qualification container isolation mismatch')
+if c['Entrypoint']!=['/usr/bin/python3']:
+    raise SystemExit('qualification container entrypoint mismatch')
+dest=['/fixture/core','/fixture/proxy','/fixture/nexus','/fixture/node','/fixture/qualify.py','/fixture/output','/fixture/facts.json']
+expected={d:(s,d=='/fixture/output') for d,s in zip(dest,sys.argv[4:11])}
+actual={m['Destination']:(m['Source'],m['RW']) for m in r['Mounts'] if m.get('Type')!='tmpfs'}
+if actual!=expected:
+    raise SystemExit('unexpected host mount or write permission')
+PY
+  }
+  fixture_id=$(docker create --pull=never --init --user "$HOST_UID:$HOST_GID" --name "$NAME" \
+    --label egregore-nexus-test=true --label egregore-nexus-proxy-qualification=true \
+    --cpus "$CPUS" --memory "$MEMORY" --memory-swap "$MEMORY" --pids-limit "$PIDS_LIMIT" \
+    --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+    --tmpfs /tmp:rw,nosuid,nodev,mode=1777 --tmpfs /run:rw,nosuid,nodev,mode=1777 \
+    --mount "type=bind,src=$core_root,dst=/fixture/core,readonly" \
+    --mount "type=bind,src=$proxy_root,dst=/fixture/proxy,readonly" \
+    --mount "type=bind,src=$binary,dst=/fixture/nexus,readonly" \
+    --mount "type=bind,src=$node_root,dst=/fixture/node,readonly" \
+    --mount "type=bind,src=$qualifier,dst=/fixture/qualify.py,readonly" \
+    --mount "type=bind,src=$output_root,dst=/fixture/output" \
+    --mount "type=bind,src=$fixture_tmp/facts.json,dst=/fixture/facts.json,readonly" \
+    --env HOME=/tmp/qualification-home --env NEXUS_HOME=/tmp/qualification-home/nexus \
+    --env NEXUS_NO_AUTOSTART=1 --env NEXUS_NO_SETUP=1 \
+    --env USER=fixture-operator --env LOGNAME=fixture-operator \
+    --workdir /fixture/core --entrypoint /usr/bin/python3 "$image_id" \
+    /fixture/qualify.py --mode docker-runtime --binary /fixture/nexus --node-root /fixture/node \
+    --core-sha "$core_sha" --proxy-sha "$proxy_sha" --tool-sha "$tool_sha" --proxy-dir /fixture/proxy \
+    --evidence-root /fixture/output --fixture-facts /fixture/facts.json)
+  [[ $fixture_id =~ ^[0-9a-f]{64}$ ]] || die 'qualification creation outcome lacks immutable ID'
+  require_named_container_id "$fixture_id"
+  require_container_kind normal
+  proxy_fixture_inspect
+  require_named_container_id "$fixture_id"
+  local runtime_status=0
+  docker start --attach "$fixture_id" &
+  attach_pid=$!
+  wait "$attach_pid" || runtime_status=$?
+  attach_pid=''
+  exit "$runtime_status"  # Preserve failure and run cleanup while immutable-ID locals remain in scope.
+}
+
 case "${1:-}" in
   build) shift; cmd_build "$@" ;;
   up) shift; cmd_up "$@" ;;
@@ -800,6 +927,7 @@ case "${1:-}" in
   logs) shift; cmd_logs "$@" ;;
   down) shift; cmd_down "$@" ;;
   clean) shift; cmd_clean "$@" ;;
+  qualify-proxy) shift; cmd_qualify_proxy "$@" ;;
   -h|--help|help|"") usage ;;
   *) usage >&2; die "unknown command: $1" ;;
 esac

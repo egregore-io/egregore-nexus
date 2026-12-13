@@ -68,6 +68,18 @@ const OPERATOR_REMOVED_CONFIRM_WINDOW: Duration = Duration::from_millis(200);
 const POST_ACCEPT_CLEAR_WAIT: Duration = Duration::from_millis(100);
 const POST_ACCEPT_CLEAR_POLL: Duration = Duration::from_millis(5);
 
+/// Atomic admission fence checked before composer clearing and held across the synchronous
+/// PTY enqueue (`begin_automated_delivery_write`) for operator prompts.
+pub(super) trait OperatorWriteFence: Send + Sync {
+    fn check_unlocked(&self) -> Result<(), String>;
+    fn with_write_locked(
+        &self,
+        release_enter_written: Option<&str>,
+        before_enqueue: &mut dyn FnMut(),
+        enqueue: &mut dyn FnMut(),
+    ) -> Result<(), String>;
+}
+
 /// What a caller tells the composer driver about one delivery. The driver runs behind the
 /// `HarnessInput` trait, so this rides a task-local around the delivery future.
 #[derive(Clone, Default)]
@@ -83,6 +95,11 @@ pub(super) struct DeliveryScope {
     pub redelivery_paste_written: Option<Arc<AtomicBool>>,
     /// Set to `true` at the exact first Enter write for a redelivery attempt.
     pub redelivery_enter_attempted: Option<Arc<AtomicBool>>,
+    /// Atomic operator write fence checked before clearing a human draft and held across paste,
+    /// Enter, and destructive draft-clear PTY enqueues.
+    pub write_fence: Option<Arc<dyn OperatorWriteFence>>,
+    /// Set to `true` once the paste bytes are queued into the PTY after admission checks pass.
+    pub paste_written: Option<Arc<tokio::sync::watch::Sender<bool>>>,
 }
 
 tokio::task_local! {
@@ -102,6 +119,15 @@ fn signal_held() {
     let _ = DELIVERY_SCOPE.try_with(|scope| {
         if let Some(held) = &scope.held {
             held.send_replace(true);
+        }
+    });
+}
+
+/// The paste bytes passed pre-paste checks and were queued into the PTY.
+fn mark_paste_written() {
+    let _ = DELIVERY_SCOPE.try_with(|scope| {
+        if let Some(paste_written) = &scope.paste_written {
+            paste_written.send_replace(true);
         }
     });
 }
@@ -134,6 +160,41 @@ fn mark_redelivery_enter_attempted() {
             flag.store(true, Ordering::SeqCst);
         }
     });
+}
+
+fn check_write_fence_unlocked() -> Result<(), String> {
+    DELIVERY_SCOPE
+        .try_with(|scope| scope.write_fence.clone())
+        .ok()
+        .flatten()
+        .map_or(Ok(()), |fence| fence.check_unlocked())
+}
+
+fn with_operator_write_fence(
+    target: &DeliveryTarget<'_>,
+    enforce_operator_fence: bool,
+    release_enter_written: Option<&str>,
+    before_enqueue: &mut dyn FnMut(),
+    enqueue: &mut dyn FnMut(),
+) -> Result<(), String> {
+    let fence = if enforce_operator_fence {
+        DELIVERY_SCOPE
+            .try_with(|scope| scope.write_fence.clone())
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    if let Some(fence) = fence {
+        fence.with_write_locked(release_enter_written, before_enqueue, enqueue)
+    } else {
+        if let Some(written) = release_enter_written {
+            target.owner.enter_pressed(written);
+        }
+        before_enqueue();
+        enqueue();
+        Ok(())
+    }
 }
 
 use super::HeadedTurnState;
@@ -275,6 +336,11 @@ fn queued_entries(target: &DeliveryTarget<'_>, evidence: &DeliveryEvidence<'_>) 
     if !evidence.native_queue {
         return Vec::new();
     }
+    if target.strategy == TuiSubmitStrategy::Claude {
+        if let Some(entries) = target.owner.transcript_native_queue_entries() {
+            return entries;
+        }
+    }
     target
         .terminal
         .contents_for_input()
@@ -305,6 +371,23 @@ fn queue_grew(
     )
 }
 
+/// Whether `submit_paste` has sufficient post-Enter evidence to settle immediately as
+/// `Delivered::Queued`: either the composer is empty and the native queue grew, or Claude's
+/// authoritative transcript `queue-operation` stream is bound, the composer no longer holds ink,
+/// and the transcript queue grew for `written`.
+fn can_settle_queued(
+    target: &DeliveryTarget<'_>,
+    evidence: &DeliveryEvidence<'_>,
+    ink: ComposerInk,
+    written: &str,
+    queued_before: &[String],
+) -> bool {
+    let transcript_queue_authoritative = target.strategy == TuiSubmitStrategy::Claude
+        && target.owner.transcript_native_queue_entries().is_some();
+    (ink == ComposerInk::Empty || (transcript_queue_authoritative && ink != ComposerInk::Ink))
+        && queue_grew(target, evidence, written, queued_before)
+}
+
 enum FencedWriteAction<T> {
     Bytes { bytes: Vec<u8>, value: T },
     Skip(T),
@@ -326,7 +409,10 @@ async fn owned_fenced_write<T>(
     target: &DeliveryTarget<'_>,
     key_mark: Option<Instant>,
     expected_mux_viewer_seq: u64,
+    enforce_operator_fence: bool,
+    release_enter_written: Option<&str>,
     prepare: impl FnOnce() -> Result<FencedWriteAction<T>, String>,
+    before_enqueue: impl FnOnce(),
 ) -> Option<Result<T, FencedWriteError>> {
     let (pending, value) = {
         let _lane = target.owner.raw_write_lane().lock().unwrap();
@@ -351,10 +437,32 @@ async fn owned_fenced_write<T>(
         match prepare() {
             Ok(FencedWriteAction::Skip(value)) => return Some(Ok(value)),
             Ok(FencedWriteAction::Bytes { bytes, value }) => {
-                let pending = target
-                    .terminal
-                    .begin_automated_delivery_write(&bytes, expected_mux_viewer_seq);
-                (pending, value)
+                let mut pending = None;
+                let mut before_enqueue = Some(before_enqueue);
+                let fenced = with_operator_write_fence(
+                    target,
+                    enforce_operator_fence,
+                    release_enter_written,
+                    &mut || {
+                        if let Some(f) = before_enqueue.take() {
+                            f();
+                        }
+                    },
+                    &mut || {
+                        pending = Some(
+                            target
+                                .terminal
+                                .begin_automated_delivery_write(&bytes, expected_mux_viewer_seq),
+                        );
+                    },
+                );
+                if let Err(err) = fenced {
+                    return Some(Err(FencedWriteError::Prepare(err)));
+                }
+                (
+                    pending.expect("write fence runs callback once on Ok"),
+                    value,
+                )
             }
             Err(err) => return Some(Err(FencedWriteError::Prepare(err))),
         }
@@ -407,6 +515,8 @@ async fn execute_redeliver_bus_plan(
         active_redelivery_obligation: Some(plan.obligation_id),
         redelivery_paste_written: Some(plan.paste_written.clone()),
         redelivery_enter_attempted: Some(plan.enter_attempted.clone()),
+        write_fence: None,
+        paste_written: None,
     };
     let redeliver_result = Box::pin(with_delivery_scope(
         redeliver_scope,
@@ -441,6 +551,7 @@ async fn deliver_headed_prompt_inner(
             execute_redeliver_bus_plan(target, plan, timing).await?;
         }
     }
+    check_write_fence_unlocked()?;
     let payload = if target.append_trailing_newline {
         format!("{text}\n")
     } else {
@@ -467,20 +578,25 @@ async fn deliver_headed_prompt_inner(
                     )));
                 }
                 interrupted_cleanup_passes += 1;
+                check_write_fence_unlocked()?;
                 super::wait_daemon_keys_quiet(target.terminal).await;
-                let clear = clear_composer_attempt_tracked(
+                let (clear, fence_error) = clear_composer_attempt_fenced(
                     target,
                     key_mark,
                     expected_mux_viewer_seq,
                     timing,
                     lines,
                     Some(&written_text),
+                    true,
                     None,
                 )
                 .await;
                 if clear != ClearComposerOutcome::Cleared
                     || composer_state(target) != ComposerDraftState::Empty
                 {
+                    if let Some(err) = fence_error {
+                        return Err(err);
+                    }
                     return Err(headed_pre_entry_deferred_error(format!(
                         "{} could not clear leftover unsubmitted paste; holding delivery without pasting",
                         target.label
@@ -491,32 +607,38 @@ async fn deliver_headed_prompt_inner(
                     .retire_unsubmitted_paste_if_painted_and_matches(&written_text, key_seq);
                 continue;
             }
-            ComposerContent::HumanDraft(draft) => {
+            ComposerContent::HumanDraft { raw, clean } => {
+                check_write_fence_unlocked()?;
                 super::wait_daemon_keys_quiet(target.terminal).await;
-                let clear = clear_composer_attempt(
+                let (clear, fence_error) = clear_composer_attempt_fenced(
                     target,
                     key_mark,
                     expected_mux_viewer_seq,
                     timing,
-                    draft.lines().count(),
-                    Some(&draft),
+                    raw.lines().count(),
+                    Some(&raw),
+                    true,
+                    None,
                 )
                 .await;
                 if clear != ClearComposerOutcome::Cleared {
                     // A readable mirror can predate a clear that already reached the editor.
                     // Only skip recovery when no key was admitted to the write path.
                     if clear != ClearComposerOutcome::NotAttempted
-                        || composer_state(target) != ComposerDraftState::Readable(draft.clone())
+                        || composer_state(target) != ComposerDraftState::Readable(raw.clone())
                     {
-                        restore_draft(target, &draft, key_mark, expected_mux_viewer_seq, timing)
+                        restore_draft(target, &clean, key_mark, expected_mux_viewer_seq, timing)
                             .await;
+                    }
+                    if let Some(err) = fence_error {
+                        return Err(err);
                     }
                     return Err(headed_pre_entry_deferred_error(format!(
                         "{} could not clear the composer draft; holding delivery without pasting",
                         target.label
                     )));
                 }
-                break (key_mark, expected_mux_viewer_seq, Some(draft));
+                break (key_mark, expected_mux_viewer_seq, Some(clean));
             }
             ComposerContent::Interrupted { matched, lines } => {
                 if interrupted_cleanup_passes >= 8 {
@@ -621,45 +743,71 @@ async fn deliver_headed_prompt_inner(
     let queued_before = queued_entries(target, evidence);
     // Never directly after an interrupt key (see `owned_fenced_write`).
     super::wait_daemon_keys_quiet(target.terminal).await;
+    if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace() {
+        crate::daemon::delivery_timeline::log_paste_attempted(
+            &trace.session_id,
+            target.label,
+            &trace.message_ids,
+        );
+    }
     let mut pre_enter_gate: Option<nexus_pty::PreEnterPasteGuard> = None;
     let mut staged_gate: Option<nexus_pty::PreEnterPasteGuard> = None;
     let mut staged_key_seq: Option<u64> = None;
-    let pasted = owned_fenced_write(target, key_mark, expected_mux_viewer_seq, || {
-        if target.owner.question_open() {
-            return Err(headed_pre_entry_deferred_error(WAITING_ON_A_QUESTION));
-        }
-        if target.yields_to_operator && target.owner.operator_waiting() {
-            return Err(headed_pre_entry_deferred_error(OPERATOR_FIRST));
-        }
-        if composer_state(target) != ComposerDraftState::Empty {
-            return Err(headed_pre_entry_deferred_error(
-                "composer changed before the paste",
-            ));
-        }
-        let gate = target
-            .yields_to_operator
-            .then(|| target.terminal.begin_pre_enter_paste());
-        // No receipt binds to this input until our own Enter submits it, unless a human key
-        // lands after the paste first (the operator may submit it themselves).
-        let keys = target.terminal.key_input_probe();
-        target
-            .owner
-            .paste_awaits_enter(&written, Arc::new(move || keys() != key_mark));
-        let paste_key_seq = target.terminal.key_seq();
-        target
-            .owner
-            .record_unsubmitted_paste(&written, paste_key_seq, true);
-        staged_key_seq = Some(paste_key_seq);
-        staged_gate = gate;
-        Ok(FencedWriteAction::Bytes {
-            bytes: paste.clone(),
-            value: (),
-        })
-    })
+    let pasted = owned_fenced_write(
+        target,
+        key_mark,
+        expected_mux_viewer_seq,
+        true,
+        None,
+        || {
+            if target.owner.question_open() {
+                return Err(headed_pre_entry_deferred_error(WAITING_ON_A_QUESTION));
+            }
+            if target.yields_to_operator && target.owner.operator_waiting() {
+                return Err(headed_pre_entry_deferred_error(OPERATOR_FIRST));
+            }
+            if composer_state(target) != ComposerDraftState::Empty {
+                return Err(headed_pre_entry_deferred_error(
+                    "composer changed before the paste",
+                ));
+            }
+            staged_gate = target
+                .yields_to_operator
+                .then(|| target.terminal.begin_pre_enter_paste());
+            Ok(FencedWriteAction::Bytes {
+                bytes: paste.clone(),
+                value: (),
+            })
+        },
+        || {
+            // No receipt binds to this input until our own Enter submits it, unless a human key
+            // lands after the paste first (the operator may submit it themselves).
+            let keys = target.terminal.key_input_probe();
+            target
+                .owner
+                .paste_awaits_enter(&written, Arc::new(move || keys() != key_mark));
+            let paste_key_seq = target.terminal.key_seq();
+            target
+                .owner
+                .record_unsubmitted_paste(&written, paste_key_seq, true);
+            staged_key_seq = Some(paste_key_seq);
+        },
+    )
     .await;
     let pasted = match pasted {
         Some(Ok(())) => {
             crate::daemon::prompt_timing::record_paste_written();
+            if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace() {
+                crate::daemon::delivery_timeline::log_gate_decision(
+                    &trace.session_id,
+                    target.label,
+                    &trace.message_ids,
+                    "sent",
+                    "composer_ready",
+                    None,
+                );
+            }
+            mark_paste_written();
             mark_redelivery_paste_written();
             pre_enter_gate = staged_gate;
             Ok(())
@@ -880,6 +1028,20 @@ pub(super) async fn ensure_main_conversation_view(
     match ctx.strategy.inspect_terminal_view(full_screen, non_dim) {
         nexus_pty::TerminalViewState::MainConversation => Ok(PrePasteViewOutcome::MainConversation),
         nexus_pty::TerminalViewState::SubagentTranscript { indicator, .. } => {
+            if ctx.strategy.prompt_rendered(full_screen)
+                && ctx.strategy.inspect_composer_draft(full_screen, non_dim)
+                    != ComposerDraftState::Empty
+            {
+                ctx.terminal.set_waiting_delivery_notice(Some(
+                    "bus message waiting: subagent view has an active draft; not switching"
+                        .into(),
+                ));
+                return Err(headed_pre_entry_deferred_error(format!(
+                    "{} is showing a subagent transcript view ({indicator}) with an active draft; \
+                     holding delivery without switching or losing draft",
+                    ctx.label
+                )));
+            }
             ctx.terminal.set_waiting_delivery_notice(Some(
                 "bus message waiting: return to the main conversation to deliver".into(),
             ));
@@ -894,7 +1056,10 @@ pub(super) async fn ensure_main_conversation_view(
 
 enum ComposerContent {
     Empty,
-    HumanDraft(String),
+    HumanDraft {
+        raw: String,
+        clean: String,
+    },
     OwnedUnsubmittedPaste {
         written_text: String,
         lines: usize,
@@ -913,6 +1078,50 @@ async fn writable_composer(
     let deadline = prewrite_deadline().map_or(Instant::now() + timing.prompt_ready, |limit| {
         limit.min(Instant::now() + timing.prompt_ready)
     });
+    let trace = crate::daemon::delivery_timeline::current_delivery_trace();
+    let mut last_gate: Option<(String, Option<String>)> = None;
+    let mut note_gate = |decision: &str, reason: &str, matched: Option<&str>, pane: Option<&str>| {
+        if let Some(ref tr) = trace {
+            let key = (reason.to_string(), matched.map(str::to_string));
+            if last_gate.as_ref() != Some(&key) {
+                crate::daemon::delivery_timeline::log_gate_decision(
+                    &tr.session_id,
+                    target.label,
+                    &tr.message_ids,
+                    decision,
+                    reason,
+                    matched,
+                );
+                last_gate = Some(key);
+            }
+            let now = Instant::now();
+            if crate::daemon::delivery_timeline::is_snapshot_due(
+                &tr.session_id,
+                &tr.message_ids,
+                now,
+                crate::daemon::delivery_timeline::HOLD_SNAPSHOT_THRESHOLD,
+            ) {
+                let owned_screen;
+                let screen = match pane {
+                    Some(s) => s,
+                    None => {
+                        owned_screen = target.terminal.contents();
+                        &owned_screen
+                    }
+                };
+                crate::daemon::delivery_timeline::record_held_and_maybe_snapshot(
+                    &tr.session_id,
+                    &tr.message_ids,
+                    reason,
+                    matched,
+                    screen,
+                    target.strategy,
+                    now,
+                    crate::daemon::delivery_timeline::HOLD_SNAPSHOT_THRESHOLD,
+                );
+            }
+        }
+    };
     let mut waiting: String;
     loop {
         if !target.owner.is_current() {
@@ -927,14 +1136,17 @@ async fn writable_composer(
             ));
         }
         if !target.terminal.input_screen_available() {
+            note_gate("deferred", "screen_unavailable", None, None);
             return Err(headed_pre_entry_deferred_error(
                 "terminal screen evidence is unavailable",
             ));
         }
         if target.owner.question_open() {
+            note_gate("deferred", "question_open", None, None);
             return Err(headed_pre_entry_deferred_error(WAITING_ON_A_QUESTION));
         }
         if target.yields_to_operator && target.owner.operator_waiting() {
+            note_gate("deferred", "agent_busy", Some("operator_first"), None);
             return Err(headed_pre_entry_deferred_error(OPERATOR_FIRST));
         }
         let key_mark = last_key(target.terminal);
@@ -944,6 +1156,7 @@ async fn writable_composer(
             .retire_settled_operator_prompts_on_key_advance(key_seq);
         let expected_mux_viewer_seq = target.terminal.human_input_snapshot().mux_viewer_seq;
         if key_mark.is_some_and(|at| at.elapsed() < timing.typing_quiet) {
+            note_gate("held", "typing_guard", None, None);
             waiting = format!(
                 "{} held while human typing remained active for {}s",
                 target.label,
@@ -955,6 +1168,7 @@ async fn writable_composer(
         } else {
             let (full, non_dim) = target.terminal.draft_panes_for(target.strategy);
             if let Some(action) = target.strategy.detect_operator_action(&full) {
+                note_gate("held", "operator_action", Some(action), Some(&full));
                 target.terminal.set_waiting_delivery_notice(Some(format!(
                     "operator action required: {action}"
                 )));
@@ -963,6 +1177,7 @@ async fn writable_composer(
             if let Some(dialog) = target.strategy.blocking_dialog(&full) {
                 // A question the broker may not track: never key into it, never read its
                 // options as a draft.
+                note_gate("held", "dialog_detected", Some(dialog), Some(&full));
                 target.terminal.set_waiting_delivery_notice(Some(format!(
                     "bus message waiting: {WAITING_ON_A_QUESTION}"
                 )));
@@ -1072,7 +1287,10 @@ async fn writable_composer(
                         return Ok((
                             key_mark,
                             expected_mux_viewer_seq,
-                            ComposerContent::HumanDraft(draft),
+                            ComposerContent::HumanDraft {
+                                clean: clean_human_draft_for_restore(target.strategy, &draft),
+                                raw: draft,
+                            },
                         ));
                     }
                     ComposerDraftState::Uncertain(reason) => {
@@ -1130,6 +1348,7 @@ async fn writable_composer(
                                 }
                             }
                         }
+                        note_gate("held", "composer_not_empty", Some(&reason), Some(&full));
                         target.terminal.set_waiting_delivery_notice(Some(format!(
                             "bus message waiting: {reason}"
                         )));
@@ -1141,6 +1360,7 @@ async fn writable_composer(
                     }
                 }
             } else {
+                note_gate("held", "prompt_not_rendered", None, Some(&full));
                 target.terminal.set_waiting_delivery_notice(Some(
                     "bus message waiting: harness input prompt not ready yet".into(),
                 ));
@@ -1188,6 +1408,7 @@ impl UnreadableHoldState {
         target: &DeliveryTarget<'_>,
         timing: DeliveryTiming,
         now: Instant,
+        full_pane: Option<&str>,
     ) -> Result<(), String> {
         if !self.notice_shown {
             self.notice_shown = true;
@@ -1196,11 +1417,35 @@ impl UnreadableHoldState {
                 "our paste waits in a composer that cannot be read; holding it \
                  boundedly until the composer reads again or the operator presses Enter"
             );
+            if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace() {
+                crate::daemon::delivery_timeline::log_gate_decision(
+                    &trace.session_id,
+                    target.label,
+                    &trace.message_ids,
+                    "hold",
+                    "composer_unreadable_after_paste",
+                    None,
+                );
+            }
             target
                 .terminal
                 .set_waiting_delivery_notice(Some(UNREADABLE_COMPOSER_NOTICE.into()));
             self.alert_at = Some(now + timing.unreadable_alert_after);
             self.hard_deadline = Some(now + timing.unreadable_hold);
+        }
+        if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace() {
+            if let Some(screen) = full_pane {
+                crate::daemon::delivery_timeline::record_held_and_maybe_snapshot(
+                    &trace.session_id,
+                    &trace.message_ids,
+                    "composer_unreadable_after_paste",
+                    None,
+                    screen,
+                    target.strategy,
+                    now,
+                    crate::daemon::delivery_timeline::HOLD_SNAPSHOT_THRESHOLD,
+                );
+            }
         }
         signal_held();
         if !self.stuck_reported && self.alert_at.is_some_and(|at| now >= at) {
@@ -1225,6 +1470,12 @@ impl UnreadableHoldState {
         if self.notice_shown {
             self.notice_shown = false;
             target.terminal.set_waiting_delivery_notice(None);
+            if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace() {
+                crate::daemon::delivery_timeline::clear_held(
+                    &trace.session_id,
+                    &trace.message_ids,
+                );
+            }
         }
         if self.stuck_reported {
             self.stuck_reported = false;
@@ -1379,9 +1630,21 @@ async fn submit_paste(
         }
         let accepted = (evidence.accepted)();
         if enters > 0 && !accepted {
-            if ink == ComposerInk::Empty && queue_grew(target, evidence, written, queued_before) {
+            if can_settle_queued(target, evidence, ink, written, queued_before) {
                 if composer_state(target) == ComposerDraftState::Empty {
                     target.owner.retire_unsubmitted_paste_on_accepted(written);
+                }
+                if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace() {
+                    crate::daemon::delivery_timeline::log_receipt(
+                        &trace.session_id,
+                        &trace.message_ids,
+                        "queued",
+                        "native_queued",
+                    );
+                    crate::daemon::delivery_timeline::clear_held(
+                        &trace.session_id,
+                        &trace.message_ids,
+                    );
                 }
                 return (
                     Ok(Delivered::Queued),
@@ -1419,6 +1682,18 @@ async fn submit_paste(
                     if composer_state(target) == ComposerDraftState::Empty {
                         target.owner.retire_unsubmitted_paste_on_accepted(written);
                     }
+                    if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace() {
+                        crate::daemon::delivery_timeline::log_receipt(
+                            &trace.session_id,
+                            &trace.message_ids,
+                            "accepted",
+                            "native_receipt",
+                        );
+                        crate::daemon::delivery_timeline::clear_held(
+                            &trace.session_id,
+                            &trace.message_ids,
+                        );
+                    }
                     return (
                         Ok(Delivered::Accepted),
                         key_mark,
@@ -1429,6 +1704,21 @@ async fn submit_paste(
                 if hold {
                     // Never press Enter into a question, and never take our paste back under
                     // one: hold it with no deadline and press Enter once it settles.
+                    if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace() {
+                        if let Some(ref screen) = full_pane {
+                            let matched = target.strategy.blocking_dialog(screen);
+                            crate::daemon::delivery_timeline::record_held_and_maybe_snapshot(
+                                &trace.session_id,
+                                &trace.message_ids,
+                                if matched.is_some() { "dialog_detected" } else { "question_open" },
+                                matched,
+                                screen,
+                                target.strategy,
+                                now,
+                                crate::daemon::delivery_timeline::HOLD_SNAPSHOT_THRESHOLD,
+                            );
+                        }
+                    }
                     unreadable_hold.clear(target);
                     begin_hold(&mut held);
                 } else {
@@ -1463,8 +1753,13 @@ async fn submit_paste(
                             return (Err(error), key_mark, expected_mux_viewer_seq, false);
                         }
                         let first = enters == 0;
-                        let sent =
-                            owned_fenced_write(target, key_mark, expected_mux_viewer_seq, || {
+                        let sent = owned_fenced_write(
+                            target,
+                            key_mark,
+                            expected_mux_viewer_seq,
+                            true,
+                            first.then_some(written),
+                            || {
                                 if composer_ink_for_paste(target, written) != ComposerInk::Ink
                                     || target.owner.question_open()
                                     || (first
@@ -1474,17 +1769,18 @@ async fn submit_paste(
                                 {
                                     return Ok(FencedWriteAction::Skip(false));
                                 }
-                                if first {
-                                    // From here on a receipt may bind to this input.
-                                    target.owner.enter_pressed(written);
-                                    mark_redelivery_enter_attempted();
-                                }
                                 Ok(FencedWriteAction::Bytes {
                                     bytes: b"\r".to_vec(),
                                     value: true,
                                 })
-                            })
-                            .await;
+                            },
+                            || {
+                                if first {
+                                    mark_redelivery_enter_attempted();
+                                }
+                            },
+                        )
+                        .await;
                         match sent {
                             Some(Ok(true)) => {
                                 if first {
@@ -1492,6 +1788,16 @@ async fn submit_paste(
                                     pre_enter_gate = None;
                                 }
                                 enters += 1;
+                                if let Some(trace) =
+                                    crate::daemon::delivery_timeline::current_delivery_trace()
+                                {
+                                    crate::daemon::delivery_timeline::log_submit_pressed(
+                                        &trace.session_id,
+                                        target.label,
+                                        &trace.message_ids,
+                                        enters,
+                                    );
+                                }
                                 next_enter = Instant::now() + timing.enter_retry;
                                 deadline = Instant::now() + timing.receipt_wait;
                             }
@@ -1516,6 +1822,30 @@ async fn submit_paste(
                             }
                             Some(Err(FencedWriteError::Prepare(error))) => {
                                 drop(pre_enter_gate);
+                                if enters == 0 {
+                                    let cleared = remove_own_paste(
+                                        target,
+                                        key_mark,
+                                        expected_mux_viewer_seq,
+                                        timing,
+                                        written,
+                                    )
+                                    .await;
+                                    let err = if error
+                                        == crate::daemon::input_priority::PRE_WRITE_INTERRUPTED_ERROR
+                                    {
+                                        crate::daemon::input_priority::post_paste_interrupted_error(
+                                            cleared,
+                                        )
+                                    } else if cleared {
+                                        error
+                                    } else {
+                                        headed_delivery_uncertain_error(format!(
+                                            "Enter deferred before write ({error}) and unsubmitted paste could not be removed; delivery outcome unknown"
+                                        ))
+                                    };
+                                    return (Err(err), key_mark, expected_mux_viewer_seq, false);
+                                }
                                 return (
                                     Err(headed_delivery_uncertain_error(format!(
                                         "Enter write failed: {error}"
@@ -1561,6 +1891,19 @@ async fn submit_paste(
                     if composer_state(target) == ComposerDraftState::Empty {
                         target.owner.retire_unsubmitted_paste_on_accepted(written);
                     }
+                    if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace()
+                    {
+                        crate::daemon::delivery_timeline::log_receipt(
+                            &trace.session_id,
+                            &trace.message_ids,
+                            "queued",
+                            "native_queued_empty",
+                        );
+                        crate::daemon::delivery_timeline::clear_held(
+                            &trace.session_id,
+                            &trace.message_ids,
+                        );
+                    }
                     return (
                         Ok(Delivered::Queued),
                         key_mark,
@@ -1571,6 +1914,19 @@ async fn submit_paste(
                 if accepted {
                     if composer_state(target) == ComposerDraftState::Empty {
                         target.owner.retire_unsubmitted_paste_on_accepted(written);
+                    }
+                    if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace()
+                    {
+                        crate::daemon::delivery_timeline::log_receipt(
+                            &trace.session_id,
+                            &trace.message_ids,
+                            "accepted",
+                            "native_receipt_empty",
+                        );
+                        crate::daemon::delivery_timeline::clear_held(
+                            &trace.session_id,
+                            &trace.message_ids,
+                        );
                     }
                     return (
                         Ok(Delivered::Accepted),
@@ -1586,6 +1942,19 @@ async fn submit_paste(
                     begin_hold(&mut held);
                     deadline = now + timing.receipt_wait;
                 } else if now >= deadline {
+                    if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace()
+                    {
+                        crate::daemon::delivery_timeline::log_receipt(
+                            &trace.session_id,
+                            &trace.message_ids,
+                            "uncertain",
+                            "no_receipt_after_enter",
+                        );
+                        crate::daemon::delivery_timeline::clear_held(
+                            &trace.session_id,
+                            &trace.message_ids,
+                        );
+                    }
                     return (
                         Err(headed_delivery_uncertain_error(format!(
                             "the paste left the composer after Enter but no receipt arrived \
@@ -1607,6 +1976,19 @@ async fn submit_paste(
                         target
                             .owner
                             .mark_unsubmitted_paste_painted(written, target.terminal.key_seq());
+                    }
+                    if let Some(trace) = crate::daemon::delivery_timeline::current_delivery_trace()
+                    {
+                        crate::daemon::delivery_timeline::log_receipt(
+                            &trace.session_id,
+                            &trace.message_ids,
+                            "accepted",
+                            "native_receipt_hidden",
+                        );
+                        crate::daemon::delivery_timeline::clear_held(
+                            &trace.session_id,
+                            &trace.message_ids,
+                        );
                     }
                     return (
                         Ok(Delivered::Accepted),
@@ -1633,7 +2015,62 @@ async fn submit_paste(
                     // `unreadable_hold` instead of waiting forever.
                     if now >= deadline {
                         pre_enter_gate = None;
-                        if let Err(error) = unreadable_hold.step(target, timing, now) {
+                        if let Err(error) =
+                            unreadable_hold.step(target, timing, now, full_pane.as_deref())
+                        {
+                            // T-1298: No Enter was ever sent (`enters == 0`). When no human
+                            // keystroke or dialog intervened, send the composer clear sequence to
+                            // remove our own unsent pasted text; if the composer then proves
+                            // readable and empty, clear `delivery_stuck` and defer/requeue instead
+                            // of leaving unsent text in the composer and failing closed as
+                            // uncertain.
+                            let cleared = if last_key(target.terminal) == key_mark
+                                && dialog_open(target).is_none()
+                                && !target.owner.question_open()
+                            {
+                                let ok = clear_composer(
+                                    target,
+                                    key_mark,
+                                    expected_mux_viewer_seq,
+                                    timing,
+                                    written.lines().count(),
+                                    Some(written),
+                                )
+                                .await;
+                                if ok && composer_state(target) == ComposerDraftState::Empty {
+                                    target
+                                        .owner
+                                        .retire_unsubmitted_paste_if_painted(
+                                            target.terminal.key_seq(),
+                                        );
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if cleared {
+                                unreadable_hold.clear(target);
+                                if let Some(trace) =
+                                    crate::daemon::delivery_timeline::current_delivery_trace()
+                                {
+                                    crate::daemon::delivery_timeline::log_receipt(
+                                        &trace.session_id,
+                                        &trace.message_ids,
+                                        "requeued",
+                                        "unreadable_hold_timeout_cleared",
+                                    );
+                                }
+                                return (
+                                    Err(headed_pre_entry_deferred_error(
+                                        "composer remained unreadable after paste; cleared unsent paste and requeued",
+                                    )),
+                                    key_mark,
+                                    expected_mux_viewer_seq,
+                                    false,
+                                );
+                            }
                             return (Err(error), key_mark, expected_mux_viewer_seq, false);
                         }
                     }
@@ -1666,7 +2103,9 @@ async fn submit_paste(
                 let notified = notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if !(evidence.accepted)() {
+                if !(evidence.accepted)()
+                    && !can_settle_queued(target, evidence, ink, written, queued_before)
+                {
                     let _ = tokio::time::timeout(sleep_for, notified).await;
                 }
                 continue;
@@ -1973,7 +2412,7 @@ async fn submit_with_operator_text(
                 // unreadable or unavailable composer: show the notice and bound the wait cleanly.
                 removed_since = None;
                 unseen_since = None;
-                unreadable_hold.step(target, timing, now)?;
+                unreadable_hold.step(target, timing, now, full_pane.as_deref())?;
             }
             ComposerInk::Hidden | ComposerInk::Unclear => {
                 removed_since = None;
@@ -2205,6 +2644,30 @@ async fn clear_composer_attempt_tracked(
     owned_paste: Option<&str>,
     on_destructive_write: Option<&(dyn Fn() + Sync)>,
 ) -> ClearComposerOutcome {
+    clear_composer_attempt_fenced(
+        target,
+        key_mark,
+        expected_mux_viewer_seq,
+        timing,
+        lines,
+        owned_paste,
+        false,
+        on_destructive_write,
+    )
+    .await
+    .0
+}
+
+async fn clear_composer_attempt_fenced(
+    target: &DeliveryTarget<'_>,
+    key_mark: Option<Instant>,
+    expected_mux_viewer_seq: u64,
+    timing: DeliveryTiming,
+    lines: usize,
+    owned_paste: Option<&str>,
+    enforce_operator_fence: bool,
+    on_destructive_write: Option<&(dyn Fn() + Sync)>,
+) -> (ClearComposerOutcome, Option<String>) {
     let max_steps = (lines.max(1) * 4).max(12);
     let mut stall_deadline = Instant::now() + Duration::from_secs(2);
     let hard_deadline = Instant::now()
@@ -2226,30 +2689,44 @@ async fn clear_composer_attempt_tracked(
         }
     };
     let mut write_attempted = false;
+    let mut fence_error: Option<String> = None;
     let mut key = async |bytes: &'static [u8]| -> bool {
         let retry_deadline =
             hard_deadline.min(Instant::now() + timing.paste_settle.max(Duration::from_millis(500)));
         loop {
             let mut admitted = false;
-            let outcome = owned_fenced_write(target, key_mark, expected_mux_viewer_seq, || {
-                // The local fence has admitted this write. A failed enqueue or
-                // acknowledgement cannot prove that the editor stayed intact.
-                admitted = true;
-                if bytes != [0x01] {
-                    if let Some(cb) = on_destructive_write {
-                        cb();
+            let outcome = owned_fenced_write(
+                target,
+                key_mark,
+                expected_mux_viewer_seq,
+                enforce_operator_fence,
+                None,
+                || {
+                    Ok(FencedWriteAction::Bytes {
+                        bytes: bytes.to_vec(),
+                        value: (),
+                    })
+                },
+                || {
+                    // The write fence has admitted this write. A failed enqueue or
+                    // acknowledgement cannot prove that the editor stayed intact.
+                    admitted = true;
+                    if bytes != [0x01] {
+                        if let Some(cb) = on_destructive_write {
+                            cb();
+                        }
                     }
-                }
-                Ok(FencedWriteAction::Bytes {
-                    bytes: bytes.to_vec(),
-                    value: (),
-                })
-            })
+                },
+            )
             .await;
             write_attempted |= admitted;
             match outcome {
                 Some(Ok(())) => return true,
-                Some(Err(_)) => return false,
+                Some(Err(FencedWriteError::Prepare(err))) => {
+                    fence_error = Some(err);
+                    return false;
+                }
+                Some(Err(FencedWriteError::Fenced(_))) => return false,
                 None => {
                     if !target.owner.is_current()
                         || last_key(target.terminal) != key_mark
@@ -2274,21 +2751,21 @@ async fn clear_composer_attempt_tracked(
     };
     for _ in 0..max_steps {
         if composer_cleared_and_empty(target, owned_paste) {
-            return ClearComposerOutcome::Cleared;
+            return (ClearComposerOutcome::Cleared, None);
         }
         if !key(&[0x01]).await {
-            return ClearComposerOutcome::failed(write_attempted);
+            return (ClearComposerOutcome::failed(write_attempted), fence_error);
         }
         tokio::time::sleep(timing.paste_settle).await;
         if !key(&[0x0b]).await {
-            return ClearComposerOutcome::failed(write_attempted);
+            return (ClearComposerOutcome::failed(write_attempted), fence_error);
         }
         tokio::time::sleep(timing.poll).await;
         if composer_cleared_and_empty(target, owned_paste) {
-            return ClearComposerOutcome::Cleared;
+            return (ClearComposerOutcome::Cleared, None);
         }
         if !key(&[0x15]).await || !key(&[0x7f]).await {
-            return ClearComposerOutcome::failed(write_attempted);
+            return (ClearComposerOutcome::failed(write_attempted), fence_error);
         }
         update_progress(&mut stall_deadline);
         let now = Instant::now();
@@ -2298,9 +2775,9 @@ async fn clear_composer_attempt_tracked(
         tokio::time::sleep(timing.poll).await;
     }
     if composer_cleared_and_empty(target, owned_paste) {
-        ClearComposerOutcome::Cleared
+        (ClearComposerOutcome::Cleared, None)
     } else {
-        ClearComposerOutcome::failed(write_attempted)
+        (ClearComposerOutcome::failed(write_attempted), fence_error)
     }
 }
 
@@ -2391,6 +2868,36 @@ async fn remove_own_paste_with_paint_wait(
     }
 }
 
+/// Strip Claude's display-only prompt separator (`\u{a0}`) and 2-space continuation indent
+/// when saving or re-pasting a displaced human draft so recovery preserves the user's exact text.
+fn clean_human_draft_for_restore(strategy: TuiSubmitStrategy, raw: &str) -> String {
+    if strategy != TuiSubmitStrategy::Claude {
+        return raw.to_string();
+    }
+    let mut lines = raw.split('\n');
+    let first = lines
+        .next()
+        .map(|line| line.strip_prefix('\u{a0}').unwrap_or(line))
+        .unwrap_or("");
+    let rest: Vec<&str> = lines.collect();
+    if rest.is_empty() {
+        return first.to_string();
+    }
+    let all_prefixed = rest
+        .iter()
+        .all(|line| line.is_empty() || line.starts_with("  "));
+    let mut out = Vec::with_capacity(1 + rest.len());
+    out.push(first);
+    for line in rest {
+        if all_prefixed && !line.is_empty() {
+            out.push(line.strip_prefix("  ").unwrap_or(line));
+        } else {
+            out.push(line);
+        }
+    }
+    out.join("\n")
+}
+
 /// Put a displaced human draft back once the composer is empty, or keep it for explicit local
 /// recovery. Never types over newer human input.
 async fn restore_draft(
@@ -2415,12 +2922,20 @@ async fn restore_draft(
         if composer_state(target) == ComposerDraftState::Empty {
             let paste = bracketed_paste(draft);
             if matches!(
-                owned_fenced_write(target, key_mark, expected_mux_viewer_seq, || {
-                    Ok(FencedWriteAction::Bytes {
-                        bytes: paste.clone(),
-                        value: (),
-                    })
-                })
+                owned_fenced_write(
+                    target,
+                    key_mark,
+                    expected_mux_viewer_seq,
+                    false,
+                    None,
+                    || {
+                        Ok(FencedWriteAction::Bytes {
+                            bytes: paste.clone(),
+                            value: (),
+                        })
+                    },
+                    || {},
+                )
                 .await,
                 Some(Ok(()))
             ) {

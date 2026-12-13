@@ -262,5 +262,124 @@ for credential in machine legacy unset; do
   fi
 done
 
+# The proxy fixture is a separate, credential-free runtime entry. Docker below is a command spy:
+# no image, container, qualifier, binary, Node or daemon is executed by these controls.
+python3 - "$TARGET" "$TMP" <<'PY'
+import json, os, pathlib, signal, subprocess, sys, time
+target, root = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]) / 'proxy-fixture'
+root.mkdir(); (root/'bin').mkdir()
+for name in ('core','proxy','node','output'):
+    (root/name).mkdir()
+(root/'core/core').mkdir(); (root/'core/core/Cargo.toml').write_text('[workspace]\n')
+(root/'core/packages/nexus').mkdir(parents=True); (root/'core/packages/nexus/package.json').write_text('{}')
+(root/'proxy/package.json').write_text('{}')
+(root/'node/bin').mkdir()
+for path in (root/'nexus',root/'node/bin/node',root/'qualify.py'):
+    path.write_text('# fixture input, never executed\n'); path.chmod(0o755)
+fake=root/'bin/docker'
+fake.write_text('''#!/usr/bin/python3
+import json,os,pathlib,sys,time
+a=sys.argv[1:]; root=pathlib.Path(os.environ['FIXTURE_ROOT']); case=os.environ['FIXTURE_CASE']
+with (root/'calls.jsonl').open('a') as f:f.write(json.dumps(a)+'\\n')
+cid='a'*64; image='sha256:'+'b'*64
+if a[0]=='ps':
+ if case=='occupied' or (root/'created').exists():print(('c'*64) if case=='swap' and (root/'inspected').exists() else cid)
+elif a[:2]==['image','inspect']:
+ if case=='no-image':sys.exit(44)
+ print(image)
+elif a[0]=='create':
+ (root/'created').write_text(json.dumps(a)); print(cid)
+elif a[:2]==['container','inspect']:
+ (root/'inspected').touch()
+ if '-f' in a:
+  print(cid+' false true false')
+ else:
+  create=json.loads((root/'created').read_text()); mounts=[]
+  for i,v in enumerate(create):
+   if v=='--mount':
+    parts=dict(x.split('=',1) if '=' in x else (x,True) for x in create[i+1].split(','))
+    mounts.append({'Source':parts['src'],'Destination':parts['dst'],'RW':not parts.get('readonly',False)})
+  inspected_image='sha256:'+'d'*64 if case=='wrong-image' else image
+  print(json.dumps([{'Id':cid,'Image':inspected_image,'Config':{'Labels':{'egregore-nexus-test':'true','egregore-nexus-proxy-qualification':'true'},'Entrypoint':['/usr/bin/python3']},'HostConfig':{'NetworkMode':'none','PidMode':'','Privileged':False,'ReadonlyRootfs':True},'Mounts':mounts}]))
+elif a[0]=='start':
+ if case=='stalled-start':
+  (root/'start-ready').touch(); time.sleep(30)
+ sys.exit(42 if case=='runtime-failure' else 0)
+elif a[0]=='rm':pass
+else:sys.exit(97)
+'''); fake.chmod(0o755)
+base=['qualify-proxy','--core-root',str(root/'core'),'--proxy-root',str(root/'proxy'),
+      '--binary',str(root/'nexus'),'--node-root',str(root/'node'),'--qualifier',str(root/'qualify.py'),
+      '--output-root',str(root/'output'),'--core-sha','1'*40,'--proxy-sha','2'*40,'--tool-sha','3'*40]
+def fixture_env(case, overrides=None):
+    env=dict(os.environ,PATH=str(root/'bin')+':/usr/bin:/bin',FIXTURE_ROOT=str(root),FIXTURE_CASE=case,
+             NEXUS_DOCKER_TEST_NAME='proxy-fixture-owned',NEXUS_CLIENT_KEY='host-key-must-not-be-forwarded')
+    env.pop('PYTHONOPTIMIZE', None)
+    env.update(overrides or {})
+    return env
+def reset_spy():
+    for name in ('calls.jsonl','created','inspected'):(root/name).unlink(missing_ok=True)
+def spy_calls():
+    return [json.loads(x) for x in (root/'calls.jsonl').read_text().splitlines()] if (root/'calls.jsonl').exists() else []
+def run(case, arguments=base, overrides=None):
+    reset_spy()
+    result=subprocess.run([str(target),*arguments],env=fixture_env(case, overrides),capture_output=True,text=True,timeout=10)
+    return result,spy_calls()
+r,calls=run('ok')
+assert r.returncode==0, ('proxy fixture entry missing/refused',r.returncode,r.stderr)
+create=next(c for c in calls if c[0]=='create')
+assert create[create.index('--network')+1]=='none'
+assert create[create.index('--entrypoint')+1]=='/usr/bin/python3'
+assert 'sha256:'+'b'*64 in create and '--pull=never' in create
+assert '--init' in create and '--read-only' in create
+assert not any(x in create for x in ('-p','--publish','--pid=host','--privileged'))
+assert not any('/host-auth' in x or '/var/run/docker.sock' in x or 'host-key-must-not-be-forwarded' in x for x in create)
+assert any('src='+str(root/'core')+',' in x and 'dst=/fixture/core' in x and 'readonly' in x for x in create)
+assert all(not (c[0] in ('pull','build','exec')) for c in calls)
+assert ['rm','-f','a'*64] in calls
+for case in ('no-image','occupied'):
+    r,calls=run(case); assert r.returncode!=0
+    assert not any(c[0] in ('pull','build','create','start','rm') for c in calls)
+bad=base.copy();bad[bad.index('--core-sha')+1]='not-a-sha'
+r,calls=run('malformed',bad);assert r.returncode!=0 and not calls
+(root/'symlink').symlink_to(root/'nexus'); bad=base.copy();bad[bad.index('--binary')+1]=str(root/'symlink')
+r,calls=run('symlink',bad);assert r.returncode!=0 and not calls
+r,calls=run('runtime-failure');assert r.returncode==42 and ['rm','-f','a'*64] in calls, (r.returncode,r.stderr,calls)
+r,calls=run('swap');assert r.returncode!=0 and not any(c[0]=='rm' for c in calls)
+print('proxy Docker command-spy controls: ok')
+
+issues=[]
+r,calls=run('wrong-image')
+assert r.returncode!=0 and not any(c[0]=='start' for c in calls), ('mismatch control',r.returncode)
+r,calls=run('wrong-image',overrides={'PYTHONOPTIMIZE':'1'})
+if r.returncode==0 or any(c[0]=='start' for c in calls):
+    issues.append(('wrong inspected image must still refuse in optimized Python',r.returncode,
+                   any(c[0]=='start' for c in calls)))
+
+reset_spy()
+with subprocess.Popen([str(target),*base],env=fixture_env('stalled-start'),start_new_session=True,
+                      stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL) as fixture:
+    deadline=time.monotonic()+4
+    try:
+        while not (root/'start-ready').exists() and fixture.poll() is None and time.monotonic()<deadline:
+            time.sleep(0.025)
+        assert (root/'start-ready').exists() and fixture.poll() is None, 'stalled start was not reached'
+        fixture.terminate()  # The outer qualifier signals only the direct wrapper.
+        try:
+            fixture.wait(timeout=10)  # Same SIGTERM grace as qualify.py.
+            status=fixture.returncode
+        except subprocess.TimeoutExpired:
+            status='still running'
+        removed=['rm','-f','a'*64] in spy_calls()
+        if status!=143 or not removed:
+            issues.append(('TERM while attached must clean the owned ID promptly',status,removed))
+    finally:
+        # No daemon: reap only the new process group containing our wrapper and command spy.
+        try: os.killpg(fixture.pid,signal.SIGKILL)
+        except ProcessLookupError: pass
+        fixture.wait(timeout=3)
+assert not issues, issues
+PY
+
 bash -n "$TARGET"
 echo 'standalone Docker test environment contract: ok'

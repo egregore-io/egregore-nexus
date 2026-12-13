@@ -96,6 +96,90 @@ describe("Gateway projection consumer", () => {
     ]);
   });
 
+  // T-1004: the daemon evicted events N+1..M from its bounded backlog (Gateway down or slow) and
+  // declares that loss with a projection.gap frame before replaying M+1. The daemon keeps
+  // resending the same gap until it is ACKed past M, so the Gateway must accept the declared
+  // loss boundary. Otherwise both sides loop forever and nothing after N is ever projected.
+  function lossGap(afterSeq: number, throughSeq: number) {
+    return {
+      t: "projection.gap" as const,
+      gap: { daemonEpoch: "boot-1", afterSeq, throughSeq, reason: "backlog_overflow" },
+    };
+  }
+
+  it("accepts a daemon-declared loss boundary and resumes after it", async () => {
+    const db = await testDb();
+    const ack = vi.fn(async () => undefined);
+    const consumer = new GatewayProjectionConsumer(db, { ack });
+    await consumer.handleFrame(event(1));
+    await consumer.handleFrame(event(2));
+
+    await consumer.handleFrame(lossGap(2, 5));
+    const next = await consumer.handleFrame(event(6));
+
+    expect(next.sequenceGap).toBeFalsy();
+    expect(next.outcome).toBe("applied");
+    expect((await db.execute("SELECT daemon_epoch, through_seq FROM projection_cursors")).rows)
+      .toMatchObject([{ daemon_epoch: "boot-1", through_seq: 6 }]);
+    expect((await db.execute("SELECT message_id FROM bus_messages ORDER BY message_id")).rows)
+      .toMatchObject([{ message_id: "m1" }, { message_id: "m2" }, { message_id: "m6" }]);
+    expect(ack).toHaveBeenCalledWith({ daemonEpoch: "boot-1", throughSeq: 5 });
+    expect(ack).toHaveBeenLastCalledWith({ daemonEpoch: "boot-1", throughSeq: 6 });
+    expect((await db.execute("SELECT reason, after_seq, through_seq FROM projection_gaps")).rows)
+      .toMatchObject([{ reason: "backlog_overflow", after_seq: 2, through_seq: 5 }]);
+  });
+
+  it("accepts a loss boundary on a fresh cursor (Gateway first started after the loss)", async () => {
+    const db = await testDb();
+    const ack = vi.fn(async () => undefined);
+    const consumer = new GatewayProjectionConsumer(db, { ack });
+
+    await consumer.handleFrame(lossGap(0, 3));
+    const next = await consumer.handleFrame(event(4));
+
+    expect(next.outcome).toBe("applied");
+    expect((await db.execute("SELECT daemon_epoch, through_seq FROM projection_cursors")).rows)
+      .toMatchObject([{ daemon_epoch: "boot-1", through_seq: 4 }]);
+  });
+
+  it("does not loop when the daemon resends an already accepted loss boundary", async () => {
+    const db = await testDb();
+    const ack = vi.fn(async () => undefined);
+    const consumer = new GatewayProjectionConsumer(db, { ack });
+    await consumer.handleFrame(event(1));
+    await consumer.handleFrame(lossGap(1, 4));
+    await consumer.handleFrame(event(5));
+
+    // Reconnect replay: same gap again, then the next fresh event.
+    const again = await consumer.handleFrame(lossGap(1, 4));
+    const next = await consumer.handleFrame(event(6));
+
+    expect(again.sequenceGap).toBeFalsy();
+    expect(next.outcome).toBe("applied");
+    expect((await db.execute("SELECT through_seq FROM projection_cursors")).rows)
+      .toMatchObject([{ through_seq: 6 }]);
+    expect((await db.execute("SELECT * FROM projection_gaps")).rows).toHaveLength(1);
+  });
+
+  it("never lets a loss boundary move the cursor backward or skip unreported events", async () => {
+    const db = await testDb();
+    const ack = vi.fn(async () => undefined);
+    const consumer = new GatewayProjectionConsumer(db, { ack });
+    await consumer.handleFrame(event(1));
+    await consumer.handleFrame(event(2));
+    await consumer.handleFrame(event(3));
+
+    // A stale gap that ends before the cursor changes nothing.
+    await consumer.handleFrame(lossGap(0, 2));
+    expect((await db.execute("SELECT through_seq FROM projection_cursors")).rows)
+      .toMatchObject([{ through_seq: 3 }]);
+
+    // A gap that starts after the cursor would hide events 4..5 that were never declared lost.
+    await consumer.handleFrame(lossGap(5, 8));
+    expect((await db.execute("SELECT through_seq FROM projection_cursors")).rows)
+      .toMatchObject([{ through_seq: 3 }]);
+  });
+
   it("quarantines a malformed event without poisoning the next committed event", async () => {
     const db = await testDb();
     const ack = vi.fn(async () => undefined);

@@ -255,6 +255,7 @@ pub fn spawn(kind: HarnessId, name: &str, project: &str) -> SpawnRequest {
         harness_args: Vec::new(),
         backend: None,
         auto_reply: None,
+        launch_config: None,
     }
 }
 
@@ -275,6 +276,7 @@ pub fn spawn_no_project(kind: HarnessId, name: &str) -> SpawnRequest {
         harness_args: Vec::new(),
         backend: None,
         auto_reply: None,
+        launch_config: None,
     }
 }
 
@@ -293,6 +295,7 @@ pub fn spawn_no_name(kind: HarnessId, project: &str) -> SpawnRequest {
         harness_args: Vec::new(),
         backend: None,
         auto_reply: None,
+        launch_config: None,
     }
 }
 

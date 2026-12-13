@@ -63,9 +63,11 @@ async fn seam1_boot_adoption_materializes_online_before_claude_model_reporting_a
     store.migrate().await.unwrap();
     let publisher = GatewayStreamPublisher::new(128);
     let mut frames = publisher.subscribe();
+    let mut config = nexus_common::Config::default();
+    config.revive_on_startup = false;
     let state = crate::daemon::AppState::wire_pty_with_gateway_stream(
         store.clone(),
-        &nexus_common::Config::default(),
+        &config,
         Some(publisher),
     );
     state.wait_for_runtime_identity_ready().await.unwrap();
@@ -224,9 +226,11 @@ async fn seam2_claude_resume_accepts_single_rotated_session_start_and_historical
     store.migrate().await.unwrap();
     let publisher = GatewayStreamPublisher::new(128);
     let mut frames = publisher.subscribe();
+    let mut config = nexus_common::Config::default();
+    config.revive_on_startup = false;
     let state = crate::daemon::AppState::wire_pty_with_gateway_stream(
         store.clone(),
-        &nexus_common::Config::default(),
+        &config,
         Some(publisher),
     );
     state.wait_for_runtime_identity_ready().await.unwrap();
@@ -686,9 +690,11 @@ async fn seam3_claude_forwarder_transient_store_error_preserves_live_model_obser
     store.migrate().await.unwrap();
     let publisher = GatewayStreamPublisher::new(128);
     let mut frames = publisher.subscribe();
+    let mut config = nexus_common::Config::default();
+    config.revive_on_startup = false;
     let state = crate::daemon::AppState::wire_pty_with_gateway_stream(
         store.clone(),
-        &nexus_common::Config::default(),
+        &config,
         Some(publisher),
     );
     state.wait_for_runtime_identity_ready().await.unwrap();
@@ -909,9 +915,11 @@ async fn seam4_headed_claude_live_revive_reattaches_revoked_model_observer() {
     store.migrate().await.unwrap();
     let publisher = GatewayStreamPublisher::new(128);
     let mut frames = publisher.subscribe();
+    let mut config = nexus_common::Config::default();
+    config.revive_on_startup = false;
     let state = crate::daemon::AppState::wire_pty_with_gateway_stream(
         store.clone(),
-        &nexus_common::Config::default(),
+        &config,
         Some(publisher),
     );
     state.wait_for_runtime_identity_ready().await.unwrap();
@@ -1192,9 +1200,11 @@ while True:
     store.migrate().await.unwrap();
     let publisher = GatewayStreamPublisher::new(128);
     let mut frames = publisher.subscribe();
+    let mut config = nexus_common::Config::default();
+    config.revive_on_startup = false;
     let state = crate::daemon::AppState::wire_pty_with_gateway_stream(
         store.clone(),
-        &nexus_common::Config::default(),
+        &config,
         Some(publisher),
     );
     state.wait_for_runtime_identity_ready().await.unwrap();
@@ -1304,7 +1314,7 @@ while True:
 
     // Phase 3 (COLD REVIVE): Kill bridge + materialize offline, then revive cold and verify
     // observerActive, model, usage, and context all come back again.
-    state.pty_supervisor().unwrap().kill(&session);
+    state.pty_supervisor().unwrap().kill_and_wait(&session).await;
     state.presence.materialize_offline(&session).await.unwrap();
     std::fs::write(dir.path().join("cold-phase"), b"").unwrap();
     state
@@ -1397,9 +1407,11 @@ while True:
     store.migrate().await.unwrap();
     let publisher = GatewayStreamPublisher::new(128);
     let mut frames = publisher.subscribe();
+    let mut config = nexus_common::Config::default();
+    config.revive_on_startup = false;
     let state = crate::daemon::AppState::wire_pty_with_gateway_stream(
         store.clone(),
-        &nexus_common::Config::default(),
+        &config,
         Some(publisher),
     );
     state.wait_for_runtime_identity_ready().await.unwrap();
@@ -1499,7 +1511,7 @@ while True:
     assert_eq!(payload["modelReport"]["observerActive"], true);
 
     // Negative control: a conflicting foreign backend must still fail closed.
-    state.pty_supervisor().unwrap().kill(&session);
+    state.pty_supervisor().unwrap().kill_and_wait(&session).await;
     state.presence.materialize_offline(&session).await.unwrap();
     let foreign = nexus_contracts::RuntimeModelReport {
         backend: nexus_contracts::ModelReportBackend::new("claude.transcript").unwrap(),

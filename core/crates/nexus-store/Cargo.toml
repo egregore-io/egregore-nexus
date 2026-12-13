@@ -10,6 +10,7 @@ publish = ["crates-io"]
 description = "Nexus durable libSQL store — schema/migrations (sole writer) + repos + FTS5/vector search helpers (backend spec §4)."
 
 [dependencies]
+base64 = "0.22"
 nexus-contracts = { workspace = true }
 nexus-common = { workspace = true }
 libsql = { workspace = true }

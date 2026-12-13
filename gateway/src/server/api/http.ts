@@ -4,6 +4,7 @@
 // `handlers.ts` can both import it without a cycle.
 import { z } from "zod";
 import type { Client } from "@libsql/client";
+import type { CommandEnqueueReceipt } from "@server/command/ingress";
 
 import type { ReadDb } from "@drizzle/client";
 import type { HumanReadDeliveryMarker } from "@server/delivery/humanRead";
@@ -12,10 +13,12 @@ import type { SourceRow, SourceSecretRow } from "@server/read/queries";
 import type { PeerBusBridge } from "@server/peer/busBridge";
 import type { PeerLinkManager } from "@server/peer/manager";
 import type { PeerRelay } from "@server/peer/relay";
+import type { TunnelRelay } from "@server/remote/tunnelRelay";
 import type { HookDecisionsClient } from "@server/hookDecisionsClient.mjs";
 import type { ResolvedDaemonReplyTarget } from "@server/daemon/ipc";
 import type { McpHubClient } from "@server/mcp/hubClient";
 import type { McpAclStore, McpRoleResolver } from "@server/mcp/acl";
+import type { GatewayNowStore } from "@server/now/nowStore.mjs";
 
 /** Credential facet that produced the gateway caller Principal. */
 export type CredentialFacet =
@@ -23,10 +26,41 @@ export type CredentialFacet =
   | "machine"
   | "remote-mcp"
   | "source"
-  | "local";
+  | "local"
+  | "device";
 
 /** Capability scope carried by a Principal; policy may also layer owner predicates over it. */
 export type PrincipalScope = string;
+
+import type { DeviceResourceSelection } from "@server/devices/crypto";
+
+/** Narrow capability scope granted to a paired owner device (never admin:* or approve). */
+export type DevicePrincipalScope = "read" | "message" | "operate";
+
+/** Verified remote owner-device identity attached to GatewayCallerIdentity. */
+export interface DevicePrincipal {
+  deviceId: string;
+  sessionId: string;
+  keyEpoch: number;
+  policyRevision: number;
+  grantRevision: number;
+  scopes: ReadonlySet<DevicePrincipalScope>;
+  resources: DeviceResourceSelection;
+  operateExpiresAt: number | null;
+  expiresAt?: number;
+  idleTimeoutMs?: number;
+}
+
+/** Verified owner passkey session attached to GatewayCallerIdentity (role='owner'). */
+export interface OwnerSessionPrincipal {
+  deviceId: string;
+  sessionId: string;
+  keyEpoch: number;
+  policyRevision: number;
+  expiresAt: number;
+  idleTimeoutMs: number;
+  ownerName?: string | null;
+}
 
 /** Gateway caller Principal with durable fields needed for command-ingress writes. */
 export interface GatewayCallerIdentity {
@@ -36,12 +70,16 @@ export interface GatewayCallerIdentity {
   kind?: Kind;
   locality?: Locality;
   access?: string;
+  /** Verified peer link mode (`"owner" | "talk"`) when `access === "peer"`. */
+  peerLinkMode?: "owner" | "talk";
   principalId?: string;
   tier?: Tier;
   scopes?: PrincipalScope[];
   credentialFacet?: CredentialFacet;
   /** Whether a human session cookie was created on a direct loopback socket without proxy headers. */
   sessionLocality?: "local" | "remote";
+  devicePrincipal?: DevicePrincipal;
+  ownerSession?: OwnerSessionPrincipal;
   sessionId?: string;
   agentId?: string;
   runtimeId?: string;
@@ -84,6 +122,13 @@ export interface CommandIntentSender {
     caller?: GatewayCallerIdentity,
     opts?: { idempotencyKey?: string },
   ): Promise<T>;
+  /** Durable acceptance without waiting for the daemon to finish the command. */
+  enqueue?(
+    kind: string,
+    req: unknown,
+    caller?: GatewayCallerIdentity,
+    opts?: { idempotencyKey?: string },
+  ): Promise<CommandEnqueueReceipt>;
 }
 
 /** Daemon-owned notification-source identity view used by the Gateway edge. */
@@ -165,11 +210,13 @@ export interface ApiDeps {
   sendNowAvailable?: () => Promise<boolean>;
   /** Best-effort daemon query returning live subagents keyed by runtimeId. */
   fetchRuntimeSubagents?: () => Promise<Record<string, RuntimeSubagentSummary[]>>;
-  /** Typed daemon query seam for settings and authenticated canonical metadata backfill. */
+  /** Typed daemon query seam for settings and authenticated canonical metadata backfill.
+   * T-1234 (2c): the caller is required. The daemon always learns which principal asked. */
   daemonQuery?: <T = unknown>(
     method: string,
-    params?: unknown,
-    caller?: GatewayCallerIdentity,
+    params: unknown,
+    /** Required: pass the request's caller even when the type allows undefined (refused with 401). */
+    caller: GatewayCallerIdentity | undefined,
   ) => Promise<T>;
   /** Shared secret used only at the public notification HMAC edge. Empty/unset disables ingress. */
   notifyHmacSecret?: string;
@@ -179,6 +226,8 @@ export interface ApiDeps {
   messagePost?: MessagePostSender;
   /** Optional generic command sender for migrated writes. */
   commands?: CommandIntentSender;
+  /** The writable Gateway store that holds the one `credentials` table (script credentials). */
+  credentialDb?: () => Promise<Pick<Client, "execute">>;
   /** Typed daemon identity seam for source metadata and HMAC credentials. */
   sourceRegistry?: SourceRegistryReader;
   /** Read-only diagnostics for the Gateway-owned message-hook service. */
@@ -246,6 +295,8 @@ export interface ApiDeps {
   peerBus?: () => PeerBusBridge | undefined;
   /** Live process-local byte-splice peer relay (opt-in via NEXUS_PEER_RELAY=1). */
   peerRelay?: () => PeerRelay | undefined;
+  /** Live process-local remote reverse-tunnel relay. */
+  tunnelRelay?: () => TunnelRelay | undefined;
   /** Authoritative daemon reply-context resolver for implicit `{ verb: "reply" }` sends. */
   resolveReplyTarget?: (
     caller: GatewayCallerIdentity,
@@ -275,6 +326,8 @@ export interface ApiDeps {
   mcpAcl?: McpAclStore;
   /** Current role of a local agent caller, for `role:` ACL entries; absent = no roles. */
   mcpRoles?: McpRoleResolver;
+  /** Gateway-primary RAM NowStore for live Class A reads & cold-boot hydration gate. */
+  nowStore?: GatewayNowStore;
 }
 
 /** What every handler receives: the request, the deps, and matched path params. */

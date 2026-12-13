@@ -13,6 +13,7 @@
 // insert, Escape closes. Every `@name` of a known member in the sent text is passed to
 // `onSend` as `mention`, so the Gateway receives real mentions instead of `[]`.
 import { useRef, useState } from "react";
+import { ArrowUp } from "lucide-react";
 
 import { cn } from "@shared/ui";
 
@@ -37,6 +38,11 @@ export interface ComposerProps {
   disabledReason?: string;
   /** Members offered for `@` autocomplete and recognised as mentions on send. */
   mentionCandidates?: MentionCandidate[];
+  /**
+   * Phone layout: one row (field + round send button) in normal flow above the home-indicator
+   * inset. Return inserts a new line; the button sends.
+   */
+  phone?: boolean;
 }
 
 const MAX_SUGGESTIONS = 8;
@@ -63,16 +69,53 @@ export function extractMentions(text: string, candidates: MentionCandidate[]): s
   return found;
 }
 
+const BLOCK_TAGS = new Set(["DIV", "P", "LI"]);
+
+/**
+ * The editor's text with its line breaks. A contenteditable records Return as `<div>`/`<br>`
+ * (or a literal "\n" after a mention edit), which `textContent` drops; this keeps each as "\n",
+ * on the phone and on desktop alike.
+ */
+export function editorText(root: Node): string {
+  let out = "";
+  // Set after a block ends: the next inline content starts on its own line.
+  let afterBlock = false;
+  const breakLine = () => {
+    if (out.length > 0 && !out.endsWith("\n")) out += "\n";
+  };
+  const walk = (node: Node) => {
+    for (const child of Array.from(node.childNodes)) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        const text = child.textContent ?? "";
+        if (text && afterBlock) breakLine();
+        if (text) afterBlock = false;
+        out += text;
+      } else if (child.nodeName === "BR") {
+        out += "\n";
+        afterBlock = false;
+      } else if (BLOCK_TAGS.has(child.nodeName)) {
+        breakLine();
+        walk(child);
+        afterBlock = true;
+      } else {
+        walk(child);
+      }
+    }
+  };
+  walk(root);
+  return out;
+}
+
 /** Text from the editor start to the caret (whole text when the caret is elsewhere). */
 function textBeforeCaret(el: HTMLElement): string {
   const selection = typeof window !== "undefined" ? window.getSelection() : null;
-  if (!selection || selection.rangeCount === 0) return el.textContent ?? "";
+  if (!selection || selection.rangeCount === 0) return editorText(el);
   const range = selection.getRangeAt(0);
-  if (!el.contains(range.endContainer)) return el.textContent ?? "";
+  if (!el.contains(range.endContainer)) return editorText(el);
   const before = document.createRange();
   before.selectNodeContents(el);
   before.setEnd(range.endContainer, range.endOffset);
-  return before.toString();
+  return editorText(before.cloneContents());
 }
 
 function placeCaretAt(el: HTMLElement, offset: number) {
@@ -98,6 +141,7 @@ export function Composer({
   status,
   disabledReason,
   mentionCandidates = [],
+  phone = false,
 }: ComposerProps) {
   const editorRef = useRef<HTMLDivElement>(null);
   // Synchronous in-flight guard. `sending` (state) can't gate double-submits: two
@@ -128,7 +172,7 @@ export function Composer({
   function insertMention(candidate: MentionCandidate) {
     const el = editorRef.current;
     if (!el) return;
-    const full = el.textContent ?? "";
+    const full = editorText(el);
     const before = textBeforeCaret(el);
     const after = full.slice(before.length);
     const replaced = before.replace(
@@ -145,7 +189,7 @@ export function Composer({
     if (!onSend || disabledReason || inFlightRef.current) return;
     const el = editorRef.current;
     // Inserted mention gaps are non-breaking spaces; send plain spaces.
-    const text = (el?.textContent ?? "").replace(/\u00a0/g, " ").trim();
+    const text = (el ? editorText(el) : "").replace(/\u00a0/g, " ").trim();
     if (!text) return;
     inFlightRef.current = true;
     setMentionQuery(null);
@@ -179,7 +223,12 @@ export function Composer({
   return (
     <form
       aria-label={label}
-      className="relative mx-auto mb-[18px] mt-1 w-full max-w-chat px-6"
+      className={cn(
+        "relative mx-auto w-full max-w-chat",
+        phone
+          ? "border-t border-border-subtle px-3 pt-2 pb-[max(10px,env(safe-area-inset-bottom))]"
+          : "mb-[18px] mt-1 px-6",
+      )}
       onSubmit={(e) => {
         e.preventDefault();
         void submit();
@@ -227,6 +276,7 @@ export function Composer({
           ))}
         </ul>
       )}
+      <div className={phone ? "flex items-end gap-2" : undefined}>
       <div
         ref={editorRef}
         // Disabled (e.g. remote agent unreachable): not editable, but the draft is kept.
@@ -266,20 +316,39 @@ export function Composer({
               return;
             }
           }
-          // Enter sends; Shift+Enter inserts a newline (only when live).
-          if (onSend && !disabledReason && e.key === "Enter" && !e.shiftKey) {
+          // Enter sends; Shift+Enter inserts a newline (only when live). On the phone Return
+          // inserts a new line and the button sends.
+          if (!phone && onSend && !disabledReason && e.key === "Enter" && !e.shiftKey) {
             e.preventDefault();
             void submit();
           }
         }}
         className={cn(
           "min-h-[44px] rounded-bubble border border-border-strong bg-surface-inset px-3.5 py-[11px]",
-          "text-[15px] text-text-read outline-none",
+          "whitespace-pre-wrap text-[15px] text-text-read outline-none",
+          phone && "max-h-[40vh] min-w-0 flex-1 overflow-y-auto rounded-[22px] text-[16px]",
           "focus:border-[color:var(--lens-focus-halo)]",
           "empty:before:text-text-faint empty:before:content-[attr(data-placeholder)]",
           disabledReason && "cursor-not-allowed opacity-60",
         )}
       />
+      {phone && (
+        <button
+          type="submit"
+          aria-label="Send"
+          disabled={!onSend || sending || !!disabledReason}
+          title={disabledReason}
+          className={cn(
+            "grid h-11 w-11 shrink-0 place-items-center rounded-full border border-white/[0.08] bg-bg-tertiary",
+            "text-text-normal outline-none transition-colors hover:bg-bg-hover focus-visible:ring-2 focus-visible:ring-white/20",
+            "disabled:cursor-not-allowed disabled:opacity-50",
+          )}
+        >
+          <ArrowUp aria-hidden="true" size={20} strokeWidth={2} />
+        </button>
+      )}
+      </div>
+      {!phone && (
       <div className="mt-2 flex justify-end">
         <button
           type="submit"
@@ -296,6 +365,7 @@ export function Composer({
           {sending ? "Sending…" : "Send"}
         </button>
       </div>
+      )}
     </form>
   );
 }

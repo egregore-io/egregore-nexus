@@ -1,6 +1,13 @@
+import type { HookMessage } from "@shared/types";
 import type { HookDiagnosticsReader } from "../api/http";
 import type { SafeStatusErrorClass } from "../store/storageErrors";
 import type { BlockingGateStatus } from "./blockingOutboundGate";
+import type { BeforeSendOutcome } from "./eventAdapter";
+
+export type BeforeSendEvaluator = (
+  message: HookMessage,
+  evaluationId: string,
+) => Promise<BeforeSendOutcome>;
 
 export interface GatewayHookServiceStatus {
   status: "ok" | "degraded";
@@ -15,6 +22,17 @@ export interface GatewayHookServiceStatus {
 let activeDiagnostics: HookDiagnosticsReader | undefined;
 let activeStatusReader: (() => GatewayHookServiceStatus) | undefined;
 let activeBlockingGateStatusReader: (() => BlockingGateStatus) | undefined;
+let activeBeforeSendEvaluator: BeforeSendEvaluator | undefined;
+
+export function setGatewayBeforeSendEvaluator(
+  evaluator: BeforeSendEvaluator | undefined,
+): void {
+  activeBeforeSendEvaluator = evaluator;
+}
+
+export function gatewayBeforeSendEvaluator(): BeforeSendEvaluator | undefined {
+  return activeBeforeSendEvaluator;
+}
 
 export function setGatewayHookDiagnostics(
   diagnostics: HookDiagnosticsReader | undefined,

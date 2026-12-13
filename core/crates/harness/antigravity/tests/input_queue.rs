@@ -1,5 +1,6 @@
 use nexus_harness_antigravity::native::input_queue::{
-    native_queue_entries, queue_entry_shows, queued_entries_showing, send_now_available,
+    native_queue_entries, native_queue_screen_state, queue_entry_shows, queued_entries_showing,
+    send_now_available,
 };
 
 const BORDER: &str = "────────────────────────────────────────";
@@ -71,4 +72,25 @@ fn soft_wrapped_entry_is_joined() {
         queued_entries_showing(&s, "a long queued message that wraps onto the next row"),
         1
     );
+}
+
+#[test]
+fn detects_sending_to_agent_footer_without_corrupting_last_entry_preview() {
+    let s = screen(&[
+        "○ Running (sleep 18)",
+        "▸ TRAY_ITEM_1: reply ACK_1",
+        "▸ TRAY_ITEM_2: reply ACK_2",
+        "▸ TRAY_ITEM_3: reply ACK_3",
+        "  ⎿  Sending to agent...",
+        BORDER,
+        "> ",
+        BORDER,
+    ]);
+    let state = native_queue_screen_state(&s);
+    assert!(state.sending);
+    assert_eq!(state.entries.len(), 3);
+    assert_eq!(state.entries[0].preview, "TRAY_ITEM_1: reply ACK_1");
+    assert_eq!(state.entries[1].preview, "TRAY_ITEM_2: reply ACK_2");
+    assert_eq!(state.entries[2].preview, "TRAY_ITEM_3: reply ACK_3");
+    assert!(!send_now_available(&s));
 }

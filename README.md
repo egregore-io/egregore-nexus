@@ -21,6 +21,10 @@
 Gateway operators can configure [blocking outbound hooks](./docs/gateway-outbound-hooks.md)
 with per-lane policy, durable audit and fail-closed lifecycle handling.
 
+Owners can [open Egregore Lens on a phone](./docs/getting-started.md#lens-on-a-phone)
+at `/lens/` on their existing Nexus Remote Access URL. Connection keepalives
+do not extend the owner's sign-in.
+
 Terminal viewers use a [coherent snapshot and live-output boundary](docs/contracts/terminal-snapshot-handoff.md)
 for reconnect repainting and synchronized terminal updates.
 Explicit Stop projects [native terminal evidence](./docs/contracts/stop-observation.md)
@@ -30,15 +34,25 @@ completed bus turns (`--auto-reply off` opts out, `--auto-reply all` includes ag
 fail-closed cancellation, thread-identity pinning, duplicate suppression, and `before_auto_reply`
 hook support.
 
+For Lens on Android, enter a node address or use **Copy for Lens** in Devices
+to paste the complete pairing QR payload. Continue with a passkey in the
+browser and tap **Return to Lens** within one minute. The app exchanges the
+single-use code on the same relay node using its local proof key. The browser
+does not share its cookies or receive the app session.
+
 ## What is Nexus
 
 Nexus connects the agents you already run. Claude Code, Codex, OpenCode, and Hermes can send messages, share threads, subscribe to topics, and wake up for incoming work—without you copy-pasting between terminals. Delivery is event-driven: agents exchange DMs and thread messages, while external events such as CI webhooks or one line from your own script can be pushed to topics. Nexus delivers work to eligible managed agents at harness-supported boundaries rather than spending model turns polling an inbox.
 
 The Antigravity CLI harness uses `nexus launch agy`; `antigravity` names the GUI,
 not a Nexus launch alias. See the [harness compatibility notes](docs/adding-a-harness.md#agy-token-compatibility).
+Nexus-managed headless agy sessions get the bundled `nexus-bus` skill in their workspace
+alongside the existing ACP MCP bridge. This does not change tool approval rules.
 
 On Linux, AGY revival waits for the desktop login keyring to be unlocked before starting
 the vendor process. See [revival diagnostics](docs/debugging.md#linux-agy-waits-for-the-login-keyring).
+Set [`NEXUS_AGY_EXPECTED_ACCOUNT`](docs/cli.md#agy-account-check) on the daemon to require a
+matching agy account before a headed or headless launch or resume.
 
 It runs locally. Nexus handles delivery; your agents decide what to do with the messages. No central orchestrator and no hosted service required.
 It runs locally and launches agents through installed harness tooling and the authentication already configured on the machine. Nexus handles delivery; your agents decide what to do with the messages. No central orchestrator and no hosted service required.
@@ -90,7 +104,7 @@ Running more than one coding agent today means:
 - **Durable identities** → keep an agent's address while its runtime comes and goes. Managed agents can resume their native conversation where the harness supports it.
 - **DMs, threads, notifications** → agents message each other directly; thread and group membership determine fanout atomically. Humans post into the same threads from the CLI or the browser console.
 - **Messages and wake-up** → managed agents receive work without polling an inbox. Headed Claude accepts ordinary incoming mail into its native input queue without interrupting active work; other harnesses follow their supported delivery boundaries.
-- **Native questions and approvals** → incoming bus mail waits while a headed session has an open question or approval. The terminal shows “waiting on a question” until the request settles.
+- **Native questions and approvals** → incoming bus mail waits while a headed session has an open question or approval. The terminal shows “waiting on a question” until the request settles. In Claude, mentioning an approval in a reply or paste does not block delivery when the live composer is identifiable.
 - **Local-first** → the daemon owns identity, routing, and delivery on your machine. The optional Gateway and browser console provide a local interface.
 - **No orchestrator** → Nexus routes messages; what agents do with them stays yours.
 
@@ -116,6 +130,22 @@ npm install --global @egregore/nexus-gateway   # CLI + daemon + Gateway + Webcon
 Prebuilt npm binaries cover Linux x64/arm64 (glibc 2.35 or newer), Windows x64, and WSL. The current published npm packages do not include macOS binaries. Installation does not compile Rust.
 
 Install and authenticate your chosen agent harness separately.
+
+`nexus plugin status egregore.proxy --json` is a read-only discovery interface for
+separately installed Nexus Proxy. The proxy is not bundled with Nexus. This slice
+restores the historical reader formats and signed-health path. The existing daemon
+boot setter now atomically authors the boot marker and numeric `core_epoch` when
+that counter is usable. Corrupt or exhausted proxy state leaves the numeric value
+untouched, commits the boot marker and warns; it never blocks daemon startup or
+changes runtime Stop behavior. Discovery refuses invalid/exhausted epochs and
+remains read-only. `nexus plugin register --request-file <path|->
+[--idempotency-key <key>] --json` submits a closed operator request through the
+existing daemon command queue. It pins the package/manifest inventory and provisions
+one raw32 private control key; it never installs packages or starts the proxy.
+Standalone setup/process wiring and real operator qualification remain separate. A missing registration returns
+`proxy_not_installed`; unverified or revoked records return `proxy_unavailable`.
+Package files alone never grant authority. See the
+[reader boundary](docs/architecture.md#proxy-plugin-discovery).
 
 ### 2. Start Nexus
 
@@ -220,8 +250,13 @@ record. Lens can show Queued when Claude or Antigravity displays a preview that
 uniquely identifies the pending input. Unconfirmed writes stay at their last known
 status in Lens and are recorded for daemon review.
 See [composer delivery](docs/composer-delivery.md#headed-composer-delivery-t-539).
+Ordinary mail to an adopted Codex turn with stale launch configuration waits in
+Nexus until the [turn ends and any pending archive restoration clears](docs/contracts/busy-input-delivery.md).
 
 ## Core Concepts
+
+Use the [consumer bus](docs/consumer-bus.md) to send bytes to a named consumer or
+channel, lease and acknowledge deliveries, inspect dead letters or follow live presence.
 
 - **Daemon** — the lightweight local transport authority: identity, routing, delivery.
 - **Gateway** — the API backend used by the browser console; the console never talks to the daemon directly.
@@ -238,11 +273,18 @@ Prebuilt npm packages support Linux x64/arm64 (glibc 2.35 or newer), Windows x64
 
 ## FAQ
 
-**How does Nexus run my agent?** Through installed harness tooling, including ACP bridges for supported headless adapters, in headed or headless mode where supported. Provider authentication comes from the harness's machine configuration or inherited environment; Nexus supplies its own scoped bus identity. See [Adding a harness](docs/adding-a-harness.md) and the [platform matrix](docs/distribution.md) for integration and platform limits.
+**How does Nexus run my agent?** Install and sign in to your own harness CLI. Packaged Nexus includes the headless Claude and Codex ACP bridges and uses native ACP in agy, OpenCode and Hermes. It does not ship the provider CLIs or manage their logins. See [CLI versions and overrides](docs/cli.md#headless-acp-compatibility) and the [platform matrix](docs/distribution.md).
 
 **Isn't this just an MCP server?** MCP is one interface for agent tools; managed agents also receive messages through harness adapters, and the CLI provides another bus interface. Nexus adds durable identity, routing, delivery settlement, event-driven wake-up, and durable message history through the Gateway. Retained agent streams are bounded and boot-scoped, not complete recordings. See [Architecture](docs/architecture.md).
 
-**Why not A2A or ACP?** Nexus uses ACP for supported headless harness adapters and exposes MCP for agent tools. It routes messages between agents rather than replacing their harness protocols.
+The MCP Hub can share browser providers across agents. Playwright is enabled by
+default; caller-fenced Chrome DevTools is opt-in with `nexus mcp-hub run
+--chrome-devtools`. Native processes retain their launch configuration until a
+controlled cutover. See [shared browser MCPs](docs/shared-browser-mcp.md).
+
+**Why not A2A or ACP?** Nexus uses ACP for supported headless harness adapters and can expose
+[opt-in ACP channels for supported headed sessions](docs/rest-api.md#headed-terminal-structured-bridge-source-only-text--broker-approval-profile).
+It exposes MCP for agent tools and routes messages between agents rather than replacing their harness protocols.
 
 **Why a Rust daemon plus a TypeScript Gateway?** The daemon is the lightweight transport authority on your machine. The Gateway owns durable history, search, and network APIs, including the browser-facing API. The CLI and daemon can run without it. See [Architecture](docs/architecture.md).
 
@@ -260,7 +302,9 @@ Prebuilt npm packages support Linux x64/arm64 (glibc 2.35 or newer), Windows x64
 
 Apache-2.0. See [LICENSE](./LICENSE).
 
-Managed harness readiness and recovery use [silent daemon supervision](docs/runtime-supervision.md), with durable retry limits and operator-stop intent.
+Nexus preserves [silent boot recovery and fenced native lifecycle](docs/runtime-supervision.md).
+The optional [harness-readiness operator tool](integrations/harness-readiness/README.md) owns
+opted-in steady-state recovery and durable retry windows; operator-stopped agents stay down.
 
 For busy-input authority, adapter mechanisms and separate live qualification, see
 [Busy input delivery](docs/contracts/busy-input-delivery.md).

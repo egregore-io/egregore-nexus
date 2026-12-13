@@ -7,12 +7,12 @@ import unittest
 
 class PackageBoundary(unittest.TestCase):
     def test_generic_package_is_importable(self):
-        self.assertIsNotNone(importlib.util.find_spec("egregore_nexus"))
+        self.assertIsNotNone(importlib.util.find_spec("egregore.nexus"))
 
     def test_package_metadata_and_imports_remain_portable(self):
         root = Path(__file__).parents[1]
         metadata = tomllib.loads((root / "pyproject.toml").read_text())
-        self.assertEqual(metadata["project"]["name"], "egregore-nexus-sdk")
+        self.assertEqual(metadata["project"]["name"], "egregore-nexus")
         self.assertEqual(metadata["project"]["requires-python"], ">=3.11")
         self.assertEqual(metadata["project"]["dependencies"], ["httpx>=0.28.1,<0.29"])
         self.assertEqual(metadata["project"]["optional-dependencies"]["acp"], ["websockets==17.2"])
@@ -20,7 +20,7 @@ class PackageBoundary(unittest.TestCase):
         self.assertEqual(metadata["project"]["license-files"], ["LICENSE"])
         self.assertIn("Apache License", (root / "LICENSE").read_text())
         forbidden = {"sqlite3", "pact", "lens", "subprocess", "nexus_bus"}
-        for source in (root / "src" / "egregore_nexus").glob("*.py"):
+        for source in (root / "src" / "egregore" / "nexus").glob("*.py"):
             tree = ast.parse(source.read_text())
             imports = set()
             for node in ast.walk(tree):

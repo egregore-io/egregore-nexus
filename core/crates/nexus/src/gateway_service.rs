@@ -150,6 +150,60 @@ fn replace_definition(path: &Path, contents: &[u8]) -> Result<(), String> {
     result
 }
 
+const LAUNCHD_UNLOAD_POLL_ATTEMPTS: usize = 100;
+const LAUNCHD_UNLOAD_POLL_DELAY: Duration = Duration::from_millis(50);
+const LAUNCHD_BOOTSTRAP_MAX_ATTEMPTS: usize = 8;
+const LAUNCHD_BOOTSTRAP_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+fn is_transient_launchd_bootstrap_exit(code: Option<i32>) -> bool {
+    // macOS launchd returns 5 (EIO: "Bootstrap failed: 5: Input/output error") or 113
+    // (ENOSERVICE) transiently while an earlier `bootout` teardown is still settling.
+    matches!(code, Some(5 | 113))
+}
+
+fn launchd_bootstrap_with_retry(
+    domain: &str,
+    definition: &str,
+    run: &mut impl FnMut(&[&str]) -> Result<(), (Option<i32>, String)>,
+    sleep: &mut impl FnMut(Duration),
+) -> Result<(), String> {
+    let mut attempt = 0;
+    loop {
+        match run(&["bootstrap", domain, definition]) {
+            Ok(()) => return Ok(()),
+            Err((code, error))
+                if is_transient_launchd_bootstrap_exit(code)
+                    && attempt + 1 < LAUNCHD_BOOTSTRAP_MAX_ATTEMPTS =>
+            {
+                attempt += 1;
+                sleep(LAUNCHD_BOOTSTRAP_RETRY_DELAY);
+            }
+            Err((_, error)) => return Err(error),
+        }
+    }
+}
+
+fn wait_for_launchd_unload(
+    target: &str,
+    run: &mut impl FnMut(&[&str]) -> Result<(), (Option<i32>, String)>,
+    sleep: &mut impl FnMut(Duration),
+) -> Result<(), String> {
+    for attempt in 0..LAUNCHD_UNLOAD_POLL_ATTEMPTS {
+        match run(&["print", target]) {
+            Err((Some(113), _)) => return Ok(()),
+            Ok(()) => {
+                if attempt + 1 < LAUNCHD_UNLOAD_POLL_ATTEMPTS {
+                    sleep(LAUNCHD_UNLOAD_POLL_DELAY);
+                }
+            }
+            Err((_, error)) => return Err(error),
+        }
+    }
+    Err(format!(
+        "timed out waiting for launchd service {target} to unload after bootout"
+    ))
+}
+
 #[doc(hidden)]
 pub fn launchd_start_with(
     domain: &str,
@@ -158,15 +212,44 @@ pub fn launchd_start_with(
     restart: bool,
     mut run: impl FnMut(&[&str]) -> Result<(), (Option<i32>, String)>,
 ) -> Result<(), String> {
+    launchd_start_with_sleep(
+        domain,
+        label,
+        definition,
+        restart,
+        &mut run,
+        &mut std::thread::sleep,
+    )
+}
+
+#[doc(hidden)]
+pub fn launchd_start_with_sleep(
+    domain: &str,
+    label: &str,
+    definition: &str,
+    restart: bool,
+    run: &mut impl FnMut(&[&str]) -> Result<(), (Option<i32>, String)>,
+    sleep: &mut impl FnMut(Duration),
+) -> Result<(), String> {
     let target = format!("{domain}/{label}");
     match run(&["print", &target]) {
-        Ok(()) if restart => run(&["kickstart", "-k", &target]),
-        Ok(()) => run(&["kickstart", &target]),
+        Ok(()) => {
+            let kickstart = if restart {
+                run(&["kickstart", "-k", &target])
+            } else {
+                run(&["kickstart", &target])
+            };
+            match kickstart {
+                Ok(()) => Ok(()),
+                // Service finished unloading between `print` and `kickstart`: bootstrap cleanly.
+                Err((Some(113), _)) => launchd_bootstrap_with_retry(domain, definition, run, sleep),
+                Err((_, error)) => Err(error),
+            }
+        }
         // launchctl's ENOSERVICE, not a generic failed query or missing GUI domain.
-        Err((Some(113), _)) => run(&["bootstrap", domain, definition]),
-        Err((_, error)) => return Err(error),
+        Err((Some(113), _)) => launchd_bootstrap_with_retry(domain, definition, run, sleep),
+        Err((_, error)) => Err(error),
     }
-    .map_err(|(_, error)| error)
 }
 
 #[doc(hidden)]
@@ -174,9 +257,25 @@ pub fn launchd_stop_with(
     target: &str,
     mut run: impl FnMut(&[&str]) -> Result<(), (Option<i32>, String)>,
 ) -> Result<(), String> {
+    launchd_stop_with_sleep(target, &mut run, &mut std::thread::sleep).map(|_| ())
+}
+
+fn launchd_stop_with_sleep(
+    target: &str,
+    run: &mut impl FnMut(&[&str]) -> Result<(), (Option<i32>, String)>,
+    sleep: &mut impl FnMut(Duration),
+) -> Result<bool, String> {
     match run(&["print", target]) {
-        Ok(()) => run(&["bootout", target]).map_err(|(_, error)| error),
-        Err((Some(113), _)) => Ok(()),
+        Ok(()) => match run(&["bootout", target]) {
+            Ok(()) => {
+                wait_for_launchd_unload(target, run, sleep)?;
+                Ok(true)
+            }
+            // Service finished unloading between `print` and `bootout`.
+            Err((Some(113), _)) => Ok(true),
+            Err((_, error)) => Err(error),
+        },
+        Err((Some(113), _)) => Ok(false),
         Err((_, error)) => Err(error),
     }
 }
@@ -189,8 +288,31 @@ pub fn launchd_restart_with(
     definition: &str,
     mut run: impl FnMut(&[&str]) -> Result<(), (Option<i32>, String)>,
 ) -> Result<(), String> {
-    launchd_stop_with(&format!("{domain}/{label}"), &mut run)?;
-    launchd_start_with(domain, label, definition, false, run)
+    launchd_restart_with_sleep(
+        domain,
+        label,
+        definition,
+        &mut run,
+        &mut std::thread::sleep,
+    )
+}
+
+#[doc(hidden)]
+pub fn launchd_restart_with_sleep(
+    domain: &str,
+    label: &str,
+    definition: &str,
+    run: &mut impl FnMut(&[&str]) -> Result<(), (Option<i32>, String)>,
+    sleep: &mut impl FnMut(Duration),
+) -> Result<(), String> {
+    let target = format!("{domain}/{label}");
+    if launchd_stop_with_sleep(&target, run, sleep)? {
+        // `launchd_stop_with_sleep` already confirmed ENOSERVICE (113) after `bootout`:
+        // bootstrap directly with transient teardown-settling retry.
+        launchd_bootstrap_with_retry(domain, definition, run, sleep)
+    } else {
+        launchd_start_with_sleep(domain, label, definition, false, run, sleep)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -349,6 +471,7 @@ pub fn uninstall_gateway_service_with<B: GatewayServiceBackend>(
 pub async fn install_gateway_service() -> Result<GatewayServiceReport, GatewayLifecycleError> {
     lifecycle::ensure_operator_supervision()?;
     let mut backend = SystemGatewayServiceBackend::new();
+    lifecycle::ensure_default_nexus_home_for_service(&backend.paths.home, "install")?;
     let mut report = install_gateway_service_with(&mut backend)
         .await
         .map_err(GatewayLifecycleError::lifecycle)?;
@@ -358,11 +481,12 @@ pub async fn install_gateway_service() -> Result<GatewayServiceReport, GatewayLi
 
 pub fn uninstall_gateway_service() -> Result<GatewayServiceReport, GatewayLifecycleError> {
     lifecycle::ensure_operator_supervision()?;
+    let mut backend = SystemGatewayServiceBackend::new();
+    lifecycle::ensure_default_nexus_home_for_service(&backend.paths.home, "uninstall")?;
     // Remove the dependent supervisor first (especially launchd's KeepAlive job).
     if crate::webconsole_service::installed() {
         crate::webconsole_service::uninstall().map_err(GatewayLifecycleError::lifecycle)?;
     }
-    let mut backend = SystemGatewayServiceBackend::new();
     let mut report =
         uninstall_gateway_service_with(&mut backend).map_err(GatewayLifecycleError::lifecycle)?;
     report.definition = Some(backend.definition_path());
@@ -397,6 +521,10 @@ pub(crate) fn gateway_service_installed() -> bool {
 pub(crate) async fn start_registered_gateway(restart: bool) -> Result<(), GatewayLifecycleError> {
     lifecycle::ensure_operator_supervision()?;
     let mut backend = SystemGatewayServiceBackend::new();
+    lifecycle::ensure_default_nexus_home_for_service(
+        &backend.paths.home,
+        if restart { "restart" } else { "start" },
+    )?;
     if !backend.installed() {
         return Err(GatewayLifecycleError::lifecycle(
             "Gateway service is not installed",
@@ -429,7 +557,9 @@ pub(crate) async fn start_registered_gateway(restart: bool) -> Result<(), Gatewa
 
 pub(crate) fn stop_registered_gateway() -> Result<(), GatewayLifecycleError> {
     lifecycle::ensure_operator_supervision()?;
-    SystemGatewayServiceBackend::new()
+    let backend = SystemGatewayServiceBackend::new();
+    lifecycle::ensure_default_nexus_home_for_service(&backend.paths.home, "stop")?;
+    backend
         .stop_checked()
         .map_err(GatewayLifecycleError::lifecycle)
 }
@@ -488,6 +618,8 @@ impl SystemGatewayServiceBackend {
 
     // Explicit lifecycle commands must not use install/uninstall's best-effort cleanup.
     fn stop_checked(&self) -> Result<(), String> {
+        lifecycle::ensure_default_nexus_home_for_service(&self.paths.home, "stop")
+            .map_err(|error| error.to_string())?;
         #[cfg(target_os = "linux")]
         return self.command_checked(
             "systemctl",
@@ -549,6 +681,8 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
     }
 
     fn write_definition(&mut self, spec: &GatewayServiceSpec) -> Result<(), String> {
+        lifecycle::ensure_default_nexus_home_for_service(&self.paths.home, "write")
+            .map_err(|error| error.to_string())?;
         let path = self.definition_path();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -579,6 +713,8 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
     }
 
     fn reload(&mut self) -> Result<(), String> {
+        lifecycle::ensure_default_nexus_home_for_service(&self.paths.home, "reload")
+            .map_err(|error| error.to_string())?;
         #[cfg(target_os = "linux")]
         return self.command_checked("systemctl", &["--user".into(), "daemon-reload".into()]);
         #[cfg(not(target_os = "linux"))]
@@ -586,6 +722,8 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
     }
 
     fn enable(&mut self) -> Result<(), String> {
+        lifecycle::ensure_default_nexus_home_for_service(&self.paths.home, "enable")
+            .map_err(|error| error.to_string())?;
         #[cfg(target_os = "linux")]
         {
             self.reload()?;
@@ -605,6 +743,8 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
     }
 
     fn start(&mut self) -> Result<(), String> {
+        lifecycle::ensure_default_nexus_home_for_service(&self.paths.home, "start")
+            .map_err(|error| error.to_string())?;
         #[cfg(target_os = "linux")]
         return self.command_checked(
             "systemctl",
@@ -628,6 +768,8 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
     }
 
     fn restart(&mut self) -> Result<(), String> {
+        lifecycle::ensure_default_nexus_home_for_service(&self.paths.home, "restart")
+            .map_err(|error| error.to_string())?;
         #[cfg(target_os = "linux")]
         {
             // Also cover a definition-only rewrite performed by an earlier coordinator call.
@@ -673,6 +815,8 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
     }
 
     fn disable(&mut self) -> Result<(), String> {
+        lifecycle::ensure_default_nexus_home_for_service(&self.paths.home, "disable")
+            .map_err(|error| error.to_string())?;
         #[cfg(target_os = "linux")]
         return ignore_absent(self.command_checked(
             "systemctl",
@@ -693,6 +837,8 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
     }
 
     fn remove_definition(&mut self) -> Result<(), String> {
+        lifecycle::ensure_default_nexus_home_for_service(&self.paths.home, "uninstall")
+            .map_err(|error| error.to_string())?;
         match fs::remove_file(self.definition_path()) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -704,6 +850,9 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
     }
 
     fn installed(&self) -> bool {
+        if !lifecycle::is_default_nexus_home(&self.paths.home) {
+            return false;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         return match fs::symlink_metadata(self.definition_path()) {
             Ok(_) => true,

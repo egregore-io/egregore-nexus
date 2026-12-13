@@ -548,7 +548,7 @@ async fn register_harness_resume_is_global_and_rejects_a_mismatched_client_key_b
         "rejected global resume must not create a row"
     );
     assert_eq!(rows[0].session_id, registered.session_id);
-    assert_eq!(rows[0].client_key.as_deref(), Some("ck_global_harness"));
+    assert_eq!(rows[0].client_key, Some(nexus_store::client_key::hash("ck_global_harness")));
 }
 
 #[tokio::test]
@@ -676,8 +676,8 @@ async fn offline_name_rejects_different_key_without_credential() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        row.client_key.as_deref(),
-        Some("ck_a"),
+        row.client_key,
+        Some(nexus_store::client_key::hash("ck_a")),
         "unauthenticated adoption must not rebind the client_key"
     );
 }
@@ -776,7 +776,7 @@ async fn register_rejects_native_resume_key_with_mismatched_client_key() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(row.client_key.as_deref(), Some("ck_kai"));
+    assert_eq!(row.client_key, Some(nexus_store::client_key::hash("ck_kai")));
 }
 
 #[tokio::test]
@@ -802,8 +802,8 @@ async fn offline_name_different_key_with_valid_credential_adopts() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        row.client_key.as_deref(),
-        Some("ck_b"),
+        row.client_key,
+        Some(nexus_store::client_key::hash("ck_b")),
         "authorized adoption rebinds the client_key"
     );
     assert_eq!(resumed.agent_id, Some(AgentId("a_ben".into())));
@@ -838,7 +838,7 @@ async fn register_same_harness_session_id_resumes_existing_session() {
         .unwrap()
         .unwrap();
     assert_eq!(row.session_id, first.session_id);
-    assert_eq!(row.client_key.as_deref(), Some("ck_repeat"));
+    assert_eq!(row.client_key, Some(nexus_store::client_key::hash("ck_repeat")));
     assert_eq!(row.harness_session_id, first_row.harness_session_id);
 
     let spawned = sink
@@ -921,7 +921,7 @@ async fn same_name_and_harness_session_rejects_mismatched_client_key() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(row.client_key.as_deref(), Some("ck_real_remy"));
+    assert_eq!(row.client_key, Some(nexus_store::client_key::hash("ck_real_remy")));
 }
 
 #[tokio::test]

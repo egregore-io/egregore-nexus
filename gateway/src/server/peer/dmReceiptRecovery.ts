@@ -16,7 +16,7 @@ export async function sendDmWithReceiptRecovery<T>(options: {
   // Freeze the complete original request, including its delivery ID and target witness.
   const params = structuredClone(options.params);
   const initialTimeoutMs = Math.max(1, options.initialTimeoutMs ?? 15_000);
-  const recoveryTimeoutMs = Math.max(1, options.recoveryTimeoutMs ?? 10_000);
+  const recoveryTimeoutMs = Math.max(1, options.recoveryTimeoutMs ?? 15_000);
   const send = async (deadline: number): Promise<T> => {
     await beforeDeadline(options.assertCurrentLink, deadline);
     // No await between the final deadline check and transmission. A timed-out
@@ -26,11 +26,13 @@ export async function sendDmWithReceiptRecovery<T>(options: {
     ), deadline);
   };
   let lastErrorWasTimeout = false;
+  let lastErrorWasUncertain = false;
   try {
     return await send(performance.now() + initialTimeoutMs);
   } catch (error) {
     if (!isAmbiguousTransportError(error)) throw error;
     lastErrorWasTimeout = isTimeoutTransportError(error);
+    lastErrorWasUncertain = isUncertainReceiptError(error);
   }
 
   // A lost ACK is not a failed delivery. Ask the same peer with the SAME durable ID;
@@ -43,6 +45,14 @@ export async function sendDmWithReceiptRecovery<T>(options: {
     const remaining = deadline - performance.now();
     if (remaining <= 0) break;
     try {
+      if (lastErrorWasUncertain) {
+        // Receiver already hit its daemon IPC timeout; back off briefly so an in-flight
+        // durable commit can settle without spinning tightly against the receiver.
+        const backoffMs = Math.min(250 * (attempt + 1), Math.max(0, Math.floor(remaining / 4)));
+        if (backoffMs > 0) {
+          await waitForDeadlineBackoff(backoffMs, deadline);
+        }
+      }
       const ready = await beforeDeadline(
         () =>
           options.manager.ensurePeerHealthyOrRecover
@@ -66,6 +76,7 @@ export async function sendDmWithReceiptRecovery<T>(options: {
       // cannot prove that original send did not commit. Do not replay elsewhere.
       if (!isAmbiguousTransportError(error)) break;
       lastErrorWasTimeout = isTimeoutTransportError(error);
+      lastErrorWasUncertain = isUncertainReceiptError(error);
     }
   }
   throw new PeerLinkError(
@@ -81,9 +92,33 @@ function isTimeoutTransportError(error: unknown): boolean {
     (error instanceof PeerLinkError && error.code === "peer_timeout");
 }
 
+function isUncertainReceiptError(error: unknown): boolean {
+  return error instanceof PeerLinkError && error.code === "peer_delivery_uncertain";
+}
+
 function isAmbiguousTransportError(error: unknown): boolean {
   return isTimeoutTransportError(error) ||
-    (error instanceof PeerLinkError && error.code === "peer_unreachable");
+    (error instanceof PeerLinkError &&
+      (error.code === "peer_unreachable" || error.code === "peer_delivery_uncertain"));
+}
+
+async function waitForDeadlineBackoff(backoffMs: number, deadline: number): Promise<void> {
+  const remaining = remainingMs(deadline);
+  const delayMs = Math.min(backoffMs, Math.max(0, remaining - 1));
+  if (delayMs <= 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await beforeDeadline(
+      () =>
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, delayMs);
+          timer.unref?.();
+        }),
+      deadline,
+    );
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 class ReceiptDeadlineExpired extends Error {}

@@ -10,11 +10,14 @@ use nexus_common::NexusError;
 use nexus_contracts::entity_kind;
 
 use crate::error::{store_err, store_msg};
-use crate::peer_caller::{parse_peer_identity, parse_qualified_peer_name};
+use crate::peer_caller::{
+    parse_peer_delivery_failure_request, parse_peer_delivery_identity, parse_peer_identity,
+    parse_qualified_peer_name, PEER_DELIVERY_FAILURE_SOURCE,
+};
 use crate::repos::sessions::{get_opt_int, get_opt_text, get_text};
 use crate::repos::{AgentRef, Agents, Sessions};
-use crate::state::Store;
-use crate::types::SessionRow;
+use crate::state::{Store, WriteTxn};
+use crate::types::{AgentRow, SessionRow};
 
 /// One queued daemon command row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +36,8 @@ pub struct CommandIntentRow {
     /// `None` is intentionally fail-closed across restart; direct repository producers cannot
     /// manufacture the authority granted by daemon IPC acceptance.
     pub caller_validated_boot_epoch: Option<String>,
+    /// Typed remote device authority snapshot attached by daemon IPC acceptance.
+    pub caller_device_authority_json: Option<String>,
     pub caller_kind: Option<String>,
     pub caller_tier: Option<String>,
     pub idempotency_key: Option<String>,
@@ -109,25 +114,128 @@ impl<'a> CommandIntents<'a> {
         claim: &CommandIntentRow,
         now: i64,
     ) -> Result<bool, NexusError> {
+        if !matches!(claim.kind.as_str(), "harness.prompt" | "harness.steer") {
+            return Ok(false);
+        }
         let updated = self
             .store
             .identity_conn()
             .execute(
-                "UPDATE command_intents SET started_at = ?4, revision = revision + 1 \
-             WHERE command_id = ?1 AND claimed_at = ?2 AND attempts = ?3 \
-               AND status = 'claimed' AND started_at IS NULL AND lease_until > ?4 \
-               AND kind IN ('harness.prompt', 'harness.steer') AND lease_until = ?5",
+                ARM_CURRENT_CLAIM_SQL,
                 params![
                     claim.command_id.as_str(),
                     claim.claimed_at,
                     claim.attempts,
                     now,
-                    claim.lease_until
+                    claim.lease_until,
+                    claim.kind.as_str()
                 ],
             )
             .await
             .map_err(store_err)?;
         Ok(updated == 1)
+    }
+
+    /// Durable registration effect arm. Caller must COMMIT this transaction before any filesystem
+    /// publication, then recheck the returned exact row under the publication identity writer.
+    pub async fn arm_registration_in_txn(
+        &self,
+        tx: &WriteTxn,
+        claim: &CommandIntentRow,
+        now: i64,
+    ) -> Result<Option<CommandIntentRow>, NexusError> {
+        if claim.kind != "plugin.register"
+            || claim.started_at.is_some()
+            || !self
+                .registration_claim_is_current_in_txn(tx, claim, now)
+                .await?
+        {
+            return Ok(None);
+        }
+        let count = tx
+            .execute(
+                ARM_CURRENT_CLAIM_SQL,
+                params![
+                    claim.command_id.as_str(),
+                    claim.claimed_at,
+                    claim.attempts,
+                    now,
+                    claim.lease_until,
+                    claim.kind.as_str()
+                ],
+            )
+            .await?;
+        if count != 1 {
+            return Ok(None);
+        }
+        self.registration_row_in_txn(tx, &claim.command_id).await
+    }
+
+    async fn registration_row_in_txn(
+        &self,
+        tx: &WriteTxn,
+        id: &str,
+    ) -> Result<Option<CommandIntentRow>, NexusError> {
+        let mut rows = tx
+            .query(
+                &format!("SELECT {COLUMNS} FROM command_intents WHERE command_id=?1"),
+                params![id],
+            )
+            .await?;
+        rows.next()
+            .await
+            .map_err(store_err)?
+            .map(|row| row_to_command_intent(&row))
+            .transpose()
+    }
+
+    pub async fn registration_claim_is_current_in_txn(
+        &self,
+        tx: &WriteTxn,
+        claim: &CommandIntentRow,
+        now: i64,
+    ) -> Result<bool, NexusError> {
+        if claim.kind != "plugin.register"
+            || claim.status != "claimed"
+            || !claim.lease_until.is_some_and(|until| until > now)
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .registration_row_in_txn(tx, &claim.command_id)
+            .await?
+            .as_ref()
+            == Some(claim))
+    }
+
+    /// Full-claim settlement; success may be committed atomically with the registry write.
+    /// None/None is the existing uncertain outcome, never evidence of no filesystem effect.
+    pub async fn settle_registration_in_txn(
+        &self,
+        tx: &WriteTxn,
+        claim: &CommandIntentRow,
+        result: Option<&str>,
+        error: Option<&str>,
+        now: i64,
+    ) -> Result<bool, NexusError> {
+        if result.is_some() && error.is_some() {
+            return Err(NexusError::Invalid("invalid registration outcome".into()));
+        }
+        if !self
+            .registration_claim_is_current_in_txn(tx, claim, now)
+            .await?
+        {
+            return Ok(false);
+        }
+        let uncertain = registration_uncertain_error_json();
+        let error = if result.is_none() {
+            Some(error.unwrap_or(&uncertain))
+        } else {
+            None
+        };
+        let count = tx.execute("UPDATE command_intents SET status=?2,result_json=?3,error_json=?4,completed_at=?5,lease_until=NULL,revision=revision+1 WHERE command_id=?1 AND status='claimed'",
+            params![claim.command_id.as_str(), if result.is_some() { "done" } else { "error" }, result, error, now]).await?;
+        Ok(count == 1)
     }
 
     /// Release the current prompt attempt only after typed native nonacceptance. This must never
@@ -147,6 +255,25 @@ impl<'a> CommandIntents<'a> {
         ).await.map_err(store_err)?;
         // Deliberately do not ring ingress here. Native boundary readiness, not this release,
         // must make a deferred row eligible again; otherwise unsupported busy input spins.
+        Ok(updated == 1)
+    }
+
+    /// Put a `harness.compact` claim back to `pending` when pre-entry deferral proves nothing was
+    /// written to the harness composer (e.g. human draft or transient dialog). Exact CAS on the
+    /// unexpired active claim preserves queue order and never overwrites a settled or reclaimed row.
+    pub async fn defer_compact_claim_known_not_accepted(
+        &self,
+        claim: &CommandIntentRow,
+        now: i64,
+    ) -> Result<bool, NexusError> {
+        let updated = self.store.identity_conn().execute(
+            "UPDATE command_intents SET status = 'pending', claimed_at = NULL, started_at = NULL, \
+             lease_until = NULL, revision = revision + 1 \
+             WHERE command_id = ?1 AND claimed_at = ?2 AND attempts = ?3 \
+               AND status = 'claimed' AND started_at IS NOT NULL \
+               AND kind = 'harness.compact' AND lease_until = ?4 AND lease_until > ?5",
+            params![claim.command_id.as_str(), claim.claimed_at, claim.attempts, claim.lease_until, now],
+        ).await.map_err(store_err)?;
         Ok(updated == 1)
     }
 
@@ -247,6 +374,123 @@ impl<'a> CommandIntents<'a> {
         Ok(updated == 1)
     }
 
+    /// Atomically cancel every pending (`queued`) `harness.prompt` targeting `session_id` whose
+    /// insertion precedes this Stop, while the caller holds `store.write_lock()`.
+    ///
+    /// Never cancels `harness.steer` (`mode=steer`), other command kinds, other sessions, or rows
+    /// inserted after this call's `rowid` ceiling.
+    pub async fn cancel_pending_prompts_for_session_under_write_lock(
+        &self,
+        session_id: &str,
+        now: i64,
+    ) -> Result<u64, NexusError> {
+        let max_rowid = {
+            let mut rows = self
+                .store
+                .identity_conn()
+                .query("SELECT COALESCE(MAX(rowid), 0) FROM command_intents", ())
+                .await
+                .map_err(store_err)?;
+            match rows.next().await.map_err(store_err)? {
+                Some(row) => get_opt_int(&row, 0)?.unwrap_or(0),
+                None => 0,
+            }
+        };
+        if max_rowid <= 0 {
+            return Ok(0);
+        }
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
+                &format!(
+                    "SELECT {COLUMNS} FROM command_intents \
+                     WHERE kind = ?1 AND status = 'pending' AND rowid <= ?2 \
+                     ORDER BY rowid ASC"
+                ),
+                params![crate::command_kinds::harness::PROMPT, max_rowid],
+            )
+            .await
+            .map_err(store_err)?;
+        let mut candidates = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            candidates.push(row_to_command_intent(&row)?);
+        }
+        drop(rows);
+
+        let error_json = interrupted_prompt_error_json();
+        let mut cancelled = 0u64;
+        for candidate in candidates {
+            let Ok(request) = serde_json::from_str::<serde_json::Value>(&candidate.request_json)
+            else {
+                tracing::warn!(
+                    command_id = %candidate.command_id,
+                    "skipping malformed pending harness.prompt during Stop cancellation"
+                );
+                continue;
+            };
+            let expected_session = request
+                .get("expectedSessionId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            if expected_session.is_some_and(|expected| expected != session_id) {
+                continue;
+            }
+            let expected_runtime = request
+                .get("expectedRuntimeId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty());
+            if expected_runtime.is_some_and(|expected| expected != session_id) {
+                continue;
+            }
+            let resolved = match self.resolve_target_session(&candidate).await {
+                Ok(Some(row)) => row,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(
+                        command_id = %candidate.command_id,
+                        %error,
+                        "skipping unresolvable pending harness.prompt during Stop cancellation"
+                    );
+                    continue;
+                }
+            };
+            if resolved.session_id.0 != session_id {
+                continue;
+            }
+            let result_json =
+                interrupted_prompt_result_json(session_id, &candidate.request_json, false);
+            let _identity_guard = self.store.lock_split_identity_write().await;
+            let updated = self
+                .store
+                .identity_conn()
+                .execute(
+                    "UPDATE command_intents SET status = 'cancelled', result_json = ?3, \
+                     error_json = ?4, completed_at = COALESCE(completed_at, ?5), \
+                     lease_until = NULL, revision = revision + 1 \
+                     WHERE command_id = ?1 AND attempts = ?2 \
+                       AND kind = ?6 AND status = 'pending'",
+                    params![
+                        candidate.command_id.as_str(),
+                        candidate.attempts,
+                        result_json,
+                        error_json.as_str(),
+                        now,
+                        crate::command_kinds::harness::PROMPT,
+                    ],
+                )
+                .await
+                .map_err(store_err)?;
+            cancelled += updated;
+        }
+        if cancelled > 0 {
+            self.store.events().command_intent_completed().signal();
+        }
+        Ok(cancelled)
+    }
+
     /// Settle one attempt without permitting a late callback to overwrite a newer/terminal row.
     pub async fn settle_prompt_claim(
         &self,
@@ -299,11 +543,11 @@ impl<'a> CommandIntents<'a> {
             .identity_conn()
             .execute(
                 &format!(
-                    "UPDATE command_intents SET status = 'error', error_json = ?2, \
+                    "UPDATE command_intents SET status = 'error', error_json = CASE WHEN kind='plugin.register' THEN ?3 ELSE ?2 END, \
              completed_at = ?1, lease_until = NULL, revision = revision + 1 \
              WHERE status = 'claimed' AND lease_until <= ?1 AND NOT ({PROMPT_RECLAIM_SAFE})"
                 ),
-                params![now, prompt_uncertain_error_json()],
+                params![now, prompt_uncertain_error_json(), registration_uncertain_error_json()],
             )
             .await
             .map_err(store_err)?;
@@ -320,7 +564,8 @@ impl<'a> CommandIntents<'a> {
     /// Insert a new pending command intent. The command id is caller-provided so submitters can
     /// poll the same row for completion.
     pub async fn insert_pending(&self, row: NewCommandIntent) -> Result<(), NexusError> {
-        self.insert_pending_with_caller_validation(row, None).await
+        self.insert_pending_with_caller_validation(row, None, None)
+            .await
     }
 
     /// Insert a new pending command whose caller was resolved by the daemon in `boot_epoch`.
@@ -330,7 +575,7 @@ impl<'a> CommandIntents<'a> {
         row: NewCommandIntent,
         boot_epoch: &str,
     ) -> Result<(), NexusError> {
-        self.insert_pending_with_caller_validation(row, Some(boot_epoch))
+        self.insert_pending_with_caller_validation(row, Some(boot_epoch), None)
             .await
     }
 
@@ -338,6 +583,7 @@ impl<'a> CommandIntents<'a> {
         &self,
         mut row: NewCommandIntent,
         caller_validated_boot_epoch: Option<&str>,
+        caller_device_authority_json: Option<&str>,
     ) -> Result<(), NexusError> {
         normalize_caller_kind(&mut row)?;
         self
@@ -346,11 +592,11 @@ impl<'a> CommandIntents<'a> {
             .execute(
                  "INSERT INTO command_intents (command_id, kind, status, project, caller_name, \
                  caller_session_id, caller_agent_id, caller_runtime_id, caller_client_key, \
-                 caller_principal_id, caller_validated_boot_epoch, caller_kind, caller_tier, \
-                 idempotency_key, request_json, result_json, \
+                 caller_principal_id, caller_validated_boot_epoch, caller_device_authority_json, \
+                 caller_kind, caller_tier, idempotency_key, request_json, result_json, \
                  error_json, attempts, created_at, claimed_at, started_at, lease_until, completed_at) VALUES \
-                 (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, \
-                 NULL, NULL, 0, ?15, NULL, NULL, NULL, NULL)",
+                 (?1, ?2, 'pending', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, \
+                 NULL, NULL, 0, ?16, NULL, NULL, NULL, NULL)",
                 params![
                     row.command_id,
                     row.kind,
@@ -359,9 +605,10 @@ impl<'a> CommandIntents<'a> {
                     row.caller_session_id,
                     row.caller_agent_id,
                     row.caller_runtime_id,
-                    row.caller_client_key,
+                    row.caller_client_key.as_deref().map(crate::client_key::to_stored),
                     row.caller_principal_id,
                     caller_validated_boot_epoch,
+                    caller_device_authority_json,
                     row.caller_kind,
                     row.caller_tier,
                     row.idempotency_key,
@@ -383,7 +630,7 @@ impl<'a> CommandIntents<'a> {
         &self,
         row: NewCommandIntent,
     ) -> Result<String, NexusError> {
-        self.insert_pending_or_resume_with_caller_validation(row, None)
+        self.insert_pending_or_resume_with_caller_validation(row, None, None)
             .await
     }
 
@@ -393,7 +640,17 @@ impl<'a> CommandIntents<'a> {
         row: NewCommandIntent,
         boot_epoch: &str,
     ) -> Result<String, NexusError> {
-        self.insert_pending_or_resume_with_caller_validation(row, Some(boot_epoch))
+        self.insert_pending_or_resume_with_caller_validation(row, Some(boot_epoch), None)
+            .await
+    }
+
+    /// Insert or resume a command accepted with typed remote device authority.
+    pub async fn insert_pending_or_resume_with_device_authority(
+        &self,
+        row: NewCommandIntent,
+        device_authority_json: &str,
+    ) -> Result<String, NexusError> {
+        self.insert_pending_or_resume_with_caller_validation(row, None, Some(device_authority_json))
             .await
     }
 
@@ -401,6 +658,7 @@ impl<'a> CommandIntents<'a> {
         &self,
         mut row: NewCommandIntent,
         caller_validated_boot_epoch: Option<&str>,
+        caller_device_authority_json: Option<&str>,
     ) -> Result<String, NexusError> {
         normalize_caller_kind(&mut row)?;
         let command_id = row.command_id.clone();
@@ -410,16 +668,25 @@ impl<'a> CommandIntents<'a> {
                 &row,
                 "command id",
                 caller_validated_boot_epoch.is_some(),
+                caller_device_authority_json,
             );
         }
         if row.idempotency_key.is_some() {
             return self
-                .insert_pending_idempotent_with_caller_validation(row, caller_validated_boot_epoch)
+                .insert_pending_idempotent_with_caller_validation(
+                    row,
+                    caller_validated_boot_epoch,
+                    caller_device_authority_json,
+                )
                 .await;
         }
 
         match self
-            .insert_pending_with_caller_validation(row.clone(), caller_validated_boot_epoch)
+            .insert_pending_with_caller_validation(
+                row.clone(),
+                caller_validated_boot_epoch,
+                caller_device_authority_json,
+            )
             .await
         {
             Ok(()) => Ok(command_id),
@@ -429,6 +696,7 @@ impl<'a> CommandIntents<'a> {
                     &row,
                     "command id",
                     caller_validated_boot_epoch.is_some(),
+                    caller_device_authority_json,
                 ),
                 None => Err(err),
             },
@@ -481,7 +749,11 @@ impl<'a> CommandIntents<'a> {
         }
         if row.kind != crate::command_kinds::harness::PROMPT {
             return self
-                .insert_pending_or_resume_with_caller_validation(row, caller_validated_boot_epoch)
+                .insert_pending_or_resume_with_caller_validation(
+                    row,
+                    caller_validated_boot_epoch,
+                    None,
+                )
                 .await;
         }
         if let Some(existing) = self.get(&row.command_id).await? {
@@ -490,6 +762,7 @@ impl<'a> CommandIntents<'a> {
                 &row,
                 "command id",
                 caller_validated_boot_epoch.is_some(),
+                None,
             );
         }
         if let Some(idempotency_key) = row.idempotency_key.as_deref() {
@@ -512,13 +785,14 @@ impl<'a> CommandIntents<'a> {
                     &row,
                     "idempotency key",
                     caller_validated_boot_epoch.is_some(),
+                    None,
                 );
             }
         }
         if self.pending_session_prompt_count(&row).await? >= max_pending {
             return Err(NexusError::CommandQueueFull);
         }
-        self.insert_pending_or_resume_with_caller_validation(row, caller_validated_boot_epoch)
+        self.insert_pending_or_resume_with_caller_validation(row, caller_validated_boot_epoch, None)
             .await
     }
 
@@ -561,7 +835,7 @@ impl<'a> CommandIntents<'a> {
         &self,
         row: NewCommandIntent,
     ) -> Result<String, NexusError> {
-        self.insert_pending_idempotent_with_caller_validation(row, None)
+        self.insert_pending_idempotent_with_caller_validation(row, None, None)
             .await
     }
 
@@ -569,6 +843,7 @@ impl<'a> CommandIntents<'a> {
         &self,
         mut row: NewCommandIntent,
         caller_validated_boot_epoch: Option<&str>,
+        caller_device_authority_json: Option<&str>,
     ) -> Result<String, NexusError> {
         normalize_caller_kind(&mut row)?;
         let command_id = row.command_id.clone();
@@ -598,11 +873,16 @@ impl<'a> CommandIntents<'a> {
                     &row,
                     "idempotency key",
                     caller_validated_boot_epoch.is_some(),
+                    caller_device_authority_json,
                 );
             }
         }
         match self
-            .insert_pending_with_caller_validation(row.clone(), caller_validated_boot_epoch)
+            .insert_pending_with_caller_validation(
+                row.clone(),
+                caller_validated_boot_epoch,
+                caller_device_authority_json,
+            )
             .await
         {
             Ok(()) => return Ok(command_id),
@@ -630,6 +910,7 @@ impl<'a> CommandIntents<'a> {
             &row,
             "idempotency key",
             caller_validated_boot_epoch.is_some(),
+            caller_device_authority_json,
         )
     }
 
@@ -644,6 +925,14 @@ impl<'a> CommandIntents<'a> {
     ) -> Result<Option<String>, NexusError> {
         let session_input = kind == crate::command_kinds::harness::PROMPT
             || kind == crate::command_kinds::harness::STEER;
+        // Rows hold the hashed handle; the caller may hand us either form.
+        let stored_caller_key = caller_client_key.map(|key| {
+            if crate::client_key::is_stored(key) {
+                key.to_string()
+            } else {
+                crate::client_key::hash(key)
+            }
+        });
         let query = if session_input {
             self.store
                 .identity_conn()
@@ -656,7 +945,7 @@ impl<'a> CommandIntents<'a> {
                         project,
                         crate::command_kinds::harness::PROMPT,
                         crate::command_kinds::harness::STEER,
-                        caller_client_key,
+                        stored_caller_key.as_deref(),
                         caller_session_id,
                         caller_name,
                         idempotency_key
@@ -673,7 +962,7 @@ impl<'a> CommandIntents<'a> {
                     params![
                         project,
                         kind,
-                        caller_client_key,
+                        stored_caller_key.as_deref(),
                         caller_session_id,
                         caller_name,
                         idempotency_key
@@ -866,8 +1155,26 @@ impl<'a> CommandIntents<'a> {
         lease_ms: i64,
         kind: &str,
     ) -> Result<Option<CommandIntentRow>, NexusError> {
+        self.claim_next_ready_harness_command_excluding(now, lease_ms, kind, &[])
+            .await
+    }
+
+    /// Claim the oldest pending/expired command of `kind` whose target session is not blocked on an
+    /// initial prompt and not listed in `excluded_sessions` (e.g. per-session retry backoff).
+    pub async fn claim_next_ready_harness_command_excluding(
+        &self,
+        now: i64,
+        lease_ms: i64,
+        kind: &str,
+        excluded_sessions: &[String],
+    ) -> Result<Option<CommandIntentRow>, NexusError> {
         for candidate in self.claim_candidates(now, kind).await? {
             let target = self.resolve_target_session(&candidate).await?;
+            if let Some(session) = target.as_ref() {
+                if excluded_sessions.iter().any(|s| s == &session.session_id.0) {
+                    continue;
+                }
+            }
             if self
                 .has_pending_initial_prompt(&candidate, target.as_ref())
                 .await?
@@ -965,13 +1272,25 @@ impl<'a> CommandIntents<'a> {
         claimed
     }
 
-    async fn resolve_target_session(
+    pub async fn resolve_target_session(
         &self,
         command: &CommandIntentRow,
     ) -> Result<Option<SessionRow>, NexusError> {
         let request: serde_json::Value =
             serde_json::from_str(&command.request_json).map_err(store_msg)?;
         let sessions = Sessions::new(self.store);
+        if let Some(expected_sid) = request
+            .get("expectedSessionId")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(session) = sessions
+                .find_by_session_id(&nexus_contracts::SessionId(expected_sid.to_string()))
+                .await?
+            {
+                return Ok(Some(session));
+            }
+        }
         if let Some(agent_id) = request.get("agentId").and_then(serde_json::Value::as_str) {
             if let Some(session) = sessions.active_runtime_session_for_agent(agent_id).await? {
                 return Ok(Some(session));
@@ -983,11 +1302,23 @@ impl<'a> CommandIntents<'a> {
         };
         let agents = Agents::new(self.store);
         let parsed = AgentRef::parse(name);
-        let resolved = match agents.resolve_ref("", &parsed, true).await {
+        let project = command.project.trim();
+        async fn resolve_scoped_or_global(
+            agents: &Agents<'_>,
+            project: &str,
+            agent_ref: &AgentRef,
+        ) -> Result<AgentRow, NexusError> {
+            if !project.is_empty() {
+                match agents.resolve_ref(project, agent_ref, false).await {
+                    Err(NexusError::NotFound(_)) => {}
+                    other => return other,
+                }
+            }
+            agents.resolve_ref("", agent_ref, true).await
+        }
+        let resolved = match resolve_scoped_or_global(&agents, project, &parsed).await {
             Err(NexusError::NotFound(_)) if matches!(parsed, AgentRef::Id(_)) => {
-                agents
-                    .resolve_ref("", &AgentRef::Name(name.to_string()), true)
-                    .await
+                resolve_scoped_or_global(&agents, project, &AgentRef::Name(name.to_string())).await
             }
             result => result,
         };
@@ -1334,7 +1665,7 @@ impl<'a> CommandIntents<'a> {
             .execute(
                 "UPDATE command_intents SET started_at = ?3, revision = revision + 1 WHERE command_id = ?1 \
                  AND status = 'claimed' AND claimed_at = ?2 AND started_at IS NULL \
-                 AND kind NOT IN ('harness.prompt', 'harness.steer')",
+                 AND kind NOT IN ('harness.prompt', 'harness.steer', 'plugin.register')",
                 params![command_id, claimed_at, started_at],
             )
             .await
@@ -1544,7 +1875,7 @@ impl<'a> CommandIntents<'a> {
                     .find_by_session_id(&nexus_contracts::SessionId(session_id.to_string()))
                     .await?
             } else if let Some(client_key) = candidate.caller_client_key.as_deref() {
-                sessions.find_by_client_key_any_project(client_key).await?
+                sessions.find_by_stored_client_key_any_project(client_key).await?
             } else {
                 None
             };
@@ -1693,10 +2024,10 @@ impl<'a> CommandIntents<'a> {
             .execute(
                 &format!(
                     "UPDATE command_intents SET status = 'error', revision = revision + 1, \
-                 error_json = CASE WHEN {PROMPT_RECLAIM_SAFE} THEN ?2 ELSE ?3 END, \
+                 error_json = CASE WHEN {PROMPT_RECLAIM_SAFE} THEN ?2 WHEN kind='plugin.register' THEN ?4 ELSE ?3 END, \
                  completed_at = ?1, lease_until = NULL WHERE status = 'claimed'"
                 ),
-                params![now, error_json, uncertain],
+                params![now, error_json, uncertain, registration_uncertain_error_json()],
             )
             .await
             .map_err(store_err)?;
@@ -1820,15 +2151,26 @@ enum ClaimFilter<'a> {
 // expired lease cannot prove zero effect, so no claim path may replay an armed row. Other
 // commands retain their existing reclaim behavior. This lives in the identity store and thus
 // survives replacement of the daemon's boot-scoped transport database.
-const PROMPT_RECLAIM_SAFE: &str = "NOT (kind IN ('harness.prompt', 'harness.steer') \
+const ARM_CURRENT_CLAIM_SQL: &str = "UPDATE command_intents SET started_at=?4,revision=revision+1 \
+    WHERE command_id=?1 AND claimed_at=?2 AND attempts=?3 AND status='claimed' \
+    AND started_at IS NULL AND lease_until>?4 AND lease_until=?5 AND kind=?6";
+
+pub fn registration_uncertain_error_json() -> String {
+    serde_json::json!({ "code": nexus_contracts::codes::DELIVERY_UNCERTAIN,
+        "message": "Registration outcome is unknown; private files may exist. Do not automatically retry." }).to_string()
+}
+
+const PROMPT_RECLAIM_SAFE: &str =
+    "NOT (kind IN ('harness.prompt', 'harness.steer', 'plugin.register') \
     AND started_at IS NOT NULL)";
 
-const GENERIC_SETTLEMENT_SAFE: &str = "NOT (kind IN ('harness.prompt', 'harness.steer') \
-    AND (started_at IS NOT NULL OR COALESCE(json_extract(CASE WHEN json_valid(request_json) THEN request_json ELSE '{}' END, '$.delivery') = 'auto', 0)))";
+const GENERIC_SETTLEMENT_SAFE: &str = "NOT ((kind IN ('harness.prompt', 'harness.steer') \
+    AND (started_at IS NOT NULL OR COALESCE(json_extract(CASE WHEN json_valid(request_json) THEN request_json ELSE '{}' END, '$.delivery') = 'auto', 0))) \
+    OR (kind = 'plugin.register' AND started_at IS NOT NULL))";
 
 // Unknown delivery remains an unresolved obligation. Removing its receipt would allow a
 // reconnect with the same id to create a new send. Known outcomes retain normal retention.
-const PROMPT_TERMINAL_REAP_SAFE: &str = "NOT (kind IN ('harness.prompt', 'harness.steer') \
+const PROMPT_TERMINAL_REAP_SAFE: &str = "NOT (kind IN ('harness.prompt', 'harness.steer', 'plugin.register') \
     AND COALESCE(json_extract(CASE WHEN json_valid(error_json) THEN error_json ELSE '{}' END, '$.code') = -32011, 0))";
 
 fn prompt_uncertain_error_json() -> String {
@@ -1838,20 +2180,60 @@ fn prompt_uncertain_error_json() -> String {
     }).to_string()
 }
 
+/// Canonical `error_json` persisted when an operator prompt is interrupted before reply.
+pub fn interrupted_prompt_error_json() -> String {
+    serde_json::json!({
+        "code": -32004,
+        "reason": "interrupted",
+        "message": "prompt interrupted before reply",
+    })
+    .to_string()
+}
+
+/// Canonical `result_json` persisted when an operator prompt is interrupted before reply.
+pub fn interrupted_prompt_result_json(
+    session_id: &str,
+    request_json: &str,
+    accepted: bool,
+) -> String {
+    let mut receipt = serde_json::json!({
+        "accepted": accepted,
+        "delivered": false,
+        "interrupted": true,
+        "answered": false,
+        "status": "interrupted",
+        "sessionId": session_id,
+    });
+    if let Some(client_message_id) = serde_json::from_str::<serde_json::Value>(request_json)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("clientMessageId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        })
+    {
+        receipt["clientMessageId"] = serde_json::json!(client_message_id);
+    }
+    receipt.to_string()
+}
+
 const COLUMNS: &str = "command_id, kind, status, project, caller_name, caller_session_id, \
      caller_agent_id, caller_runtime_id, caller_client_key, caller_principal_id, \
-     caller_validated_boot_epoch, caller_kind, caller_tier, \
+     caller_validated_boot_epoch, caller_device_authority_json, caller_kind, caller_tier, \
      idempotency_key, request_json, result_json, error_json, attempts, revision, created_at, claimed_at, started_at, lease_until, \
      completed_at";
 
 const SELECT: &str = "SELECT command_id, kind, status, project, caller_name, caller_session_id, \
      caller_agent_id, caller_runtime_id, caller_client_key, caller_principal_id, \
-     caller_validated_boot_epoch, caller_kind, caller_tier, \
+     caller_validated_boot_epoch, caller_device_authority_json, caller_kind, caller_tier, \
      idempotency_key, request_json, result_json, error_json, attempts, revision, created_at, claimed_at, started_at, lease_until, \
      completed_at FROM command_intents";
 
 fn row_to_command_intent(row: &libsql::Row) -> Result<CommandIntentRow, NexusError> {
-    let caller_kind = canonical_caller_kind(get_opt_text(row, 11)?)?;
+    let caller_kind = canonical_caller_kind(get_opt_text(row, 12)?)?;
     Ok(CommandIntentRow {
         command_id: get_text(row, 0)?,
         kind: get_text(row, 1)?,
@@ -1864,19 +2246,20 @@ fn row_to_command_intent(row: &libsql::Row) -> Result<CommandIntentRow, NexusErr
         caller_client_key: get_opt_text(row, 8)?,
         caller_principal_id: get_opt_text(row, 9)?,
         caller_validated_boot_epoch: get_opt_text(row, 10)?,
+        caller_device_authority_json: get_opt_text(row, 11)?,
         caller_kind,
-        caller_tier: get_opt_text(row, 12)?,
-        idempotency_key: get_opt_text(row, 13)?,
-        request_json: get_text(row, 14)?,
-        result_json: get_opt_text(row, 15)?,
-        error_json: get_opt_text(row, 16)?,
-        attempts: get_opt_int(row, 17)?.unwrap_or(0),
-        revision: get_opt_int(row, 18)?.unwrap_or(1),
-        created_at: get_opt_int(row, 19)?.unwrap_or(0),
-        claimed_at: get_opt_int(row, 20)?,
-        started_at: get_opt_int(row, 21)?,
-        lease_until: get_opt_int(row, 22)?,
-        completed_at: get_opt_int(row, 23)?,
+        caller_tier: get_opt_text(row, 13)?,
+        idempotency_key: get_opt_text(row, 14)?,
+        request_json: get_text(row, 15)?,
+        result_json: get_opt_text(row, 16)?,
+        error_json: get_opt_text(row, 17)?,
+        attempts: get_opt_int(row, 18)?.unwrap_or(0),
+        revision: get_opt_int(row, 19)?.unwrap_or(1),
+        created_at: get_opt_int(row, 20)?.unwrap_or(0),
+        claimed_at: get_opt_int(row, 21)?,
+        started_at: get_opt_int(row, 22)?,
+        lease_until: get_opt_int(row, 23)?,
+        completed_at: get_opt_int(row, 24)?,
     })
 }
 
@@ -1909,7 +2292,10 @@ fn matching_existing_command(
         && existing.caller_session_id == requested.caller_session_id
         && existing.caller_agent_id == requested.caller_agent_id
         && existing.caller_runtime_id == requested.caller_runtime_id
-        && existing.caller_client_key == requested.caller_client_key
+        && same_optional_handle(
+            existing.caller_client_key.as_deref(),
+            requested.caller_client_key.as_deref(),
+        )
         && existing.caller_principal_id == requested.caller_principal_id
         && existing.caller_kind == requested.caller_kind
         && existing.caller_tier == requested.caller_tier
@@ -1931,6 +2317,90 @@ fn matching_caller_and_request(existing: &CommandIntentRow, requested: &NewComma
         return true;
     }
     matching_renamed_delegated_peer_request(existing, requested)
+        || matching_legacy_peer_delivery_failure_request(existing, requested)
+}
+
+/// Allow an upgraded `peer.delivery.failure` retry (7-field body) to recover an already-persisted
+/// pre-upgrade `5760ea0d` command row that carried `"uncertainReceipt": true`, provided caller,
+/// idempotency key, target, and every remaining payload field match exactly.
+fn matching_legacy_peer_delivery_failure_request(
+    existing: &CommandIntentRow,
+    requested: &NewCommandIntent,
+) -> bool {
+    if existing.kind != crate::command_kinds::notification::SEND
+        || requested.kind != crate::command_kinds::notification::SEND
+        || existing.project != "default"
+        || requested.project != "default"
+        || existing.caller_name != PEER_DELIVERY_FAILURE_SOURCE
+        || requested.caller_name != PEER_DELIVERY_FAILURE_SOURCE
+        || existing.caller_agent_id.is_some()
+        || requested.caller_agent_id.is_some()
+        || existing.caller_client_key.is_some()
+        || requested.caller_client_key.is_some()
+        || existing.caller_runtime_id != existing.caller_session_id
+        || existing.caller_principal_id != existing.caller_session_id
+        || existing.caller_session_id != requested.caller_session_id
+        || existing.caller_tier.as_deref() != Some("agent")
+        || requested.caller_tier.as_deref() != Some("agent")
+        || existing.caller_kind.as_deref()
+            != Some(
+                entity_kind::dotted(
+                    nexus_contracts::Locality::Trusted,
+                    nexus_contracts::Kind::Notification,
+                )
+                .as_str(),
+            )
+        || requested.caller_kind != existing.caller_kind
+        || existing.idempotency_key != requested.idempotency_key
+    {
+        return false;
+    }
+    let Some((_, report_id)) = existing
+        .caller_session_id
+        .as_deref()
+        .and_then(parse_peer_delivery_identity)
+    else {
+        return false;
+    };
+    let (Ok(existing_json), Ok(requested_json)) = (
+        serde_json::from_str::<serde_json::Value>(&existing.request_json),
+        serde_json::from_str::<serde_json::Value>(&requested.request_json),
+    ) else {
+        return false;
+    };
+    let Some(mut existing_body) = parse_peer_delivery_failure_request(
+        &existing_json,
+        report_id,
+        existing.idempotency_key.as_deref(),
+        true,
+    ) else {
+        return false;
+    };
+    let Some(requested_body) = parse_peer_delivery_failure_request(
+        &requested_json,
+        report_id,
+        requested.idempotency_key.as_deref(),
+        false,
+    ) else {
+        return false;
+    };
+    if existing_body.remove("uncertainReceipt") != Some(serde_json::Value::Bool(true)) {
+        return false;
+    }
+    if existing_body != requested_body {
+        return false;
+    }
+    let (Some(mut existing_obj), Some(requested_obj)) = (
+        existing_json.as_object().cloned(),
+        requested_json.as_object(),
+    ) else {
+        return false;
+    };
+    let Some(requested_body_raw) = requested_obj.get("body").cloned() else {
+        return false;
+    };
+    existing_obj.insert("body".into(), requested_body_raw);
+    &existing_obj == requested_obj
 }
 
 /// Allow a delegated peer command retry whose immutable link namespace and sender match,
@@ -2082,11 +2552,17 @@ fn matching_existing_command_with_validation(
     requested: &NewCommandIntent,
     identity: &str,
     require_validated_caller: bool,
+    caller_device_authority_json: Option<&str>,
 ) -> Result<String, NexusError> {
     let command_id = matching_existing_command(existing, requested, identity)?;
     if require_validated_caller && existing.caller_validated_boot_epoch.is_none() {
         return Err(NexusError::Invalid(format!(
             "{identity} belongs to a command without daemon-validated caller authority"
+        )));
+    }
+    if existing.caller_device_authority_json.as_deref() != caller_device_authority_json {
+        return Err(NexusError::Invalid(format!(
+            "{identity} already belongs to a command with different device authority"
         )));
     }
     Ok(command_id)
@@ -2101,4 +2577,12 @@ fn matching_idempotent_kind(existing: &str, requested: &str) -> bool {
             || kind == crate::command_kinds::harness::STEER
     };
     is_session_input(existing) && is_session_input(requested)
+}
+
+fn same_optional_handle(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => crate::client_key::same_handle(a, b),
+        _ => false,
+    }
 }

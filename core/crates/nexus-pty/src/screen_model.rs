@@ -705,6 +705,17 @@ impl ScreenModelBackend {
         self.contents_for_input().unwrap_or_default()
     }
 
+    /// Best-effort last parsed screen text for post-exit diagnostic messages even after
+    /// the backend has closed and `output_coherent` is false. Never use for input gating.
+    pub fn last_contents(&self) -> String {
+        self.parsers
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|model| model.screen.full_text())
+            .unwrap_or_default()
+    }
+
     /// Authoritative visible terminal contents for headed approval/elicitation detection and
     /// pre-write verification (`T-569`).
     ///
@@ -772,6 +783,56 @@ impl ScreenModelBackend {
                 .then(|| model.draft_panes(Some(strategy)))
         })
         .flatten()
+    }
+
+    /// Capture focused composer facts for a harness-owned queue admission policy.
+    /// Receipt identity and permission to emit a key remain with the caller.
+    pub fn stop_queue_admission_screen(
+        &self,
+        strategy: TuiSubmitStrategy,
+    ) -> Option<nexus_harness_core::stop_queue::StopQueueScreen<'_>> {
+        use nexus_harness_core::stop_queue::{StopQueueDraft, StopQueueScreen};
+        let (full, non_dim) = self.composer_panes_for_input(strategy)?;
+        let draft = match strategy.inspect_composer_draft(&full, &non_dim) {
+            crate::ComposerDraftState::Empty => StopQueueDraft::Empty,
+            crate::ComposerDraftState::Readable(text) => StopQueueDraft::Readable(text),
+            crate::ComposerDraftState::Uncertain(_) => StopQueueDraft::Uncertain,
+        };
+        Some(StopQueueScreen {
+            output_coherent: true,
+            blocking_dialog: strategy.blocking_dialog(&full).is_some(),
+            prompt_rendered: strategy.prompt_rendered(&full),
+            full,
+            draft,
+            // composer_panes_for_input already captured this exact admission evidence.
+            composer_has_focus: Box::new(|| true),
+            owns_text: false,
+        })
+    }
+
+    /// Read-only continuation facts; focus is checked lazily by the native policy after its
+    /// queue/draft predicates, under the caller's existing key and generation fences.
+    pub fn stop_queue_continuation_screen(
+        &self,
+        strategy: TuiSubmitStrategy,
+        text: &str,
+    ) -> nexus_harness_core::stop_queue::StopQueueScreen<'_> {
+        use nexus_harness_core::stop_queue::{StopQueueDraft, StopQueueScreen};
+        let view = self.paste_view(strategy);
+        let draft = match strategy.inspect_composer_draft(&view.full, &view.non_dim) {
+            crate::ComposerDraftState::Empty => StopQueueDraft::Empty,
+            crate::ComposerDraftState::Readable(text) => StopQueueDraft::Readable(text),
+            crate::ComposerDraftState::Uncertain(_) => StopQueueDraft::Uncertain,
+        };
+        StopQueueScreen {
+            output_coherent: view.output_coherent,
+            blocking_dialog: strategy.blocking_dialog(&view.full).is_some(),
+            prompt_rendered: strategy.prompt_rendered(&view.full),
+            draft,
+            composer_has_focus: Box::new(move || self.composer_has_focus(strategy)),
+            owns_text: strategy.owned_bus_paste(&view, text).is_some(),
+            full: view.full,
+        }
     }
 
     /// Coherent read-only evidence for owned paste recovery, including the cursor and exact
@@ -1226,6 +1287,9 @@ fn handle_reader_error(
                 };
             if dead {
                 *pending_chunk = None;
+                // Mark output incoherent so fresh snapshots/guarded submits fail closed,
+                // while retaining the final parsed screen for post-exit diagnostics (`contents()`).
+                model.output_coherent.store(false, Ordering::Release);
                 *settle_at = None;
                 *closed = true;
                 *retry_at = None;

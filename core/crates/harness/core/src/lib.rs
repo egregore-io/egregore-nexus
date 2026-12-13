@@ -13,15 +13,15 @@ use thiserror::Error;
 pub mod hooks;
 pub mod native_executable;
 pub mod native_resume;
+pub mod stop_queue;
 
 pub use hooks::{
     AcpMapping, CapabilitySupport, DecisionAuditRecord, DecisionCancelReason,
     DecisionLifecycleState, DetectedScreenApproval, DetectedScreenElicitation,
     ElicitationBrokerPort, ElicitationDecisionOutcome, ElicitationRequestRecord,
     HarnessHookCapabilities, HarnessHookRecord, HarnessMode, HookBaseKind, HookCapabilityEntry,
-    HookDecisionPort, HookKind, HookPortError, HookRecordPort, LiveScreenSubagentRow,
-    LiveScreenSubagentSnapshot, NativeElicitationResolution, NativeElicitationSignal,
-    OneShotPermissionResponder, OperatorInputObservation, OperatorInputProbe,
+    HookDecisionPort, HookKind, HookPortError, HookRecordPort, NativeElicitationResolution,
+    NativeElicitationSignal, OneShotPermissionResponder, OperatorInputObservation, OperatorInputProbe,
     PermissionDecisionOutcome, PermissionOptionKindSpec, PermissionOptionSpec,
     PermissionRequestRecord, RecordReceipt, ScreenApprovalDetector, ScreenElicitationFence,
     ScreenWriteStep, SynchronousHookTranslator, TranslatedHookRequest,
@@ -231,6 +231,18 @@ pub enum HeadedRuntimeKind {
     HermesGateway,
     /// Antigravity's native hooks/transcript bridge.
     AntigravityNative,
+}
+
+impl HeadedRuntimeKind {
+    /// A verified mux host is sufficient to restore this runtime's native input/observers.
+    /// Structured-bridge profiles (`CodexAppServer`, `OpenCodePlugin`, `HermesGateway`) require
+    /// an independently verified upstream bridge and must not be adopted as plain mux-only PTYs.
+    pub const fn allows_mux_only_adoption(self) -> bool {
+        matches!(
+            self,
+            Self::Screen | Self::ClaudeNative | Self::AntigravityNative
+        )
+    }
 }
 
 /// How a harness consumes a stored native resume key during attach revive.

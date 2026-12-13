@@ -658,6 +658,40 @@ fn push_user_input_block(content: &mut MaterializedContent, data: &Value, text: 
         .or_else(|| data.get("client_message_id"))
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty());
+    let parent_uuid = data
+        .get("parentUuid")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
+    let supersedes_id = data
+        .get("supersedesClientMessageId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
+    // T-1174: a Claude rewind/resubmit sibling sharing `parentUuid` (or naming
+    // `supersedesClientMessageId`) replaces the orphaned pre-token sibling in place.
+    if supersedes_id.is_some() || parent_uuid.is_some() {
+        if let Some(existing) = content.blocks.iter_mut().rev().find(|block| {
+            if block.get("type").and_then(Value::as_str) != Some("text") {
+                return false;
+            }
+            let by_cid = supersedes_id.is_some_and(|target| {
+                block.get("clientMessageId").and_then(Value::as_str) == Some(target)
+                    || block.get("id").and_then(Value::as_str) == Some(target)
+            });
+            let by_parent = parent_uuid.is_some_and(|target| {
+                block.get("parentUuid").and_then(Value::as_str) == Some(target)
+            });
+            by_cid || by_parent
+        }) {
+            let mut replacement = json!({ "type": "text", "text": text });
+            if let Some(id) = client_message_id {
+                replacement["id"] = Value::String(id.to_string());
+                replacement["clientMessageId"] = Value::String(id.to_string());
+            }
+            copy_user_input_metadata(&mut replacement, data);
+            *existing = replacement;
+            return;
+        }
+    }
     for block in &mut content.blocks {
         if block.get("type").and_then(Value::as_str) == Some("text")
             && block.get("text").and_then(Value::as_str) == Some(text.as_str())
@@ -692,6 +726,7 @@ fn copy_user_input_metadata(block: &mut Value, data: &Value) {
     copy_string_field(block, data, "name", "name");
     copy_string_field(block, data, "kind", "kind");
     copy_string_field(block, data, "harness", "harness");
+    copy_string_field(block, data, "parentUuid", "parentUuid");
     if !copy_string_field(block, data, "runtimeId", "runtimeId") {
         copy_string_field(block, data, "runtime_id", "runtimeId");
     }

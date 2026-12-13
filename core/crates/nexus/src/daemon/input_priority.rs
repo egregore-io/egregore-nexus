@@ -39,6 +39,56 @@ pub struct OperatorAttempt {
 
 tokio::task_local! {
     static OPERATOR_ATTEMPT: OperatorAttempt;
+    static OPERATOR_STOP_FENCE: OperatorStopFence;
+}
+
+/// Per-attempt Stop fence bound to the target session and the epoch claimed before transport entry.
+#[derive(Clone)]
+pub(crate) struct OperatorStopFence {
+    fence: Arc<crate::daemon::app::SessionStopFence>,
+    session_id: String,
+    claimed_epoch: u64,
+}
+
+impl OperatorStopFence {
+    pub(crate) fn new(
+        fence: Arc<crate::daemon::app::SessionStopFence>,
+        session_id: String,
+        claimed_epoch: u64,
+    ) -> Self {
+        Self {
+            fence,
+            session_id,
+            claimed_epoch,
+        }
+    }
+
+    pub(crate) fn is_tripped(&self) -> bool {
+        self.fence
+            .was_interrupted_since(&self.session_id, self.claimed_epoch)
+    }
+
+    pub(crate) fn with_idle<T>(&self, f: impl FnOnce() -> T) -> Result<T, String> {
+        self.fence
+            .with_idle_since(&self.session_id, self.claimed_epoch, f)
+            .ok_or_else(|| PRE_WRITE_INTERRUPTED_ERROR.to_string())
+    }
+}
+
+/// Typed pre-write Stop fence error so callers know zero bytes reached the native terminal.
+pub(crate) const PRE_WRITE_INTERRUPTED_ERROR: &str =
+    "headed_pre_write_interrupted: prompt interrupted before reply";
+
+pub(crate) fn post_paste_interrupted_error(composer_cleared: bool) -> String {
+    format!("headed_post_paste_interrupted:composer_cleared={composer_cleared}")
+}
+
+pub(crate) fn parse_post_paste_interrupted_error(error: &str) -> Option<bool> {
+    match error {
+        "headed_post_paste_interrupted:composer_cleared=true" => Some(true),
+        "headed_post_paste_interrupted:composer_cleared=false" => Some(false),
+        _ => None,
+    }
 }
 
 /// Run `future` (one durable Lens prompt attempt) with its [`OperatorAttempt`].
@@ -46,9 +96,22 @@ pub async fn with_operator_attempt<F: Future>(attempt: OperatorAttempt, future: 
     OPERATOR_ATTEMPT.scope(attempt, future).await
 }
 
+/// Run `future` with a per-session Stop fence checked and locked around native PTY writes.
+pub(crate) async fn with_operator_stop_fence<F: Future>(
+    stop_fence: OperatorStopFence,
+    future: F,
+) -> F::Output {
+    OPERATOR_STOP_FENCE.scope(stop_fence, future).await
+}
+
 /// The durable Lens prompt attempt the current task runs, if any.
 pub fn operator_attempt() -> Option<OperatorAttempt> {
     OPERATOR_ATTEMPT.try_with(Clone::clone).ok()
+}
+
+/// The active Stop fence for the current durable operator prompt attempt, if any.
+pub(crate) fn operator_stop_fence() -> Option<OperatorStopFence> {
+    OPERATOR_STOP_FENCE.try_with(Clone::clone).ok()
 }
 
 /// A FIFO input lane in which operator prompts go ahead of bus input still waiting for it.

@@ -203,6 +203,8 @@ export interface AgentSummaryRow {
   tier?: string;
   disabled: boolean;
   autoReply?: import("@shared/types").AutoReplyMode;
+  /** T-1234: the stored default approval mode, when the operator set one. */
+  defaultMode?: import("@shared/types").ApprovalMode;
   activeRuntime?: AgentRuntimeRow;
   remote?: boolean;
   node?: string;

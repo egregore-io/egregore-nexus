@@ -91,6 +91,10 @@ impl Adapter for SpawnSpecAdapter {
         SteerCapability::InterruptAndSend
     }
 
+    fn relay_mid_turn_user_input(&self, event: StreamEvent) -> bool {
+        self.engine.relay_mid_turn_user_input(event)
+    }
+
     fn observe_turn(&self) -> nexus_contracts::TurnObservation {
         nexus_contracts::TurnObservation {
             steer_capability: self.steer_capability(),
@@ -100,6 +104,10 @@ impl Adapter for SpawnSpecAdapter {
 
     async fn interrupt_active_turn(&self) -> Result<(), NexusError> {
         self.engine.cancel_active_turn().await
+    }
+
+    async fn stop_active_turn(&self) -> Result<(), NexusError> {
+        self.engine.stop_active_turn_native().await
     }
 
     async fn inject_with_accepted_event(
@@ -135,6 +143,14 @@ impl Adapter for SpawnSpecAdapter {
         self.engine.clear_live()
     }
 
+    fn is_alive(&self) -> bool {
+        self.engine.native_owner_alive().unwrap_or(true)
+    }
+
+    fn native_owner_alive(&self) -> Option<bool> {
+        self.engine.native_owner_alive()
+    }
+
     fn runtime_process_ids(&self) -> Option<nexus_common::RuntimeProcessIds> {
         self.engine.runtime_process_ids()
     }
@@ -164,6 +180,12 @@ impl Adapter for SpawnSpecAdapter {
 
     fn is_turn_busy(&self) -> bool {
         self.engine.is_turn_busy()
+    }
+
+    fn try_lock_turn_for_teardown(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        self.engine
+            .try_lock_turn_owned()
+            .map(|guard| Box::new(guard) as Box<dyn std::any::Any + Send + Sync>)
     }
 
     async fn wait_for_turn_idle(&self) {

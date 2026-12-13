@@ -19,6 +19,52 @@ use crate::state::{Store, WriteTxn};
 pub const STARTUP_REVIVE_STATE_KEY: &str = "startup_revive_state";
 pub const STARTUP_REVIVE_OPERATOR_STOPPED_KEY: &str = "startup_revive_operator_stopped";
 pub const RUNTIME_BINDING_EPOCH_PREFIX: &str = "runtime_binding_epoch:";
+// Control v1 carries this daemon-incarnation ordinal as an exact JSON integer. This proxy-only
+// bound must not alter runtime binding epochs' established SQLite CAST or Stop behavior.
+const CORE_EPOCH_KEY: &str = "core_epoch";
+const MAX_CORE_EPOCH: u64 = 9_007_199_254_740_991;
+
+/// Neutral lifecycle intent lives beside the existing stop tombstones and binding epochs.
+pub const RUNTIME_RECOVERY_INTENT_PREFIX: &str = "runtime_recovery_intent:";
+
+pub fn runtime_recovery_intent_key(runtime_id: &str) -> String {
+    format!("{RUNTIME_RECOVERY_INTENT_PREFIX}{runtime_id}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeRecoveryIntent {
+    pub agent_id: String,
+    pub revision: u64,
+    pub desired: HarnessDesiredState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_absence: Option<RuntimeNativeAbsence>,
+    /// Durable replacement fence; inactive successors do not restore historical ownership.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+}
+
+/// Positive cleanup evidence, never an inference from a missing process cache or an exit timer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuntimeNativeAbsence {
+    pub intent_revision: u64,
+    pub binding_epoch: String,
+}
+
+impl RuntimeRecoveryIntent {
+    fn validate(&self) -> Result<(), NexusError> {
+        if self.agent_id.is_empty()
+            || self.revision == 0
+            || self.revision >= MAX_RUNTIME_SUPERVISION_REVISION
+        {
+            return Err(NexusError::Store(
+                "runtime recovery intent is invalid or exhausted".into(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 pub fn runtime_binding_epoch_key(runtime_id: &str) -> String {
     format!("{RUNTIME_BINDING_EPOCH_PREFIX}{runtime_id}")
@@ -34,12 +80,33 @@ pub(crate) async fn bump_runtime_binding_epoch_in_txn(
     runtime_id: &str,
     now_ms: i64,
 ) -> Result<(), NexusError> {
+    bump_epoch_in_txn(tx, &runtime_binding_epoch_key(runtime_id), now_ms).await
+}
+
+/// Core-only validation: never let the proxy's counter reset corrupt values or wrap.
+fn parse_epoch(raw: &str, maximum: u64) -> Result<u64, NexusError> {
+    let invalid = || NexusError::Store("invalid daemon state epoch".into());
+    if raw.is_empty()
+        || !raw.bytes().all(|byte| byte.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
+        return Err(invalid());
+    }
+    let value = raw.parse::<u64>().map_err(|_| invalid())?;
+    if value > maximum {
+        return Err(invalid());
+    }
+    Ok(value)
+}
+
+/// The one increment algorithm, always under the identity writer held by the caller.
+async fn bump_epoch_in_txn(tx: &WriteTxn, key: &str, now_ms: i64) -> Result<(), NexusError> {
     tx.execute(
         "INSERT INTO daemon_state (key, value, updated_at) VALUES (?1, '1', ?2) \
          ON CONFLICT(key) DO UPDATE SET \
          value = CAST(CAST(daemon_state.value AS INTEGER) + 1 AS TEXT), \
          updated_at = excluded.updated_at",
-        params![runtime_binding_epoch_key(runtime_id), now_ms],
+        params![key, now_ms],
     )
     .await?;
     Ok(())
@@ -314,18 +381,55 @@ impl<'a> DaemonState<'a> {
         DaemonState { store }
     }
 
+    /// Commit the boot marker even when the proxy ordinal is corrupt or exhausted. Only the
+    /// known numeric validation failure degrades proxy discovery; database failures still abort
+    /// and roll back both keys. Repeating the current marker never repairs or increments it.
     pub async fn set_boot_epoch(&self, epoch: &str, now: i64) -> Result<(), NexusError> {
-        self.store
-            .identity_conn()
-            .execute(
-                "INSERT INTO daemon_state (key, value, updated_at) VALUES ('boot_epoch', ?1, ?2) \
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, \
-                 updated_at = excluded.updated_at",
-                params![epoch, now],
-            )
-            .await
-            .map_err(store_err)?;
-        Ok(())
+        let tx = self
+            .store
+            .begin_identity_write_txn("set_boot_epoch")
+            .await?;
+        let result: Result<bool, NexusError> = async {
+            let changed = get_raw_in_txn(&tx, "boot_epoch").await?.as_deref() != Some(epoch);
+            let raw = get_raw_in_txn(&tx, CORE_EPOCH_KEY).await?;
+            let (advance, unavailable) = match raw.as_deref() {
+                None => (changed, !changed),
+                Some(raw) => match parse_epoch(raw, MAX_CORE_EPOCH) {
+                    Ok(value) if value < MAX_CORE_EPOCH => (
+                        true,
+                        if changed { value == MAX_CORE_EPOCH - 1 } else { value == 0 },
+                    ),
+                    // Keep the exact bad/exhausted numeric evidence; only discovery refuses it.
+                    _ => (false, true),
+                },
+            };
+            if changed {
+                if advance { bump_epoch_in_txn(&tx, CORE_EPOCH_KEY, now).await?; }
+                tx.execute(
+                    "INSERT INTO daemon_state (key, value, updated_at) VALUES ('boot_epoch', ?1, ?2) \
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, \
+                     updated_at = excluded.updated_at",
+                    params![epoch, now],
+                ).await?;
+            }
+            Ok(unavailable)
+        }.await;
+        match result {
+            Ok(unavailable) => {
+                tx.commit().await?;
+                if unavailable {
+                    // The sole production caller runs once per startup. No raw values or secrets.
+                    tracing::warn!(
+                        "proxy discovery unavailable: daemon core epoch is invalid or exhausted"
+                    );
+                }
+                Ok(())
+            }
+            Err(error) => {
+                tx.rollback(&error).await?;
+                Err(error)
+            }
+        }
     }
 
     pub async fn boot_epoch(&self) -> Result<Option<String>, NexusError> {
@@ -338,6 +442,21 @@ impl<'a> DaemonState<'a> {
             .await?
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| "0".to_string()))
+    }
+
+    /// Read the boot ordinal; missing/stored zero is unavailable and MAX is exhausted.
+    /// This reader never advances, initializes or repairs an epoch.
+    pub async fn current_core_epoch(&self) -> Result<u64, NexusError> {
+        match self.get_raw(CORE_EPOCH_KEY).await? {
+            None => Ok(0),
+            Some(value) => {
+                let epoch = parse_epoch(&value, MAX_CORE_EPOCH)?;
+                if epoch == MAX_CORE_EPOCH {
+                    return Err(NexusError::Store("daemon core epoch exhausted".into()));
+                }
+                Ok(epoch)
+            }
+        }
     }
 
     pub async fn startup_revive_state(&self) -> Result<Option<StartupReviveState>, NexusError> {
@@ -386,6 +505,25 @@ impl<'a> DaemonState<'a> {
             &mut StartupReviveOperatorStopped,
         ) -> Result<R, NexusError>,
     {
+        Box::pin(self.mutate_startup_revive_and_intent_checked_tx(label, now_ms, None, mutate))
+            .await
+    }
+
+    /// Optional intent metadata must never make an operator Stop, resume, or boot fail. Corrupt
+    /// or exhausted records stay invalid (conditional recovery fails closed); tombstones still win.
+    async fn mutate_startup_revive_and_intent_checked_tx<F, R>(
+        &self,
+        label: &str,
+        now_ms: i64,
+        intent: Option<(&str, &str, HarnessDesiredState, bool)>,
+        mutate: F,
+    ) -> Result<R, NexusError>
+    where
+        F: FnOnce(
+            &mut Option<StartupReviveState>,
+            &mut StartupReviveOperatorStopped,
+        ) -> Result<R, NexusError>,
+    {
         let txn = self.store.begin_identity_write_txn(label).await?;
         let res: Result<R, NexusError> = async {
             let mut state: Option<StartupReviveState> =
@@ -419,6 +557,75 @@ impl<'a> DaemonState<'a> {
                 write_json_in_txn(&txn, STARTUP_REVIVE_OPERATOR_STOPPED_KEY, &stopped, now_ms)
                     .await?;
             }
+            if let Some((rid, aid, desired, renew)) =
+                intent.filter(|(_, aid, _, _)| !aid.is_empty())
+            {
+                let key = runtime_recovery_intent_key(rid);
+                let raw = get_raw_in_txn(&txn, &key).await?;
+                let before = raw
+                    .as_deref()
+                    .map(serde_json::from_str::<RuntimeRecoveryIntent>);
+                // Native readiness of the canonical active owner, or a deliberate explicit
+                // resume, chooses this session durably even when boot revival is disabled.
+                let chooses_owner = if desired == HarnessDesiredState::Running {
+                    if renew { true } else {
+                        let mut rows = txn.query(
+                            "SELECT runtime_id FROM agent_runtimes WHERE agent_id=?1 AND active=1 AND stopped_at IS NULL ORDER BY started_at DESC LIMIT 1",
+                            params![aid],
+                        ).await?;
+                        rows.next().await.map_err(store_err)?.is_some_and(|row|
+                            get_text(&row, 0).is_ok_and(|owner| owner == rid))
+                    }
+                } else { false };
+                // A bad counter is not a veto on an explicit lifecycle action.
+                let next = match before {
+                    None => Some(RuntimeRecoveryIntent {
+                        agent_id: aid.into(),
+                        revision: 1,
+                        desired,
+                        native_absence: None,
+                        superseded_by: None,
+                    }),
+                    Some(Ok(old)) if old.validate().is_ok() && old.agent_id == aid => {
+                        if renew || old.desired != desired || (chooses_owner && old.superseded_by.is_some()) {
+                            Some(RuntimeRecoveryIntent {
+                                revision: old.revision + 1,
+                                desired,
+                                native_absence: None,
+                                superseded_by: if chooses_owner { None } else { old.superseded_by.clone() },
+                                ..old
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    write_json_in_txn(&txn, &key, &next, now_ms).await?;
+                }
+                if chooses_owner {
+                    let mut rows = txn.query(
+                        "SELECT d.key,d.value FROM daemon_state d JOIN agent_runtimes r ON d.key=?1||r.runtime_id WHERE r.agent_id=?2 AND r.runtime_id<>?3",
+                        params![RUNTIME_RECOVERY_INTENT_PREFIX, aid, rid],
+                    ).await?;
+                    let mut replaced = Vec::new();
+                    while let Some(row) = rows.next().await.map_err(store_err)? {
+                        let (Ok(old_key), Ok(old_raw)) = (get_text(&row, 0), get_text(&row, 1)) else { continue };
+                        let Ok(mut old) = serde_json::from_str::<RuntimeRecoveryIntent>(&old_raw) else { continue };
+                        // Optional malformed/exhausted metadata cannot veto an explicit action.
+                        if old.validate().is_err() || old.agent_id != aid || old.superseded_by.as_deref() == Some(rid) { continue; }
+                        old.revision += 1;
+                        old.native_absence = None;
+                        old.superseded_by = Some(rid.to_string());
+                        replaced.push((old_key, old));
+                    }
+                    drop(rows);
+                    for (old_key, old) in replaced {
+                        write_json_in_txn(&txn, &old_key, &old, now_ms).await?;
+                    }
+                }
+            }
             Ok(output)
         }
         .await;
@@ -430,6 +637,160 @@ impl<'a> DaemonState<'a> {
             Err(err) => {
                 let _ = txn.rollback(&err).await;
                 Err(err)
+            }
+        }
+    }
+
+    pub async fn runtime_recovery_intent(
+        &self,
+        runtime_id: &str,
+    ) -> Result<Option<RuntimeRecoveryIntent>, NexusError> {
+        let intent = self
+            .get_raw(&runtime_recovery_intent_key(runtime_id))
+            .await?
+            .map(|raw| decode_json::<RuntimeRecoveryIntent>("runtime recovery intent", &raw))
+            .transpose()?;
+        if let Some(intent) = &intent {
+            intent.validate()?;
+        }
+        Ok(intent)
+    }
+
+    /// Native readiness enrolls intent regardless of boot-revive configuration. A stop is never
+    /// cleared, and an existing running revision/budget is never renewed by ordinary readiness.
+    pub async fn enroll_runtime_recovery_intent(
+        &self,
+        runtime_id: &str,
+        agent_id: &str,
+        now_ms: i64,
+    ) -> Result<(), NexusError> {
+        Box::pin(self.mutate_startup_revive_and_intent_checked_tx(
+            "recovery_intent_enroll",
+            now_ms,
+            Some((runtime_id, agent_id, HarnessDesiredState::Running, false)),
+            |_, stopped| {
+                if stopped.contains(runtime_id, agent_id) {
+                    return Err(NexusError::Invalid("runtime is operator stopped".into()));
+                }
+                Ok(())
+            },
+        ))
+        .await
+    }
+
+    /// Single-use conditional admission in the same identity transaction as stop intent. Caller
+    /// holds the canonical lifecycle lease and spawn reservation and has verified native absence.
+    pub async fn claim_runtime_recovery(
+        &self,
+        runtime_id: &str,
+        agent_id: &str,
+        expected_revision: u64,
+        now_ms: i64,
+    ) -> Result<u64, NexusError> {
+        let txn = self
+            .store
+            .begin_identity_write_txn("runtime_recovery_claim")
+            .await?;
+        let result: Result<u64, NexusError> = async {
+            if expected_revision == 0 || expected_revision >= MAX_RUNTIME_SUPERVISION_REVISION {
+                return Err(NexusError::Invalid("invalid recovery revision".into()));
+            }
+            let stopped: StartupReviveOperatorStopped =
+                get_raw_in_txn(&txn, STARTUP_REVIVE_OPERATOR_STOPPED_KEY)
+                    .await?
+                    .map(|raw| decode_json(STARTUP_REVIVE_OPERATOR_STOPPED_KEY, &raw))
+                    .transpose()?
+                    .unwrap_or_default();
+            let key = runtime_recovery_intent_key(runtime_id);
+            let mut intent: RuntimeRecoveryIntent = get_raw_in_txn(&txn, &key)
+                .await?
+                .ok_or_else(|| NexusError::Invalid("runtime has no managed running intent".into()))
+                .and_then(|raw| decode_json("runtime recovery intent", &raw))?;
+            intent.validate()?;
+            if stopped.contains(runtime_id, agent_id)
+                || intent.agent_id != agent_id
+                || intent.desired != HarnessDesiredState::Running
+                || intent.superseded_by.is_some()
+                || intent.revision != expected_revision
+            {
+                return Err(NexusError::Invalid(
+                    "runtime recovery intent changed or was stopped".into(),
+                ));
+            }
+            intent.revision += 1;
+            intent.native_absence = None;
+            write_json_in_txn(&txn, &key, &intent, now_ms).await?;
+            Ok(intent.revision)
+        }
+        .await;
+        match result {
+            Ok(revision) => {
+                txn.commit().await?;
+                Ok(revision)
+            }
+            Err(error) => {
+                let _ = txn.rollback(&error).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Attest cleanup of this exact unpublished native owner. Admission/publication still use
+    /// the existing lifecycle lease; this transaction independently fences Stop, intent and
+    /// process-binding epochs. An uncertain or stale cleanup never becomes absence evidence.
+    pub async fn attest_runtime_native_absence(
+        &self,
+        runtime_id: &str,
+        agent_id: &str,
+        expected_revision: u64,
+        expected_binding_epoch: &str,
+        now_ms: i64,
+    ) -> Result<bool, NexusError> {
+        let txn = self
+            .store
+            .begin_identity_write_txn("runtime_native_absence")
+            .await?;
+        let result: Result<bool, NexusError> = async {
+            let stopped: StartupReviveOperatorStopped =
+                get_raw_in_txn(&txn, STARTUP_REVIVE_OPERATOR_STOPPED_KEY)
+                    .await?
+                    .map(|raw| decode_json(STARTUP_REVIVE_OPERATOR_STOPPED_KEY, &raw))
+                    .transpose()?
+                    .unwrap_or_default();
+            let key = runtime_recovery_intent_key(runtime_id);
+            let Some(raw) = get_raw_in_txn(&txn, &key).await? else {
+                return Ok(false);
+            };
+            let mut intent: RuntimeRecoveryIntent = decode_json("runtime recovery intent", &raw)?;
+            intent.validate()?;
+            let binding_epoch = get_raw_in_txn(&txn, &runtime_binding_epoch_key(runtime_id))
+                .await?
+                .unwrap_or_else(|| "0".into());
+            if stopped.contains(runtime_id, agent_id)
+                || intent.agent_id != agent_id
+                || intent.desired != HarnessDesiredState::Running
+                || intent.superseded_by.is_some()
+                || intent.revision != expected_revision
+                || binding_epoch != expected_binding_epoch
+            {
+                return Ok(false);
+            }
+            intent.native_absence = Some(RuntimeNativeAbsence {
+                intent_revision: expected_revision,
+                binding_epoch,
+            });
+            write_json_in_txn(&txn, &key, &intent, now_ms).await?;
+            Ok(true)
+        }
+        .await;
+        match result {
+            Ok(changed) => {
+                txn.commit().await?;
+                Ok(changed)
+            }
+            Err(error) => {
+                let _ = txn.rollback(&error).await;
+                Err(error)
             }
         }
     }
@@ -455,9 +816,15 @@ impl<'a> DaemonState<'a> {
         now_ms: i64,
     ) -> Result<bool, NexusError> {
         let agent = agent_id.unwrap_or_default();
-        self.mutate_startup_revive_checked_tx(
+        Box::pin(self.mutate_startup_revive_and_intent_checked_tx(
             "startup_revive_operator_stop",
             now_ms,
+            Some((
+                runtime_id,
+                agent,
+                HarnessDesiredState::OperatorStopped,
+                true,
+            )),
             |state, stopped| {
                 let mut changed = stopped.insert(runtime_id, agent);
                 if let Some(plan) = state.as_mut() {
@@ -473,7 +840,7 @@ impl<'a> DaemonState<'a> {
                 }
                 Ok(changed)
             },
-        )
+        ))
         .await
     }
 
@@ -485,43 +852,48 @@ impl<'a> DaemonState<'a> {
         now_ms: i64,
     ) -> Result<bool, NexusError> {
         let agent = agent_id.unwrap_or_default();
-        self.mutate_startup_revive_tx("startup_revive_operator_clear", now_ms, |state, stopped| {
-            let mut changed = stopped.remove(runtime_id, agent_id);
-            if let Some(plan) = state.as_mut() {
-                for c in &mut plan.candidates {
-                    if !c.matches(runtime_id, agent) {
-                        continue;
-                    }
-                    if c.state.is_unfinished() {
-                        c.state = StartupReviveCandidateState::Skipped;
-                        c.notice_status = StartupReviveNoticeStatus::None;
-                        c.reason_code = Some(if c.runtime_id == runtime_id {
-                            "resumed_by_operator".to_string()
-                        } else {
-                            "replaced".to_string()
-                        });
-                        changed = true;
-                    } else if c.state == StartupReviveCandidateState::Failed
-                        && c.runtime_id == runtime_id
-                    {
-                        c.state = StartupReviveCandidateState::Skipped;
-                        c.notice_status = StartupReviveNoticeStatus::None;
-                        c.reason_code = Some("resumed_by_operator".to_string());
-                        changed = true;
-                    } else if c.runtime_id != runtime_id
-                        && c.notice_status == StartupReviveNoticeStatus::Pending
-                    {
-                        c.notice_status = StartupReviveNoticeStatus::None;
-                        changed = true;
+        Box::pin(self.mutate_startup_revive_and_intent_checked_tx(
+            "startup_revive_operator_clear",
+            now_ms,
+            Some((runtime_id, agent, HarnessDesiredState::Running, true)),
+            |state, stopped| {
+                let mut changed = stopped.remove(runtime_id, agent_id);
+                if let Some(plan) = state.as_mut() {
+                    for c in &mut plan.candidates {
+                        if !c.matches(runtime_id, agent) {
+                            continue;
+                        }
+                        if c.state.is_unfinished() {
+                            c.state = StartupReviveCandidateState::Skipped;
+                            c.notice_status = StartupReviveNoticeStatus::None;
+                            c.reason_code = Some(if c.runtime_id == runtime_id {
+                                "resumed_by_operator".to_string()
+                            } else {
+                                "replaced".to_string()
+                            });
+                            changed = true;
+                        } else if c.state == StartupReviveCandidateState::Failed
+                            && c.runtime_id == runtime_id
+                        {
+                            c.state = StartupReviveCandidateState::Skipped;
+                            c.notice_status = StartupReviveNoticeStatus::None;
+                            c.reason_code = Some("resumed_by_operator".to_string());
+                            changed = true;
+                        } else if c.runtime_id != runtime_id
+                            && c.notice_status == StartupReviveNoticeStatus::Pending
+                        {
+                            c.notice_status = StartupReviveNoticeStatus::None;
+                            changed = true;
+                        }
                     }
                 }
-            }
-            changed
-        })
+                Ok(changed)
+            },
+        ))
         .await
     }
 
-    async fn get_raw(&self, key: &str) -> Result<Option<String>, NexusError> {
+    pub(crate) async fn get_raw(&self, key: &str) -> Result<Option<String>, NexusError> {
         let mut rows = self
             .store
             .identity_conn()

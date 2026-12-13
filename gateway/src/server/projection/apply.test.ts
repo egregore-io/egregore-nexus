@@ -1134,4 +1134,265 @@ describe("canonical Gateway projection application", () => {
       { message_id: "m_ack_same_ms", state: "acked", settled_at: 500, last_event_id: "delivery:ack_same_ms:1:acked" },
     ]);
   });
+
+  it("projects delivery_outcome_unknown as state='unknown' without peer failure, and lets same-ms delivered supersede it", async () => {
+    await expect(
+      applyCanonicalProjection(db, {
+        eventId: "delivery:unk_1:1:unknown",
+        daemonEpoch: "boot-t1098",
+        seq: 1,
+        occurredAt: 500,
+        kind: "delivery.settled",
+        version: 1,
+        payload: {
+          inFlightId: "unk_1",
+          messageId: "m_unk_peer",
+          recipientAgentId: "a_triage",
+          recipientSessionId: "s_triage",
+          state: "unknown",
+          attempt: 1,
+          failedAt: 500,
+          errorCode: "delivery_outcome_unknown",
+          errorReason: "headed_delivery_uncertain: composer unreadable after Enter",
+          errorDetails: null,
+        },
+      }),
+    ).resolves.toBe("applied");
+
+    expect(
+      (await db.execute(
+        "SELECT state, settled_at, error_json, last_event_id FROM delivery_outcomes WHERE message_id = 'm_unk_peer'",
+      )).rows,
+    ).toEqual([
+      {
+        state: "unknown",
+        settled_at: 500,
+        error_json: JSON.stringify({
+          code: "delivery_outcome_unknown",
+          reason: "headed_delivery_uncertain: composer unreadable after Enter",
+          details: null,
+        }),
+        last_event_id: "delivery:unk_1:1:unknown",
+      },
+    ]);
+    expect(
+      (await db.execute("SELECT COUNT(*) AS n FROM peer_delivery_failures")).rows[0]?.n,
+    ).toBe(0);
+
+    // Same-ms delivered must supersede unknown (phase rank 3 > 2).
+    await expect(
+      applyCanonicalProjection(db, {
+        eventId: "delivery:unk_1:1:delivered",
+        daemonEpoch: "boot-t1098",
+        seq: 2,
+        occurredAt: 500,
+        kind: "delivery.settled",
+        version: 1,
+        payload: {
+          inFlightId: "unk_1",
+          messageId: "m_unk_peer",
+          recipientAgentId: "a_triage",
+          recipientSessionId: "s_triage",
+          state: "delivered",
+          attempt: 1,
+          deliveredAt: 500,
+        },
+      }),
+    ).resolves.toBe("applied");
+
+    // Stale replay of unknown must not regress delivered back to unknown.
+    await expect(
+      applyCanonicalProjection(db, {
+        eventId: "delivery:unk_1:1:unknown",
+        daemonEpoch: "boot-t1098-b",
+        seq: 1,
+        occurredAt: 500,
+        kind: "delivery.settled",
+        version: 1,
+        payload: {
+          inFlightId: "unk_1",
+          messageId: "m_unk_peer",
+          recipientAgentId: "a_triage",
+          recipientSessionId: "s_triage",
+          state: "unknown",
+          attempt: 1,
+          failedAt: 500,
+          errorCode: "delivery_outcome_unknown",
+          errorReason: "headed_delivery_uncertain: composer unreadable after Enter",
+          errorDetails: null,
+        },
+      }),
+    ).resolves.toBe("duplicate");
+
+    expect(
+      (await db.execute("SELECT state FROM delivery_outcomes WHERE message_id = 'm_unk_peer'")).rows,
+    ).toEqual([{ state: "delivered" }]);
+  });
+
+  it("persists and preserves runtime_descriptors.started_at across same-session upserts, presence, stops, and relaunches", async () => {
+    await applyCanonicalProjection(db, {
+      eventId: "id:start",
+      daemonEpoch: "boot-1",
+      seq: 1,
+      occurredAt: 900,
+      kind: "identity.upserted",
+      version: 1,
+      payload: { agentId: "a_start", name: "starter", project: "default", defaultHarness: "claude" },
+    });
+    await applyCanonicalProjection(db, {
+      eventId: "rt:start:1",
+      daemonEpoch: "boot-1",
+      seq: 2,
+      occurredAt: 1000,
+      kind: "runtime.upserted",
+      version: 1,
+      payload: {
+        runtimeId: "r_start",
+        sessionId: "s_start_1",
+        agentId: "a_start",
+        harness: "claude",
+        transport: "pty",
+        presence: "online",
+        active: true,
+        startedAt: 950,
+      },
+    });
+    await applyCanonicalProjection(db, {
+      eventId: "rt:start:2",
+      daemonEpoch: "boot-1",
+      seq: 3,
+      occurredAt: 1500,
+      kind: "runtime.upserted",
+      version: 1,
+      payload: {
+        runtimeId: "r_start",
+        sessionId: "s_start_1",
+        agentId: "a_start",
+        harness: "claude",
+        transport: "pty",
+        presence: "busy",
+        active: true,
+      },
+    });
+    await applyCanonicalProjection(db, {
+      eventId: "pres:start:1",
+      daemonEpoch: "boot-1",
+      seq: 4,
+      occurredAt: 2000,
+      kind: "presence.changed",
+      version: 1,
+      payload: { runtimeId: "r_start", presence: "online" },
+    });
+    await applyCanonicalProjection(db, {
+      eventId: "stop:start:1",
+      daemonEpoch: "boot-1",
+      seq: 5,
+      occurredAt: 2200,
+      kind: "runtime.stopped",
+      version: 1,
+      payload: { runtimeId: "r_start" },
+    });
+    expect((await db.execute({
+      sql: "SELECT session_id, status, started_at, updated_at FROM runtime_descriptors WHERE runtime_id = 'r_start'",
+    })).rows[0]).toMatchObject({
+      session_id: "s_start_1",
+      status: "stopped",
+      started_at: 950,
+      updated_at: 2200,
+    });
+
+    // Relaunch with new session_id updates started_at to explicit startedAt or occurredAt fallback.
+    await applyCanonicalProjection(db, {
+      eventId: "rt:start:3",
+      daemonEpoch: "boot-1",
+      seq: 6,
+      occurredAt: 3100,
+      kind: "runtime.upserted",
+      version: 1,
+      payload: {
+        runtimeId: "r_start",
+        sessionId: "s_start_2",
+        agentId: "a_start",
+        harness: "claude",
+        transport: "pty",
+        presence: "online",
+        active: true,
+        startedAt: 3000,
+      },
+    });
+    expect((await db.execute({
+      sql: "SELECT session_id, started_at, updated_at FROM runtime_descriptors WHERE runtime_id = 'r_start'",
+    })).rows[0]).toMatchObject({ session_id: "s_start_2", started_at: 3000, updated_at: 3100 });
+
+    await applyCanonicalProjection(db, {
+      eventId: "rt:start:4",
+      daemonEpoch: "boot-1",
+      seq: 7,
+      occurredAt: 4000,
+      kind: "runtime.upserted",
+      version: 1,
+      payload: {
+        runtimeId: "r_start",
+        sessionId: "s_start_3",
+        agentId: "a_start",
+        harness: "claude",
+        transport: "pty",
+        presence: "online",
+        active: true,
+      },
+    });
+    expect((await db.execute({
+      sql: "SELECT session_id, started_at, updated_at FROM runtime_descriptors WHERE runtime_id = 'r_start'",
+    })).rows[0]).toMatchObject({ session_id: "s_start_3", started_at: 4000, updated_at: 4000 });
+
+    // Pre-migration legacy row with NULL started_at never fabricates start from a same-session upsert
+    // lacking explicit startedAt, but adopts a later explicit positive startedAt.
+    await db.execute({
+      sql: `INSERT INTO runtime_descriptors
+            (runtime_id, agent_id, session_id, harness, mode, status, started_at, updated_at)
+            VALUES ('r_legacy', 'a_start', 's_legacy', 'claude', 'headed', 'online', NULL, 4100)`,
+    });
+    await applyCanonicalProjection(db, {
+      eventId: "rt:legacy:1",
+      daemonEpoch: "boot-1",
+      seq: 8,
+      occurredAt: 5000,
+      kind: "runtime.upserted",
+      version: 1,
+      payload: {
+        runtimeId: "r_legacy",
+        sessionId: "s_legacy",
+        agentId: "a_start",
+        harness: "claude",
+        transport: "pty",
+        presence: "busy",
+        active: true,
+      },
+    });
+    expect((await db.execute({
+      sql: "SELECT started_at, updated_at FROM runtime_descriptors WHERE runtime_id = 'r_legacy'",
+    })).rows[0]).toMatchObject({ started_at: null, updated_at: 5000 });
+
+    await applyCanonicalProjection(db, {
+      eventId: "rt:legacy:2",
+      daemonEpoch: "boot-1",
+      seq: 9,
+      occurredAt: 5200,
+      kind: "runtime.upserted",
+      version: 1,
+      payload: {
+        runtimeId: "r_legacy",
+        sessionId: "s_legacy",
+        agentId: "a_start",
+        harness: "claude",
+        transport: "pty",
+        presence: "online",
+        active: true,
+        startedAt: 420,
+      },
+    });
+    expect((await db.execute({
+      sql: "SELECT started_at, updated_at FROM runtime_descriptors WHERE runtime_id = 'r_legacy'",
+    })).rows[0]).toMatchObject({ started_at: 420, updated_at: 5200 });
+  });
 });

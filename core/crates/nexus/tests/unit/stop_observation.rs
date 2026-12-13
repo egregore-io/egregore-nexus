@@ -49,8 +49,9 @@ async fn native_terminal_at_66ms_pushes_wake_within_one_10ms_tick() {
         backend.clone(),
         SessionId("s_target".into()),
         before,
-        publisher,
+        Some(publisher),
         CancellationToken::new(),
+        None,
         None,
     ));
     tokio::task::yield_now().await;
@@ -85,8 +86,9 @@ async fn cancel_ack_without_a_native_terminal_never_manufactures_idle() {
         backend.clone(),
         SessionId("s_target".into()),
         before,
-        publisher,
+        Some(publisher),
         CancellationToken::new(),
+        None,
         None,
     ));
     tokio::task::yield_now().await;
@@ -109,8 +111,9 @@ async fn replacement_owner_or_revision_regression_cannot_finish_the_old_stop() {
             Arc::new(ObservedBackend(Mutex::new(after))),
             SessionId("s_target".into()),
             before,
-            publisher,
+            Some(publisher),
             CancellationToken::new(),
+            None,
             None,
         )
         .await;
@@ -133,10 +136,73 @@ async fn shutdown_cancels_the_bounded_watch_without_publishing() {
         )))),
         SessionId("s_target".into()),
         before,
-        publisher,
+        Some(publisher),
         shutdown,
+        None,
         None,
     )
     .await;
     assert!(frames.try_recv().is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn native_stop_terminal_wakes_queued_work_once_without_a_gateway_listener() {
+    let before = observation(TurnState::NativeOpen, "owner", 7);
+    let backend = Arc::new(ObservedBackend(Mutex::new(before.clone())));
+    let woken = Arc::new(Mutex::new(Vec::<SessionId>::new()));
+    let captured = woken.clone();
+    let wake: StopQueueWake =
+        Arc::new(move |session| captured.lock().unwrap().push(session.clone()));
+    let task = tokio::spawn(watch_stop_observation(
+        backend.clone(),
+        SessionId("s_exact".into()),
+        before,
+        None,
+        CancellationToken::new(),
+        None,
+        Some(wake),
+    ));
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(66)).await;
+    assert!(
+        woken.lock().unwrap().is_empty(),
+        "cancel ACK must not release queued input"
+    );
+    *backend.0.lock().unwrap() = observation(TurnState::VerifiedIdle, "owner", 8);
+    tokio::time::advance(Duration::from_millis(10)).await;
+    task.await.unwrap();
+    assert_eq!(*woken.lock().unwrap(), vec![SessionId("s_exact".into())]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unconfirmed_or_replaced_stop_cannot_wake_queued_work() {
+    for (after, shutdown_now) in [
+        (observation(TurnState::NativeOpen, "owner", 8), false),
+        (
+            observation(TurnState::VerifiedIdle, "replacement", 8),
+            false,
+        ),
+        (observation(TurnState::VerifiedIdle, "owner", 6), false),
+        (observation(TurnState::VerifiedIdle, "owner", 8), true),
+    ] {
+        let woken = Arc::new(Mutex::new(Vec::<SessionId>::new()));
+        let captured = woken.clone();
+        let wake: StopQueueWake =
+            Arc::new(move |session| captured.lock().unwrap().push(session.clone()));
+        let shutdown = CancellationToken::new();
+        if shutdown_now {
+            shutdown.cancel();
+        }
+        watch_stop_observation(
+            Arc::new(ObservedBackend(Mutex::new(after))),
+            SessionId("s_exact".into()),
+            observation(TurnState::NativeOpen, "owner", 7),
+            None,
+            shutdown,
+            None,
+            Some(wake),
+        )
+        .await;
+        assert!(woken.lock().unwrap().is_empty());
+    }
 }

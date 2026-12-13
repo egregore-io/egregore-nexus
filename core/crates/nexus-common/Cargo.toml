@@ -14,6 +14,7 @@ name = "nexus_common"
 path = "src/lib.rs"
 
 [dependencies]
+semver = "1"
 nexus-contracts = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -24,7 +25,18 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 figment = { workspace = true }
 sha2 = { workspace = true }
+hex = "0.4"
 tokio = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { workspace = true, features = ["async-secret-service", "tokio", "crypto-rust"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { workspace = true, features = ["apple-native"] }
+
+[target.'cfg(windows)'.dependencies.keyring]
+workspace = true
+features = ["windows-native"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

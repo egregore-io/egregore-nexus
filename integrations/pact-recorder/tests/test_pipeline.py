@@ -74,7 +74,7 @@ class PipelineTests(unittest.TestCase):
 import importlib.abc, sys
 class RefuseSDK(importlib.abc.MetaPathFinder):
  def find_spec(self, fullname, path=None, target=None):
-  if fullname in ('nexus', 'egregore_nexus') or fullname.startswith(('nexus.', 'nexus_sdk', 'egregore_nexus.')):
+  if fullname in ('nexus', 'egregore.nexus') or fullname.startswith(('nexus.', 'nexus_sdk', 'egregore.nexus.')):
    raise AssertionError('SDK must not be imported')
 sys.meta_path.insert(0, RefuseSDK())
 import nexus_pact_recorder.pipeline

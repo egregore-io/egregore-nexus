@@ -28,5 +28,5 @@ test('SDK owns the exact MIT ws dependency and exports its live and lossless sur
   for (const path of paths) digest.update(path + '\0' + createHash('sha256').update(await readFile(new URL(path, root))).digest('hex') + '\n');
   assert.equal(paths.length, 19);
   assert.equal(digest.digest('hex'), '82fda3fce45378d4be16230987eaf1eb07617c437c29e0e9da524209d6f55e6f');
-  for (const name of ['Client', 'AcpChannel', 'AcpChannelError', 'AcpRemoteError', 'JsonNumber', 'AcpProtocolError', 'parseAcpJson', 'parseAcpMessage', 'stringifyAcpJson']) assert.equal(typeof sdk[name], 'function', name);
+  for (const name of ['Client', 'AcpChannel', 'AcpChannelError', 'AcpRemoteError', 'JsonNumber', 'AcpProtocolError', 'parseAcpJson', 'parseAcpMessage', 'stringifyAcpJson', 'Messaging', 'TransportError', 'Mcp', 'McpError']) assert.equal(typeof sdk[name], 'function', name);
 });

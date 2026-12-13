@@ -27,6 +27,7 @@ import {
 } from "./aguiConversation";
 import type { AguiConversationState } from "./aguiConversation";
 import type { Block, PaneMessage } from "./types";
+import { asLocalOperatorHandler } from "../../test/localOperator";
 
 afterEach(() => {
   document.cookie = "nexus_csrf=; Max-Age=0; Path=/";
@@ -394,7 +395,7 @@ describe("AguiWebSocketSource", () => {
             },
           }),
         fetchHandler: (request) =>
-          handleConversationPromptPost(request, {
+          asLocalOperatorHandler(handleConversationPromptPost)(request, {
             env: { NEXUS_WEB_AUTH_MODE: "local" },
             commandIngress: {
               nexusHome: "/tmp/current-browser-exact-contract",

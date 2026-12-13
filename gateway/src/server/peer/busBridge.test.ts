@@ -1,3 +1,5 @@
+// @vitest-environment node
+import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -5,12 +7,13 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { AddressInfo } from "node:net";
 import type { Client } from "@libsql/client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { isLocalOperatorCaller } from "@server/auth/webAuthMode";
 import { handle } from "@server/api/router";
 import { GatewayError, type CommandIntentSender, type GatewayCallerIdentity } from "@server/api/http";
 import { COMMAND_KINDS } from "@server/command/ingress";
+import type { callDaemonQuery } from "@server/daemon/ipc";
 import { applyCanonicalProjection, type CanonicalProjectionEvent } from "@server/projection/apply";
 import {
   canonicalDmHistory,
@@ -22,8 +25,10 @@ import { GatewayChangeBus } from "@server/store/changeBus";
 import { createGatewayStore } from "@server/store/client";
 import { Kind, Locality, Tier, type SendRequest } from "@shared/types";
 import { PEER_BUS_RPC_METHODS, PeerBusBridge } from "./busBridge";
+import { PeerDeliveryFailureReporter, failureReportId } from "./deliveryFailure";
 import { PeerLinkManager } from "./manager";
 import { PEER_WS_PATH } from "./protocol";
+import { bindPeerDmDelivery, getPeerLink } from "./store";
 
 interface LocalThreadState {
   threadId: string;
@@ -73,7 +78,7 @@ afterEach(async () => {
 async function createBusNode(
   name: string,
   operatorName: string,
-  options: { allowTalkMode?: boolean } = {},
+  options: { allowTalkMode?: boolean; consumerQuery?: typeof callDaemonQuery } = {},
 ): Promise<BusNodeHarness> {
   const folder = await mkdtemp(join(tmpdir(), `nexus-peer-bus-${name}-`));
   const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
@@ -295,6 +300,7 @@ async function createBusNode(
 
   bridge = new PeerBusBridge({
     manager,
+    consumerQuery: options.consumerQuery,
     db: () => db,
     commands,
     changeBus: bus,
@@ -442,6 +448,60 @@ async function connectPair(
 }
 
 describe("PeerBusBridge (two-node shared channels, membership sync, and name@node DMs)", () => {
+  it("delivers opaque bytes to the peer and exposes only unexpired visible status keys", async () => {
+    const future = Date.now() + 60000;
+    const visible = { key: "a_ok", payload: "AA==", expiresAt: future, sequence: 7 };
+    const consumerQuery = vi.fn(async (method: string) => method === "bus.send" ? { id: "accepted" } : {
+      cursor: 9, deliveries: [visible, { ...visible, key: "a_hidden", sequence: 8 },
+        { ...visible, expiresAt: 1, sequence: 9 }],
+    });
+    const desk = await createBusNode("desk", "owner");
+    const box2 = await createBusNode("box2", "operator", {
+      consumerQuery: consumerQuery as unknown as typeof callDaemonQuery,
+    });
+    await seedLocalAgent(box2.db, { agentId: "a_ok", name: "worker" });
+    await seedLocalAgent(box2.db, { agentId: "a_hidden", name: "hidden" });
+    await connectPair(desk, box2);
+    await box2.manager.setVisibility("desk", "a_ok");
+    const post = (op: string, body: unknown) => desk.manager.callRpc("box2", "bus." + op, {
+      from: "alice", kind: "agent", body,
+    });
+    const envelope = { to: "worker", payload: "AP+A", headers: { k: "opaque" } };
+    expect(await post("send", envelope)).toEqual({ id: "accepted" });
+    expect(consumerQuery).toHaveBeenCalledWith("bus.send", expect.objectContaining({
+      ...envelope, targetAgentId: "a_ok",
+    }), expect.objectContaining({ name: "alice@desk", access: "peer", tier: "agent" }));
+    await expect(post("send", { ...envelope, to: "hidden" })).rejects.toMatchObject({ status: 404 });
+    await expect(post("receive", { name: "worker" })).rejects.toMatchObject({ status: 403 });
+    expect(await post("receive", { channel: "sys.agent.status" })).toEqual({
+      deliveries: [{ ...visible, origin: "nexus@box2" }], cursor: 9,
+    });
+    await expect(post("send", { channel: "shared", payload: "YQ==" })).rejects.toMatchObject({ status: 403 });
+    await expect(post("receive", { channel: "shared" })).rejects.toMatchObject({ status: 403 });
+    expect(consumerQuery).toHaveBeenCalledTimes(2);
+  });
+
+  it("forwards opaque channel traffic on unrestricted owner links only", async () => {
+    const consumerQuery = vi.fn(async (method: string) => method === "bus.send"
+      ? { id: "accepted" } : { cursor: 4, deliveries: [] });
+    const desk = await createBusNode("desk", "owner");
+    const box2 = await createBusNode("box2", "operator", {
+      consumerQuery: consumerQuery as unknown as typeof callDaemonQuery,
+    });
+    await connectPair(desk, box2);
+    const post = (op: string, body: unknown) => desk.manager.callRpc("box2", "bus." + op, {
+      from: "alice", kind: "agent", body,
+    });
+    const envelope = { channel: "shared", key: "k", payload: "AP+A", headers: { x: "opaque" } };
+    expect(await post("send", envelope)).toEqual({ id: "accepted" });
+    expect(consumerQuery).toHaveBeenCalledWith("bus.send", expect.objectContaining(envelope),
+      expect.objectContaining({ name: "alice@desk", access: "peer" }));
+    expect(await post("receive", { channel: "shared", cursor: 4 })).toEqual({ cursor: 4, deliveries: [] });
+    await expect(post("send", { ...envelope, channel: "sys.agent.status" })).rejects.toMatchObject({ status: 403 });
+    await expect(post("receive", { name: "alice" })).rejects.toMatchObject({ status: 403 });
+    expect(consumerQuery).toHaveBeenCalledTimes(2);
+  });
+
   it("a committed two-node DM keeps its receipt while a later terminal error returns a separate exact-sender notification", async () => {
     const desk = await createBusNode("desk", "owner", { allowTalkMode: true });
     const box2 = await createBusNode("box2", "operator", { allowTalkMode: true });
@@ -2063,5 +2123,428 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     expect(
       (await hostNode.db.execute("SELECT message_id FROM bus_messages WHERE body = 'r2-th-msg'")).rows,
     ).toHaveLength(1);
+  });
+
+  it("post-bind bound.remoteMessageId preserves stored peerLinkGeneration and witness for failure-report replay", async () => {
+    const hostNode = await createBusNode("owner", "Owner");
+    const milan = await createBusNode("milan", "MilanOwner");
+    await seedLocalAgent(hostNode.db, { agentId: "a_owner_alpha", name: "alpha" });
+    await seedLocalAgent(milan.db, { agentId: "a_milan_bravo", name: "bravo" });
+
+    await hostNode.manager.createInboundLink("milan", "nxlink_post_bind_prov_1234", "owner");
+    await milan.manager.addOutboundLink("owner", hostNode.url, "nxlink_post_bind_prov_1234", "owner");
+    await waitFor(
+      () => hostNode.manager.isPeerConnected("milan") && milan.manager.isPeerConnected("owner"),
+    );
+    await hostNode.manager.syncLocalRosterNow(true);
+    await milan.manager.syncLocalRosterNow(true);
+
+    const link = (await getPeerLink(hostNode.db, "milan"))!;
+    expect(link).toBeTruthy();
+    expect(link.remoteNodeId).toBeTruthy();
+
+    // Strict command-submit double matching nexus-store's matching_existing_command rule.
+    const committedRequests = new Map<string, string>();
+    const committedReceipts = new Map<string, { messageId: string }>();
+    const strictCommands: CommandIntentSender = {
+      async submit<T = unknown>(
+        kind: string,
+        req: unknown,
+        caller?: GatewayCallerIdentity,
+        opts?: { idempotencyKey?: string },
+      ): Promise<T> {
+        const key = opts?.idempotencyKey ?? "missing";
+        const canonical = JSON.stringify({ kind, caller, req });
+        const existingReq = committedRequests.get(key);
+        if (existingReq !== undefined) {
+          if (existingReq !== canonical) {
+            throw new Error("idempotency key already belongs to a different command request");
+          }
+          return committedReceipts.get(key) as T;
+        }
+        committedRequests.set(key, canonical);
+        const receipt = { messageId: `notif_${committedReceipts.size + 1}` };
+        committedReceipts.set(key, receipt);
+        return receipt as T;
+      },
+    };
+    const reporter = new PeerDeliveryFailureReporter({
+      db: () => hostNode.db,
+      manager: hostNode.manager,
+      commands: strictCommands,
+      localOperatorName: () => hostNode.operatorName,
+    });
+
+    const agentCaller: GatewayCallerIdentity = {
+      id: "a_owner_alpha",
+      agentId: "a_owner_alpha",
+      name: "alpha",
+      project: "default",
+      kind: Kind.Agent,
+      locality: Locality.Local,
+      tier: Tier.Agent,
+      sessionId: "s_a_owner_alpha",
+      runtimeId: "rt_a_owner_alpha",
+      credentialFacet: "local",
+    };
+    const idemKey = "idem-post-bind-race-1";
+    const deliveryId = `dm_${createHash("sha256")
+      .update(`${hostNode.name}\0${agentCaller.agentId}\0${idemKey}`, "utf8")
+      .digest("hex")
+      .slice(0, 32)}`;
+    const localMessageId = `peer_dm_out_${createHash("sha256")
+      .update(`${hostNode.name}\0${deliveryId}`, "utf8")
+      .digest("hex")
+      .slice(0, 24)}`;
+
+    // Seed initial uncertain-receipt binding (remote_message_id = NULL, zero bus_messages rows).
+    await bindPeerDmDelivery(hostNode.db, {
+      originNode: hostNode.name,
+      deliveryId,
+      callerKey: agentCaller.agentId!,
+      peerNode: "milan",
+      targetName: "bravo",
+      targetAgentId: "a_milan_bravo",
+      localMessageId,
+      peerLinkId: link.linkId,
+      peerNodeId: link.remoteNodeId,
+      peerLinkGeneration: link.generation,
+      senderAgentId: agentCaller.agentId,
+      senderName: agentCaller.name,
+      senderKind: Kind.Agent,
+      senderLocality: Locality.Local,
+      now: 100,
+    });
+    expect((await hostNode.db.execute("SELECT COUNT(*) AS n FROM bus_messages")).rows[0]!.n).toBe(0);
+
+    // Hold DM retry right between getPeerDmDelivery (remoteMessageId = null) and bindPeerDmDelivery.
+    const origExecute = hostNode.db.execute.bind(hostNode.db);
+    let reachedBind!: () => void;
+    const bindReached = new Promise<void>((resolve) => { reachedBind = resolve; });
+    let releaseBind!: () => void;
+    const bindGate = new Promise<void>((resolve) => { releaseBind = resolve; });
+    let holdNextBind = true;
+    const executeSpy = vi.spyOn(hostNode.db, "execute").mockImplementation(async (stmt: unknown) => {
+      const sql = typeof stmt === "string" ? stmt : (stmt as { sql?: string })?.sql ?? "";
+      if (holdNextBind && sql.includes("INSERT OR IGNORE INTO peer_dm_deliveries")) {
+        holdNextBind = false;
+        reachedBind();
+        await bindGate;
+      }
+      return origExecute(stmt as Parameters<Client["execute"]>[0]);
+    });
+
+    const retryPromise = hostNode.bridge.trySendRemoteDm(
+      {
+        to: { verb: "dm", agentId: "a_milan_bravo", name: "bravo@milan" },
+        body: "hello post-bind",
+      },
+      agentCaller,
+      idemKey,
+    );
+    await bindReached;
+
+    // While retry is held, failure report arrives and CAS-binds remote_message_id without creating bus_messages.
+    const reportFields = {
+      deliveryId,
+      remoteMessageId: "m_milan_remote_1",
+      failedRecipientAgentId: "a_milan_bravo",
+      originGeneration: link.generation,
+      attempt: 1,
+      errorCode: "receiver_delivery_failed" as const,
+    };
+    const report = { ...reportFields, reportId: failureReportId(reportFields) };
+    const ctx = { peerNode: "milan", linkMode: "owner" as const, linkGeneration: link.generation };
+    const firstNotice = await reporter.receive(report, ctx);
+    expect(firstNotice).toEqual({ ok: true, messageId: "notif_1" });
+    expect((await hostNode.db.execute("SELECT COUNT(*) AS n FROM bus_messages")).rows[0]!.n).toBe(0);
+
+    // Release held retry -> takes post-bind `if (bound.remoteMessageId)` branch and creates origin bus_messages row.
+    releaseBind();
+    const ack = await retryPromise;
+    executeSpy.mockRestore();
+    expect(ack).toEqual({ messageId: localMessageId });
+    expect(milan.receivedDms).toHaveLength(0);
+
+    const originRows = await hostNode.db.execute({
+      sql: "SELECT provenance_json FROM bus_messages WHERE message_id = ?",
+      args: [localMessageId],
+    });
+    expect(originRows.rows).toHaveLength(1);
+    const provenance = JSON.parse(String(originRows.rows[0]!.provenance_json));
+    expect(provenance.peer).toMatchObject({
+      peerLinkId: link.linkId,
+      peerNodeId: link.remoteNodeId,
+      peerLinkGeneration: link.generation,
+      deliveryId,
+      remoteMessageId: "m_milan_remote_1",
+    });
+
+    // Replay failure report now that bus_messages exists -> succeeds cleanly with no 409 and no mismatch.
+    const replayNotice = await reporter.receive(report, ctx);
+    expect(replayNotice).toEqual(firstNotice);
+    expect(committedReceipts.size).toBe(1);
+  });
+
+  it("post-bind bound.remoteMessageId uses stored witness from bound even if peerLink generation/nodeId changed concurrently", async () => {
+    const hostNode = await createBusNode("owner", "Owner");
+    const milan = await createBusNode("milan", "MilanOwner");
+    await seedLocalAgent(hostNode.db, { agentId: "a_owner_alpha", name: "alpha" });
+    await seedLocalAgent(milan.db, { agentId: "a_milan_bravo", name: "bravo" });
+
+    await hostNode.manager.createInboundLink("milan", "nxlink_post_bind_wit_1234", "owner");
+    await milan.manager.addOutboundLink("owner", hostNode.url, "nxlink_post_bind_wit_1234", "owner");
+    await waitFor(
+      () => hostNode.manager.isPeerConnected("milan") && milan.manager.isPeerConnected("owner"),
+    );
+    await hostNode.manager.syncLocalRosterNow(true);
+    await milan.manager.syncLocalRosterNow(true);
+
+    const link = (await getPeerLink(hostNode.db, "milan"))!;
+    const agentCaller: GatewayCallerIdentity = {
+      id: "a_owner_alpha",
+      agentId: "a_owner_alpha",
+      name: "alpha",
+      project: "default",
+      kind: Kind.Agent,
+      locality: Locality.Local,
+      tier: Tier.Agent,
+      sessionId: "s_a_owner_alpha",
+      runtimeId: "rt_a_owner_alpha",
+      credentialFacet: "local",
+    };
+    const idemKey = "idem-post-bind-witness-2";
+    const deliveryId = `dm_${createHash("sha256")
+      .update(`${hostNode.name}\0${agentCaller.agentId}\0${idemKey}`, "utf8")
+      .digest("hex")
+      .slice(0, 32)}`;
+    const localMessageId = `peer_dm_out_${createHash("sha256")
+      .update(`${hostNode.name}\0${deliveryId}`, "utf8")
+      .digest("hex")
+      .slice(0, 24)}`;
+
+    await bindPeerDmDelivery(hostNode.db, {
+      originNode: hostNode.name,
+      deliveryId,
+      callerKey: agentCaller.agentId!,
+      peerNode: "milan",
+      targetName: "bravo",
+      targetAgentId: "a_milan_bravo",
+      localMessageId,
+      peerLinkId: link.linkId,
+      peerNodeId: link.remoteNodeId,
+      peerLinkGeneration: 1,
+      senderAgentId: agentCaller.agentId,
+      senderName: agentCaller.name,
+      senderKind: Kind.Agent,
+      senderLocality: Locality.Local,
+      now: 100,
+    });
+
+    // Hold right before getPeerLink in trySendRemoteDm (after getPeerDmDelivery returned remoteMessageId = null).
+    const origExecute = hostNode.db.execute.bind(hostNode.db);
+    let reachedLinkLookup!: () => void;
+    const linkLookupReached = new Promise<void>((resolve) => { reachedLinkLookup = resolve; });
+    let releaseLinkLookup!: () => void;
+    const linkLookupGate = new Promise<void>((resolve) => { releaseLinkLookup = resolve; });
+    let sawInitialDeliveryLookup = false;
+    let holdNextLinkLookup = true;
+    const executeSpy = vi.spyOn(hostNode.db, "execute").mockImplementation(async (stmt: unknown) => {
+      const sql = typeof stmt === "string" ? stmt : (stmt as { sql?: string })?.sql ?? "";
+      if (sql.includes("FROM peer_dm_deliveries")) {
+        sawInitialDeliveryLookup = true;
+      } else if (
+        sawInitialDeliveryLookup &&
+        holdNextLinkLookup &&
+        sql.includes("FROM peer_links l") &&
+        sql.includes("WHERE l.node_name = ?")
+      ) {
+        holdNextLinkLookup = false;
+        reachedLinkLookup();
+        await linkLookupGate;
+      }
+      return origExecute(stmt as Parameters<Client["execute"]>[0]);
+    });
+
+    const retryPromise = hostNode.bridge.trySendRemoteDm(
+      {
+        to: { verb: "dm", agentId: "a_milan_bravo", name: "bravo@milan" },
+        body: "hello concurrent witness",
+      },
+      agentCaller,
+      idemKey,
+    );
+    await linkLookupReached;
+
+    // Bind remote_message_id (as failure reporter CAS does) and concurrently mutate peer_links generation & remote_node_id.
+    await origExecute({
+      sql: "UPDATE peer_dm_deliveries SET remote_message_id = 'm_milan_remote_2' WHERE origin_node = ? AND delivery_id = ?",
+      args: [hostNode.name, deliveryId],
+    });
+    await origExecute({
+      sql: "UPDATE peer_links SET generation = 2, remote_node_id = '99999999-9999-4999-8999-999999999999' WHERE node_name = 'milan'",
+      args: [],
+    });
+
+    releaseLinkLookup();
+    const ack = await retryPromise;
+    executeSpy.mockRestore();
+    expect(ack).toEqual({ messageId: localMessageId });
+
+    const originRows = await hostNode.db.execute({
+      sql: "SELECT provenance_json FROM bus_messages WHERE message_id = ?",
+      args: [localMessageId],
+    });
+    const provenance = JSON.parse(String(originRows.rows[0]!.provenance_json));
+    expect(provenance.peer).toMatchObject({
+      peerLinkId: link.linkId,
+      peerNodeId: link.remoteNodeId,
+      peerLinkGeneration: 1,
+      deliveryId,
+      remoteMessageId: "m_milan_remote_2",
+    });
+  });
+
+  it("RED-3: waits for peer reconnect on explicit same-idempotencyKey retry of an unacknowledged DM and delivers with zero duplicates", async () => {
+    const desk = await createBusNode("desk", "owner");
+    const box2 = await createBusNode("box2", "operator");
+    await seedLocalAgent(box2.db, { agentId: "a_box2_claude", name: "claude", harness: "claude" });
+    await connectPair(desk, box2);
+
+    await waitFor(async () => {
+      const rows = await desk.db.execute("SELECT 1 FROM peer_remote_agents WHERE agent_id = 'a_box2_claude'");
+      return rows.rows.length === 1;
+    });
+
+    const link = (await getPeerLink(desk.db, "box2"))!;
+    expect(link).toBeTruthy();
+
+    const caller = humanCaller("owner");
+    const callerKey = caller.sessionId!;
+    const idemKey = "retry-while-reconnecting-1";
+    const deliveryId = `dm_${createHash("sha256")
+      .update(`${desk.name}\0${callerKey}\0${idemKey}`, "utf8")
+      .digest("hex")
+      .slice(0, 32)}`;
+    const localMessageId = `peer_dm_out_${createHash("sha256")
+      .update(`${desk.name}\0${deliveryId}`, "utf8")
+      .digest("hex")
+      .slice(0, 24)}`;
+
+    await bindPeerDmDelivery(desk.db, {
+      originNode: desk.name,
+      deliveryId,
+      callerKey,
+      peerNode: "box2",
+      targetName: "claude",
+      targetAgentId: "a_box2_claude",
+      localMessageId,
+      peerLinkId: link.linkId,
+      peerNodeId: link.remoteNodeId,
+      peerLinkGeneration: link.generation,
+      senderName: caller.name,
+      senderKind: Kind.Human,
+      senderLocality: Locality.Local,
+      now: Date.now(),
+    });
+
+    // Drop the active socket so desk is momentarily !isPeerConnected while auto-reconnecting.
+    const activeConn = (desk.manager as unknown as {
+      active: Map<string, { ws: { terminate: () => void } }>;
+    }).active.get("box2")!;
+    expect(activeConn).toBeTruthy();
+    activeConn.ws.terminate();
+    await waitFor(() => !desk.manager.isPeerConnected("box2"));
+
+    const retryReq = {
+      method: "POST" as const,
+      path: "/api/v1/messages",
+      query: {},
+      headers: { "idempotency-key": idemKey },
+      caller,
+      body: { to: { verb: "dm", name: "claude@box2" }, body: "retry during reconnect" },
+    };
+    const retryRes = await handle(retryReq, routerDepsFor(desk));
+    expect(retryRes.status).toBe(201);
+    expect(box2.receivedDms).toHaveLength(1);
+    expect(box2.receivedDms[0]).toMatchObject({
+      to: "claude",
+      from: "owner@desk",
+      body: "retry during reconnect",
+    });
+
+    const row = await desk.db.execute({
+      sql: "SELECT remote_message_id FROM peer_dm_deliveries WHERE origin_node = ? AND delivery_id = ?",
+      args: [desk.name, deliveryId],
+    });
+    expect(row.rows[0]?.remote_message_id).toBeTruthy();
+
+    // Replaying the same idempotency key again must stay idempotent with zero duplicates.
+    const replayRes = await handle(retryReq, routerDepsFor(desk));
+    expect(replayRes.status).toBe(201);
+    expect(replayRes.body).toEqual(retryRes.body);
+    expect(box2.receivedDms).toHaveLength(1);
+  });
+
+  it("shareThread falls back to daemon lookup when gateway.db threads projection misses, and accepts thread_id", async () => {
+    const desk = await createBusNode("desk", "owner");
+    const box2 = await createBusNode("box2", "milan");
+    await connectPair(desk, box2, "owner");
+
+    // Thread exists in the daemon store (e.g. created while Gateway was down, then daemon
+    // restarted cleanly without a declared overflow gap) but is absent from desk's gateway.db.
+    const daemonThreads = [
+      { threadId: "t_348b6b18000040008000000000000001", name: "beacon-milan", createdAt: 1_700_000_000_000 },
+      { threadId: "t_348b6b18000040008000000000000002", name: "by-id-only", createdAt: 1_700_000_000_001 },
+    ];
+    const lookupDaemonThread = vi.fn(async (nameOrId: string) =>
+      daemonThreads.find((t) => t.name === nameOrId || t.threadId === nameOrId),
+    );
+    const bridge = new PeerBusBridge({
+      manager: desk.manager,
+      db: () => desk.db,
+      commands: desk.commands,
+      changeBus: desk.bus,
+      localOperatorName: () => desk.operatorName,
+      lookupDaemonThread,
+    } as unknown as ConstructorParameters<typeof PeerBusBridge>[0]);
+    bridge.register();
+
+    // 1. Share by name when gateway.db has no row: resolves via daemon, backfills gateway.db, succeeds.
+    const byName = await bridge.shareThread("box2", "beacon-milan", "owner");
+    expect(byName).toMatchObject({
+      ok: true,
+      node: "box2",
+      thread: "beacon-milan",
+      threadId: "t_348b6b18000040008000000000000001",
+      shared: true,
+    });
+    expect(lookupDaemonThread).toHaveBeenCalledWith("beacon-milan");
+    const backfilled = await desk.db.execute({
+      sql: "SELECT thread_id, name, archived_at FROM threads WHERE thread_id = ?",
+      args: ["t_348b6b18000040008000000000000001"],
+    });
+    expect(backfilled.rows).toHaveLength(1);
+    expect(backfilled.rows[0]).toMatchObject({
+      thread_id: "t_348b6b18000040008000000000000001",
+      name: "beacon-milan",
+      archived_at: null,
+    });
+
+    // 2. Share by t_... thread_id: resolves canonical name and immutable threadId, succeeds.
+    const byId = await bridge.shareThread("box2", "t_348b6b18000040008000000000000002", "owner");
+    expect(byId).toMatchObject({
+      ok: true,
+      node: "box2",
+      thread: "by-id-only",
+      threadId: "t_348b6b18000040008000000000000002",
+      shared: true,
+    });
+
+    // 3. Control: genuinely missing thread still returns 404 local thread not found.
+    await expect(bridge.shareThread("box2", "does-not-exist", "owner")).rejects.toMatchObject({
+      code: "not_found",
+      status: 404,
+    });
   });
 });

@@ -47,9 +47,9 @@ pub enum AgentRef {
 }
 
 impl AgentRef {
-    /// Parse operator input: `a_*` tokens are ids, everything else is a name label.
+    /// Parse operator input: `a_*` and `h_*` tokens are durable ids, everything else is a name label.
     pub fn parse(token: &str) -> AgentRef {
-        if token.starts_with("a_") {
+        if token.starts_with("a_") || token.starts_with("h_") {
             AgentRef::Id(token.to_string())
         } else {
             AgentRef::Name(token.to_string())
@@ -146,6 +146,16 @@ impl<'a> Agents<'a> {
     pub async fn find_by_id(&self, agent_id: &str) -> Result<Option<AgentRow>, NexusError> {
         self.query_one("WHERE agent_id = ?1", params![agent_id])
             .await
+    }
+
+    /// Find the durable human owner identity (`h_*`, `role = 'owner'`).
+    pub async fn find_human_owner(&self) -> Result<Option<AgentRow>, NexusError> {
+        self.query_one(
+            "WHERE agent_id LIKE 'h_%' AND role = 'owner' AND disabled_at IS NULL \
+             ORDER BY created_at ASC, agent_id ASC LIMIT 1",
+            (),
+        )
+        .await
     }
 
     /// Find a durable identity by its globally unique public name.

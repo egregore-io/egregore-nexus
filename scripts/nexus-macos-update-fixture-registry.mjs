@@ -5,7 +5,13 @@ import { createReadStream, existsSync, readFileSync, statSync, writeFileSync } f
 import { createServer } from "node:http";
 import { basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { releasePackageNames, tarballName } from "./nexus-npm-release-layout.mjs";
+import { facade, gateway, releasePackageNames, tarballName, umbrella } from "./nexus-npm-release-layout.mjs";
+
+const REQUIRED_NON_MAC_NATIVE = [
+  `${facade}-linux-x64-gnu`,
+  `${facade}-linux-arm64-gnu`,
+  `${facade}-win32-x64-msvc`,
+];
 
 export function startFixtureRegistry(readyFile, archives, env) {
   const child = spawn(process.execPath, [fileURLToPath(import.meta.url), readyFile, ...archives], { env, stdio: "inherit" });
@@ -25,8 +31,12 @@ export function startFixtureRegistry(readyFile, archives, env) {
   }
 }
 
-function serve(readyFile, archives) {
-  if (!readyFile || ![3, 8].includes(archives.length)) throw new Error("Expected a readiness file and the complete candidate tarball set");
+function serve(readyFile, archives, options = {}) {
+  const allowPartialNative = options.allowPartialNative === true;
+  const expectedCounts = allowPartialNative ? [6] : [3, 8];
+  if (!readyFile || !expectedCounts.includes(archives.length)) {
+    throw new Error("Expected a readiness file and the complete candidate tarball set");
+  }
   const packages = new Map();
   const downloads = new Map();
   let version;
@@ -42,7 +52,22 @@ function serve(readyFile, archives) {
     packages.set("/" + manifest.name, { manifest, download, integrity });
     downloads.set(download, path);
   }
-  if (packages.size !== releasePackageNames(version).length) throw new Error("Incomplete candidate tarballs");
+  const expectedNames = allowPartialNative
+    ? [...REQUIRED_NON_MAC_NATIVE, facade, gateway, umbrella]
+    : releasePackageNames(version);
+  if (
+    packages.size !== expectedNames.length ||
+    expectedNames.some((name) => !packages.has("/" + name))
+  ) {
+    throw new Error("Incomplete candidate tarballs");
+  }
+  const omittedReleasePackages = new Set(
+    allowPartialNative
+      ? releasePackageNames(version)
+          .filter((name) => !packages.has("/" + name))
+          .map((name) => "/" + name)
+      : [],
+  );
 
   const server = createServer((request, response) => {
     if (request.method !== "GET" || !request.url?.startsWith("/")) {
@@ -71,11 +96,23 @@ function serve(readyFile, archives) {
       createReadStream(archive).pipe(response);
       return;
     }
+    if (omittedReleasePackages.has(path)) {
+      response
+        .writeHead(404, { "Content-Type": "application/json" })
+        .end(JSON.stringify({ error: "Not found (omitted in non-mac dry-run)" }));
+      return;
+    }
     response.writeHead(302, { Location: "https://registry.npmjs.org" + request.url }).end();
   });
   server.listen(0, "127.0.0.1", () => writeFileSync(readyFile, String(server.address().port), { flag: "wx" }));
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  serve(process.argv[2], process.argv.slice(3));
+  const args = process.argv.slice(2);
+  let allowPartialNative = false;
+  if (args[0] === "--allow-partial-native") {
+    allowPartialNative = true;
+    args.shift();
+  }
+  serve(args[0], args.slice(1), { allowPartialNative });
 }

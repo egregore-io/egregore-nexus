@@ -84,6 +84,9 @@ pub async fn maybe_setup(args: &[String]) -> Result<bool, String> {
         return Ok(false);
     }
     let home = lifecycle::nexus_home();
+    if !lifecycle::is_default_nexus_home(&home) {
+        return Ok(false);
+    }
     let Some(decision) = Decision::acquire(&home)? else {
         return Ok(false);
     };

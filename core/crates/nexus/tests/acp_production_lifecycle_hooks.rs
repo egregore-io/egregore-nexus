@@ -7,15 +7,19 @@
 //!   1. Fresh headless launches emit strictly body-free coarse lifecycle records to `broker`.
 //!   2. Revived/resumed headless launches emit coarse lifecycle records with collision-free
 //!      `occurrence_id`s to `broker`.
-//!   3. Permission authority stays fail-closed (`permission_port: None` -> `cancelled`, zero
-//!      operator offers created) while lifecycle records still reach `broker`.
+//!   3. Unattached headless ACP launches stay fail-closed (`permission_port: None` -> `cancelled`),
+//!      while production launches with `with_hook_decisions(broker)` forward shell permission
+//!      requests to `broker` (never silently auto-approving) and keep all lifecycle and permission
+//!      audit records strictly body-free.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt;
-use nexus::daemon::hook_decisions::HookDecisionBroker;
+use nexus::daemon::hook_decisions::{
+    DecisionReplyPayload, DecisionReplyResult, HookDecisionBroker,
+};
 use nexus::daemon::AppState;
 use nexus_agent::adapter::{HarnessCommand, HermesAdapter, OpenCodeAdapter};
 use nexus_agent::{Adapter, AdapterRegistry, LaunchCtx};
@@ -408,7 +412,105 @@ async fn daemon_production_hermes_fresh_headless_acp_records_coarse_lifecycle() 
 }
 
 #[tokio::test]
-async fn daemon_production_headless_acp_permission_stays_fail_closed_while_recording_lifecycle() {
+async fn daemon_unattached_headless_acp_permission_stays_fail_closed() {
+    let private = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        DaemonStore::open(private.path().join("identity.db").to_str().unwrap())
+            .await
+            .unwrap()
+            .compatibility_store(),
+    );
+    let outcome_path = private.path().join("permission-outcome.json");
+    let outcome_path_for_factory = outcome_path.clone();
+
+    let mut registry = AdapterRegistry::new();
+    registry.register(
+        &HarnessId::new("opencode").unwrap(),
+        Arc::new(move |ctx: LaunchCtx| {
+            Arc::new(OpenCodeAdapter::with_command_and_context(
+                HarnessCommand {
+                    program: env!("CARGO_BIN_EXE_nexus_model_fixture_acp").into(),
+                    args: vec![],
+                    cwd: ctx.cwd.clone(),
+                    env: vec![
+                        (
+                            "FAKE_ACP_PERMISSION".into(),
+                            json!({
+                                "toolCallId": "native-shell-unattached",
+                                "title": "Run shell command",
+                                "rawInput": {"command": "printf fail-closed", "cwd": "/fixture/workspace"},
+                                "options": [
+                                    {"optionId": "allow-once", "name": "Allow once", "kind": "allow_once"},
+                                    {"optionId": "reject-once", "name": "Reject", "kind": "reject_once"}
+                                ]
+                            })
+                            .to_string(),
+                        ),
+                        (
+                            "FAKE_ACP_PERMISSION_OUTCOME_PATH".into(),
+                            outcome_path_for_factory.display().to_string(),
+                        ),
+                    ],
+                },
+                ctx,
+            )) as Arc<dyn Adapter>
+        }),
+    );
+
+    let state = AppState::wire_with_registry(store.clone(), &Config::default(), registry);
+
+    let checked = std::panic::AssertUnwindSafe(async {
+        state.wait_for_runtime_identity_ready().await.unwrap();
+        let launched = state
+            .launch_agent(
+                serde_json::from_value(json!({
+                    "kind": "opencode",
+                    "name": "opencode-perm-unattached",
+                    "headless": true,
+                    "cwd": private.path()
+                }))
+                .unwrap(),
+                "default",
+                None,
+            )
+            .await
+            .unwrap();
+
+        state
+            .agent
+            .inject_turn(
+                &launched.session_id,
+                &secret_dm_batch("m_perm_unattached", "SECRET_PROD_PERM_UNATTACHED_111"),
+            )
+            .await
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !outcome_path.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("permission outcome file must be written");
+
+        let native: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&outcome_path).unwrap()).unwrap();
+        assert_eq!(
+            native["outcome"]["outcome"], "cancelled",
+            "unattached headless ACP launches without permission_port must remain fail-closed: {native}"
+        );
+    })
+    .catch_unwind()
+    .await;
+
+    state.teardown_owned_transports_for_shutdown().await;
+    if let Err(payload) = checked {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+#[tokio::test]
+async fn daemon_production_headless_acp_permission_forwards_to_broker_while_recording_lifecycle() {
     let private = tempfile::tempdir().unwrap();
     let store = Arc::new(
         DaemonStore::open(private.path().join("identity.db").to_str().unwrap())
@@ -483,6 +585,43 @@ async fn daemon_production_headless_acp_permission_stays_fail_closed_while_recor
             .await
             .unwrap();
 
+        let pending = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(item) = broker
+                    .open_pending_for_session(&launched.session_id.0)
+                    .into_iter()
+                    .next()
+                {
+                    return item;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("production headless ACP shell permission must open a broker offer");
+        assert_eq!(pending.session_id, launched.session_id.0);
+        assert_eq!(pending.runtime_id, launched.session_id.0);
+        assert_eq!(
+            pending.params["toolCall"]["rawInput"]["command"],
+            "printf fail-closed"
+        );
+        assert!(
+            !outcome_path.exists(),
+            "shell permission must wait for broker decision rather than auto-allowing"
+        );
+
+        let reply = broker
+            .respond_from_lens(
+                &launched.session_id.0,
+                &pending.request_id,
+                DecisionReplyPayload::Permission {
+                    runtime_id: launched.session_id.0.clone(),
+                    outcome: json!({ "outcome": "cancelled" }),
+                },
+            )
+            .await;
+        assert!(matches!(reply, DecisionReplyResult::Settled(_)));
+
         tokio::time::timeout(Duration::from_secs(5), async {
             while !outcome_path.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -495,25 +634,38 @@ async fn daemon_production_headless_acp_permission_stays_fail_closed_while_recor
             serde_json::from_slice(&std::fs::read(&outcome_path).unwrap()).unwrap();
         assert_eq!(
             native["outcome"]["outcome"], "cancelled",
-            "production headless ACP launches without permission_port must remain fail-closed: {native}"
+            "broker-cancelled headless ACP permission must settle to cancelled: {native}"
         );
         assert!(
             broker.open_pending_all().is_empty()
                 && broker
                     .open_pending_for_session(&launched.session_id.0)
                     .is_empty(),
-            "zero operator permission offers may be created when permission_port is unattached"
+            "zero pending offers may remain after broker cancellation"
         );
 
-        let records = wait_for_records(&broker, "lifecycle records alongside fail-closed permission", |recs| {
+        let records = wait_for_records(&broker, "lifecycle records alongside forwarded permission", |recs| {
             recs.iter()
                 .any(|r| r.event == "session/opened" && r.payload["openKind"] == "new")
                 && recs.iter().any(|r| r.event == "turn/started")
                 && recs.iter().any(|r| r.event == "session/update.plan")
                 && recs.iter().any(|r| r.event == "turn/completed")
+                && recs
+                    .iter()
+                    .any(|r| r.event == "session/request_permission.settled")
         })
         .await;
-        assert_body_free_acp_listener_records(&records, &launched.session_id.0, "opencode");
+        let listener_records: Vec<HarnessHookRecord> = records
+            .iter()
+            .filter(|r| r.kind == HookKind::Listener && r.acp_mapping == AcpMapping::SessionUpdate)
+            .cloned()
+            .collect();
+        assert_body_free_acp_listener_records(&listener_records, &launched.session_id.0, "opencode");
+        let serialized = serde_json::to_string(&records).unwrap();
+        assert!(
+            !serialized.contains("SECRET_PROD_") && !serialized.contains("printf fail-closed"),
+            "all hook_records.jsonl entries (lifecycle + permission) must remain body-free: {serialized}"
+        );
     })
     .catch_unwind()
     .await;

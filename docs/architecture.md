@@ -110,6 +110,71 @@ keys constrain stored evidence before hot reuse as well as cold launch, and cann
 for missing stored identity. Existing imported/global-store provenance is not inferred.
 See [distribution](distribution.md) for installation and recovery procedures.
 
+### Proxy plugin discovery
+
+`nexus plugin status egregore.proxy --json` uses the base ReadClient and normal
+authenticated daemon query route. It restores a reduced historical proxy grant
+reader and Control v1 health codec, all newly introduced against installed 7.5;
+these were not an existing shipped registry or control component in that base.
+The CLI never opens the identity database. An absent Nexus home returns absent
+without creating files. An existing home with no authenticated daemon returns
+unavailable. The canonical ID is `egregore.proxy`, with no historical-ID alias.
+
+The reader uses the historical `proxy_grants_state` and `core_epoch` keys in the
+existing daemon_state table; it creates no table, schema migration or registry
+writer. The existing main startup call to `set_boot_epoch` now authors the numeric
+`core_epoch` atomically with the boot marker in one identity transaction. A new
+boot advances an absent or valid counter (including canonical zero). Corrupt or
+exhausted counter values are preserved while the boot marker still commits;
+one fixed warning follows the successful startup write. Database read/write or
+commit failures still propagate and roll back. The reader only observes the
+ordinal: missing/stored zero is unavailable, values 1 through MAX_SAFE_INTEGER−1
+are usable, and invalid values or MAX_SAFE_INTEGER refuse discovery. Reaching
+MAX_SAFE_INTEGER also warns; subsequent boots do not reset or wrap it. Repeating
+the current boot marker does not repair or increment its counter. This policy
+is proxy-specific: the shared increment SQL preserves runtime binding counters'
+original CAST/overflow behavior, so proxy state cannot deny daemon startup or Stop. Registry, grant, status and installation objects reject
+unknown fields. Optional installation metadata pins canonical paths, version and
+a bounded complete inventory. Legacy metadata is unavailable. The first registration
+caller now uses a closed RegisterPlugin request through StoreClient, command_intents,
+the worker and the existing local-human-operator guard. The same registry gains a
+revision (historical closed `{grants}` records default to revision0), identity-transaction
+CAS, immutable grant ids and one active canonical grant. No new table is created.
+First registration uses the standard locked SemVer parser with u64 major/minor/patch
+and the canonical manifest's 128-byte version bound. Otherwise-valid larger numeric
+components are unsupported by this Core profile and refused before effects; the
+Node Control v1 schema is unchanged. Exact manifest/package version strings must
+still match; registration never normalizes them.
+The daemon provisions a single raw32 key at
+`plugins/egregore.proxy/grants/<grantId>/control.key` under its private home; HEX64
+key files are refused, not auto-detected. Keys never appear in argv or receipts.
+The existing command started_at/full-claim arm commits before filesystem publication.
+A second identity transaction rechecks that exact armed claim and registry CAS before
+provisioning, verifies files, then commits the grant and command result together.
+Filesystem and SQLite effects are not atomic: possible publication followed by failure
+is an unknown, retained, non-replayable command outcome. Normal unstarted commands can
+still be reclaimed; prompt/steer native outcomes and Stop policies are unchanged.
+No revocation, route lease, cancellation, process launcher or supervisor is added.
+**Standalone setup/process wiring and actual operator qualification remain separate.** Tests
+seed disposable records directly to qualify the future read projection; those
+fixtures do not establish an operational installation or registration interface.
+
+The reader requires exact inventory and manifest identity, owner-controlled
+regular files, a private control key and a signed health response advertising
+exactly the granted protocols. Genuine missing artifacts/manifest can report
+`proxy_not_installed` only without observed integrity failure. Mixed missing and
+tampered/extra files remain unavailable, as do symlink, permissions and missing
+key failures. The private NotFound classification produces fixed redacted public
+messages, never paths, endpoints, keys or raw filesystem errors. No outcome
+changes the registry. Bounds: 512 files, 1024 entries, depth 12, 4 MiB per file,
+16 MiB total, a 5 s discovery deadline and 1.5 s health timeout. Unix ownership
+proof is required; unsupported platforms refuse ready.
+
+Held-health completion rechecks files/key, the selected active grant set, epoch
+and registered caller credential. Status is an observation, not execution
+authority. Native routing, text manipulation and turn-boundary hooks remain
+separate future components; they must recheck authority at their own effects.
+
 ## Gateway ownership
 
 The Gateway is the canonical product backend. Its database stores:

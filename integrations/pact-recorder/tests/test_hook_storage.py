@@ -700,6 +700,73 @@ p.record(value)
         self.assertEqual(history["records"][0]["record"]["payload"]["event"]["invocationId"], "archive-ev-0")
         self.assertEqual(history["records"][-1]["record"]["payload"]["event"]["invocationId"], "archive-ev-19")
 
+    def test_open_and_rotate_avoid_per_row_extension_lookups_on_sealed_segments(self):
+        # T-141 Gap 1 repro: reopening a lane with rotated segments must NEVER do per-row
+        # handle.extension() random lookups on sealed segments (which blew the 30s worker timeout
+        # on 70k-87k sealed revisions), and rotating a new segment must not rescan older ones.
+        rec = self.storage.HookRecorder.open(self.root, BINDING, GENERATION, create=True, max_segment_bytes=4096)
+        try:
+            for i in range(6):
+                rec.record(event(f"perf-ev-{i}", {"kind": "text", "data": {"text": f"p-{i}-" + ("X" * 4500)}}))
+        finally:
+            rec.close()
+
+        native_mod = self.storage.load_native()
+        real_open_handle = native_mod.open_handle
+        opened_segments = []
+        extension_calls = []
+
+        class SpyHandle:
+            def __init__(self, inner, path):
+                self._inner = inner
+                self._path = path
+            def info(self):
+                return self._inner.info()
+            def extensions(self, *args, **kwargs):
+                return self._inner.extensions(*args, **kwargs)
+            def extension(self, *args, **kwargs):
+                extension_calls.append((Path(self._path).name, args, kwargs))
+                return self._inner.extension(*args, **kwargs)
+            def close(self):
+                return self._inner.close()
+
+        class SpyNative:
+            def __getattr__(self, name):
+                return getattr(native_mod, name)
+            def open_handle(self, path, *args, **kwargs):
+                opened_segments.append(Path(path).name)
+                return SpyHandle(real_open_handle(path, *args, **kwargs), path)
+
+        with patch.object(self.storage, "load_native", return_value=SpyNative()):
+            reopened = self.storage.HookRecorder.open(
+                self.root, BINDING, GENERATION, create=False, max_segment_bytes=4096,
+            )
+            self.addCleanup(reopened.close)
+            self.assertEqual(
+                extension_calls,
+                [],
+                "HookRecorder.open() must not call per-row handle.extension() on sealed segments",
+            )
+            sealed_count_on_open = len(opened_segments)
+            self.assertGreaterEqual(sealed_count_on_open, 3)
+
+            # Trigger one more rotation: only the newly sealed segment should be scanned,
+            # not all previously indexed sealed segments.
+            opened_segments.clear()
+            extension_calls.clear()
+            reopened.record(event("perf-ev-6", {"kind": "text", "data": {"text": "p-6-" + ("Y" * 4500)}}))
+            reopened.record(event("perf-ev-7", {"kind": "text", "data": {"text": "p-7-" + ("Z" * 4500)}}))
+            self.assertEqual(
+                extension_calls,
+                [],
+                "rotation must not call per-row handle.extension() when no segment is evicted",
+            )
+            self.assertLessEqual(
+                len([name for name in opened_segments if name.startswith("segment-")]),
+                2,
+                f"rotation must scan only newly sealed segments, got {opened_segments}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

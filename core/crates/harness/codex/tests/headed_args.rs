@@ -79,3 +79,26 @@ fn codex_headed_pty_args_uses_c_override_not_mcp_config() {
         "codex keeps its approval/sandbox bypass"
     );
 }
+
+#[test]
+fn tail_policy_replaces_the_default_bypass() {
+    use nexus_harness_codex::headed::keep_tail_policy;
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    let bypass = "--dangerously-bypass-approvals-and-sandbox";
+    for tail in [
+        s(&["-a", "on-request", "-s", "read-only"]),
+        s(&["--sandbox=workspace-write"]),
+        s(&["--full-auto"]),
+        s(&["-c", "approval_policy=never"]),
+    ] {
+        let mut argv = s(&["-c", "mcp_servers.x={}", bypass]);
+        argv.extend(tail.clone());
+        keep_tail_policy(&mut argv);
+        assert!(!argv.iter().any(|a| a == bypass), "{tail:?}");
+        assert!(argv.ends_with(&tail));
+    }
+    let mut argv = s(&["-c", "mcp_servers.x={}", bypass, "resume", "abc"]);
+    let before = argv.clone();
+    keep_tail_policy(&mut argv);
+    assert_eq!(argv, before, "no tail choice keeps the historical default");
+}

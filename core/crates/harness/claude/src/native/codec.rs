@@ -158,10 +158,26 @@ pub fn unresolved_text_pairing_event(
 
 /// A user prompt submitted into the native Claude session.
 pub fn user_input_event(text: impl Into<String>, prompt_id: Option<&str>) -> ClaudeNativeEvent {
+    user_input_event_with_occurrence(text, prompt_id, None)
+}
+
+/// A user prompt submitted into the native Claude session, disambiguated by hook log byte offset.
+///
+/// Claude Code reuses the active turn's `prompt_id` on mid-turn queued `UserPromptSubmit` hooks
+/// (T-141); including the monotonic `occurrence` offset keeps `clientMessageId` unique per
+/// submission while preserving the raw `promptId` field.
+pub fn user_input_event_with_occurrence(
+    text: impl Into<String>,
+    prompt_id: Option<&str>,
+    occurrence: Option<u64>,
+) -> ClaudeNativeEvent {
     let client_message_id = prompt_id
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        .map(|id| format!("claude_user:{id}"))
+        .map(|id| match occurrence {
+            Some(offset) => format!("claude_user:{id}:{offset}"),
+            None => format!("claude_user:{id}"),
+        })
         .unwrap_or_else(|| format!("claude_user_{}", uuid::Uuid::new_v4().simple()));
     ClaudeNativeEvent {
         kind: AgentUpdateKind::UserInput,
@@ -171,6 +187,31 @@ pub fn user_input_event(text: impl Into<String>, prompt_id: Option<&str>) -> Cla
             "clientMessageId": client_message_id,
         }),
     }
+}
+
+/// A user prompt submitted into the native Claude session with optional active-branch lineage
+/// (`parentUuid` and `supersedesClientMessageId`) so downstream materializers and history readers
+/// keep only the active branch when Claude rewinds/resubmits a pre-token turn (T-1174).
+pub fn user_input_event_with_lineage(
+    text: impl Into<String>,
+    prompt_id: Option<&str>,
+    occurrence: Option<u64>,
+    parent_uuid: Option<&str>,
+    supersedes_client_message_id: Option<&str>,
+) -> ClaudeNativeEvent {
+    let mut ev = user_input_event_with_occurrence(text, prompt_id, occurrence);
+    if let Some(obj) = ev.data.as_object_mut() {
+        if let Some(pu) = parent_uuid.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("parentUuid".to_string(), json!(pu));
+        }
+        if let Some(prev) = supersedes_client_message_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("supersedesClientMessageId".to_string(), json!(prev));
+        }
+    }
+    ev
 }
 
 /// A Claude tool-use/tool-result update.
@@ -256,6 +297,10 @@ pub fn turn_boundary_event(boundary: &TurnBoundary) -> ClaudeNativeEvent {
             ..
         } => {
             json!({ "status": "failed", "error": error, "errorDetails": error_details })
+        }
+        // Same shape the PTY transport publishes for an interrupted turn.
+        TurnBoundary::Interrupted { .. } => {
+            json!({ "status": "interrupted", "reason": "interrupted" })
         }
     };
     ClaudeNativeEvent {

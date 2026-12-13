@@ -18,6 +18,17 @@ from pathlib import Path
 class FenceError(Exception):
     pass
 
+_SQLITE_BUSY = getattr(sqlite3, 'SQLITE_BUSY', 5)
+_SQLITE_LOCKED = getattr(sqlite3, 'SQLITE_LOCKED', 6)
+
+def _is_lock_busy(error):
+    if not isinstance(error, sqlite3.OperationalError):
+        return False
+    code = getattr(error, 'sqlite_errorcode', None)
+    if type(code) is int:
+        return (code & 0xff) in (_SQLITE_BUSY, _SQLITE_LOCKED)
+    return str(error).strip().lower() in ('database is locked', 'database table is locked')
+
 def check(path, directory=False):
     info = path.lstat()
     if stat.S_ISLNK(info.st_mode) or not (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)):
@@ -57,7 +68,7 @@ try:
             connection.execute('BEGIN EXCLUSIVE')
             break
         except sqlite3.OperationalError as error:
-            if getattr(error, 'sqlite_errorcode', None) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            if not _is_lock_busy(error):
                 raise
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -71,7 +82,7 @@ except Exception as error:
     if connection is not None:
         connection.close()
     code = str(error) if isinstance(error, FenceError) else (
-        'recording_root_owned_or_abandoned' if isinstance(error, sqlite3.OperationalError) and getattr(error, 'sqlite_errorcode', None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+        'recording_root_owned_or_abandoned' if _is_lock_busy(error)
         else 'recording_root_lock_invalid')
     print(code, flush=True)
     sys.exit(1)

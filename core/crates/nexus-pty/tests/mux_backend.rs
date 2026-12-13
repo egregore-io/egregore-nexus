@@ -2927,3 +2927,90 @@ async fn screen_model_closes_viewer_output_when_mux_host_exits() {
         "subsequent attach() after exit must return an already-closed receiver"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mux_harness_records_child_exit_code_on_exit_event() {
+    // 1. Real child exiting with non-zero status via in-process mux host.
+    let tmp_real = TempMuxDir::new("exit-code-real");
+    let sid_real = format!("s_exit_code_real_{}", std::process::id());
+    let sock_real = mux_socket_path(&tmp_real.path, &sid_real);
+    let mut cfg = nexus_mux::MuxHostConfig::new(
+        &sid_real,
+        tmp_real.path.as_path(),
+        &sock_real,
+        "tok-exit-code-real",
+        "/bin/sh",
+    );
+    cfg.args = vec!["-c".into(), "IFS= read -r _; exit 42".into()];
+    cfg.cols = 80;
+    cfg.rows = 24;
+    cfg.cwd = Some(tmp_real.path.clone());
+
+    let harness = MuxHarness::spawn_in_process(cfg)
+        .await
+        .expect("spawn mux host");
+    assert_eq!(harness.last_exit_code(), None);
+    harness.attach().writer.write_bytes(b"\n").unwrap();
+    assert!(
+        wait_until_async(Duration::from_secs(3), || {
+            !harness.is_alive() && harness.last_exit_code().is_some()
+        })
+        .await,
+        "mux harness must observe exit event and record exit_code"
+    );
+    assert_eq!(harness.last_exit_code(), Some(Some(42)));
+
+    // 2. Mock host emitting Exit { exit_code: None } (e.g., signal termination).
+    let tmp_sig = TempMuxDir::new("exit-code-signal");
+    let sid_sig = "s_exit_code_signal";
+    let token = "tok-exit-sig";
+    let manifest = sample_manifest(&tmp_sig, sid_sig, token, std::process::id(), 4801);
+    write_manifest(&tmp_sig.path, &manifest).unwrap();
+    let mut listener = MuxListener::bind(&manifest.socket_path).unwrap();
+    let server = tokio::spawn(async move {
+        let stream = listener.accept().await.unwrap();
+        let (mut r, mut w) = tokio::io::split(stream);
+        let _ = read_client_frame(&mut r).await.unwrap();
+        write_host_frame(
+            &mut w,
+            &HostFrame::Hello {
+                session_id: sid_sig.into(),
+                protocol_version: nexus_mux::PROTOCOL_VERSION,
+                cols: 80,
+                rows: 24,
+                child_pid: Some(4801),
+                child_alive: true,
+            },
+        )
+        .await
+        .unwrap();
+        write_host_frame(
+            &mut w,
+            &HostFrame::Snapshot {
+                seq: 1,
+                viewer_input_seq: 0,
+                viewer_key_seq: 0,
+                cols: 80,
+                rows: 24,
+                bytes: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        write_host_frame(&mut w, &HostFrame::Exit { exit_code: None })
+            .await
+            .unwrap();
+    });
+
+    let sig_harness = MuxHarness::adopt(&tmp_sig.path, sid_sig).await.unwrap();
+    assert!(
+        wait_until_async(Duration::from_secs(3), || {
+            !sig_harness.is_alive() && sig_harness.last_exit_code().is_some()
+        })
+        .await,
+        "signal exit event must be recorded as Some(None)"
+    );
+    assert_eq!(sig_harness.last_exit_code(), Some(None));
+    let _ = server.await;
+}

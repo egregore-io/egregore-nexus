@@ -26,7 +26,7 @@ import importlib.abc, importlib.util, json, sys
 assert sys.flags.isolated == 1
 class NoStorage(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in {'pactree', 'nexus_pact_recorder', 'egregore_nexus'}:
+        if fullname.split('.')[0] in {'pactree', 'nexus_pact_recorder'} or (fullname + '.').startswith('egregore.nexus.'):
             raise AssertionError('projection must not import storage or SDK')
 sys.meta_path.insert(0, NoStorage())
 spec = importlib.util.spec_from_file_location('producer_projection', sys.argv[1])
@@ -77,7 +77,7 @@ async function bounded<T>(promise: Promise<T>): Promise<T> {
 describe.skipIf(!python || !lensPython || !lensSource)("installed direct producer compatibility", () => {
   it("preserves all producer forms and replacements through native commit/reopen/retry and Lens", async () => {
     const fixture = await fixtures();
-    execFileSync(python!, ["-I", "-c", "import importlib.util,pathlib,sys,nexus_pact_recorder; assert pathlib.Path(nexus_pact_recorder.__file__).is_relative_to(sys.prefix); assert importlib.util.find_spec('egregore_nexus') is None"], { timeout: 10_000 });
+    execFileSync(python!, ["-I", "-c", "import importlib.util,pathlib,sys,nexus_pact_recorder; assert pathlib.Path(nexus_pact_recorder.__file__).is_relative_to(sys.prefix); assert (importlib.util.find_spec('egregore') is None or importlib.util.find_spec('egregore.nexus') is None)"], { timeout: 10_000 });
     const root = await mkdtemp(join(tmpdir(), "nexus-producer-roundtrip-"));
     const config = { python: python!, root, gatewayUrl: binding.gateway };
     let executor: Awaited<ReturnType<typeof createRecordingDestination>> | undefined;

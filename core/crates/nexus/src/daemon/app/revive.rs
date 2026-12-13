@@ -21,6 +21,7 @@ impl AppState {
     pub(crate) async fn resume_registered_session(
         &self,
         session: &SessionId,
+        launch_config: Option<&nexus_contracts::LaunchConfig>,
     ) -> Result<nexus_contracts::SpawnResponse, ContractError> {
         let invalid = |reason: &str| {
             NexusError::Invalid(format!("cannot resume {session}: {reason}")).to_contract_error()
@@ -47,13 +48,1078 @@ impl AppState {
         if identity.disabled_at.is_some() {
             return Err(invalid("agent identity is disabled"));
         }
+        let mut launch_cfg_guard = if let Some(cfg) = launch_config {
+            Some(
+                crate::daemon::launch_config::apply_launch_config_before_spawn(
+                    std::path::Path::new(&self.nexus_home),
+                    session,
+                    agent_id,
+                    cfg,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         let resumed = self.explicit_resume_row(row, None).await?;
         if &resumed != session {
             return Err(invalid("resume returned a different canonical session"));
         }
+        if let Some(ref mut guard) = launch_cfg_guard {
+            guard.commit();
+        }
         Ok(nexus_contracts::SpawnResponse {
             session_id: resumed,
         })
+    }
+
+    /// Operator ingress has already verified human-admin authority. Switch one registered
+    /// Switch a canonical Nexus agent runtime between headed (`pty` / `codex-appserver` /
+    /// `opencode-plugin`) and headless (`acp`) modes in place, preserving its exact `agent_id`,
+    /// canonical `session_id`, `name`, bus memberships, and native conversation. Supported for
+    /// `agy`, `claude`, `codex`, and `opencode`; all other harnesses fail closed.
+    pub(crate) async fn switch_runtime_mode(
+        &self,
+        req: nexus_contracts::SwitchModeRequest,
+    ) -> Result<nexus_contracts::SwitchModeResponse, ContractError> {
+        self.switch_runtime_mode_inner(req, false).await
+    }
+
+    /// Operator restart (`harness.restart`): the mode-switch path targeting the runtime's current
+    /// mode with `force_cycle`, so a live runtime is waited to idle, torn down under the same
+    /// guards and respawned under its exact session. A stopped runtime is revived like a
+    /// same-mode switch (`switched: false`).
+    pub(crate) async fn restart_runtime(
+        &self,
+        session: &SessionId,
+    ) -> Result<nexus_contracts::SwitchModeResponse, ContractError> {
+        let row = Sessions::new(&self.store)
+            .find_by_session_id(session)
+            .await
+            .map_err(|error| error.to_contract_error())?
+            .ok_or_else(|| {
+                NexusError::NotFound(format!("switch target session {session}")).to_contract_error()
+            })?;
+        let req = nexus_contracts::SwitchModeRequest {
+            session_id: session.clone(),
+            headless: row.transport.as_deref() == Some("acp"),
+        };
+        self.switch_runtime_mode_inner(req, true).await
+    }
+
+    async fn switch_runtime_mode_inner(
+        &self,
+        req: nexus_contracts::SwitchModeRequest,
+        force_cycle: bool,
+    ) -> Result<nexus_contracts::SwitchModeResponse, ContractError> {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum SwitchableHarness {
+            Agy,
+            Claude,
+            Codex,
+            OpenCode,
+        }
+
+        impl SwitchableHarness {
+            fn from_kind(kind: &HarnessId) -> Option<Self> {
+                match kind.as_str() {
+                    "agy" => Some(Self::Agy),
+                    "claude" => Some(Self::Claude),
+                    "codex" => Some(Self::Codex),
+                    "opencode" => Some(Self::OpenCode),
+                    _ => None,
+                }
+            }
+
+            fn as_str(self) -> &'static str {
+                match self {
+                    Self::Agy => "agy",
+                    Self::Claude => "claude",
+                    Self::Codex => "codex",
+                    Self::OpenCode => "opencode",
+                }
+            }
+
+            fn headed_transport(self) -> &'static str {
+                match self {
+                    Self::Agy | Self::Claude => "pty",
+                    Self::Codex => "codex-appserver",
+                    Self::OpenCode => "opencode-plugin",
+                }
+            }
+
+            fn target_tuple(self, headless: bool) -> (&'static str, &'static str, &'static str) {
+                if headless {
+                    ("acp", "headless", "acp")
+                } else {
+                    (self.headed_transport(), "headed", "mux")
+                }
+            }
+
+            fn classify_transport(
+                self,
+                transport: Option<&str>,
+            ) -> Option<(bool, &'static str, &'static str, &'static str)> {
+                match transport {
+                    Some("acp") => Some((true, "acp", "headless", "acp")),
+                    Some(t) if t == self.headed_transport() => {
+                        Some((false, self.headed_transport(), "headed", "mux"))
+                    }
+                    _ => None,
+                }
+            }
+        }
+
+        let session = &req.session_id;
+        let invalid = |reason: &str| {
+            NexusError::Invalid(format!("cannot switch mode for {session}: {reason}"))
+                .to_contract_error()
+        };
+        let conflict = |reason: &str| ContractError {
+            code: nexus_contracts::codes::CONFLICT,
+            message: format!("cannot switch mode for {session}: {reason}"),
+        };
+        let internal = |reason: &str| ContractError {
+            code: nexus_contracts::codes::INTERNAL_ERROR,
+            message: format!("cannot switch mode for {session}: {reason}"),
+        };
+
+        let initial_row = Sessions::new(&self.store)
+            .find_by_session_id(session)
+            .await
+            .map_err(|error| error.to_contract_error())?
+            .ok_or_else(|| {
+                NexusError::NotFound(format!("switch target session {session}")).to_contract_error()
+            })?;
+        if !initial_row.is_agent() {
+            return Err(invalid("target is not an agent runtime"));
+        }
+        let initial_agent_id = initial_row
+            .agent_id
+            .clone()
+            .ok_or_else(|| invalid("target has no durable agent identity"))?;
+        let initial_identity = nexus_store::repos::Agents::new(&self.store)
+            .find_by_id(&initial_agent_id)
+            .await
+            .map_err(|error| error.to_contract_error())?
+            .ok_or_else(|| invalid("agent identity is absent"))?;
+        if initial_identity.disabled_at.is_some() {
+            return Err(invalid("agent identity is disabled"));
+        }
+        let initial_kind = harness_from_token(initial_row.agent.as_deref());
+        let initial_harness = SwitchableHarness::from_kind(&initial_kind).ok_or_else(|| {
+            invalid(&format!(
+                "mode switching is supported only for agy, claude, codex, and opencode (got {})",
+                initial_kind.as_str()
+            ))
+        })?;
+
+        let key = crate::daemon::runtime_revive_gate::LifecycleKey::for_runtime(
+            Some(initial_agent_id.as_str()),
+            session,
+        );
+        let _spawn = self
+            .runtime_revive_gate
+            .acquire_spawn(&key, &self.startup_revive.shutdown)
+            .await
+            .ok_or_else(|| ContractError {
+                code: -32004,
+                message: super::revive_headed::OPERATOR_STOPPED_REVIVE_MESSAGE.into(),
+            })?;
+
+        #[allow(dead_code)]
+        enum LiveTeardownGuard {
+            None,
+            Acp(nexus_agent::AcpIdleTeardownGuard),
+            HeadedAgy(crate::daemon::pty_supervisor::HeadedAgyTeardownGuard),
+            HeadedClaude(crate::daemon::pty_supervisor::HeadedClaudeTeardownGuard),
+            HeadedCodex(nexus_harness_codex::app_server::transport::CodexIdleTeardownGuard),
+            HeadedOpenCode(crate::daemon::opencode_plugin_bridge::OpenCodeIdleTeardownGuard),
+        }
+
+        let is_runtime_live = |harness: SwitchableHarness, is_headless: bool| -> bool {
+            if is_headless {
+                self.agent_concrete
+                    .as_ref()
+                    .is_some_and(|agent| agent.is_live(session))
+            } else if harness == SwitchableHarness::Codex {
+                self.pty.as_ref().is_some_and(|pty| {
+                    let tr = pty.codex_transport();
+                    (tr.is_bound(session) && tr.owned_process_alive(session) != Some(false))
+                        || pty.bound_harness_alive(session) == Some(true)
+                })
+            } else {
+                self.agent.is_harness_alive(session) == Some(true)
+                    || self
+                        .pty
+                        .as_ref()
+                        .is_some_and(|pty| pty.bound_harness_alive(session) == Some(true))
+            }
+        };
+
+        let acquire_live_teardown_guard = |harness: SwitchableHarness,
+                                           currently_headless: bool,
+                                           currently_live: bool|
+         -> Result<LiveTeardownGuard, ContractError> {
+            if !currently_live {
+                return Ok(LiveTeardownGuard::None);
+            }
+            if currently_headless {
+                let Some(agent_concrete) = &self.agent_concrete else {
+                    return Err(conflict(
+                        "ACP transport is unavailable for live teardown admission",
+                    ));
+                };
+                let guard = agent_concrete
+                    .try_acquire_idle_teardown_guard(session)
+                    .map_err(|msg| conflict(&msg))?;
+                Ok(LiveTeardownGuard::Acp(guard))
+            } else {
+                let Some(pty) = &self.pty else {
+                    return Err(conflict(
+                        "PTY supervisor is unavailable for live teardown admission",
+                    ));
+                };
+                match harness {
+                    SwitchableHarness::Agy => pty
+                        .try_acquire_headed_agy_teardown_guard(session)
+                        .map(LiveTeardownGuard::HeadedAgy)
+                        .map_err(|msg| conflict(&msg)),
+                    SwitchableHarness::Claude => pty
+                        .try_acquire_headed_claude_teardown_guard(session)
+                        .map(LiveTeardownGuard::HeadedClaude)
+                        .map_err(|msg| conflict(&msg)),
+                    SwitchableHarness::Codex => pty
+                        .try_acquire_headed_codex_teardown_guard(session)
+                        .map(LiveTeardownGuard::HeadedCodex)
+                        .map_err(|msg| conflict(&msg)),
+                    SwitchableHarness::OpenCode => pty
+                        .try_acquire_headed_opencode_teardown_guard(session)
+                        .map(LiveTeardownGuard::HeadedOpenCode)
+                        .map_err(|msg| conflict(&msg)),
+                }
+            }
+        };
+
+        let (target_transport, target_mode, target_backend) =
+            initial_harness.target_tuple(req.headless);
+
+        let switch_idle_wait_budget = || -> std::time::Duration {
+            std::env::var("NEXUS_SWITCH_IDLE_WAIT_MS")
+                .ok()
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .map(std::time::Duration::from_millis)
+                .unwrap_or_else(|| std::time::Duration::from_secs(10))
+        };
+        let is_waitable_idle_conflict = |msg: &str| -> bool {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("unavailable")
+                || lower.contains("not bound")
+                || lower.contains("not registered")
+                || lower.contains("no longer alive")
+                || lower.contains("not ready")
+                || lower.contains("degraded")
+                || lower.contains("unresponsive")
+                || lower.contains("screen model")
+                || lower.contains("draft")
+                || lower.contains("human")
+                || lower.contains("typing")
+                || lower.contains("approval")
+                || lower.contains("permission")
+                || lower.contains("changed before")
+            {
+                return false;
+            }
+            lower.contains("active turn")
+                || lower.contains("active native turn")
+                || lower.contains("in flight")
+                || lower.contains("turn state is unknown")
+                || lower.contains("bus delivery or operator prompt is held")
+        };
+
+        let idle_wait_deadline = tokio::time::Instant::now() + switch_idle_wait_budget();
+        let initial_revocation_epoch = loop {
+            if self.startup_revive.shutdown.is_cancelled() {
+                return Err(ContractError {
+                    code: -32004,
+                    message: super::revive_headed::OPERATOR_STOPPED_REVIVE_MESSAGE.into(),
+                });
+            }
+            let lease = self.acquire_revive_gate(&initial_row).await;
+            let pre_row = Sessions::new(&self.store)
+                .find_by_session_id(session)
+                .await
+                .map_err(|error| error.to_contract_error())?
+                .ok_or_else(|| {
+                    NexusError::NotFound(format!("switch target session {session}"))
+                        .to_contract_error()
+                })?;
+            if !pre_row.is_agent() || pre_row.agent_id.as_deref() != Some(initial_agent_id.as_str())
+            {
+                return Err(conflict("runtime identity changed before mode switch"));
+            }
+            let pre_identity = nexus_store::repos::Agents::new(&self.store)
+                .find_by_id(&initial_agent_id)
+                .await
+                .map_err(|error| error.to_contract_error())?
+                .ok_or_else(|| invalid("agent identity is absent"))?;
+            if pre_identity.disabled_at.is_some() {
+                return Err(invalid("agent identity is disabled"));
+            }
+            let pre_kind = harness_from_token(pre_row.agent.as_deref());
+            let pre_harness = SwitchableHarness::from_kind(&pre_kind).ok_or_else(|| {
+                invalid(&format!(
+                    "mode switching is supported only for agy, claude, codex, and opencode (got {})",
+                    pre_kind.as_str()
+                ))
+            })?;
+            if pre_harness != initial_harness {
+                return Err(conflict("runtime harness changed before mode switch"));
+            }
+            let (pre_headless, _, _, _) = pre_harness
+                .classify_transport(pre_row.transport.as_deref())
+                .ok_or_else(|| {
+                    invalid(&format!(
+                        "unsupported current transport {:?} for {} mode switch",
+                        pre_row.transport,
+                        pre_harness.as_str()
+                    ))
+                })?;
+            let pre_live = is_runtime_live(pre_harness, pre_headless);
+            let pre_display_name = pre_row
+                .name
+                .clone()
+                .filter(|n| !n.trim().is_empty())
+                .unwrap_or_else(|| pre_identity.display_name());
+            let pre_attach_command = if req.headless {
+                String::new()
+            } else {
+                format!("nexus attach {}", session.0)
+            };
+            let pre_capsule = self.find_identity_capsule(session).await?;
+            let pre_native_key = self
+                .explicit_headed_resume_key(&pre_row, &pre_kind, pre_capsule.as_ref(), None)
+                .await?;
+            if pre_harness == SwitchableHarness::Agy
+                && !nexus_harness_antigravity::native::bridge::validate_conversation_id(
+                    &pre_native_key,
+                )
+            {
+                return Err(invalid(&format!(
+                    "invalid Antigravity conversation id {pre_native_key:?}"
+                )));
+            }
+            if pre_headless == req.headless && pre_live && !force_cycle {
+                return Ok(nexus_contracts::SwitchModeResponse {
+                    session_id: session.clone(),
+                    agent_id: nexus_contracts::AgentId(initial_agent_id),
+                    name: pre_display_name,
+                    headless: req.headless,
+                    transport: target_transport.to_string(),
+                    native_session_id: pre_native_key,
+                    attach_command: pre_attach_command,
+                    switched: false,
+                });
+            }
+            // Wait (bounded) for transient busy / unknown / subagent / bus-hold states to settle
+            // to idle before running the readiness probe; non-waitable states (Unavailable,
+            // degraded input, human draft) fail closed immediately. Authoritative teardown
+            // admission is still re-acquired and held atomically AFTER readiness.
+            let pre_check: Result<(), ContractError> = (|| {
+                let _pre_guard = acquire_live_teardown_guard(pre_harness, pre_headless, pre_live)?;
+                if self.agent.bus_delivery_held(session) {
+                    return Err(conflict(
+                        "a bus delivery or operator prompt is held; wait until the agent is idle",
+                    ));
+                }
+                Ok(())
+            })();
+            let pre_check = match pre_check {
+                Ok(()) => {
+                    let pre_roots: Vec<(String, u32)> = AgentRuntimes::new(&self.store)
+                        .find_by_runtime_id(&session.0)
+                        .await
+                        .map_err(|error| error.to_contract_error())?
+                        .and_then(|rt| rt.os_pid)
+                        .and_then(|pid| u32::try_from(pid).ok())
+                        .filter(|pid| *pid > 0)
+                        .map(|pid| vec![(session.0.clone(), pid)])
+                        .unwrap_or_default();
+                    if self
+                        .subagents
+                        .snapshot_for_runtime(&session.0, &pre_roots)
+                        .iter()
+                        .any(|sub| sub.live)
+                    {
+                        Err(conflict(
+                            "live subagents are running; wait until the agent and its subagents are idle",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Err(err) => Err(err),
+            };
+            match pre_check {
+                Ok(()) => {
+                    // Drop `lease` before awaiting readiness so operator stop/remove can preempt cleanly.
+                    break lease.revocation_epoch();
+                }
+                Err(err)
+                    if is_waitable_idle_conflict(&err.message)
+                        && tokio::time::Instant::now() < idle_wait_deadline =>
+                {
+                    drop(lease);
+                    tokio::select! {
+                        biased;
+                        () = self.startup_revive.shutdown.cancelled() => {
+                            return Err(ContractError {
+                                code: -32004,
+                                message: super::revive_headed::OPERATOR_STOPPED_REVIVE_MESSAGE.into(),
+                            });
+                        }
+                        () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        };
+
+        // Verify harness revival prerequisites (e.g. desktop login keyring for agy) BEFORE final
+        // teardown admission so a locked desktop never leaves a running agent stopped.
+        if let Err(reason) = self.revive_readiness_for_row(&initial_row).await {
+            return Err(conflict(&format!(
+                "runtime readiness prerequisite unavailable ({reason}); live runtime left untouched"
+            )));
+        }
+
+        // Re-acquire the lifecycle lease and perform authoritative final admission AFTER all
+        // awaited prerequisites.
+        let lease = self.acquire_revive_gate(&initial_row).await;
+        if self.startup_revive.shutdown.is_cancelled()
+            || lease.revocation_epoch() != initial_revocation_epoch
+        {
+            return Err(ContractError {
+                code: -32004,
+                message: super::revive_headed::OPERATOR_STOPPED_REVIVE_MESSAGE.into(),
+            });
+        }
+        let fresh_row = Sessions::new(&self.store)
+            .find_by_session_id(session)
+            .await
+            .map_err(|error| error.to_contract_error())?
+            .ok_or_else(|| {
+                NexusError::NotFound(format!("switch target session {session}")).to_contract_error()
+            })?;
+        if !fresh_row.is_agent() || fresh_row.agent_id.as_deref() != Some(initial_agent_id.as_str())
+        {
+            return Err(conflict("runtime identity changed before mode switch"));
+        }
+        let identity = nexus_store::repos::Agents::new(&self.store)
+            .find_by_id(&initial_agent_id)
+            .await
+            .map_err(|error| error.to_contract_error())?
+            .ok_or_else(|| invalid("agent identity is absent"))?;
+        if identity.disabled_at.is_some() {
+            return Err(invalid("agent identity is disabled"));
+        }
+        let kind = harness_from_token(fresh_row.agent.as_deref());
+        let harness = SwitchableHarness::from_kind(&kind).ok_or_else(|| {
+            invalid(&format!(
+                "mode switching is supported only for agy, claude, codex, and opencode (got {})",
+                kind.as_str()
+            ))
+        })?;
+        if harness != initial_harness {
+            return Err(conflict("runtime harness changed before mode switch"));
+        }
+
+        let (currently_headless, prev_transport, prev_mode, prev_backend) = harness
+            .classify_transport(fresh_row.transport.as_deref())
+            .ok_or_else(|| {
+                invalid(&format!(
+                    "unsupported current transport {:?} for {} mode switch",
+                    fresh_row.transport,
+                    harness.as_str()
+                ))
+            })?;
+
+        let currently_live = is_runtime_live(harness, currently_headless);
+
+        let display_name = fresh_row
+            .name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| identity.display_name());
+        let attach_command = if req.headless {
+            String::new()
+        } else {
+            format!("nexus attach {}", session.0)
+        };
+
+        // Re-validate durable native conversation id and fresh runtime root PID BEFORE acquiring
+        // the final non-blocking teardown exclusion (so zero awaits occur between acquiring the
+        // input/turn exclusion guard and starting destructive teardown).
+        let capsule = self.find_identity_capsule(session).await?;
+        let native_key = self
+            .explicit_headed_resume_key(&fresh_row, &kind, capsule.as_ref(), None)
+            .await?;
+        if harness == SwitchableHarness::Agy
+            && !nexus_harness_antigravity::native::bridge::validate_conversation_id(&native_key)
+        {
+            return Err(invalid(&format!(
+                "invalid Antigravity conversation id {native_key:?}"
+            )));
+        }
+        let runtime_roots: Vec<(String, u32)> = AgentRuntimes::new(&self.store)
+            .find_by_runtime_id(&session.0)
+            .await
+            .map_err(|error| error.to_contract_error())?
+            .and_then(|rt| rt.os_pid)
+            .and_then(|pid| u32::try_from(pid).ok())
+            .filter(|pid| *pid > 0)
+            .map(|pid| vec![(session.0.clone(), pid)])
+            .unwrap_or_default();
+
+        let same_mode_stopped = currently_headless == req.headless && !currently_live;
+        if currently_headless == req.headless && currently_live && !force_cycle {
+            return Ok(nexus_contracts::SwitchModeResponse {
+                session_id: session.clone(),
+                agent_id: nexus_contracts::AgentId(initial_agent_id),
+                name: display_name,
+                headless: req.headless,
+                transport: target_transport.to_string(),
+                native_session_id: native_key,
+                attach_command,
+                switched: false,
+            });
+        }
+
+        if same_mode_stopped {
+            if self.agent.bus_delivery_held(session) {
+                return Err(conflict(
+                    "a bus delivery or operator prompt is held; wait until the agent is idle",
+                ));
+            }
+            if self
+                .subagents
+                .snapshot_for_runtime(&session.0, &runtime_roots)
+                .iter()
+                .any(|sub| sub.live)
+            {
+                return Err(conflict(
+                    "live subagents are running; wait until the agent and its subagents are idle",
+                ));
+            }
+            let revocation_epoch = lease.revocation_epoch();
+            drop(lease);
+            let (resumed_sid, _) = self
+                .ensure_via_two_stage_holding_spawn(
+                    fresh_row,
+                    Some(&native_key),
+                    EnsureAuthority::ExplicitOperatorResume,
+                    revocation_epoch,
+                )
+                .await?;
+            if &resumed_sid != session {
+                return Err(conflict(
+                    "mode switch revive returned a different canonical session",
+                ));
+            }
+            return Ok(nexus_contracts::SwitchModeResponse {
+                session_id: session.clone(),
+                agent_id: nexus_contracts::AgentId(initial_agent_id),
+                name: display_name,
+                headless: req.headless,
+                transport: target_transport.to_string(),
+                native_session_id: native_key,
+                attach_command,
+                switched: false,
+            });
+        }
+
+        // Capture live ACP execution/approval mode BEFORE entering the zero-await teardown
+        // guard section so switching headless -> headed preserves live mode changes.
+        let captured_acp_mode: Option<String> =
+            if currently_headless && !req.headless && currently_live {
+                self.agent.acp_state(session).await.ok().and_then(|state| {
+                    state
+                        .pointer("/session/modes/currentModeId")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| {
+                            state
+                                .pointer("/session/configOptions")
+                                .and_then(serde_json::Value::as_array)
+                                .and_then(|opts| {
+                                    opts.iter().find(|opt| {
+                                        opt.get("category").and_then(serde_json::Value::as_str)
+                                            == Some("mode")
+                                            || opt.get("id").and_then(serde_json::Value::as_str)
+                                                == Some("mode")
+                                    })
+                                })
+                                .and_then(|opt| {
+                                    opt.get("currentValue").and_then(serde_json::Value::as_str)
+                                })
+                        })
+                        .map(str::trim)
+                        .filter(|m| !m.is_empty())
+                        .map(ToOwned::to_owned)
+                })
+            } else {
+                None
+            };
+
+        // Final fenced teardown admission (ZERO awaits between guard acquisition and teardown):
+        // hold exact turn/input exclusion, re-verify positive VerifiedIdle + empty composer +
+        // no bus hold + no live subagents + no operator revocation, and retain the guard through
+        // `teardown_harness_row`.
+        let teardown_guard =
+            acquire_live_teardown_guard(harness, currently_headless, currently_live)?;
+        if self.agent.bus_delivery_held(session) {
+            return Err(conflict(
+                "a bus delivery or operator prompt is held; wait until the agent is idle",
+            ));
+        }
+        if self
+            .subagents
+            .snapshot_for_runtime(&session.0, &runtime_roots)
+            .iter()
+            .any(|sub| sub.live)
+        {
+            return Err(conflict(
+                "live subagents are running; wait until the agent and its subagents are idle",
+            ));
+        }
+        if self.startup_revive.shutdown.is_cancelled()
+            || lease.revocation_epoch() != initial_revocation_epoch
+        {
+            return Err(ContractError {
+                code: -32004,
+                message: super::revive_headed::OPERATOR_STOPPED_REVIVE_MESSAGE.into(),
+            });
+        }
+        match &teardown_guard {
+            LiveTeardownGuard::HeadedAgy(guard) => {
+                guard
+                    .verify_unchanged_before_teardown()
+                    .map_err(|msg| conflict(&msg))?;
+            }
+            LiveTeardownGuard::HeadedClaude(guard) => {
+                guard
+                    .verify_unchanged_before_teardown()
+                    .map_err(|msg| conflict(&msg))?;
+            }
+            LiveTeardownGuard::None
+            | LiveTeardownGuard::Acp(_)
+            | LiveTeardownGuard::HeadedCodex(_)
+            | LiveTeardownGuard::HeadedOpenCode(_) => {}
+        }
+
+        // Tear down the current live runtime cleanly while holding `teardown_guard`, without
+        // setting an operator_stopped tombstone or altering agent identity / bus memberships.
+        let teardown_outcome = self.teardown_harness_row(&fresh_row).await;
+        drop(teardown_guard);
+        if teardown_outcome == super::teardown::HarnessTeardownOutcome::Unconfirmed {
+            return Err(conflict(
+                "previous runtime teardown was not confirmed; mode switch aborted",
+            ));
+        }
+        if let Some(w) = &self.loop_wiring {
+            w.teardown_session_transports(session);
+        }
+        if !currently_headless {
+            if let Some(sup) = &self.pty {
+                // When we just stopped our own live headed mux-host, allow a bounded grace
+                // window for mux-host to finish unlinking its socket/manifest after child exit.
+                // Untracked/foreign mux owners fail closed immediately.
+                let wait_deadline =
+                    if teardown_outcome == super::teardown::HarnessTeardownOutcome::Confirmed {
+                        Some(tokio::time::Instant::now() + std::time::Duration::from_secs(2))
+                    } else {
+                        None
+                    };
+                loop {
+                    match sup.probe_mux_owner(session).await {
+                        nexus_mux::MuxOwnerProbe::LiveVerified { manifest, .. } => {
+                            if wait_deadline
+                                .is_some_and(|deadline| tokio::time::Instant::now() < deadline)
+                            {
+                                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                                continue;
+                            }
+                            return Err(conflict(&format!(
+                                "live mux-host owner (pid={}) still holds session; stop it before switching to headless",
+                                manifest.pid
+                            )));
+                        }
+                        nexus_mux::MuxOwnerProbe::LiveUnresponsive {
+                            socket_path,
+                            manifest,
+                            reason,
+                            ..
+                        } => {
+                            if wait_deadline
+                                .is_some_and(|deadline| tokio::time::Instant::now() < deadline)
+                            {
+                                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                                continue;
+                            }
+                            let scope_detail = manifest.scope_unit.as_deref().unwrap_or("<none>");
+                            return Err(conflict(&format!(
+                                "unresponsive live mux-host owner (pid={}, scope_unit={scope_detail}) at {socket_path} ({reason}); cannot switch to headless",
+                                manifest.pid
+                            )));
+                        }
+                        nexus_mux::MuxOwnerProbe::LiveUnverified {
+                            socket_path,
+                            manifest,
+                            reason,
+                        } => {
+                            if wait_deadline
+                                .is_some_and(|deadline| tokio::time::Instant::now() < deadline)
+                            {
+                                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                                continue;
+                            }
+                            let pid_detail = manifest
+                                .as_ref()
+                                .map(|m| m.pid.to_string())
+                                .unwrap_or_else(|| "<unknown>".to_owned());
+                            let scope_detail = manifest
+                                .as_ref()
+                                .and_then(|m| m.scope_unit.as_deref())
+                                .unwrap_or("<none>");
+                            return Err(conflict(&format!(
+                                "unverified live mux owner (pid={pid_detail}, scope_unit={scope_detail}) at {socket_path} ({reason}); cannot switch to headless"
+                            )));
+                        }
+                        nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
+                            if stale_manifest {
+                                sup.remove_stale_mux_manifest(session);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.archive_native_session_for_stop(session).await?;
+        self.presence
+            .mark_transport_offline(session)
+            .await
+            .map_err(|error| error.to_contract_error())?;
+
+        // When switching headed -> headless on Antigravity, remove the Nexus-managed headed
+        // `.agents/plugins/nx-<hash>/` directory from all candidate agy launch dirs (private
+        // session dir, sidecar launch_cwd, and row.cwd) so headless `agy acp` loads only its ACP
+        // `mcpServers` `"nexus-bus"` server and never loads a stale headed `nx-<hash>_nexus-bus`
+        // plugin or headed hooks (T-1178).
+        if req.headless && !currently_headless && matches!(harness, SwitchableHarness::Agy) {
+            self.cleanup_antigravity_managed_plugins(&fresh_row, None)
+                .await;
+        }
+
+        // When returning from headless -> headed, advance any pre-existing sidecar hook/transcript
+        // cursors to current EOF so turns already streamed over ACP while headless are never
+        // replayed by the headed native forwarder, and preserve headless OpenCode DB paths.
+        if !req.headless && currently_headless {
+            match harness {
+                SwitchableHarness::Agy => {
+                    let state_dir = std::path::PathBuf::from(&self.nexus_home);
+                    let paths =
+                        nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths::new(
+                            &state_dir, session,
+                        );
+                    let brain_root =
+                        nexus_harness_antigravity::native::bridge::default_brain_root();
+                    let repo = nexus_harness_antigravity::storage::AntigravityRuntimeStateRepo::new(
+                        &self.store,
+                    );
+                    repo.advance_cursors_to_eof_for_mode_switch(
+                        session,
+                        &paths,
+                        &native_key,
+                        brain_root.as_deref(),
+                    )
+                    .await
+                    .map_err(|error| error.to_contract_error())?;
+                    if let Some(mode) = captured_acp_mode.as_deref() {
+                        repo.set_execution_mode(session, mode, Some(&state_dir))
+                            .await
+                            .map_err(|error| error.to_contract_error())?;
+                    }
+                }
+                SwitchableHarness::Claude => {
+                    nexus_harness_claude::storage::ClaudeRuntimeStateRepo::new(&self.store)
+                        .advance_cursors_to_eof_for_mode_switch(session)
+                        .await
+                        .map_err(|error| error.to_contract_error())?;
+                }
+                SwitchableHarness::OpenCode => {
+                    let repo =
+                        nexus_harness_opencode::storage::OpenCodeRuntimeStateRepo::new(&self.store);
+                    if repo
+                        .find_by_runtime_id(session)
+                        .await
+                        .map_err(|error| error.to_contract_error())?
+                        .is_none()
+                    {
+                        if let Some(cwd) = fresh_row.cwd.as_deref() {
+                            let acp_db =
+                                nexus_agent::adapter::opencode::resolve_acp_opencode_db_path(
+                                    cwd,
+                                    Some(&fresh_row.project),
+                                    Some(&display_name),
+                                );
+                            if acp_db.exists() {
+                                repo.upsert_launch(
+                                    nexus_harness_opencode::storage::OpenCodeRuntimeLaunch {
+                                        runtime_id: session.clone(),
+                                        opencode_db_path: acp_db,
+                                        opencode_session_id: Some(native_key.clone()),
+                                        launch_cwd: std::path::PathBuf::from(cwd),
+                                        plugin_bridge_pid: None,
+                                        viewer_backend: "mux".into(),
+                                    },
+                                )
+                                .await
+                                .map_err(|error| error.to_contract_error())?;
+                            }
+                        }
+                    }
+                }
+                SwitchableHarness::Codex => {}
+            }
+        }
+
+        use nexus_store::repos::TransportModeSwitchOutcome;
+        let forward_outcome = if currently_headless == req.headless {
+            // Restart keeps the durable transport tuple; nothing to convert.
+            TransportModeSwitchOutcome::Committed
+        } else {
+            AgentRuntimes::new(&self.store)
+                .switch_transport_mode(
+                    &session.0,
+                    &initial_agent_id,
+                    harness.as_str(),
+                    target_transport,
+                    target_mode,
+                    target_backend,
+                    &native_key,
+                )
+                .await
+                .map_err(|error| error.to_contract_error())?
+        };
+        match forward_outcome {
+            TransportModeSwitchOutcome::Committed => {}
+            TransportModeSwitchOutcome::IdentityUnchanged => {
+                return Err(conflict(
+                    "runtime durable identity changed before transport conversion could commit",
+                ));
+            }
+            TransportModeSwitchOutcome::IdentityCommittedSessionProjectionFailed {
+                reason,
+                missing_session_row,
+            } => {
+                // Split-store partial commit: identity ALREADY switched to target while
+                // compatibility `sessions` failed or matched zero rows. Compensate under the
+                // held lifecycle lease and never report an ordinary identity-unchanged conflict.
+                let comp = AgentRuntimes::new(&self.store)
+                    .switch_transport_mode(
+                        &session.0,
+                        &initial_agent_id,
+                        harness.as_str(),
+                        prev_transport,
+                        prev_mode,
+                        prev_backend,
+                        &native_key,
+                    )
+                    .await;
+                match comp {
+                    Ok(TransportModeSwitchOutcome::Committed) => {
+                        if let Ok(Some(reconciled_row)) =
+                            Sessions::new(&self.store).find_by_session_id(session).await
+                        {
+                            let _ = self
+                                .sync_existing_supervision_transport_locked(&reconciled_row)
+                                .await;
+                        }
+                        return Err(internal(&format!(
+                            "split-store mode switch aborted: compatibility session projection failed ({reason}); durable identity and session reconciled back to {prev_mode}"
+                        )));
+                    }
+                    Ok(TransportModeSwitchOutcome::IdentityCommittedSessionProjectionFailed {
+                        reason: rb_reason,
+                        missing_session_row: rb_missing,
+                    }) => {
+                        if missing_session_row || rb_missing {
+                            if let Err(rehydrate_err) =
+                                self.restore_runtime_identity_sessions_once().await
+                            {
+                                return Err(internal(&format!(
+                                    "split-store mode switch partial commit: forward projection failed ({reason}); identity rolled back to {prev_mode}, rollback projection failed ({rb_reason}), and compatibility session restore failed ({rehydrate_err})"
+                                )));
+                            }
+                        }
+                        match Sessions::new(&self.store).find_by_session_id(session).await {
+                            Ok(Some(srow))
+                                if srow.transport.as_deref() == Some(prev_transport)
+                                    && srow.harness_session_id.as_deref()
+                                        == Some(native_key.as_str()) =>
+                            {
+                                let _ =
+                                    self.sync_existing_supervision_transport_locked(&srow).await;
+                                return Err(internal(&format!(
+                                    "split-store mode switch aborted: compatibility session projection failed ({reason}); durable identity rolled back to {prev_mode} and matches compatibility session (rollback projection note: {rb_reason})"
+                                )));
+                            }
+                            Ok(_) => {
+                                return Err(internal(&format!(
+                                    "split-store mode switch partial commit: forward projection failed ({reason}); identity rolled back to {prev_mode} but compatibility session reconciliation failed ({rb_reason})"
+                                )));
+                            }
+                            Err(read_err) => {
+                                return Err(internal(&format!(
+                                    "split-store mode switch partial commit: forward projection failed ({reason}); identity rolled back to {prev_mode}, rollback projection failed ({rb_reason}), and compatibility session verification failed ({read_err})"
+                                )));
+                            }
+                        }
+                    }
+                    Ok(TransportModeSwitchOutcome::IdentityUnchanged) => {
+                        return Err(internal(&format!(
+                            "split-store mode switch partial commit: forward projection failed ({reason}) and rollback compensation found changed identity"
+                        )));
+                    }
+                    Err(comp_err) => {
+                        return Err(internal(&format!(
+                            "split-store mode switch partial commit: forward projection failed ({reason}) and rollback compensation errored ({comp_err})"
+                        )));
+                    }
+                }
+            }
+        }
+
+        let switched_row = Sessions::new(&self.store)
+            .find_by_session_id(session)
+            .await
+            .map_err(|error| error.to_contract_error())?
+            .ok_or_else(|| conflict("session disappeared after durable mode switch"))?;
+        let revocation_epoch = lease.revocation_epoch();
+        drop(lease);
+
+        let revive_result = self
+            .ensure_via_two_stage_holding_spawn(
+                switched_row,
+                Some(&native_key),
+                EnsureAuthority::ExplicitOperatorResume,
+                revocation_epoch,
+            )
+            .await;
+
+        match revive_result {
+            Ok((resumed_sid, _)) => {
+                if &resumed_sid != session {
+                    return Err(conflict(
+                        "mode switch revive returned a different canonical session",
+                    ));
+                }
+                if currently_headless != req.headless {
+                    self.append_agent_lifecycle_best_effort(
+                        &display_name,
+                        session,
+                        "mode_switched",
+                        "harness.switch_mode",
+                    )
+                    .await;
+                }
+                Ok(nexus_contracts::SwitchModeResponse {
+                    session_id: session.clone(),
+                    agent_id: nexus_contracts::AgentId(initial_agent_id),
+                    name: display_name,
+                    headless: req.headless,
+                    transport: target_transport.to_string(),
+                    native_session_id: native_key,
+                    attach_command,
+                    switched: true,
+                })
+            }
+            Err(error) => {
+                // Roll back the durable transport/mode tuple when no target transport bound so
+                // the runtime stays truthfully offline-resumable in its previous mode. Never
+                // silently discard rollback/projection errors.
+                let _rollback_lease = self.acquire_revive_gate(&initial_row).await;
+                let target_bound = is_runtime_live(harness, req.headless);
+                if !target_bound && currently_headless != req.headless {
+                    match AgentRuntimes::new(&self.store)
+                        .switch_transport_mode(
+                            &session.0,
+                            &initial_agent_id,
+                            harness.as_str(),
+                            prev_transport,
+                            prev_mode,
+                            prev_backend,
+                            &native_key,
+                        )
+                        .await
+                    {
+                        Ok(TransportModeSwitchOutcome::Committed) => {
+                            if let Ok(Some(rolled_back_row)) =
+                                Sessions::new(&self.store).find_by_session_id(session).await
+                            {
+                                let _ = self
+                                    .sync_existing_supervision_transport_locked(&rolled_back_row)
+                                    .await;
+                            }
+                        }
+                        Ok(
+                            TransportModeSwitchOutcome::IdentityCommittedSessionProjectionFailed {
+                                reason: rb_reason,
+                                missing_session_row,
+                            },
+                        ) => {
+                            let mut reconciled = false;
+                            if missing_session_row
+                                && self.restore_runtime_identity_sessions_once().await.is_ok()
+                            {
+                                if let Ok(Some(srow)) =
+                                    Sessions::new(&self.store).find_by_session_id(session).await
+                                {
+                                    if srow.transport.as_deref() == Some(prev_transport)
+                                        && srow.harness_session_id.as_deref()
+                                            == Some(native_key.as_str())
+                                    {
+                                        let _ = self
+                                            .sync_existing_supervision_transport_locked(&srow)
+                                            .await;
+                                        reconciled = true;
+                                    }
+                                }
+                            }
+                            if !reconciled {
+                                return Err(internal(&format!(
+                                    "{}; rollback committed durable identity back to {prev_mode} but compatibility session projection failed ({rb_reason})",
+                                    error.message
+                                )));
+                            }
+                        }
+                        Ok(TransportModeSwitchOutcome::IdentityUnchanged) => {
+                            return Err(internal(&format!(
+                                "{}; rollback compensation failed: durable runtime identity changed",
+                                error.message
+                            )));
+                        }
+                        Err(rb_err) => {
+                            return Err(internal(&format!(
+                                "{}; rollback compensation failed: {rb_err}",
+                                error.message
+                            )));
+                        }
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 
     pub async fn drain_model_reporting_for_shutdown(
@@ -170,12 +1236,8 @@ impl AppState {
             )
             .await
         } else {
-            self.ensure_alive_row_with_native_request_for_authority(
-                row,
-                Some(thread_id),
-                authority,
-            )
-            .await
+            self.ensure_alive_row_with_native_request_for_authority(row, Some(thread_id), authority)
+                .await
         }
     }
 
@@ -187,42 +1249,28 @@ impl AppState {
             .await
     }
 
-    /// Feed a confirmed unhealthy transport into the one durable supervisor. This callback
-    /// admits work only; it never launches, waits for stability, or creates a second retry budget.
-    pub(crate) async fn recover_unhealthy_session(&self, session: &SessionId) -> bool {
+    /// Health detection reports evidence under the exact lifecycle lease. It cannot kill a
+    /// native owner, detach its binding, reset a budget, or schedule a replacement. Returning
+    /// true keeps the detector out of its legacy teardown/retry fallback.
+    pub(crate) async fn report_unhealthy_session(&self, session: &SessionId) -> bool {
         if self.presence.is_background_offline_fenced() {
-            return false;
+            return true;
         }
         let Ok(Some(row)) = Sessions::new(&self.store).find_by_session_id(session).await else {
-            return false;
+            return true;
         };
-        match self.admit_health_detector_failure(&row).await {
-            Ok(admitted) => admitted,
-            Err(error) => {
-                tracing::warn!(target: "nexus::revive", session=%session, %error, "health detector supervision admission failed closed");
-                // Do not fall through to an independent recovery policy on storage uncertainty.
-                true
+        let _lease = self.acquire_revive_gate(&row).await;
+        if matches!(
+            self.agent.check_harness_input_health(session),
+            Some(
+                nexus_contracts::InputHealth::Dead | nexus_contracts::InputHealth::Unresponsive(_)
+            )
+        ) {
+            if let Err(error) = self.presence.materialize_not_responding(session).await {
+                tracing::warn!(target: "nexus::revive", session=%session, %error, "failed to report unhealthy native owner");
             }
         }
-    }
-
-    /// Tear down and unbind a wedged/unhealthy session backend so it cannot stay bound and block
-    /// a subsequent `ExplicitOperatorResume` with `RevivePlan::AlreadyLive`.
-    pub(crate) async fn teardown_unhealthy_session(&self, session: &SessionId) {
-        if let Ok(Some(row)) = Sessions::new(&self.store).find_by_session_id(session).await {
-            self.teardown_harness_row(&row).await;
-        } else {
-            self.revoke_mcp_hub_tokens_for_session(session).await;
-            if let Some(pty) = &self.pty {
-                pty.kill_and_wait(session).await;
-            }
-            if let Some(agent) = &self.agent_concrete {
-                let _ = agent.detach_session(session, true).await;
-            }
-        }
-        if let Some(w) = &self.loop_wiring {
-            w.teardown_session_transports(session);
-        }
+        true
     }
 
     pub(crate) async fn ensure_alive_row_with_authority(
@@ -674,17 +1722,40 @@ impl AppState {
         harness: Option<&str>,
         paused: bool,
     ) -> Result<(), ContractError> {
-        self.mark_rebound_agent_live(session).await?;
+        self.attach_pty_session_machinery_with_online_mode(
+            supervisor, session, project, harness, paused, false,
+        )
+        .await
+    }
+
+    /// Attach stream/forwarder/monitor machinery for a headed PTY runtime, optionally deferring
+    /// `Online` presence and dispatch-loop activation until startup readiness is confirmed.
+    pub(super) async fn attach_pty_session_machinery_with_online_mode(
+        &self,
+        supervisor: &Arc<PtySupervisor>,
+        session: &SessionId,
+        project: &str,
+        harness: Option<&str>,
+        paused: bool,
+        defer_online: bool,
+    ) -> Result<(), ContractError> {
+        if !defer_online {
+            self.mark_rebound_agent_live(session).await?;
+        }
         if let Some(w) = &self.loop_wiring {
             self.spawn_raw_stream_writer_for_terminal(session).await;
             match headed_runtime_from_agent_token(harness) {
                 HeadedRuntimeKind::ClaudeNative => {
-                    self.spawn_claude_native_forwarder_if_needed(session).await;
+                    self.spawn_claude_native_forwarder_with_model_reporting(session, !defer_online)
+                        .await;
                     self.kick_setup_monitor();
                 }
                 HeadedRuntimeKind::AntigravityNative => {
-                    self.spawn_antigravity_native_forwarder_if_needed(session)
-                        .await;
+                    self.spawn_antigravity_native_forwarder_with_model_reporting(
+                        session,
+                        !defer_online,
+                    )
+                    .await;
                     self.kick_setup_monitor();
                 }
                 HeadedRuntimeKind::OpenCodePlugin => {
@@ -708,17 +1779,112 @@ impl AppState {
                     );
                 }
             }
+            if !defer_online {
+                let transition = w.store.lock_presence_transition().await;
+                w.registry.set(
+                    session,
+                    if paused {
+                        nexus_dispatch::AgentState::Paused
+                    } else {
+                        nexus_dispatch::AgentState::Idle
+                    },
+                );
+                w.spawn_loop_under_transition(session, project, &transition);
+                w.ring(session);
+            }
+        }
+        if !defer_online {
+            let _ = self
+                .append_agent_lifecycle_for_session(session, "resume")
+                .await;
+        }
+        Ok(())
+    }
+
+    /// Complete the deferred `Online` presence + dispatch-loop activation for a startup-revived
+    /// headed PTY runtime strictly after revalidating the exact captured `HeadedBinding` witness
+    /// (current, child alive, `InputHealth::Healthy`, and caller still authorized) across every
+    /// awaited step so a stale readiness proof can never publish `Online` or ring dispatch.
+    pub(super) async fn activate_revived_pty_online_checked(
+        &self,
+        session: &SessionId,
+        project: &str,
+        paused: bool,
+        witness: &Arc<crate::daemon::pty_transport::HeadedBinding>,
+        is_authorized: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<(), PtyOnlineActivationError> {
+        use crate::daemon::pty_transport::HeadedWitnessState;
+        use crate::daemon::services::presence::CheckedOnlineRecoveryError;
+        let check_witness = || -> Result<(), PtyOnlineActivationError> {
+            if !is_authorized() {
+                return Err(PtyOnlineActivationError::ReplacedOrCancelled);
+            }
+            let Some(pty) = &self.pty else {
+                return Err(PtyOnlineActivationError::ReplacedOrCancelled);
+            };
+            match pty.transport().inspect_binding_state(session, witness) {
+                HeadedWitnessState::Healthy => Ok(()),
+                HeadedWitnessState::Unresponsive => {
+                    Err(PtyOnlineActivationError::InputUnresponsive)
+                }
+                HeadedWitnessState::ChildExited => Err(PtyOnlineActivationError::ChildExited),
+                HeadedWitnessState::ReplacedOrUnbound => {
+                    Err(PtyOnlineActivationError::ReplacedOrCancelled)
+                }
+            }
+        };
+        check_witness()?;
+        if let Some(w) = &self.loop_wiring {
+            {
+                let transition = Arc::new(w.store.lock_presence_transition().await);
+                self.presence
+                    .recover_online_checked_under_transition(session, &transition, &check_witness)
+                    .await
+                    .map_err(|err| match err {
+                        CheckedOnlineRecoveryError::WitnessLost(lost) => lost,
+                        CheckedOnlineRecoveryError::Store(e) => {
+                            PtyOnlineActivationError::Store(e.to_contract_error())
+                        }
+                    })?;
+            }
+            // Attach deferred native model reporting strictly after the runtime is marked live
+            // and before spawning/ringing dispatch, so Claude/Antigravity come online with a live
+            // observer and never fail or race against `!runtime.active` (T-1130).
+            self.ensure_live_headed_model_observer(session).await;
             let transition = w.store.lock_presence_transition().await;
-            w.registry.set(
-                session,
-                if paused {
-                    nexus_dispatch::AgentState::Paused
-                } else {
-                    nexus_dispatch::AgentState::Idle
-                },
-            );
-            w.spawn_loop_under_transition(session, project, &transition);
-            w.ring(session);
+            match check_witness() {
+                Ok(()) | Err(PtyOnlineActivationError::InputUnresponsive) => {
+                    w.registry.set(
+                        session,
+                        if paused {
+                            nexus_dispatch::AgentState::Paused
+                        } else {
+                            nexus_dispatch::AgentState::Idle
+                        },
+                    );
+                    w.spawn_loop_under_transition(session, project, &transition);
+                    w.ring(session);
+                }
+                Err(PtyOnlineActivationError::ReplacedOrCancelled) => {
+                    return Err(PtyOnlineActivationError::ReplacedOrCancelled);
+                }
+                Err(PtyOnlineActivationError::ChildExited | PtyOnlineActivationError::Store(_)) => {
+                }
+            }
+        } else {
+            {
+                let transition = Arc::new(self.store.lock_presence_transition().await);
+                self.presence
+                    .recover_online_checked_under_transition(session, &transition, &check_witness)
+                    .await
+                    .map_err(|err| match err {
+                        CheckedOnlineRecoveryError::WitnessLost(lost) => lost,
+                        CheckedOnlineRecoveryError::Store(e) => {
+                            PtyOnlineActivationError::Store(e.to_contract_error())
+                        }
+                    })?;
+            }
+            self.ensure_live_headed_model_observer(session).await;
         }
         let _ = self
             .append_agent_lifecycle_for_session(session, "resume")
@@ -744,6 +1910,14 @@ impl AppState {
             .await;
         Ok(())
     }
+}
+
+#[derive(Debug)]
+pub(super) enum PtyOnlineActivationError {
+    ReplacedOrCancelled,
+    ChildExited,
+    InputUnresponsive,
+    Store(ContractError),
 }
 
 #[derive(Debug, Clone, Copy)]

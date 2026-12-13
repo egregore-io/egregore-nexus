@@ -18,6 +18,7 @@
 //!
 //! [`BusPort`]: nexus_contracts::ports::BusPort
 
+pub mod agent;
 pub mod broadcast_messages;
 mod dm;
 mod error;
@@ -341,6 +342,8 @@ mod tests {
         );
         (bus, realtime)
     }
+
+    include!("../tests/unit/agent.rs");
 
     #[tokio::test]
     async fn dm_resolves_to_two_party_and_enqueues_one_recipient() {

@@ -15,6 +15,7 @@
 import type { ApiRequest, ApiResponse, ApiDeps, Handler, HandlerCtx } from "./http";
 import { extractPreconditionDetails, fail, GatewayError, ok, ValidationError } from "./http";
 import * as h from "./handlers";
+import * as im from "./imHandlers";
 import { ACP_CONFIG_METHODS, ACP_READ_METHODS } from "../acp/session";
 import { COMMAND_KINDS } from "@server/command/ingress";
 import { HOOK_EVENTS } from "@server/hooks/events";
@@ -80,6 +81,10 @@ type ProjectedRoute = Omit<Route, "handler">;
 // disjoint by design (static segments distinguish e.g. `/agents/:id` from
 // `/agents/:id/metadata`, longest-static wins via specificity sort below).
 const ROUTES: Route[] = [
+  ...["register", "send", "receive", "ack", "nack", "create", "subscribe", "dlq"].map(operation => ({
+    method: "POST", pattern: "/bus/" + operation,
+    projection: { command: "bus." + operation }, handler: h.consumerOperation(operation),
+  })),
   { method: "GET", pattern: "/health/live", auth: false, projection: { read: "health.live" },
     handler: async () => ok({ status: "ok" }) },
   // health (unauthenticated probe)
@@ -165,6 +170,13 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: "/threads/:name/metadata", projection: { read: "metadata.get" }, handler: h.getThreadMetadata },
   { method: "GET", pattern: "/agents/:id/metadata", projection: { read: "metadata.get" }, handler: h.getAgentMetadata },
   { method: "GET", pattern: "/agents/:id", projection: { read: "agent.show" }, handler: h.getAgent },
+  { method: "GET", pattern: "/agents/:id/lifecycle/:commandId", projection: { read: "agent.lifecycle.status" }, handler: h.getAgentLifecycleStatus },
+  { method: "GET", pattern: "/system-identities", projection: { read: "local.system.list" }, handler: h.listSystemIdentities },
+  { method: "GET", pattern: "/system-identities/:name", projection: { read: "local.system.show" }, handler: h.getSystemIdentity },
+  { method: "POST", pattern: "/system-identities/:name/revoke", projection: { command: "local.system.revoke" }, handler: h.revokeSystemIdentity },
+  { method: "POST", pattern: "/system-identities/:name/restore", projection: { command: "local.system.restore" }, handler: h.restoreSystemIdentity },
+  { method: "POST", pattern: "/system-identities/:name/ensure", projection: { command: "local.system.ensure", status: 201 }, handler: h.ensureSystemIdentity },
+  { method: "GET", pattern: "/agents/:id/recovery", projection: { read: "recoverySnapshot" }, handler: h.getAgentRecoverySnapshot },
   { method: "GET", pattern: "/agents/:id/runtimes", projection: { read: "agent.runtimes" }, handler: h.getAgentRuntimes },
   { method: "GET", pattern: "/runtimes", projection: { read: "agent.runtimes" }, handler: h.getRuntimes },
   { method: "GET", pattern: "/hooks", projection: { read: "hooks.list" }, handler: h.getHooks },
@@ -181,6 +193,7 @@ const ROUTES: Route[] = [
   { method: "PATCH", pattern: "/agents/:id/metadata", projection: { command: COMMAND_KINDS.metadataSet }, handler: h.patchAgentMetadata },
 
   { method: "POST", pattern: "/agents", projection: { command: COMMAND_KINDS.adminSpawn, status: 201 }, handler: h.postAgent },
+  { method: "POST", pattern: "/agents/:id/lifecycle", projection: { commands: [COMMAND_KINDS.harnessStop, COMMAND_KINDS.harnessRestart, COMMAND_KINDS.harnessRevive, COMMAND_KINDS.harnessRecover], status: 202 }, handler: h.postAgentLifecycle },
   { method: "POST", pattern: "/agents/:id/credentials", projection: { command: COMMAND_KINDS.agentCredentialCreate, status: 201 }, handler: h.postAgentCredential },
   { method: "DELETE", pattern: "/agents/:id/credentials/:credentialId", projection: { command: COMMAND_KINDS.agentCredentialRevoke }, handler: h.deleteAgentCredential },
   { method: "DELETE", pattern: "/agents/:id", projection: { commands: [COMMAND_KINDS.adminRemove, COMMAND_KINDS.adminEvict, COMMAND_KINDS.adminDelete] }, handler: h.deleteAgent },
@@ -217,6 +230,24 @@ const ROUTES: Route[] = [
   { method: "POST", pattern: "/admin/monitor", projection: { command: COMMAND_KINDS.adminMonitor }, handler: h.postAdminMonitor },
   { method: "POST", pattern: "/admin/transport/secrets", projection: { command: "gateway.transport.secret.set" }, handler: h.postTransportSecret },
   { method: "DELETE", pattern: "/admin/transport/secrets/:key", projection: { command: "gateway.transport.secret.rm" }, handler: h.deleteTransportSecret },
+  // ── IM messaging core (local human operator only; tokens from user env/config, no SecretStore in 1.0) ──
+  { method: "GET", pattern: "/admin/im/accounts", projection: { read: "gateway.im.accounts" }, handler: im.getImAccounts },
+  { method: "POST", pattern: "/admin/im/accounts", projection: { command: "gateway.im.account.add", status: 201 }, handler: im.postImAccount },
+  { method: "PATCH", pattern: "/admin/im/accounts/:id", projection: { command: "gateway.im.account.config" }, handler: im.patchImAccount },
+  { method: "DELETE", pattern: "/admin/im/accounts/:id", projection: { command: "gateway.im.account.rm" }, handler: im.deleteImAccountHandler },
+  { method: "POST", pattern: "/admin/im/accounts/:id/enable", projection: { command: "gateway.im.account.enable" }, handler: im.postImAccountEnable },
+  { method: "POST", pattern: "/admin/im/accounts/:id/disable", projection: { command: "gateway.im.account.disable" }, handler: im.postImAccountDisable },
+  { method: "GET", pattern: "/admin/im/accounts/:id/rooms", projection: { read: "gateway.im.account.rooms" }, handler: im.getImAccountRooms },
+  { method: "GET", pattern: "/admin/im/accounts/:id/rooms/:room/members", projection: { read: "gateway.im.account.members" }, handler: im.getImAccountRoomMembers },
+  { method: "GET", pattern: "/admin/im/rooms", projection: { read: "gateway.im.rooms" }, handler: im.getImRooms },
+  { method: "POST", pattern: "/admin/im/rooms", projection: { command: "gateway.im.room.map", status: 201 }, handler: im.postImRoom },
+  { method: "DELETE", pattern: "/admin/im/rooms/:provider/:room", projection: { command: "gateway.im.room.unmap" }, handler: im.deleteImRoom },
+  { method: "GET", pattern: "/admin/im/links", projection: { read: "gateway.im.links" }, handler: im.getImLinks },
+  { method: "POST", pattern: "/admin/im/links", projection: { command: "gateway.im.link.add", status: 201 }, handler: im.postImLink },
+  { method: "DELETE", pattern: "/admin/im/links/:provider/:user", projection: { command: "gateway.im.link.rm" }, handler: im.deleteImLink },
+  { method: "GET", pattern: "/admin/im/policy", projection: { read: "gateway.im.policy" }, handler: im.getImPolicy },
+  { method: "POST", pattern: "/admin/im/policy", projection: { command: "gateway.im.policy.add", status: 201 }, handler: im.postImPolicy },
+  { method: "DELETE", pattern: "/admin/im/policy/:id", projection: { command: "gateway.im.policy.rm" }, handler: im.deleteImPolicy },
   { method: "GET", pattern: "/admin/settings/agent-memory", projection: { read: "local.settings.agentMemory.get" }, handler: h.getAdminAgentMemory },
   { method: "PUT", pattern: "/admin/settings/agent-memory", projection: { command: "local.settings.agentMemory.set" }, handler: h.putAdminAgentMemory },
   { method: "GET", pattern: "/admin/settings/agent-memory/agents/:agentId", projection: { read: "local.settings.agentMemory.getAgent" }, handler: h.getAdminAgentMemoryAgent },
@@ -276,6 +307,14 @@ const ROUTES: Route[] = [
   { method: "POST", pattern: "/mcp/acl/preview", projection: { read: "gateway.mcp.acl.preview" }, handler: h.postMcpAclPreview },
   { method: "GET", pattern: "/mcp/acl/audit", projection: { read: "gateway.mcp.acl.audit" }, handler: h.getMcpAclAudit },
   { method: "GET", pattern: "/mcp/acl/denials", projection: { read: "gateway.mcp.acl.denials" }, handler: h.getMcpAclDenials },
+
+  // ── Nexus-owned MCP Hub grants (local human operators only; Nexus daemon owns policy) ──
+  { method: "GET", pattern: "/mcp/grants", projection: { command: COMMAND_KINDS.mcpHubList }, handler: h.getMcpGrants },
+  { method: "POST", pattern: "/mcp/grants/grant", projection: { command: COMMAND_KINDS.mcpHubGrant }, handler: h.postMcpGrant },
+  { method: "POST", pattern: "/mcp/grants/revoke", projection: { command: COMMAND_KINDS.mcpHubRevoke }, handler: h.postMcpRevoke },
+  { method: "POST", pattern: "/mcp/grants/reset", projection: { command: COMMAND_KINDS.mcpHubReset }, handler: h.postMcpGrantReset },
+  { method: "GET", pattern: "/mcp/grants/effective", projection: { command: COMMAND_KINDS.mcpHubEffective }, handler: h.getMcpGrantEffective },
+  { method: "GET", pattern: "/mcp/grants/audit", projection: { command: COMMAND_KINDS.mcpHubAudit }, handler: h.getMcpGrantAudit },
 ];
 
 // Edge-owned credential and stream routes are handled in the TanStack catch-all before the
@@ -290,12 +329,31 @@ const EDGE_ROUTES: ProjectedRoute[] = [
   { method: "GET", pattern: "/sessions/:sessionId/config", projection: { read: "agent.acp.state" } },
   { method: "GET", pattern: "/sessions/:sessionId/models", projection: { read: "agent.acp.models" } },
   { method: "POST", pattern: "/sessions/:sessionId/acp", projection: { read: "agent.acp.state", commands: [...ACP_CONFIG_METHODS] } },
+  { method: "GET", pattern: "/permissions", projection: { read: "permissions.list" } },
+  { method: "GET", pattern: "/agents/:agentId/permissions/auto-approve", projection: { read: "permissions.autoApprove.get" } },
+  { method: "PUT", pattern: "/agents/:agentId/permissions/auto-approve", projection: { command: "permissions.autoApprove.set" } },
   { method: "GET", pattern: "/sessions/:sessionId/acp-requests", projection: { read: "agent.acp.requests" } },
   { method: "POST", pattern: "/sessions/:sessionId/acp-requests/:requestId/respond", projection: { command: "agent.acp.request.respond" } },
-  { method: "POST", pattern: "/auth/operator-token", projection: { credential: "auth.operatorToken", status: 201 } },
   { method: "POST", pattern: "/auth/tokens", projection: { credential: "auth.token.issue", status: 201 } },
   { method: "POST", pattern: "/auth/tokens/refresh", auth: false, projection: { credential: "auth.token.refresh", status: 201 } },
   { method: "DELETE", pattern: "/auth/tokens/:tokenId", projection: { credential: "auth.token.revoke" } },
+  { method: "GET", pattern: "/devices", projection: { read: "devices.list" } },
+  { method: "POST", pattern: "/devices/owner/challenge", projection: { credential: "devices.owner.challenge" } },
+  { method: "POST", pattern: "/devices/owner/register", projection: { command: "devices.owner.register", status: 201 } },
+  { method: "POST", pattern: "/devices/enrollments", projection: { command: "devices.enrollment.issue", status: 201 } },
+  { method: "POST", pattern: "/devices/enrollments/:id/approve", projection: { command: "devices.enrollment.approve" } },
+  { method: "POST", pattern: "/devices/enrollments/:id/refuse", projection: { command: "devices.enrollment.refuse" } },
+  { method: "PUT", pattern: "/devices/:deviceId/grants", projection: { command: "devices.grants.update" } },
+  { method: "POST", pattern: "/devices/:deviceId/revoke", projection: { command: "devices.revoke" } },
+  { method: "GET", pattern: "/device-auth/info", auth: false, projection: { read: "deviceAuth.info" } },
+  { method: "POST", pattern: "/device-auth/enroll/claim", auth: false, projection: { credential: "deviceAuth.enroll.claim", status: 202 } },
+  { method: "POST", pattern: "/device-auth/enroll/status", auth: false, projection: { read: "deviceAuth.enroll.status" } },
+  { method: "POST", pattern: "/device-auth/challenge", auth: false, projection: { credential: "deviceAuth.challenge" } },
+  { method: "POST", pattern: "/device-auth/verify", auth: false, projection: { credential: "deviceAuth.verify" } },
+  { method: "POST", pattern: "/device-auth/android/exchange", auth: false, projection: { credential: "deviceAuth.android.exchange", status: 204 } },
+  { method: "POST", pattern: "/device-auth/logout", auth: false, projection: { credential: "deviceAuth.logout" } },
+  { method: "GET", pattern: "/admin/settings/remote-access", projection: { read: "local.settings.remoteAccess.get" } },
+  { method: "PUT", pattern: "/admin/settings/remote-access", projection: { command: "local.settings.remoteAccess.set" } },
 ];
 
 /** Project the registered REST routes into the public capabilities/openapi contract. */

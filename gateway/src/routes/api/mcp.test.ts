@@ -193,14 +193,15 @@ describe("/api/mcp network MCP", () => {
     const apiDispatch = makeApiDispatch({
       db: async () => db,
       authMode: "local",
+      verifyLocalOperatorToken: async (token) => token === "nx_op_mcp_test",
       now: () => 2_000_000,
       genId: () => `lens_${++idSeq}`,
       randomSecret: (prefix) => `${prefix}_secret_${++idSeq}`,
     });
 
-    const issue = await apiDispatch(new Request("http://localhost/api/v1/auth/operator-token", {
+    const issue = await apiDispatch(new Request("http://localhost/api/v1/auth/tokens", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-nexus-operator-token": "nx_op_mcp_test" },
       body: JSON.stringify({
         name: "Alex Morgan",
         scopes: ["message:send"],
@@ -257,13 +258,14 @@ describe("/api/mcp network MCP", () => {
     const apiDispatch = makeApiDispatch({
       db: async () => db,
       authMode: "local",
+      verifyLocalOperatorToken: async (token) => token === "nx_op_mcp_test_2",
       now: () => 2_000_000,
       genId: () => `operator_authority_${++idSeq}`,
       randomSecret: (prefix) => `${prefix}_secret_${++idSeq}`,
     });
-    const issue = await apiDispatch(new Request("http://localhost/api/v1/auth/operator-token", {
+    const issue = await apiDispatch(new Request("http://localhost/api/v1/auth/tokens", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-nexus-operator-token": "nx_op_mcp_test_2" },
       body: JSON.stringify({
         name: "Alex Morgan",
         scopes: ["message:send"],
@@ -312,14 +314,15 @@ describe("/api/mcp network MCP", () => {
     );
   });
 
-  it("keeps operator bearer bootstrap local-only and named", async () => {
+  it("requires daemon-verified local operator token to mint tokens and removes legacy operator-token route", async () => {
     const remoteDispatch = makeApiDispatch({
       db: async () => db,
       authMode: "remote",
+      verifyLocalOperatorToken: async (token) => token === "nx_op_mcp_test_3",
     });
-    const remote = await remoteDispatch(new Request("http://localhost/api/v1/auth/operator-token", {
+    const remote = await remoteDispatch(new Request("http://localhost/api/v1/auth/tokens", {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", "x-nexus-operator-token": "nx_op_mcp_test_3" },
       body: JSON.stringify({ name: "Alex Morgan", scopes: ["message:send"] }),
     }));
     expect(remote.status).toBe(401);
@@ -327,13 +330,14 @@ describe("/api/mcp network MCP", () => {
     const localDispatch = makeApiDispatch({
       db: async () => db,
       authMode: "local",
+      verifyLocalOperatorToken: async (token) => token === "nx_op_mcp_test_3",
     });
-    const blankName = await localDispatch(new Request("http://localhost/api/v1/auth/operator-token", {
+    const removed = await localDispatch(new Request("http://localhost/api/v1/auth/operator-token", {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ name: "   ", scopes: ["message:send"] }),
+      headers: { "content-type": "application/json", "x-nexus-operator-token": "nx_op_mcp_test_3" },
+      body: JSON.stringify({ name: "Alex Morgan", scopes: ["message:send"] }),
     }));
-    expect(blankName.status).toBe(400);
+    expect(removed.status).toBe(404);
   });
 
   it("returns an MCP tool error when the bearer lacks the tool scope", async () => {

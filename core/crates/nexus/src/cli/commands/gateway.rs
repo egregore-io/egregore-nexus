@@ -8,13 +8,11 @@ use clap::{Args, Subcommand, ValueEnum};
 use nexus_common::{
     persist_gateway_projection_delivery_mode, Config, GatewayProjectionDeliveryMode,
 };
-use nexus_contracts::{
-    DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, Kind, Tier, DAEMON_IPC_PROTOCOL_VERSION,
-};
+use nexus_contracts::{DaemonIpcCall, DaemonIpcRequest, DAEMON_IPC_PROTOCOL_VERSION};
 
 use crate::gateway_lifecycle::{
-    gateway_logs, gateway_status, restart_gateway, start_gateway, stop_gateway,
-    GatewayLifecycleError, GatewayRuntimeStatus, GatewayStatusReport,
+    format_projection_line, gateway_logs, gateway_status, restart_gateway, start_gateway,
+    stop_gateway, GatewayLifecycleError, GatewayRuntimeStatus, GatewayStatusReport,
 };
 use crate::gateway_service::{
     install_gateway_service, uninstall_gateway_service, GatewayServiceReport,
@@ -362,25 +360,16 @@ async fn run_delivery_mode(
             serde_json::json!({ "deliveryMode": delivery_mode_token(configured) })
         }
     };
+    if let Err(denial) = crate::operator_provenance::check_current_process_operator_eligibility() {
+        return Err(GatewayLifecycleError::lifecycle(denial.message()));
+    }
     let response = crate::daemon::daemon_ipc::call_daemon_ipc(
         &paths.home,
         DaemonIpcRequest {
             version: DAEMON_IPC_PROTOCOL_VERSION,
             token: String::new(),
             request_id: format!("gateway-delivery-mode-{}", uuid::Uuid::new_v4()),
-            caller: Some(DaemonIpcCaller {
-                name: Some(crate::local_operator::display_name()),
-                project: "default".into(),
-                session_id: Some(crate::local_operator::LOCAL_OPERATOR_SESSION_ID.into()),
-                agent_id: None,
-                runtime_id: Some(crate::local_operator::LOCAL_OPERATOR_SESSION_ID.into()),
-                client_key: None,
-                kind: Kind::Human,
-                locality: Default::default(),
-                access: None,
-                principal_id: None,
-                tier: Tier::Admin,
-            }),
+            caller: Some(crate::local_operator::local_operator_ipc_caller("default")),
             call: DaemonIpcCall::Query {
                 method: method.into(),
                 params,
@@ -485,6 +474,9 @@ fn render_report(report: &GatewayStatusReport, json: bool, status_exit: bool) ->
                 retention.reclaimed_pages_total,
                 retention.last_prune_error.as_deref().unwrap_or("none"),
             );
+        }
+        if let Some(projection) = &report.projection {
+            println!("{}", format_projection_line(projection));
         }
     }
     if status_exit {

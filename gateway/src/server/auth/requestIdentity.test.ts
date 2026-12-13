@@ -46,10 +46,26 @@ async function fixture(authMode: "local" | "remote" = "remote") {
   return { db, deps, bearer, human, setClock: (time: number) => { clock = time; } };
 }
 
-it("unsigned local operator resolution stays lazy and never opens a database", async () => {
+it("unsigned local requests fail closed lazily without opening a database; verified daemon token resolves local operator lazily", async () => {
   let reads = 0;
-  const result = await resolveGatewayCaller(headers(), { authMode: "local", db: async () => { reads++; throw new Error("must stay lazy"); } }, strict);
-  expect(result).toMatchObject({ caller: { credentialFacet: "local" } });
+  const unauth = await resolveGatewayCaller(headers(), {
+    authMode: "local",
+    verifyLocalOperatorToken: async (token) => token === "nx_op_valid",
+    db: async () => { reads++; throw new Error("must stay lazy"); },
+  }, strict);
+  expect("rejection" in unauth && unauth.rejection.status).toBe(401);
+  expect(reads).toBe(0);
+
+  const authed = await resolveGatewayCaller(
+    new Request("http://127.0.0.1/", { headers: { "x-nexus-operator-token": "nx_op_valid" } }),
+    {
+      authMode: "local",
+      verifyLocalOperatorToken: async (token) => token === "nx_op_valid",
+      db: async () => { reads++; throw new Error("must stay lazy"); },
+    },
+    strict,
+  );
+  expect(authed).toMatchObject({ caller: { credentialFacet: "local" } });
   expect(reads).toBe(0);
 });
 
@@ -82,7 +98,7 @@ it("rereads bearer revocation and expiry on every invocation", async () => {
   f.setClock(f.bearer.expiresAt);
   expect(await resolveGatewayCaller(request, f.deps, strict)).toHaveProperty("rejection");
   f.setClock(10_000);
-  await f.db.execute({ sql: "UPDATE rest_bearer_token SET revoked_at=1 WHERE token_id=?", args: [f.bearer.tokenId] });
+  await f.db.execute({ sql: "UPDATE credentials SET revoked_at=1 WHERE credential_id=?", args: [f.bearer.tokenId] });
   expect(await resolveGatewayCaller(request, f.deps, strict)).toHaveProperty("rejection");
 });
 
@@ -92,8 +108,8 @@ it("rereads removed human sessions without interpreting them as local operator",
   expect(await resolveGatewayCaller(request, f.deps, strict)).toMatchObject({ caller: { credentialFacet: "human" } });
   await f.db.execute("DELETE FROM human_session");
   expect(await resolveGatewayCaller(request, f.deps, strict)).toHaveProperty("rejection");
-  // Existing non-strict REST reads deliberately retain their prior local fallback.
-  expect(await resolveGatewayCaller(request, f.deps, { rejectInvalidExplicit: false, requireIdentity: false })).toMatchObject({ caller: { credentialFacet: "local" } });
+  // Even non-strict reads fail closed without an ambient local operator fallback.
+  expect(await resolveGatewayCaller(request, f.deps, { rejectInvalidExplicit: false, requireIdentity: false })).toEqual({ caller: undefined });
 });
 
 it.each(["local", "remote"] as const)(
@@ -503,4 +519,49 @@ it("detects arbitrary x-forwarded-* proxy headers in addition to standard forwar
   expect(hasForwardedProxyHeaders(new Headers({ "x-forwarded-port": "443" }))).toBe(true);
   expect(hasForwardedProxyHeaders({ "X-Forwarded-Server": "traefik" })).toBe(true);
   expect(hasForwardedProxyHeaders(new Headers({ host: "127.0.0.1:4100" }))).toBe(false);
+});
+
+// Owner 12-10: a system identity (an SDK script) has its own tier. The Gateway must carry it as
+// `system`, never downgrade it to `agent`: the daemon checks the forwarded tier against the
+// registered session and refuses a mismatch.
+it("resolves a local-IPC system identity caller with tier system", async () => {
+  const f = await fixture("local");
+  const deps: GatewayIdentityDeps = {
+    ...f.deps,
+    verifyLocalIpcToken: async token => token === "boot-secret-1",
+    resolveLocalClientKey: async key =>
+      key === "ck_reminder"
+        ? {
+            agentId: "a_reminder",
+            name: "daily-reminder",
+            project: "default",
+            sessionId: "s_reminder",
+            kind: "app",
+            locality: "local",
+            tier: "system",
+          }
+        : null,
+  };
+  const req = new Request("http://localhost/api/v1/messages", {
+    method: "POST",
+    headers: {
+      [LOCAL_IPC_TOKEN_HEADER]: "boot-secret-1",
+      [LOCAL_CLIENT_KEY_HEADER]: "ck_reminder",
+    },
+  });
+  const res = await resolveGatewayCaller(req, deps, {
+    rejectInvalidExplicit: false,
+    requireIdentity: false,
+    allowLocalIpc: true,
+  });
+  expect("caller" in res).toBe(true);
+  if (!("caller" in res)) return;
+  expect(res.caller).toMatchObject({ agentId: "a_reminder", kind: "app", tier: "system" });
+  // List A (Owner 12-10): observe and control agents, manage threads; never admin.
+  for (const scope of ["message:send", "message:read", "thread:read", "thread:write", "agent:read", "agent:configure"]) {
+    expect(res.caller?.scopes).toContain(scope);
+  }
+  expect(res.caller?.scopes).not.toContain("admin:*");
+  expect(res.caller?.scopes).not.toContain("agent:lifecycle");
+  expect(res.caller?.scopes).not.toContain("agent:launch");
 });

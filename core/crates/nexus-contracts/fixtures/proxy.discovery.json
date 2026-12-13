@@ -1,0 +1,5 @@
+[
+  {"schemaVersion":1,"pluginId":"egregore.proxy","state":"absent","error":{"code":"proxy_not_installed","message":"No Nexus Proxy registration is available. The separate @egregore/nexus-proxy plugin requires independently reviewed setup and registration wiring, which this reader does not ship."}},
+  {"schemaVersion":1,"pluginId":"egregore.proxy","state":"unavailable","error":{"code":"proxy_unavailable","message":"Authenticated plugin health is unavailable."}},
+  {"schemaVersion":1,"pluginId":"egregore.proxy","state":"ready","registration":{"grantId":"0123456789abcdef0123456789abcdef","manifestSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","packageVersion":"0.0.0-test","interfaceVersion":1},"health":{"instanceId":"abcdef0123456789abcdef0123456789","protocols":["anthropic.messages","openai.responses"],"interfaceVersion":1,"observedAtMs":1000}}
+]

@@ -2620,3 +2620,1342 @@ async fn umi_fu1_unindexed_agy_transcript_responses_carry_incarnation_scoped_mon
     assert!(m2_seq > m1_seq, "subsequent unindexed passes must advance seq");
     assert_eq!(text_ids[2], "agy_msg:bg:s9");
 }
+
+#[tokio::test]
+async fn agy_dropped_registration_with_observed_hook_after_transcript_acceptance_still_absorbs_hook(
+) {
+    let completion = Arc::new(AntigravityTurnCompletion::new(
+        Some("conv-drop-race".into()),
+        None,
+    ));
+    let accepted_flag = Arc::new(AtomicBool::new(false));
+    let reg = completion.register_accepted_input(
+        "same prompt observed before drop",
+        Arc::new(FlagObserver(accepted_flag.clone())),
+    );
+    let pre = parse_hook_record(
+        &json!({
+            "event": "PreInvocation",
+            "payload": {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-drop-race",
+                "invocationNum": 0,
+                "lastUserInput": "same prompt observed before drop"
+            }
+        }),
+        100,
+    );
+    completion.observe_hooks(std::slice::from_ref(&pre), Some(100), true);
+    completion.credit_transcript_user_inputs(&["same prompt observed before drop".into()]);
+    completion.accept_drained_inputs().await;
+    assert!(reg.was_accepted());
+    drop(reg);
+    assert!(
+        completion.accept_native_user_input(&pre).await,
+        "dropped registration after transcript acceptance must still absorb its observed PreInvocation hook"
+    );
+    assert!(!completion.accept_native_user_input(&pre).await);
+}
+
+#[tokio::test]
+async fn root_session_start_rotates_conversation_transcript_and_completion() {
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    use nexus_contracts::events::WsEvent;
+    use nexus_contracts::ports::EventSink;
+    use nexus_contracts::{SessionId, TurnState};
+    use nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths;
+    use nexus_harness_antigravity::native::forwarder::forward_once_with_observations_in_brain_root;
+    use nexus_harness_antigravity::native::model_reporting::capture_response_source_in_brain_root;
+    use nexus_harness_antigravity::storage::{
+        AntigravityRuntimeLaunch, AntigravityRuntimeStateRepo,
+    };
+    use nexus_store::Store;
+
+    struct CollectSink(Mutex<Vec<WsEvent>>);
+    #[async_trait]
+    impl EventSink for CollectSink {
+        async fn emit(&self, event: WsEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let bridge_dir = dir.path().join("bridge");
+    let brain_root = dir.path().join("brain");
+    let first_conv = "f2933c96-47c0-4802-bd91-b6fcc694501a";
+    let second_conv = "21ecff08-67f0-489f-b7c6-997803244aec";
+    let tpath1 = brain_root
+        .join(first_conv)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript_full.jsonl");
+    let tpath2 = brain_root
+        .join(second_conv)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript_full.jsonl");
+    std::fs::create_dir_all(&bridge_dir).unwrap();
+    std::fs::create_dir_all(tpath1.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(tpath2.parent().unwrap()).unwrap();
+
+    // Conversation 1 initially has only USER_INPUT; the reply lands before the next poll.
+    std::fs::write(
+        &tpath1,
+        format!(
+            "{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "<USER_REQUEST>\nrename yourself to Kernel\n</USER_REQUEST>"
+            })
+        ),
+    )
+    .unwrap();
+
+    let paths = AntigravityNativeBridgePaths::from_bridge_dir(bridge_dir);
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_t1269_rotate".into());
+    AntigravityRuntimeStateRepo::new(&store)
+        .upsert_launch(AntigravityRuntimeLaunch {
+            runtime_id: session.clone(),
+            bridge_dir: paths.bridge_dir.clone(),
+            antigravity_session_id: None,
+            launch_cwd: dir.path().to_path_buf(),
+            transcript_path: None,
+            bridge_pid: None,
+            add_dirs: Vec::new(),
+            execution_mode: None,
+        })
+        .await
+        .unwrap();
+
+    let sink = Arc::new(CollectSink(Mutex::new(Vec::new())));
+    let completion = Arc::new(AntigravityTurnCompletion::new(
+        None,
+        Some(paths.hook_log_path.clone()),
+    ));
+
+    let append = |path: &std::path::Path, value: serde_json::Value| {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(f, "{value}").unwrap();
+    };
+
+    // Pass 1: conv1 starts and receives input.
+    append(
+        &paths.hook_log_path,
+        json!({
+            "event": "SessionStart",
+            "at": 1796964998752_u64,
+            "payload": {
+                "hookEventName": "SessionStart",
+                "conversationId": first_conv,
+                "rootConversationId": first_conv,
+                "modelName": "gemini-4-neon-medium",
+                "transcriptPath": tpath1
+            }
+        }),
+    );
+    append(
+        &paths.hook_log_path,
+        json!({
+            "event": "PreInvocation",
+            "at": 1796964998757_u64,
+            "payload": {
+                "hookEventName": "PreInvocation",
+                "conversationId": first_conv,
+                "rootConversationId": first_conv,
+                "invocationNum": 0,
+                "lastUserInput": "rename yourself to Kernel",
+                "transcriptPath": tpath1
+            }
+        }),
+    );
+    forward_once_with_observations_in_brain_root(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        sink.clone(),
+        None,
+        Some(completion.clone()),
+        Some(&brain_root),
+    )
+    .await
+    .unwrap();
+    let stored1 = AntigravityRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored1.antigravity_session_id.as_deref(), Some(first_conv));
+
+    // The old conversation finishes, and the new root starts, between two polls.
+    // The old reply is already durable and must not disappear from the forwarder.
+    let old_tail = "final reply from the previous root";
+    let limit = nexus_harness_antigravity::native::forwarder::MAX_FORWARDER_PASS_RECORDS;
+    for i in 1..=(limit * 3) {
+        append(
+            &tpath1,
+            json!({
+                "step_index": i,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "model": "gemini-4-neon-medium",
+                "content": format!("previous-root chunk {i}")
+            }),
+        );
+    }
+    append(
+        &tpath1,
+        json!({
+            "step_index": limit * 3 + 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-4-neon-medium",
+            "content": old_tail
+        }),
+    );
+    append(
+        &paths.hook_log_path,
+        json!({
+            "event": "Stop",
+            "at": 1796964999388_u64,
+            "payload": {
+                "hookEventName": "Stop",
+                "conversationId": first_conv,
+                "rootConversationId": first_conv,
+                "fullyIdle": true,
+                "transcriptPath": tpath1
+            }
+        }),
+    );
+    // Pass 2: account switch / new root conversation conv2 starts and produces a real reply.
+    std::fs::write(
+        &tpath2,
+        format!(
+            "{}\n{}\n",
+            json!({
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "<USER_REQUEST>\nhello kernel\n</USER_REQUEST>"
+            }),
+            json!({
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "model": "gemini-4-neon-medium",
+                "input_tokens": 500,
+                "output_tokens": 40,
+                "content": "Hello from Kernel's new account"
+            })
+        ),
+    )
+    .unwrap();
+    append(
+        &paths.hook_log_path,
+        json!({
+            "event": "SessionStart",
+            "at": 1796965040829_u64,
+            "payload": {
+                "hookEventName": "SessionStart",
+                "conversationId": second_conv,
+                "rootConversationId": second_conv,
+                "modelName": "gemini-4-neon-medium",
+                "transcriptPath": tpath2
+            }
+        }),
+    );
+    append(
+        &paths.hook_log_path,
+        json!({
+            "event": "PreInvocation",
+            "at": 1796965040835_u64,
+            "payload": {
+                "hookEventName": "PreInvocation",
+                "conversationId": second_conv,
+                "rootConversationId": second_conv,
+                "invocationNum": 0,
+                "lastUserInput": "hello kernel",
+                "transcriptPath": tpath2
+            }
+        }),
+    );
+    append(
+        &paths.hook_log_path,
+        json!({
+            "event": "Stop",
+            "at": 1796965045000_u64,
+            "payload": {
+                "hookEventName": "Stop",
+                "conversationId": second_conv,
+                "rootConversationId": second_conv,
+                "fullyIdle": true,
+                "transcriptPath": tpath2
+            }
+        }),
+    );
+
+    let stats = forward_once_with_observations_in_brain_root(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        sink.clone(),
+        None,
+        Some(completion.clone()),
+        Some(&brain_root),
+    )
+    .await
+    .unwrap();
+
+    // Each file is read with a per-poll budget. A rotation must not turn the
+    // old root backlog into one unbounded read/accumulate/emit pass.
+    let old_page_events = sink.0.lock().unwrap().iter().filter(|event| {
+        matches!(event, WsEvent::AgentUpdate { data, .. }
+            if data["text"].as_str().is_some_and(|text| text.starts_with("previous-root chunk ")))
+    }).count();
+    assert!(
+        old_page_events <= limit,
+        "rotation emitted {old_page_events} old-root records in one poll; budget is {limit}"
+    );
+
+    let draining = AntigravityRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stored1.active_turn_id.is_some(), "fixture must start an old turn");
+    assert_eq!(
+        draining.active_turn_id, stored1.active_turn_id,
+        "old Stop must not close the turn while its durable reply still has unread pages"
+    );
+
+    // A bounded drain may defer rotation. Give subsequent polls a chance to
+    // recover the final record before testing that it was permanently skipped.
+    for _ in 0..3 {
+        forward_once_with_observations_in_brain_root(
+            store.clone(),
+            session.clone(),
+            paths.clone(),
+            sink.clone(),
+            None,
+            Some(completion.clone()),
+            Some(&brain_root),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        completion.observe_turn().state,
+        TurnState::VerifiedIdle,
+        "T-1269: rotated root conversation Stop must settle VerifiedIdle, not stay stuck Unknown"
+    );
+    let stored = AntigravityRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.antigravity_session_id.as_deref(),
+        Some(second_conv),
+        "T-1269: forwarder must persist rotated root conversationId"
+    );
+    assert!(
+        stats.text_events > 0,
+        "T-1269: assistant text from rotated root conversation's transcript must be forwarded"
+    );
+    let events = sink.0.lock().unwrap();
+    let saw_text = |text| events.iter().any(|event| {
+        matches!(event, WsEvent::AgentUpdate { data, .. } if data["text"].as_str() == Some(text))
+    });
+    assert!(saw_text("Hello from Kernel's new account"), "new root text must be emitted");
+    assert!(saw_text("previous-root chunk 1"), "the bounded drain forwarded its first page");
+    assert!(saw_text(old_tail), "rotation dropped the old tail after one bounded page");
+    let captured =
+        capture_response_source_in_brain_root(&paths.hook_log_path, 0, None, None, Some(&brain_root))
+            .unwrap()
+            .expect("model response source must resolve after root rotation");
+    assert_eq!(
+        captured.root(),
+        second_conv,
+        "T-1269: cold hook scan for model reporting must resolve the rotated root conversation"
+    );
+}
+
+#[tokio::test]
+async fn subagent_or_missing_root_session_start_cannot_hijack_pinned_conversation() {
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    use nexus_contracts::events::WsEvent;
+    use nexus_contracts::ports::EventSink;
+    use nexus_contracts::SessionId;
+    use nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths;
+    use nexus_harness_antigravity::native::forwarder::forward_once_with_observations_in_brain_root;
+    use nexus_harness_antigravity::storage::{
+        AntigravityRuntimeLaunch, AntigravityRuntimeStateRepo,
+    };
+    use nexus_store::Store;
+
+    struct CollectSink(Mutex<Vec<WsEvent>>);
+    #[async_trait]
+    impl EventSink for CollectSink {
+        async fn emit(&self, event: WsEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let bridge_dir = dir.path().join("bridge");
+    let brain_root = dir.path().join("brain");
+    let first_conv = "aaaaaaaa-1111-2222-3333-444444444444";
+    let child = "bbbbbbbb-1111-2222-3333-444444444444";
+    let legacy = "cccccccc-1111-2222-3333-444444444444";
+    let tpath1 = brain_root
+        .join(first_conv)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript_full.jsonl");
+    let tpath_child = brain_root
+        .join(child)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript_full.jsonl");
+    let tpath_legacy = brain_root
+        .join(legacy)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript_full.jsonl");
+    std::fs::create_dir_all(&bridge_dir).unwrap();
+    for p in [&tpath1, &tpath_child, &tpath_legacy] {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "").unwrap();
+    }
+
+    let paths = AntigravityNativeBridgePaths::from_bridge_dir(bridge_dir);
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_t1269_no_hijack".into());
+    AntigravityRuntimeStateRepo::new(&store)
+        .upsert_launch(AntigravityRuntimeLaunch {
+            runtime_id: session.clone(),
+            bridge_dir: paths.bridge_dir.clone(),
+            antigravity_session_id: None,
+            launch_cwd: dir.path().to_path_buf(),
+            transcript_path: None,
+            bridge_pid: None,
+            add_dirs: Vec::new(),
+            execution_mode: None,
+        })
+        .await
+        .unwrap();
+
+    let sink = Arc::new(CollectSink(Mutex::new(Vec::new())));
+    let completion = Arc::new(AntigravityTurnCompletion::new(
+        None,
+        Some(paths.hook_log_path.clone()),
+    ));
+    let append = |path: &std::path::Path, value: serde_json::Value| {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(f, "{value}").unwrap();
+    };
+
+    append(
+        &paths.hook_log_path,
+        json!({
+            "event": "SessionStart",
+            "at": 1796964998000_u64,
+            "payload": {
+                "hookEventName": "SessionStart",
+                "conversationId": first_conv,
+                "rootConversationId": first_conv,
+                "transcriptPath": tpath1
+            }
+        }),
+    );
+    forward_once_with_observations_in_brain_root(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        sink.clone(),
+        None,
+        Some(completion.clone()),
+        Some(&brain_root),
+    )
+    .await
+    .unwrap();
+    let stored1 = AntigravityRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored1.antigravity_session_id.as_deref(), Some(first_conv));
+
+    // Subagent SessionStart (rootConversationId == parent conv1 != child) and legacy SessionStart
+    // (missing rootConversationId) must NEVER hijack the pinned root conversation.
+    append(
+        &paths.hook_log_path,
+        json!({
+            "event": "SessionStart",
+            "at": 1796964999000_u64,
+            "payload": {
+                "hookEventName": "SessionStart",
+                "conversationId": child,
+                "rootConversationId": first_conv,
+                "transcriptPath": tpath_child
+            }
+        }),
+    );
+    append(
+        &paths.hook_log_path,
+        json!({
+            "event": "SessionStart",
+            "at": 1796965000000_u64,
+            "payload": {
+                "hookEventName": "SessionStart",
+                "conversationId": legacy,
+                "transcriptPath": tpath_legacy
+            }
+        }),
+    );
+    forward_once_with_observations_in_brain_root(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        sink.clone(),
+        None,
+        Some(completion.clone()),
+        Some(&brain_root),
+    )
+    .await
+    .unwrap();
+
+    let stored = AntigravityRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.antigravity_session_id.as_deref(),
+        Some(first_conv),
+        "subagent or missing-root SessionStart must not hijack stored root conversationId"
+    );
+}
+
+#[tokio::test]
+async fn verified_root_pre_invocation_rotates_past_missed_session_start_and_settles_receipt() {
+    use nexus_contracts::events::WsEvent;
+    use nexus_contracts::ports::EventSink;
+    use nexus_contracts::SessionId;
+    use nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths;
+    use nexus_harness_antigravity::native::forwarder::forward_once_with_observations_in_brain_root;
+    use nexus_harness_antigravity::storage::{AntigravityRuntimeLaunch, AntigravityRuntimeStateRepo};
+    use nexus_store::Store;
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+
+    struct CollectSink(Mutex<Vec<WsEvent>>);
+    #[async_trait]
+    impl EventSink for CollectSink {
+        async fn emit(&self, event: WsEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let brain_root = dir.path().join("brain");
+    let bridge_dir = dir.path().join("bridge");
+    std::fs::create_dir_all(&bridge_dir).unwrap();
+    let first_conv = "f2933c96-47c0-4802-bd91-b6fcc694501a";
+    let second_conv = "21ecff08-67f0-489f-b7c6-997803244aec";
+    let child = "cccccccc-4444-4444-8444-cccccccccccc";
+    let tdir1 = brain_root.join(first_conv).join(".system_generated/logs");
+    let tdir2 = brain_root.join(second_conv).join(".system_generated/logs");
+    std::fs::create_dir_all(&tdir1).unwrap();
+    std::fs::create_dir_all(&tdir2).unwrap();
+    let tpath1 = tdir1.join("transcript_full.jsonl");
+    let tpath2 = tdir2.join("transcript_full.jsonl");
+    std::fs::write(&tpath1, "").unwrap();
+    std::fs::write(&tpath2, "").unwrap();
+
+    let paths = AntigravityNativeBridgePaths::from_bridge_dir(bridge_dir);
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_agy_missed_ss".into());
+    AntigravityRuntimeStateRepo::new(&store)
+        .upsert_launch(AntigravityRuntimeLaunch {
+            runtime_id: session.clone(),
+            bridge_dir: paths.bridge_dir.clone(),
+            antigravity_session_id: None,
+            launch_cwd: dir.path().to_path_buf(),
+            transcript_path: None,
+            bridge_pid: None,
+            add_dirs: Vec::new(),
+            execution_mode: None,
+        })
+        .await
+        .unwrap();
+
+    let sink = Arc::new(CollectSink(Mutex::new(Vec::new())));
+    let completion = Arc::new(AntigravityTurnCompletion::new(
+        Some(first_conv.to_string()),
+        Some(paths.hook_log_path.clone()),
+    ));
+    let append = |path: &std::path::Path, value: serde_json::Value| {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(f, "{value}").unwrap();
+    };
+
+    // Simulate a pre-T-1269 daemon that pinned conv1 and already advanced hook_cursor past conv2's
+    // SessionStart before upgrading.
+    append(
+        &paths.hook_log_path,
+        json!({
+            "event": "SessionStart",
+            "at": 1796964998000_u64,
+            "payload": {
+                "hookEventName": "SessionStart",
+                "conversationId": first_conv,
+                "rootConversationId": first_conv,
+                "transcriptPath": tpath1
+            }
+        }),
+    );
+    forward_once_with_observations_in_brain_root(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        sink.clone(),
+        None,
+        Some(completion.clone()),
+        Some(&brain_root),
+    )
+    .await
+    .unwrap();
+    let stored1 = AntigravityRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored1.antigravity_session_id.as_deref(), Some(first_conv));
+
+    // Register a pending operator prompt receipt ("you there?") before the new root's PreInvocation.
+    let accepted_flag = Arc::new(AtomicBool::new(false));
+    let receipt = completion.register_accepted_input(
+        "you there?",
+        Arc::new(FlagObserver(accepted_flag.clone())),
+    );
+
+    // Now conv2 (whose SessionStart was already passed) emits verified root PreInvocation + Stop
+    // and writes its reply to conv2's transcript.
+    append(
+        &paths.hook_log_path,
+        json!({
+            "event": "PreInvocation",
+            "at": 1796994594788_u64,
+            "payload": {
+                "hookEventName": "PreInvocation",
+                "conversationId": second_conv,
+                "rootConversationId": second_conv,
+                "invocationNum": 0,
+                "lastUserInput": "you there?",
+                "modelName": "gemini-4-neon-medium",
+                "transcriptPath": tpath2
+            }
+        }),
+    );
+    let fresh_ts = nexus_common::time::format_rfc3339_ns(nexus_common::time::now_ns() + 1_000_000);
+    append(
+        &tpath2,
+        json!({
+            "step_index": 1,
+            "type": "USER_INPUT",
+            "created_at": fresh_ts,
+            "content": "<USER_REQUEST>\nyou there?\n</USER_REQUEST>"
+        }),
+    );
+    append(
+        &tpath2,
+        json!({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": fresh_ts,
+            "model": "gemini-4-neon-medium",
+            "content": "Yes, I am here on conv2."
+        }),
+    );
+    append(
+        &paths.hook_log_path,
+        json!({
+            "event": "Stop",
+            "at": 1796994604379_u64,
+            "payload": {
+                "hookEventName": "Stop",
+                "conversationId": second_conv,
+                "rootConversationId": second_conv,
+                "fullyIdle": true,
+                "lastUserInput": "you there?",
+                "transcriptPath": tpath2
+            }
+        }),
+    );
+
+    // Subagent PreInvocation (conversationId != rootConversationId) must NOT hijack conv2.
+    append(
+        &paths.hook_log_path,
+        json!({
+            "event": "PreInvocation",
+            "at": 1796994605000_u64,
+            "payload": {
+                "hookEventName": "PreInvocation",
+                "conversationId": child,
+                "rootConversationId": second_conv,
+                "invocationNum": 0,
+                "lastUserInput": "subagent work",
+                "transcriptPath": tpath2
+            }
+        }),
+    );
+
+    forward_once_with_observations_in_brain_root(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        sink.clone(),
+        None,
+        Some(completion.clone()),
+        Some(&brain_root),
+    )
+    .await
+    .unwrap();
+    completion.accept_drained_inputs().await;
+
+    let stored2 = AntigravityRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored2.antigravity_session_id.as_deref(),
+        Some(second_conv),
+        "verified root PreInvocation/Stop must rotate stored root conversationId past a missed SessionStart"
+    );
+    assert!(
+        receipt.was_accepted() || accepted_flag.load(Ordering::SeqCst),
+        "pending operator receipt must be settled by the rotated root's PreInvocation"
+    );
+    let emitted = sink.0.lock().unwrap();
+    assert!(
+        emitted.iter().any(|event| {
+            matches!(event, WsEvent::AgentUpdate { data, .. }
+                if data["text"].as_str().is_some_and(|text| text.contains("Yes, I am here on conv2.")))
+        }),
+        "assistant reply from conv2 must be forwarded to the Lens stream; got: {:?}",
+        *emitted
+    );
+}
+
+#[tokio::test]
+async fn retired_root_late_stop_in_same_batch_and_next_poll_never_rotates_back() {
+    use nexus_contracts::events::WsEvent;
+    use nexus_contracts::ports::EventSink;
+    use nexus_contracts::SessionId;
+    use nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths;
+    use nexus_harness_antigravity::native::forwarder::forward_once_with_observations_in_brain_root;
+    use nexus_harness_antigravity::storage::{AntigravityRuntimeLaunch, AntigravityRuntimeStateRepo};
+    use nexus_store::Store;
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    struct CollectSink(Mutex<Vec<WsEvent>>);
+    #[async_trait]
+    impl EventSink for CollectSink {
+        async fn emit(&self, event: WsEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let brain_root = dir.path().join("brain");
+    let conv_a = "aaaaaaaa-1111-4111-8111-111111111111";
+    let conv_b = "bbbbbbbb-2222-4222-8222-222222222222";
+    let tpath_a = brain_root
+        .join(conv_a)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    let tpath_b = brain_root
+        .join(conv_b)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    std::fs::create_dir_all(tpath_a.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(tpath_b.parent().unwrap()).unwrap();
+    std::fs::write(&tpath_a, "").unwrap();
+    std::fs::write(&tpath_b, "").unwrap();
+
+    let paths = AntigravityNativeBridgePaths::from_bridge_dir(dir.path().join("bridge"));
+    std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_agy_retired_root_fence".into());
+    AntigravityRuntimeStateRepo::new(&store)
+        .upsert_launch(AntigravityRuntimeLaunch {
+            runtime_id: session.clone(),
+            bridge_dir: paths.bridge_dir.clone(),
+            antigravity_session_id: None,
+            launch_cwd: dir.path().to_path_buf(),
+            transcript_path: None,
+            bridge_pid: None,
+            add_dirs: Vec::new(),
+            execution_mode: None,
+        })
+        .await
+        .unwrap();
+
+    let sink = Arc::new(CollectSink(Mutex::new(Vec::new())));
+    let completion = Arc::new(AntigravityTurnCompletion::new(
+        Some(conv_a.to_string()),
+        Some(paths.hook_log_path.clone()),
+    ));
+    let append = |path: &std::path::Path, value: serde_json::Value| {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        writeln!(f, "{value}").unwrap();
+    };
+
+    // Poll 0: bind root A with an open turn.
+    let ts0 = nexus_common::time::format_rfc3339_ns(nexus_common::time::now_ns());
+    append(
+        &paths.hook_log_path,
+        json!({
+            "event": "SessionStart",
+            "at": 1796995000000_u64,
+            "payload": {
+                "hookEventName": "SessionStart",
+                "conversationId": conv_a,
+                "rootConversationId": conv_a,
+                "transcriptPath": tpath_a
+            }
+        }),
+    );
+    append(
+        &paths.hook_log_path,
+        json!({
+            "event": "PreInvocation",
+            "at": 1796995001000_u64,
+            "payload": {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv_a,
+                "rootConversationId": conv_a,
+                "invocationNum": 0,
+                "lastUserInput": "work on A",
+                "transcriptPath": tpath_a
+            }
+        }),
+    );
+    forward_once_with_observations_in_brain_root(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        sink.clone(),
+        None,
+        Some(completion.clone()),
+        Some(&brain_root),
+    )
+    .await
+    .unwrap();
+    let stored_a = AntigravityRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored_a.antigravity_session_id.as_deref(), Some(conv_a));
+
+    // Register a pending operator prompt receipt for root B.
+    let accepted_b = Arc::new(AtomicBool::new(false));
+    let receipt_b = completion.register_accepted_input(
+        "hello on B",
+        Arc::new(FlagObserver(accepted_b.clone())),
+    );
+    let ts_b = nexus_common::time::format_rfc3339_ns(nexus_common::time::now_ns() + 1_000_000);
+
+    // Poll 1 (same-batch late Stop from old root A AFTER new root B's recovery PreInvocation):
+    // Root A writes its final reply tail, root B starts via PreInvocation, then a late Stop from
+    // old root A arrives in the same batch.
+    append(
+        &tpath_a,
+        json!({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": ts0,
+            "model": "gemini-4-neon-medium",
+            "content": "final tail from A before rotation"
+        }),
+    );
+    append(
+        &paths.hook_log_path,
+        json!({
+            "event": "PreInvocation",
+            "at": 1796995002000_u64,
+            "payload": {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv_b,
+                "rootConversationId": conv_b,
+                "invocationNum": 0,
+                "lastUserInput": "hello on B",
+                "transcriptPath": tpath_b
+            }
+        }),
+    );
+    append(
+        &paths.hook_log_path,
+        json!({
+            "event": "Stop",
+            "at": 1796995002500_u64,
+            "payload": {
+                "hookEventName": "Stop",
+                "conversationId": conv_a,
+                "rootConversationId": conv_a,
+                "fullyIdle": true,
+                "lastUserInput": "work on A",
+                "transcriptPath": tpath_a
+            }
+        }),
+    );
+    append(
+        &tpath_b,
+        json!({
+            "step_index": 1,
+            "type": "USER_INPUT",
+            "created_at": ts_b,
+            "content": "<USER_REQUEST>\nhello on B\n</USER_REQUEST>"
+        }),
+    );
+
+    forward_once_with_observations_in_brain_root(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        sink.clone(),
+        None,
+        Some(completion.clone()),
+        Some(&brain_root),
+    )
+    .await
+    .unwrap();
+    completion.accept_drained_inputs().await;
+
+    let stored_b1 = AntigravityRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored_b1.antigravity_session_id.as_deref(),
+        Some(conv_b),
+        "late Stop from old root A in the same batch must not rotate B back to A"
+    );
+    assert!(
+        stored_b1.active_turn_id.is_some(),
+        "root B's active turn must remain open after same-batch late Stop from A"
+    );
+    assert_eq!(
+        completion.observe_turn().state,
+        TurnState::NativeOpen,
+        "late Stop from old root A in the same batch must not clear or poison B's open turn state"
+    );
+    assert!(
+        receipt_b.was_accepted() || accepted_b.load(Ordering::SeqCst),
+        "root B's operator receipt must settle even when A's late Stop is in the same batch"
+    );
+    assert!(
+        sink.0.lock().unwrap().iter().any(|event| {
+            matches!(event, WsEvent::AgentUpdate { data, .. }
+                if data["text"].as_str().is_some_and(|text| text.contains("final tail from A before rotation")))
+        }),
+        "old root A's unread transcript tail must still be drained on rotation"
+    );
+
+    // Poll 2 (next-poll late Stop from retired root A while B is still open):
+    append(
+        &paths.hook_log_path,
+        json!({
+            "event": "Stop",
+            "at": 1796995003000_u64,
+            "payload": {
+                "hookEventName": "Stop",
+                "conversationId": conv_a,
+                "rootConversationId": conv_a,
+                "fullyIdle": true,
+                "lastUserInput": "work on A",
+                "transcriptPath": tpath_a
+            }
+        }),
+    );
+    forward_once_with_observations_in_brain_root(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        sink.clone(),
+        None,
+        Some(completion.clone()),
+        Some(&brain_root),
+    )
+    .await
+    .unwrap();
+
+    let stored_b2 = AntigravityRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored_b2.antigravity_session_id.as_deref(),
+        Some(conv_b),
+        "late Stop from retired root A on the next poll must not rotate B back to A"
+    );
+    assert_eq!(
+        stored_b2.active_turn_id, stored_b1.active_turn_id,
+        "late Stop from retired root A on the next poll must not close B's active turn"
+    );
+    assert_eq!(
+        completion.observe_turn().state,
+        TurnState::NativeOpen,
+        "late Stop from retired root A on the next poll must not clear or poison B's open turn state"
+    );
+
+    // Poll 3: root B's own reply + Stop completes B's turn cleanly.
+    append(
+        &tpath_b,
+        json!({
+            "step_index": 2,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": ts_b,
+            "model": "gemini-4-neon-medium",
+            "content": "reply from B after retired A stops"
+        }),
+    );
+    append(
+        &paths.hook_log_path,
+        json!({
+            "event": "Stop",
+            "at": 1796995004000_u64,
+            "payload": {
+                "hookEventName": "Stop",
+                "conversationId": conv_b,
+                "rootConversationId": conv_b,
+                "fullyIdle": true,
+                "lastUserInput": "hello on B",
+                "transcriptPath": tpath_b
+            }
+        }),
+    );
+    forward_once_with_observations_in_brain_root(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        sink.clone(),
+        None,
+        Some(completion.clone()),
+        Some(&brain_root),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        completion.observe_turn().state,
+        TurnState::VerifiedIdle,
+        "root B's own Stop must settle B to VerifiedIdle"
+    );
+    assert!(
+        sink.0.lock().unwrap().iter().any(|event| {
+            matches!(event, WsEvent::AgentUpdate { data, .. }
+                if data["text"].as_str().is_some_and(|text| text.contains("reply from B after retired A stops")))
+        }),
+        "root B's assistant reply must be forwarded cleanly"
+    );
+}
+
+#[tokio::test]
+async fn headed_acp_cold_root_settles_from_native_first_turn() {
+    cold_root_prompt_settles(false).await;
+}
+
+#[tokio::test]
+async fn headed_acp_receipt_after_stop_preserves_reply_and_settles_once() {
+    cold_root_prompt_settles(true).await;
+}
+
+async fn cold_root_prompt_settles(receipt_after_stop: bool) {
+    use nexus::daemon::gateway_stream_socket::GatewayStreamPublisher;
+    use nexus::daemon::headed_acp::{self, HeadedTurnPort, HeadedUpdateSource};
+    use nexus_contracts::acp::AcpMessage;
+    use nexus_contracts::events::WsEvent;
+    use nexus_contracts::ports::EventSink;
+    use nexus_contracts::{AcpSessionTarget, AgentId, OperatorPromptAdmission, SessionId};
+    use nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths;
+    use nexus_harness_antigravity::native::forwarder::forward_once_with_observations_in_brain_root;
+    use nexus_store::Store;
+    use std::sync::atomic::AtomicI64;
+    use std::sync::Mutex;
+
+    struct Sink(GatewayStreamPublisher, AtomicI64);
+    #[async_trait]
+    impl EventSink for Sink {
+        async fn emit(&self, event: WsEvent) {
+            if let WsEvent::AgentUpdate {
+                session_id,
+                kind,
+                data,
+                ..
+            } = event
+            {
+                self.0.publish_agent_update(
+                    &session_id,
+                    self.1.fetch_add(1, Ordering::SeqCst),
+                    kind,
+                    data,
+                );
+            }
+        }
+    }
+
+    type Registration =
+        nexus::daemon::antigravity_native_forwarder::AntigravityAcceptedInputRegistration;
+    struct Input(
+        Arc<AntigravityTurnCompletion>,
+        Mutex<Option<(Registration, i128)>>,
+    );
+    #[async_trait]
+    impl HeadedTurnPort for Input {
+        fn is_current(&self) -> bool {
+            self.0.is_current()
+        }
+        async fn admit_prompt(
+            &self,
+            text: &str,
+            observer: Arc<dyn TurnAcceptanceObserver>,
+        ) -> Result<OperatorPromptAdmission, String> {
+            let before = nexus_common::time::now_ns();
+            let registration = self.0.register_accepted_input(text, observer);
+            *self.1.lock().unwrap() = Some((registration, before));
+            Ok(OperatorPromptAdmission::NativeQueued)
+        }
+        async fn interrupt(&self) -> Result<(), String> {
+            Ok(())
+        }
+        async fn send_queued_now(&self) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = AntigravityNativeBridgePaths::from_bridge_dir(tmp.path().join("bridge"));
+    std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+    let brain = tmp.path().join("brain");
+    let root = "1561754c-d888-4af1-b86b-e52bf6925230";
+    let transcript = brain
+        .join(root)
+        .join(".system_generated/logs/transcript_full.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    let completion = Arc::new(AntigravityTurnCompletion::new(
+        None,
+        Some(paths.hook_log_path.clone()),
+    ));
+    let input = Arc::new(Input(completion.clone(), Mutex::new(None)));
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_t1216".into());
+    nexus_harness_antigravity::storage::AntigravityRuntimeStateRepo::new(&store)
+        .upsert_launch(
+            nexus_harness_antigravity::storage::AntigravityRuntimeLaunch {
+                runtime_id: session.clone(),
+                bridge_dir: paths.bridge_dir.clone(),
+                antigravity_session_id: None,
+                launch_cwd: tmp.path().to_owned(),
+                transcript_path: None,
+                bridge_pid: None,
+                add_dirs: Vec::new(),
+                execution_mode: None,
+            },
+        )
+        .await
+        .unwrap();
+    let publisher = GatewayStreamPublisher::new(64);
+    let sink = Arc::new(Sink(publisher.clone(), AtomicI64::new(1)));
+    let mut channel = headed_acp::attach(
+        input.clone(),
+        &AcpSessionTarget {
+            agent_id: AgentId("a_t1216".into()),
+            runtime_id: session.clone(),
+            session_id: session.clone(),
+            conversation_id: None,
+        },
+        HeadedUpdateSource::from_publisher(&publisher, &session.0),
+    )
+    .unwrap();
+    const PROMPT: &str = "Reply with just: ok (T1199_SEND)";
+    channel
+        .sender()
+        .send(
+            AcpMessage::parse(
+                1,
+                &json!({
+                    "jsonrpc":"2.0","id":1,"method":"session/prompt",
+                    "params":{"sessionId":"primary","prompt":[{"type":"text","text":PROMPT}]}
+                })
+                .to_string(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let admitted = tokio::time::timeout(Duration::from_secs(1), channel.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .message()
+        .value()
+        .clone();
+    assert_eq!(admitted["params"]["stage"], "terminal_received");
+    let registered_ns = input.1.lock().unwrap().as_ref().unwrap().1;
+    let at = (registered_ns / 1_000_000 + 1) as u64;
+    let second = registered_ns.div_euclid(1_000_000_000) * 1_000_000_000;
+    let timestamp = nexus_common::time::format_rfc3339_ns(second).replace(".000000000Z", "Z");
+    assert!(
+        !nexus_common::input_receipt::parse_rfc3339_timestamp(&timestamp)
+            .unwrap()
+            .has_subsecond
+    );
+    let hook = |event: &str, at: u64| {
+        json!({
+            "event":event, "at":at, "payload":{
+                "hookEventName":event,"conversationId":root,"rootConversationId":root,
+                "transcriptPath":transcript,"invocationNum":0,"lastUserInput":PROMPT,
+                "fullyIdle":true,"terminationReason":"NO_TOOL_CALL",
+            }
+        })
+    };
+    std::fs::write(
+        &paths.hook_log_path,
+        format!(
+            "{}\n{}\n{}\n",
+            hook("SessionStart", at),
+            hook("PreInvocation", at + 1),
+            hook("Stop", at + 2)
+        ),
+    )
+    .unwrap();
+    let forward = || {
+        forward_once_with_observations_in_brain_root(
+            store.clone(),
+            session.clone(),
+            paths.clone(),
+            sink.clone(),
+            None,
+            Some(completion.clone()),
+            Some(&brain),
+        )
+    };
+    if receipt_after_stop {
+        std::fs::write(&transcript, "").unwrap();
+        let stats = forward().await.unwrap();
+        assert_eq!(stats.turn_end_events, 1);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), channel.recv())
+                .await
+                .is_err(),
+            "a Stop before native input evidence must not settle an ACP prompt"
+        );
+    }
+    std::fs::write(&transcript, format!("{}\n{}\n", json!({
+        "step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE",
+        "created_at":timestamp,"content":format!("<USER_REQUEST>\n{PROMPT}\n</USER_REQUEST>")
+    }), json!({
+        "step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":timestamp,
+        "content":"<RESPONSE>\nok (T1199_SEND)\n</RESPONSE>"
+    }))).unwrap();
+    let stats = forward().await.unwrap();
+    assert_eq!(
+        stats.turn_end_events,
+        usize::from(!receipt_after_stop),
+        "the fixture's real Stop must be projected once"
+    );
+    let result = tokio::time::timeout(Duration::from_millis(225), async {
+        let mut stages = Vec::new();
+        let mut reply = String::new();
+        loop {
+            let frame = channel.recv().await.unwrap().unwrap();
+            let v = frame.message().value();
+            if v["id"] == 1 {
+                break (stages, reply, v.clone());
+            }
+            if let Some(stage) = v["params"]["stage"].as_str() {
+                stages.push(stage.to_owned());
+            }
+            let update = &v["params"]["update"];
+            if update["sessionUpdate"] == "agent_message_chunk" {
+                reply.push_str(update["content"]["text"].as_str().unwrap());
+            }
+        }
+    })
+    .await
+    .expect("the ACP prompt must settle from its own cold-root native transcript and Stop");
+    assert_eq!(result.0, ["api_accepted"]);
+    assert!(
+        result.1.contains("ok (T1199_SEND)"),
+        "reply must arrive before completion"
+    );
+    assert_eq!(result.2["result"]["stopReason"], "end_turn");
+    assert_eq!(
+        result.2["result"]["_meta"]["nexus"]["evidence"],
+        "native-turn-end-record"
+    );
+
+    use std::io::Write;
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&paths.hook_log_path)
+            .unwrap(),
+        "{}",
+        hook("Stop", at + 2)
+    )
+    .unwrap();
+    forward().await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(25), channel.recv())
+            .await
+            .is_err(),
+        "a repeated Stop must not publish a second prompt result"
+    );
+}

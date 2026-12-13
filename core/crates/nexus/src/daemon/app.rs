@@ -40,6 +40,7 @@ mod initial_launch;
 mod launch_lifecycle;
 pub use launch_lifecycle::is_presence_durably_offline;
 mod launch_orchestration;
+pub(crate) mod mcp_grants;
 mod native_resume;
 mod observed_adapter;
 mod observed_native;
@@ -48,6 +49,7 @@ mod presence_lifecycle;
 mod revive;
 mod revive_headed;
 mod routing_recovery;
+mod runtime_recovery;
 mod runtime_registration;
 mod runtime_supervision;
 mod startup_revive;
@@ -248,6 +250,97 @@ pub(crate) struct PreparedInitialPrompt {
 }
 
 /// The wired application state — `Arc` handles to every port + the shared store + the event sink.
+#[derive(Default)]
+pub(crate) struct SessionStopFence {
+    pub(crate) sessions: Mutex<HashMap<String, SessionStopState>>,
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct SessionStopState {
+    epoch: u64,
+    in_flight: usize,
+}
+
+impl SessionStopFence {
+    pub(crate) fn epoch(&self, session_id: &str) -> u64 {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map_or(0, |state| state.epoch)
+    }
+
+    pub(crate) fn epoch_if_idle(&self, session_id: &str) -> Option<u64> {
+        let sessions = self.sessions.lock().unwrap();
+        match sessions.get(session_id) {
+            Some(state) if state.in_flight > 0 => None,
+            Some(state) => Some(state.epoch),
+            None => Some(0),
+        }
+    }
+
+    pub(crate) fn in_flight_sessions(&self) -> Vec<String> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(session_id, state)| (state.in_flight > 0).then(|| session_id.clone()))
+            .collect()
+    }
+
+    pub(crate) fn was_interrupted_since(&self, session_id: &str, claimed_epoch: u64) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .is_some_and(|state| state.in_flight > 0 || state.epoch != claimed_epoch)
+    }
+
+    pub(crate) fn with_idle_since<T>(
+        &self,
+        session_id: &str,
+        claimed_epoch: u64,
+        f: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let sessions = self.sessions.lock().unwrap();
+        let interrupted = sessions
+            .get(session_id)
+            .is_some_and(|state| state.in_flight > 0 || state.epoch != claimed_epoch);
+        if interrupted {
+            None
+        } else {
+            Some(f())
+        }
+    }
+
+    fn begin(&self, session_id: &str) {
+        let mut sessions = self.sessions.lock().unwrap();
+        let entry = sessions.entry(session_id.to_string()).or_default();
+        entry.epoch = entry.epoch.saturating_add(1);
+        entry.in_flight += 1;
+    }
+
+    fn finish(&self, session_id: &str) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(entry) = sessions.get_mut(session_id) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+        }
+    }
+}
+
+pub(crate) struct StopFenceGuard {
+    fence: Arc<SessionStopFence>,
+    session_id: String,
+    store: Arc<Store>,
+}
+
+impl Drop for StopFenceGuard {
+    fn drop(&mut self) {
+        self.fence.finish(&self.session_id);
+        self.store.notify_command_intent_inserted();
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     /// The durable store (sole writer); also used directly for the `read` registry method.
@@ -301,6 +394,10 @@ pub struct AppState {
     /// before the instant (so the retried one still goes first). The row itself is pending at
     /// once, so a daemon restart (which forgets this map) retries it at once, never strands it.
     pub(crate) prompt_retry_not_before: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// Deferred `harness.compact` commands waiting out bounded per-session retry backoff after
+    /// pre-entry deferral (e.g. human draft or transient dialog). Pending durably in SQLite so a
+    /// restart retries cleanly without stranding.
+    pub(crate) compact_retry_not_before: Arc<Mutex<HashMap<String, std::time::Instant>>>,
     /// One structured harness replacement per durable runtime. Boot adoption and the first queued
     /// delivery can request the same revive concurrently; overlapping relaunches would replace
     /// each other's bridge/terminal pair.
@@ -331,6 +428,8 @@ pub struct AppState {
     setup_screen_active: Arc<Mutex<HashSet<SessionId>>>,
     /// Sessions currently surfaced as `not_responding` due to `'delivery stuck'`.
     delivery_stuck_active: Arc<Mutex<HashSet<SessionId>>>,
+    /// Per-session Stop epoch and in-flight Stop count fencing `command_worker` claims against Stop.
+    stop_fence: Arc<SessionStopFence>,
     /// Optional per-state override for prompt execution budget (used by integration tests).
     pub(crate) prompt_execution_timeout: Option<std::time::Duration>,
     /// The concrete agent service (present only on the [`AppState::wire`] path). The daemon's launch
@@ -361,6 +460,10 @@ pub struct AppState {
 }
 
 impl AppState {
+    pub(crate) fn nexus_home(&self) -> &str {
+        &self.nexus_home
+    }
+
     /// Assemble `AppState` from pre-built port `Arc`s and the shared store + sink. The
     /// [`AppState::wire`] helper builds the concrete services in dependency order; this constructor
     /// is the low-level seam tests use to inject mock ports.
@@ -461,6 +564,7 @@ impl AppState {
             loop_wiring: None,
             pending_respawn_backoff: Arc::new(Mutex::new(HashMap::new())),
             prompt_retry_not_before: Arc::new(Mutex::new(HashMap::new())),
+            compact_retry_not_before: Arc::new(Mutex::new(HashMap::new())),
             runtime_revive_gate: RuntimeReviveGate::default(),
             boot_readiness: BootReadiness::unmanaged(),
             command_worker_shutting_down: Arc::new(AtomicBool::new(false)),
@@ -472,6 +576,7 @@ impl AppState {
             setup_monitor_kick: Arc::new(tokio::sync::Notify::new()),
             setup_screen_active: Arc::new(Mutex::new(HashSet::new())),
             delivery_stuck_active: Arc::new(Mutex::new(HashSet::new())),
+            stop_fence: Arc::default(),
             prompt_execution_timeout: None,
             agent_concrete: None,
             pty: None,
@@ -503,6 +608,8 @@ impl AppState {
         if let Some(slot) = &self.headed_acp_requests {
             let _ = slot.set(broker.clone() as Arc<dyn super::headed_acp::HeadedRequestPort>);
         }
+        broker.attach_consumer_bus_store(self.store.clone());
+        broker.set_auto_approve_default_on(true);
         let _ = self.shared_hook_decisions.set(broker.clone());
         self.hook_decisions = Some(broker);
         self
@@ -634,6 +741,9 @@ impl AppState {
 
         struct AppPromptAcceptanceFence {
             store: Arc<Store>,
+            session: SessionId,
+            prompt_retry_not_before: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+            compact_retry_not_before: Arc<Mutex<HashMap<String, std::time::Instant>>>,
             command_worker_shutting_down: Arc<AtomicBool>,
             attempt: Option<crate::daemon::command_worker::PromptAttempt>,
         }
@@ -655,12 +765,17 @@ impl AppState {
             }
 
             fn notify_turn_released(&self) {
+                clear_prompt_retry_hold_in(&self.prompt_retry_not_before, &self.session);
+                clear_prompt_retry_hold_in(&self.compact_retry_not_before, &self.session);
                 self.store.notify_command_intent_inserted();
             }
         }
 
         let fence: Arc<dyn PromptAcceptanceFence> = Arc::new(AppPromptAcceptanceFence {
             store: self.store.clone(),
+            session: session.clone(),
+            prompt_retry_not_before: self.prompt_retry_not_before.clone(),
+            compact_retry_not_before: self.compact_retry_not_before.clone(),
             command_worker_shutting_down: self.command_worker_shutting_down.clone(),
             attempt: attempt.cloned(),
         });
@@ -918,6 +1033,19 @@ impl AppState {
             .is_none_or(|pty| pty.allow_interrupt_now(session))
     }
 
+    pub(crate) fn stop_fence(&self) -> &Arc<SessionStopFence> {
+        &self.stop_fence
+    }
+
+    pub(crate) fn begin_session_stop(&self, session_id: &str) -> StopFenceGuard {
+        self.stop_fence.begin(session_id);
+        StopFenceGuard {
+            fence: self.stop_fence.clone(),
+            session_id: session_id.to_string(),
+            store: self.store.clone(),
+        }
+    }
+
     /// A retried Lens prompt for `session` is claimed no sooner than `until` (never shortened).
     pub(crate) fn hold_prompt_retry(&self, session: String, until: std::time::Instant) {
         let mut held = self.prompt_retry_not_before.lock().unwrap();
@@ -927,10 +1055,43 @@ impl AppState {
         }
     }
 
-    /// Clear any pending Lens prompt retry backoff hold for `session` so a held prompt can be
-    /// claimed immediately (for example as soon as a setup screen clears).
+    /// Clear any pending Lens prompt or compact retry backoff hold for `session` so a held
+    /// command can be claimed immediately (for example as soon as a setup screen clears).
     pub fn clear_prompt_retry_hold(&self, session: &SessionId) {
         clear_prompt_retry_hold_in(&self.prompt_retry_not_before, session);
+        clear_prompt_retry_hold_in(&self.compact_retry_not_before, session);
+    }
+
+    /// A retried `harness.compact` command for `session` is claimed no sooner than `until`.
+    pub(crate) fn hold_compact_retry(&self, session: String, until: std::time::Instant) {
+        let mut held = self.compact_retry_not_before.lock().unwrap();
+        let at = held.entry(session).or_insert(until);
+        if *at < until {
+            *at = until;
+        }
+    }
+
+    /// Sessions whose retried `harness.compact` command is still within its backoff window.
+    pub(crate) fn compact_retry_held_sessions(&self) -> Vec<String> {
+        let now = std::time::Instant::now();
+        let mut held = self.compact_retry_not_before.lock().unwrap();
+        held.retain(|_, until| *until > now);
+        held.keys().cloned().collect()
+    }
+
+    /// Remaining duration until the earliest pending `harness.compact` retry backoff expires.
+    pub(crate) fn next_compact_retry_hold_remaining(&self) -> Option<std::time::Duration> {
+        let now = std::time::Instant::now();
+        let mut held = self.compact_retry_not_before.lock().unwrap();
+        if held.is_empty() {
+            return None;
+        }
+        let earliest = held
+            .values()
+            .min()
+            .map(|until| until.saturating_duration_since(now));
+        held.retain(|_, until| *until > now);
+        earliest
     }
 
     /// Wake the proactive setup-screen monitor immediately (e.g. after boot/adopt, headed launch
@@ -1214,7 +1375,9 @@ impl AppState {
                 ws.gateway_stream_publisher()
                     .map(|publisher| publisher.hook_bridge()),
                 config.hook_gateway_mode,
-                std::time::Duration::from_secs(31),
+                crate::daemon::services::loop_wiring::GatewayMessageHookPort::default_timeout_for(
+                    config.hook_gateway_mode,
+                ),
             ),
         );
         let bus_svc = Arc::new(Bus::new_with_message_hooks(
@@ -1328,23 +1491,16 @@ impl AppState {
             .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(config.agent_memory.clone())));
         state.agent_concrete = agent_concrete;
         state.pty = pty;
-        // Keep launched agents present in `members` and verify input-taking health periodically.
-        // `state.pty` and `state.acp_sessions` are already mounted above so periodic auto-resume
-        // holds the live `PtySupervisor` and routed ACP session port.
+        // Native health is reported with the actual transport handles mounted. The detector
+        // owns no restart policy and cannot tear down a live or uncertain native owner.
         let recovery_state = state.clone();
         let recovery: crate::daemon::services::loop_wiring::UnhealthySessionRecovery =
             Arc::new(move |session| {
                 let st = recovery_state.clone();
-                Box::pin(async move { st.recover_unhealthy_session(&session).await })
-            });
-        let teardown_state = state.clone();
-        let teardown: crate::daemon::services::loop_wiring::UnhealthySessionTeardown =
-            Arc::new(move |session| {
-                let st = teardown_state.clone();
-                Box::pin(async move { st.teardown_unhealthy_session(&session).await })
+                Box::pin(async move { st.report_unhealthy_session(&session).await })
             });
         if let Some(wiring) = &state.loop_wiring {
-            wiring.spawn_heartbeat_keeper(config.heartbeat_ttl_ms, Some(recovery), Some(teardown));
+            wiring.spawn_heartbeat_keeper(config.heartbeat_ttl_ms, Some(recovery), None);
         }
         state
     }
@@ -1443,6 +1599,33 @@ impl AppState {
         format!("nexus_ck_{}", Self::random_suffix())
     }
 
+    /// The plaintext handle to put in a respawned harness's environment. The store keeps only the
+    /// hash, so a key this daemon process has not seen (it restarted since the launch) cannot be
+    /// reproduced: the dead process's handle is replaced by a fresh one bound to the new process.
+    /// A session whose key was cleared (revoked) keeps getting its session id, which authenticates
+    /// nothing, exactly as before.
+    pub(crate) async fn launch_client_key(
+        &self,
+        session: &nexus_contracts::SessionId,
+    ) -> Result<String, NexusError> {
+        let sessions = Sessions::new(&self.store);
+        let stored = sessions
+            .find_by_session_id(session)
+            .await?
+            .and_then(|row| row.client_key);
+        match stored {
+            None => Ok(session.0.clone()),
+            Some(stored) => match nexus_store::client_key::recover(&stored) {
+                Some(plaintext) => Ok(plaintext),
+                None => {
+                    let fresh = Self::new_client_key();
+                    sessions.rotate_client_key(session, &fresh).await?;
+                    Ok(fresh)
+                }
+            },
+        }
+    }
+
     fn harness_to_store(harness: HarnessId) -> String {
         IdentityAdminService::harness_to_store(harness)
     }
@@ -1458,6 +1641,24 @@ impl AppState {
 
     async fn caller_is_human_admin(&self, caller: &Caller) -> Result<bool, ContractError> {
         self.identity_admin.caller_is_human_admin(caller).await
+    }
+
+    /// T-1296: a local admin-tier agent with its own credential (see `IdentityAdmin`).
+    pub(crate) async fn caller_is_admin_agent(
+        &self,
+        caller: &Caller,
+    ) -> Result<bool, ContractError> {
+        self.identity_admin.caller_is_admin_agent(caller).await
+    }
+
+    /// T-1296: operator authority = the verified human operator or a privileged agent.
+    pub(crate) async fn caller_has_operator_authority(
+        &self,
+        caller: &Caller,
+    ) -> Result<bool, ContractError> {
+        self.identity_admin
+            .caller_has_operator_authority(caller)
+            .await
     }
 
     pub async fn assign_agent_group(
@@ -1592,14 +1793,23 @@ impl AppState {
         caller: &Caller,
         req: super::services::acp_session::CallRequest,
     ) -> Result<serde_json::Value, nexus_contracts::RpcError> {
-        use super::services::acp_session::{allow_method, authorized_grant, binding};
+        use super::services::acp_session::{allow_method, authorized_grant_for_action, binding};
         allow_method(&req.method)?;
         let session = SessionId(req.expected_session_id);
         let _lifecycle = self
             .runtime_revive_gate
             .acquire_for_runtime(Some(&req.agent_id), &session)
             .await;
-        let grant = authorized_grant(&self.store, caller, &req.agent_id, &session, true).await?;
+        let required_action = (req.method == "session/cancel").then_some("stop");
+        let grant = authorized_grant_for_action(
+            &self.store,
+            caller,
+            &req.agent_id,
+            &session,
+            true,
+            required_action,
+        )
+        .await?;
         let before = binding(&self.store, &req.agent_id, &session).await?;
         if req.params["sessionId"] != session.0 {
             return Err(ContractError {
@@ -1639,6 +1849,13 @@ impl AppState {
                 message: "active binding changed during native call".into(),
             }
             .into());
+        }
+        if let Some(publisher) = self.ws.gateway_stream_publisher() {
+            if let Ok(mut state) = self.agent.acp_state(&session).await {
+                state["version"] = serde_json::json!(1);
+                state["binding"] = after;
+                publisher.publish_session_model_state(&session.0, Some(&req.agent_id), state);
+            }
         }
         Ok(response)
     }
@@ -1755,11 +1972,8 @@ impl AppState {
             next.agents.insert(agent_id.to_string(), ov);
             next.validate().map_err(AgentMemoryOverrideError::Invalid)?;
         }
-        nexus_common::persist_agent_memory_settings(
-            std::path::Path::new(&self.nexus_home),
-            &next,
-        )
-        .map_err(AgentMemoryOverrideError::Persist)?;
+        nexus_common::persist_agent_memory_settings(std::path::Path::new(&self.nexus_home), &next)
+            .map_err(AgentMemoryOverrideError::Persist)?;
         let response = next.agent_response(agent_id, harness.as_deref());
         *guard = next;
         Ok(response)
@@ -1779,11 +1993,8 @@ impl AppState {
         }
         let mut next = guard.clone();
         next.agents.remove(agent_id);
-        nexus_common::persist_agent_memory_settings(
-            std::path::Path::new(&self.nexus_home),
-            &next,
-        )
-        .map_err(AgentMemoryOverrideError::Persist)?;
+        nexus_common::persist_agent_memory_settings(std::path::Path::new(&self.nexus_home), &next)
+            .map_err(AgentMemoryOverrideError::Persist)?;
         let response = next.agent_response(agent_id, harness.as_deref());
         *guard = next;
         Ok(response)

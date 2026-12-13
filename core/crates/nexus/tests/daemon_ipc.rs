@@ -32,6 +32,81 @@ async fn state() -> AppState {
     state
 }
 
+#[tokio::test]
+async fn bus_ipc_separates_publisher_from_consumer_and_preserves_bytes() {
+    use serde_json::{json, Value};
+    let db = nexus_store::DaemonStore::open(":memory:").await.unwrap();
+    let app = AppState::wire(Arc::new(db.compatibility_store()), &Config::default());
+    app.wait_for_runtime_identity_ready().await.unwrap();
+    let query = |caller, operation: &str, params: Value| {
+        daemon_ipc::handle_request(
+            &app,
+            "boot",
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: "boot".into(),
+                request_id: "consumer".into(),
+                caller: Some(caller),
+                call: DaemonIpcCall::Query {
+                    method: format!("bus.{operation}"),
+                    params,
+                },
+            },
+        )
+    };
+    let mut service = queue_operator();
+    service.kind = Kind::App;
+    service.session_id = Some("gateway-service".into());
+    service.runtime_id = service.session_id.clone();
+    assert!(query(service.clone(), "register", json!({"name":"sink"}))
+        .await
+        .error
+        .is_some());
+    let status =
+        json!({"channel":"sys.agent.status","key":"a_test","payload":"AA==","ttlMs":60000});
+    assert!(query(queue_operator(), "send", status.clone())
+        .await
+        .error
+        .is_some());
+    assert!(query(service, "publishStatus", status)
+        .await
+        .error
+        .is_none());
+    let read = query(
+        queue_operator(),
+        "receive",
+        json!({"channel":"sys.agent.status"}),
+    )
+    .await;
+    assert_eq!(read.result.unwrap()["deliveries"][0]["payload"], "AA==");
+    assert!(query(queue_operator(), "register", json!({"name":"sink"}))
+        .await
+        .error
+        .is_none());
+    let sent = query(
+        queue_operator(),
+        "send",
+        json!({"to":"sink","payload":"AP+A"}),
+    )
+    .await
+    .result
+    .unwrap();
+    let page = query(queue_operator(), "receive", json!({"name":"sink"}))
+        .await
+        .result
+        .unwrap();
+    let row = &page["deliveries"][0];
+    assert_eq!(row["messageId"], sent["id"]);
+    assert_eq!(row["payload"], "AP+A");
+    let ack = query(
+        queue_operator(),
+        "ack",
+        json!({"name":"sink","ids":[row["id"]]}),
+    )
+    .await;
+    assert_eq!(ack.result.unwrap()["count"], 1);
+}
+
 struct ObservedQueueExec {
     session: &'static str,
 }
@@ -85,6 +160,7 @@ fn queue_operator() -> DaemonIpcCaller {
         access: None,
         principal_id: None,
         tier: Tier::Admin,
+        device_authority: None,
     }
 }
 
@@ -460,6 +536,7 @@ async fn malformed_exact_queue_selector_is_rejected_before_mutation_journal() {
                     access: None,
                     principal_id: None,
                     tier: Tier::Admin,
+                    device_authority: None,
                 }),
                 call: DaemonIpcCall::Query {
                     method: "local.sessionQueue.mutate".into(),
@@ -634,6 +711,7 @@ async fn gateway_transport_enqueue_returns_a_principal_bound_durable_receipt() {
             access: Some("guest".into()),
             principal_id: Some("x_external_abc".into()),
             tier: Tier::Agent,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Enqueue {
             command_id: "cmd-external-enqueue".into(),
@@ -689,6 +767,7 @@ async fn gateway_transport_principal_bypass_rejects_every_near_miss() {
         access: Some("guest".into()),
         principal_id: Some("x_external_abc".into()),
         tier: Tier::Agent,
+        device_authority: None,
     };
     let mut cases = Vec::new();
     let mut changed = caller.clone();
@@ -957,6 +1036,7 @@ async fn query_call_routes_inside_daemon_without_creating_command_row() {
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "whoami".into(),
@@ -1001,6 +1081,7 @@ async fn local_daemon_status_query_reads_store_inside_owner_process() {
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "local.daemon.storeStatus".into(),
@@ -1041,6 +1122,7 @@ async fn local_operator_can_show_and_hot_apply_gateway_delivery_mode() {
         access: None,
         principal_id: None,
         tier: Tier::Admin,
+        device_authority: None,
     };
     let query = |request_id: &str, method: &str, params: serde_json::Value| DaemonIpcRequest {
         version: DAEMON_IPC_PROTOCOL_VERSION,
@@ -1115,6 +1197,7 @@ async fn local_gateway_read_executes_select_inside_the_daemon_and_rejects_writes
         access: None,
         principal_id: None,
         tier: Tier::Admin,
+        device_authority: None,
     };
     let query = DaemonIpcRequest {
         version: DAEMON_IPC_PROTOCOL_VERSION,
@@ -1190,6 +1273,7 @@ async fn legacy_gateway_export_is_bounded_typed_and_cursor_paginated() {
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "local.store.export".into(),
@@ -1290,6 +1374,7 @@ async fn local_store_export_identities_reads_identity_authority_across_projects(
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "local.store.export".into(),
@@ -1301,7 +1386,8 @@ async fn local_store_export_identities_reads_identity_authority_across_projects(
         },
     };
 
-    let first = daemon_ipc::handle_request(&state, "boot-token", request("id-export-1", None)).await;
+    let first =
+        daemon_ipc::handle_request(&state, "boot-token", request("id-export-1", None)).await;
     assert!(first.error.is_none(), "{:?}", first.error);
     let first = first.result.unwrap();
     assert_eq!(first["kind"], "identities");
@@ -1325,7 +1411,10 @@ async fn local_store_export_identities_reads_identity_authority_across_projects(
     exported_ids.sort();
     assert_eq!(
         exported_ids,
-        vec!["a_offline_other".to_string(), "a_online_default".to_string()]
+        vec![
+            "a_offline_other".to_string(),
+            "a_online_default".to_string()
+        ]
     );
 }
 
@@ -1358,6 +1447,7 @@ async fn local_store_export_empty_identities_still_declares_identity_authority()
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "local.store.export".into(),
@@ -1447,6 +1537,7 @@ async fn local_queue_mutation_executes_atomically_inside_the_daemon_owner() {
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "local.sessionQueue.mutate".into(),
@@ -1556,6 +1647,7 @@ async fn authenticated_daemon_query_treats_the_registered_session_agent_id_as_ex
                 access: None,
                 principal_id: None,
                 tier: Tier::Agent,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Query {
                 method: "whoami".into(),
@@ -1629,6 +1721,7 @@ async fn local_queue_read_returns_typed_snapshot_and_transitions_without_raw_sto
         access: None,
         principal_id: None,
         tier: Tier::Admin,
+        device_authority: None,
     };
     let read = |request_id: &str, params: serde_json::Value| DaemonIpcRequest {
         version: DAEMON_IPC_PROTOCOL_VERSION,
@@ -1826,6 +1919,7 @@ async fn local_human_read_settlement_updates_only_the_authenticated_session_rows
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "local.humanRead.markDelivered".into(),
@@ -1879,6 +1973,7 @@ async fn legacy_mcp_identity_resolution_runs_inside_daemon_store_owner() {
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "local.mcp.resolveIdentity".into(),
@@ -1922,6 +2017,7 @@ async fn registered_query_caller_is_canonicalized_by_client_key_after_rename() {
             access: None,
             principal_id: None,
             tier: Tier::Agent,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "whoami".into(),
@@ -1994,6 +2090,7 @@ async fn registered_human_command_caller_does_not_resolve_through_same_name_agen
                 access: Some("admin".into()),
                 principal_id: Some("h_gateway_human".into()),
                 tier: Tier::Admin,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Enqueue {
                 command_id: "cmd-same-name-human".into(),
@@ -2021,8 +2118,8 @@ async fn registered_human_command_caller_does_not_resolve_through_same_name_agen
     );
     assert_eq!(row.caller_agent_id, None);
     assert_eq!(
-        row.caller_client_key.as_deref(),
-        Some("gateway-human-client")
+        row.caller_client_key,
+        Some(nexus_store::client_key::hash("gateway-human-client"))
     );
     assert_eq!(row.caller_principal_id.as_deref(), Some("h_gateway_human"));
     assert_eq!(row.caller_kind.as_deref(), Some("local.human"));
@@ -2099,6 +2196,7 @@ async fn registered_query_caller_prefers_the_authenticated_session_agent_id_over
                 access: None,
                 principal_id: None,
                 tier: Tier::Agent,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Query {
                 method: "whoami".into(),
@@ -2194,6 +2292,7 @@ async fn wsl_ambient_whoami_resolves_renamed_agent_by_stable_identity() {
                 access: None,
                 principal_id: None,
                 tier: Tier::Agent,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Query {
                 method: "whoami".into(),
@@ -2272,6 +2371,7 @@ async fn unnamed_registered_query_caller_resolves_whoami_by_stable_agent_id() {
                 access: None,
                 principal_id: None,
                 tier: Tier::Agent,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Query {
                 method: "whoami".into(),
@@ -2314,6 +2414,7 @@ async fn bounded_binary_frame_roundtrips_over_one_local_connection() {
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "whoami".into(),
@@ -2547,6 +2648,7 @@ async fn unix_listener_publishes_boot_manifest_and_serves_real_client() {
             access: None,
             principal_id: None,
             tier: Tier::Admin,
+            device_authority: None,
         }),
         call: DaemonIpcCall::Query {
             method: "whoami".into(),
@@ -2577,6 +2679,7 @@ async fn unix_listener_publishes_boot_manifest_and_serves_real_client() {
                 access: None,
                 principal_id: None,
                 tier: Tier::Admin,
+                device_authority: None,
             }),
             call: DaemonIpcCall::Query {
                 method: "whoami".into(),
@@ -2864,6 +2967,176 @@ async fn read_client_terminal_queries_execute_inside_daemon() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn read_client_resolve_switch_session_uses_daemon_ipc_without_panicking() {
+    let state = state().await;
+    let mut registration = register_request();
+    registration.project = "default".into();
+    registration.harness = hid("claude");
+    registration.harness_session_id = "claude-native-switch-ipc".into();
+    let registered = state.identity.register(registration.clone()).await.unwrap();
+    let agent_id = registered
+        .agent_id
+        .clone()
+        .expect("registered agent carries stable agent_id");
+
+    // Seed a non-agent human session to confirm switch target resolution rejects non-agents.
+    Sessions::new(&state.store)
+        .create(NewSession {
+            session_id: SessionId("s_human_switch_target".into()),
+            kind: "human".into(),
+            name: Some("human-switch-target".into()),
+            project: "default".into(),
+            client_key: None,
+            agent: None,
+            role: None,
+            tier: "admin".into(),
+            harness_session_id: None,
+            cwd: None,
+            transport: None,
+        })
+        .await
+        .unwrap();
+
+    let home = std::env::temp_dir().join(format!(
+        "nexus-read-switch-ipc-test-{}-{}",
+        std::process::id(),
+        nexus_common::now()
+    ));
+    std::fs::create_dir_all(&home).unwrap();
+    let handle =
+        daemon_ipc::spawn_daemon_ipc(state.clone(), "boot-read-switch".into(), &home).unwrap();
+    let client = ReadClient::from_daemon_for_tests(home.clone());
+
+    // 1. Existing agent resolves by name, stable a_* agent id, and canonical s_* session id.
+    assert_eq!(
+        client.resolve_switch_session("ipc-agent").await.unwrap(),
+        registered.session_id
+    );
+    assert_eq!(
+        client.resolve_switch_session(&agent_id.0).await.unwrap(),
+        registered.session_id
+    );
+    assert_eq!(
+        client
+            .resolve_switch_session(&registered.session_id.0)
+            .await
+            .unwrap(),
+        registered.session_id
+    );
+
+    // 2. Missing target fails cleanly with NOT_FOUND instead of panicking.
+    let missing = client
+        .resolve_switch_session("no-such-agent-xyz")
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code, nexus_contracts::codes::NOT_FOUND);
+    assert!(
+        missing.message.contains("no-such-agent-xyz"),
+        "unexpected missing target error: {}",
+        missing.message
+    );
+
+    // 3. Empty target fails cleanly with INVALID_PARAMS.
+    let empty = client.resolve_switch_session("").await.unwrap_err();
+    assert_eq!(empty.code, nexus_contracts::codes::INVALID_PARAMS);
+
+    // 4. Non-agent target fails cleanly with INVALID_PARAMS.
+    let non_agent = client
+        .resolve_switch_session("human-switch-target")
+        .await
+        .unwrap_err();
+    assert_eq!(non_agent.code, nexus_contracts::codes::INVALID_PARAMS);
+    assert!(
+        non_agent.message.contains("not an agent runtime"),
+        "unexpected non-agent error: {}",
+        non_agent.message
+    );
+
+    // 5. Non-operator (agent) caller fails closed with UNAUTHORIZED.
+    let agent_client = ReadClient::from_daemon_with_identity_for_tests(home.clone(), registration);
+    let unauthorized = agent_client
+        .resolve_switch_session("ipc-agent")
+        .await
+        .unwrap_err();
+    assert_eq!(unauthorized.code, nexus_contracts::codes::UNAUTHORIZED);
+
+    // 6. Read-only resolution must not enqueue any durable command_intents.
+    let mut rows = state
+        .store
+        .conn
+        .query("SELECT COUNT(*) FROM command_intents", ())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        0
+    );
+
+    // 7. Real `nexus switch no-such-agent-xyz --headless` CLI binary crosses daemon IPC cleanly
+    //    without panicking in ReadClient::store().
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_nexus"))
+        .args(["switch", "no-such-agent-xyz", "--headless"])
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &home)
+        .env("NEXUS_HOME", &home)
+        .env("NEXUS_NO_AUTOSTART", "1")
+        .output()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "missing target must exit non-zero"
+    );
+    assert_ne!(
+        output.status.code(),
+        Some(101),
+        "nexus switch must not panic (exit 101); stderr:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("panicked") && !stderr.contains("unreachable"),
+        "nexus switch must not panic; stderr:\n{stderr}"
+    );
+    assert!(
+        stderr.contains("no-such-agent-xyz"),
+        "expected clean not-found error mentioning target; stderr:\n{stderr}"
+    );
+
+    // 8. `nexus resume <target> --headless` delegates to `switch_target` and must also cross
+    //    daemon IPC cleanly without panicking.
+    let resume_output = tokio::process::Command::new(env!("CARGO_BIN_EXE_nexus"))
+        .args(["resume", "no-such-agent-xyz", "--headless"])
+        .env_clear()
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("HOME", &home)
+        .env("NEXUS_HOME", &home)
+        .env("NEXUS_NO_AUTOSTART", "1")
+        .output()
+        .await
+        .unwrap();
+    let resume_stderr = String::from_utf8_lossy(&resume_output.stderr);
+    assert!(!resume_output.status.success());
+    assert_ne!(
+        resume_output.status.code(),
+        Some(101),
+        "nexus resume --headless must not panic; stderr:\n{resume_stderr}"
+    );
+    assert!(
+        !resume_stderr.contains("panicked") && !resume_stderr.contains("unreachable"),
+        "nexus resume --headless must not panic; stderr:\n{resume_stderr}"
+    );
+    assert!(
+        resume_stderr.contains("no-such-agent-xyz"),
+        "expected clean not-found error mentioning target; stderr:\n{resume_stderr}"
+    );
+
+    drop(handle);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
 #[tokio::test]
 async fn local_session_queue_read_reports_structured_session_not_retained_error() {
     let state = state().await;
@@ -2907,7 +3180,11 @@ async fn local_session_queue_read_reports_structured_session_not_retained_error(
         )
         .await;
         let error = response.error.expect("unretained exact session must fail");
-        assert_eq!(error.code, nexus_contracts::codes::INVALID_PARAMS, "{request_id}");
+        assert_eq!(
+            error.code,
+            nexus_contracts::codes::INVALID_PARAMS,
+            "{request_id}"
+        );
         assert!(
             error
                 .message
@@ -2923,7 +3200,726 @@ async fn local_session_queue_read_reports_structured_session_not_retained_error(
     }
 }
 
+#[tokio::test]
+async fn tier_change_applies_immediately_with_stale_client_tier_env() {
+    let state = state().await;
+    DaemonState::new(&state.store)
+        .set_boot_epoch("boot_t1261", 1)
+        .await
+        .unwrap();
+
+    // Register an agent at default `agent` tier with a stable client key.
+    let registered = state
+        .identity
+        .register(RegisterRequest {
+            agent_id: None,
+            name: Some("triage-t1261".into()),
+            harness: hid("claude"),
+            harness_session_id: "hs_triage_t1261".into(),
+            project: "default".into(),
+            client_key: "ck_triage_t1261".into(),
+            runtime_credential: None,
+            tier: Tier::Agent,
+            kind: Some(Kind::Agent),
+            locality: Locality::Local,
+            access: None,
+            role: None,
+            cwd: None,
+        })
+        .await
+        .unwrap();
+
+    let coordinator_caller = |env_tier: Tier| DaemonIpcCaller {
+        name: Some("triage-t1261".into()),
+        project: "default".into(),
+        session_id: Some(registered.session_id.0.clone()),
+        agent_id: registered.agent_id.as_ref().map(|id| id.0.clone()),
+        runtime_id: Some(registered.session_id.0.clone()),
+        client_key: Some("ck_triage_t1261".into()),
+        kind: Kind::Agent,
+        locality: Locality::Local,
+        access: None,
+        principal_id: None,
+        tier: env_tier,
+        device_authority: None,
+    };
+
+    // 1. Operator grants `admin` tier to triage-t1261.
+    let grant_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1261-grant-admin".into(),
+            caller: Some(queue_operator()),
+            call: DaemonIpcCall::Enqueue {
+                command_id: "cmd_t1261_grant_admin".into(),
+                kind: nexus_store::command_kinds::admin::GRANT_TIER.into(),
+                params: serde_json::json!({
+                    "name": "triage-t1261",
+                    "tier": "admin",
+                }),
+                idempotency_key: None,
+            },
+        },
+    )
+    .await;
+    assert!(
+        grant_resp.error.is_none(),
+        "grant-tier admin must be accepted: {:?}",
+        grant_resp.error
+    );
+    assert!(command_worker::process_next(&state).await.unwrap());
+    let grant_row = CommandIntents::new(&state.store)
+        .get("cmd_t1261_grant_admin")
+        .await
+        .unwrap()
+        .expect("grant-tier command row");
+    assert_eq!(
+        grant_row.status, "done",
+        "grant-tier admin must succeed: {:?}",
+        grant_row.error_json
+    );
+
+    // 2. With stale `NEXUS_TIER=""` (parsed as Tier::Agent), triage's next query must succeed
+    //    and report her new `admin` tier without restart or manual export.
+    let whoami_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1261-whoami-stale-env".into(),
+            caller: Some(coordinator_caller(Tier::Agent)),
+            call: DaemonIpcCall::Query {
+                method: "whoami".into(),
+                params: serde_json::Value::Null,
+            },
+        },
+    )
+    .await;
+    assert!(
+        whoami_resp.error.is_none(),
+        "T-1261: stale env tier must not break query after grant-tier: {:?}",
+        whoami_resp.error
+    );
+    let whoami: Whoami = serde_json::from_value(whoami_resp.result.unwrap()).unwrap();
+    assert_eq!(
+        whoami.tier,
+        Tier::Admin,
+        "whoami must project the registered session's new admin tier"
+    );
+
+    // 3. With the same stale Tier::Agent env, triage's next admin-guarded command must be
+    //    accepted and execute under her new `admin` tier.
+    let create_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1261-admin-cmd-stale-env".into(),
+            caller: Some(coordinator_caller(Tier::Agent)),
+            call: DaemonIpcCall::Enqueue {
+                command_id: "cmd_t1261_admin_create".into(),
+                kind: nexus_store::command_kinds::agent::CREATE.into(),
+                params: serde_json::json!({
+                    "name": "t1261-created-by-admin",
+                }),
+                idempotency_key: None,
+            },
+        },
+    )
+    .await;
+    assert!(
+        create_resp.error.is_none(),
+        "T-1261: stale env tier must not reject command acceptance after grant-tier: {:?}",
+        create_resp.error
+    );
+    assert!(command_worker::process_next(&state).await.unwrap());
+    let create_row = CommandIntents::new(&state.store)
+        .get("cmd_t1261_admin_create")
+        .await
+        .unwrap()
+        .expect("agent.create command row");
+    assert_eq!(
+        create_row.status, "done",
+        "T-1261: admin command with stale env tier must execute under registered admin tier: {:?}",
+        create_row.error_json
+    );
+
+    // 4. Negative control: operator revokes back to `agent` tier; a client still claiming stale
+    //    `Tier::Admin` must NOT gain admin privileges (whoami reports Agent; admin command fails).
+    let revoke_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1261-revoke-admin".into(),
+            caller: Some(queue_operator()),
+            call: DaemonIpcCall::Enqueue {
+                command_id: "cmd_t1261_revoke_admin".into(),
+                kind: nexus_store::command_kinds::admin::GRANT_TIER.into(),
+                params: serde_json::json!({
+                    "name": "triage-t1261",
+                    "tier": "agent",
+                }),
+                idempotency_key: None,
+            },
+        },
+    )
+    .await;
+    assert!(revoke_resp.error.is_none(), "{:?}", revoke_resp.error);
+    assert!(command_worker::process_next(&state).await.unwrap());
+
+    let revoked_whoami_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1261-whoami-overclaim".into(),
+            caller: Some(coordinator_caller(Tier::Admin)),
+            call: DaemonIpcCall::Query {
+                method: "whoami".into(),
+                params: serde_json::Value::Null,
+            },
+        },
+    )
+    .await;
+    assert!(
+        revoked_whoami_resp.error.is_none(),
+        "stale admin env after revoke must still resolve cleanly as agent: {:?}",
+        revoked_whoami_resp.error
+    );
+    let revoked_whoami: Whoami =
+        serde_json::from_value(revoked_whoami_resp.result.unwrap()).unwrap();
+    assert_eq!(
+        revoked_whoami.tier,
+        Tier::Agent,
+        "over-claiming Tier::Admin must never escalate above registered session tier"
+    );
+
+    let revoked_create_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1261-admin-cmd-overclaim".into(),
+            caller: Some(coordinator_caller(Tier::Admin)),
+            call: DaemonIpcCall::Enqueue {
+                command_id: "cmd_t1261_revoked_create".into(),
+                kind: nexus_store::command_kinds::agent::CREATE.into(),
+                params: serde_json::json!({
+                    "name": "t1261-must-not-create",
+                }),
+                idempotency_key: None,
+            },
+        },
+    )
+    .await;
+    assert!(
+        revoked_create_resp.error.is_none(),
+        "command acceptance projects session tier: {:?}",
+        revoked_create_resp.error
+    );
+    assert!(command_worker::process_next(&state).await.unwrap());
+    let revoked_create_row = CommandIntents::new(&state.store)
+        .get("cmd_t1261_revoked_create")
+        .await
+        .unwrap()
+        .expect("revoked agent.create command row");
+    assert_eq!(
+        revoked_create_row.status, "error",
+        "revoked agent over-claiming Tier::Admin must be rejected by tier_guard"
+    );
+}
+
+#[tokio::test]
+async fn owner_peer_prompt_lookup_and_reconnect_recovery_correlation() {
+    let state = state().await;
+    DaemonState::new(&state.store)
+        .set_boot_epoch("boot_t1084_r3", 1)
+        .await
+        .unwrap();
+
+    // Register an active target agent in the real Store.
+    let registered = state
+        .identity
+        .register(RegisterRequest {
+            agent_id: None,
+            name: Some("vertex-t1084".into()),
+            harness: hid("claude"),
+            harness_session_id: "hs_vertex_t1084".into(),
+            project: "default".into(),
+            client_key: "ck_vertex_t1084".into(),
+            runtime_credential: None,
+            tier: Tier::Agent,
+            kind: Some(Kind::Agent),
+            locality: Locality::Local,
+            access: None,
+            role: None,
+            cwd: None,
+        })
+        .await
+        .unwrap();
+    let agent_id = registered.agent_id.as_ref().unwrap().0.clone();
+    let session_id = registered.session_id.0.clone();
+    state
+        .store
+        .identity_conn()
+        .execute(
+            "INSERT OR IGNORE INTO agent_runtimes (runtime_id, agent_id, harness, active, started_at) VALUES (?1, ?2, 'claude', 1, 1)",
+            libsql::params![session_id.as_str(), agent_id.as_str()],
+        )
+        .await
+        .unwrap();
+
+    let owner_peer_caller = DaemonIpcCaller {
+        name: Some("owner@pop-os".into()),
+        project: "default".into(),
+        session_id: Some("peer:link1:local-operator".into()),
+        agent_id: None,
+        runtime_id: Some("peer:link1:local-operator".into()),
+        client_key: None,
+        kind: Kind::Human,
+        locality: Locality::Trusted,
+        access: Some("peer:owner".into()),
+        principal_id: Some("peer:link1:owner".into()),
+        tier: Tier::Agent,
+        device_authority: None,
+    };
+    let other_peer_caller = DaemonIpcCaller {
+        name: Some("other@peer2".into()),
+        project: "default".into(),
+        session_id: Some("peer:link2:local-operator".into()),
+        agent_id: None,
+        runtime_id: Some("peer:link2:local-operator".into()),
+        client_key: None,
+        kind: Kind::Human,
+        locality: Locality::Trusted,
+        access: Some("peer:owner".into()),
+        principal_id: Some("peer:link2:other".into()),
+        tier: Tier::Agent,
+        device_authority: None,
+    };
+    let talk_peer_caller = DaemonIpcCaller {
+        access: Some("peer".into()),
+        ..owner_peer_caller.clone()
+    };
+
+    // 1. Enqueue a real harness.prompt under the verified delegated peer:owner caller.
+    let enqueue_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1084-peer-prompt".into(),
+            caller: Some(owner_peer_caller.clone()),
+            call: DaemonIpcCall::Enqueue {
+                command_id: "cmd_t1084_peer_1".into(),
+                kind: nexus_store::command_kinds::harness::PROMPT.into(),
+                params: serde_json::json!({
+                    "name": "vertex-t1084",
+                    "agentId": agent_id,
+                    "expectedSessionId": session_id,
+                    "text": "helloo from pop-os",
+                    "clientMessageId": "cm_t1084_peer_1",
+                }),
+                idempotency_key: Some("cm_t1084_peer_1".into()),
+            },
+        },
+    )
+    .await;
+    assert!(
+        enqueue_resp.error.is_none(),
+        "peer:owner harness.prompt enqueue must succeed: {:?}",
+        enqueue_resp.error
+    );
+
+    // 2. Same-client clientMessageId lookup via verified Gateway envelope + nested peer:owner
+    //    requester succeeds and marks correlationOwned=true.
+    let lookup_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1084-peer-lookup".into(),
+            caller: Some(queue_operator()),
+            call: DaemonIpcCall::Query {
+                method: "local.sessionQueue.read".into(),
+                params: serde_json::json!({
+                    "project": "default",
+                    "agentId": agent_id,
+                    "expectedSessionId": session_id,
+                    "clientMessageId": "cm_t1084_peer_1",
+                    "requester": owner_peer_caller,
+                }),
+            },
+        },
+    )
+    .await;
+    assert!(
+        lookup_resp.error.is_none(),
+        "peer:owner clientMessageId lookup must succeed: {:?}",
+        lookup_resp.error
+    );
+    let lookup_val = lookup_resp.result.expect("lookup result");
+    let lookup_cmds = lookup_val["commands"].as_array().expect("lookup commands");
+    assert_eq!(lookup_cmds.len(), 1);
+    assert_eq!(lookup_cmds[0]["commandId"], "cmd_t1084_peer_1");
+    assert_eq!(lookup_cmds[0]["correlationOwned"], serde_json::json!(true));
+
+    // 3. Reconnect/read recovery: fresh snapshot + eventsAfter via Gateway envelope with nested
+    //    peer:owner requester report correlationOwned=true for the peer's own intent.
+    let snapshot_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1084-peer-snapshot".into(),
+            caller: Some(queue_operator()),
+            call: DaemonIpcCall::Query {
+                method: "local.sessionQueue.read".into(),
+                params: serde_json::json!({
+                    "project": "default",
+                    "agentId": agent_id,
+                    "expectedSessionId": session_id,
+                    "requester": owner_peer_caller,
+                }),
+            },
+        },
+    )
+    .await;
+    assert!(snapshot_resp.error.is_none(), "{:?}", snapshot_resp.error);
+    let snap_val = snapshot_resp.result.expect("snapshot result");
+    let snap_cmds = snap_val["commands"].as_array().expect("snapshot commands");
+    assert_eq!(snap_cmds.len(), 1);
+    assert_eq!(snap_cmds[0]["correlationOwned"], serde_json::json!(true));
+
+    let events_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1084-peer-events".into(),
+            caller: Some(queue_operator()),
+            call: DaemonIpcCall::Query {
+                method: "local.sessionQueue.read".into(),
+                params: serde_json::json!({
+                    "project": "default",
+                    "eventsAfter": 0,
+                    "requester": owner_peer_caller,
+                }),
+            },
+        },
+    )
+    .await;
+    assert!(events_resp.error.is_none(), "{:?}", events_resp.error);
+    let ev_val = events_resp.result.expect("events result");
+    let events = ev_val["events"].as_array().expect("events array");
+    let peer_ev = events
+        .iter()
+        .find(|e| e["commandId"] == "cmd_t1084_peer_1")
+        .expect("peer command transition event");
+    assert_eq!(peer_ev["correlationOwned"], serde_json::json!(true));
+
+    // 4. Negative controls:
+    //    (a) Different peer:owner nested under Gateway envelope does NOT own correlation and gets
+    //        empty clientMessageId lookup.
+    let foreign_lookup = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1084-foreign-lookup".into(),
+            caller: Some(queue_operator()),
+            call: DaemonIpcCall::Query {
+                method: "local.sessionQueue.read".into(),
+                params: serde_json::json!({
+                    "project": "default",
+                    "agentId": agent_id,
+                    "expectedSessionId": session_id,
+                    "clientMessageId": "cm_t1084_peer_1",
+                    "requester": other_peer_caller,
+                }),
+            },
+        },
+    )
+    .await;
+    assert!(foreign_lookup.error.is_none(), "{:?}", foreign_lookup.error);
+    assert_eq!(
+        foreign_lookup.result.unwrap()["commands"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0,
+        "different peer:owner must not recover another peer's clientMessageId"
+    );
+
+    //    (b) Talk peer (access="peer", not "peer:owner") nested under Gateway envelope does not
+    //        resolve as a queue requester, so clientMessageId lookup is denied UNAUTHORIZED.
+    let talk_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1084-talk-read".into(),
+            caller: Some(queue_operator()),
+            call: DaemonIpcCall::Query {
+                method: "local.sessionQueue.read".into(),
+                params: serde_json::json!({
+                    "project": "default",
+                    "agentId": agent_id,
+                    "expectedSessionId": session_id,
+                    "clientMessageId": "cm_t1084_peer_1",
+                    "requester": talk_peer_caller,
+                }),
+            },
+        },
+    )
+    .await;
+    assert_eq!(
+        talk_resp.error.expect("talk peer must be denied").code,
+        nexus_contracts::codes::UNAUTHORIZED
+    );
+
+    //    (c) Direct unverified outer peer:owner caller on local.sessionQueue.read (both exact-lane
+    //        and global eventsAfter) MUST be denied UNAUTHORIZED — peer:owner is nested requester
+    //        evidence only under the verified Gateway outer envelope.
+    let direct_read_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1084-direct-peer-read".into(),
+            caller: Some(owner_peer_caller.clone()),
+            call: DaemonIpcCall::Query {
+                method: "local.sessionQueue.read".into(),
+                params: serde_json::json!({
+                    "project": "default",
+                    "agentId": agent_id,
+                    "expectedSessionId": session_id,
+                }),
+            },
+        },
+    )
+    .await;
+    assert_eq!(
+        direct_read_resp
+            .error
+            .expect("direct outer peer:owner must be denied exact queue read")
+            .code,
+        nexus_contracts::codes::UNAUTHORIZED
+    );
+
+    let direct_events_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1084-direct-peer-events".into(),
+            caller: Some(owner_peer_caller.clone()),
+            call: DaemonIpcCall::Query {
+                method: "local.sessionQueue.read".into(),
+                params: serde_json::json!({
+                    "project": "default",
+                    "eventsAfter": 0,
+                }),
+            },
+        },
+    )
+    .await;
+    assert_eq!(
+        direct_events_resp
+            .error
+            .expect("direct outer peer:owner must be denied global eventsAfter")
+            .code,
+        nexus_contracts::codes::UNAUTHORIZED
+    );
+
+    //    (d) peer:owner is still denied local.sessionQueue.mutate (no local-admin escalation).
+    let mutate_resp = daemon_ipc::handle_request(
+        &state,
+        "boot-token",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot-token".into(),
+            request_id: "t1084-peer-mutate".into(),
+            caller: Some(owner_peer_caller),
+            call: DaemonIpcCall::Query {
+                method: "local.sessionQueue.mutate".into(),
+                params: serde_json::json!({
+                    "project": "default",
+                    "request": {
+                        "action": "cancel",
+                        "commandId": "cmd_t1084_peer_1",
+                        "expectedRevision": 1,
+                        "clientMutationId": "mut_1",
+                        "agentId": agent_id,
+                        "expectedSessionId": session_id,
+                    }
+                }),
+            },
+        },
+    )
+    .await;
+    assert_eq!(
+        mutate_resp
+            .error
+            .expect("peer:owner must not gain local.sessionQueue.mutate")
+            .code,
+        nexus_contracts::codes::UNAUTHORIZED
+    );
+}
+
 /// A validated [`nexus_contracts::HarnessId`] from a literal (panics on invalid — test-only).
 fn hid(s: &str) -> nexus_contracts::HarnessId {
     nexus_contracts::HarnessId::new(s).expect("valid harness id literal")
+}
+
+// --- T-1234 session handles: bound to the process tree Nexus launched -----------------------
+
+struct HandleTreeProbe {
+    parents: std::collections::HashMap<u32, u32>,
+}
+
+impl nexus::operator_provenance::ProcessProvenanceProbe for HandleTreeProbe {
+    fn current_euid(&self) -> Option<u32> {
+        Some(1000)
+    }
+    fn inspect_process(
+        &self,
+        pid: u32,
+    ) -> Result<nexus::operator_provenance::ProcessSnapshot, String> {
+        let ppid = *self
+            .parents
+            .get(&pid)
+            .ok_or_else(|| format!("no such process {pid}"))?;
+        Ok(nexus::operator_provenance::ProcessSnapshot {
+            pid,
+            ppid: Some(ppid),
+            comm: Some("bash".into()),
+            cmdline: Vec::new(),
+            cgroup_text: None,
+        })
+    }
+}
+
+fn handle_whoami_request(session: &SessionId, agent_id: Option<&AgentId>) -> DaemonIpcRequest {
+    DaemonIpcRequest {
+        version: DAEMON_IPC_PROTOCOL_VERSION,
+        token: "boot-token".into(),
+        request_id: "rpc-handle-binding".into(),
+        caller: Some(DaemonIpcCaller {
+            name: None,
+            project: "metadata-only".into(),
+            session_id: Some(session.0.clone()),
+            agent_id: agent_id.map(|id| id.0.clone()),
+            runtime_id: Some(session.0.clone()),
+            client_key: Some("client-ipc-agent".into()),
+            kind: Kind::Agent,
+            locality: Default::default(),
+            access: None,
+            principal_id: None,
+            tier: Tier::Agent,
+            device_authority: None,
+        }),
+        call: DaemonIpcCall::Query {
+            method: "whoami".into(),
+            params: serde_json::Value::Null,
+        },
+    }
+}
+
+#[tokio::test]
+async fn a_bound_handle_is_refused_from_a_process_outside_the_launched_tree() {
+    use nexus::operator_provenance::PeerProvenance;
+    let state = state().await;
+    let registered = state.identity.register(register_request()).await.unwrap();
+    // The daemon recorded the root it spawned for this runtime (the existing process ledger).
+    nexus_store::repos::AgentRuntimes::new(&state.store)
+        .set_process_ids(
+            &registered.session_id.0,
+            nexus_common::RuntimeProcessIds {
+                os_pid: 4000,
+                os_pgid: 4000,
+            },
+        )
+        .await
+        .unwrap();
+    let probe = HandleTreeProbe {
+        parents: [(1, 0), (4000, 1), (4050, 4000), (4100, 4050), (9000, 1)].into(),
+    };
+    let peer = |pid: u32| PeerProvenance::UnixSocket {
+        pid: Some(pid),
+        uid: Some(1000),
+    };
+    let call = |pid: u32| {
+        let state = &state;
+        let registered = &registered;
+        let probe = &probe;
+        async move {
+            daemon_ipc::handle_request_with_provenance(
+                state,
+                "boot-token",
+                handle_whoami_request(&registered.session_id, registered.agent_id.as_ref()),
+                &peer(pid),
+                probe,
+            )
+            .await
+        }
+    };
+
+    let inside = call(4100).await;
+    assert!(
+        inside.error.is_none(),
+        "descendant refused: {:?}",
+        inside.error
+    );
+    let root = call(4000).await;
+    assert!(root.error.is_none(), "root refused: {:?}", root.error);
+
+    let outside = call(9000).await;
+    let error = outside
+        .error
+        .expect("a handle replayed from an unrelated process must be refused");
+    assert!(
+        error.message.contains("session handle refused"),
+        "{}",
+        error.message
+    );
+}
+
+#[tokio::test]
+async fn a_handle_with_no_bound_root_keeps_todays_checks() {
+    use nexus::operator_provenance::PeerProvenance;
+    let state = state().await;
+    let registered = state.identity.register(register_request()).await.unwrap();
+    let probe = HandleTreeProbe {
+        parents: [(1, 0), (9000, 1)].into(),
+    };
+    let response = daemon_ipc::handle_request_with_provenance(
+        &state,
+        "boot-token",
+        handle_whoami_request(&registered.session_id, registered.agent_id.as_ref()),
+        &PeerProvenance::UnixSocket {
+            pid: Some(9000),
+            uid: Some(1000),
+        },
+        &probe,
+    )
+    .await;
+    assert!(response.error.is_none(), "{:?}", response.error);
 }

@@ -237,6 +237,7 @@ impl<'a> CommandQueue<'a> {
             revision: seq,
             commands,
             observation: None,
+            native_queue: None,
         })
     }
 
@@ -514,6 +515,70 @@ async fn runtime_from_session(
     })
 }
 
+/// Default age bound (24 hours) after which an unresolved `DELIVERY_UNCERTAIN` (`-32011`)
+/// `harness.prompt` / `harness.steer` entry is retired from the session queue snapshot.
+/// Exact `clientMessageId` submission lookups still return the durable receipt for idempotency.
+pub const DEFAULT_UNCERTAIN_PROMPT_RETIRE_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Optional environment variable overriding [`DEFAULT_UNCERTAIN_PROMPT_RETIRE_MS`].
+/// Setting `0` disables age-only retirement (later-turn retirement still applies).
+pub const UNCERTAIN_PROMPT_RETIRE_MS_ENV: &str = "NEXUS_UNCERTAIN_PROMPT_RETIRE_MS";
+
+fn uncertain_prompt_retire_age_ms() -> i64 {
+    std::env::var(UNCERTAIN_PROMPT_RETIRE_MS_ENV)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .filter(|&v| v >= 0)
+        .unwrap_or(DEFAULT_UNCERTAIN_PROMPT_RETIRE_MS)
+}
+
+fn is_stale_uncertain_prompt(
+    entry: &CommandQueueEntry,
+    latest_progress_at: Option<i64>,
+    now_ms: i64,
+    retire_age_ms: i64,
+) -> bool {
+    if entry.state != CommandQueueState::Failed
+        || entry.error_code != Some(nexus_contracts::codes::DELIVERY_UNCERTAIN)
+    {
+        return false;
+    }
+    let uncertain_ts = entry
+        .completed_at
+        .or(entry.started_at)
+        .unwrap_or(entry.created_at);
+    if latest_progress_at.is_some_and(|later| later > uncertain_ts) {
+        return true;
+    }
+    retire_age_ms > 0 && now_ms.saturating_sub(uncertain_ts) >= retire_age_ms
+}
+
+async fn latest_session_turn_ts(
+    store: &Store,
+    session_id: Option<&str>,
+) -> Result<Option<i64>, NexusError> {
+    let Some(sid) = session_id else {
+        return Ok(None);
+    };
+    if store.has_split_authority() {
+        return Ok(None);
+    }
+    let mut rows = store
+        .conn
+        .query(
+            "SELECT MAX(started_at) \
+             FROM agent_session_turns \
+             WHERE session_id = ?1 AND status = 'final' AND finalized_at IS NOT NULL",
+            params![sid.to_owned()],
+        )
+        .await
+        .map_err(store_err)?;
+    match rows.next().await.map_err(store_err)? {
+        Some(row) => get_opt_int(&row, 0),
+        None => Ok(None),
+    }
+}
+
 async fn queue_entries(
     store: &Store,
     target: QueueTarget<'_>,
@@ -628,10 +693,27 @@ async fn queue_entries(
             error_reason: structured_error_reason(get_opt_text(&row, 4)?.as_deref()),
             correlation_owned: None,
         });
-        // Validate ownership before applying the bounded viewport; another lane cannot starve it.
-        if entries.len() == 100 {
-            break;
-        }
+    }
+    if client_message_id.is_none() {
+        let latest_completed_ts = entries
+            .iter()
+            .filter(|e| e.state == CommandQueueState::Completed)
+            .map(|e| e.completed_at.or(e.started_at).unwrap_or(e.created_at))
+            .max();
+        let latest_turn_ts = latest_session_turn_ts(store, session_id).await?;
+        let latest_progress_at = match (latest_completed_ts, latest_turn_ts) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let retire_age_ms = uncertain_prompt_retire_age_ms();
+        entries.retain(|entry| {
+            !is_stale_uncertain_prompt(entry, latest_progress_at, now_ms, retire_age_ms)
+        });
+        entries.truncate(100);
     }
     Ok(entries)
 }
@@ -741,6 +823,33 @@ async fn correlation_owned(
     else {
         return Ok(false);
     };
+    let is_owner_peer = requester.tier == Tier::Agent
+        && requester.access.as_deref() == Some("peer:owner")
+        && requester.locality == nexus_contracts::Locality::Trusted
+        && requester.agent_id.is_none()
+        && requester.client_key.is_none()
+        && requester
+            .name
+            .as_deref()
+            .is_some_and(|n| crate::peer_caller::parse_qualified_peer_name(n).is_some())
+        && matches!(
+            (
+                requester
+                    .session_id
+                    .as_deref()
+                    .and_then(crate::peer_caller::parse_peer_identity),
+                requester
+                    .principal_id
+                    .as_deref()
+                    .and_then(crate::peer_caller::parse_peer_identity),
+            ),
+            (Some((session_ns, _)), Some((principal_ns, _))) if session_ns == principal_ns
+        );
+    let expected_tier = if is_owner_peer {
+        "peer_owner"
+    } else {
+        requester.tier.token()
+    };
     if caller.project != requester.project
         || requester.kind != Kind::Human
         || caller
@@ -748,11 +857,7 @@ async fn correlation_owned(
             .as_deref()
             .and_then(nexus_contracts::entity_kind::parse)
             != Some((requester.locality, requester.kind))
-        || caller.caller_tier.as_deref()
-            != Some(match requester.tier {
-                Tier::Admin => "admin",
-                Tier::Agent => "agent",
-            })
+        || caller.caller_tier.as_deref() != Some(expected_tier)
     {
         return Ok(false);
     }
@@ -761,12 +866,40 @@ async fn correlation_owned(
         .as_deref()
         .filter(|key| !key.is_empty())
     {
-        return Ok(caller.caller_client_key.as_deref() == Some(key)
+        return Ok(caller
+            .caller_client_key
+            .as_deref()
+            .is_some_and(|stored| crate::client_key::same_handle(stored, key))
             && requester
                 .principal_id
                 .as_deref()
                 .is_some_and(|id| !id.is_empty())
             && caller.caller_principal_id == requester.principal_id);
+    }
+    if requester.tier == Tier::Admin
+        && requester.access.as_deref() == Some("owner")
+        && requester.locality != nexus_contracts::Locality::Local
+        && requester.agent_id.is_none()
+        && requester
+            .session_id
+            .as_deref()
+            .is_some_and(|s| s.starts_with("dvs_") && s.len() > 4)
+        && requester
+            .principal_id
+            .as_deref()
+            .is_some_and(|p| p.starts_with("owner:") && p.len() > 6)
+    {
+        return Ok(caller.caller_session_id == requester.session_id
+            && caller.caller_runtime_id == requester.runtime_id
+            && caller.caller_principal_id == requester.principal_id
+            && caller.caller_client_key.is_none());
+    }
+    if is_owner_peer {
+        return Ok(Some(caller.caller_name.as_str()) == requester.name.as_deref()
+            && caller.caller_session_id == requester.session_id
+            && caller.caller_runtime_id == requester.runtime_id
+            && caller.caller_principal_id == requester.principal_id
+            && caller.caller_client_key.is_none());
     }
     Ok(requester.tier == Tier::Admin
         && requester.session_id.as_deref() == Some("local-operator")

@@ -1,0 +1,62 @@
+{
+  "schemaVersion": 1,
+  "layers": ["bus", "tool_calls", "model_traffic"],
+  "tiers": ["observe", "annotate", "alter", "block"],
+  "blockLevels": ["local", "proxy"],
+  "harnesses": ["claude", "codex", "antigravity", "opencode", "hermes", "pi"],
+  "capabilities": {
+    "claude": {
+      "bus": { "tiers": ["observe", "annotate", "alter", "block"], "block": ["local"] },
+      "tool_calls": { "tiers": ["observe", "annotate", "alter", "block"], "block": ["local", "proxy"] },
+      "model_traffic": { "tiers": ["observe", "annotate", "alter", "block"], "block": ["proxy"] }
+    },
+    "codex": {
+      "bus": { "tiers": ["observe", "annotate", "alter", "block"], "block": ["local"] },
+      "tool_calls": { "tiers": ["observe", "annotate", "alter", "block"], "block": ["proxy"] },
+      "model_traffic": { "tiers": ["observe", "annotate", "alter", "block"], "block": ["proxy"] }
+    },
+    "antigravity": {
+      "bus": { "tiers": ["observe", "annotate", "alter", "block"], "block": ["local"] },
+      "tool_calls": { "tiers": ["observe", "annotate", "alter", "block"], "block": ["proxy"] },
+      "model_traffic": { "tiers": ["observe", "annotate", "alter", "block"], "block": ["proxy"] }
+    },
+    "opencode": {
+      "bus": { "tiers": ["observe", "annotate", "alter", "block"], "block": ["local"] },
+      "tool_calls": { "tiers": ["observe", "annotate", "alter", "block"], "block": ["local", "proxy"] },
+      "model_traffic": { "tiers": ["observe", "annotate", "alter", "block"], "block": ["proxy"] }
+    },
+    "hermes": {
+      "bus": { "tiers": ["observe", "annotate", "alter", "block"], "block": ["local"] },
+      "tool_calls": { "tiers": ["observe", "annotate", "alter", "block"], "block": ["local", "proxy"] },
+      "model_traffic": { "tiers": ["observe", "annotate", "alter", "block"], "block": ["proxy"] }
+    },
+    "pi": {
+      "bus": { "tiers": ["observe", "annotate", "alter", "block"], "block": ["local"] },
+      "tool_calls": { "tiers": ["observe", "annotate", "alter", "block"], "block": ["local", "proxy"] },
+      "model_traffic": { "tiers": ["observe", "annotate", "alter", "block"], "block": ["proxy"] }
+    }
+  },
+  "validRegistrations": [
+    { "layer": "bus", "tier": "observe", "block": null, "harness": "claude" },
+    { "layer": "bus", "tier": "alter", "block": "local", "harness": "codex" },
+    { "layer": "bus", "tier": "block", "block": "local", "harness": "antigravity" },
+    { "layer": "tool_calls", "tier": "block", "block": "local", "harness": "claude" },
+    { "layer": "tool_calls", "tier": "block", "block": "proxy", "harness": "codex" },
+    { "layer": "tool_calls", "tier": "alter", "block": "proxy", "harness": "antigravity" },
+    { "layer": "model_traffic", "tier": "observe", "block": null, "harness": "claude" },
+    { "layer": "model_traffic", "tier": "alter", "block": "proxy", "harness": "codex" },
+    { "layer": "model_traffic", "tier": "block", "block": "proxy", "harness": "pi" }
+  ],
+  "invalidRegistrations": [
+    { "layer": "bus", "tier": "block", "block": "proxy", "harness": "claude", "reason": "bus does not support proxy blocking" },
+    { "layer": "tool_calls", "tier": "block", "block": "local", "harness": "codex", "reason": "codex has no native local tool blocking" },
+    { "layer": "tool_calls", "tier": "block", "block": "local", "harness": "antigravity", "reason": "antigravity has no native local tool blocking" },
+    { "layer": "model_traffic", "tier": "alter", "block": "local", "harness": "claude", "reason": "model_traffic does not support local blocking" },
+    { "layer": "model_traffic", "tier": "block", "block": null, "harness": "claude", "reason": "block tier requires explicit block='local'|'proxy'" },
+    { "layer": "bus", "tier": "observe", "block": "local", "harness": "claude", "reason": "observe tier cannot be blocking" },
+    { "layer": "unknown", "tier": "observe", "block": null, "harness": "claude", "reason": "unknown layer" },
+    { "layer": "bus", "tier": "unknown", "block": null, "harness": "claude", "reason": "unknown tier" },
+    { "layer": "bus", "tier": "block", "block": "auto", "harness": "claude", "reason": "no auto-pick block level" },
+    { "layer": "model_traffic", "tier": "alter", "block": "proxy", "harness": "unknown-harness", "reason": "unknown harness" }
+  ]
+}

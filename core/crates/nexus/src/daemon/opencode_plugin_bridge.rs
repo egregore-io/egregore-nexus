@@ -25,10 +25,10 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use nexus_agent::adapter::NativeModelReporting;
 use nexus_common::input_receipt::{matches_input_with_kind, InputReceiptKind};
-use nexus_contracts::events::ChildStream;
-use nexus_contracts::events::{AgentUpdateKind, WsEvent};
+use nexus_contracts::events::{AgentUpdateKind, ChildResolution, ChildStream, WsEvent};
 use nexus_contracts::ids::SessionId;
 use nexus_contracts::ports::EventSink;
+use nexus_contracts::{RuntimeSubagentKind, RuntimeSubagentSummary};
 use nexus_harness_core::HookRecordPort;
 use nexus_harness_opencode::hooks as opencode_hooks;
 use nexus_harness_opencode::model_selection::{ModelSelection, NativeCatalog, Selection};
@@ -40,6 +40,7 @@ use serde_json::{json, Value};
 use thiserror::Error;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Notify};
+use crate::daemon::subagents::{HarnessSubagentSink, RuntimeSubagentRegistry, SubagentSourceSink};
 use uuid::Uuid;
 
 /// Default bounded timeout for persisting one OpenCode plugin lifecycle hook record so a slow or
@@ -203,6 +204,7 @@ impl OpenCodePluginBridge {
                 "session.bound",
                 json!({ "nativeSessionId": root }),
             );
+            notify_model_state(&self.state);
         }
         true
     }
@@ -216,10 +218,36 @@ impl OpenCodePluginBridge {
         let _ = self.state.hook_record_port.set(port);
     }
 
+    /// Attach a [`nexus_harness_core::HookDecisionPort`] so OpenCode `permission.ask` requests
+    /// are brokered through the unified Nexus permissions lane.
+    pub fn attach_decision_port(&self, port: Arc<dyn nexus_harness_core::HookDecisionPort>) {
+        let _ = self.state.decision_port.set(port);
+    }
+
     /// Builder variant of [`Self::attach_hook_record_port`].
     pub fn with_hook_record_port(self, port: Arc<dyn HookRecordPort>) -> Self {
         self.attach_hook_record_port(port);
         self
+    }
+
+    pub fn set_model_state_publisher(&self, publisher: Arc<dyn Fn(Value) + Send + Sync>) {
+        let _ = self.state.model_state_publisher.set(publisher);
+    }
+
+    /// Attach a [`RuntimeSubagentRegistry`] so verified OpenCode plugin child sessions are counted
+    /// strictly from native `/child` lifecycle events (no screen parsing).
+    pub fn attach_subagent_registry(
+        &self,
+        agent_id: Option<String>,
+        registry: Arc<RuntimeSubagentRegistry>,
+    ) {
+        if let Some(aid) = agent_id.as_deref() {
+            registry.bind_agent(&self.state.session_id.0, aid);
+        }
+        let _ = self
+            .state
+            .subagents
+            .set((agent_id, HarnessSubagentSink::opencode(registry)));
     }
 
     /// Override the bounded append timeout for [`HookRecordPort`] calls (used in hermetic tests).
@@ -354,9 +382,12 @@ impl OpenCodePluginBridge {
             acp_budget: Default::default(),
             acp_scopes: Default::default(),
             hook_record_port: OnceLock::new(),
+            decision_port: OnceLock::new(),
             hook_instance_id: nexus_common::new_binding_id(),
             hook_sequence: AtomicU64::new(0),
             hook_record_timeout_ms: AtomicU64::new(DEFAULT_HOOK_RECORD_APPEND_TIMEOUT_MS),
+            model_state_publisher: OnceLock::new(),
+            subagents: OnceLock::new(),
         });
         let app = Router::new()
             .route("/turn/next", get(next_turn))
@@ -371,6 +402,7 @@ impl OpenCodePluginBridge {
             .route("/turn/:id/acp-result", post(acp::result))
             .route("/turn/:id/acp-error", post(acp::error))
             .route("/event", post(plugin_event))
+            .route("/permission", post(plugin_permission))
             .route("/child", post(plugin_child_event))
             .route("/model", post(plugin_model))
             .route("/model-catalog", post(plugin_model_catalog))
@@ -415,6 +447,40 @@ impl OpenCodePluginBridge {
         self.input.clone()
     }
 
+    /// Acquire exclusive mode-switch teardown admission for a live headed OpenCode plugin bridge
+    /// after positively verifying `VerifiedIdle`, zero queued/active turns, and live ownership.
+    pub(crate) fn try_acquire_idle_teardown_guard(
+        &self,
+    ) -> Result<OpenCodeIdleTeardownGuard, String> {
+        let mut turns = self.state.turns.lock().unwrap();
+        if !self.state.alive.load(Ordering::SeqCst)
+            || !self.state.owner_valid.load(Ordering::SeqCst)
+        {
+            return Err("headed OpenCode plugin bridge is no longer alive".into());
+        }
+        if turns.teardown_held {
+            return Err("a mode switch teardown is already in progress for this OpenCode runtime".into());
+        }
+        if self.state.native_busy.load(Ordering::SeqCst)
+            || !turns.queue.is_empty()
+            || !turns.active.is_empty()
+        {
+            return Err(
+                "an active OpenCode turn is in flight; wait until the agent is idle".into(),
+            );
+        }
+        if !self.state.status_observed.load(Ordering::SeqCst) {
+            return Err(
+                "native OpenCode turn state is unknown; refusing mode switch without verified idle evidence"
+                    .into(),
+            );
+        }
+        turns.teardown_held = true;
+        Ok(OpenCodeIdleTeardownGuard {
+            state: self.state.clone(),
+        })
+    }
+
     /// Stop the loopback server. Best-effort; also wakes any long-polling plugin request.
     pub fn shutdown(&self) {
         {
@@ -435,6 +501,9 @@ impl OpenCodePluginBridge {
         interrupts.queue.clear();
         interrupts.active.clear();
         drop(interrupts);
+        if let Some((_, sink)) = self.state.subagents.get() {
+            sink.clear_all(&self.state.session_id.0);
+        }
         if let Some(tx) = self.shutdown.lock().unwrap().take() {
             let _ = tx.send(());
         }
@@ -461,25 +530,7 @@ impl HarnessInput for OpenCodePluginInput {
     }
 
     async fn acp_state(&self) -> Result<Value, nexus_contracts::ContractError> {
-        let root = self.state.child_root.lock().unwrap().clone();
-        let turns = self.state.turns.lock().unwrap();
-        let available = self.state.alive.load(Ordering::SeqCst)
-            && self.state.owner_valid.load(Ordering::SeqCst)
-            && root.is_some()
-            && turns.models.available();
-        let methods = if available {
-            self.acp_config_methods()
-        } else {
-            Default::default()
-        };
-        Ok(json!({
-            "backend": "headed", "initialize": null, "session": null,
-            "revision": self.state.revision.load(Ordering::SeqCst),
-            "nativeSessionId": root, "methods": methods,
-            "modelCatalog": available.then(|| turns.models.catalog()),
-            "reason": (!available).then_some("native_model_catalog_unavailable"),
-            "modelSwitch": turns.models.facts(&self.state.owner_id)
-        }))
+        Ok(build_acp_state(&self.state))
     }
 
     async fn acp_call(
@@ -505,21 +556,25 @@ impl HarnessInput for OpenCodePluginInput {
                 message: "invalid model selection".into(),
             })?;
         let check = super::services::acp_session::capture_configure_check()?;
-        let bound = self.state.child_root.lock().unwrap();
-        let mut turns = self.state.turns.lock().unwrap();
-        if bound.is_none()
-            || params.session_id != self.state.session_id.0
-            || !self.state.alive.load(Ordering::SeqCst)
-            || !self.state.owner_valid.load(Ordering::SeqCst)
-        {
-            return Err(ContractError {
-                code: codes::INVALID_PARAMS,
-                message: "native model binding unavailable".into(),
+        let reply = {
+            let bound = self.state.child_root.lock().unwrap();
+            let mut turns = self.state.turns.lock().unwrap();
+            if bound.is_none()
+                || params.session_id != self.state.session_id.0
+                || !self.state.alive.load(Ordering::SeqCst)
+                || !self.state.owner_valid.load(Ordering::SeqCst)
+            {
+                return Err(ContractError {
+                    code: codes::INVALID_PARAMS,
+                    message: "native model binding unavailable".into(),
+                }
+                .into());
             }
-            .into());
-        }
-        let reply = turns.models.queue(&self.state.owner_id, params, check)?;
-        self.state.revision.fetch_add(1, Ordering::SeqCst);
+            let reply = turns.models.queue(&self.state.owner_id, params, check)?;
+            self.state.revision.fetch_add(1, Ordering::SeqCst);
+            reply
+        };
+        notify_model_state(&self.state);
         Ok(reply)
     }
 
@@ -717,6 +772,9 @@ impl OpenCodePluginInput {
             if !self.is_alive() {
                 return Err(plugin_bridge::ERR_BRIDGE_NOT_ALIVE.into());
             }
+            if turns.teardown_held {
+                return Err("opencode runtime is undergoing mode-switch teardown".into());
+            }
             let turn = QueuedTurn {
                 id: turn_id,
                 text: text.to_string(),
@@ -792,11 +850,23 @@ impl Drop for PendingTurn {
     }
 }
 
+/// Exclusive mode-switch teardown fence for an idle headed OpenCode plugin bridge.
+pub(crate) struct OpenCodeIdleTeardownGuard {
+    state: Arc<BridgeState>,
+}
+
+impl Drop for OpenCodeIdleTeardownGuard {
+    fn drop(&mut self) {
+        self.state.turns.lock().unwrap().teardown_held = false;
+    }
+}
+
 #[derive(Default)]
 struct Turns {
     queue: VecDeque<QueuedTurn>,
     active: HashMap<String, ActiveTurn>,
     models: ModelSelection,
+    teardown_held: bool,
 }
 
 impl Turns {
@@ -901,9 +971,42 @@ struct BridgeState {
     acp_budget: Arc<Mutex<acp::Budget>>,
     acp_scopes: Mutex<Vec<std::sync::Weak<acp::Scope>>>,
     hook_record_port: OnceLock<Arc<dyn HookRecordPort>>,
+    decision_port: OnceLock<Arc<dyn nexus_harness_core::HookDecisionPort>>,
     hook_instance_id: String,
     hook_sequence: AtomicU64,
     hook_record_timeout_ms: AtomicU64,
+    model_state_publisher: OnceLock<Arc<dyn Fn(Value) + Send + Sync>>,
+    subagents: OnceLock<(Option<String>, HarnessSubagentSink)>,
+}
+
+fn build_acp_state(state: &BridgeState) -> Value {
+    let root = state.child_root.lock().unwrap().clone();
+    let turns = state.turns.lock().unwrap();
+    let available = state.alive.load(Ordering::SeqCst)
+        && state.owner_valid.load(Ordering::SeqCst)
+        && root.is_some()
+        && turns.models.available();
+    let methods: std::collections::BTreeSet<&'static str> = if available {
+        [nexus_contracts::headed_models::QUEUE_MODEL_SWITCH]
+            .into_iter()
+            .collect()
+    } else {
+        Default::default()
+    };
+    json!({
+        "backend": "headed", "initialize": null, "session": null,
+        "revision": state.revision.load(Ordering::SeqCst),
+        "nativeSessionId": root, "methods": methods,
+        "modelCatalog": available.then(|| turns.models.catalog()),
+        "reason": (!available).then_some("native_model_catalog_unavailable"),
+        "modelSwitch": turns.models.facts(&state.owner_id)
+    })
+}
+
+fn notify_model_state(state: &BridgeState) {
+    if let Some(publisher) = state.model_state_publisher.get() {
+        publisher(build_acp_state(state));
+    }
 }
 
 struct ModelReporter {
@@ -1095,17 +1198,21 @@ async fn plugin_model_catalog(
     if !authorized(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let root = state.child_root.lock().unwrap();
-    let mut turns = state.turns.lock().unwrap();
-    if root.as_deref() != Some(&catalog.session_id)
-        || !state.alive.load(Ordering::SeqCst)
-        || !state.owner_valid.load(Ordering::SeqCst)
-    {
-        return StatusCode::CONFLICT.into_response();
-    }
-    let accepted = turns.models.set_catalog(catalog.options);
-    state.revision.fetch_add(1, Ordering::SeqCst);
+    let accepted = {
+        let root = state.child_root.lock().unwrap();
+        let mut turns = state.turns.lock().unwrap();
+        if root.as_deref() != Some(&catalog.session_id)
+            || !state.alive.load(Ordering::SeqCst)
+            || !state.owner_valid.load(Ordering::SeqCst)
+        {
+            return StatusCode::CONFLICT.into_response();
+        }
+        let accepted = turns.models.set_catalog(catalog.options);
+        state.revision.fetch_add(1, Ordering::SeqCst);
+        accepted
+    };
     if accepted {
+        notify_model_state(&state);
         StatusCode::NO_CONTENT
     } else {
         StatusCode::BAD_REQUEST
@@ -1122,36 +1229,43 @@ async fn take_model_selection(
     if !authorized(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let root = state.child_root.lock().unwrap();
-    let mut turns = state.turns.lock().unwrap();
-    if root.as_deref() != Some(&binding.session_id)
-        || !state.alive.load(Ordering::SeqCst)
-        || !state.owner_valid.load(Ordering::SeqCst)
-    {
-        return StatusCode::CONFLICT.into_response();
-    }
-    let Turns { active, models, .. } = &mut *turns;
-    let Some(turn) = active.get_mut(&id) else {
-        return StatusCode::NOT_FOUND.into_response();
+    let reply = {
+        let root = state.child_root.lock().unwrap();
+        let mut turns = state.turns.lock().unwrap();
+        if root.as_deref() != Some(&binding.session_id)
+            || !state.alive.load(Ordering::SeqCst)
+            || !state.owner_valid.load(Ordering::SeqCst)
+        {
+            return StatusCode::CONFLICT.into_response();
+        }
+        let Turns { active, models, .. } = &mut *turns;
+        let Some(turn) = active.get_mut(&id) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if turn.binding.as_ref() != Some(&binding) || turn.accepted {
+            return StatusCode::CONFLICT.into_response();
+        }
+        if !turn.selection_checked {
+            turn.selection_checked = true;
+            turn.selection = models.take(&state.owner_id);
+        } else if turn
+            .selection
+            .as_ref()
+            .is_some_and(|selection| !models.recheck(&state.owner_id, selection))
+        {
+            // The same prepared prompt may return after native activity. Never
+            // claim another model choice for this turn.
+            turn.selection = None;
+        }
+        state.revision.fetch_add(1, Ordering::SeqCst);
+        match &turn.selection {
+            Some(selection) => Some(selection.native_override()),
+            None => None,
+        }
     };
-    if turn.binding.as_ref() != Some(&binding) || turn.accepted {
-        return StatusCode::CONFLICT.into_response();
-    }
-    if !turn.selection_checked {
-        turn.selection_checked = true;
-        turn.selection = models.take(&state.owner_id);
-    } else if turn
-        .selection
-        .as_ref()
-        .is_some_and(|selection| !models.recheck(&state.owner_id, selection))
-    {
-        // The same prepared prompt may return after native activity. Never
-        // claim another model choice for this turn.
-        turn.selection = None;
-    }
-    state.revision.fetch_add(1, Ordering::SeqCst);
-    match &turn.selection {
-        Some(selection) => Json(selection.native_override()).into_response(),
+    notify_model_state(&state);
+    match reply {
+        Some(selection) => Json(selection).into_response(),
         None => StatusCode::NO_CONTENT.into_response(),
     }
 }
@@ -1164,26 +1278,33 @@ async fn plugin_model(
     if !authorized(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    if let Some(root) = state.child_root.lock().unwrap().as_deref() {
-        let mut turns = state.turns.lock().unwrap();
-        if state.alive.load(Ordering::SeqCst) && state.owner_valid.load(Ordering::SeqCst) {
-            if let Some(selection) = turns.active.values_mut().find_map(|turn| {
-                let binding = turn.binding.as_ref()?;
-                if binding.session_id == root
-                    && turn
-                        .selection
-                        .as_ref()?
-                        .matches(&info, root, &binding.message_id)
-                {
-                    turn.selection.take()
-                } else {
-                    None
+    let mut confirmed = false;
+    {
+        if let Some(root) = state.child_root.lock().unwrap().as_deref() {
+            let mut turns = state.turns.lock().unwrap();
+            if state.alive.load(Ordering::SeqCst) && state.owner_valid.load(Ordering::SeqCst) {
+                if let Some(selection) = turns.active.values_mut().find_map(|turn| {
+                    let binding = turn.binding.as_ref()?;
+                    if binding.session_id == root
+                        && turn
+                            .selection
+                            .as_ref()?
+                            .matches(&info, root, &binding.message_id)
+                    {
+                        turn.selection.take()
+                    } else {
+                        None
+                    }
+                }) {
+                    turns.models.confirm(&state.owner_id, &selection, root);
+                    state.revision.fetch_add(1, Ordering::SeqCst);
+                    confirmed = true;
                 }
-            }) {
-                turns.models.confirm(&state.owner_id, &selection, root);
-                state.revision.fetch_add(1, Ordering::SeqCst);
             }
         }
+    }
+    if confirmed {
+        notify_model_state(&state);
     }
     let mut model = state.model.lock().unwrap();
     if state.alive.load(Ordering::SeqCst)
@@ -1566,6 +1687,80 @@ fn plugin_turn_error_message(body: PluginTurnError) -> String {
     message
 }
 
+async fn plugin_permission(
+    State(state): State<Arc<BridgeState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !authorized(&state, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(port) = state.decision_port.get().cloned() else {
+        return (StatusCode::OK, Json(json!({ "status": "deny", "reason": "no_decision_port" })))
+            .into_response();
+    };
+    let req_id = body
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!("opencode:{}:{}", state.session_id.0, s))
+        .unwrap_or_else(|| format!("opencode:{}:{}", state.session_id.0, uuid::Uuid::new_v4().simple()));
+    let title = body
+        .get("title")
+        .and_then(Value::as_str)
+        .or_else(|| body.get("type").and_then(Value::as_str))
+        .map(|s| s.chars().take(160).collect::<String>());
+    let tool_call_id = body
+        .get("callID")
+        .or_else(|| body.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or("opencode_permission")
+        .to_string();
+    let perm_req = nexus_harness_core::PermissionRequestRecord {
+        request_id: req_id,
+        session_id: state.session_id.0.clone(),
+        runtime_id: state.session_id.0.clone(),
+        harness: "opencode".to_string(),
+        mode: nexus_harness_core::HarnessMode::Headed,
+        tool_call_id,
+        tool_title: title,
+        options: vec![
+            nexus_harness_core::PermissionOptionSpec {
+                option_id: "allow_once".to_string(),
+                name: "Allow once".to_string(),
+                kind: nexus_harness_core::PermissionOptionKindSpec::AllowOnce,
+            },
+            nexus_harness_core::PermissionOptionSpec {
+                option_id: "allow_always".to_string(),
+                name: "Always allow".to_string(),
+                kind: nexus_harness_core::PermissionOptionKindSpec::AllowAlways,
+            },
+            nexus_harness_core::PermissionOptionSpec {
+                option_id: "reject_once".to_string(),
+                name: "Deny".to_string(),
+                kind: nexus_harness_core::PermissionOptionKindSpec::RejectOnce,
+            },
+        ],
+        deadline_ms: Some(300_000),
+        raw_input: Some(body),
+    };
+    match port.request_permission(perm_req).await {
+        Ok(nexus_harness_core::PermissionDecisionOutcome::Selected { option_id, .. })
+            if option_id == "allow_once" || option_id == "allow_always" =>
+        {
+            (StatusCode::OK, Json(json!({ "status": "allow", "optionId": option_id })))
+                .into_response()
+        }
+        Ok(nexus_harness_core::PermissionDecisionOutcome::Selected { option_id, .. }) => {
+            (StatusCode::OK, Json(json!({ "status": "deny", "optionId": option_id })))
+                .into_response()
+        }
+        Ok(nexus_harness_core::PermissionDecisionOutcome::Cancelled { .. }) | Err(_) => {
+            (StatusCode::OK, Json(json!({ "status": "deny" }))).into_response()
+        }
+    }
+}
+
 async fn plugin_event(
     State(state): State<Arc<BridgeState>>,
     headers: HeaderMap,
@@ -1717,6 +1912,52 @@ async fn plugin_child_event(
     if let Value::Object(ref mut map) = data {
         if body.kind != AgentUpdateKind::ToolCall {
             ensure_opencode_plugin_event_id(body.kind, map);
+        }
+    }
+    if let Some((agent_id, sink)) = state.subagents.get() {
+        if body.child.resolution == ChildResolution::LineageVerified {
+            let child_key = body
+                .child
+                .locator
+                .strip_prefix("opencode:session/")
+                .unwrap_or(body.child.locator.as_str())
+                .trim();
+            if !child_key.is_empty() {
+                let subagent_id = format!("opencode-subagent-{child_key}");
+                match body.kind {
+                    AgentUpdateKind::TurnEnd => {
+                        sink.remove_live(&state.session_id.0, &subagent_id);
+                    }
+                    AgentUpdateKind::UserInput
+                    | AgentUpdateKind::Text
+                    | AgentUpdateKind::Thinking
+                    | AgentUpdateKind::ToolCall
+                    | AgentUpdateKind::Plan
+                    | AgentUpdateKind::Compaction => {
+                        let task = data
+                            .get("title")
+                            .or_else(|| data.get("tool"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        sink.upsert_live(
+                            &state.session_id.0,
+                            agent_id.as_deref(),
+                            RuntimeSubagentSummary {
+                                id: subagent_id,
+                                who: "opencode subagent".to_string(),
+                                kind: RuntimeSubagentKind::OpenCodeSubagent,
+                                task,
+                                started_at: nexus_common::now(),
+                                model: None,
+                                live: true,
+                            },
+                        );
+                    }
+                    _ => {}
+                }
+            }
         }
     }
     state

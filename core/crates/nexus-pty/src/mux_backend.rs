@@ -67,6 +67,7 @@ struct MuxHarnessInner {
     client: Mutex<Option<MuxClient>>,
     child_pid: AtomicU32,
     alive: AtomicBool,
+    last_exit_code: Mutex<Option<Option<i32>>>,
     coherent: AtomicBool,
     detached: AtomicBool,
     killed: AtomicBool,
@@ -195,6 +196,21 @@ impl MuxHarness {
         )))
     }
 
+    /// Best-effort diagnostic rendering of the last captured mux snapshot and deltas
+    /// (for post-exit error reporting when the child exited before a screen model attached).
+    pub fn last_screen_text(&self) -> String {
+        let state = self.inner.stream_state.lock().unwrap();
+        let (cols, rows) = *self.inner.size.lock().unwrap();
+        let mut screen = nexus_mux::MuxScreen::new(cols, rows, 0);
+        if let Some(ref bytes) = state.snapshot_bytes {
+            let _ = screen.feed(bytes);
+        }
+        for delta in &state.retained_deltas {
+            let _ = screen.feed(delta);
+        }
+        screen.full_text()
+    }
+
     /// Adopt an already-running `nexus mux-host` process from `<nexus_home>/mux/`.
     pub async fn adopt(nexus_home: &Path, session_id: &str) -> Result<Self, String> {
         let (manifest, client, hello, snapshot, events) =
@@ -282,6 +298,7 @@ impl MuxHarness {
             client: Mutex::new(Some(client)),
             child_pid: AtomicU32::new(hello.child_pid.unwrap_or(0)),
             alive: AtomicBool::new(hello.child_alive),
+            last_exit_code: Mutex::new(None),
             coherent: AtomicBool::new(hello.child_alive),
             detached: AtomicBool::new(false),
             killed: AtomicBool::new(false),
@@ -336,6 +353,14 @@ impl MuxHarness {
 
     pub fn is_alive(&self) -> bool {
         self.inner.alive.load(Ordering::Acquire)
+    }
+
+    /// Exit code reported by `mux-host` when the child process exited:
+    /// - `None`: no `MuxStreamEvent::Exit` observed yet
+    /// - `Some(Some(code))`: exited with status `code`
+    /// - `Some(None)`: exited without a numeric code (e.g. terminated by signal)
+    pub fn last_exit_code(&self) -> Option<Option<i32>> {
+        *self.inner.last_exit_code.lock().unwrap()
     }
 
     #[doc(hidden)]
@@ -424,6 +449,37 @@ impl MuxHarness {
             .map_err(|e| format!("failed to dispatch mux kill request: {e}"))?;
         self.inner.killed.store(true, Ordering::Release);
         self.inner.coherent.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Dispatch a destructive termination (`Kill`) request to `mux-host` and keep the client
+    /// connection alive until `mux-host` observes exit (`!self.is_alive()`) or `timeout` elapses.
+    ///
+    /// Calling [`Self::kill`] and immediately dropping the handle aborts the client writer task
+    /// before `ClientFrame::Kill` is flushed to the Unix socket; awaiting exit here ensures the
+    /// frame reaches `mux-host` and the owned process actually terminates.
+    pub async fn kill_and_wait(&self, timeout: Duration) -> Result<(), String> {
+        let client = self
+            .inner
+            .client
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| "mux client disconnected; kill request not dispatched".to_owned())?;
+        client
+            .kill()
+            .await
+            .map_err(|e| format!("failed to dispatch mux kill request: {e}"))?;
+        self.inner.killed.store(true, Ordering::Release);
+        self.inner.coherent.store(false, Ordering::Release);
+        let deadline = tokio::time::Instant::now() + timeout;
+        while self.inner.alive.load(Ordering::Acquire) {
+            if tokio::time::Instant::now() >= deadline {
+                return Err("timed out waiting for mux-host exit after kill".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(client);
         Ok(())
     }
 
@@ -671,7 +727,15 @@ async fn run_event_pump(
                         }
                     }
                 }
-                MuxStreamEvent::Exit { .. } => {
+                MuxStreamEvent::Exit { exit_code } => {
+                    *inner.last_exit_code.lock().unwrap() = Some(exit_code);
+                    tracing::warn!(
+                        target: "nexus::mux",
+                        session_id = %inner.manifest.session_id,
+                        child_pid = inner.manifest.child_pid,
+                        exit_code = ?exit_code,
+                        "mux host child process exited"
+                    );
                     retire_handle(&inner);
                     return;
                 }

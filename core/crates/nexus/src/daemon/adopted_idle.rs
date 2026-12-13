@@ -99,17 +99,61 @@ pub(super) enum Boundary {
     Start(Option<String>),
     Stop(Option<String>),
     Resume,
+    /// Background subagent completion; does not open a root turn and does not invalidate a
+    /// preceding root `Stop`, but never proves idle on its own without a preceding root `Stop`
+    /// or `Resume`.
+    SubagentStop,
+    /// Compaction started (`PreCompact`); while unclosed it invalidates adopted idle.
+    CompactStart,
+    /// Compaction finished (`PostCompact` or `SessionStart(source="compact")`); closes a
+    /// preceding `CompactStart` without opening a new root turn.
+    CompactEnd,
     Activity,
     Uncertain,
+}
+
+fn consume_closed_compaction(
+    events: &mut std::iter::Peekable<impl Iterator<Item = Boundary>>,
+) -> bool {
+    use Boundary::*;
+    if !matches!(events.next(), Some(CompactEnd)) {
+        return false;
+    }
+    while let Some(ev) = events.peek() {
+        match ev {
+            CompactEnd | SubagentStop => {
+                events.next();
+            }
+            CompactStart => {
+                events.next();
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    false
 }
 
 fn completed_tail(events: impl Iterator<Item = Boundary>, clipped: bool) -> bool {
     use Boundary::*;
     let mut events = events.peekable();
     let mut saw_resume = false;
-    while matches!(events.peek(), Some(Resume)) {
-        saw_resume = true;
-        events.next();
+    while let Some(ev) = events.peek() {
+        match ev {
+            Resume => {
+                saw_resume = true;
+                events.next();
+            }
+            SubagentStop => {
+                events.next();
+            }
+            CompactEnd => {
+                if !consume_closed_compaction(&mut events) {
+                    return false;
+                }
+            }
+            _ => break,
+        }
     }
     let Some(next) = events.next() else {
         return !clipped && saw_resume;
@@ -117,7 +161,12 @@ fn completed_tail(events: impl Iterator<Item = Boundary>, clipped: bool) -> bool
     let Stop(stop) = next else {
         return false;
     };
-    let Some(Start(start)) = events.find(|event| !matches!(event, Activity)) else {
+    let Some(Start(start)) = events.find(|event| {
+        !matches!(
+            event,
+            Activity | SubagentStop | CompactStart | CompactEnd
+        )
+    }) else {
         return false;
     };
     if matches!((&start, &stop), (Some(start), Some(stop)) if start != stop) {
@@ -125,9 +174,215 @@ fn completed_tail(events: impl Iterator<Item = Boundary>, clipped: bool) -> bool
     }
     // A second unmatched start makes the terminal boundary ambiguous, even
     // when both turns omitted prompt IDs.
-    match events.find(|event| !matches!(event, Activity)) {
+    match events.find(|event| {
+        !matches!(
+            event,
+            Activity | SubagentStop | CompactStart | CompactEnd
+        )
+    }) {
         Some(Stop(_) | Resume) => true,
         None => !clipped,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tail(seq: Vec<Boundary>, clipped: bool) -> bool {
+        completed_tail(seq.into_iter().rev(), clipped)
+    }
+
+    #[test]
+    fn trailing_subagent_stop_preserves_completed_root_turn_idle_proof() {
+        use Boundary::*;
+        // Exact T-1097 live schedule: UserPromptSubmit -> Stop -> SubagentStop.
+        assert!(tail(
+            vec![Start(Some("p1".into())), Stop(Some("p1".into())), SubagentStop],
+            false
+        ));
+        // Multiple trailing SubagentStops and Resume after trailing SubagentStop.
+        assert!(tail(
+            vec![
+                Start(Some("p1".into())),
+                Stop(Some("p1".into())),
+                SubagentStop,
+                SubagentStop,
+            ],
+            false
+        ));
+        assert!(tail(
+            vec![
+                Start(Some("p1".into())),
+                Stop(Some("p1".into())),
+                SubagentStop,
+                Resume,
+            ],
+            false
+        ));
+        // SubagentStop occurring mid-turn before root Stop.
+        assert!(tail(
+            vec![
+                Start(Some("p1".into())),
+                Activity,
+                SubagentStop,
+                Stop(Some("p1".into())),
+            ],
+            false
+        ));
+        // Negative controls: SubagentStop must NEVER prove idle without a completed root Stop
+        // or Resume, and real root activity after Stop must still fail closed.
+        assert!(!tail(vec![Start(Some("p1".into())), SubagentStop], false));
+        assert!(!tail(vec![SubagentStop], false));
+        assert!(!tail(
+            vec![
+                Start(Some("p1".into())),
+                Stop(Some("p1".into())),
+                Activity,
+            ],
+            false
+        ));
+        assert!(!tail(
+            vec![
+                Start(Some("p1".into())),
+                Stop(Some("p1".into())),
+                SubagentStop,
+                Activity,
+            ],
+            false
+        ));
+        assert!(!tail(
+            vec![
+                Start(Some("p1".into())),
+                Stop(Some("p1".into())),
+                Uncertain,
+            ],
+            false
+        ));
+    }
+
+    #[test]
+    fn closed_compaction_preserves_completed_root_turn_idle_proof() {
+        use Boundary::*;
+        // Exact Plank batch7 tail (both unclipped and clipped >1 MiB tail).
+        for clipped in [false, true] {
+            assert!(tail(
+                vec![
+                    Start(Some("p0".into())),
+                    Stop(Some("p0".into())),
+                    Start(Some("p1".into())),
+                    Stop(Some("p1".into())),
+                    CompactStart,
+                    SubagentStop,
+                    CompactEnd,
+                ],
+                clipped
+            ));
+        }
+        // PostCompact + SessionStart(compact), consecutive compactions, and mid/inter-turn compactions.
+        assert!(tail(
+            vec![
+                Start(Some("p1".into())),
+                Stop(Some("p1".into())),
+                CompactStart,
+                CompactEnd,
+                CompactEnd,
+            ],
+            false
+        ));
+        assert!(tail(
+            vec![
+                Start(Some("p1".into())),
+                Stop(Some("p1".into())),
+                CompactStart,
+                CompactEnd,
+                CompactStart,
+                SubagentStop,
+                CompactEnd,
+            ],
+            false
+        ));
+        assert!(tail(
+            vec![
+                Start(Some("p1".into())),
+                CompactStart,
+                CompactEnd,
+                Stop(Some("p1".into())),
+            ],
+            false
+        ));
+        assert!(tail(
+            vec![
+                Start(Some("p0".into())),
+                Stop(Some("p0".into())),
+                CompactStart,
+                CompactEnd,
+                Start(Some("p1".into())),
+                Stop(Some("p1".into())),
+            ],
+            true
+        ));
+        assert!(tail(vec![Resume, CompactStart, CompactEnd], false));
+        assert!(!tail(vec![Resume, CompactStart, CompactEnd], true));
+
+        // Negative fail-closed controls.
+        assert!(!tail(vec![CompactStart, CompactEnd], false));
+        assert!(!tail(
+            vec![
+                Start(Some("p1".into())),
+                Stop(Some("p1".into())),
+                CompactStart,
+                SubagentStop,
+            ],
+            false
+        ));
+        assert!(!tail(
+            vec![
+                Start(Some("p1".into())),
+                CompactStart,
+                SubagentStop,
+                CompactEnd,
+            ],
+            false
+        ));
+        assert!(!tail(
+            vec![
+                Start(Some("p1".into())),
+                Stop(Some("p1".into())),
+                CompactEnd,
+            ],
+            false
+        ));
+        assert!(!tail(
+            vec![
+                Start(Some("p1".into())),
+                Stop(Some("p1".into())),
+                CompactStart,
+                Activity,
+                CompactEnd,
+            ],
+            false
+        ));
+        assert!(!tail(
+            vec![
+                Start(Some("p1".into())),
+                Stop(Some("p1".into())),
+                CompactStart,
+                CompactEnd,
+                Activity,
+            ],
+            false
+        ));
+        assert!(!tail(
+            vec![
+                Start(Some("p0".into())),
+                CompactStart,
+                CompactEnd,
+                Start(Some("p1".into())),
+                Stop(Some("p1".into())),
+            ],
+            false
+        ));
     }
 }

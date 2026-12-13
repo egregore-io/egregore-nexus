@@ -2,7 +2,6 @@
 
 use nexus_common::NexusError;
 use nexus_contracts::codes;
-use nexus_contracts::enums::Tier;
 use nexus_contracts::ports::{Caller, ContractError};
 use nexus_contracts::{
     ChildCursorStatus, ChildLaneCursor, ChildLaneSummary, ChildSessionLoss, ChildStreamPage,
@@ -44,7 +43,7 @@ async fn authorize(
             code: codes::NOT_FOUND,
             message: format!("child streams: unknown session {}", session.0),
         })?;
-    if &caller.session == session || caller.tier == Tier::Admin {
+    if &caller.session == session || nexus_identity::permissions::authorize(caller, "agent.reach").is_ok() {
         return Ok(());
     }
     let refused = || ContractError {

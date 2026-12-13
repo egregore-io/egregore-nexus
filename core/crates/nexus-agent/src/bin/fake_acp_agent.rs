@@ -43,6 +43,8 @@
 //! - `FAKE_ACP_FAIL_INIT=1` — make `initialize` never respond (the client's handshake then times
 //!   out / sees the pipe close), which drives the adapter's init-failure path.
 //! - `FAKE_ACP_FAIL_SESSION_NEW=1` — make `session/new` never respond after initialization.
+//! - `FAKE_ACP_ADVERTISE_COMMANDS=1` — advertise `compact`/`clear` via `available_commands_update`
+//!   right after `session/new`, as real harnesses do.
 //! - `FAKE_ACP_FAIL_SESSION_LOAD=1` — make `session/load` never respond after initialization.
 //! - `FAKE_ACP_NO_TURN_END=1` — on `session/prompt`, stream the full turn's chunks as usual but
 //!   then **never respond** to the prompt request (no `PromptResponse`/turn-end). This reproduces
@@ -302,6 +304,7 @@ async fn main() -> Result<()> {
         tokio::io::stdout().compat_write(),
         tokio::io::stdin().compat(),
     );
+    let busy_turn_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     Agent
         .builder()
@@ -309,6 +312,14 @@ async fn main() -> Result<()> {
         .on_receive_dispatch(
             async move |dispatch: Dispatch, cx: ConnectionTo<Client>| {
                 if let Dispatch::Request(request, responder) = dispatch {
+                    if request.method == "session/prompt" {
+                        if let Ok(path) = std::env::var("FAKE_ACP_PROMPT_JOURNAL") {
+                            use std::io::Write;
+                            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)
+                                .map_err(agent_client_protocol::util::internal_error)?;
+                            writeln!(file, "prompt").map_err(agent_client_protocol::util::internal_error)?;
+                        }
+                    }
                     // Opt-in bridge fixture: method names only, never request/config bodies.
                     let startup_config_fixture = std::env::var("FAKE_ACP_BRIDGE_STARTUP_CONFIG").as_deref() == Ok("1");
                     if startup_config_fixture {
@@ -319,13 +330,83 @@ async fn main() -> Result<()> {
                             writeln!(file, "{}", request.method).map_err(agent_client_protocol::util::internal_error)?;
                         }
                     }
+                    if request.method == "_session/steering" {
+                        if let Ok(path) = std::env::var("FAKE_ACP_STEER_LOG") {
+                            use std::io::Write;
+                            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)
+                                .map_err(agent_client_protocol::util::internal_error)?;
+                            writeln!(file, "{}", request.params).map_err(agent_client_protocol::util::internal_error)?;
+                        }
+                        let mode = std::env::var("FAKE_ACP_STEER_MODE").unwrap_or_else(|_| "unsupported".into());
+                        match mode.as_str() {
+                            "injected" => {
+                                let _ = responder.respond(serde_json::json!({"outcome": "injected"}));
+                                return Ok(Handled::Yes);
+                            }
+                            "prompt_required" => {
+                                let _ = responder.respond(serde_json::json!({"outcome": "promptRequired", "reason": "noRunningTurn"}));
+                                return Ok(Handled::Yes);
+                            }
+                            "auto" => {
+                                if busy_turn_active.load(std::sync::atomic::Ordering::SeqCst) {
+                                    let _ = responder.respond(serde_json::json!({"outcome": "injected"}));
+                                } else {
+                                    let _ = responder.respond(serde_json::json!({"outcome": "promptRequired", "reason": "noRunningTurn"}));
+                                }
+                                return Ok(Handled::Yes);
+                            }
+                            "malformed" => {
+                                let _ = responder.respond(serde_json::json!({"unexpected": true}));
+                                return Ok(Handled::Yes);
+                            }
+                            "hang" => {
+                                tokio::spawn(async move {
+                                    let _keep = responder;
+                                    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                                });
+                                return Ok(Handled::Yes);
+                            }
+                            _ => {
+                                return Err(agent_client_protocol::Error::new(
+                                    -32601,
+                                    "method not found: _session/steering",
+                                ));
+                            }
+                        }
+                    }
                     if request.method == "session/prompt"
                         && std::env::var("FAKE_ACP_BUSY_PROMPT").is_ok()
                     {
-                        // A provider permitting concurrent configuration must keep reading its
+                        // A provider permitting concurrent configuration/steering must keep reading its
                         // input while the prompt is unresolved, unlike the serial legacy fixture.
+                        let active_flag = busy_turn_active.clone();
+                        let cx_clone = cx.clone();
                         tokio::spawn(async move {
+                            active_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                            let ticks: usize = std::env::var("FAKE_ACP_BUSY_STREAM_TICKS")
+                                .ok()
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(0);
+                            let interval_ms: u64 = std::env::var("FAKE_ACP_BUSY_STREAM_INTERVAL_MS")
+                                .ok()
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(50);
+                            if ticks > 0 {
+                                for idx in 0..ticks {
+                                    let _ = cx_clone.send_notification(message_chunk(
+                                        SessionId::new(FAKE_SESSION_ID),
+                                        &format!("tick-{idx} "),
+                                    ));
+                                    tokio::time::sleep(std::time::Duration::from_millis(interval_ms)).await;
+                                }
+                            } else if std::env::var("FAKE_ACP_BUSY_EMIT_FIRST_EVENT").is_ok() {
+                                let _ = cx_clone.send_notification(message_chunk(
+                                    SessionId::new(FAKE_SESSION_ID),
+                                    "working...",
+                                ));
+                            }
                             fixture_gate("FAKE_ACP_PROMPT_GATE").await;
+                            active_flag.store(false, std::sync::atomic::Ordering::SeqCst);
                             let _ = responder.respond(serde_json::json!({"stopReason":"end_turn"}));
                         });
                         return Ok(Handled::Yes);
@@ -458,11 +539,20 @@ async fn main() -> Result<()> {
             agent_client_protocol::on_receive_request!(),
         )
         .on_receive_request(
-            async move |_req: NewSessionRequest, responder, _cx| {
+            async move |_req: NewSessionRequest, responder, cx: ConnectionTo<Client>| {
                 if std::env::var("FAKE_ACP_FAIL_SESSION_NEW").is_ok() {
                     return Ok(());
                 }
-                responder.respond(NewSessionResponse::new(FAKE_SESSION_ID))
+                let result = responder.respond(NewSessionResponse::new(FAKE_SESSION_ID));
+                // Real harnesses (agy, claude-agent-acp, OpenCode) advertise their slash commands
+                // right after `session/new`, before any prompt.
+                if std::env::var("FAKE_ACP_ADVERTISE_COMMANDS").as_deref() == Ok("1") {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                        let _ = cx.send_notification(available_commands_update(SessionId::new(FAKE_SESSION_ID)));
+                    });
+                }
+                result
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -729,6 +819,9 @@ async fn main() -> Result<()> {
                     let mut fields = ToolCallUpdateFields::new();
                     if let Some(title) = title {
                         fields = fields.title(title);
+                    }
+                    if let Some(raw_input) = spec.get("rawInput") {
+                        fields = fields.raw_input(raw_input.clone());
                     }
                     let outcome_path = std::env::var("FAKE_ACP_PERMISSION_OUTCOME_PATH").ok();
                     return cx

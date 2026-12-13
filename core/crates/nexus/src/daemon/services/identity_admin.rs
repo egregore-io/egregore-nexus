@@ -20,10 +20,10 @@ use nexus_contracts::{
     Presence, RpcError, RuntimeSubagentSummary, RuntimeSupervisionReport, Tier, WsEvent,
 };
 use nexus_store::repos::{
-    agent_acl_audit_with_event, AgentAccessGrants, AgentCredentials, AgentGroups,
-    AgentMetadataWriter, AgentOwner, AgentRef, AgentRuntimes, Agents, DaemonState, DeveloperEvents,
-    Metadata, MetadataEntity, NewAgent, NewAgentAccessGrant, NewAgentCredential, Sessions,
-    AGENT_ACL_AUDIT_METADATA_KEY, ROLE_CO_OWNER, ROLE_VIEWER,
+    agent_acl_audit_with_event, agent_metadata_is_system_identity, AgentAccessGrants,
+    AgentCredentials, AgentGroups, AgentMetadataWriter, AgentOwner, AgentRef, AgentRuntimes,
+    Agents, DaemonState, DeveloperEvents, Metadata, MetadataEntity, NewAgent, NewAgentAccessGrant,
+    NewAgentCredential, Sessions, AGENT_ACL_AUDIT_METADATA_KEY, ROLE_CO_OWNER, ROLE_VIEWER,
 };
 use nexus_store::types::{AgentRow, AgentRuntimeRow, SessionRow};
 use nexus_store::Store;
@@ -207,6 +207,8 @@ impl IdentityAdminService {
             row.metadata_json.as_deref(),
             active_transport,
         ));
+        let default_mode =
+            nexus_store::repos::parse_agent_default_mode(row.metadata_json.as_deref());
         AgentSummary {
             agent_id: AgentId(row.agent_id),
             name: row.name,
@@ -216,6 +218,7 @@ impl IdentityAdminService {
             tier: Some(row.tier),
             disabled: row.disabled_at.is_some(),
             auto_reply,
+            default_mode,
             active_runtime: active_runtime.map(|rt| {
                 Self::row_to_runtime_summary_with_subagents(
                     rt,
@@ -269,6 +272,11 @@ impl IdentityAdminService {
         &self,
         caller: &Caller,
     ) -> Result<bool, ContractError> {
+        if crate::daemon::device_authority::is_verified_owner_peer_caller(caller)
+            || crate::daemon::device_authority::is_verified_gateway_owner_caller(caller)
+        {
+            return Ok(true);
+        }
         if caller.tier != Tier::Admin {
             return Ok(false);
         }
@@ -296,6 +304,41 @@ impl IdentityAdminService {
         self.caller_is_human_admin(caller).await
     }
 
+    /// T-1296: a privileged agent. A local agent authenticated with its OWN credential whose
+    /// tier is Admin (granted through the keyring). It is never the operator's session, a
+    /// device, an owner peer, a system identity or a remote caller.
+    pub(crate) async fn caller_is_admin_agent(
+        &self,
+        caller: &Caller,
+    ) -> Result<bool, ContractError> {
+        if caller.tier != Tier::Admin
+            || caller.locality != Locality::Local
+            || caller.agent_id.is_none()
+            || caller.session.0 == LOCAL_OPERATOR_SESSION_ID
+            || crate::daemon::device_authority::is_verified_owner_peer_caller(caller)
+            || crate::daemon::device_authority::is_verified_gateway_owner_caller(caller)
+            || crate::daemon::device_authority::is_verified_device_caller(caller)
+        {
+            return Ok(false);
+        }
+        let row = Sessions::new(&self.store)
+            .find_by_session_id(&caller.session)
+            .await
+            .map_err(|e| e.to_contract_error())?;
+        Ok(row
+            .is_some_and(|row| matches!(row.entity_kind(), Ok((_, nexus_contracts::Kind::Agent)))))
+    }
+
+    /// T-1296: operator authority. The verified human operator, or a local admin-tier agent
+    /// with its own credential. The exclusions (daemon stop/shutdown/restart, agent
+    /// delete/remove) and acting AS the human keep using `caller_is_human_admin`.
+    pub(crate) async fn caller_has_operator_authority(
+        &self,
+        caller: &Caller,
+    ) -> Result<bool, ContractError> {
+        Ok(self.caller_is_human_admin(caller).await? || self.caller_is_admin_agent(caller).await?)
+    }
+
     async fn require_human_admin(&self, caller: &Caller) -> Result<(), ContractError> {
         if self.caller_is_human_admin(caller).await? {
             Ok(())
@@ -312,7 +355,8 @@ impl IdentityAdminService {
         if caller.tier != Tier::Admin {
             return Ok(false);
         }
-        if self.caller_is_human_admin(caller).await? {
+        // T-1296: a privileged agent has the operator's override, protected targets included.
+        if self.caller_has_operator_authority(caller).await? {
             return Ok(true);
         }
         Ok(!self.protected_agent_acl_target(agent).await?)
@@ -723,7 +767,7 @@ impl IdentityAdminService {
         caller: &Caller,
         req: AdminGroupAssignRequest,
     ) -> Result<AdminGroupAssignResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         let group = req.group.trim();
         if group.is_empty() {
             return Err(Self::invalid_agent_params("group name is required (usage: nexus admin group assign <group> <name> — group first)"));
@@ -759,7 +803,7 @@ impl IdentityAdminService {
         caller: &Caller,
         req: AssignRoleRequest,
     ) -> Result<AssignRoleResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         let Some(agent_id) = req.agent_id.as_ref() else {
             return self.admin.assign_role(caller, req).await;
         };
@@ -794,7 +838,7 @@ impl IdentityAdminService {
         caller: &Caller,
         req: AssignProjectRequest,
     ) -> Result<AssignProjectResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         let Some(agent_id) = req.agent_id.as_ref() else {
             return self.admin.assign_project(caller, req).await;
         };
@@ -876,12 +920,28 @@ impl IdentityAdminService {
         caller: &Caller,
         req: GrantTierRequest,
     ) -> Result<GrantTierResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         self.require_human_admin(caller).await?;
+        if req.tier == Tier::System {
+            return Err(NexusError::Invalid(
+                "tier system is never granted; only local.system.ensure creates it".into(),
+            )
+            .to_contract_error());
+        }
 
         let row = self
             .resolve_agent(req.agent_id.as_ref(), Some(&req.name))
             .await?;
+        // A system identity keeps its own tier: its admin commands come only from a declared,
+        // operator-approved grant (Owner 12-10), never from a tier change.
+        if row.tier == Tier::System.token()
+            || agent_metadata_is_system_identity(row.metadata_json.as_deref())
+        {
+            return Err(NexusError::Forbidden(
+                "a system identity's tier cannot be changed".into(),
+            )
+            .to_contract_error());
+        }
         let sessions = Sessions::new(&self.store);
         let session = self.session_row_for_agent_id(&row.agent_id).await?;
         if matches!(session.as_ref(), Some(s) if !s.is_agent()) {
@@ -912,7 +972,7 @@ impl IdentityAdminService {
         caller: &Caller,
         req: AgentCreateRequest,
     ) -> Result<AgentCreateResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         let name = req.name.trim();
         if name.is_empty() {
             return Err(Self::invalid_agent_params("agent name is required"));
@@ -979,6 +1039,9 @@ impl IdentityAdminService {
             .await
             .map_err(|e| e.to_contract_error())?
         {
+            if row.agent_id.starts_with("h_") {
+                continue;
+            }
             let active = runtimes
                 .active_for_agent(&row.agent_id)
                 .await
@@ -1214,7 +1277,7 @@ impl IdentityAdminService {
         caller: &Caller,
         req: AgentCredentialCreateRequest,
     ) -> Result<AgentCredentialCreateResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         let row = self
             .resolve_agent(req.agent_id.as_ref(), req.name.as_deref())
             .await?;
@@ -1251,7 +1314,7 @@ impl IdentityAdminService {
         caller: &Caller,
         req: AgentCredentialRevokeRequest,
     ) -> Result<AgentCredentialRevokeResponse, ContractError> {
-        nexus_identity::tier_guard(caller, Tier::Admin).map_err(|e| e.to_contract_error())?;
+        nexus_identity::permissions::authorize(caller, "agent.admin").map_err(|e| e.to_contract_error())?;
         let credentials = AgentCredentials::new(&self.store);
         let credential = credentials
             .find_by_id(&req.credential_id.0)
@@ -1394,8 +1457,12 @@ impl IdentityAdminService {
             (None, Some(principal_id)) => format!("principal:{principal_id}"),
             (None, None) => format!("session:{}", caller.session.0),
         };
+        let human_operator = self.caller_is_local_operator(caller).await?;
         Ok(AgentMetadataWriter {
-            operator: self.caller_is_local_operator(caller).await?,
+            // T-1296: `role` is operator authority, so a privileged agent may set it too (still
+            // audited with its actor). `default_mode` stays with the human operator.
+            operator: human_operator || self.caller_is_admin_agent(caller).await?,
+            human_operator,
             actor: caller.name.clone(),
             actor_id,
             actor_project: caller.project.clone(),
@@ -1454,10 +1521,7 @@ impl IdentityAdminService {
 
 /// The tier token stored on `sessions.tier`.
 fn tier_token(t: Tier) -> &'static str {
-    match t {
-        Tier::Agent => "agent",
-        Tier::Admin => "admin",
-    }
+    t.token()
 }
 
 fn protected_remove_target(row: &SessionRow) -> bool {

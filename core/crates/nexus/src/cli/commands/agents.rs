@@ -37,11 +37,15 @@ pub enum AgentsCmd {
         #[arg(long = "auto-reply", value_parser = parse::auto_reply)]
         auto_reply: Option<AutoReplyMode>,
     },
-    /// Update settings on one durable agent identity.
+    /// Update settings on one durable agent identity (at least one setting is required).
+    #[command(group(clap::ArgGroup::new("setting").required(true).multiple(true).args(["auto_reply", "mode"])))]
     Update {
         name: String,
         #[arg(long = "auto-reply", value_parser = parse::auto_reply)]
-        auto_reply: AutoReplyMode,
+        auto_reply: Option<AutoReplyMode>,
+        /// Default approval mode applied on every launch, resume and switch (operator only).
+        #[arg(long = "mode", value_parser = parse::approval_mode)]
+        mode: Option<nexus_contracts::ApprovalMode>,
     },
     /// Show one durable agent identity.
     Show { name: String },
@@ -108,7 +112,11 @@ pub async fn run(store: &StoreClient, read: &ReadClient, cmd: AgentsCmd, json: b
             role,
             auto_reply,
         } => create(store, name, harness, project, role, auto_reply, json).await,
-        AgentsCmd::Update { name, auto_reply } => update(store, name, auto_reply, json).await,
+        AgentsCmd::Update {
+            name,
+            auto_reply,
+            mode,
+        } => update(store, name, auto_reply, mode, json).await,
         AgentsCmd::Show { name } => show(read, name, json).await,
         AgentsCmd::GrantAccess {
             name,
@@ -278,32 +286,48 @@ async fn create(
 async fn update(
     client: &StoreClient,
     name: String,
-    auto_reply: AutoReplyMode,
+    auto_reply: Option<AutoReplyMode>,
+    mode: Option<nexus_contracts::ApprovalMode>,
     json: bool,
 ) -> ExitCode {
+    let mut patch = serde_json::Map::new();
+    if let Some(auto_reply) = auto_reply {
+        patch.insert(
+            nexus_store::repos::AGENT_AUTO_REPLY_METADATA_KEY.into(),
+            auto_reply.as_str().into(),
+        );
+    }
+    if let Some(mode) = mode {
+        patch.insert(
+            nexus_store::repos::AGENT_DEFAULT_MODE_METADATA_KEY.into(),
+            mode.as_str().into(),
+        );
+    }
     let res: Result<MetadataResponse, _> = client
         .command(
             nexus_store::command_kinds::metadata::SET,
             &MetadataSetRequest {
                 entity: MetadataEntityKind::Agent,
                 id: name.clone(),
-                metadata: serde_json::json!({
-                    nexus_store::repos::AGENT_AUTO_REPLY_METADATA_KEY: auto_reply.as_str(),
-                }),
+                metadata: serde_json::Value::Object(patch),
                 expected_revision: None,
                 replace: Some(false),
             },
         )
         .await;
     finish_with(res, json, |r| {
-        let mode = r
-            .metadata
-            .get(nexus_store::repos::AGENT_AUTO_REPLY_METADATA_KEY)
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or(auto_reply.as_str());
+        let setting = |key: &str| {
+            r.metadata
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("default")
+                .to_string()
+        };
         format!(
-            "{} auto_reply={mode}",
-            r.agent_id.as_deref().unwrap_or(&name)
+            "{} auto_reply={} mode={}",
+            r.agent_id.as_deref().unwrap_or(&name),
+            setting(nexus_store::repos::AGENT_AUTO_REPLY_METADATA_KEY),
+            setting(nexus_store::repos::AGENT_DEFAULT_MODE_METADATA_KEY),
         )
     })
 }
@@ -421,7 +445,10 @@ fn format_agent_summary(agent: &nexus_contracts::AgentSummary) -> String {
             .map(HarnessId::as_str)
             .unwrap_or("-"),
         auto_reply
-    )
+    ) + &agent
+        .default_mode
+        .map(|mode| format!(" mode={}", mode.as_str()))
+        .unwrap_or_default()
 }
 
 fn agent_access_role_label(role: AgentAccessRole) -> &'static str {

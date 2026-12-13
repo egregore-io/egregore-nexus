@@ -1,0 +1,17 @@
+version = 1
+id = "action-board-attribution"
+event = "after_receipt"
+order = 20
+timeout_ms = 2000
+on_failure = "continue"
+enabled = true
+
+[handler]
+kind = "local"
+entry = "entry.mjs"
+entrypoint = "actionBoardAttributionAfterReceipt"
+run = ["node", "{entry}"]
+pass_env = [
+  "HOME",
+  "LENS_ATTRIBUTION_SPOOL_DIR",
+]

@@ -8,6 +8,7 @@ import { createHmac } from "node:crypto";
 import { createClient, type Client } from "@libsql/client";
 
 import { initSchema } from "@server/conversation/store";
+import { hashClientKey } from "@server/identity/clientKeyHandle";
 import { seedDb } from "@drizzle/__mocks__/seedDb";
 import { registerHuman } from "@server/identity/human";
 import { currentBearer, issueBearerToken } from "@server/identity/bearer";
@@ -67,7 +68,7 @@ it("preserves dotted bearer locality through the stored caller evidence", async 
     kind: Kind.Human,
     locality: Locality.External,
   });
-  expect((await db.execute("SELECT actor_kind FROM rest_bearer_token")).rows[0]?.actor_kind)
+  expect((await db.execute("SELECT json_extract(metadata_json, '$.actor_kind') AS actor_kind FROM credentials WHERE kind = 'bearer'")).rows[0]?.actor_kind)
     .toBe("external.human");
   db.close();
 });
@@ -501,7 +502,7 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
       db,
       commands: seedCommands,
       genId: () => `id_${++idSeq}`,
-      now: () => 1_000_000,
+      now: () => Date.now(),
     });
 
     const dispatch = makeDispatch({
@@ -541,7 +542,11 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
       caller_tier: "admin",
       idempotency_key: "web:post:backend:client-1",
     });
-    expect(String(row.caller_client_key)).toMatch(/^id_/);
+    // T-1234: intents carry the hashed session handle, never the plaintext key.
+    const human = await db.execute({ sql: "SELECT client_key FROM human_user WHERE name = ?", args: ["alice"] });
+    const aliceKey = String(human.rows[0]?.client_key);
+    expect(aliceKey).toMatch(/^id_/);
+    expect(row.caller_client_key).toBe(hashClientKey(aliceKey));
     expect(JSON.parse(String(row.request_json))).toEqual({
       to: { verb: "post", thread: "backend" },
       body: "hello",
@@ -557,7 +562,7 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
       db,
       commands: seedCommands,
       genId: () => `rebind_id_${++idSeq}`,
-      now: () => 1_000_000,
+      now: () => Date.now(),
     });
     const calls: Array<{ kind: string; request: unknown; caller: unknown }> = [];
 
@@ -698,11 +703,13 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
       db: async () => db,
       canonicalDb: () => canonicalDb,
       authMode: "local",
+      verifyLocalOperatorToken: async (tok) => tok === "nx_op_warm_test",
       commands,
     });
 
     const response = await dispatch(new Request(
       "http://localhost/api/v1/agent-sessions/s_target/events?view=agui",
+      { headers: { "x-nexus-operator-token": "nx_op_warm_test" } },
     ));
 
     expect(response.status).toBe(200);
@@ -1125,19 +1132,37 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
     expect(spawn).not.toHaveBeenCalled();
   });
 
-  it("allows local-mode message sends without a login and stamps the local operator", async () => {
+  it("refuses unauthenticated or stale-cookie local-mode message sends (401) and authenticates direct loopback x-nexus-operator-token", async () => {
     const dispatch = makeDispatch({
       db: async () => db,
       commandIngressDb: () => commandDb,
       commandIngress: { pollIntervalMs: 1, timeoutMs: 500 },
       authMode: "local",
+      verifyLocalOperatorToken: async (tok) => tok === "nx_op_msg_test",
     });
+
+    const staleRes = await dispatch(new Request("http://localhost/api/v1/messages", {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        cookie: "nexus_human=stale-local-cookie",
+      },
+      body: JSON.stringify({ to: { verb: "post", thread: "backend" }, body: "local hello" }),
+    }));
+    expect(staleRes.status).toBe(401);
+
+    const unauthRes = await dispatch(new Request("http://localhost/api/v1/messages", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ to: { verb: "post", thread: "backend" }, body: "local hello" }),
+    }));
+    expect(unauthRes.status).toBe(401);
 
     const req = new Request("http://localhost/api/v1/messages", {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        cookie: "nexus_human=stale-local-cookie",
+        "x-nexus-operator-token": "nx_op_msg_test",
       },
       body: JSON.stringify({ to: { verb: "post", thread: "backend" }, body: "local hello" }),
     });
@@ -1631,21 +1656,27 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
 
   it("mints and refreshes launch authority without granting lifecycle or admin access", async () => {
     const { commands, calls } = makeCommandCapture();
-    const dispatch = makeDispatch({ db: async () => db, commands, authMode: "local" });
-    function request(method: string, path: string, body?: object, token?: string) {
+    const dispatch = makeDispatch({
+      db: async () => db,
+      commands,
+      authMode: "local",
+      verifyLocalOperatorToken: async (tok) => tok === "nx_op_launch_mint",
+    });
+    function request(method: string, path: string, body?: object, token?: string, operatorToken?: string) {
       return dispatch(new Request(`http://localhost${path}`, {
         method,
         headers: {
           "content-type": "application/json",
           ...(token ? { authorization: `Bearer ${token}` } : {}),
+          ...(operatorToken ? { "x-nexus-operator-token": operatorToken } : {}),
         },
         ...(body ? { body: JSON.stringify(body) } : {}),
       }));
     }
     async function mint(scopes: string[]) {
-      const response = await request("POST", "/api/v1/auth/operator-token", {
+      const response = await request("POST", "/api/v1/auth/tokens", {
         name: "launch-operator", scopes,
-      });
+      }, undefined, "nx_op_launch_mint");
       expect(response.status).toBe(201);
       return await response.json() as { accessToken: string; refreshToken: string; scopes: string[] };
     }
@@ -1920,6 +1951,7 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
       db: async () => db,
       canonicalDb: () => canonicalDb,
       authMode: "local",
+      verifyLocalOperatorToken: async (tok) => tok === "nx_op_etag_test",
       commands: {
         submit: async () => {
           const { GatewayError } = await import("@server/api/http");
@@ -1932,7 +1964,9 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
       },
     });
 
-    const getRes = await dispatch(new Request("http://localhost/api/v1/agents/a_alpha/metadata"));
+    const getRes = await dispatch(new Request("http://localhost/api/v1/agents/a_alpha/metadata", {
+      headers: { "x-nexus-operator-token": "nx_op_etag_test" },
+    }));
     expect(getRes.status).toBe(200);
     expect(getRes.headers.get("etag")).toBe('"2"');
     expect(await getRes.json()).toEqual({
@@ -1950,6 +1984,7 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
         headers: {
           "content-type": "application/json",
           "if-match": '"1"',
+          "x-nexus-operator-token": "nx_op_etag_test",
         },
         body: JSON.stringify({ metadata: { lens: { jobRole: "lead" } } }),
       }),
@@ -1991,13 +2026,25 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
         canonicalDb: () => canonicalDb,
         authMode: "local-operator",
         requireLocalSocket: true,
+        verifyLocalOperatorToken: async (tok) => tok === "nx_op_links_test",
         commands,
         peerLinks,
       });
 
-      const localOperatorRes = await runWithSocketLocality(
+      const unauthLocalRes = await runWithSocketLocality(
         { remoteAddress: "127.0.0.1", forwarded: false },
         () => localDispatch(new Request("http://127.0.0.1:4100/api/v1/links")),
+      );
+      expect(unauthLocalRes.status).toBe(403);
+
+      const localOperatorRes = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: false },
+        () =>
+          localDispatch(
+            new Request("http://127.0.0.1:4100/api/v1/links", {
+              headers: { "x-nexus-operator-token": "nx_op_links_test" },
+            }),
+          ),
       );
       expect(localOperatorRes.status).toBe(200);
 
@@ -2216,13 +2263,25 @@ describe("/api/v1/$ chokepoint — cookie→_caller wiring", () => {
         canonicalDb: () => canonicalDb,
         authMode: "local-operator",
         requireLocalSocket: true,
+        verifyLocalOperatorToken: async (tok) => tok === "nx_op_relay_test",
         commands,
         peerRelay: () => relay,
       });
 
-      const localStatusRes = await runWithSocketLocality(
+      const unauthStatusRes = await runWithSocketLocality(
         { remoteAddress: "127.0.0.1", forwarded: false },
         () => localDispatch(new Request("http://127.0.0.1:4100/api/v1/relay/status")),
+      );
+      expect(unauthStatusRes.status).toBe(403);
+
+      const localStatusRes = await runWithSocketLocality(
+        { remoteAddress: "127.0.0.1", forwarded: false },
+        () =>
+          localDispatch(
+            new Request("http://127.0.0.1:4100/api/v1/relay/status", {
+              headers: { "x-nexus-operator-token": "nx_op_relay_test" },
+            }),
+          ),
       );
       expect(localStatusRes.status).toBe(200);
 

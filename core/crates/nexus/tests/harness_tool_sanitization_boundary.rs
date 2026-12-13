@@ -588,6 +588,7 @@ async fn all_four_harnesses_adversarial_unicode_and_double_escape_payloads_pass_
                 protocol_version: 1,
                 generation: "nexus-pact-hook-v1".into(),
                 events: vec!["agent.output".into()],
+                active_events: None,
             }),
         },
     )

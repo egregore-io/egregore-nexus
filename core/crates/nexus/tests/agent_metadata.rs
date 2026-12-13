@@ -41,6 +41,7 @@ fn ipc_operator() -> DaemonIpcCaller {
         access: None,
         principal_id: None,
         tier: Tier::Admin,
+        device_authority: None,
     }
 }
 
@@ -523,18 +524,8 @@ async fn agent_role_metadata_is_operator_only_and_every_change_is_audited() {
         )
         .await,
     );
-    // Neither can an Admin-tier agent, nor a remote Admin Principal.
-    let admin_agent = agent_caller(&one_id, &one_session, "role-one", Tier::Admin);
-    assert_forbidden(
-        set_agent_metadata(
-            &state,
-            admin_agent,
-            &two_id,
-            serde_json::json!({ "role": "lead" }),
-            false,
-        )
-        .await,
-    );
+    // A remote Admin Principal has no operator authority over roles (T-1296 privileged agents
+    // do: see the end of this test).
     assert_forbidden(
         set_agent_metadata(
             &state,
@@ -710,6 +701,30 @@ async fn agent_role_metadata_is_operator_only_and_every_change_is_audited() {
             .len(),
         4
     );
+
+    // T-1296: an Admin-tier (privileged) agent has operator authority over roles. A remote Admin
+    // Principal still has none.
+    let admin_agent = agent_caller(&one_id, &one_session, "role-one", Tier::Admin);
+    let granted = set_agent_metadata(
+        &state,
+        admin_agent.clone(),
+        &two_id,
+        serde_json::json!({ "role": "lead" }),
+        false,
+    )
+    .await
+    .expect("a privileged agent may set another agent's role");
+    assert_eq!(granted.metadata["role"], "lead");
+    let reset = set_agent_metadata(
+        &state,
+        admin_agent,
+        &two_id,
+        serde_json::json!({ "role": null }),
+        false,
+    )
+    .await
+    .expect("a privileged agent may clear the role again");
+    assert!(reset.metadata.get("role").is_none_or(|role| role.is_null()));
 }
 
 #[tokio::test]
@@ -768,4 +783,49 @@ async fn protected_agent_metadata_refusal_survives_command_worker_and_ipc_as_for
     assert_eq!(err.code, codes::FORBIDDEN);
     assert_eq!(err.data, Some(serde_json::json!({ "code": "forbidden" })));
     assert_eq!(agent_metadata_now(&state, &agent_id).await.revision, 0);
+}
+
+#[tokio::test]
+async fn default_mode_is_operator_only_validated_and_audited() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::wire_pty_with_gateway_stream(store, &Config::default(), None);
+    state.wait_for_runtime_identity_ready().await.unwrap();
+    let (id, session) = register_agent(&state, "mode-one").await;
+    let me = agent_caller(&id, &session, "mode-one", Tier::Agent);
+    let admin_agent = agent_caller(&id, &session, "mode-one", Tier::Admin);
+
+    // skip-all is an escalation: no agent may set its own approval mode, at any tier.
+    for caller in [me.clone(), admin_agent, remote_admin_caller()] {
+        assert_forbidden(
+            set_agent_metadata(&state, caller, &id, serde_json::json!({ "default_mode": "skip-all" }), false)
+                .await,
+        );
+    }
+    assert_eq!(agent_metadata_now(&state, &id).await.revision, 0);
+
+    // Unknown modes are rejected even for the operator; aliases normalize to the canonical token.
+    let bad = set_agent_metadata(&state, admin_caller(), &id, serde_json::json!({ "default_mode": "yolo" }), false)
+        .await
+        .expect_err("unknown mode must be rejected");
+    assert_eq!(bad.code, codes::INVALID_PARAMS, "{bad:?}");
+    let set = set_agent_metadata(&state, admin_caller(), &id, serde_json::json!({ "defaultMode": "Accept_Edits" }), false)
+        .await
+        .unwrap();
+    assert_eq!(set.metadata["default_mode"], "accept-edits");
+    assert!(set.metadata.get("defaultMode").is_none());
+    let last = &set.metadata["nexusAclAudit"]["last"];
+    assert_eq!(last["kind"], "default_mode");
+    assert_eq!(last["from"], serde_json::Value::Null);
+    assert_eq!(last["to"], "accept-edits");
+    assert_eq!(last["actor"], "operator");
+
+    // The agent cannot clear it either, but unrelated keys stay writable by the agent.
+    assert_forbidden(
+        set_agent_metadata(&state, me.clone(), &id, serde_json::json!({ "default_mode": null }), false).await,
+    );
+    let other = set_agent_metadata(&state, me, &id, serde_json::json!({ "custom": 1 }), false)
+        .await
+        .unwrap();
+    assert_eq!(other.metadata["default_mode"], "accept-edits");
 }

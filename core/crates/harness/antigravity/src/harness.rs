@@ -16,7 +16,8 @@ use std::path::Path;
 
 use async_trait::async_trait;
 
-use nexus_agent::adapter::engine::{AcpEngine, HarnessCommand, LaunchCtx};
+use nexus_agent::adapter::engine::{AcpEngine, HarnessCommand, LaunchCtx, NativeAcpLaunch};
+use nexus_agent::adapter::{NativeSteerError, NativeSteerOutcome};
 use nexus_agent::{Adapter, AdapterInjectError, StreamEvent};
 use nexus_common::NexusError;
 use nexus_contracts::{HarnessId, SteerCapability};
@@ -35,7 +36,7 @@ pub const STRIPPED_AMBIENT_API_KEYS: &[&str] = &[
 
 /// Antigravity (`agy acp`) adapter. Owns the resolved spawn command and the live ACP engine.
 pub struct AntigravityAdapter {
-    command: HarnessCommand,
+    launch: NativeAcpLaunch,
     stripped_env: Vec<String>,
     engine: AcpEngine,
     ctx: LaunchCtx,
@@ -100,19 +101,19 @@ impl AntigravityAdapter {
     /// Construct an Antigravity adapter that spawns the real `agy acp` binary for `ctx`.
     pub fn new(ctx: LaunchCtx) -> Self {
         let launch_cwd = ctx.cwd.as_deref().map(Path::new);
-        let (mut command, binary_error) =
-            match antigravity_command_in_context(launch_cwd, &ctx.env) {
-                Ok(cmd) => (cmd, None),
-                Err(err) => (
-                    HarnessCommand {
-                        program: default_native_program(),
-                        args: vec!["acp".into()],
-                        cwd: ctx.cwd.clone(),
-                        ..Default::default()
-                    },
-                    Some(err),
-                ),
-            };
+        let (mut launch, binary_error) = match resolve_launch(launch_cwd, &ctx.env) {
+            Ok(cmd) => (cmd, None),
+            Err(err) => (
+                NativeAcpLaunch::explicit(HarnessCommand {
+                    program: default_native_program(),
+                    args: vec!["acp".into()],
+                    cwd: ctx.cwd.clone(),
+                    ..Default::default()
+                }),
+                Some(err),
+            ),
+        };
+        let command = &mut launch.command;
         let has_auto_update = ctx
             .env
             .iter()
@@ -123,17 +124,109 @@ impl AntigravityAdapter {
                 .push(("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "1".into()));
         }
         command.env.extend(ctx.env.iter().cloned());
-        let hub_error = if let Some(hub) = ctx.mcp_hub.as_ref() {
-            prepare_acp_mcp_hub_settings(&mut command, &ctx, hub).err()
-        } else {
-            None
-        };
+        if let Some(hub) = ctx.mcp_hub.as_ref() {
+            let has_mcp_token = command
+                .env
+                .iter()
+                .any(|(key, _)| key == nexus_common::NEXUS_MCP_TOKEN_ENV);
+            if !has_mcp_token {
+                command
+                    .env
+                    .push((nexus_common::NEXUS_MCP_TOKEN_ENV.into(), hub.token.clone()));
+            }
+        }
+        append_extra_workspace_dirs(command, &ctx);
+        // `agy acp` does not accept `--settings` (flags provided but not defined: -settings), and
+        // `agy` rejects unknown top-level `"mcp"` settings. ACP sessions receive the single hub
+        // server directly in `session/new` / `session/load` (`mcpServers`); validate the hub
+        // config here so malformed configs still fail closed before spawn.
+        let hub_error = (|| -> Result<(), String> {
+            if let Some(hub) = ctx.mcp_hub.as_ref() {
+                hub.validate()
+                    .map_err(|err| format!("validate Antigravity ACP MCP Hub config: {err}"))?;
+            }
+            if let Some(cfg) = ctx.launch_config.as_ref() {
+                let suppressed: &[String] = ctx
+                    .mcp_hub
+                    .as_ref()
+                    .map(|h| h.suppressed_servers.as_slice())
+                    .unwrap_or(&[]);
+                cfg.validate(suppressed)?;
+                if let Some(cwd) = ctx.cwd.as_deref() {
+                    crate::native::bridge::materialize_headless_launch_skills(
+                        Path::new(cwd),
+                        &cfg.skills,
+                    )
+                    .map_err(|e| format!("materialize Antigravity launch skills: {e}"))?;
+                }
+                if let Some(caller_settings) = cfg.settings.as_ref() {
+                    let nexus_home = ctx
+                        .env
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == "NEXUS_HOME")
+                        .map(|(_, v)| v.trim())
+                        .filter(|v| !v.is_empty());
+                    let session_id = ctx
+                        .env
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == "NEXUS_SESSION_ID")
+                        .map(|(_, v)| v.trim())
+                        .filter(|v| !v.is_empty())
+                        .map(|v| nexus_contracts::SessionId(v.to_string()));
+                    if let (Some(home), Some(sid), Some(cwd)) =
+                        (nexus_home, session_id.as_ref(), ctx.cwd.as_deref())
+                    {
+                        let paths = crate::native::bridge::AntigravityNativeBridgePaths::new(
+                            Path::new(home),
+                            sid,
+                        );
+                        crate::native::bridge::write_headless_launch_settings(
+                            &paths,
+                            Path::new(cwd),
+                            &ctx.extra_workspace_dirs,
+                            Some(sid),
+                            ctx.mcp_hub.as_ref(),
+                            cfg,
+                        )
+                        .map_err(|e| format!("write Antigravity headless launch settings: {e}"))?;
+                    } else {
+                        // Still validate settings fail-closed even without a daemon session dir.
+                        let _ = crate::native::bridge::merge_agy_launch_settings(
+                            serde_json::json!({}),
+                            caller_settings,
+                            session_id.as_ref(),
+                            ctx.mcp_hub.as_ref(),
+                        )
+                        .map_err(|e| format!("validate Antigravity launch settings: {e}"))?;
+                    }
+                }
+            }
+            Ok(())
+        })()
+        .err();
+        // The ACP MCP bridge is already in the session request. Supply its
+        // instructions without installing the headed plugin or changing policy.
+        if binary_error.is_none()
+            && hub_error.is_none()
+            && !ctx.suppress_acp_mcp
+            && (ctx.mcp_hub.is_some() || (ctx.bus_name.is_some() && ctx.bus_project.is_some()))
+            && !launch_env_flag(&ctx, "NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL")
+            && !launch_env_flag(&ctx, "NEXUS_SKIP_AGENT_SKILL_INSTALL")
+        {
+            if let Some(cwd) = launch_cwd {
+                if let Err(error) = crate::native::bridge::install_headless_bus_skill(cwd) {
+                    tracing::warn!(%error, "could not install the Antigravity ACP bus skill");
+                }
+            }
+        }
         let stripped_env: Vec<String> = STRIPPED_AMBIENT_API_KEYS
             .iter()
             .filter(|&&key| !ctx.env.iter().any(|(explicit, _)| explicit == key))
             .map(|&key| key.to_string())
             .collect();
-        let mut adapter = Self::build(command, stripped_env, ctx);
+        let mut adapter = Self::build(launch, stripped_env, ctx);
         adapter.preparation_error = hub_error.or(binary_error);
         adapter
     }
@@ -150,10 +243,10 @@ impl AntigravityAdapter {
 
     /// Construct over an explicit command with an already-captured [`LaunchCtx`].
     pub fn with_command_and_context(command: HarnessCommand, ctx: LaunchCtx) -> Self {
-        Self::build(command, Vec::new(), ctx)
+        Self::build(NativeAcpLaunch::explicit(command), Vec::new(), ctx)
     }
 
-    fn build(command: HarnessCommand, mut stripped_env: Vec<String>, ctx: LaunchCtx) -> Self {
+    fn build(launch: NativeAcpLaunch, mut stripped_env: Vec<String>, ctx: LaunchCtx) -> Self {
         for key in &ctx.env_remove {
             if !stripped_env.iter().any(|existing| existing == key) {
                 stripped_env.push(key.clone());
@@ -170,7 +263,7 @@ impl AntigravityAdapter {
         .with_env_remove(stripped_env.clone())
         .with_memory_limits(ctx.memory_limits.clone());
         Self {
-            command,
+            launch,
             stripped_env,
             engine,
             ctx,
@@ -180,7 +273,23 @@ impl AntigravityAdapter {
 
     /// The resolved spawn command this adapter will run (program + args + cwd + env).
     pub fn command(&self) -> &HarnessCommand {
-        &self.command
+        &self.launch.command
+    }
+
+    async fn start_checked(&self) -> Result<(), NexusError> {
+        if let Some(error) = &self.preparation_error {
+            return Err(NexusError::Adapter(error.clone()));
+        }
+        // Invalid is terminal during revival: never fall back to a new session on refusal.
+        crate::check_account(
+            &self.launch.command.program,
+            self.launch.command.cwd.as_deref().map(Path::new),
+            &self.launch.command.env,
+            &self.stripped_env,
+        )
+        .await
+        .map_err(NexusError::Invalid)?;
+        self.launch.spawn(&self.engine).await
     }
 
     /// Ambient environment variable names stripped before applying [`HarnessCommand::env`].
@@ -192,90 +301,91 @@ impl AntigravityAdapter {
     pub fn preparation_error(&self) -> Option<&str> {
         self.preparation_error.as_deref()
     }
-}
 
-fn ctx_env_value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    env.iter()
-        .rev()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.as_str())
-        .filter(|v| !v.trim().is_empty())
-}
+    /// True when the connected `agy acp` binary supports non-destructive mid-turn steering via
+    /// concurrent `session/prompt` (`agy >= 1.5.0`).
+    fn supports_prompt_steering(&self) -> bool {
+        self.engine
+            .agent_info_version()
+            .as_deref()
+            .is_some_and(supports_prompt_steering_version)
+    }
 
-fn safe_acp_dir_component(raw: &str) -> String {
-    let safe: String = raw
-        .trim()
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if safe.is_empty() {
-        "session".to_string()
-    } else {
-        safe
+    /// Apply the desired execution/approval mode (`initial_session_mode`, `launchConfig.settings.mode`,
+    /// or default `"auto"`) after opening or resuming an `agy acp` session.
+    async fn apply_initial_session_mode(&self) {
+        let launch_cfg_mode = self
+            .ctx
+            .launch_config
+            .as_ref()
+            .and_then(|c| c.settings.as_ref())
+            .and_then(|s| s.get("mode"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty());
+        let desired = self
+            .ctx
+            .initial_session_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .or(launch_cfg_mode)
+            .unwrap_or(crate::headed::DEFAULT_HEADED_MODE);
+        let _ = self.engine.apply_session_mode_candidates(desired).await;
     }
 }
 
-fn prepare_acp_mcp_hub_settings(
-    command: &mut HarnessCommand,
-    ctx: &LaunchCtx,
-    hub: &nexus_common::McpHubLaunchConfig,
-) -> Result<(), String> {
-    let id_hint = ctx_env_value(&ctx.env, "NEXUS_SESSION_ID")
-        .or_else(|| ctx_env_value(&ctx.env, "NEXUS_AGENT_ID"))
-        .or(ctx.bus_name.as_deref())
-        .map(safe_acp_dir_component)
-        .unwrap_or_else(|| format!("acp-{}", std::process::id()));
-    let settings_path = if let Some(nexus_home) = ctx_env_value(&ctx.env, "NEXUS_HOME") {
-        std::path::PathBuf::from(nexus_home)
-            .join("agy-acp")
-            .join(&id_hint)
-            .join(crate::native::bridge::SETTINGS_FILE)
-    } else {
-        std::env::temp_dir()
-            .join("nexus-agy-acp")
-            .join(&id_hint)
-            .join(crate::native::bridge::SETTINGS_FILE)
+fn launch_env_flag(ctx: &LaunchCtx, name: &str) -> bool {
+    if let Some((_, value)) = ctx.env.iter().rev().find(|(key, _)| key == name) {
+        return value == "1";
+    }
+    !ctx.env_remove.iter().any(|key| key == name)
+        && std::env::var(name).ok().as_deref() == Some("1")
+}
+
+/// Returns true for semantic versions `>= 1.5.0`, where `agy acp` accepts a concurrent
+/// `session/prompt` mid-turn as a non-destructive steer without cancelling the active turn.
+pub fn supports_prompt_steering_version(version: &str) -> bool {
+    let trimmed = version.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let Some(major) = parts.next().and_then(|p| p.parse::<u64>().ok()) else {
+        return false;
     };
-    let (custom_settings, mut remaining_args) =
-        crate::headed::extract_and_strip_settings_args(&command.args)
-            .map_err(|err| format!("parse Antigravity ACP --settings override: {err}"))?;
-    let resolved_custom = custom_settings.map(|raw| {
-        let path = std::path::PathBuf::from(&raw);
-        if path.is_relative() {
-            if let Some(cwd) = command.cwd.as_deref() {
-                return std::path::Path::new(cwd).join(path);
-            }
-        }
-        path
-    });
-    let user_settings_path = ctx_env_value(&ctx.env, "NEXUS_ANTIGRAVITY_USER_SETTINGS_PATH")
-        .map(std::path::PathBuf::from)
-        .or_else(crate::native::bridge::default_user_settings_path);
-    crate::native::bridge::write_acp_mcp_hub_settings_with_custom_base(
-        &settings_path,
-        user_settings_path.as_deref(),
-        resolved_custom.as_deref(),
-        hub,
-    )
-    .map_err(|err| format!("write Antigravity ACP MCP Hub settings: {err}"))?;
-    let settings_arg = settings_path.to_string_lossy().into_owned();
-    if let Some(sep_idx) = remaining_args.iter().position(|a| a == "--") {
-        remaining_args.insert(sep_idx, settings_arg);
-        remaining_args.insert(sep_idx, "--settings".to_string());
-    } else {
-        remaining_args.push("--settings".to_string());
-        remaining_args.push(settings_arg);
-    }
-    command.args = remaining_args;
-    Ok(())
+    let Some(minor) = parts.next().and_then(|p| p.parse::<u64>().ok()) else {
+        return false;
+    };
+    major > 1 || (major == 1 && minor >= 5)
 }
 
+fn append_extra_workspace_dirs(command: &mut HarnessCommand, ctx: &LaunchCtx) {
+    if ctx.extra_workspace_dirs.is_empty() {
+        return;
+    }
+    let mut seen: std::collections::HashSet<String> = crate::headed::add_dir_targets(&command.args)
+        .into_iter()
+        .collect();
+    if let Some(cwd) = ctx.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        seen.insert(cwd.to_string());
+    }
+    let mut to_insert = Vec::new();
+    for raw in &ctx.extra_workspace_dirs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+            continue;
+        }
+        to_insert.push("--add-dir".to_string());
+        to_insert.push(trimmed.to_string());
+    }
+    if to_insert.is_empty() {
+        return;
+    }
+    if let Some(sep_idx) = command.args.iter().position(|a| a == "--") {
+        command.args.splice(sep_idx..sep_idx, to_insert);
+    } else {
+        command.args.extend(to_insert);
+    }
+}
 fn default_native_program() -> String {
     native_harness_program(crate::HARNESS_ID, NativeProcessPlatform::current())
         .expect("Antigravity has a native executable")
@@ -295,27 +405,21 @@ pub fn antigravity_command_in_context(
     cwd: Option<&Path>,
     env: &[(String, String)],
 ) -> Result<HarnessCommand, String> {
-    let cwd_string = cwd.map(|p| p.to_string_lossy().into_owned());
-    if let Some((program, args)) = resolve_acp_cmd_override(
+    resolve_launch(cwd, env).map(|launch| launch.command)
+}
+
+fn resolve_launch(cwd: Option<&Path>, env: &[(String, String)]) -> Result<NativeAcpLaunch, String> {
+    NativeAcpLaunch::resolve(
+        cwd,
+        env,
         "NEXUS_ANTIGRAVITY_ACP_CMD",
         "NEXUS_ANTIGRAVITY_ACP_ARGS",
         &["acp"],
-        env,
-    ) {
-        return Ok(HarnessCommand {
-            program,
-            args,
-            cwd: cwd_string,
-            ..Default::default()
-        });
-    }
-    let executable = resolve_harness_executable_in_context(crate::HARNESS_ID, cwd, env)?;
-    Ok(HarnessCommand {
-        program: executable.to_string_lossy().into_owned(),
-        args: vec!["acp".into()],
-        cwd: cwd_string,
-        ..Default::default()
-    })
+        || {
+            resolve_harness_executable_in_context(crate::HARNESS_ID, cwd, env)
+                .map(|path| path.to_string_lossy().into_owned())
+        },
+    )
 }
 
 /// Resolve the exact subprocess to launch **Antigravity** in ACP mode.
@@ -359,20 +463,16 @@ impl Adapter for AntigravityAdapter {
     }
 
     async fn open_session(&self) -> Result<(), NexusError> {
-        if let Some(error) = &self.preparation_error {
-            return Err(NexusError::Adapter(error.clone()));
-        }
-        self.engine.spawn_and_initialize(&self.command).await?;
+        self.start_checked().await?;
         self.engine
             .new_session(self.ctx.cwd.as_deref(), &self.ctx)
-            .await
+            .await?;
+        self.apply_initial_session_mode().await;
+        Ok(())
     }
 
     async fn resume(&self, resume_key: &str) -> Result<(), NexusError> {
-        if let Some(error) = &self.preparation_error {
-            return Err(NexusError::Adapter(error.clone()));
-        }
-        self.engine.spawn_and_initialize(&self.command).await?;
+        self.start_checked().await?;
         // Use `session/resume` exclusively: `agy acp` advertises
         // `agentCapabilities.sessionCapabilities.resume` and reopens the conversation silently
         // without replaying prior history turns. If the spawned server does not advertise
@@ -381,7 +481,9 @@ impl Adapter for AntigravityAdapter {
         // the same live connection via `new_session_only()`.
         self.engine
             .resume_session(resume_key, self.ctx.cwd.as_deref(), &self.ctx)
-            .await
+            .await?;
+        self.apply_initial_session_mode().await;
+        Ok(())
     }
 
     async fn inject(&self, prompt: String) -> Result<(), AdapterInjectError> {
@@ -389,11 +491,38 @@ impl Adapter for AntigravityAdapter {
     }
 
     fn steer_capability(&self) -> SteerCapability {
-        SteerCapability::InterruptAndSend
+        if self.engine.supports_native_steer() || self.supports_prompt_steering() {
+            SteerCapability::NativeSteer
+        } else {
+            SteerCapability::None
+        }
+    }
+
+    async fn steer_active_turn(
+        &self,
+        prompt: String,
+    ) -> Result<NativeSteerOutcome, NativeSteerError> {
+        if self.engine.supports_native_steer() {
+            self.engine.steer_active_turn(prompt).await
+        } else if self.supports_prompt_steering() {
+            self.engine.steer_via_prompt(prompt).await
+        } else {
+            Err(NativeSteerError::Unsupported)
+        }
     }
 
     async fn interrupt_active_turn(&self) -> Result<(), NexusError> {
         self.engine.cancel_active_turn().await
+    }
+
+    async fn compact(&self) -> Result<(), AdapterInjectError> {
+        // The session advertises `compact` through ACP `available_commands_update`; the engine
+        // sends it only then, so `/compact` never reaches the model as chat text.
+        self.engine.compact_via_advertised_command().await
+    }
+
+    async fn stop_active_turn(&self) -> Result<(), NexusError> {
+        self.engine.stop_active_turn_native().await
     }
 
     fn observe_turn(&self) -> nexus_contracts::TurnObservation {
@@ -426,6 +555,14 @@ impl Adapter for AntigravityAdapter {
 
     async fn kill(&self) {
         self.engine.kill().await
+    }
+
+    fn is_alive(&self) -> bool {
+        self.engine.native_owner_alive().unwrap_or(true)
+    }
+
+    fn native_owner_alive(&self) -> Option<bool> {
+        self.engine.native_owner_alive()
     }
 
     fn install_live(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>> {
@@ -462,15 +599,35 @@ impl Adapter for AntigravityAdapter {
         }
         self.engine
             .new_session(self.ctx.cwd.as_deref(), &self.ctx)
-            .await
+            .await?;
+        self.apply_initial_session_mode().await;
+        Ok(())
     }
 
     fn is_turn_busy(&self) -> bool {
         self.engine.is_turn_busy()
     }
 
+    fn try_lock_turn_for_teardown(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        self.engine
+            .try_lock_turn_owned()
+            .map(|guard| Box::new(guard) as Box<dyn std::any::Any + Send + Sync>)
+    }
+
+    fn is_idle_for_teardown(&self) -> bool {
+        self.engine.is_idle_for_teardown()
+    }
+
+    fn relay_mid_turn_user_input(&self, event: StreamEvent) -> bool {
+        self.engine.relay_mid_turn_user_input(event)
+    }
+
     async fn wait_for_turn_idle(&self) {
         self.engine.wait_for_turn_idle().await
+    }
+
+    fn settles_bus_at_first_model_event(&self) -> bool {
+        true
     }
 
     async fn inject_with_owned_live_relay(
@@ -495,5 +652,65 @@ impl Adapter for AntigravityAdapter {
         self.engine
             .submit_prompt_for_acceptance(prompt, fence, session_scope)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extra_workspace_dirs_appends_deduped_add_dir_flags_skipping_cwd() {
+        let mut command = HarnessCommand {
+            program: "/usr/bin/agy".into(),
+            args: vec!["acp".into(), "--add-dir".into(), "/work/already".into()],
+            cwd: Some("/work/private-session".into()),
+            ..Default::default()
+        };
+        let ctx = LaunchCtx {
+            cwd: Some("/work/private-session".into()),
+            extra_workspace_dirs: vec![
+                "".into(),
+                "/work/private-session".into(),
+                "/work/already".into(),
+                "/work/repo-a".into(),
+                "/work/repo-a".into(),
+                "/work/repo-b".into(),
+            ],
+            ..Default::default()
+        };
+        append_extra_workspace_dirs(&mut command, &ctx);
+        assert_eq!(
+            command.args,
+            vec![
+                "acp",
+                "--add-dir",
+                "/work/already",
+                "--add-dir",
+                "/work/repo-a",
+                "--add-dir",
+                "/work/repo-b",
+            ]
+        );
+    }
+
+    #[test]
+    fn extra_workspace_dirs_inserts_before_double_dash() {
+        let mut command = HarnessCommand {
+            program: "/usr/bin/agy".into(),
+            args: vec!["acp".into(), "--".into(), "extra".into()],
+            cwd: Some("/work/private".into()),
+            ..Default::default()
+        };
+        let ctx = LaunchCtx {
+            cwd: Some("/work/private".into()),
+            extra_workspace_dirs: vec!["/work/repo".into()],
+            ..Default::default()
+        };
+        append_extra_workspace_dirs(&mut command, &ctx);
+        assert_eq!(
+            command.args,
+            vec!["acp", "--add-dir", "/work/repo", "--", "extra"]
+        );
     }
 }

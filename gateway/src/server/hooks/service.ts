@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -5,6 +6,7 @@ import type { Client } from "@libsql/client";
 import type {
   HookAfterReceiptRequest,
   HookExecutedBy,
+  HookMessage,
 } from "@shared/types";
 
 import {
@@ -28,7 +30,11 @@ import {
   type HookPipelineObserver,
   type HookRunner,
 } from "./engine";
-import { createAfterReceiptAdapter } from "./eventAdapter";
+import {
+  createAfterReceiptAdapter,
+  createBeforeSendAdapter,
+  type BeforeSendOutcome,
+} from "./eventAdapter";
 import { LocalCommandRunner } from "./localCommandRunner";
 import { isPlainObject } from "./merge";
 import { HookRegistry } from "./registry";
@@ -44,12 +50,17 @@ import {
 } from "./store";
 import type { HookManifest, HookRegistryReload } from "./types";
 import {
+  setGatewayBeforeSendEvaluator,
   setGatewayBlockingGateStatus,
   setGatewayHookDiagnostics,
   type GatewayHookServiceStatus,
 } from "./diagnostics";
 import { HOOK_EVENTS } from "./events";
 import { AgentEventHook, agentHookConfig } from "./agentEventHook";
+import {
+  ToolCallsHookDispatcher,
+  type ToolCallAgentMeta,
+} from "./toolCalls";
 import type { PersistentProcessRunnerOptions } from "./persistentProcessRunner";
 import type { HotCacheStore } from "../recording/hotCacheSqlite";
 import { getGatewayHotCache } from "../recording/hotCacheRuntime";
@@ -97,6 +108,7 @@ export class GatewayHookService {
   #closeRegistryListener?: () => void;
   #closed = false;
   #closeAgentHook?: () => void;
+  #closeToolCallsAgentHook?: () => void;
   #receiptRetry: Promise<number> = Promise.resolve(0);
   #outboundFanout?: SessionFanoutHub;
   #outboundStart?: Promise<void>;
@@ -111,10 +123,12 @@ export class GatewayHookService {
     private readonly agentOutput?: AgentEventHook,
     readonly blockingGate?: BlockingOutboundGate,
     readonly verdictStore?: HookVerdictStore,
+    readonly toolCallsDispatcher?: ToolCallsHookDispatcher,
   ) {}
 
   async start(): Promise<void> {
     await this.receiptProcessor.start();
+    await this.toolCallsDispatcher?.start();
     if (this.blockingGate) {
       await this.blockingGate.start();
     }
@@ -124,10 +138,14 @@ export class GatewayHookService {
         () => { process.stderr.write("[gateway:agent-hook] invocation unavailable\n"); });
     }
     this.#closeRegistryListener = this.registry.onReload((reload) => {
-      if (reload.activated) this.#registerBridge();
+      if (reload.activated) {
+        this.#registerBridge();
+        this.#syncToolCallsAgentHook();
+      }
     });
     await this.registry.start();
     if (!this.#closeBridge) this.#registerBridge();
+    this.#syncToolCallsAgentHook();
     await this.connection?.ready;
     this.#receiptRetry = this.receiptProcessor.retryPending().catch((error) => {
       process.stderr.write(`Gateway hook receipt retry failed: ${String(error)}\n`);
@@ -166,6 +184,22 @@ export class GatewayHookService {
 
   afterReceipt(event: CanonicalProjectionEvent): Promise<unknown> {
     return this.receiptProcessor.accept(event);
+  }
+
+  async evaluateBeforeSend(
+    message: HookMessage,
+    evaluationId = `he_prompt_${randomUUID()}`,
+  ): Promise<BeforeSendOutcome> {
+    const hasBeforeSend = this.registry
+      .snapshot()
+      .hooks.some((hook) => hook.enabled && hook.event === "before_send");
+    if (!hasBeforeSend) {
+      return { action: "continue", message, executedBy: [] };
+    }
+    return this.engine.run(createBeforeSendAdapter(), message, {
+      evaluationId,
+      messageId: evaluationId,
+    });
   }
 
   /** Read-only sanitized health/resilience status for this hook service. */
@@ -248,6 +282,8 @@ export class GatewayHookService {
     await attempt(() => this.#outboundFanout?.detachOutboundGate());
     await attempt(() => this.#outboundFanout?.detachHotCache());
     await attempt(() => this.blockingGate?.close());
+    await attempt(() => { this.#closeToolCallsAgentHook?.(); this.#closeToolCallsAgentHook = undefined; });
+    await attempt(() => this.toolCallsDispatcher?.close());
     await attempt(() => { this.#closeAgentHook?.(); this.#closeAgentHook = undefined; });
     await attempt(() => this.agentOutput?.close());
     await attempt(() => { this.#closeBridge?.(); this.#closeBridge = undefined; });
@@ -267,9 +303,42 @@ export class GatewayHookService {
       connection: this.connection,
       engine: this.engine,
       generation: () => this.generation(),
+      activeEvents: () => this.#activeBridgeEvents(),
     });
     this.#closeBridge = next;
     previous?.();
+  }
+
+  #activeBridgeEvents(): string[] {
+    const active = new Set<string>();
+    for (const hook of this.registry.snapshot().hooks) {
+      if (hook.enabled && (hook.event === "before_send" || hook.event === "before_auto_reply")) {
+        active.add(hook.event);
+      }
+    }
+    return [...active].sort();
+  }
+
+  #syncToolCallsAgentHook(): void {
+    if (this.#closed || !this.toolCallsDispatcher) return;
+    const wantsDirect =
+      !this.agentOutput &&
+      !process.env.NEXUS_RECORDING_ROOT &&
+      this.toolCallsDispatcher.hasEnabledHooks();
+    if (wantsDirect && !this.#closeToolCallsAgentHook && this.connection?.registerAgentHook) {
+      try {
+        this.#closeToolCallsAgentHook = this.connection.registerAgentHook(
+          (event) => this.toolCallsDispatcher!.observeAgentHookEvent(event),
+          () => {},
+        );
+      } catch {
+        // Another consumer (e.g. PACT recording) already owns registerAgentHook;
+        // ToolCallsHookDispatcher will receive events via the shared HotCacheStore.
+      }
+    } else if (!wantsDirect && this.#closeToolCallsAgentHook) {
+      this.#closeToolCallsAgentHook();
+      this.#closeToolCallsAgentHook = undefined;
+    }
   }
 }
 
@@ -285,8 +354,9 @@ export async function createGatewayHookService(
   const signer = await HookSigner.loadOrCreate(join(options.nexusHome, "gateway", "keys"));
   const auditStore = new HookAuditStore(options.db);
   const observer = auditObserver(auditStore);
+  const rawRunner = options.runner ?? new LocalCommandRunner();
   const runner = new AttestedHookRunner(
-    options.runner ?? new LocalCommandRunner(),
+    rawRunner,
     auditStore,
     signer,
     now,
@@ -296,6 +366,51 @@ export async function createGatewayHookService(
     runner,
     observer,
     now,
+  });
+  const metaCache = new Map<string, { at: number; meta: ToolCallAgentMeta | undefined }>();
+  const resolveAgentMeta = async (agentId: string, sessionId: string): Promise<ToolCallAgentMeta | undefined> => {
+    const key = `${agentId}\0${sessionId}`;
+    const cached = metaCache.get(key);
+    const ts = now();
+    if (cached && ts - cached.at < 30_000) return cached.meta;
+    let meta: ToolCallAgentMeta | undefined;
+    try {
+      const idRes = agentId
+        ? await options.db.execute({
+            sql: "SELECT name FROM identities WHERE agent_id = ? LIMIT 1",
+            args: [agentId],
+          })
+        : undefined;
+      const rtRes = sessionId
+        ? await options.db.execute({
+            sql: "SELECT harness, cwd FROM runtime_descriptors WHERE session_id = ? OR agent_id = ? ORDER BY updated_at DESC LIMIT 1",
+            args: [sessionId, agentId],
+          })
+        : undefined;
+      const nameRow = idRes?.rows[0];
+      const rtRow = rtRes?.rows[0];
+      const agentName = typeof nameRow?.name === "string" && nameRow.name.trim() ? nameRow.name.trim() : undefined;
+      const harness = typeof rtRow?.harness === "string" && rtRow.harness.trim() ? rtRow.harness.trim() : undefined;
+      const cwd = typeof rtRow?.cwd === "string" && rtRow.cwd.trim() ? rtRow.cwd.trim() : undefined;
+      if (agentName || harness || cwd) {
+        meta = { ...(agentName ? { agentName } : {}), ...(harness ? { harness } : {}), ...(cwd ? { cwd } : {}) };
+      }
+    } catch {
+      meta = undefined;
+    }
+    if (metaCache.size >= 512) {
+      const oldest = metaCache.keys().next().value;
+      if (oldest !== undefined) metaCache.delete(oldest);
+    }
+    metaCache.set(key, { at: ts, meta });
+    return meta;
+  };
+  const toolCallsDispatcher = new ToolCallsHookDispatcher({
+    snapshot: () => registry.snapshot(),
+    runner: rawRunner,
+    ...(options.hotCache ? { hotCache: options.hotCache } : {}),
+    now,
+    resolveAgentMeta,
   });
   const receiptProcessor = new AfterReceiptProcessor(options.db, {
     execute: (request) => executeAfterReceipt(engine, request),
@@ -320,6 +435,7 @@ export async function createGatewayHookService(
     options.agentOutput ? new AgentEventHook(options.agentOutput) : undefined,
     options.blockingGate,
     verdictStore,
+    toolCallsDispatcher,
   );
   try {
     await service.start();
@@ -558,11 +674,21 @@ export function startGatewayHookService(): Promise<GatewayHookService> {
   return processService;
 }
 
+export async function getActiveGatewayHookService(): Promise<GatewayHookService | undefined> {
+  if (!processService) return undefined;
+  try {
+    return await processService;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function stopGatewayHookService(): Promise<void> {
   const pending = processService;
   processService = undefined;
   setGatewayHookDiagnostics(undefined);
   setGatewayBlockingGateStatus(undefined);
+  setGatewayBeforeSendEvaluator(undefined);
   await (await pending)?.close();
 }
 
@@ -600,6 +726,7 @@ async function startProcessHookService(): Promise<GatewayHookService> {
     }
     if (hotCache) await startGatewayOutboundFanout(service, hotCache, { db });
     setGatewayHookDiagnostics(service, () => service.status());
+    setGatewayBeforeSendEvaluator((message, evalId) => service.evaluateBeforeSend(message, evalId));
     return service;
   } catch (error) {
     await service.close().catch(() => undefined);

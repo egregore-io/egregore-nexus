@@ -8,7 +8,7 @@
 //! revokes the DM allowance on the next send.
 
 use nexus_common::NexusError;
-use nexus_contracts::enums::{Locality, Tier};
+use nexus_contracts::enums::Locality;
 use nexus_contracts::ports::Caller;
 use nexus_store::repos::{AgentGroups, Threads};
 use nexus_store::Store;
@@ -34,12 +34,22 @@ impl<'a> MessagePolicy<'a> {
     ) -> Result<(), NexusError> {
         match resolved {
             Resolved::Dm(recipient) => self.check_dm(caller, recipient).await,
-            Resolved::LocalOperatorDm(_) => Ok(()),
+            Resolved::LocalOperatorDm { .. } => Ok(()),
             Resolved::Thread(thread_id, _) => {
-                if caller.tier == Tier::Admin {
+                if nexus_identity::permissions::authorize(caller, "message.reach").is_ok() {
                     return Ok(());
                 }
-                if caller.locality == Locality::Trusted && caller.access.as_deref() == Some("peer")
+                if caller.locality == Locality::Trusted
+                    && matches!(caller.access.as_deref(), Some("peer" | "peer:owner"))
+                {
+                    return Ok(());
+                }
+                if caller.locality == Locality::External
+                    && caller.access.as_deref() == Some("device")
+                    && caller
+                        .principal_id
+                        .as_deref()
+                        .is_some_and(|p| p.starts_with("device:") && p.len() > 7)
                 {
                     return Ok(());
                 }
@@ -61,7 +71,7 @@ impl<'a> MessagePolicy<'a> {
     }
 
     async fn check_dm(&self, caller: &Caller, recipient: &Recipient) -> Result<(), NexusError> {
-        if caller.tier == Tier::Admin {
+        if nexus_identity::permissions::authorize(caller, "message.reach").is_ok() {
             return Ok(());
         }
         let Some(from_agent_id) = caller.agent_id.as_ref() else {

@@ -39,6 +39,9 @@ mod native_model_choice_tests;
 
 #[path = "terminal_socket_pre_enter.rs"]
 mod terminal_socket;
+#[cfg(unix)]
+#[path = "headed_hermes_acp.rs"]
+mod headed_hermes_acp;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nexus_harness_core::native_executable::resolve_opencode_executable;
@@ -118,9 +121,11 @@ while True: time.sleep(1)
         store.migrate().await.unwrap();
         let publisher = GatewayStreamPublisher::new(128);
         let mut frames = publisher.subscribe();
+        let mut config = nexus_common::Config::default();
+        config.revive_on_startup = false;
         let state = crate::daemon::AppState::wire_pty_with_gateway_stream(
             store.clone(),
-            &nexus_common::Config::default(),
+            &config,
             Some(publisher),
         );
         state.wait_for_runtime_identity_ready().await.unwrap();
@@ -251,7 +256,7 @@ while True: time.sleep(1)
                     .model_observer_token,
                 first.model_observer_token
             );
-            state.pty_supervisor().unwrap().kill(&session);
+            state.pty_supervisor().unwrap().kill_and_wait(&session).await;
             state.presence.materialize_offline(&session).await.unwrap();
             state
                 .ensure_harness_live("native-model", "default")
@@ -317,7 +322,7 @@ while True: time.sleep(1)
                 assert!(usage.get("resetId").is_none());
                 assert_eq!(
                     body["modelReport"]["telemetry"]["context"]["capability"],
-                    "unsupported"
+                    "supported"
                 );
             }
             model_projection_artifacts::export("hermes", "headed", &fresh_frame, &newer, &stopped);
@@ -392,9 +397,11 @@ const wait = p => new Promise(resolve => { const t = setInterval(() => {if(fs.ex
     store.migrate().await.unwrap();
     let publisher = GatewayStreamPublisher::new(128);
     let mut frames = publisher.subscribe();
+    let mut config = nexus_common::Config::default();
+    config.revive_on_startup = false;
     let state = crate::daemon::AppState::wire_pty_with_gateway_stream(
         store.clone(),
-        &nexus_common::Config::default(),
+        &config,
         Some(publisher),
     );
     state.wait_for_runtime_identity_ready().await.unwrap();
@@ -524,7 +531,7 @@ const wait = p => new Promise(resolve => { const t = setInterval(() => {if(fs.ex
         first.model_observer_token,
         "hot path retains owner"
     );
-    state.pty_supervisor().unwrap().kill(&session);
+    state.pty_supervisor().unwrap().kill_and_wait(&session).await;
     state.presence.materialize_offline(&session).await.unwrap();
     std::fs::remove_file(&witness).unwrap();
     std::fs::remove_file(dir.path().join("emit")).unwrap();
@@ -1218,9 +1225,11 @@ async fn claude_model_actual_attachment(case: &str) {
     store.migrate().await.unwrap();
     let publisher = GatewayStreamPublisher::new(128);
     let mut frames = publisher.subscribe();
+    let mut config = nexus_common::Config::default();
+    config.revive_on_startup = false;
     let state = crate::daemon::AppState::wire_pty_with_gateway_stream(
         store.clone(),
-        &nexus_common::Config::default(),
+        &config,
         Some(publisher),
     );
     state.wait_for_runtime_identity_ready().await.unwrap();
@@ -1598,6 +1607,336 @@ fn claude_model_completion_source_loss_revoke_is_sticky_and_drop_closes() {
     assert!(new_sink.closed.load(Ordering::SeqCst));
     drop((owner, initial, replacement));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn attach_model_reporting_with_gateway_publisher_must_not_deadlock() {
+    let dir = temp_test_dir("t1161-attach-deadlock");
+    let path = dir.join("transcript.jsonl");
+    std::fs::write(&path, b"").unwrap();
+    let owner = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let published: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_frames = published.clone();
+    owner.set_model_state_publisher(Arc::new(move |state| {
+        sink_frames.lock().unwrap().push(state);
+    }));
+    let (_sink, pair) = claude_model_capture();
+    let source = claude_model_source(&path);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owner_thread = owner.clone();
+    std::thread::spawn(move || {
+        let attached = owner_thread.attach_model_reporting(pair, source);
+        let _ = tx.send(attached);
+    });
+    let attached = rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("attach_model_reporting deadlocked on self.activity while notifying gateway model_state_publisher");
+    assert!(attached);
+    assert!(
+        !published.lock().unwrap().is_empty(),
+        "expected live model state push after resolving model source"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn observe_hooks_resolving_pending_model_source_with_publisher_must_not_deadlock() {
+    let dir = temp_test_dir("t1161-observe-hooks-deadlock");
+    let session = SessionId("s_t1161_observe_hooks_deadlock".into());
+    let paths = ClaudeNativeBridgePaths::new(&dir, &session);
+    std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+    std::fs::write(&paths.hook_log_path, b"").unwrap();
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+    std::fs::write(&transcript, b"").unwrap();
+
+    let owner = Arc::new(ClaudeTurnCompletion::new(
+        Some("native-pending".into()),
+        Some(paths.hook_log_path.clone()),
+    ));
+    let published: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_frames = published.clone();
+    owner.set_model_state_publisher(Arc::new(move |state| {
+        sink_frames.lock().unwrap().push(state);
+    }));
+    let (_sink, pair) = claude_model_capture();
+    let pending = owner.capture_model_source(&paths, None).unwrap();
+    assert!(
+        owner.attach_model_reporting(pair, pending),
+        "attaching an unresolved Pending source must return cleanly"
+    );
+
+    let hook_line = serde_json::json!({
+        "event": "SessionStart",
+        "payload": {
+            "hook_event_name": "SessionStart",
+            "session_id": "native-pending",
+            "transcript_path": transcript.to_string_lossy(),
+        }
+    });
+    let raw = format!("{hook_line}\n");
+    std::fs::write(&paths.hook_log_path, raw.as_bytes()).unwrap();
+    let file_len = raw.len() as u64;
+    let record = parse_hook_record(&hook_line, file_len);
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owner_thread = owner.clone();
+    std::thread::spawn(move || {
+        owner_thread.observe_hooks(&[record], Some(file_len), true);
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("observe_hooks deadlocked on self.activity while resolve_model_source notified gateway model_state_publisher");
+    assert!(
+        !published.lock().unwrap().is_empty(),
+        "expected live model state push after resolving pending model source"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn claude_full_lifecycle_with_gateway_stream_socket_never_deadlocks_and_emits_frames() {
+    use crate::daemon::gateway_stream_socket::{
+        serve_gateway_stream_connection, write_gateway_client_frame, GatewayStreamClientFrame,
+    };
+    use nexus_harness_claude::native::model_reporting::{
+        ClaudeResponseModel, ClaudeTranscriptRead,
+    };
+    use nexus_harness_claude::native::statusline_capture::StatuslineSnapshot;
+    use tokio::io::{duplex, AsyncReadExt};
+
+    async fn read_frame<R: tokio::io::AsyncRead + Unpin>(reader: &mut R) -> GatewayStreamFrame {
+        let len = reader.read_u32().await.unwrap() as usize;
+        let mut payload = vec![0_u8; len];
+        reader.read_exact(&mut payload).await.unwrap();
+        serde_json::from_slice(&payload).unwrap()
+    }
+
+    let store = Arc::new(nexus_store::Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let publisher = GatewayStreamPublisher::new(64);
+    let (client, server) = duplex(16_384);
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    let server_task = tokio::spawn(serve_gateway_stream_connection(
+        server,
+        store,
+        publisher.clone(),
+        "t1161-token".to_string(),
+        "boot_t1161_claude".to_string(),
+    ));
+    write_gateway_client_frame(
+        &mut client_write,
+        &GatewayStreamClientFrame::Hello {
+            version: 1,
+            token: "t1161-token".to_string(),
+            subscriptions: vec![],
+            hooks: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ready = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut client_read))
+        .await
+        .expect("ready frame timeout");
+    assert!(matches!(ready, GatewayStreamFrame::Ready { .. }));
+
+    let dir = temp_test_dir("t1161-claude-gw-stream");
+    let session = SessionId("s_t1161_claude_gw".into());
+    let paths = ClaudeNativeBridgePaths::new(&dir, &session);
+    std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+    std::fs::write(&transcript, b"").unwrap();
+    std::fs::write(&paths.hook_log_path, b"").unwrap();
+
+    // 1. Direct attach_model_reporting with Ready source over real GatewayStreamSocket.
+    let owner = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let sid = session.0.clone();
+    let pub_clone = publisher.clone();
+    owner.set_model_state_publisher(Arc::new(move |state| {
+        pub_clone.publish_session_model_state(&sid, None, state);
+    }));
+    let (_sink, pair) = claude_model_capture();
+    assert!(owner.attach_model_reporting(pair, claude_model_source(&transcript)));
+    let attach_frame = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let GatewayStreamFrame::SessionModelState {
+                session_id, state, ..
+            } = read_frame(&mut client_read).await
+            {
+                break (session_id, state);
+            }
+        }
+    })
+    .await
+    .expect("SessionModelState frame after attach_model_reporting");
+    assert_eq!(attach_frame.0, "s_t1161_claude_gw");
+    assert_eq!(attach_frame.1["nativeSessionId"], "native");
+
+    // 2. observe_hooks resolving Pending source (including truncated early-return branch),
+    //    followed by observe_models, observe_statusline, and invalidate.
+    let pending_owner = Arc::new(ClaudeTurnCompletion::new(
+        Some("native-pending".into()),
+        Some(paths.hook_log_path.clone()),
+    ));
+    let sid2 = "s_t1161_claude_pending".to_string();
+    let pub_clone2 = publisher.clone();
+    pending_owner.set_model_state_publisher(Arc::new(move |state| {
+        pub_clone2.publish_session_model_state(&sid2, None, state);
+    }));
+    let (_sink2, pair2) = claude_model_capture();
+    let pending_source = pending_owner.capture_model_source(&paths, None).unwrap();
+    assert!(pending_owner.attach_model_reporting(pair2, pending_source));
+
+    let hook_line = serde_json::json!({
+        "event": "SessionStart",
+        "payload": {
+            "hook_event_name": "SessionStart",
+            "session_id": "native-pending",
+            "transcript_path": transcript.to_string_lossy(),
+        }
+    });
+    let raw = format!("{hook_line}\n");
+    std::fs::write(&paths.hook_log_path, raw.as_bytes()).unwrap();
+    let file_len = raw.len() as u64;
+    let record = parse_hook_record(&hook_line, file_len);
+    // Advance offset above file_len first? No, first resolve on a normal complete hook, then also test
+    // statusline + transcript model + invalidate!
+    pending_owner.observe_hooks(&[record], Some(file_len), true);
+    let hook_frame = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let GatewayStreamFrame::SessionModelState {
+                session_id, state, ..
+            } = read_frame(&mut client_read).await
+            {
+                if session_id == "s_t1161_claude_pending" {
+                    break state;
+                }
+            }
+        }
+    })
+    .await
+    .expect("SessionModelState frame after observe_hooks");
+    assert_eq!(hook_frame["nativeSessionId"], "native-pending");
+
+    std::fs::write(&transcript, b"row1\n").unwrap();
+    let transcript_read = ClaudeTranscriptRead::open(&transcript).unwrap();
+    pending_owner.observe_models(
+        &transcript,
+        &[(
+            ClaudeResponseModel {
+                transcript_start: Some(0),
+                native_session_id: "native-pending".into(),
+                native_message_id: "msg-t1161".into(),
+                model: Ok(Some("claude-opus-4-6".into())),
+                native_reported_at: Some(10),
+                usage: None,
+            },
+            5,
+        )],
+        Some(&transcript_read),
+        true,
+    );
+
+    pending_owner.observe_statusline(Some(&StatuslineSnapshot {
+        observed_at: 2000,
+        payload: serde_json::json!({
+            "session_id": "native-pending",
+            "model": {"id": "claude-opus-4-6", "display_name": "Opus 4.6"},
+            "effort": {"level": "high"}
+        }),
+    }));
+    let statusline_frame = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let GatewayStreamFrame::SessionModelState {
+                session_id, state, ..
+            } = read_frame(&mut client_read).await
+            {
+                if session_id == "s_t1161_claude_pending" && state["reportedActive"].is_object() {
+                    break state;
+                }
+            }
+        }
+    })
+    .await
+    .expect("SessionModelState frame after observe_statusline");
+    assert_eq!(
+        statusline_frame["reportedActive"]["modelId"],
+        "claude-opus-4-6"
+    );
+    assert_eq!(statusline_frame["reportedActive"]["effort"], "high");
+
+    pending_owner.invalidate();
+    let _ = (client_read, client_write);
+    let _ = server_task.await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn claude_model_state_publisher_callback_is_lock_free_and_reentrant_safe() {
+    use nexus_harness_claude::native::statusline_capture::StatuslineSnapshot;
+
+    let dir = temp_test_dir("t1161-claude-reentrant");
+    let session = SessionId("s_t1161_reentrant".into());
+    let paths = ClaudeNativeBridgePaths::new(&dir, &session);
+    std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+    std::fs::write(&transcript, b"").unwrap();
+    std::fs::write(&paths.hook_log_path, b"").unwrap();
+
+    let owner = Arc::new(ClaudeTurnCompletion::new(
+        Some("native-reentrant".into()),
+        Some(paths.hook_log_path.clone()),
+    ));
+    let observed_reentrant = Arc::new(AtomicUsize::new(0));
+    let owner_cb = owner.clone();
+    let count_cb = observed_reentrant.clone();
+    // Re-entrant callback locks `owner.activity` via `switch_state_with_active`,
+    // `has_open_turn`, and `build_acp_state` on the SAME thread: any caller still
+    // holding `activity` or `raw_write_lane` would deadlock immediately.
+    owner.set_model_state_publisher(Arc::new(move |_state| {
+        let _ = owner_cb.switch_state_with_active();
+        let _ = owner_cb.has_open_turn();
+        let _ = owner_cb.build_acp_state(None);
+        count_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let (_sink, pair) = claude_model_capture();
+    let pending = owner.capture_model_source(&paths, None).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let owner_t = owner.clone();
+    std::thread::spawn(move || {
+        assert!(owner_t.attach_model_reporting(pair, pending));
+        let hook_line = serde_json::json!({
+            "event": "SessionStart",
+            "payload": {
+                "hook_event_name": "SessionStart",
+                "session_id": "native-reentrant",
+                "transcript_path": transcript.to_string_lossy(),
+            }
+        });
+        let raw = format!("{hook_line}\n");
+        std::fs::write(&paths.hook_log_path, raw.as_bytes()).unwrap();
+        let file_len = raw.len() as u64;
+        let record = parse_hook_record(&hook_line, file_len);
+        // Also exercise truncated early-return branch (`file_len < state.offset` after advancing
+        // offset first, or normal resolve then statusline then invalidate).
+        owner_t.observe_hooks(&[record], Some(file_len), true);
+        owner_t.observe_statusline(Some(&StatuslineSnapshot {
+            observed_at: 3000,
+            payload: serde_json::json!({
+                "session_id": "native-reentrant",
+                "model": {"id": "claude-sonnet-4-6", "display_name": "Sonnet 4.6"},
+            }),
+        }));
+        owner_t.invalidate();
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("re-entrant model_state_publisher deadlocked against caller lock");
+    assert!(
+        observed_reentrant.load(Ordering::SeqCst) >= 2,
+        "expected multiple re-entrant publisher callbacks"
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 fn native_hook(kind: &str, prompt: &str, offset: u64) -> ClaudeHookRecord {
@@ -4257,6 +4596,61 @@ async fn claude_receipt_requires_exact_offset_native_session_and_live_owner() {
     assert!(!retired.was_accepted());
 }
 
+#[tokio::test]
+async fn claude_dropped_registration_after_transcript_acceptance_still_absorbs_hook() {
+    // Live T-141 Gap 3A repro (triage seg10 rev 24 lens:... + rev 25 claude_user:...):
+    // Case 1: Hook observed in observe_hooks -> transcript accepts & emits caller UserInput ->
+    // wait_accepted() returns and drops ClaudeAcceptedInputRegistration BEFORE emit_hook_prefix
+    // calls accept_native_user_input. Hook MUST still be absorbed (no duplicate claude_user:*).
+    let dir = tempfile::tempdir().unwrap();
+    let transcript = dir.path().join("transcript.jsonl");
+    std::fs::write(&transcript, "x".repeat(100)).unwrap();
+    let t_fid = nexus_harness_claude::native::forwarder::file_identity(
+        &std::fs::symlink_metadata(&transcript).unwrap(),
+    );
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    completion.observe_transcript_source(&transcript, Some(&t_fid), 100);
+    let observer = Arc::new(CountAcceptance::default());
+    let reg1 = completion.register_accepted_input("why did this happen?", observer.clone());
+    let hook1 = native_hook("UserPromptSubmit", "why did this happen?", 120);
+    completion.observe_hooks(std::slice::from_ref(&hook1), Some(120), true);
+    completion
+        .accept_transcript_inputs(&[nexus_harness_claude::native::transcript::TranscriptUserInput {
+            session_id: Some("native".into()),
+            text: "why did this happen?".into(),
+            at_ms: None,
+            end_offset: 140,
+        }])
+        .await;
+    assert!(reg1.was_accepted());
+    drop(reg1);
+    assert!(
+        completion.accept_native_user_input(&hook1).await,
+        "dropped registration after transcript acceptance must still absorb its observed UserPromptSubmit hook"
+    );
+
+    // Case 2: Transcript accepts & drops registration BEFORE the late UserPromptSubmit hook arrives.
+    let reg2 = completion.register_accepted_input("late hook prompt", observer.clone());
+    completion
+        .accept_transcript_inputs(&[nexus_harness_claude::native::transcript::TranscriptUserInput {
+            session_id: Some("native".into()),
+            text: "late hook prompt".into(),
+            at_ms: None,
+            end_offset: 200,
+        }])
+        .await;
+    assert!(reg2.was_accepted());
+    drop(reg2);
+    let hook2 = native_hook("UserPromptSubmit", "late hook prompt", 220);
+    completion.observe_hooks(std::slice::from_ref(&hook2), Some(220), true);
+    assert!(
+        completion.accept_native_user_input(&hook2).await,
+        "dropped registration after transcript acceptance must still absorb a late UserPromptSubmit hook"
+    );
+    // A second unrelated duplicate hook must NOT be swallowed once absorbed.
+    assert!(!completion.accept_native_user_input(&hook2).await);
+}
+
 #[test]
 fn claude_replay_truncation_missing_and_invalid_evidence_cannot_clear_open_work() {
     let completion = ClaudeTurnCompletion::new(Some("native".into()), None);
@@ -5375,9 +5769,11 @@ async fn outer_activation_fixture() -> (
     let identity_gate = daemon.identity().write_lock();
     let store = Arc::new(daemon.compatibility_store());
     let executor = Arc::new(PtyTransport::default());
+    let mut config = nexus_common::Config::default();
+    config.revive_on_startup = false;
     let state = crate::daemon::AppState::wire_with_turn_exec(
         store.clone(),
-        &nexus_common::Config::default(),
+        &config,
         executor.clone(),
     );
     // Capture before the current-thread executor can poll boot. Its cloned AppState owns two
@@ -6875,7 +7271,11 @@ async fn real_raw_and_mux_claude_wrappers_require_fresh_native_receipt_and_match
             })
             .await
             .unwrap();
+        if let Some(parent) = paths.hook_log_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
         let mut hooks = std::fs::OpenOptions::new()
+            .create(true)
             .append(true)
             .open(&paths.hook_log_path)
             .unwrap();
@@ -8650,15 +9050,26 @@ impl RootModelFixture {
         } else {
             registry.register(&hid("other"), factory);
         }
+        let mut config = nexus_common::Config::default();
+        config.revive_on_startup = false;
         let state = crate::daemon::AppState::wire_with_registry(
             store,
-            &nexus_common::Config::default(),
+            &config,
             registry,
         );
         state.wait_for_runtime_identity_ready().await.unwrap();
         let mut req = shared_activation_request("root-model");
         req.cwd = Some(dir.path().to_string_lossy().into_owned());
         let session = state.identity.register(req).await.unwrap().session_id;
+        state
+            .store
+            .conn
+            .execute(
+                "UPDATE sessions SET harness_session_id = NULL WHERE session_id = ?1",
+                libsql::params![session.0.clone()],
+            )
+            .await
+            .unwrap();
         state.presence.materialize_offline(&session).await.unwrap();
         Self {
             state,
@@ -9118,16 +9529,16 @@ async fn root_model_cancel_after_agent_return_before_liveness_closes_outer_owner
     let held = f.state.store.lock_presence_transition().await;
     f.native.release.add_permits(1);
     // Exact +1 mutex-Arc witness during ONLY the target poll. This path's first new presence
-    // acquisition is mark_rebound_agent_live, after Agent returned/disarmed its inner guard.
+    // acquisition is establish_owned_acp_identity (before publishing the live agent binding).
     witness_combined_presence_wait(&held, pending.as_mut()).await;
-    assert_eq!(f.state.agent.is_harness_alive(&f.session), Some(true));
+    assert_eq!(f.state.agent.is_harness_alive(&f.session), Some(false));
     assert!(carrier.sink().accepts_profile(carrier.profile().identity()));
     drop(pending);
     assert!(!carrier.sink().observe(RootModelAdapter::update()));
     assert_eq!(
         f.state.agent.is_harness_alive(&f.session),
-        Some(true),
-        "native binding is not rolled back"
+        Some(false),
+        "native binding is not published before identity commit"
     );
     drop(held);
     f.drain().await;
@@ -10035,15 +10446,15 @@ async fn t65_b1c_background_task_revalidates_active_turn_and_binding_at_final_wr
     );
 
     // 2. Final raw-write-lane barrier: Stop arrives after quiet wait while waiting on raw_write_lane.
-    completion.observe_hooks(
-        &[native_hook("UserPromptSubmit", "turn-lane", 3)],
-        Some(3),
-        true,
-    );
+    let mut submit_lane = native_hook("UserPromptSubmit", "turn-lane", 3);
+    submit_lane.prompt_id = Some("B".into());
+    completion.observe_hooks(&[submit_lane], Some(3), true);
     assert!(completion.has_open_turn());
     {
         let _held = completion.raw_write_lane().lock().unwrap();
-        completion.observe_hooks(&[native_hook("Stop", "turn-lane", 4)], Some(4), true);
+        let mut stop_lane = native_hook("Stop", "turn-lane", 4);
+        stop_lane.prompt_id = Some("B".into());
+        completion.observe_hooks(&[stop_lane], Some(4), true);
     }
     assert_eq!(
         fenced_background_task_key(&terminal, completion.as_ref())
@@ -10054,11 +10465,9 @@ async fn t65_b1c_background_task_revalidates_active_turn_and_binding_at_final_wr
     assert!(writes.lock().unwrap().is_empty());
 
     // 3. Active & current positive control: writes exact single Ctrl+B (0x02) and returns Ok(true).
-    completion.observe_hooks(
-        &[native_hook("UserPromptSubmit", "turn-active", 5)],
-        Some(5),
-        true,
-    );
+    let mut submit_active = native_hook("UserPromptSubmit", "turn-active", 5);
+    submit_active.prompt_id = Some("C".into());
+    completion.observe_hooks(&[submit_active], Some(5), true);
     assert!(completion.has_open_turn());
     let sent = tokio::time::timeout(Duration::from_secs(2), harness.background_active_task())
         .await
@@ -10331,7 +10740,7 @@ async fn delayed_empty_repaint_preserves_original(
                     // withhold repaint so the mirror still shows the original.
                     self.inner.buffer.lock().unwrap().clear();
                 }
-                if bytes == [0x7f] && self.clear_rounds.fetch_add(1, Ordering::SeqCst) + 1 == 6 {
+                if bytes == [0x7f] && self.clear_rounds.fetch_add(1, Ordering::SeqCst) + 1 == 12 {
                     self.final_clear.notify_one();
                 }
                 Ok(())
@@ -10388,7 +10797,7 @@ async fn delayed_empty_repaint_preserves_original(
     };
     let delayed_repaint = async {
         writer.final_clear.notified().await;
-        assert_eq!(writer.clear_rounds.load(Ordering::SeqCst), 6);
+        assert_eq!(writer.clear_rounds.load(Ordering::SeqCst), 12);
         assert!(
             inner.current_buffer().is_empty(),
             "native clear must have taken effect"
@@ -10461,9 +10870,9 @@ async fn unattempted_clear_keeps_original_without_a_saved_ghost(
             &self.raw_write_lane
         }
         fn is_current(&self) -> bool {
-            // The observation in writable_composer succeeds. The final
-            // ownership check under the raw-write and key fences fails.
-            self.owner_checks.fetch_add(1, Ordering::SeqCst) == 0
+            // The observations in writable_composer and ensure_main_conversation_view
+            // succeed; the final ownership check under the raw-write and key fences fails.
+            self.owner_checks.fetch_add(1, Ordering::SeqCst) < 2
         }
         fn has_open_turn(&self) -> bool {
             false
@@ -10534,7 +10943,7 @@ async fn unattempted_clear_keeps_original_without_a_saved_ghost(
         error.contains("could not clear the composer draft"),
         "must reach clear ownership fence: {error}"
     );
-    assert_eq!(owner.owner_checks.load(Ordering::SeqCst), 2);
+    assert_eq!(owner.owner_checks.load(Ordering::SeqCst), 4);
     assert_eq!(writer.current_buffer(), original);
     assert!(terminal.non_dim_contents().contains(original));
     assert!(

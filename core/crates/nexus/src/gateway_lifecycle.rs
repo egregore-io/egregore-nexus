@@ -165,6 +165,47 @@ pub struct GatewayRetentionDiagnostics {
     pub last_prune_error: Option<String>,
 }
 
+/// Daemon-to-Gateway projection health from `/api/v1/health`. A stalled projection means new
+/// agents, threads and messages are not reaching the Gateway store (T-1004).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayProjectionHealth {
+    pub status: String,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub since: Option<i64>,
+    #[serde(default)]
+    pub through_seq: Option<i64>,
+    #[serde(default)]
+    pub daemon_epoch: Option<String>,
+}
+
+impl GatewayProjectionHealth {
+    pub fn is_stalled(&self) -> bool {
+        self.last_error.as_deref() == Some("projection_stalled")
+    }
+}
+
+/// One plain status line. A stall names its consequence so an operator can act on it.
+pub fn format_projection_line(projection: &GatewayProjectionHealth) -> String {
+    let through = projection
+        .through_seq
+        .map_or_else(|| "n/a".to_string(), |seq| seq.to_string());
+    if projection.is_stalled() {
+        return format!(
+            "projection: STALLED at seq {through}: daemon updates (agents, threads, messages) are not reaching the Gateway"
+        );
+    }
+    if projection.status == "degraded" {
+        return format!(
+            "projection: degraded ({}) at seq {through}",
+            projection.last_error.as_deref().unwrap_or("unknown")
+        );
+    }
+    format!("projection: ok at seq {through}")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayStatusReport {
@@ -176,6 +217,8 @@ pub struct GatewayStatusReport {
     pub storage: Option<GatewayStorageDiagnostics>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retention: Option<GatewayRetentionDiagnostics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projection: Option<GatewayProjectionHealth>,
 }
 
 impl GatewayStatusReport {
@@ -491,6 +534,10 @@ fn report_with_probe(
     runtime: GatewayRuntimeStatus,
     probe: Option<GatewayHealthProbe>,
 ) -> GatewayStatusReport {
+    let projection = match &runtime {
+        GatewayRuntimeStatus::Live { .. } => probe.as_ref().and_then(|p| p.projection.clone()),
+        _ => None,
+    };
     let (storage, retention) = match &runtime {
         GatewayRuntimeStatus::Live { .. } => merge_gateway_storage(&backend.paths.home, probe),
         _ => read_offline_gateway_storage(&backend.paths.home),
@@ -502,6 +549,7 @@ fn report_with_probe(
         log_path: backend.paths.log.clone(),
         storage,
         retention,
+        projection,
     }
 }
 
@@ -599,6 +647,7 @@ fn run_gateway_store_migration(
 struct GatewayHealthProbe {
     storage: Option<GatewayStorageDiagnostics>,
     retention: Option<GatewayRetentionDiagnostics>,
+    projection: Option<GatewayProjectionHealth>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -608,6 +657,8 @@ struct GatewayHealthPayload {
     storage: Option<GatewayStorageDiagnostics>,
     #[serde(default)]
     retention: Option<GatewayRetentionDiagnostics>,
+    #[serde(default)]
+    projection: Option<GatewayProjectionHealth>,
 }
 
 pub(crate) fn read_offline_gateway_storage(
@@ -637,6 +688,13 @@ pub(crate) fn probe_gateway_health_storage(
     merge_gateway_storage(home, probe_health(base_url))
 }
 
+/// Projection health of a live Gateway, if its health endpoint reports one. Test-only: `nexus
+/// gateway status` reads it from the same probe through `GatewayStatusReport::projection`.
+#[cfg(test)]
+pub(crate) fn probe_gateway_health_projection(base_url: &str) -> Option<GatewayProjectionHealth> {
+    probe_health(base_url).and_then(|probe| probe.projection)
+}
+
 fn merge_gateway_storage(
     home: &Path,
     probe: Option<GatewayHealthProbe>,
@@ -649,6 +707,7 @@ fn merge_gateway_storage(
         Some(GatewayHealthProbe {
             storage: Some(mut storage),
             retention,
+            ..
         }) => {
             if storage.wal_bytes.is_none() {
                 storage.wal_bytes = wal_bytes;
@@ -658,6 +717,7 @@ fn merge_gateway_storage(
         Some(GatewayHealthProbe {
             storage: None,
             retention,
+            ..
         }) => {
             let storage = db_file_bytes.map(|db_bytes| GatewayStorageDiagnostics {
                 db_bytes,
@@ -791,6 +851,7 @@ fn probe_health_with_timeout(
             return Some(GatewayHealthProbe {
                 storage: None,
                 retention: None,
+                projection: None,
             });
         }
         return None;
@@ -818,6 +879,7 @@ fn probe_health_with_timeout(
     let payload = serde_json::from_slice::<GatewayHealthPayload>(body).ok();
     Some(GatewayHealthProbe {
         storage: payload.as_ref().and_then(|p| p.storage.clone()),
+        projection: payload.as_ref().and_then(|p| p.projection.clone()),
         retention: payload.and_then(|p| p.retention),
     })
 }

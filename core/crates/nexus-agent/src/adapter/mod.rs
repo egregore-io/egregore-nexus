@@ -400,6 +400,11 @@ pub enum AdapterInjectError {
     OperatorAction(AdapterOperatorAction),
     #[error("harness turn completion timed out ({origin})")]
     CompletionTimeout { origin: String },
+    #[error("prompt admission deferred before write: {reason}")]
+    Deferred {
+        reason: String,
+        retry_after_ms: Option<u64>,
+    },
     #[error(transparent)]
     Contract(#[from] NexusError),
 }
@@ -445,6 +450,14 @@ impl AdapterInjectError {
             AdapterInjectError::CompletionTimeout { origin } => InjectError::CompletionTimeout {
                 session: session.clone(),
                 source: origin,
+            },
+            AdapterInjectError::Deferred {
+                reason,
+                retry_after_ms,
+            } => InjectError::Deferred {
+                session: session.clone(),
+                reason,
+                retry_after_ms,
             },
             AdapterInjectError::Contract(error) => InjectError::Contract(error.to_contract_error()),
         }
@@ -534,6 +547,31 @@ pub use nexus_acp_stream::StreamEvent;
 /// chunks. [`Adapter::open_session`] stands up (or, via [`Adapter::resume`], re-attaches) the ACP
 /// session for a harness; a failure here surfaces as `agent.status=errored` and the session is
 /// retained for retry (spec §11), never silently dropped.
+/// Outcome of a native mid-turn `_session/steering` request on an ACP adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeSteerOutcome {
+    /// The adapter confirmed the prompt was injected into the currently running turn.
+    Injected,
+    /// The adapter confirmed no turn was running and left the prompt untouched (safe to start a
+    /// normal `session/prompt` turn on the idle boundary without duplicating).
+    PromptRequired,
+    /// The adapter started a new turn directly (defensive: already admitted, never retry).
+    StartedNewTurn,
+}
+
+/// Typed failure classification for a native mid-turn `_session/steering` request.
+#[derive(Debug, Clone)]
+pub enum NativeSteerError {
+    /// The adapter returned JSON-RPC `-32601` (Method not found) — proved zero side effect.
+    Unsupported,
+    /// The request failed before any wire write or with an explicit pre-admission rejection
+    /// (`-32602` invalid params / `-32002` session not found).
+    RejectedBeforeWrite(ContractError),
+    /// The request may have reached the adapter and no definitive outcome was returned
+    /// (transport drop, timeout, internal error, or malformed response). Fail closed; never retry.
+    Uncertain(String),
+}
+
 #[async_trait]
 pub trait Adapter: Send + Sync {
     async fn native_bootstrap_state(&self) -> engine::NativeBootstrapState {
@@ -623,6 +661,15 @@ pub trait Adapter: Send + Sync {
         SteerCapability::None
     }
 
+    /// Forward an accepted mid-turn `UserInput` event into the active turn's live relay channel
+    /// (resetting the adapter's streaming block-id tracker atomically) so any coalesced pre-steer
+    /// assistant text flushes BEFORE the user message and post-steer chunks rotate to a fresh
+    /// `itemId`. Returns `true` when relayed into the live turn channel, `false` when no live
+    /// relay is active (caller falls back to direct sink emission).
+    fn relay_mid_turn_user_input(&self, _event: StreamEvent) -> bool {
+        false
+    }
+
     /// Native turn evidence only; legacy adapters do not manufacture an idle stamp.
     fn observe_turn(&self) -> nexus_contracts::TurnObservation {
         nexus_contracts::TurnObservation {
@@ -636,6 +683,22 @@ pub trait Adapter: Send + Sync {
         Err(NexusError::Adapter(
             "this adapter does not support active-turn redirect".into(),
         ))
+    }
+
+    /// Inject a follow-up prompt into the currently running turn without cancelling it
+    /// (ACP `_session/steering` extension with `idleBehavior: "promptRequired"`).
+    /// Default fails closed as [`NativeSteerError::Unsupported`].
+    async fn steer_active_turn(
+        &self,
+        _prompt: String,
+    ) -> Result<NativeSteerOutcome, NativeSteerError> {
+        Err(NativeSteerError::Unsupported)
+    }
+
+    /// Explicit operator Stop. ACP implementations retain native turn admission until the
+    /// matching terminal response; adapters without a distinct seam keep native interrupt behavior.
+    async fn stop_active_turn(&self) -> Result<(), NexusError> {
+        self.interrupt_active_turn().await
     }
 
     /// Trigger transport-native context compaction for the current session. Adapters must
@@ -676,6 +739,12 @@ pub trait Adapter: Send + Sync {
         true
     }
 
+    /// Native owner observation independent of adapter readiness. Unknown physical ownership
+    /// must remain unknown to conditional recovery; legacy adapters retain their explicit bool.
+    fn native_owner_alive(&self) -> Option<bool> {
+        Some(self.is_alive())
+    }
+
     /// Install the REALTIME relay channel for the turn about to be injected: each renderable
     /// `session/update` is forwarded as it arrives, so the caller emits bounded `agent.update`
     /// deltas (true streaming). An oversized provider text update may normalize into multiple
@@ -713,6 +782,21 @@ pub trait Adapter: Send + Sync {
     /// public ACP turns that do not pass through `ActiveTurnTracker`). Default `false`.
     fn is_turn_busy(&self) -> bool {
         false
+    }
+
+    /// Non-blocking exclusive turn lock for destructive lifecycle transitions (e.g. mode switch).
+    /// Returns `None` if a turn currently holds serialization or if the adapter does not expose a
+    /// turn exclusion lock (fail closed).
+    fn try_lock_turn_for_teardown(&self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        None
+    }
+
+    /// Positive idle check for destructive mode-switch teardown (called while the caller already
+    /// holds `try_lock_turn_for_teardown()`). Defaults to strict `TurnState::VerifiedIdle` so
+    /// test doubles and unproven adapters fail closed; real `AcpEngine`-backed adapters also
+    /// return `true` when freshly opened/resumed with zero active or unresolved prompt requests.
+    fn is_idle_for_teardown(&self) -> bool {
+        self.observe_turn().state == nexus_contracts::TurnState::VerifiedIdle
     }
 
     /// Wait until any in-flight native turn lock has been released. Default no-op.

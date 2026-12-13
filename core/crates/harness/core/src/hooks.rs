@@ -584,6 +584,16 @@ pub trait HookDecisionPort: Send + Sync {
     fn retire_offer(&self, _request_id: &str) -> bool {
         false
     }
+
+    /// Forward an ACP v1 `elicitation/create` request through the same brokered decision port.
+    async fn request_elicitation(
+        &self,
+        _request: ElicitationRequestRecord,
+    ) -> Result<ElicitationDecisionOutcome, HookPortError> {
+        Err(HookPortError::DecisionUnavailable(
+            "elicitation decision port unsupported".into(),
+        ))
+    }
 }
 
 /// Harness-agnostic representation of a live approval prompt detected on a headed terminal screen.
@@ -781,21 +791,6 @@ pub enum ScreenWriteStep {
     },
 }
 
-/// One live subagent row parsed from a headed terminal screen.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiveScreenSubagentRow {
-    pub who: String,
-    pub model: Option<String>,
-}
-
-/// Snapshot of live screen-visible subagent chrome for a headed runtime.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiveScreenSubagentSnapshot {
-    pub kind: nexus_contracts::RuntimeSubagentKind,
-    pub active_count: Option<usize>,
-    pub rows: Vec<LiveScreenSubagentRow>,
-}
-
 /// Per-harness headed terminal approval prompt detector and answer-back keystroke translator.
 ///
 /// Concrete harness crates implement this trait so the daemon broker (`hook_decisions`) stays
@@ -856,11 +851,6 @@ pub trait ScreenApprovalDetector: Send + Sync {
         _outcome: &ElicitationDecisionOutcome,
     ) -> Result<Vec<ScreenWriteStep>, String> {
         Err("screen elicitation answer-back unsupported for harness".to_string())
-    }
-
-    /// Inspect visible terminal text for live subagent footer/row chrome, when supported.
-    fn detect_live_subagents(&self, _screen: &str) -> Option<LiveScreenSubagentSnapshot> {
-        None
     }
 }
 

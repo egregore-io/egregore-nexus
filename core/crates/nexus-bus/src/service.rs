@@ -36,6 +36,7 @@ use nexus_contracts::threads::{
 use nexus_contracts::topics::{
     SubscribeRequest, SubscribeResponse, TopicListResponse, TopicSummary, UnsubscribeRequest,
 };
+use nexus_store::repos::threads::ThreadRow;
 use nexus_store::repos::{DeveloperEvents, Messages, Threads, Topics};
 use nexus_store::Store;
 use sha2::{Digest, Sha256};
@@ -621,6 +622,7 @@ impl Bus {
                 let (id, delivered) = self
                     .broadcast_idempotent(
                         caller,
+                        &[],
                         dm::spec(&recipients),
                         req.summary.clone(),
                         req.body.clone(),
@@ -640,7 +642,10 @@ impl Bus {
                     WsEvent::MessageCreated { message_id: id },
                 )
             }
-            Resolved::LocalOperatorDm(operator_name) => {
+            Resolved::LocalOperatorDm {
+                name: operator_name,
+                agent_id: operator_agent_id,
+            } => {
                 if use_legacy_duplicate_window {
                     if let Some(ack) = self
                         .ack_for_legacy_duplicate(
@@ -662,7 +667,7 @@ impl Bus {
                             sender_session: caller.session.clone(),
                             sender_agent_id: caller.agent_id.clone(),
                             target: ExplicitSendTarget::LocalDm {
-                                recipient_agent_id: None,
+                                recipient_agent_id: operator_agent_id.clone(),
                                 recipient_name: operator_name.clone(),
                             },
                             created_at_ms: created_at,
@@ -673,7 +678,8 @@ impl Bus {
                 let (id, delivered) = self
                     .broadcast_idempotent(
                         caller,
-                        dm::local_operator_spec(operator_name, &recipients),
+                        &[],
+                        dm::local_operator_spec(operator_name, operator_agent_id, &recipients),
                         req.summary.clone(),
                         req.body.clone(),
                         req.metadata.clone(),
@@ -726,6 +732,7 @@ impl Bus {
                 let (id, delivered) = self
                     .broadcast_idempotent(
                         caller,
+                        &[],
                         thread::spec_checked(
                             &thread_id,
                             thread_name,
@@ -769,7 +776,8 @@ impl Bus {
                 let (id, delivered) = self
                     .broadcast_idempotent(
                         caller,
-                        topic::spec(&topic_id, &subscribers),
+                        &subscribers.pull,
+                        topic::spec(&topic_id, &subscribers.native),
                         req.summary.clone(),
                         req.body.clone(),
                         req.metadata.clone(),
@@ -803,6 +811,7 @@ impl Bus {
                 let (id, delivered) = self
                     .broadcast_idempotent(
                         caller,
+                        &[],
                         dm::group_spec(group, &members),
                         req.summary.clone(),
                         req.body.clone(),
@@ -824,16 +833,8 @@ impl Bus {
             }
         };
 
-        // The broadcast transaction has committed at this point. In buffered mode enqueue the
-        // canonical facts before returning the local acceptance receipt, so a Gateway disconnect
-        // cannot create a same-boot hole. Idempotent replays return above and do not create a
-        // second effect.
-        for effect in Messages::new(&self.store)
-            .gateway_projection_effects(&message_id)
-            .await?
-        {
-            self.events.project(effect).await;
-        }
+        // The broadcast transaction has committed and projected canonical acceptance
+        // before waking recipients. Only emit the live WsEvent after broadcast returns.
         self.events.emit(event).await;
         Ok(Ack { message_id, fanout })
     }
@@ -859,6 +860,7 @@ impl Bus {
     async fn broadcast_idempotent(
         &self,
         caller: &Caller,
+        pull_consumers: &[String],
         spec: WriteSpec<'_>,
         summary: Option<String>,
         body: String,
@@ -875,13 +877,25 @@ impl Bus {
             Some(kind) => kind,
             None => self.sender_kind(caller).await?,
         };
+        let from_agent_id = match caller.agent_id.clone() {
+            Some(id) => Some(id),
+            None if sender_kind != Kind::Notification && is_human_owner_caller(caller) => self
+                .router
+                .identity()
+                .ensure_owner_identity(&caller.project, &caller.name)
+                .await
+                .map_err(NexusError::from)?,
+            None => None,
+        };
         let explicit_send_commit = (sender_kind != Kind::Notification)
             .then_some(explicit_send_commit)
             .flatten();
         let result = broadcast_messages(
             &self.store,
             &self.realtime,
+            Some(&self.events),
             caller,
+            pull_consumers,
             spec,
             summary,
             body,
@@ -892,6 +906,7 @@ impl Bus {
             created_at,
             idempotency_key,
             sender_kind,
+            from_agent_id,
             explicit_send_commit,
         )
         .await;
@@ -902,6 +917,12 @@ impl Bus {
                     .ack_for_idempotency_key(caller, key)
                     .await?
                     .ok_or(err)?;
+                for effect in Messages::new(&self.store)
+                    .gateway_projection_effects(&ack.message_id)
+                    .await?
+                {
+                    self.events.project(effect).await;
+                }
                 Ok((ack.message_id, ack.fanout.unwrap_or(0)))
             }
             (Err(err), _) => Err(err),
@@ -922,13 +943,15 @@ impl Bus {
                 "metadata._nexus is reserved for Nexus provenance".into(),
             ));
         }
+        let timing = crate::agent::timing(req.metadata.as_ref());
         let Some(hooks) = &self.message_hooks else {
             return Ok(EvaluatedSend {
                 request: req,
-                timing: DeliveryTiming::default(),
+                timing,
             });
         };
 
+        let bus_envelope = crate::agent::envelope(req.metadata.as_ref()).cloned();
         let evaluation_id = hook_evaluation_id(caller, req.idempotency_key.as_deref());
         let original_sender = HookSender {
             agent_id: caller.agent_id.clone(),
@@ -972,6 +995,10 @@ impl Bus {
             .map_err(|error| NexusError::Invalid(error.message))?;
 
         let mut metadata = result.message.metadata;
+        // Hooks may transform the rendered text, but not the opaque transport envelope.
+        if let Some(envelope) = bus_envelope {
+            metadata.insert("busEnvelope".into(), envelope);
+        }
         if !result.executed_by.is_empty() {
             metadata.insert(
                 "_nexus".into(),
@@ -992,11 +1019,14 @@ impl Bus {
                 idempotency_key: req.idempotency_key,
                 auto_reply: req.auto_reply,
             },
-            timing: result.timing.unwrap_or_default(),
+            timing: result.timing.unwrap_or(timing),
         })
     }
 
     async fn sender_kind(&self, caller: &Caller) -> Result<Kind, NexusError> {
+        if is_human_owner_caller(caller) {
+            return Ok(Kind::Human);
+        }
         if let Some(kind) = self
             .sender_kinds
             .lock()
@@ -1042,6 +1072,27 @@ impl Bus {
         caller: &Caller,
         key: &str,
     ) -> Result<Option<Ack>, NexusError> {
+        if self.store.has_split_authority() && key.starts_with("bus:") {
+            let mut rows = self
+                .store
+                .identity_conn()
+                .query(
+                    "SELECT result FROM bus_receipts WHERE owner=?1 AND k=?2 AND expires>?3",
+                    params![
+                        crate::agent::receipt_owner(caller),
+                        key,
+                        nexus_common::now()
+                    ],
+                )
+                .await
+                .map_err(store_row_err)?;
+            if let Some(row) = rows.next().await.map_err(store_row_err)? {
+                return Ok(Some(Ack {
+                    message_id: MessageId(row.get(0).map_err(store_row_err)?),
+                    fanout: Some(1),
+                }));
+            }
+        }
         let mut rows = self
             .store
             .conn
@@ -1292,37 +1343,9 @@ impl Bus {
             .find_any_by_name(name)
             .await?
             .ok_or_else(|| NexusError::NotFound(format!("thread:{name}")))?;
-        let members = threads.members(&row.thread_id).await?;
-        let declared = serde_json::json!({
-            "threadId": row.thread_id.0,
-            "name": row.name,
-            "project": row.project,
-            "topic": row.topic,
-            "description": row.description,
-            "createdBy": row.created_by,
-            "createdAt": row.created_at,
-            "archivedAt": row.archived_at,
-        });
-        self.events
-            .project(projection_effect(
-                "thread",
-                nexus_contracts::GatewayProjectionKind::ThreadDeclared,
-                declared,
-            ))
-            .await;
-        let membership = serde_json::json!({
-            "threadId": row.thread_id.0,
-            "name": name,
-            "members": members,
-            "project": row.project,
-        });
-        self.events
-            .project(projection_effect(
-                "thread-membership",
-                nexus_contracts::GatewayProjectionKind::ThreadMembershipChanged,
-                membership,
-            ))
-            .await;
+        for effect in thread_projection_effects(&self.store, &row).await? {
+            self.events.project(effect).await;
+        }
         Ok(())
     }
 
@@ -1407,6 +1430,43 @@ impl Bus {
     }
 }
 
+/// The canonical `thread.declared` and `thread.membership.changed` effects for one thread, in
+/// that order. Live thread changes and the daemon's post-gap state republish (T-1004) share them.
+pub async fn thread_projection_effects(
+    store: &Store,
+    row: &ThreadRow,
+) -> Result<Vec<nexus_contracts::GatewayProjectionEffect>, NexusError> {
+    let members = Threads::new(store).members(&row.thread_id).await?;
+    let declared = serde_json::json!({
+        "threadId": row.thread_id.0,
+        "name": row.name,
+        "project": row.project,
+        "topic": row.topic,
+        "description": row.description,
+        "createdBy": row.created_by,
+        "createdAt": row.created_at,
+        "archivedAt": row.archived_at,
+    });
+    let membership = serde_json::json!({
+        "threadId": row.thread_id.0,
+        "name": row.name,
+        "members": members,
+        "project": row.project,
+    });
+    Ok(vec![
+        projection_effect(
+            "thread",
+            nexus_contracts::GatewayProjectionKind::ThreadDeclared,
+            declared,
+        ),
+        projection_effect(
+            "thread-membership",
+            nexus_contracts::GatewayProjectionKind::ThreadMembershipChanged,
+            membership,
+        ),
+    ])
+}
+
 fn projection_effect(
     prefix: &str,
     kind: nexus_contracts::GatewayProjectionKind,
@@ -1470,10 +1530,23 @@ fn notify_hook_target(target: &NotifyTarget, resolved: &Resolved) -> SendTarget 
     }
 }
 
+fn is_human_owner_caller(caller: &Caller) -> bool {
+    caller.agent_id.is_none()
+        && (caller.session.0 == "local-operator"
+            || (caller.tier == nexus_contracts::enums::Tier::Admin
+                && caller.access.as_deref() == Some("owner")
+                && caller.session.0.starts_with("dvs_")
+                && caller.session.0.len() > 4
+                && caller
+                    .principal_id
+                    .as_deref()
+                    .is_some_and(|p| p.starts_with("owner:") && p.len() > 6)))
+}
+
 fn resolved_agent_id(resolved: &Resolved) -> Option<nexus_contracts::AgentId> {
     match resolved {
         Resolved::Dm(recipient) => recipient.agent_id.clone(),
-        Resolved::LocalOperatorDm(_)
+        Resolved::LocalOperatorDm { .. }
         | Resolved::Thread(_, _)
         | Resolved::Topic(_, _)
         | Resolved::Group(_, _) => None,
@@ -1611,7 +1684,7 @@ impl BusPort for Bus {
                 .await
                 .map(|resolved| match resolved {
                     Resolved::Dm(recipient) => recipient.agent_id,
-                    Resolved::LocalOperatorDm(_)
+                    Resolved::LocalOperatorDm { .. }
                     | Resolved::Thread(_, _)
                     | Resolved::Topic(_, _)
                     | Resolved::Group(_, _) => None,
@@ -1726,9 +1799,7 @@ impl BusPort for Bus {
     /// memberships stay intact, only the display name changes.
     async fn rename_thread(&self, caller: &Caller, req: RenameThreadRequest) -> PortResult<()> {
         let result: Result<(), NexusError> = async {
-            if caller.tier != nexus_contracts::Tier::Admin {
-                return Err(NexusError::Unauthorized);
-            }
+            nexus_identity::permissions::authorize(caller, "thread.write")?;
 
             if req.name == req.new_name {
                 return Ok(());
@@ -1926,7 +1997,7 @@ impl BusPort for Bus {
             let topics = Topics::new(&self.store);
             let mut out = Vec::new();
             for t in topics.list(&caller.project).await? {
-                let subscribers = topics.subscribers(&t).await?.len() as u32;
+                let subscribers = topics.subscriber_count(&t).await?;
                 out.push(TopicSummary {
                     topic: t,
                     subscribers,

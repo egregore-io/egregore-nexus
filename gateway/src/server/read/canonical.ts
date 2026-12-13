@@ -1,4 +1,5 @@
 import type { Client, Row } from "@libsql/client";
+import type { GatewayNowStore } from "../now/nowStore.mjs";
 import { readStoredModelReport } from "../projection/modelReport";
 import { readStoredSupervisionReport } from "../projection/supervisionReport";
 import { GatewayError } from "../api/http";
@@ -15,6 +16,7 @@ import {
   type MessagePageOptions,
 } from "../store/repos/messages";
 import {
+  ApprovalMode,
   AutoReplyMode,
   Kind,
   Scope,
@@ -47,7 +49,10 @@ export interface CanonicalSearchRow {
 
 export interface CanonicalHistoryRow {
   messageId: string;
+  clientMessageId?: string;
   from: string;
+  fromAgentId?: string;
+  fromSelf?: boolean;
   fromKind?: string;
   when: number;
   summary?: string;
@@ -91,6 +96,92 @@ function liveSubagentsFor(
   return Array.isArray(rows) && rows.length > 0 ? rows : undefined;
 }
 
+function buildMemberRowFromDb(
+  row: Row,
+  subagentsByRuntimeId: Record<string, RuntimeSubagentSummary[]> | undefined,
+): MemberRow {
+  const agentId = String(row.agent_id);
+  const metadata = parseObject(row.metadata_json);
+  const status = canonicalPresence(row.status);
+  const kind = optionalString(metadata.kind) ?? "agent";
+  const harness = optionalString(row.harness) ?? optionalString(metadata.defaultHarness);
+  const runtimeId = optionalString(row.runtime_id) ?? optionalString(row.session_id);
+  const subagents = liveSubagentsFor(subagentsByRuntimeId, runtimeId, status !== "offline");
+  return {
+    name: optionalString(row.name) ?? agentId,
+    sessionId: optionalString(row.session_id) ?? optionalString(row.runtime_id) ?? "",
+    agentId,
+    ...(isAgentMemberKind(kind) && harness ? { agent: harness } : {}),
+    kind,
+    tier: optionalString(row.tier),
+    presence: status,
+    currentWork: optionalString(metadata.currentWork),
+    ...(subagents ? { subagents } : {}),
+  };
+}
+
+/** Project one single `/api/v1/members` row by agentId or sessionId for fine-grained fleet patching. */
+export async function canonicalMemberByTarget(
+  db: Client,
+  options: {
+    agentId?: string;
+    sessionId?: string;
+    includeOffline?: boolean;
+    subagentsByRuntimeId?: Record<string, RuntimeSubagentSummary[]>;
+    nowStore?: GatewayNowStore;
+  },
+): Promise<MemberRow | undefined> {
+  if (options.nowStore?.hydrated) {
+    return options.nowStore.getMemberByTarget(options);
+  }
+  const agentId = optionalString(options.agentId);
+  const sessionId = optionalString(options.sessionId);
+  if (!agentId && !sessionId) return undefined;
+  const where = agentId
+    ? "WHERE i.agent_id = ?"
+    : "WHERE r.session_id = ? OR r.runtime_id = ?";
+  const result = await db.execute({
+    sql: `SELECT i.agent_id, i.name, i.tier, i.metadata_json,
+                 r.runtime_id, r.session_id, r.harness, r.status, r.updated_at
+          FROM identities i
+          LEFT JOIN runtime_descriptors r ON r.agent_id = i.agent_id
+          ${where}
+          ORDER BY CASE WHEN lower(COALESCE(r.status, 'stopped')) = 'stopped' THEN 1 ELSE 0 END ASC,
+            r.updated_at DESC
+          LIMIT 1`,
+    args: agentId ? [agentId] : [sessionId!, sessionId!],
+  });
+  const row = result.rows[0];
+  if (row) {
+    const rowAgentId = String(row.agent_id);
+    const rowMeta = parseObject(row.metadata_json);
+    if (!isHumanIdentityRecord(rowAgentId, rowMeta)) {
+      const member = buildMemberRowFromDb(row, options.subagentsByRuntimeId);
+      if (options.includeOffline !== true && member.presence === "offline") return undefined;
+      return member;
+    }
+  }
+  const remoteAgents = await listProjectedRemoteAgents(db).catch(() => []);
+  const remote = remoteAgents.find((r) =>
+    (agentId ? r.agentId === agentId : (r.sessionId === sessionId || r.runtimeId === sessionId)),
+  );
+  if (!remote) return undefined;
+  if (options.includeOffline !== true && remote.presence === "offline") return undefined;
+  return {
+    name: remote.qualifiedName,
+    sessionId: remote.sessionId ?? remote.runtimeId ?? "",
+    agentId: remote.agentId,
+    agent: remote.harness,
+    kind: "trusted.agent",
+    tier: remote.tier ?? "agent",
+    presence: remote.presence,
+    currentWork: remote.currentWork,
+    remote: true,
+    node: remote.node,
+    remoteName: remote.remoteName,
+  };
+}
+
 /** Project the roster from Gateway-owned identity and latest-runtime state. */
 export async function canonicalMembers(
   db: Client,
@@ -98,8 +189,12 @@ export async function canonicalMembers(
     includeOffline?: boolean;
     project?: string;
     subagentsByRuntimeId?: Record<string, RuntimeSubagentSummary[]>;
+    nowStore?: GatewayNowStore;
   } = {},
 ): Promise<MemberRow[]> {
+  if (options.nowStore?.hydrated) {
+    return options.nowStore.getMembers(options);
+  }
   const result = await db.execute(`
     SELECT i.agent_id, i.name, i.tier, i.metadata_json,
            r.runtime_id, r.session_id, r.harness, r.status, r.updated_at
@@ -114,24 +209,11 @@ export async function canonicalMembers(
     const agentId = String(row.agent_id);
     if (members.has(agentId)) continue;
     const metadata = parseObject(row.metadata_json);
+    if (isHumanIdentityRecord(agentId, metadata)) continue;
     if (options.project && identityProject(metadata) !== options.project) continue;
-    const status = canonicalPresence(row.status);
-    if (options.includeOffline !== true && status === "offline") continue;
-    const kind = optionalString(metadata.kind) ?? "agent";
-    const harness = optionalString(row.harness) ?? optionalString(metadata.defaultHarness);
-    const runtimeId = optionalString(row.runtime_id) ?? optionalString(row.session_id);
-    const subagents = liveSubagentsFor(options.subagentsByRuntimeId, runtimeId, status !== "offline");
-    members.set(agentId, {
-      name: optionalString(row.name) ?? agentId,
-      sessionId: optionalString(row.session_id) ?? optionalString(row.runtime_id) ?? "",
-      agentId,
-      ...(isAgentMemberKind(kind) && harness ? { agent: harness } : {}),
-      kind,
-      tier: optionalString(row.tier),
-      presence: status,
-      currentWork: optionalString(metadata.currentWork),
-      ...(subagents ? { subagents } : {}),
-    });
+    const member = buildMemberRowFromDb(row, options.subagentsByRuntimeId);
+    if (options.includeOffline !== true && member.presence === "offline") continue;
+    members.set(agentId, member);
   }
   if (!options.project) {
     const remoteAgents = await listProjectedRemoteAgents(db);
@@ -157,6 +239,23 @@ export async function canonicalMembers(
   return [...members.values()];
 }
 
+function isHumanIdentityRecord(agentId: string, _metadata: Record<string, unknown>): boolean {
+  return agentId.startsWith("h_");
+}
+
+/** Look up the node's durable human owner identity (`h_*`, `role = 'owner'`) from projected identities. */
+export async function canonicalOwnerIdentity(db: Client): Promise<CanonicalIdentity | undefined> {
+  const result = await db.execute(`
+    SELECT agent_id, name, owner, tier, metadata_json
+    FROM identities
+    WHERE agent_id LIKE 'h_%' AND lower(COALESCE(role, '')) = 'owner'
+    ORDER BY updated_at DESC, agent_id ASC
+    LIMIT 1
+  `);
+  const row = result.rows[0];
+  return row ? canonicalIdentityFromRow(row) : undefined;
+}
+
 function isAgentMemberKind(kind: string): boolean {
   try {
     return parseEntityKind(kind).kind === Kind.Agent;
@@ -180,7 +279,16 @@ export async function usesLegacyModelPrompt(db: Client, agentId: string, session
 }
 
 /** Last daemon observation for the exact runtime certified by the configuration read. */
-export async function canonicalSessionModelReport(db: Client, binding: { agentId: string; runtimeId: string; sessionId: string }) {
+export async function canonicalSessionModelReport(
+  db: Client,
+  binding: { agentId: string; runtimeId: string; sessionId: string },
+  nowStore?: GatewayNowStore,
+) {
+  if (nowStore?.hydrated) {
+    const cached = nowStore.getSessionModelReport(binding);
+    if (!cached) throw new Error("model report binding mismatch");
+    return cached;
+  }
   const { rows } = await db.execute({
     sql: "SELECT model_report_revision, model_report_json FROM runtime_descriptors WHERE agent_id=? AND runtime_id=? AND session_id=?",
     args: [binding.agentId, binding.runtimeId, binding.sessionId],
@@ -201,8 +309,12 @@ export async function canonicalRuntimes(
     includeStopped?: boolean;
     project?: string;
     subagentsByRuntimeId?: Record<string, RuntimeSubagentSummary[]>;
+    nowStore?: GatewayNowStore;
   } = {},
 ): Promise<CanonicalRuntimeRow[]> {
+  if (options.nowStore?.hydrated) {
+    return options.nowStore.getRuntimes(options);
+  }
   const result = await db.execute(`
     SELECT r.*, i.name, i.metadata_json
     FROM runtime_descriptors r
@@ -218,6 +330,11 @@ export async function canonicalRuntimes(
     const active = String(row.status).toLowerCase() !== "stopped";
     if (options.includeStopped !== true && !active) return [];
     const updatedAt = Number(row.updated_at);
+    const rawStartedAt = optionalNumber(row.started_at);
+    const startedAt =
+      rawStartedAt !== undefined && Number.isFinite(rawStartedAt) && rawStartedAt > 0
+        ? rawStartedAt
+        : 0;
     const runtimeId = String(row.runtime_id);
     const subagents = liveSubagentsFor(options.subagentsByRuntimeId, runtimeId, active);
     return [{
@@ -232,7 +349,7 @@ export async function canonicalRuntimes(
       transport: canonicalRuntimeTransport(row.mode, row.backend),
       presence: canonicalPresence(row.status),
       active,
-      startedAt: updatedAt,
+      startedAt,
       stoppedAt: active ? undefined : updatedAt,
       lastHeartbeat: active ? updatedAt : undefined,
     }];
@@ -255,8 +372,12 @@ export async function canonicalAgentRuntimesFor(
     includeStopped?: boolean;
     project?: string;
     subagentsByRuntimeId?: Record<string, RuntimeSubagentSummary[]>;
+    nowStore?: GatewayNowStore;
   } = {},
 ): Promise<{ agentId: string; runtimes: CanonicalRuntimeRow[] } | undefined> {
+  if (options.nowStore?.hydrated) {
+    return options.nowStore.getAgentRuntimesFor(id, options);
+  }
   const identity = await canonicalIdentity(db, id);
   if (identity) {
     const runtimes = await canonicalRuntimes(db, {
@@ -285,17 +406,24 @@ export async function canonicalAgentShow(
     includeStopped?: boolean;
     project?: string;
     subagentsByRuntimeId?: Record<string, RuntimeSubagentSummary[]>;
+    nowStore?: GatewayNowStore;
   } = {},
 ): Promise<AgentShowRow | undefined> {
+  if (options.nowStore?.hydrated) {
+    return options.nowStore.getAgentShow(id, options) as AgentShowRow | undefined;
+  }
   const identity = await canonicalIdentity(db, id);
   if (identity) {
     const runtimeRows = await canonicalAgentRuntimesFor(db, id, options);
     const runtimes = runtimeRows?.runtimes ?? [];
     const activeRuntime = runtimes.find((runtime) => runtime.active);
     const effectiveTransport = activeRuntime?.transport ?? runtimes[0]?.transport;
-    const explicitAutoReply = parseAutoReplyMode(
-      identity.metadata.auto_reply ?? identity.metadata.autoReply,
-    );
+    // T-1234: per-agent settings live in the agent metadata bag. agent_metadata holds the latest
+    // revision (identity.upserted and identity.metadata.updated both write it); the identity row
+    // keeps the whole identity.upserted payload, with the bag under agentMetadata.
+    const settings = await canonicalAgentSettings(db, identity);
+    const explicitAutoReply = parseAutoReplyMode(settings.auto_reply ?? settings.autoReply);
+    const defaultMode = parseApprovalMode(settings.default_mode ?? settings.defaultMode);
     const autoReply =
       explicitAutoReply ?? (effectiveTransport === "acp" ? AutoReplyMode.Humans : AutoReplyMode.Off);
     return {
@@ -306,6 +434,7 @@ export async function canonicalAgentShow(
         tier: identity.tier,
         disabled: identity.metadata.disabledAt !== undefined && identity.metadata.disabledAt !== null,
         autoReply,
+        ...(defaultMode ? { defaultMode } : {}),
         activeRuntime,
       },
       runtimes,
@@ -677,7 +806,11 @@ export async function canonicalExactSessionBinding(
 export async function canonicalAgentSessionTarget(
   db: Client,
   lookup: string | CanonicalAgentSessionLookup,
+  nowStore?: GatewayNowStore,
 ): Promise<CanonicalAgentSessionTarget | undefined> {
+  if (nowStore?.hydrated) {
+    return nowStore.getAgentSessionTarget(lookup);
+  }
   const exactAgentId = typeof lookup === "string" ? undefined : optionalString(lookup.agentId);
   const exactSessionId = typeof lookup === "string" ? undefined : optionalString(lookup.sessionId);
   const strict = typeof lookup !== "string" && lookup.exact === true;
@@ -766,7 +899,11 @@ export async function canonicalAgentSessionTarget(
 export async function canonicalAgentAccessGrantsByAgentId(
   db: Client,
   agentId: string,
+  nowStore?: GatewayNowStore,
 ): Promise<AgentAccessGrantRow[]> {
+  if (nowStore?.hydrated) {
+    return nowStore.getAccessGrantsByAgentId(agentId);
+  }
   const identity = await canonicalIdentityByAgentId(db, agentId);
   const raw = identity?.metadata.accessGrants;
   if (!Array.isArray(raw)) return [];
@@ -833,7 +970,7 @@ export async function canonicalThreads(db: Client): Promise<Array<{
 export async function canonicalThreadHistory(
   db: Client,
   name: string,
-  options: MessagePageOptions,
+  options: MessagePageOptions & { callerAgentId?: string },
 ): Promise<CanonicalHistoryPage> {
   const thread = await db.execute({
     sql: "SELECT thread_id FROM threads WHERE name = ? LIMIT 1",
@@ -843,7 +980,10 @@ export async function canonicalThreadHistory(
   const target = threadId === undefined || threadId === null
     ? { threadName: name }
     : { threadId: String(threadId) };
-  return mapHistory(await pageCanonicalMessages(db, target, options));
+  return mapHistory(
+    await pageCanonicalMessages(db, target, options),
+    options.callerAgentId,
+  );
 }
 
 export async function canonicalDmChangeKeys(
@@ -871,23 +1011,53 @@ export async function canonicalDmHistory(
   db: Client,
   nameOrAgentId: string,
   callerName: string,
-  options: MessagePageOptions,
+  options: MessagePageOptions & { includeOperatorFailureNotices?: boolean; callerAgentId?: string },
 ): Promise<CanonicalHistoryPage> {
-  const identity = await canonicalIdentity(db, nameOrAgentId);
+  let identity = await canonicalIdentity(db, nameOrAgentId);
+  if (!identity && nameOrAgentId.trim().toLowerCase() === "operator") {
+    identity = await canonicalOwnerIdentity(db);
+  }
   if (identity) {
     return mapHistory(
-      await pageCanonicalMessages(db, { dmAgentId: identity.agentId, callerName }, options),
+      await pageCanonicalMessages(
+        db,
+        {
+          dmAgentId: identity.agentId,
+          callerName,
+          ...(options.callerAgentId ? { callerAgentId: options.callerAgentId } : {}),
+        },
+        options,
+      ),
+      options.callerAgentId,
     );
   }
   const remote = await findProjectedRemoteAgent(db, nameOrAgentId);
   const dmName = remote ? remote.qualifiedName : nameOrAgentId;
-  return mapHistory(await pageCanonicalMessages(db, { dmName, callerName }, options));
+  const operatorFailureTarget = options.includeOperatorFailureNotices
+    ? remote
+      ? { agentId: remote.agentId }
+      : { agentId: nameOrAgentId, qualifiedName: dmName }
+    : undefined;
+  return mapHistory(
+    await pageCanonicalMessages(
+      db,
+      {
+        dmName,
+        callerName,
+        ...(options.callerAgentId ? { callerAgentId: options.callerAgentId } : {}),
+        ...(operatorFailureTarget ? { operatorFailureTarget } : {}),
+      },
+      options,
+    ),
+    options.callerAgentId,
+  );
 }
 
 export async function canonicalHistory(
   db: Client,
   options: {
     caller?: string;
+    callerAgentId?: string;
     thread?: string;
     with?: string;
     topic?: string;
@@ -905,12 +1075,42 @@ export async function canonicalHistory(
     filters.push("kind = 'thread' AND (to_name = ? OR thread_id = ?)");
     args.push(options.thread, options.thread);
   } else if (options.with) {
-    if (!options.caller) return [];
-    filters.push("kind = 'dm' AND ((from_name = ? AND to_name = ?) OR (from_name = ? AND to_name = ?))");
-    args.push(options.caller, options.with, options.with, options.caller);
+    if (!options.caller && !options.callerAgentId) return [];
+    let targetId = (await canonicalIdentity(db, options.with))?.agentId;
+    if (!targetId && options.with.trim().toLowerCase() === "operator") {
+      targetId = (await canonicalOwnerIdentity(db))?.agentId;
+    }
+    if (options.callerAgentId && targetId) {
+      filters.push(
+        `kind = 'dm' AND (
+          (to_agent_id = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
+          OR (from_agent_id = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?)))
+        )`,
+      );
+      const callerName = options.caller ?? "";
+      args.push(targetId, options.callerAgentId, callerName, targetId, options.callerAgentId, callerName);
+    } else if (options.callerAgentId) {
+      filters.push(
+        `kind = 'dm' AND (
+          (to_name = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
+          OR (from_name = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?)))
+        )`,
+      );
+      const callerName = options.caller ?? "";
+      args.push(options.with, options.callerAgentId, callerName, options.with, options.callerAgentId, callerName);
+    } else {
+      filters.push("kind = 'dm' AND ((from_name = ? AND to_name = ?) OR (from_name = ? AND to_name = ?))");
+      args.push(options.caller!, options.with, options.with, options.caller!);
+    }
   } else if (options.topic) {
     filters.push("kind = 'topic' AND topic = ?");
     args.push(options.topic);
+  } else if (options.callerAgentId) {
+    const callerName = options.caller ?? "";
+    filters.push(
+      "(kind != 'dm' OR from_agent_id = ? OR to_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?) OR (to_agent_id IS NULL AND to_name = ?))",
+    );
+    args.push(options.callerAgentId, options.callerAgentId, callerName, callerName);
   } else if (options.caller) {
     filters.push("(kind != 'dm' OR from_name = ? OR to_name = ?)");
     args.push(options.caller, options.caller);
@@ -961,6 +1161,7 @@ export async function canonicalSearch(
     query: string;
     mode?: string;
     caller?: string;
+    callerAgentId?: string;
     thread?: string;
     topic?: string;
     with?: string;
@@ -980,9 +1181,39 @@ export async function canonicalSearch(
     args.push(options.topic);
   }
   if (options.with) {
-    if (!options.caller) return [];
-    filters.push("kind = 'dm' AND ((from_name = ? AND to_name = ?) OR (from_name = ? AND to_name = ?))");
-    args.push(options.caller, options.with, options.with, options.caller);
+    if (!options.caller && !options.callerAgentId) return [];
+    let targetId = (await canonicalIdentity(db, options.with))?.agentId;
+    if (!targetId && options.with.trim().toLowerCase() === "operator") {
+      targetId = (await canonicalOwnerIdentity(db))?.agentId;
+    }
+    if (options.callerAgentId && targetId) {
+      filters.push(
+        `kind = 'dm' AND (
+          (to_agent_id = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
+          OR (from_agent_id = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?)))
+        )`,
+      );
+      const callerName = options.caller ?? "";
+      args.push(targetId, options.callerAgentId, callerName, targetId, options.callerAgentId, callerName);
+    } else if (options.callerAgentId) {
+      filters.push(
+        `kind = 'dm' AND (
+          (to_name = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
+          OR (from_name = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?)))
+        )`,
+      );
+      const callerName = options.caller ?? "";
+      args.push(options.with, options.callerAgentId, callerName, options.with, options.callerAgentId, callerName);
+    } else {
+      filters.push("kind = 'dm' AND ((from_name = ? AND to_name = ?) OR (from_name = ? AND to_name = ?))");
+      args.push(options.caller!, options.with, options.with, options.caller!);
+    }
+  } else if (options.callerAgentId) {
+    const callerName = options.caller ?? "";
+    filters.push(
+      "(kind != 'dm' OR from_agent_id = ? OR to_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?) OR (to_agent_id IS NULL AND to_name = ?))",
+    );
+    args.push(options.callerAgentId, options.callerAgentId, callerName, callerName);
   } else if (options.caller) {
     filters.push("(kind != 'dm' OR from_name = ? OR to_name = ?)");
     args.push(options.caller, options.caller);
@@ -1016,6 +1247,7 @@ export async function canonicalMessageById(
   db: Client,
   id: string,
   caller?: string,
+  callerAgentId?: string,
 ): Promise<Message | null> {
   const result = await db.execute({
     sql: "SELECT * FROM bus_messages WHERE message_id = ? LIMIT 1",
@@ -1024,10 +1256,13 @@ export async function canonicalMessageById(
   const row = result.rows[0];
   if (!row) return null;
   const kind = String(row.kind);
-  if (
-    kind === "dm" &&
-    (!caller || (optionalString(row.from_name) !== caller && optionalString(row.to_name) !== caller))
-  ) {
+  const matchesById =
+    Boolean(callerAgentId)
+    && (optionalString(row.from_agent_id) === callerAgentId || optionalString(row.to_agent_id) === callerAgentId);
+  const matchesByName =
+    Boolean(caller)
+    && (optionalString(row.from_name) === caller || optionalString(row.to_name) === caller);
+  if (kind === "dm" && !matchesById && !matchesByName) {
     return null;
   }
   const raw = parseObject(row.provenance_json);
@@ -1098,29 +1333,52 @@ export async function canonicalNotifications(
   return result.rows.map(mapNotification).reverse();
 }
 
-function mapHistory(page: {
-  messages: CanonicalGatewayMessage[];
-  before?: string;
-  after?: string;
-  rebased: boolean;
-}): CanonicalHistoryPage {
+function resolveRowFromSelf(
+  message: CanonicalGatewayMessage,
+  callerAgentId?: string,
+): boolean | undefined {
+  const fromKind = optionalString(message.provenance.kind);
+  if (fromKind === "notification") return false;
+  if (!callerAgentId) return undefined;
+  if (message.fromAgentId) {
+    return message.fromAgentId === callerAgentId;
+  }
+  if (fromKind && fromKind !== "human") return false;
+  return undefined;
+}
+
+function mapHistory(
+  page: {
+    messages: CanonicalGatewayMessage[];
+    before?: string;
+    after?: string;
+    rebased: boolean;
+  },
+  callerAgentId?: string,
+): CanonicalHistoryPage {
   return {
-    rows: page.messages.map((message) => ({
-      messageId: message.messageId,
-      from: message.fromName ?? message.fromAgentId ?? "unknown",
-      fromKind: optionalString(message.provenance.kind),
-      when: message.createdAt,
-      summary: message.summary,
-      body: message.body,
-      ...(message.autoReply ? { autoReply: true } : {}),
-      cursor: {
-        createdAt: message.createdAt,
-        rowid: 0,
-        opaque: page.messages.length === 1
-          ? (page.after ?? page.before ?? "")
-          : encodeRowCursor(message),
-      },
-    })),
+    rows: page.messages.map((message) => {
+      const fromSelf = resolveRowFromSelf(message, callerAgentId);
+      return {
+        messageId: message.messageId,
+        ...(fromSelf === true && message.clientMessageId ? { clientMessageId: message.clientMessageId } : {}),
+        from: message.fromName ?? message.fromAgentId ?? "unknown",
+        ...(message.fromAgentId ? { fromAgentId: message.fromAgentId } : {}),
+        ...(fromSelf !== undefined ? { fromSelf } : {}),
+        fromKind: optionalString(message.provenance.kind),
+        when: message.createdAt,
+        summary: message.summary,
+        body: message.body,
+        ...(message.autoReply ? { autoReply: true } : {}),
+        cursor: {
+          createdAt: message.createdAt,
+          rowid: 0,
+          opaque: page.messages.length === 1
+            ? (page.after ?? page.before ?? "")
+            : encodeRowCursor(message),
+        },
+      };
+    }),
     before: page.before,
     after: page.after,
     rebased: page.rebased,
@@ -1247,6 +1505,30 @@ function canonicalRuntimeTransport(mode: unknown, backend: unknown): string | un
     return "pty";
   }
   return value;
+}
+
+async function canonicalAgentSettings(
+  db: Client,
+  identity: CanonicalIdentity,
+): Promise<Record<string, unknown>> {
+  const live = await db.execute({
+    sql: "SELECT metadata_json FROM agent_metadata WHERE agent_id = ? LIMIT 1",
+    args: [identity.agentId],
+  });
+  if (live.rows[0]) return parseObject(live.rows[0].metadata_json);
+  const payloadBag = identity.metadata.agentMetadata ?? identity.metadata.agent_metadata;
+  if (payloadBag && typeof payloadBag === "object" && !Array.isArray(payloadBag)) {
+    return payloadBag as Record<string, unknown>;
+  }
+  return identity.metadata;
+}
+
+function parseApprovalMode(value: unknown): ApprovalMode | undefined {
+  if (typeof value !== "string") return undefined;
+  const token = value.trim().toLowerCase().replace(/_/g, "-");
+  return (Object.values(ApprovalMode) as string[]).includes(token)
+    ? (token as ApprovalMode)
+    : undefined;
 }
 
 function parseAutoReplyMode(value: unknown): AutoReplyMode | undefined {

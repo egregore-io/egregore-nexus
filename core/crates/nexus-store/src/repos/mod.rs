@@ -15,6 +15,7 @@ pub mod bus_paste_recovery;
 pub mod child_stream_events;
 pub mod command_intents;
 pub mod command_queue;
+pub mod consumer_bus;
 pub mod daemon_state;
 pub mod delivery_obligations;
 pub mod developer_events;
@@ -28,6 +29,8 @@ pub mod metadata;
 pub mod native_thread_bindings;
 pub mod notifications;
 pub mod producer_identities;
+pub mod proxy_state;
+pub mod remote_devices;
 pub mod routing_threads;
 pub mod sessions;
 pub mod sources;
@@ -40,7 +43,7 @@ pub mod transcript_archive;
 pub use agent_access_grants::{AgentAccessGrants, NewAgentAccessGrant, ROLE_CO_OWNER, ROLE_VIEWER};
 pub use agent_credentials::{AgentCredentials, NewAgentCredential};
 pub use agent_groups::AgentGroups;
-pub use agent_runtimes::{AgentRuntimes, NewAgentRuntime};
+pub use agent_runtimes::{AgentRuntimes, NewAgentRuntime, TransportModeSwitchOutcome};
 pub use agent_session_messages::{
     AgentSessionMessageRow, AgentSessionMessages, AgentSessionTurnRow, NewAgentSessionMessage,
 };
@@ -81,10 +84,14 @@ pub use initial_prompts::{
 pub use live_sessions::{LiveSessionRow, LiveSessions, NewLiveSession};
 pub use messages::Messages;
 pub use metadata::{
-    agent_acl_audit_with_event, json_merge_patch, message_metadata_is_auto_reply,
-    parse_agent_auto_reply, resolve_agent_auto_reply, try_resolve_agent_auto_reply,
+    agent_acl_audit_with_event, agent_metadata_is_system_identity, json_merge_patch, message_metadata_is_auto_reply,
+    parse_agent_auto_approve_permissions, parse_agent_auto_reply, parse_agent_default_mode,
+    resolve_agent_auto_approve_permissions, resolve_agent_auto_reply,
+    try_resolve_agent_auto_reply, AGENT_AUTO_APPROVE_PERMISSIONS_METADATA_KEY,
+    AGENT_DEFAULT_MODE_METADATA_KEY,
     AgentMetadataWriter, EntityMetadataRow, Metadata, MetadataEntity, AGENT_ACL_AUDIT_MAX_EVENTS,
     AGENT_ACL_AUDIT_METADATA_KEY, AGENT_AUTO_REPLY_METADATA_KEY, AGENT_ROLE_METADATA_KEY,
+    AGENT_SYSTEM_IDENTITY_METADATA_KEY, AGENT_SYSTEM_ROLE,
     MESSAGE_AUTO_REPLY_METADATA_KEY,
 };
 pub use native_thread_bindings::{NativeThreadBindings, NewNativeThreadBinding};
@@ -92,6 +99,7 @@ pub use notifications::Notifications;
 pub use producer_identities::{
     ProducerIdentities, ProducerIdentityRow, DEFAULT_PENDING_PRODUCER_IDENTITIES_PER_RUNTIME,
 };
+pub use remote_devices::{RemoteDevicePolicyRow, RemoteDeviceResources, RemoteDeviceRow};
 pub use routing_threads::{RoutingThreadMemberRow, RoutingThreadRow, RoutingThreads};
 pub use sessions::{NewSession, Sessions};
 pub use sources::{SourceRow, Sources};

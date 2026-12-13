@@ -1,6 +1,12 @@
+import { randomUUID } from "node:crypto";
 import type { Client, InStatement } from "@libsql/client";
 
 import { GATEWAY_CANONICAL_TABLES } from "./schema";
+import {
+  CREDENTIALS_SCHEMA,
+  DEVICE_SESSION_REVOKE_TRIGGER,
+  migrateLegacyCredentials,
+} from "../identity/credentials";
 import { readStoredModelReport } from "../projection/modelReport";
 import { readStoredSupervisionReport } from "../projection/supervisionReport";
 
@@ -26,8 +32,10 @@ const GATEWAY_TENTH_SCHEMA_VERSION = 10;
 const GATEWAY_TENTH_SCHEMA_NAME = "hotcache_cursors_v1";
 const GATEWAY_ELEVENTH_SCHEMA_VERSION = 11;
 const GATEWAY_ELEVENTH_SCHEMA_NAME = "hook_verdicts_v1";
-export const CURRENT_GATEWAY_SCHEMA_VERSION = 12;
-export const CURRENT_GATEWAY_SCHEMA_NAME = "runtime_supervision_reports_v1";
+const GATEWAY_TWELFTH_SCHEMA_VERSION = 12;
+const GATEWAY_TWELFTH_SCHEMA_NAME = "runtime_supervision_reports_v1";
+export const CURRENT_GATEWAY_SCHEMA_VERSION = 13;
+export const CURRENT_GATEWAY_SCHEMA_NAME = "im_messaging_core_v1";
 
 const HOOK_VERDICTS_COLUMNS = [
   ["id", "INTEGER", false, true],
@@ -136,6 +144,7 @@ const PEER_LINK_SCHEMA: InStatement[] = [
     sender_name TEXT,
     sender_kind TEXT,
     sender_locality TEXT,
+    sender_access TEXT,
     created_at INTEGER NOT NULL,
     PRIMARY KEY (origin_node, delivery_id)
   )`,
@@ -516,6 +525,59 @@ const PROJECTION_EVENTS_STATS_TRIGGERS: InStatement[] = [
    END`,
 ];
 
+const DURABLE_EVENTS_SCHEMA: InStatement[] = [
+  `CREATE TABLE IF NOT EXISTS durable_queue_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    durable_epoch TEXT NOT NULL,
+    durable_floor_seq INTEGER NOT NULL DEFAULT 0 CHECK (durable_floor_seq >= 0),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS durable_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_id TEXT NOT NULL UNIQUE,
+    daemon_epoch TEXT NOT NULL,
+    daemon_seq INTEGER NOT NULL,
+    topic TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    occurred_at INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    payload_bytes INTEGER NOT NULL CHECK (payload_bytes >= 0)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_durable_events_occurred_at
+    ON durable_events(occurred_at, seq)`,
+  `CREATE INDEX IF NOT EXISTS idx_durable_events_topic_seq
+    ON durable_events(topic, seq)`,
+  `CREATE INDEX IF NOT EXISTS idx_durable_events_daemon_seq
+    ON durable_events(daemon_epoch, daemon_seq)`,
+  `CREATE TABLE IF NOT EXISTS durable_events_stats (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    row_count INTEGER NOT NULL DEFAULT 0 CHECK (row_count >= 0),
+    payload_bytes INTEGER NOT NULL DEFAULT 0 CHECK (payload_bytes >= 0)
+  )`,
+];
+
+const DURABLE_EVENTS_STATS_TRIGGERS: InStatement[] = [
+  `CREATE TRIGGER IF NOT EXISTS trg_durable_events_stats_insert
+   AFTER INSERT ON durable_events
+   BEGIN
+     INSERT INTO durable_events_stats (id, row_count, payload_bytes)
+     VALUES (1, 1, NEW.payload_bytes)
+     ON CONFLICT(id) DO UPDATE SET
+       row_count = durable_events_stats.row_count + 1,
+       payload_bytes = durable_events_stats.payload_bytes + NEW.payload_bytes;
+   END`,
+  `CREATE TRIGGER IF NOT EXISTS trg_durable_events_stats_delete
+   AFTER DELETE ON durable_events
+   BEGIN
+     INSERT INTO durable_events_stats (id, row_count, payload_bytes)
+     VALUES (1, 0, 0)
+     ON CONFLICT(id) DO UPDATE SET
+       row_count = MAX(0, durable_events_stats.row_count - 1),
+       payload_bytes = MAX(0, durable_events_stats.payload_bytes - OLD.payload_bytes);
+   END`,
+];
+
 const AGENT_METADATA_SCHEMA: InStatement[] = [
   `CREATE TABLE IF NOT EXISTS agent_metadata (
     agent_id      TEXT PRIMARY KEY,
@@ -586,14 +648,214 @@ const MCP_ACL_COLUMNS: ReadonlyArray<readonly [string, ReadonlyArray<readonly [s
 ];
 
 /** Tables created additively after the versioned ladder (never required by its validators). */
+const DEVICE_ACCESS_SCHEMA: InStatement[] = [
+  `CREATE TABLE IF NOT EXISTS owner_devices (
+    device_id TEXT PRIMARY KEY,
+    label TEXT NOT NULL,
+    device_kind TEXT NOT NULL CHECK (device_kind IN ('phone','browser','desktop')),
+    auth_kind TEXT NOT NULL CHECK (auth_kind IN ('ed25519','webauthn_es256')),
+    public_key_spki_b64 TEXT NOT NULL,
+    credential_id TEXT,
+    key_epoch INTEGER NOT NULL,
+    role TEXT NOT NULL DEFAULT 'device' CHECK (role IN ('device', 'owner')),
+    owner_name TEXT,
+    status TEXT NOT NULL CHECK (status IN ('active','revoked')),
+    grant_revision INTEGER NOT NULL DEFAULT 1,
+    resources_json TEXT NOT NULL DEFAULT '{}',
+    operate_expires_at INTEGER,
+    core_sync_pending INTEGER NOT NULL DEFAULT 0,
+    last_synced_grant_revision INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    approved_at INTEGER NOT NULL,
+    last_seen_at INTEGER,
+    revoked_at INTEGER,
+    revoked_reason TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS device_enrollments (
+    enrollment_id TEXT PRIMARY KEY,
+    code_hash TEXT NOT NULL UNIQUE,
+    confirmation_code TEXT NOT NULL,
+    label TEXT,
+    device_kind TEXT CHECK (device_kind IS NULL OR device_kind IN ('phone','browser','desktop')),
+    auth_kind TEXT CHECK (auth_kind IS NULL OR auth_kind IN ('ed25519','webauthn_es256')),
+    public_key_spki_b64 TEXT,
+    credential_id TEXT,
+    status TEXT NOT NULL CHECK (status IN ('issued','claimed','approved','refused','expired')),
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    claimed_at INTEGER,
+    resolved_at INTEGER,
+    approved_device_id TEXT
+  )`,
+  `CREATE TABLE IF NOT EXISTS device_grants (
+    device_id TEXT NOT NULL,
+    scope TEXT NOT NULL CHECK (scope IN ('read','message','operate')),
+    granted_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (device_id, scope)
+  )`,
+  `CREATE TABLE IF NOT EXISTS device_challenges (
+    challenge_id TEXT PRIMARY KEY,
+    device_id TEXT NOT NULL,
+    challenge_b64 TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER,
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_device_challenges_device
+    ON device_challenges(device_id, expires_at)`,
+  `CREATE TABLE IF NOT EXISTS device_sessions (
+    session_id TEXT PRIMARY KEY,
+    token_hash TEXT NOT NULL UNIQUE,
+    device_id TEXT NOT NULL,
+    key_epoch INTEGER NOT NULL,
+    policy_revision INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    revoked_at INTEGER,
+    created_at INTEGER NOT NULL,
+    last_seen_at INTEGER,
+    last_activity_at INTEGER
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_device_sessions_device
+    ON device_sessions(device_id, revoked_at)`,
+  `CREATE TABLE IF NOT EXISTS access_audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    occurred_at INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    actor_kind TEXT NOT NULL,
+    actor_id TEXT,
+    device_id TEXT,
+    target_scope TEXT,
+    outcome TEXT NOT NULL,
+    reason TEXT
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_access_audit_device
+    ON access_audit(device_id, id)`,
+  `CREATE TABLE IF NOT EXISTS remote_access_policy (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    carrier_mode TEXT NOT NULL DEFAULT 'none' CHECK (carrier_mode IN ('none','direct','proxy','relay')),
+    public_url TEXT,
+    relay_url TEXT,
+    relay_consent_at INTEGER,
+    relay_consent_host TEXT,
+    policy_revision INTEGER NOT NULL DEFAULT 1,
+    core_sync_pending INTEGER NOT NULL DEFAULT 0,
+    last_synced_policy_revision INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+  )`,
+];
+
+const DEVICE_ACCESS_COLUMNS: ReadonlyArray<readonly [string, ReadonlyArray<readonly [string, string, boolean, boolean]>]> = [
+  ["owner_devices", [
+    ["device_id", "TEXT", false, true],
+    ["label", "TEXT", true, false],
+    ["device_kind", "TEXT", true, false],
+    ["auth_kind", "TEXT", true, false],
+    ["public_key_spki_b64", "TEXT", true, false],
+    ["credential_id", "TEXT", false, false],
+    ["key_epoch", "INTEGER", true, false],
+    ["role", "TEXT", true, false],
+    ["owner_name", "TEXT", false, false],
+    ["status", "TEXT", true, false],
+    ["grant_revision", "INTEGER", true, false],
+    ["resources_json", "TEXT", true, false],
+    ["operate_expires_at", "INTEGER", false, false],
+    ["core_sync_pending", "INTEGER", true, false],
+    ["last_synced_grant_revision", "INTEGER", true, false],
+    ["created_at", "INTEGER", true, false],
+    ["approved_at", "INTEGER", true, false],
+    ["last_seen_at", "INTEGER", false, false],
+    ["revoked_at", "INTEGER", false, false],
+    ["revoked_reason", "TEXT", false, false],
+  ]],
+  ["device_enrollments", [
+    ["enrollment_id", "TEXT", false, true],
+    ["code_hash", "TEXT", true, false],
+    ["confirmation_code", "TEXT", true, false],
+    ["label", "TEXT", false, false],
+    ["device_kind", "TEXT", false, false],
+    ["auth_kind", "TEXT", false, false],
+    ["public_key_spki_b64", "TEXT", false, false],
+    ["credential_id", "TEXT", false, false],
+    ["status", "TEXT", true, false],
+    ["expires_at", "INTEGER", true, false],
+    ["created_at", "INTEGER", true, false],
+    ["claimed_at", "INTEGER", false, false],
+    ["resolved_at", "INTEGER", false, false],
+    ["approved_device_id", "TEXT", false, false],
+  ]],
+  ["device_grants", [
+    ["device_id", "TEXT", true, true],
+    ["scope", "TEXT", true, true],
+    ["granted_at", "INTEGER", true, false],
+    ["updated_at", "INTEGER", true, false],
+  ]],
+  ["device_challenges", [
+    ["challenge_id", "TEXT", false, true],
+    ["device_id", "TEXT", true, false],
+    ["challenge_b64", "TEXT", true, false],
+    ["expires_at", "INTEGER", true, false],
+    ["used_at", "INTEGER", false, false],
+    ["created_at", "INTEGER", true, false],
+  ]],
+  ["device_sessions", [
+    ["session_id", "TEXT", false, true],
+    ["token_hash", "TEXT", true, false],
+    ["device_id", "TEXT", true, false],
+    ["key_epoch", "INTEGER", true, false],
+    ["policy_revision", "INTEGER", true, false],
+    ["expires_at", "INTEGER", true, false],
+    ["revoked_at", "INTEGER", false, false],
+    ["created_at", "INTEGER", true, false],
+    ["last_seen_at", "INTEGER", false, false],
+    ["last_activity_at", "INTEGER", false, false],
+  ]],
+  ["access_audit", [
+    ["id", "INTEGER", false, true],
+    ["occurred_at", "INTEGER", true, false],
+    ["event_type", "TEXT", true, false],
+    ["actor_kind", "TEXT", true, false],
+    ["actor_id", "TEXT", false, false],
+    ["device_id", "TEXT", false, false],
+    ["target_scope", "TEXT", false, false],
+    ["outcome", "TEXT", true, false],
+    ["reason", "TEXT", false, false],
+  ]],
+  ["remote_access_policy", [
+    ["id", "INTEGER", false, true],
+    ["enabled", "INTEGER", true, false],
+    ["carrier_mode", "TEXT", true, false],
+    ["public_url", "TEXT", false, false],
+    ["relay_url", "TEXT", false, false],
+    ["relay_consent_at", "INTEGER", false, false],
+    ["relay_consent_host", "TEXT", false, false],
+    ["policy_revision", "INTEGER", true, false],
+    ["core_sync_pending", "INTEGER", true, false],
+    ["last_synced_policy_revision", "INTEGER", true, false],
+    ["updated_at", "INTEGER", true, false],
+  ]],
+];
+
 const ADDITIVE_TABLES = new Set([
   "projection_after_commit_obligations",
   "projection_epoch_watermarks",
   "projection_events_stats",
+  "durable_queue_meta",
+  "durable_events",
+  "durable_events_stats",
   "agent_metadata",
   "mcp_acl",
   "mcp_acl_audit",
   "mcp_access_denials",
+  "owner_devices",
+  "device_enrollments",
+  "device_grants",
+  "device_challenges",
+  "device_sessions",
+  "access_audit",
+  "remote_access_policy",
+  "remote_tunnel_nodes",
 ]);
 
 function isAdditiveTable(table: string): boolean {
@@ -796,6 +1058,7 @@ export async function migrateGatewayStore(db: Client): Promise<void> {
         ...PROJECTION_AFTER_COMMIT_OBLIGATIONS_SCHEMA,
         ...PROJECTION_EPOCH_WATERMARKS_SCHEMA,
         ...PROJECTION_EVENTS_STATS_SCHEMA,
+        ...DURABLE_EVENTS_SCHEMA,
         ...HOOK_AUDIT_SCHEMA,
         ...MESSAGE_HOOK_PROJECTION_SCHEMA,
         ...BEARER_AUTHORITY_UPGRADE_SCHEMA,
@@ -808,6 +1071,7 @@ export async function migrateGatewayStore(db: Client): Promise<void> {
         ...HOTCACHE_CURSOR_SCHEMA,
         ...HOOK_VERDICTS_SCHEMA,
         ...PEER_LINK_SCHEMA,
+        ...IM_MESSAGING_UPGRADE,
         {
           sql: `INSERT INTO gateway_schema_migrations (version, name, applied_at)
                 VALUES (?, ?, ?)`,
@@ -828,18 +1092,31 @@ export async function migrateGatewayStore(db: Client): Promise<void> {
   await ensureProjectionEpochWatermarksTable(db);
   await ensureProjectionEventsRetentionIndex(db);
   await ensureProjectionEventsStatsTable(db);
+  await ensureDurableEventsTables(db);
   await ensureAgentMetadataTable(db);
   await ensurePeerLinkTables(db);
   await ensureMcpAclTables(db);
+  await ensureDeviceAccessTables(db);
+  await ensureRemoteTunnelNodesTable(db);
   await validateRequiredObjects(db);
   await ensureDeliveryOutcomesLastEventIdColumn(db);
   await ensureHookReceiptMergeAttemptsColumn(db);
   await ensureHumanSessionLocalityColumn(db);
+  await ensureCredentialsTable(db);
+  await ensureRuntimeDescriptorStartedAtColumn(db);
   await validateModelReportColumns(db);
   await validateProcessingColumns(db);
   await validateHotCacheColumns(db);
   await validateHookVerdictsColumns(db);
   await validateSupervisionReportColumns(db);
+  await ensureOutboxAttemptedAtColumn(db);
+  await validateImMessagingSchema(db);
+}
+
+async function ensureOutboxAttemptedAtColumn(db: Client): Promise<void> {
+  if (!(await tableExists(db, "transport_outbox"))) return;
+  if (await columnExists(db, "transport_outbox", "attempted_at")) return;
+  await db.execute("ALTER TABLE transport_outbox ADD COLUMN attempted_at INTEGER");
 }
 
 async function upgradeOrValidateBaseline(db: Client): Promise<void> {
@@ -854,6 +1131,9 @@ async function upgradeOrValidateBaseline(db: Client): Promise<void> {
   const name = String(marker.name);
   if (version === CURRENT_GATEWAY_SCHEMA_VERSION && name === CURRENT_GATEWAY_SCHEMA_NAME) {
     return;
+  }
+  if (version === GATEWAY_TWELFTH_SCHEMA_VERSION && name === GATEWAY_TWELFTH_SCHEMA_NAME) {
+    return upgradeImMessagingCore(db);
   }
   if (version === GATEWAY_ELEVENTH_SCHEMA_VERSION && name === GATEWAY_ELEVENTH_SCHEMA_NAME) {
     return upgradeSupervisionReports(db);
@@ -1154,14 +1434,335 @@ async function upgradeSupervisionReports(db: Client): Promise<void> {
     "DROP TABLE supervision_schema_guard",
     migrationMarkerUpdate(
       GATEWAY_ELEVENTH_SCHEMA_VERSION, GATEWAY_ELEVENTH_SCHEMA_NAME,
-      CURRENT_GATEWAY_SCHEMA_VERSION, CURRENT_GATEWAY_SCHEMA_NAME,
+      GATEWAY_TWELFTH_SCHEMA_VERSION, GATEWAY_TWELFTH_SCHEMA_NAME,
     ),
     "CREATE TEMP TABLE supervision_marker_guard (valid INTEGER NOT NULL CHECK(valid = 1))",
     { sql: `INSERT INTO supervision_marker_guard SELECT COUNT(*) = 1
         FROM gateway_schema_migrations WHERE version = ? AND name = ?`,
-      args: [CURRENT_GATEWAY_SCHEMA_VERSION, CURRENT_GATEWAY_SCHEMA_NAME] },
+      args: [GATEWAY_TWELFTH_SCHEMA_VERSION, GATEWAY_TWELFTH_SCHEMA_NAME] },
     "DROP TABLE supervision_marker_guard",
   ], "write");
+  await upgradeImMessagingCore(db);
+}
+
+const IM_TABLE_COLUMNS: ReadonlyArray<readonly [string, ReadonlyArray<readonly [string, string, boolean, boolean]>]> = [
+  ["im_accounts", [
+    ["account_id", "TEXT", false, true],
+    ["adapter", "TEXT", true, false],
+    ["provider", "TEXT", true, false],
+    ["workspace", "TEXT", true, false],
+    ["agent_id", "TEXT", true, false],
+    ["agent_name", "TEXT", true, false],
+    ["mode", "TEXT", true, false],
+    ["im_user_id", "TEXT", false, false],
+    ["secret_key", "TEXT", true, false],
+    ["config_json", "TEXT", true, false],
+    ["enabled", "INTEGER", true, false],
+    ["enabled_at", "INTEGER", false, false],
+    ["state", "TEXT", true, false],
+    ["state_reason", "TEXT", false, false],
+    ["created_at", "INTEGER", true, false],
+    ["updated_at", "INTEGER", true, false],
+  ]],
+  ["im_rooms", [
+    ["provider", "TEXT", true, true],
+    ["workspace", "TEXT", true, false],
+    ["room_id", "TEXT", true, true],
+    ["thread_name", "TEXT", true, false],
+    ["direction", "TEXT", true, false],
+    ["created_by", "TEXT", true, false],
+    ["created_at", "INTEGER", true, false],
+  ]],
+  ["im_identity_links", [
+    ["provider", "TEXT", true, true],
+    ["im_user_id", "TEXT", true, true],
+    ["principal_id", "TEXT", true, false],
+    ["linked_by", "TEXT", true, false],
+    ["created_at", "INTEGER", true, false],
+  ]],
+  ["im_policy", [
+    ["rule_id", "TEXT", false, true],
+    ["account_id", "TEXT", false, false],
+    ["subject", "TEXT", true, false],
+    ["resource", "TEXT", true, false],
+    ["action", "TEXT", true, false],
+    ["effect", "TEXT", true, false],
+    ["created_at", "INTEGER", true, false],
+  ]],
+  ["transport_lane_bindings", [
+    ["provider", "TEXT", true, false],
+    ["external_chat_id", "TEXT", true, false],
+    ["lane_kind", "TEXT", true, false],
+    ["lane_name", "TEXT", true, false],
+    ["created_at", "INTEGER", true, false],
+    ["account_id", "TEXT", true, false],
+  ]],
+  ["transport_outbox", [
+    ["account_id", "TEXT", true, false],
+    ["thread_ref", "TEXT", false, false],
+    ["attachments_json", "TEXT", false, false],
+    ["attempted_at", "INTEGER", false, false],
+  ]],
+];
+
+const IM_INDEX_COLUMNS: ReadonlyArray<readonly [string, string, string]> = [
+  ["im_accounts", "idx_im_accounts_user", "provider,im_user_id"],
+  ["im_policy", "idx_im_policy_action_resource", "action,resource"],
+  ["transport_lane_bindings", "idx_transport_lane", "lane_kind,lane_name,provider,external_chat_id"],
+  ["transport_outbox", "idx_transport_outbox_account_pending", "provider,account_id,state,created_at,obligation_id"],
+  ["transport_outbox", "idx_transport_outbox_external", "provider,external_message_id"],
+  ["transport_ingress", "idx_transport_ingress_received", "received_at"],
+];
+
+const IM_MESSAGING_TABLES_SCHEMA: InStatement[] = [
+  `CREATE TABLE IF NOT EXISTS im_accounts (
+    account_id TEXT PRIMARY KEY,
+    adapter TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    workspace TEXT NOT NULL DEFAULT '',
+    agent_id TEXT NOT NULL,
+    agent_name TEXT NOT NULL,
+    mode TEXT NOT NULL DEFAULT 'personal' CHECK(mode IN ('personal', 'relay')),
+    im_user_id TEXT,
+    secret_key TEXT NOT NULL,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0, 1)),
+    enabled_at INTEGER,
+    state TEXT NOT NULL DEFAULT 'stopped',
+    state_reason TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(provider, workspace, agent_id)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_im_accounts_user ON im_accounts(provider, im_user_id)`,
+  `CREATE TABLE IF NOT EXISTS im_rooms (
+    provider TEXT NOT NULL,
+    workspace TEXT NOT NULL DEFAULT '',
+    room_id TEXT NOT NULL,
+    thread_name TEXT NOT NULL,
+    direction TEXT NOT NULL DEFAULT 'both' CHECK(direction IN ('both', 'in', 'out')),
+    created_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(provider, room_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS im_identity_links (
+    provider TEXT NOT NULL,
+    im_user_id TEXT NOT NULL,
+    principal_id TEXT NOT NULL REFERENCES principals(principal_id),
+    linked_by TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY(provider, im_user_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS im_policy (
+    rule_id TEXT PRIMARY KEY,
+    account_id TEXT,
+    subject TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    action TEXT NOT NULL CHECK(action IN ('deliver', 'send')),
+    effect TEXT NOT NULL CHECK(effect IN ('allow', 'deny')),
+    created_at INTEGER NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_im_policy_action_resource ON im_policy(action, resource)`,
+];
+
+const TRANSPORT_LANE_BINDINGS_REBUILD_TABLE = "transport_lane_bindings_v12_rebuild";
+
+const TRANSPORT_LANE_BINDINGS_REBUILD: InStatement[] = [
+  "DROP INDEX IF EXISTS idx_transport_lane",
+  `ALTER TABLE transport_lane_bindings RENAME TO ${TRANSPORT_LANE_BINDINGS_REBUILD_TABLE}`,
+  `CREATE TABLE transport_lane_bindings (
+    provider TEXT NOT NULL,
+    external_chat_id TEXT NOT NULL,
+    lane_kind TEXT NOT NULL,
+    lane_name TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    account_id TEXT NOT NULL DEFAULT '',
+    UNIQUE(provider, external_chat_id, account_id)
+  )`,
+  `INSERT INTO transport_lane_bindings
+     (provider, external_chat_id, lane_kind, lane_name, created_at, account_id)
+   SELECT provider, external_chat_id, lane_kind, lane_name, created_at, ''
+   FROM ${TRANSPORT_LANE_BINDINGS_REBUILD_TABLE}`,
+  "CREATE TEMP TABLE lane_bindings_rebuild_guard (valid INTEGER NOT NULL CHECK(valid = 1))",
+  `INSERT INTO lane_bindings_rebuild_guard SELECT
+     (SELECT COUNT(*) FROM transport_lane_bindings)
+       = (SELECT COUNT(*) FROM ${TRANSPORT_LANE_BINDINGS_REBUILD_TABLE})
+     AND (SELECT group_concat(name, ',') FROM (
+       SELECT name FROM pragma_table_info('${TRANSPORT_LANE_BINDINGS_REBUILD_TABLE}') ORDER BY cid
+     )) = 'provider,external_chat_id,lane_kind,lane_name,created_at'`,
+  "DROP TABLE lane_bindings_rebuild_guard",
+  `DROP TABLE ${TRANSPORT_LANE_BINDINGS_REBUILD_TABLE}`,
+  `CREATE INDEX IF NOT EXISTS idx_transport_lane
+    ON transport_lane_bindings(lane_kind, lane_name, provider, external_chat_id)`,
+];
+
+const IM_TRANSPORT_COLUMNS: InStatement[] = [
+  "ALTER TABLE transport_outbox ADD COLUMN account_id TEXT NOT NULL DEFAULT ''",
+  "ALTER TABLE transport_outbox ADD COLUMN thread_ref TEXT",
+  "ALTER TABLE transport_outbox ADD COLUMN attachments_json TEXT",
+  "ALTER TABLE transport_outbox ADD COLUMN attempted_at INTEGER",
+  `CREATE INDEX IF NOT EXISTS idx_transport_outbox_account_pending
+    ON transport_outbox(provider, account_id, state, created_at, obligation_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_transport_outbox_external
+    ON transport_outbox(provider, external_message_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_transport_ingress_received
+    ON transport_ingress(received_at)`,
+];
+
+const IM_MESSAGING_UPGRADE: InStatement[] = [
+  ...IM_MESSAGING_TABLES_SCHEMA,
+  ...TRANSPORT_LANE_BINDINGS_REBUILD,
+  ...IM_TRANSPORT_COLUMNS,
+];
+
+async function upgradeImMessagingCore(db: Client): Promise<void> {
+  await validateRequiredObjects(db, false, false, false, true);
+  await validateModelReportColumns(db);
+  await validateProcessingColumns(db);
+  await validateHotCacheColumns(db);
+  await validateHookVerdictsColumns(db);
+  await validateSupervisionReportColumns(db);
+  const laneRebuilt = await columnExists(db, "transport_lane_bindings", "account_id");
+  const outboxColumns = IM_TRANSPORT_COLUMNS.filter((statement) => {
+    const match = /ADD COLUMN (\w+)/.exec(String(statement));
+    return match !== null;
+  });
+  const missingOutboxColumns: InStatement[] = [];
+  for (const statement of outboxColumns) {
+    const column = /ADD COLUMN (\w+)/.exec(String(statement))![1]!;
+    if (!(await columnExists(db, "transport_outbox", column))) missingOutboxColumns.push(statement);
+  }
+  const transportIndexes = IM_TRANSPORT_COLUMNS.filter((statement) => !outboxColumns.includes(statement));
+  await db.batch([
+    ...IM_MESSAGING_TABLES_SCHEMA,
+    ...(laneRebuilt ? [] : TRANSPORT_LANE_BINDINGS_REBUILD),
+    ...missingOutboxColumns,
+    ...transportIndexes,
+    "CREATE TEMP TABLE im_messaging_schema_guard (valid INTEGER NOT NULL CHECK(valid = 1))",
+    `INSERT INTO im_messaging_schema_guard SELECT ${imMessagingShapeSql()}`,
+    "DROP TABLE im_messaging_schema_guard",
+    migrationMarkerUpdate(
+      GATEWAY_TWELFTH_SCHEMA_VERSION, GATEWAY_TWELFTH_SCHEMA_NAME,
+      CURRENT_GATEWAY_SCHEMA_VERSION, CURRENT_GATEWAY_SCHEMA_NAME,
+    ),
+    "CREATE TEMP TABLE im_messaging_marker_guard (valid INTEGER NOT NULL CHECK(valid = 1))",
+    { sql: `INSERT INTO im_messaging_marker_guard SELECT COUNT(*) = 1
+        FROM gateway_schema_migrations WHERE version = ? AND name = ?`,
+      args: [CURRENT_GATEWAY_SCHEMA_VERSION, CURRENT_GATEWAY_SCHEMA_NAME] },
+    "DROP TABLE im_messaging_marker_guard",
+  ], "write");
+}
+
+function imMessagingShapeSql(): string {
+  const columns = IM_TABLE_COLUMNS.flatMap(([table, cols]) => cols.map(([name, type, notnull, pk]) =>
+    `EXISTS (SELECT 1 FROM pragma_table_info('${table}') WHERE name = '${name}' AND type = '${type}'`
+    + `${notnull ? ' AND "notnull" = 1' : ""}${pk ? " AND pk > 0" : ""})`));
+  const indexes = IM_INDEX_COLUMNS.map(([, index, cols]) =>
+    `(SELECT group_concat(name, ',') FROM (SELECT name FROM pragma_index_info('${index}') ORDER BY seqno)) = '${cols}'`);
+  const unique = `EXISTS (SELECT 1 FROM pragma_index_list('transport_lane_bindings') AS l
+      WHERE l."unique" = 1 AND (SELECT group_concat(name, ',') FROM (
+        SELECT name FROM pragma_index_info(l.name) ORDER BY seqno)) = 'provider,external_chat_id,account_id')
+    AND NOT EXISTS (SELECT 1 FROM pragma_index_list('transport_lane_bindings') AS l
+      WHERE l."unique" = 1 AND (SELECT group_concat(name, ',') FROM (
+        SELECT name FROM pragma_index_info(l.name) ORDER BY seqno)) = 'provider,external_chat_id')`;
+  return [...columns, ...indexes, unique].join("\n    AND ");
+}
+
+async function validateImMessagingSchema(db: Pick<Client, "execute">): Promise<void> {
+  for (const [table, cols] of IM_TABLE_COLUMNS) {
+    const info = await db.execute(`PRAGMA table_info(${table})`);
+    for (const [name, type, notnull, pk] of cols) {
+      const found = info.rows.some(row => row.name === name && row.type === type
+        && (!notnull || row.notnull === 1) && (!pk || Number(row.pk) > 0));
+      if (!found) throw new Error(`invalid IM messaging schema column ${table}.${name}`);
+    }
+  }
+  for (const [, index, cols] of IM_INDEX_COLUMNS) {
+    if (!(await objectExists(db, "index", index))) throw new Error(`invalid IM messaging schema index ${index}`);
+    const actual = (await db.execute(`PRAGMA index_info(${index})`)).rows.map(row => row.name).join(",");
+    if (actual !== cols) throw new Error(`invalid IM messaging schema index ${index}`);
+  }
+  const shape = await db.execute(`SELECT ${imMessagingShapeSql()} AS ok`);
+  if (Number(shape.rows[0]?.ok) !== 1) {
+    throw new Error("invalid IM messaging schema: transport_lane_bindings must be UNIQUE(provider, external_chat_id, account_id)");
+  }
+}
+
+export interface GatewaySchemaDowngradeResult {
+  droppedLaneBindings: number;
+  recreatedTransportSecrets: boolean;
+}
+
+export async function downgradeGatewayStoreSchema(db: Client): Promise<GatewaySchemaDowngradeResult> {
+  const marker = await db.execute("SELECT version, name FROM gateway_schema_migrations");
+  if (marker.rows.length !== 1 || Number(marker.rows[0]?.version) !== CURRENT_GATEWAY_SCHEMA_VERSION
+    || String(marker.rows[0]?.name) !== CURRENT_GATEWAY_SCHEMA_NAME) {
+    throw new Error("downgrade to v12 requires a v13 im_messaging_core_v1 Gateway store");
+  }
+  await validateImMessagingSchema(db);
+  const pendingAccountRows = Number((await db.execute(
+    "SELECT COUNT(*) AS n FROM transport_outbox WHERE account_id != '' AND settled_at IS NULL",
+  )).rows[0]?.n ?? 0);
+  if (pendingAccountRows > 0) {
+    throw new Error(`downgrade to v12 refused: ${pendingAccountRows} unsettled account-routed transport_outbox `
+      + "row(s) would be drained across accounts by the v12 Gateway; let them settle or cancel them first");
+  }
+  const collisions = await db.execute(`SELECT COUNT(*) AS n FROM transport_lane_bindings AS b
+    WHERE b.rowid != (SELECT k.rowid FROM transport_lane_bindings AS k
+      WHERE k.provider = b.provider AND k.external_chat_id = b.external_chat_id
+      ORDER BY k.account_id != '', k.created_at, k.rowid LIMIT 1)`);
+  const droppedLaneBindings = Number(collisions.rows[0]?.n ?? 0);
+  const recreatedTransportSecrets = !(await objectExists(db, "table", "transport_secrets"));
+  const v12LaneTable = PRINCIPAL_TRANSPORT_UPGRADE_SCHEMA.find(
+    statement => typeof statement === "string" && statement.includes("CREATE TABLE IF NOT EXISTS transport_lane_bindings"),
+  )!;
+  const v12LaneIndex = PRINCIPAL_TRANSPORT_UPGRADE_SCHEMA.find(
+    statement => typeof statement === "string" && statement.includes("INDEX IF NOT EXISTS idx_transport_lane"),
+  )!;
+  const v12SecretsTable = PRINCIPAL_TRANSPORT_UPGRADE_SCHEMA.find(
+    statement => typeof statement === "string" && statement.includes("CREATE TABLE IF NOT EXISTS transport_secrets"),
+  )!;
+  await db.batch([
+    "CREATE TEMP TABLE outbox_downgrade_guard (valid INTEGER NOT NULL CHECK(valid = 1))",
+    `INSERT INTO outbox_downgrade_guard SELECT COUNT(*) = 0
+       FROM transport_outbox WHERE account_id != '' AND settled_at IS NULL`,
+    "DROP TABLE outbox_downgrade_guard",
+    "DROP INDEX IF EXISTS idx_transport_lane",
+    `ALTER TABLE transport_lane_bindings RENAME TO transport_lane_bindings_v13_downgrade`,
+    v12LaneTable,
+    `INSERT INTO transport_lane_bindings (provider, external_chat_id, lane_kind, lane_name, created_at)
+     SELECT b.provider, b.external_chat_id, b.lane_kind, b.lane_name, b.created_at
+     FROM transport_lane_bindings_v13_downgrade AS b
+     WHERE b.rowid = (SELECT k.rowid FROM transport_lane_bindings_v13_downgrade AS k
+       WHERE k.provider = b.provider AND k.external_chat_id = b.external_chat_id
+       ORDER BY k.account_id != '', k.created_at, k.rowid LIMIT 1)`,
+    "CREATE TEMP TABLE lane_bindings_downgrade_guard (valid INTEGER NOT NULL CHECK(valid = 1))",
+    { sql: `INSERT INTO lane_bindings_downgrade_guard SELECT
+        (SELECT COUNT(*) FROM transport_lane_bindings) + ?
+          = (SELECT COUNT(*) FROM transport_lane_bindings_v13_downgrade)`,
+      args: [droppedLaneBindings] },
+    "DROP TABLE lane_bindings_downgrade_guard",
+    "DROP TABLE transport_lane_bindings_v13_downgrade",
+    v12LaneIndex,
+    "DROP INDEX IF EXISTS idx_transport_outbox_account_pending",
+    "DROP INDEX IF EXISTS idx_transport_outbox_external",
+    "DROP INDEX IF EXISTS idx_transport_ingress_received",
+    "ALTER TABLE transport_outbox DROP COLUMN attempted_at",
+    "ALTER TABLE transport_outbox DROP COLUMN attachments_json",
+    "ALTER TABLE transport_outbox DROP COLUMN thread_ref",
+    "ALTER TABLE transport_outbox DROP COLUMN account_id",
+    v12SecretsTable,
+    migrationMarkerUpdate(
+      CURRENT_GATEWAY_SCHEMA_VERSION, CURRENT_GATEWAY_SCHEMA_NAME,
+      GATEWAY_TWELFTH_SCHEMA_VERSION, GATEWAY_TWELFTH_SCHEMA_NAME,
+    ),
+    "CREATE TEMP TABLE im_downgrade_marker_guard (valid INTEGER NOT NULL CHECK(valid = 1))",
+    { sql: `INSERT INTO im_downgrade_marker_guard SELECT COUNT(*) = 1
+        FROM gateway_schema_migrations WHERE version = ? AND name = ?`,
+      args: [GATEWAY_TWELFTH_SCHEMA_VERSION, GATEWAY_TWELFTH_SCHEMA_NAME] },
+    "DROP TABLE im_downgrade_marker_guard",
+  ], "write");
+  return { droppedLaneBindings, recreatedTransportSecrets };
 }
 
 async function validateSupervisionReportColumns(db: Pick<Client, "execute">): Promise<void> {
@@ -1432,6 +2033,100 @@ async function ensureProjectionEventsStatsTable(db: Client): Promise<void> {
   );
 }
 
+async function ensureDurableEventsTables(db: Client): Promise<void> {
+  for (const statement of DURABLE_EVENTS_SCHEMA) {
+    await db.execute(statement);
+  }
+  const expectedMeta: ReadonlyArray<readonly [string, string, boolean, boolean]> = [
+    ["id", "INTEGER", false, true],
+    ["durable_epoch", "TEXT", true, false],
+    ["durable_floor_seq", "INTEGER", true, false],
+    ["created_at", "INTEGER", true, false],
+    ["updated_at", "INTEGER", true, false],
+  ];
+  const metaInfo = await db.execute("PRAGMA table_info(durable_queue_meta)");
+  for (const [name, type, notnull, pk] of expectedMeta) {
+    const found = metaInfo.rows.some(
+      (row) =>
+        row.name === name
+        && row.type === type
+        && (!notnull || row.notnull === 1)
+        && (!pk || row.pk === 1),
+    );
+    if (!found) {
+      throw new Error(`invalid durable queue meta schema column durable_queue_meta.${name}`);
+    }
+  }
+  const expectedEvents: ReadonlyArray<readonly [string, string, boolean, boolean]> = [
+    ["seq", "INTEGER", false, true],
+    ["event_id", "TEXT", true, false],
+    ["daemon_epoch", "TEXT", true, false],
+    ["daemon_seq", "INTEGER", true, false],
+    ["topic", "TEXT", true, false],
+    ["kind", "TEXT", true, false],
+    ["occurred_at", "INTEGER", true, false],
+    ["payload_json", "TEXT", true, false],
+    ["payload_bytes", "INTEGER", true, false],
+  ];
+  const eventsInfo = await db.execute("PRAGMA table_info(durable_events)");
+  for (const [name, type, notnull, pk] of expectedEvents) {
+    const found = eventsInfo.rows.some(
+      (row) =>
+        row.name === name
+        && row.type === type
+        && (!notnull || row.notnull === 1)
+        && (!pk || row.pk === 1),
+    );
+    if (!found) {
+      throw new Error(`invalid durable events schema column durable_events.${name}`);
+    }
+  }
+  const expectedStats: ReadonlyArray<readonly [string, string, boolean, boolean]> = [
+    ["id", "INTEGER", false, true],
+    ["row_count", "INTEGER", true, false],
+    ["payload_bytes", "INTEGER", true, false],
+  ];
+  const statsInfo = await db.execute("PRAGMA table_info(durable_events_stats)");
+  for (const [name, type, notnull, pk] of expectedStats) {
+    const found = statsInfo.rows.some(
+      (row) =>
+        row.name === name
+        && row.type === type
+        && (!notnull || row.notnull === 1)
+        && (!pk || row.pk === 1),
+    );
+    if (!found) {
+      throw new Error(`invalid durable events stats schema column durable_events_stats.${name}`);
+    }
+  }
+  const [metaRow, statsRow, insertTriggerExists, deleteTriggerExists] = await Promise.all([
+    db.execute("SELECT 1 FROM durable_queue_meta WHERE id = 1 LIMIT 1"),
+    db.execute("SELECT 1 FROM durable_events_stats WHERE id = 1 LIMIT 1"),
+    objectExists(db, "trigger", "trg_durable_events_stats_insert"),
+    objectExists(db, "trigger", "trg_durable_events_stats_delete"),
+  ]);
+  const now = Date.now();
+  const statements: InStatement[] = [];
+  if (metaRow.rows.length === 0) {
+    statements.push({
+      sql: `INSERT OR IGNORE INTO durable_queue_meta
+            (id, durable_epoch, durable_floor_seq, created_at, updated_at)
+            VALUES (1, ?, 0, ?, ?)`,
+      args: [randomUUID(), now, now],
+    });
+  }
+  if (statsRow.rows.length === 0 || !insertTriggerExists || !deleteTriggerExists) {
+    statements.push(
+      `INSERT OR REPLACE INTO durable_events_stats (id, row_count, payload_bytes)
+       SELECT 1, COUNT(*), COALESCE(SUM(payload_bytes), 0) FROM durable_events`,
+      ...DURABLE_EVENTS_STATS_TRIGGERS,
+    );
+  }
+  if (statements.length > 0) {
+    await db.batch(statements, "write");
+  }
+}
+
 async function ensureDeliveryOutcomesLastEventIdColumn(db: Client): Promise<void> {
   if (!(await columnExists(db, "delivery_outcomes", "last_event_id"))) {
     await db.execute("ALTER TABLE delivery_outcomes ADD COLUMN last_event_id TEXT");
@@ -1502,6 +2197,7 @@ async function ensurePeerLinkTables(db: Client): Promise<void> {
     ["peer_dm_deliveries", "sender_name", "TEXT"],
     ["peer_dm_deliveries", "sender_kind", "TEXT"],
     ["peer_dm_deliveries", "sender_locality", "TEXT"],
+    ["peer_dm_deliveries", "sender_access", "TEXT"],
   ];
   for (const [table, column, ddl] of additiveColumns) {
     if (!(await columnExists(db, table, column))) {
@@ -1579,6 +2275,7 @@ async function ensurePeerLinkTables(db: Client): Promise<void> {
         "sender_name",
         "sender_kind",
         "sender_locality",
+        "sender_access",
         "created_at",
       ],
     ],
@@ -1652,6 +2349,132 @@ async function ensureMcpAclTables(db: Client): Promise<void> {
   }
 }
 
+async function ensureDeviceAccessTables(db: Client): Promise<void> {
+  for (const statement of DEVICE_ACCESS_SCHEMA) {
+    await db.execute(statement);
+  }
+  if (!(await columnExists(db, "owner_devices", "grant_revision"))) {
+    await db.execute(
+      "ALTER TABLE owner_devices ADD COLUMN grant_revision INTEGER NOT NULL DEFAULT 1",
+    );
+  }
+  if (!(await columnExists(db, "owner_devices", "resources_json"))) {
+    await db.execute(
+      "ALTER TABLE owner_devices ADD COLUMN resources_json TEXT NOT NULL DEFAULT '{}'",
+    );
+  }
+  if (!(await columnExists(db, "owner_devices", "operate_expires_at"))) {
+    await db.execute(
+      "ALTER TABLE owner_devices ADD COLUMN operate_expires_at INTEGER",
+    );
+  }
+  if (!(await columnExists(db, "owner_devices", "core_sync_pending"))) {
+    await db.execute(
+      "ALTER TABLE owner_devices ADD COLUMN core_sync_pending INTEGER NOT NULL DEFAULT 0",
+    );
+  }
+  if (!(await columnExists(db, "owner_devices", "last_synced_grant_revision"))) {
+    await db.execute(
+      "ALTER TABLE owner_devices ADD COLUMN last_synced_grant_revision INTEGER NOT NULL DEFAULT 0",
+    );
+  }
+  if (!(await columnExists(db, "owner_devices", "role"))) {
+    await db.execute(
+      "ALTER TABLE owner_devices ADD COLUMN role TEXT NOT NULL DEFAULT 'device' CHECK (role IN ('device', 'owner'))",
+    );
+  }
+  if (!(await columnExists(db, "owner_devices", "owner_name"))) {
+    await db.execute(
+      "ALTER TABLE owner_devices ADD COLUMN owner_name TEXT",
+    );
+  }
+  if (!(await columnExists(db, "remote_access_policy", "core_sync_pending"))) {
+    await db.execute(
+      "ALTER TABLE remote_access_policy ADD COLUMN core_sync_pending INTEGER NOT NULL DEFAULT 0",
+    );
+  }
+  if (!(await columnExists(db, "remote_access_policy", "last_synced_policy_revision"))) {
+    await db.execute(
+      "ALTER TABLE remote_access_policy ADD COLUMN last_synced_policy_revision INTEGER NOT NULL DEFAULT 0",
+    );
+  }
+  if (!(await columnExists(db, "remote_access_policy", "relay_consent_at"))) {
+    await db.execute(
+      "ALTER TABLE remote_access_policy ADD COLUMN relay_consent_at INTEGER",
+    );
+  }
+  if (!(await columnExists(db, "remote_access_policy", "relay_consent_host"))) {
+    await db.execute(
+      "ALTER TABLE remote_access_policy ADD COLUMN relay_consent_host TEXT",
+    );
+  }
+  await db.execute(
+    `UPDATE remote_access_policy
+     SET carrier_mode = 'direct',
+         relay_url = NULL
+     WHERE carrier_mode = 'relay'
+       AND (relay_consent_at IS NULL OR relay_consent_host IS NULL OR trim(relay_consent_host) = '')`,
+  );
+  if (!(await columnExists(db, "device_sessions", "last_activity_at"))) {
+    await db.execute(
+      "ALTER TABLE device_sessions ADD COLUMN last_activity_at INTEGER",
+    );
+  }
+  for (const [table, expected] of DEVICE_ACCESS_COLUMNS) {
+    const info = await db.execute(`PRAGMA table_info(${table})`);
+    for (const [name, type, notnull, pk] of expected) {
+      const found = info.rows.some(
+        (row) =>
+          row.name === name
+          && row.type === type
+          && (!notnull || row.notnull === 1)
+          && (!pk || Number(row.pk) > 0),
+      );
+      if (!found) throw new Error(`invalid device access schema column ${table}.${name}`);
+    }
+  }
+  await db.execute({
+    sql: `INSERT OR IGNORE INTO remote_access_policy
+            (id, enabled, carrier_mode, public_url, relay_url, policy_revision, updated_at)
+          VALUES (1, 0, 'direct', NULL, NULL, 1, 0)`,
+    args: [],
+  });
+}
+
+async function ensureRemoteTunnelNodesTable(db: Client): Promise<void> {
+  await db.execute(
+    `CREATE TABLE IF NOT EXISTS remote_tunnel_nodes (
+      node_id TEXT PRIMARY KEY,
+      public_key_fingerprint TEXT NOT NULL,
+      public_key_spki_b64 TEXT NOT NULL,
+      key_epoch INTEGER NOT NULL,
+      first_seen_at INTEGER NOT NULL,
+      last_seen_at INTEGER NOT NULL
+    )`,
+  );
+  const info = await db.execute("PRAGMA table_info(remote_tunnel_nodes)");
+  const expected: ReadonlyArray<readonly [string, string, boolean, boolean]> = [
+    ["node_id", "TEXT", false, true],
+    ["public_key_fingerprint", "TEXT", true, false],
+    ["public_key_spki_b64", "TEXT", true, false],
+    ["key_epoch", "INTEGER", true, false],
+    ["first_seen_at", "INTEGER", true, false],
+    ["last_seen_at", "INTEGER", true, false],
+  ];
+  for (const [name, type, notnull, pk] of expected) {
+    const found = info.rows.some(
+      (row) =>
+        row.name === name
+        && row.type === type
+        && (!notnull || row.notnull === 1)
+        && (!pk || Number(row.pk) > 0),
+    );
+    if (!found) {
+      throw new Error(`invalid remote tunnel nodes schema column remote_tunnel_nodes.${name}`);
+    }
+  }
+}
+
 async function ensureHookReceiptMergeAttemptsColumn(db: Client): Promise<void> {
   if (!(await columnExists(db, "hook_receipt_completion", "merge_attempts"))) {
     await db.execute(
@@ -1665,6 +2488,19 @@ async function ensureHookReceiptMergeAttemptsColumn(db: Client): Promise<void> {
   if (!column) {
     throw new Error("invalid hook receipt schema column hook_receipt_completion.merge_attempts");
   }
+}
+
+/**
+ * T-1234: one credential type. Creates `credentials`, copies every pre-existing bearer, device and
+ * human-cookie row into it (hashing plaintext cookies, scrubbing human_session), and installs the
+ * trigger that mirrors device-session revocation. Idempotent; runs on every open.
+ */
+async function ensureCredentialsTable(db: Client): Promise<void> {
+  for (const statement of CREDENTIALS_SCHEMA) {
+    await db.execute(statement);
+  }
+  await db.execute(DEVICE_SESSION_REVOKE_TRIGGER);
+  await migrateLegacyCredentials(db, Date.now());
 }
 
 async function ensureHumanSessionLocalityColumn(db: Client): Promise<void> {
@@ -1682,6 +2518,19 @@ async function ensureHumanSessionLocalityColumn(db: Client): Promise<void> {
   }
 }
 
+async function ensureRuntimeDescriptorStartedAtColumn(db: Client): Promise<void> {
+  if (!(await columnExists(db, "runtime_descriptors", "started_at"))) {
+    await db.execute("ALTER TABLE runtime_descriptors ADD COLUMN started_at INTEGER");
+  }
+  const info = await db.execute("PRAGMA table_info(runtime_descriptors)");
+  const column = info.rows.find(
+    (row) => row.name === "started_at" && row.type === "INTEGER" && row.notnull === 0,
+  );
+  if (!column) {
+    throw new Error("invalid runtime descriptors schema column runtime_descriptors.started_at");
+  }
+}
+
 async function columnExists(
   db: Client,
   table: string,
@@ -1696,7 +2545,7 @@ async function validateObjects(db: Client): Promise<void> {
     if (table.startsWith("processing_") || table.startsWith("hotcache_")) continue;
     if (isAdditiveTable(table)) continue;
     if (IDENTITY_UPGRADE_TABLES.has(table)) continue;
-    if (table.startsWith("hook_")) continue;
+    if (table.startsWith("hook_") || table.startsWith("im_")) continue;
     if (!(await objectExists(db, "table", table))) {
       throw new Error(`incomplete v0.1.0 Gateway schema: missing table ${table}`);
     }
@@ -1710,7 +2559,7 @@ async function validateObjects(db: Client): Promise<void> {
 
 async function validateObjectsBb(db: Client): Promise<void> {
   for (const table of GATEWAY_CANONICAL_TABLES) {
-    if (table.startsWith("processing_") || table.startsWith("hotcache_") || table === "hook_verdicts") continue;
+    if (table.startsWith("processing_") || table.startsWith("hotcache_") || table === "hook_verdicts" || table.startsWith("im_")) continue;
     if (isAdditiveTable(table)) continue;
     if (IDENTITY_UPGRADE_TABLES.has(table)) continue;
     if (!(await objectExists(db, "table", table))) {
@@ -1726,7 +2575,7 @@ async function validateObjectsBb(db: Client): Promise<void> {
 
 async function validateObjectsCb(db: Client): Promise<void> {
   for (const table of GATEWAY_CANONICAL_TABLES) {
-    if (table.startsWith("processing_") || table.startsWith("hotcache_") || table === "hook_verdicts") continue;
+    if (table.startsWith("processing_") || table.startsWith("hotcache_") || table === "hook_verdicts" || table.startsWith("im_")) continue;
     if (isAdditiveTable(table)) continue;
     if (table === "transport_ingress" || table === "transport_outbox") continue;
     if (!(await objectExists(db, "table", table))) {
@@ -1745,8 +2594,11 @@ async function validateRequiredObjects(
   beforeProcessing = false,
   beforeHotCache = false,
   beforeHookVerdicts = false,
+  beforeImMessaging = false,
 ): Promise<void> {
+  const skipIm = beforeProcessing || beforeHotCache || beforeHookVerdicts || beforeImMessaging;
   for (const table of GATEWAY_CANONICAL_TABLES) {
+    if (skipIm && (table.startsWith("im_") || isAdditiveTable(table))) continue;
     if (beforeProcessing && (table.startsWith("processing_") || table.startsWith("hotcache_")
       || table === "hook_verdicts" || isAdditiveTable(table))) {
       continue;

@@ -66,6 +66,10 @@ export type PeerAgentCapability =
   | "session.prompt"
   | "session.interrupt"
   | "session.hitl"
+  | "session.switchMode"
+  | "session.control"
+  | "session.terminal"
+  | "agent.lifecycle"
   | "dm";
 
 export type PeerThreadCapability = "thread.read" | "thread.post" | "thread.manage";
@@ -234,6 +238,12 @@ const streamEventFrameSchema = z.object({
   data: z.unknown(),
 });
 
+const streamInputFrameSchema = z.object({
+  t: z.literal("stream.input"),
+  streamId: z.string().min(1).max(128),
+  data: z.unknown(),
+});
+
 const streamCloseFrameSchema = z.object({
   t: z.literal("stream.close"),
   streamId: z.string().min(1).max(128),
@@ -260,6 +270,7 @@ export const peerFrameSchema = z.discriminatedUnion("t", [
   rpcResponseFrameSchema,
   streamOpenFrameSchema,
   streamEventFrameSchema,
+  streamInputFrameSchema,
   streamCloseFrameSchema,
   busDeliverFrameSchema,
 ]);

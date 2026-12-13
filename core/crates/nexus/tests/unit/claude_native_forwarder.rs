@@ -282,6 +282,101 @@ fn old_interruption_never_closes_newer_hook_or_native_input() {
 }
 
 #[test]
+fn stop_snapshot_cannot_settle_after_new_native_input_before_its_hook() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let owner = owner_case(&path);
+    let stop = owner.open_turn_snapshot_for_stop().unwrap();
+    let rows = vec![
+        native_rows()[0].clone(),
+        json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"root-user-new",
+            "parentUuid":"root-user-old","promptId":"prompt-new","timestamp":"2026-12-03T02:30:12.813Z",
+            "message":{"role":"user","content":"new native prompt"}}),
+    ];
+    write_rows(&path, &rows);
+    poll_case(&owner, &path);
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+    assert!(owner.has_open_turn(), "the predecessor's submit hook is still the latest hook");
+
+    assert!(
+        !owner.close_interrupted_open_turn_returned_to_composer(&stop),
+        "a prior Stop snapshot cannot publish idle across a newer native input"
+    );
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+}
+
+#[test]
+fn stop_snapshot_cannot_settle_after_distinct_input_in_the_same_millisecond() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let owner = owner_case(&path);
+    let old = native_rows()[0].clone();
+    write_rows(&path, std::slice::from_ref(&old));
+    poll_case(&owner, &path);
+    let stop = owner.open_turn_snapshot_for_stop().unwrap();
+
+    write_rows(&path, &[json!({
+        "type":"user", "isSidechain":false, "sessionId":"native", "uuid":"root-user-new",
+        "parentUuid":"root-user-old", "promptId":"prompt-new", "timestamp":old["timestamp"],
+        "message":{"role":"user", "content":"a distinct queued prompt"}
+    })]);
+    poll_case(&owner, &path);
+    assert!(owner.has_open_turn(), "the new submit hook has not arrived yet");
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+
+    assert!(
+        !owner.close_interrupted_open_turn_returned_to_composer(&stop),
+        "a distinct native input invalidates the prior Stop even at the same timestamp"
+    );
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+}
+
+#[test]
+fn stop_cannot_settle_hook_when_native_input_was_already_ahead_at_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let owner = owner_case(&path);
+    write_rows(&path, &[
+        native_rows()[0].clone(),
+        json!({"type":"user", "isSidechain":false, "sessionId":"native", "uuid":"root-user-new",
+            "parentUuid":"root-user-old", "promptId":"prompt-new", "timestamp":"2026-12-03T02:30:12.813Z",
+            "message":{"role":"user", "content":"a distinct queued prompt"}}),
+    ]);
+    poll_case(&owner, &path);
+    assert!(owner.has_open_turn(), "the new submit hook has not arrived yet");
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+
+    if let Some(stop) = owner.open_turn_snapshot_for_stop() {
+        assert!(
+            !owner.close_interrupted_open_turn_returned_to_composer(&stop),
+            "a new Stop snapshot cannot prove idle for a stale hook when native input is ahead"
+        );
+    }
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+}
+
+#[test]
+fn stop_can_settle_after_first_native_root_for_the_same_open_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let owner = owner_case(&path);
+    let stop = owner.open_turn_snapshot_for_stop().unwrap();
+
+    write_rows(&path, &native_rows()[..1]);
+    poll_case(&owner, &path);
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::NativeOpen);
+    assert!(
+        owner.close_interrupted_open_turn_returned_to_composer(&stop),
+        "a delayed matching native root confirms the captured prompt, not a successor"
+    );
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::VerifiedIdle);
+}
+
+#[test]
 fn native_interruption_respects_eof_history_and_exact_source_continuity() {
     for case in [
         "historical",
@@ -538,4 +633,618 @@ fn old_root_replay_cannot_reanchor_after_a_newer_native_input() {
             nexus_contracts::TurnState::VerifiedIdle
         );
     }
+}
+
+fn bridge_paths(dir: &Path) -> ClaudeNativeBridgePaths {
+    ClaudeNativeBridgePaths {
+        bridge_dir: dir.to_path_buf(),
+        settings_path: dir.join("settings.json"),
+        hook_log_path: dir.join("hooks.jsonl"),
+        message_delta_log_path: dir.join("message_display.jsonl"),
+        identity_path: dir.join("identity.env"),
+        statusline_path: dir.join("statusline.json"),
+    }
+}
+
+fn append_session_start(hooks_path: &Path, sid: &str, transcript: &Path) -> ClaudeHookRecord {
+    use std::io::Write;
+    let payload = json!({
+        "event": "SessionStart",
+        "at": 1796695280838_u64,
+        "payload": {
+            "session_id": sid,
+            "transcript_path": transcript.to_string_lossy(),
+            "source": "resume"
+        }
+    });
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(hooks_path)
+        .unwrap();
+    writeln!(file, "{payload}").unwrap();
+    drop(file);
+    let end_offset = std::fs::metadata(hooks_path).unwrap().len();
+    nexus_harness_claude::native::transcript::parse_hook_record(&payload, end_offset)
+}
+
+#[test]
+fn deferred_attach_binds_same_id_session_start_seen_before_online() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = bridge_paths(dir.path());
+    let transcript = dir.path().join("seed-session.jsonl");
+    std::fs::write(&transcript, "").unwrap();
+    // Pre-existing historical hook record before cold respawn.
+    let _old = append_session_start(&paths.hook_log_path, "seed-session", &transcript);
+
+    let owner = ClaudeTurnCompletion::for_resume(
+        Some("seed-session".into()),
+        Some(paths.hook_log_path.clone()),
+    );
+    // Simulate cold-boot defer_online window: fresh SessionStart arrives and forwarder advances
+    // state.offset past it BEFORE model reporting is attached.
+    let fresh = append_session_start(&paths.hook_log_path, "seed-session", &transcript);
+    let file_len = std::fs::metadata(&paths.hook_log_path).unwrap().len();
+    owner.observe_hooks(&[fresh], Some(file_len), true);
+
+    let captured = owner.capture_model_source(&paths, None).unwrap();
+    match captured {
+        ClaudeModelSource::Ready(source) => {
+            assert_eq!(source.root(), "seed-session");
+        }
+        ClaudeModelSource::Pending { .. } => {
+            panic!("T-1130: deferred attach must bind same-ID SessionStart observed before Online");
+        }
+    }
+}
+
+#[test]
+fn deferred_attach_binds_rotated_id_session_start_seen_before_online() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = bridge_paths(dir.path());
+    let old_transcript = dir.path().join("old-session.jsonl");
+    let new_transcript = dir.path().join("rotated-session.jsonl");
+    std::fs::write(&old_transcript, "").unwrap();
+    std::fs::write(&new_transcript, "").unwrap();
+    let _old = append_session_start(&paths.hook_log_path, "old-session", &old_transcript);
+
+    let owner = ClaudeTurnCompletion::for_resume(
+        Some("old-session".into()),
+        Some(paths.hook_log_path.clone()),
+    );
+    let fresh = append_session_start(&paths.hook_log_path, "rotated-session", &new_transcript);
+    let file_len = std::fs::metadata(&paths.hook_log_path).unwrap().len();
+    owner.observe_hooks(&[fresh], Some(file_len), true);
+
+    let captured = owner
+        .capture_model_source(&paths, Some(("old-session", old_transcript.as_path())))
+        .unwrap();
+    match captured {
+        ClaudeModelSource::Ready(source) => {
+            assert_eq!(source.root(), "rotated-session");
+        }
+        ClaudeModelSource::Pending { .. } => {
+            panic!("T-1130: deferred attach must bind rotated SessionStart observed before Online");
+        }
+    }
+}
+
+#[test]
+fn deferred_attach_fails_closed_on_conflicting_session_starts_before_online() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = bridge_paths(dir.path());
+    let t_a = dir.path().join("sid-a.jsonl");
+    let t_b = dir.path().join("sid-b.jsonl");
+    std::fs::write(&t_a, "").unwrap();
+    std::fs::write(&t_b, "").unwrap();
+    std::fs::write(&paths.hook_log_path, "").unwrap();
+
+    let owner = ClaudeTurnCompletion::for_resume(
+        Some("sid-seed".into()),
+        Some(paths.hook_log_path.clone()),
+    );
+    let r1 = append_session_start(&paths.hook_log_path, "sid-a", &t_a);
+    let r2 = append_session_start(&paths.hook_log_path, "sid-b", &t_b);
+    let file_len = std::fs::metadata(&paths.hook_log_path).unwrap().len();
+    owner.observe_hooks(&[r1, r2], Some(file_len), true);
+
+    let err = owner.capture_model_source(&paths, None);
+    assert!(
+        err.is_err(),
+        "T-1130: conflicting fresh SessionStart IDs before deferred attach must still fail closed"
+    );
+}
+
+#[test]
+fn claude_21334_attachment_chain_and_tool_use_interrupt_closes_open_turn() {
+    // Real Claude Code 2.1.334 transcript shape observed on live sessions:
+    // 1. `user` input row at T
+    // 2. `attachment` rows chained via parentUuid with timestamps slightly earlier than `user`
+    // 3. `assistant` row (tool_use) parented to the last `attachment`
+    // 4. `user` tool_result row (`Link`) parented to `assistant`
+    // 5. `user` harness interruption row (`interruptedMessageId` matching `assistant`) parented to `tool_result`
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let owner = owner_case(&path);
+    let rows = vec![
+        json!({
+            "type": "user",
+            "isSidechain": false,
+            "sessionId": "native",
+            "uuid": "u-root",
+            "parentUuid": null,
+            "promptId": "prompt-old",
+            "timestamp": "2026-12-03T02:30:08.500Z",
+            "message": {"role": "user", "content": "run a command"}
+        }),
+        json!({
+            "type": "attachment",
+            "isSidechain": false,
+            "sessionId": "native",
+            "uuid": "att-1",
+            "parentUuid": "u-root",
+            "timestamp": "2026-12-03T02:30:08.467Z"
+        }),
+        json!({
+            "type": "attachment",
+            "isSidechain": false,
+            "sessionId": "native",
+            "uuid": "att-2",
+            "parentUuid": "att-1",
+            "timestamp": "2026-12-03T02:30:08.520Z"
+        }),
+        json!({
+            "type": "assistant",
+            "isSidechain": false,
+            "sessionId": "native",
+            "uuid": "asst-1",
+            "parentUuid": "att-2",
+            "timestamp": "2026-12-03T02:30:09.100Z",
+            "message": {
+                "id": "msg-tool-1",
+                "role": "assistant",
+                "model": "claude-opus-5-5",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "sleep 10"}}]
+            }
+        }),
+        json!({
+            "type": "user",
+            "isSidechain": false,
+            "sessionId": "native",
+            "uuid": "tool-res-1",
+            "parentUuid": "asst-1",
+            "promptId": "prompt-old",
+            "timestamp": "2026-12-03T02:30:10.000Z",
+            "message": {
+                "role": "user",
+                "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "rejected"}]
+            }
+        }),
+        json!({
+            "type": "user",
+            "isSidechain": false,
+            "sessionId": "native",
+            "uuid": "int-1",
+            "parentUuid": "tool-res-1",
+            "promptId": "prompt-old",
+            "rowSource": "harness",
+            "interruptedMessageId": "msg-tool-1",
+            "timestamp": "2026-12-03T02:30:10.005Z",
+            "message": {
+                "role": "user",
+                "content": [{"type": "text", "text": "[Request interrupted by user for tool use]"}]
+            }
+        }),
+    ];
+    write_rows(&path, &rows);
+    poll_case(&owner, &path);
+    assert!(
+        !owner.has_open_turn(),
+        "T-1254: attachment chain + tool_result + harness interruption must close the open turn"
+    );
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle
+    );
+}
+
+#[test]
+fn attachment_chain_rejects_stale_assistant_message_id_and_sidechain_links() {
+    for case in ["stale-earlier-msg", "sidechain-attachment", "backdated-interrupt"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("native.jsonl");
+        std::fs::write(&path, "").unwrap();
+        let owner = owner_case(&path);
+        let mut rows = vec![
+            json!({
+                "type": "user",
+                "isSidechain": false,
+                "sessionId": "native",
+                "uuid": "u-root",
+                "parentUuid": null,
+                "promptId": "prompt-old",
+                "timestamp": "2026-12-03T02:30:08.500Z",
+                "message": {"role": "user", "content": "step"}
+            }),
+            json!({
+                "type": "attachment",
+                "isSidechain": case == "sidechain-attachment",
+                "sessionId": "native",
+                "uuid": "att-1",
+                "parentUuid": "u-root",
+                "timestamp": "2026-12-03T02:30:08.480Z"
+            }),
+            json!({
+                "type": "assistant",
+                "isSidechain": false,
+                "sessionId": "native",
+                "uuid": "asst-1",
+                "parentUuid": "att-1",
+                "timestamp": "2026-12-03T02:30:09.000Z",
+                "message": {"id": "msg-1", "role": "assistant", "model": "claude-opus-5-5", "content": []}
+            }),
+            json!({
+                "type": "user",
+                "isSidechain": false,
+                "sessionId": "native",
+                "uuid": "tr-1",
+                "parentUuid": "asst-1",
+                "promptId": "prompt-old",
+                "timestamp": "2026-12-03T02:30:09.200Z",
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}
+            }),
+            json!({
+                "type": "assistant",
+                "isSidechain": false,
+                "sessionId": "native",
+                "uuid": "asst-2",
+                "parentUuid": "tr-1",
+                "timestamp": "2026-12-03T02:30:09.500Z",
+                "message": {"id": "msg-2", "role": "assistant", "model": "claude-opus-5-5", "content": []}
+            }),
+            json!({
+                "type": "user",
+                "isSidechain": false,
+                "sessionId": "native",
+                "uuid": "tr-2",
+                "parentUuid": "asst-2",
+                "promptId": "prompt-old",
+                "timestamp": "2026-12-03T02:30:09.700Z",
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t2", "content": "rejected"}]}
+            }),
+            json!({
+                "type": "user",
+                "isSidechain": false,
+                "sessionId": "native",
+                "uuid": "int-1",
+                "parentUuid": "tr-2",
+                "promptId": "prompt-old",
+                "rowSource": "harness",
+                "interruptedMessageId": if case == "stale-earlier-msg" { "msg-1" } else { "msg-2" },
+                "timestamp": if case == "backdated-interrupt" { "2026-12-03T02:30:09.600Z" } else { "2026-12-03T02:30:09.800Z" },
+                "message": {"role": "user", "content": [{"type": "text", "text": "[Request interrupted by user]"}]}
+            }),
+        ];
+        if case == "sidechain-attachment" {
+            rows[6]["interruptedMessageId"] = json!("msg-2");
+        }
+        write_rows(&path, &rows);
+        poll_case(&owner, &path);
+        assert!(
+            owner.has_open_turn(),
+            "T-1254 negative control ({case}) must remain open"
+        );
+    }
+}
+
+#[test]
+fn reused_prompt_id_on_queued_submit_closes_on_fresh_stop_and_rejects_stale_stop() {
+    let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+    let submit = |pid: &str, offset: u64, at: u64| {
+        nexus_harness_claude::native::transcript::parse_hook_record(
+            &json!({
+                "event": "UserPromptSubmit",
+                "at": at,
+                "payload": {"session_id": "native", "prompt_id": pid, "prompt": "hello"}
+            }),
+            offset,
+        )
+    };
+    let stop = |pid: &str, offset: u64, at: u64| {
+        nexus_harness_claude::native::transcript::parse_hook_record(
+            &json!({
+                "event": "Stop",
+                "at": at,
+                "payload": {"session_id": "native", "prompt_id": pid, "stop_hook_active": false}
+            }),
+            offset,
+        )
+    };
+
+    // Exact PA 8.2 live hooks.jsonl sequence (00:00:34 -> 00:01:03):
+    // Turn 1 opens and closes with prompt_id `13d6773d`.
+    owner.observe_hooks(&[submit("13d6773d", 100, 1_000)], Some(100), true);
+    assert!(owner.has_open_turn());
+    owner.observe_hooks(&[stop("13d6773d", 200, 2_000)], Some(200), true);
+    assert!(!owner.has_open_turn());
+
+    // Turn 2 (queued mid-turn) fires UserPromptSubmit reusing prior closed prompt_id `13d6773d`,
+    // then finishes with Stop carrying a fresh prompt_id `a17fa1b1`.
+    owner.observe_hooks(&[submit("13d6773d", 300, 2_014)], Some(300), true);
+    assert!(owner.has_open_turn());
+    owner.observe_hooks(&[stop("13d6773d", 350, 2_000)], Some(350), true);
+    assert!(
+        owner.has_open_turn(),
+        "the previous turn's delayed Stop is not proof that its reused-ID successor ended"
+    );
+    owner.observe_hooks(&[stop("a17fa1b1", 400, 10_000)], Some(400), true);
+    assert!(
+        !owner.has_open_turn(),
+        "T-1255: Stop with fresh prompt_id must close sole open turn whose UserPromptSubmit reused a prior closed prompt_id"
+    );
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle
+    );
+
+    // Negative control 1: a late/duplicate Stop carrying an ALREADY-CLOSED prompt_id (`13d6773d`)
+    // must NEVER close a newer turn opened with a fresh prompt_id (`fresh-3`).
+    owner.observe_hooks(&[submit("fresh-3", 500, 11_000)], Some(500), true);
+    assert!(owner.has_open_turn());
+    owner.observe_hooks(&[stop("13d6773d", 600, 11_500)], Some(600), true);
+    assert!(
+        owner.has_open_turn(),
+        "stale Stop for already-closed prompt_id must not close fresh open turn"
+    );
+    owner.observe_hooks(&[stop("fresh-3", 700, 12_000)], Some(700), true);
+    assert!(!owner.has_open_turn());
+
+    // Negative control 2: overlapping submits (ambiguous) with mismatched Stop must stay open.
+    owner.observe_hooks(&[submit("13d6773d", 800, 13_000)], Some(800), true);
+    owner.observe_hooks(&[submit("13d6773d", 900, 13_100)], Some(900), true);
+    owner.observe_hooks(&[stop("brand-new-overlap", 1000, 14_000)], Some(1000), true);
+    assert!(
+        owner.has_open_turn(),
+        "ambiguous overlapping turns must not close on mismatched Stop"
+    );
+}
+
+#[test]
+fn session_start_compact_clears_open_turn_while_startup_stays_fail_closed() {
+    let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+    let submit = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "UserPromptSubmit",
+            "at": 1_000,
+            "payload": {"session_id": "native", "prompt_id": "p1", "prompt": "hello"}
+        }),
+        100,
+    );
+    owner.observe_hooks(&[submit], Some(100), true);
+    assert!(owner.has_open_turn());
+
+    // SessionStart(source="startup") on same session while open stays fail-closed.
+    let startup = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "SessionStart",
+            "at": 1_500,
+            "payload": {"session_id": "native", "source": "startup"}
+        }),
+        150,
+    );
+    owner.observe_hooks(&[startup], Some(150), true);
+    assert!(
+        owner.has_open_turn(),
+        "SessionStart(startup) must not close an open turn"
+    );
+
+    // An operator `/compact` (manual PreCompact, which Claude only runs between turns) followed
+    // by SessionStart(source="compact") proves the still-open turn is stale and clears it.
+    let manual = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "PreCompact",
+            "at": 1_800,
+            "payload": {"session_id": "native", "prompt_id": "pc-manual", "trigger": "manual"}
+        }),
+        180,
+    );
+    owner.observe_hooks(&[manual], Some(180), true);
+    assert!(owner.has_open_turn(), "PreCompact alone does not end a turn");
+    let compact = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "SessionStart",
+            "at": 2_000,
+            "payload": {"session_id": "native", "source": "compact"}
+        }),
+        200,
+    );
+    owner.observe_hooks(&[compact], Some(200), true);
+    assert!(
+        !owner.has_open_turn(),
+        "T-1255: SessionStart(source=compact) must clear stuck open turn"
+    );
+    assert_eq!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle
+    );
+}
+
+struct Noopobserver;
+#[async_trait::async_trait]
+impl nexus_pty::TurnAcceptanceObserver for Noopobserver {
+    async fn accepted(&self) {}
+}
+
+#[tokio::test]
+async fn manual_hook_for_other_instructions_cannot_credit_queued_compact() {
+    let owner = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let queued = owner.register_accepted_input(
+        "/compact keep the build output", Arc::new(Noopobserver),
+    );
+    let hook = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "PreCompact", "at": 5_000,
+            "payload": {
+                "session_id": "native", "trigger": "manual",
+                "custom_instructions": "keep the device enrollment notes"
+            }
+        }),
+        200,
+    );
+    owner.observe_hooks(&[hook], Some(200), true);
+    assert!(
+        !queued.has_bound_receipt() && !queued.was_accepted(),
+        "a manual compaction with different custom instructions is not this queued /compact"
+    );
+}
+
+#[test]
+fn delayed_manual_compact_completion_cannot_clear_newer_native_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let owner = owner_case(&path);
+    let pre = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({"event":"PreCompact", "at":1796265011000_u64,
+               "payload":{"session_id":"native","trigger":"manual"}}),
+        200,
+    );
+    owner.observe_hooks(&[pre], Some(200), true);
+
+    // The transcript reader observes the successor first, before its submit hook.
+    write_rows(&path, &[
+        native_rows()[0].clone(),
+        json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"root-user-new",
+            "parentUuid":"root-user-old","promptId":"prompt-new","timestamp":"2026-12-03T02:30:12.813Z",
+            "message":{"role":"user","content":"new native prompt"}}),
+    ]);
+    poll_case(&owner, &path);
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+
+    // The compact completion was written earlier than the successor input, but
+    // reaches the turn tracker later because hooks and transcript have separate readers.
+    let completed = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({"event":"SessionStart", "at":1796265012000_u64,
+               "payload":{"session_id":"native","source":"compact"}}),
+        300,
+    );
+    owner.observe_hooks(&[completed], Some(300), true);
+    assert_ne!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle,
+        "a manual compact completion cannot promote the lane to idle across newer native input"
+    );
+}
+
+#[tokio::test]
+async fn auto_compaction_does_not_credit_pending_manual_compact() {
+    let owner = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let reg = owner.register_accepted_input("/compact", Arc::new(Noopobserver));
+    let auto = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "PreCompact",
+            "at": 5_000,
+            "payload": {"session_id": "native", "prompt_id": "other-turn", "trigger": "auto"}
+        }),
+        200,
+    );
+    owner.observe_hooks(&[auto], Some(200), true);
+    assert!(
+        !reg.has_bound_receipt() && !reg.was_accepted(),
+        "automatic compaction is not a receipt for a pending user /compact"
+    );
+}
+
+#[test]
+fn delayed_manual_compact_completion_cannot_clear_newer_submit_hook() {
+    let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+    let mut observe = |offset, payload| {
+        let hook =
+            nexus_harness_claude::native::transcript::parse_hook_record(&payload, offset);
+        owner.observe_hooks(&[hook], Some(offset), true);
+    };
+    observe(
+        100,
+        json!({"event":"UserPromptSubmit", "at":1_000,
+               "payload":{"session_id":"native","prompt_id":"old","prompt":"old prompt"}}),
+    );
+    observe(
+        200,
+        json!({"event":"PreCompact", "at":2_000,
+               "payload":{"session_id":"native","trigger":"manual"}}),
+    );
+    observe(
+        300,
+        json!({"event":"UserPromptSubmit", "at":4_000,
+               "payload":{"session_id":"native","prompt_id":"new","prompt":"new prompt"}}),
+    );
+    assert!(owner.has_open_turn());
+    // Hook ingestion has observed the new submit, but the independently read
+    // transcript has not observed it. A delayed completion for the earlier
+    // compaction keeps its original event time.
+    observe(
+        400,
+        json!({"event":"SessionStart", "at":3_000,
+               "payload":{"session_id":"native","source":"compact"}}),
+    );
+    assert!(
+        owner.has_open_turn(),
+        "an older compaction completion must not close a newer submit visible only in hooks"
+    );
+    assert_ne!(
+        owner.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle
+    );
+}
+
+#[test]
+fn in_turn_auto_compaction_does_not_end_the_foreground_prompt() {
+    let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+    let records = [
+        json!({"event": "UserPromptSubmit", "at": 1_000,
+               "payload": {"session_id": "native", "prompt_id": "p1", "prompt": "hello"}}),
+        json!({"event": "PreCompact", "at": 2_000,
+               "payload": {"session_id": "native", "prompt_id": "p1", "trigger": "auto"}}),
+        json!({"event": "SessionStart", "at": 3_000,
+               "payload": {"session_id": "native", "source": "compact"}}),
+        json!({"event": "Stop", "at": 4_000,
+               "payload": {"session_id": "native", "prompt_id": "p1", "stop_hook_active": false}}),
+    ];
+    for (i, payload) in records.iter().enumerate() {
+        let offset = (i as u64 + 1) * 100;
+        let hook = nexus_harness_claude::native::transcript::parse_hook_record(payload, offset);
+        owner.observe_hooks(&[hook], Some(offset), true);
+        assert_eq!(
+            owner.has_open_turn(), i < 3,
+            "automatic compaction's context replacement is not the foreground Stop (step {})", i
+        );
+    }
+}
+
+#[tokio::test]
+async fn pre_compact_hook_credits_pending_slash_compact_prompt_only() {
+    let owner = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let compact_obs = Arc::new(Noopobserver);
+    let normal_obs = Arc::new(Noopobserver);
+    let reg_compact = owner.register_accepted_input("/compact", compact_obs);
+    let reg_normal = owner.register_accepted_input("hello world", normal_obs);
+
+    let pre_compact = nexus_harness_claude::native::transcript::parse_hook_record(
+        &json!({
+            "event": "PreCompact",
+            "at": 5_000,
+            "payload": {"session_id": "native", "prompt_id": "pc1", "trigger": "manual"}
+        }),
+        200,
+    );
+    owner.observe_hooks(&[pre_compact], Some(200), true);
+    assert!(
+        reg_compact.has_bound_receipt() && reg_compact.was_accepted(),
+        "T-1255: PreCompact hook must credit a pending verbatim /compact prompt immediately"
+    );
+    assert!(
+        !reg_normal.has_bound_receipt() && !reg_normal.was_accepted(),
+        "PreCompact must never credit an ordinary non-compact prompt"
+    );
 }

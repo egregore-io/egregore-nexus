@@ -190,10 +190,7 @@ pub(crate) fn kind_token(k: Kind) -> &'static str {
 
 /// The tier token stored on `sessions.tier`.
 pub(crate) fn tier_token(t: Tier) -> &'static str {
-    match t {
-        Tier::Agent => "agent",
-        Tier::Admin => "admin",
-    }
+    t.token()
 }
 
 pub(crate) fn claude_resume_session_id(args: &[String]) -> Option<&str> {
@@ -327,7 +324,7 @@ pub(crate) fn codex_resume_agent_owner_matches(
 ) -> bool {
     match spawn_identity_policy(req) {
         SpawnIdentityPolicy::Implicit => true,
-        SpawnIdentityPolicy::ExplicitName => {
+        SpawnIdentityPolicy::ExplicitName | SpawnIdentityPolicy::FreshName => {
             owner.project == project && req.name.as_deref() == owner.name.as_deref()
         }
         SpawnIdentityPolicy::ExplicitAgentId => {
@@ -343,7 +340,7 @@ pub(crate) fn codex_resume_session_owner_matches(
 ) -> bool {
     match spawn_identity_policy(req) {
         SpawnIdentityPolicy::Implicit => true,
-        SpawnIdentityPolicy::ExplicitName => {
+        SpawnIdentityPolicy::ExplicitName | SpawnIdentityPolicy::FreshName => {
             owner.project == project && req.name.as_deref() == owner.name.as_deref()
         }
         SpawnIdentityPolicy::ExplicitAgentId => req.name.as_deref() == owner.agent_id.as_deref(),

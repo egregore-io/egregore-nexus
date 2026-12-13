@@ -1,0 +1,21 @@
+version = 1
+id = "voice-cleanup"
+event = "before_send"
+order = 10
+timeout_ms = 9000
+on_failure = "continue"
+enabled = true
+
+[handler]
+kind = "local"
+entry = "entry.mjs"
+entrypoint = "voiceCleanupBeforeSend"
+run = ["node", "{entry}"]
+pass_env = [
+  "CODEX_HOME",
+  "XDG_RUNTIME_DIR",
+  "DBUS_SESSION_BUS_ADDRESS",
+  "VOICE_CLEANUP_MODEL",
+  "VOICE_CLEANUP_TIMEOUT_MS",
+  "VOICE_CLEANUP_CODEX_BIN",
+]

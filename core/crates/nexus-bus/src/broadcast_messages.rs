@@ -10,16 +10,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use futures::future::join_all;
 use libsql::params;
 
 use nexus_common::{new_message_id, NexusError};
 use nexus_contracts::enums::{Kind, Scope};
-use nexus_contracts::ids::{MessageId, ProjectId, ThreadId, TopicId};
+use nexus_contracts::ids::{AgentId, MessageId, ProjectId, ThreadId, TopicId};
 use nexus_contracts::message::{Message, Provenance};
-use nexus_contracts::ports::{Caller, CommittedExplicitSend, DispatchPort, ExplicitSendObserver};
+use nexus_contracts::ports::{
+    Caller, CommittedExplicitSend, DispatchPort, EventSink, ExplicitSendObserver,
+};
 use nexus_contracts::DeliveryTiming;
-use nexus_store::repos::{DeliveryObligations, NewDeliveryObligation};
+use nexus_store::repos::{DeliveryObligations, Messages, NewDeliveryObligation};
 use nexus_store::Store;
 
 use crate::router::Recipient;
@@ -33,6 +36,9 @@ pub(crate) struct WriteSpec<'a> {
     /// DM display recipient. Normal runtime DMs derive this from the resolved recipient; local
     /// operator DMs have no runtime recipient, so they set it explicitly for read views.
     pub dm_name: Option<String>,
+    /// Durable DM recipient identity id for human-owner / local-operator DMs that carry no runtime
+    /// recipients.
+    pub dm_agent_id: Option<AgentId>,
     /// Thread NAME (for the in-band provenance tag); `None` for DMs/topics.
     pub thread_name: Option<String>,
     /// Topic name (for provenance); `None` otherwise.
@@ -67,7 +73,9 @@ pub(crate) struct WriteSpec<'a> {
 pub(crate) async fn broadcast_messages(
     store: &Arc<Store>,
     realtime: &Arc<dyn DispatchPort>,
+    events: Option<&Arc<dyn EventSink>>,
     caller: &Caller,
+    pull_consumers: &[String],
     spec: WriteSpec<'_>,
     summary: Option<String>,
     body: String,
@@ -78,6 +86,7 @@ pub(crate) async fn broadcast_messages(
     created_at: i64,
     idempotency_key: Option<&str>,
     sender_kind: Kind,
+    from_agent_id: Option<AgentId>,
     explicit_send_commit: Option<(Arc<dyn ExplicitSendObserver>, CommittedExplicitSend)>,
 ) -> Result<(MessageId, u32), NexusError> {
     let message_id = new_message_id();
@@ -119,6 +128,9 @@ pub(crate) async fn broadcast_messages(
             serde_json::Value::Bool(true),
         );
     }
+    crate::agent::normalize_admission(effective_metadata.as_mut())
+        .map_err(|error| NexusError::Invalid(error.message))?;
+    let bus_envelope = crate::agent::envelope(effective_metadata.as_ref()).cloned();
     let metadata_json = effective_metadata
         .map(|value| serde_json::to_string(&value))
         .transpose()
@@ -134,7 +146,7 @@ pub(crate) async fn broadcast_messages(
             .recipients
             .first()
             .and_then(|r| r.agent_id.as_ref().map(|id| id.0.clone())),
-        Scope::Dm => None,
+        Scope::Dm => spec.dm_agent_id.as_ref().map(|id| id.0.clone()),
         Scope::Thread | Scope::Topic => None,
     };
     let to_name = match msg.scope {
@@ -170,12 +182,24 @@ pub(crate) async fn broadcast_messages(
     // separate from the boot-scoped rich message row: after a daemon restart only this payload,
     // stable recipient and idempotency identity are needed to resume unsettled delivery.
     let continuity_payload = if store.has_split_authority() {
+        let mut capsule = serde_json::json!({
+            "message": msg,
+            "deliveryTiming": delivery_timing,
+            "producer": crate::agent::producer(caller),
+        });
+        if let Some(envelope) = bus_envelope {
+            if let Some(key) = idempotency_key.filter(|k| k.starts_with("bus:")) {
+                // Transport-owned fields, never copied from client metadata. Persist the
+                // replay witness in the same transaction as the admission, not on wake.
+                capsule["admission"] = serde_json::json!({
+                    "owner": crate::agent::receipt_owner(caller), "key": key, "at": created_at,
+                });
+            }
+            capsule["busEnvelope"] = envelope;
+        }
         Some(
-            serde_json::to_string(&serde_json::json!({
-                "message": msg,
-                "deliveryTiming": delivery_timing,
-            }))
-            .map_err(|error| NexusError::Store(error.to_string()))?,
+            serde_json::to_string(&capsule)
+                .map_err(|error| NexusError::Store(error.to_string()))?,
         )
     } else {
         None
@@ -183,34 +207,51 @@ pub(crate) async fn broadcast_messages(
     let obligations = store
         .has_split_authority()
         .then(|| DeliveryObligations::new(store));
-    let mut inserted_obligations: Vec<(String, String)> = Vec::new();
+    let mut inserted_obligations: Vec<String> = Vec::new();
     if let (Some(obligations), Some(continuity_payload)) = (&obligations, continuity_payload) {
+        let mut batch = Vec::with_capacity(delivered.len() + pull_consumers.len());
         for recipient in &delivered {
             let recipient_agent_id = recipient
                 .agent_id
                 .as_ref()
                 .map(|id| id.0.clone())
                 .unwrap_or_else(|| recipient.session.0.clone());
-            if let Err(error) = obligations
-                .insert(NewDeliveryObligation {
-                    message_id: msg.id.0.clone(),
-                    recipient_agent_id: recipient_agent_id.clone(),
-                    recipient_runtime_id: Some(recipient.session.0.clone()),
-                    payload_json: continuity_payload.clone(),
-                    dedupe_key: format!("delivery:{}:{recipient_agent_id}", msg.id.0),
-                    attempt: 0,
-                    state: "pending".into(),
-                    created_at,
-                })
-                .await
-            {
-                for (agent_id, _) in &inserted_obligations {
-                    let _ = obligations.remove(&msg.id.0, agent_id).await;
-                }
-                return Err(error);
-            }
-            inserted_obligations.push((recipient_agent_id, recipient.session.0.clone()));
+            batch.push(NewDeliveryObligation {
+                message_id: msg.id.0.clone(),
+                dedupe_key: format!("delivery:{}:{recipient_agent_id}", msg.id.0),
+                recipient_agent_id,
+                recipient_runtime_id: Some(recipient.session.0.clone()),
+                payload_json: continuity_payload.clone(),
+                attempt: 0,
+                state: "pending".into(),
+                created_at,
+            });
         }
+        if !pull_consumers.is_empty() {
+            // A legacy publish has a text body. Convert it at the producer boundary;
+            // the durable bus treats the envelope as opaque from here on. The
+            // allocation trigger applies each consumer's own default TTL.
+            let payload =
+                serde_json::json!({"producer":crate::agent::producer(caller),"busEnvelope":{
+                    "id": msg.id.0, "messageId": msg.id.0, "origin": msg.from,
+                    "channel": spec.topic_name, "acceptedAt": created_at,
+                    "contentType": "text/plain; charset=utf-8",
+                    "payload": STANDARD.encode(msg.body.as_bytes()),
+                }})
+                .to_string();
+            batch.extend(pull_consumers.iter().map(|id| NewDeliveryObligation {
+                message_id: msg.id.0.clone(),
+                recipient_agent_id: id.clone(),
+                recipient_runtime_id: None,
+                payload_json: payload.clone(),
+                dedupe_key: format!("delivery:{}:{id}", msg.id.0),
+                attempt: 0,
+                state: "queued".into(),
+                created_at,
+            }));
+        }
+        obligations.insert_batch(&batch).await?;
+        inserted_obligations.extend(batch.into_iter().map(|o| o.recipient_agent_id));
     }
 
     // libsql's public transactional-batch API is string-only. The schema-owned write-only view
@@ -277,7 +318,10 @@ pub(crate) async fn broadcast_messages(
                     provenance_json,
                     msg.project.0.clone(),
                     msg.created_at,
-                    caller.agent_id.as_ref().map(|id| id.0.clone()),
+                    from_agent_id
+                        .as_ref()
+                        .or(caller.agent_id.as_ref())
+                        .map(|id| id.0.clone()),
                     to_agent_id,
                     caller.session.0.clone(),
                     idempotency_key.map(str::to_string),
@@ -309,8 +353,10 @@ pub(crate) async fn broadcast_messages(
                         }
                     } else if store_clone.has_split_authority() && !cleanup_obligations.is_empty() {
                         let obligations = DeliveryObligations::new(&store_clone);
-                        for (agent_id, _) in &cleanup_obligations {
-                            let _ = obligations.remove(&msg_id_for_cleanup, agent_id).await;
+                        for agent_id in &cleanup_obligations {
+                            let _ = obligations
+                                .abort_admission(&msg_id_for_cleanup, agent_id)
+                                .await;
                         }
                     }
                     res
@@ -323,8 +369,8 @@ pub(crate) async fn broadcast_messages(
             Err(err) => {
                 let _ = tx.rollback(&err).await;
                 if let Some(obligations) = &obligations {
-                    for (agent_id, _) in &inserted_obligations {
-                        let _ = obligations.remove(&msg.id.0, agent_id).await;
+                    for agent_id in &inserted_obligations {
+                        let _ = obligations.abort_admission(&msg.id.0, agent_id).await;
                     }
                 }
                 Err(err)
@@ -343,7 +389,10 @@ pub(crate) async fn broadcast_messages(
         let body_param = msg.body.clone();
         let project_param = msg.project.0.clone();
         let created_at_param = msg.created_at;
-        let from_agent_param = caller.agent_id.as_ref().map(|id| id.0.clone());
+        let from_agent_param = from_agent_id
+            .as_ref()
+            .or(caller.agent_id.as_ref())
+            .map(|id| id.0.clone());
         let sender_session_param = caller.session.0.clone();
         let idempotency_param = idempotency_key.map(str::to_string);
         let delivery_timing_param = delivery_timing.as_str();
@@ -384,8 +433,10 @@ pub(crate) async fn broadcast_messages(
                 }
             } else if store_clone.has_split_authority() && !cleanup_obligations.is_empty() {
                 let obligations = DeliveryObligations::new(&store_clone);
-                for (agent_id, _) in &cleanup_obligations {
-                    let _ = obligations.remove(&msg_id_for_cleanup, agent_id).await;
+                for agent_id in &cleanup_obligations {
+                    let _ = obligations
+                        .abort_admission(&msg_id_for_cleanup, agent_id)
+                        .await;
                 }
             }
             res.map(|_| ())
@@ -395,7 +446,18 @@ pub(crate) async fn broadcast_messages(
     };
     write_result?;
 
-    // ---- Post-release: ring each recipient's bell (durable rows already exist). ----
+    // ---- Post-release: project message.accepted BEFORE waking recipients so ----
+    // ---- any immediate delivery.settled error observes bus_messages on Gateway. ----
+    if let Some(events) = events {
+        for effect in Messages::new(store)
+            .gateway_projection_effects(&msg.id)
+            .await?
+        {
+            events.project(effect).await;
+        }
+    }
+
+    // ---- Ring each recipient's bell (durable rows and projections already emitted). ----
     let bell_results = join_all(delivered.iter().map(|recipient| {
         let realtime = realtime.clone();
         let session = recipient.session.clone();
@@ -418,7 +480,7 @@ pub(crate) async fn broadcast_messages(
         }
     }
 
-    Ok((message_id, delivered.len() as u32))
+    Ok((message_id, (delivered.len() + pull_consumers.len()) as u32))
 }
 
 fn scope_token(s: Scope) -> &'static str {

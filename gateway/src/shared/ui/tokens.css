@@ -293,6 +293,24 @@ body {
 }
 
 /* Reduced motion: kill the streaming animations, keep the caret visible. */
+/* Phone layout (T-1204): text fields at 16 px so iOS does not zoom on focus, and the sign-in
+   card's controls get 44 px tap targets. The shell itself switches in AppShell (useIsPhone). */
+@media (max-width: 639px) {
+  input,
+  textarea,
+  select,
+  [contenteditable="true"] {
+    font-size: 16px;
+  }
+  [data-login-card] button,
+  [data-login-card] input {
+    min-height: 44px;
+  }
+  [data-login-card] h1 {
+    font-size: 22px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

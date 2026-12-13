@@ -74,7 +74,7 @@ class PipelineServiceTests(unittest.TestCase):
 import importlib.abc, sys
 class NoSDK(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname == 'egregore_nexus' or fullname.startswith('egregore_nexus.'):
+        if fullname == 'egregore.nexus' or fullname.startswith('egregore.nexus.'):
             raise AssertionError('direct worker attempted SDK import')
 sys.meta_path.insert(0, NoSDK())
 import nexus_pact_recorder.pipeline_service

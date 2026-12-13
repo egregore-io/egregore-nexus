@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { asLocalOperatorHandler } from "../../test/localOperator";
 
 const authMocks = vi.hoisted(() => ({
   currentHuman: vi.fn(),
@@ -62,7 +63,7 @@ describe("/api/agui/observe?session warm ingress", () => {
     const submitCommand = vi.fn(async () => ({ warmed: true }));
     const { observeScoped } = await import("./agui.observe");
     const { localOperatorCaller } = await import("@server/auth/webAuthMode");
-    const response = await observeScoped(
+    const response = await asLocalOperatorHandler(observeScoped)(
       new Request("http://localhost/api/agui/observe?session=ben"),
       { submitCommand },
     );
@@ -105,7 +106,7 @@ describe("/api/agui/observe?session warm ingress", () => {
     const { getReadDb } = await import("@drizzle/client");
     vi.mocked(getReadDb).mockClear();
 
-    const response = await observeScoped(
+    const response = await asLocalOperatorHandler(observeScoped)(
       new Request("http://localhost/api/agui/observe?session=ben"),
       { submitCommand, canonicalDb: () => canonicalDb as never },
     );
@@ -144,7 +145,7 @@ describe("/api/agui/observe?session warm ingress", () => {
     };
     const { observeScoped } = await import("./agui.observe");
 
-    const response = await observeScoped(
+    const response = await asLocalOperatorHandler(observeScoped)(
       new Request("http://localhost/api/agui/observe?session=stale-ben&agentId=a_ben"),
       { submitCommand, canonicalDb: () => canonicalDb as never },
     );
@@ -180,7 +181,7 @@ describe("/api/agui/observe?session warm ingress", () => {
       "session=valid-alias&agentId=a_missing",
       "agentId=a_missing",
     ]) {
-      const response = await observeScoped(
+      const response = await asLocalOperatorHandler(observeScoped)(
         new Request(`http://localhost/api/agui/observe?${query}`),
         { submitCommand, canonicalDb: () => canonicalDb as never },
       );
@@ -230,7 +231,7 @@ describe("/api/agui/observe?session warm ingress", () => {
     const agui = await import("@server/agui/http");
     const { observeScoped } = await import("./agui.observe");
 
-    const response = await observeScoped(
+    const response = await asLocalOperatorHandler(observeScoped)(
       new Request("http://localhost/api/agui/observe?agentId=a_managed", {
         headers: { cookie: "nexus_human=human-cookie" },
       }),
@@ -291,7 +292,7 @@ describe("/api/agui/observe?session warm ingress", () => {
     };
     const { observeScoped } = await import("./agui.observe");
 
-    const response = await observeScoped(
+    const response = await asLocalOperatorHandler(observeScoped)(
       new Request("http://localhost/api/agui/observe?session=managed", {
         headers: { cookie: "nexus_human=human-cookie" },
       }),
@@ -322,7 +323,7 @@ describe("/api/agui/observe?session warm ingress", () => {
     };
     const { observeScoped } = await import("./agui.observe");
 
-    const response = await observeScoped(
+    const response = await asLocalOperatorHandler(observeScoped)(
       new Request("http://localhost/api/agui/observe?session=duplicate"),
       { submitCommand, canonicalDb: () => canonicalDb as never },
     );
@@ -346,7 +347,7 @@ describe("/api/agui/observe?session warm ingress", () => {
     );
     const { observeScoped } = await import("./agui.observe");
 
-    const response = await observeScoped(
+    const response = await asLocalOperatorHandler(observeScoped)(
       new Request("http://localhost/api/agui/observe?session=duplicate-owner"),
       { submitCommand },
     );
@@ -376,7 +377,7 @@ describe("/api/agui/observe?session warm ingress", () => {
     );
     const { observeScoped } = await import("./agui.observe");
 
-    const response = await observeScoped(
+    const response = await asLocalOperatorHandler(observeScoped)(
       new Request("http://localhost/api/agui/observe?session=duplicate-whoami"),
       { submitCommand },
     );
@@ -403,7 +404,7 @@ describe("/api/agui/observe?session warm ingress", () => {
     vi.mocked(queries.whoamiRow).mockRejectedValueOnce(new Error("projection unavailable"));
     const { observeScoped } = await import("./agui.observe");
 
-    const response = await observeScoped(
+    const response = await asLocalOperatorHandler(observeScoped)(
       new Request("http://localhost/api/agui/observe?session=ben"),
       { submitCommand },
     );

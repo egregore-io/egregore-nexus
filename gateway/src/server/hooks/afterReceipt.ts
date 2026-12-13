@@ -11,7 +11,7 @@ import type {
 } from "@shared/types";
 
 import type { CanonicalProjectionEvent } from "../projection/apply";
-import { callDaemonQuery, type DaemonIpcCaller } from "../daemon/ipc";
+import { GATEWAY_SERVICE_IPC_CALLER, callDaemonQuery, type DaemonIpcCaller } from "../daemon/ipc";
 import {
   formatErrorForLog,
   sanitizeStatusErrorClass,
@@ -21,6 +21,7 @@ import {
   countAfterCommitObligations,
   DEFAULT_AFTER_COMMIT_OBLIGATION_PAGE_SIZE,
   listAfterCommitObligations,
+  settleAfterCommitObligation,
   settleAfterCommitObligationByMessageId,
   type AfterCommitObligationCursor,
   type AfterCommitObligationRecord,
@@ -75,14 +76,7 @@ export interface AfterReceiptProcessorOptions {
   hotCache?: HotCacheStore;
 }
 
-const gatewayCaller: DaemonIpcCaller = {
-  name: "Nexus Gateway",
-  project: "default",
-  sessionId: "local-operator",
-  runtimeId: "local-operator",
-  kind: "human",
-  tier: "admin",
-};
+const gatewayCaller: DaemonIpcCaller = GATEWAY_SERVICE_IPC_CALLER;
 
 export function createDaemonHookMetadataMerger(options: { nexusHome?: string } = {}) {
   return (request: MessageMetadataMergeRequest): Promise<unknown> =>
@@ -180,6 +174,9 @@ export class AfterReceiptProcessor {
   accept(event: CanonicalProjectionEvent): Promise<AfterReceiptStatus> {
     if (event.kind !== "message.accepted") return Promise.resolve("ignored");
     if (this.#closed) return Promise.reject(new Error("after_receipt processor is closed"));
+    if (isNonHookableNotificationEvent(event)) {
+      return this.#trackAdmitted(this.#settleNonHookableNotification(event));
+    }
     const messageId = requiredString(event.payload, "messageId");
     const invocationId = receiptInvocationId(event.eventId, messageId);
     const original = projectionMessage(event.payload);
@@ -195,13 +192,30 @@ export class AfterReceiptProcessor {
     }
     // Register admitted work synchronously before the first await so close() owns and joins
     // the evaluation/claim prefix as well as active hook execution.
-    const task = this.#acceptAdmitted(messageId, invocationId, original);
+    return this.#trackAdmitted(this.#acceptAdmitted(messageId, invocationId, original));
+  }
+
+  #trackAdmitted<T>(task: Promise<T>): Promise<T> {
     this.#admitted.add(task);
     void task.then(
       () => this.#admitted.delete(task),
       () => this.#admitted.delete(task),
     );
     return task;
+  }
+
+  async #settleNonHookableNotification(
+    event: CanonicalProjectionEvent,
+  ): Promise<AfterReceiptStatus> {
+    try {
+      await settleAfterCommitObligation(this.db, event.eventId);
+    } catch (error) {
+      this.#recordFailure(error, "hook_receipt_error", "accept.notification", event.eventId);
+      this.#scheduleRetry();
+      throw error;
+    }
+    await this.#refreshAfterTerminal(false);
+    return "completed";
   }
 
   async #acceptAdmitted(
@@ -863,6 +877,10 @@ export class AfterReceiptProcessor {
     this.#running.set(messageId, active);
     return active;
   }
+}
+
+function isNonHookableNotificationEvent(event: CanonicalProjectionEvent): boolean {
+  return isPlainObject(event.payload) && event.payload.scope === "notification";
 }
 
 function receiptInvocationId(eventId: string, messageId: string): string {

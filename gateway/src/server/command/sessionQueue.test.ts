@@ -7,6 +7,8 @@ import {
 } from "./sessionQueue";
 import { DaemonIpcError } from "@server/daemon/ipc";
 import { CommandQueueState, SteerCapability } from "@shared/types";
+import { asLocalOperatorHandler } from "../../test/localOperator";
+import { CREDENTIALS_SCHEMA, migrateLegacyCredentials } from "../identity/credentials";
 
 const DDL = `
 CREATE TABLE daemon_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
@@ -144,7 +146,7 @@ describe("exact queue mutation authority", () => {
     await insertCommand(db, "cmd_retained_legacy", "error", 1);
     await db.execute({sql: "UPDATE command_intents SET request_json = ?", args:[JSON.stringify({agentId:"a_osprey", text:"retained"})]});
     await db.execute("DELETE FROM sessions");
-    const response = await handleConversationQueueGet(new Request("http://localhost/api/conversation/prompt?agentId=a_osprey&expectedSessionId=s_osprey"), deps(db));
+    const response = await asLocalOperatorHandler(handleConversationQueueGet)(new Request("http://localhost/api/conversation/prompt?agentId=a_osprey&expectedSessionId=s_osprey"), deps(db));
     expect(await response.json()).toMatchObject({sessionId:"s_osprey", commands:[{commandId:"cmd_retained_legacy", sessionId:"s_osprey"}]});
   });
   it("scans ownerless and malformed legacy facts without inventing a lane gap", async () => {
@@ -168,7 +170,7 @@ describe("exact queue mutation authority", () => {
     }
     const read = async (after: number) =>
       (
-        await handleConversationQueueGet(
+        await asLocalOperatorHandler(handleConversationQueueGet)(
           new Request(
             `http://localhost/api/conversation/prompt?eventsAfter=${after}`,
           ),
@@ -196,7 +198,7 @@ describe("exact queue mutation authority", () => {
         sql: "UPDATE command_intents SET error_json = ?",
         args: [JSON.stringify({ code, message: "failure" })],
       });
-    const response = await handleConversationQueueGet(
+    const response = await asLocalOperatorHandler(handleConversationQueueGet)(
       new Request("http://localhost/api/conversation/prompt?name=osprey"),
       deps(db),
     );
@@ -237,7 +239,7 @@ describe("exact queue mutation authority", () => {
         ],
       });
     }
-    const response = await handleConversationQueueGet(
+    const response = await asLocalOperatorHandler(handleConversationQueueGet)(
       new Request(
         "http://localhost/api/conversation/prompt?agentId=a_osprey&expectedSessionId=s_osprey",
       ),
@@ -256,7 +258,7 @@ describe("exact queue mutation authority", () => {
         },
       ],
     });
-    const foreign = await handleConversationQueueGet(
+    const foreign = await asLocalOperatorHandler(handleConversationQueueGet)(
       new Request(
         "http://localhost/api/conversation/prompt?agentId=a_osprey&expectedSessionId=s_other",
       ),
@@ -272,7 +274,7 @@ describe("exact queue mutation authority", () => {
     await db.execute(
       "UPDATE sessions SET agent_id = NULL WHERE session_id = 's_osprey'",
     );
-    const unowned = await handleConversationQueueGet(
+    const unowned = await asLocalOperatorHandler(handleConversationQueueGet)(
       new Request(
         "http://localhost/api/conversation/prompt?agentId=a_osprey&expectedSessionId=s_osprey",
       ),
@@ -291,7 +293,7 @@ describe("exact queue mutation authority", () => {
     ]) {
       expect(
         (
-          await handleConversationQueueGet(
+          await asLocalOperatorHandler(handleConversationQueueGet)(
             new Request(`http://localhost/api/conversation/prompt?${query}`),
             deps(db),
           )
@@ -338,7 +340,7 @@ describe("exact queue mutation authority", () => {
         sql: "UPDATE command_intents SET request_json = ? WHERE command_id = 'cmd_exact'",
         args: [bytes],
       });
-      const response = await handleConversationQueuePost(request(), deps(db));
+      const response = await asLocalOperatorHandler(handleConversationQueuePost)(request(), deps(db));
       expect(response.status).toBe(original === "s_osprey" ? 200 : 409);
       expect(
         (await db.execute("SELECT request_json FROM command_intents")).rows[0]
@@ -354,7 +356,7 @@ describe("exact queue mutation authority", () => {
     );
     await insertCommand(db, "cmd_exact", "pending", 1);
     const counted = countedDb(db);
-    const first = await handleConversationQueuePost(
+    const first = await asLocalOperatorHandler(handleConversationQueuePost)(
       request({ action: "cancel" }),
       deps(counted.db),
     );
@@ -374,17 +376,17 @@ describe("exact queue mutation authority", () => {
       counted.transaction.some((sql) => sql.includes("agent_runtimes")),
     ).toBe(true);
     await db.execute("UPDATE agent_runtimes SET runtime_id = 's_new'");
-    const replay = await handleConversationQueuePost(
+    const replay = await asLocalOperatorHandler(handleConversationQueuePost)(
       request({ action: "cancel" }),
       deps(db),
     );
     expect(await replay.json()).toEqual(receipt);
-    const conflicting = await handleConversationQueuePost(
+    const conflicting = await asLocalOperatorHandler(handleConversationQueuePost)(
       request({ action: "cancel", expectedSessionId: "s_new" }),
       deps(db),
     );
     expect(conflicting.status).toBe(409);
-    const stale = await handleConversationQueuePost(
+    const stale = await asLocalOperatorHandler(handleConversationQueuePost)(
       request({ action: "cancel", clientMutationId: "mut_new" }),
       deps(db),
     );
@@ -395,7 +397,7 @@ describe("exact queue mutation authority", () => {
     "rejects malformed selector before daemon mutation: %j",
     async (expectedSessionId) => {
       const daemonQueueMutation = vi.fn();
-      const response = await handleConversationQueuePost(
+      const response = await asLocalOperatorHandler(handleConversationQueuePost)(
         request({ expectedSessionId }),
         { env: { NEXUS_WEB_AUTH_MODE: "local" }, daemonQueueMutation },
       );
@@ -411,7 +413,7 @@ describe("exact queue mutation authority", () => {
         status: 200,
         body: { sessionId, clientMutationId: "mut_exact" },
       }));
-      const response = await handleConversationQueuePost(request(), {
+      const response = await asLocalOperatorHandler(handleConversationQueuePost)(request(), {
         env: { NEXUS_WEB_AUTH_MODE: "local" },
         daemonQueueMutation,
       });
@@ -512,7 +514,7 @@ describe("durable session command queue", () => {
     const db = await dbFor();
     await insertCommand(db, "cmd_no_cap", "pending", 1);
     await insertActiveTurn(db);
-    const response = await handleConversationQueuePost(new Request("http://localhost/api/conversation/prompt", {
+    const response = await asLocalOperatorHandler(handleConversationQueuePost)(new Request("http://localhost/api/conversation/prompt", {
       method:"PATCH", headers:{"content-type":"application/json"},
       body:JSON.stringify({name:"osprey", action:"redirect_now", clientMutationId:"no_cap", commandId:"cmd_no_cap", expectedRevision:1}),
     }), {env:{NEXUS_WEB_AUTH_MODE:"local"}, getWriteDb:async () => db});
@@ -525,11 +527,11 @@ describe("durable session command queue", () => {
     await insertActiveTurn(db);
     const request = (id:string) => new Request("http://localhost/api/conversation/prompt", {method:"PATCH", headers:{"content-type":"application/json"},
       body:JSON.stringify({name:"osprey", action:"redirect_now", clientMutationId:id, commandId:"cmd_cap", expectedRevision:1})});
-    const foreign = await handleConversationQueuePost(request("foreign"), {...deps(db), observeTurn:() => ({sessionId:"S_foreign", state:"unknown" as any, steerCapability:SteerCapability.NativeSteer})});
+    const foreign = await asLocalOperatorHandler(handleConversationQueuePost)(request("foreign"), {...deps(db), observeTurn:() => ({sessionId:"S_foreign", state:"unknown" as any, steerCapability:SteerCapability.NativeSteer})});
     expect(foreign.status).toBe(409);
-    const accepted = await handleConversationQueuePost(request("accepted"), deps(db));
+    const accepted = await asLocalOperatorHandler(handleConversationQueuePost)(request("accepted"), deps(db));
     expect(accepted.status).toBe(200);
-    const replay = await handleConversationQueuePost(request("accepted"), {...deps(db), observeTurn:() => {throw new Error("adapter lost");}});
+    const replay = await asLocalOperatorHandler(handleConversationQueuePost)(request("accepted"), {...deps(db), observeTurn:() => {throw new Error("adapter lost");}});
     expect(replay.status).toBe(200);
     expect(await replay.json()).toEqual(await accepted.json());
   });
@@ -546,7 +548,7 @@ describe("durable session command queue", () => {
       },
     }));
 
-    const response = await handleConversationQueuePost(
+    const response = await asLocalOperatorHandler(handleConversationQueuePost)(
       new Request("http://localhost/api/conversation/prompt", {
         method: "PATCH",
         headers: { "content-type": "application/json" },
@@ -589,7 +591,7 @@ describe("durable session command queue", () => {
       },
     }));
 
-    const response = await handleConversationQueuePost(
+    const response = await asLocalOperatorHandler(handleConversationQueuePost)(
       new Request("http://localhost/api/conversation/prompt", {
         method: "PATCH",
         headers: { "content-type": "application/json" },
@@ -631,7 +633,7 @@ describe("durable session command queue", () => {
       commands: [],
     }));
 
-    const response = await handleConversationQueueGet(
+    const response = await asLocalOperatorHandler(handleConversationQueueGet)(
       new Request(
         "http://localhost/api/conversation/prompt?agentId=a_osprey&expectedSessionId=s_osprey",
       ),
@@ -662,7 +664,7 @@ describe("durable session command queue", () => {
 
   it("forwards exact original submission lookup without enqueueing", async () => {
     const daemonQueueRead = vi.fn(async () => ({ target: "osprey", sessionId: "s_osprey", turnActive: false, steerCapability: SteerCapability.None, seq: 12, revision: 12, commands: [] }));
-    const response = await handleConversationQueueGet(new Request(
+    const response = await asLocalOperatorHandler(handleConversationQueueGet)(new Request(
       "http://localhost/api/conversation/prompt?agentId=a_osprey&expectedSessionId=s_osprey&clientMessageId=cm_original",
     ), { env: { NEXUS_WEB_AUTH_MODE: "local" }, daemonQueueRead });
     expect(response.status).toBe(200);
@@ -680,7 +682,7 @@ describe("durable session command queue", () => {
     "eventsAfter=1&clientMessageId=cm_original",
   ])("rejects unscoped or invalid submission lookup: %s", async (query) => {
     const daemonQueueRead = vi.fn();
-    const response = await handleConversationQueueGet(new Request(
+    const response = await asLocalOperatorHandler(handleConversationQueueGet)(new Request(
       `http://localhost/api/conversation/prompt?${query}`,
     ), { env: { NEXUS_WEB_AUTH_MODE: "local" }, daemonQueueRead });
     expect(response.status).toBe(400);
@@ -710,7 +712,7 @@ describe("durable session command queue", () => {
       gap: false,
     }));
 
-    const response = await handleConversationQueueGet(
+    const response = await asLocalOperatorHandler(handleConversationQueueGet)(
       new Request("http://localhost/api/conversation/prompt?eventsAfter=12"),
       {
         env: { NEXUS_WEB_AUTH_MODE: "local" },
@@ -735,7 +737,7 @@ describe("durable session command queue", () => {
   });
 
   it("maps daemon queue read failures to a bad-gateway response", async () => {
-    const response = await handleConversationQueueGet(
+    const response = await asLocalOperatorHandler(handleConversationQueueGet)(
       new Request("http://localhost/api/conversation/prompt?name=osprey"),
       {
         env: { NEXUS_WEB_AUTH_MODE: "local" },
@@ -789,7 +791,7 @@ describe("durable session command queue", () => {
   ])(
     "maps unretained exact session daemon read errors to 410 session_not_retained ($label)",
     async ({ error, query }) => {
-      const response = await handleConversationQueueGet(
+      const response = await asLocalOperatorHandler(handleConversationQueueGet)(
         new Request(`http://localhost/api/conversation/prompt?${query}`),
         {
           env: { NEXUS_WEB_AUTH_MODE: "local" },
@@ -842,7 +844,7 @@ describe("durable session command queue", () => {
   ])(
     "keeps daemon read errors at 502 without exact-session proof ($label)",
     async ({ error, query, expectedError }) => {
-      const response = await handleConversationQueueGet(
+      const response = await asLocalOperatorHandler(handleConversationQueueGet)(
         new Request(`http://localhost/api/conversation/prompt?${query}`),
         {
           env: { NEXUS_WEB_AUTH_MODE: "local" },
@@ -860,7 +862,7 @@ describe("durable session command queue", () => {
   );
 
   it("maps unretained exact session daemon mutation errors to 410 session_not_retained", async () => {
-    const response = await handleConversationQueuePost(
+    const response = await asLocalOperatorHandler(handleConversationQueuePost)(
       new Request("http://localhost/api/conversation/prompt", {
         method: "PATCH",
         headers: { "content-type": "application/json" },
@@ -932,7 +934,7 @@ describe("durable session command queue", () => {
   ])(
     "keeps daemon mutation errors at 502 without exact-session proof ($label)",
     async ({ body, error, expectedError }) => {
-      const response = await handleConversationQueuePost(
+      const response = await asLocalOperatorHandler(handleConversationQueuePost)(
         new Request("http://localhost/api/conversation/prompt", {
           method: "PATCH",
           headers: { "content-type": "application/json" },
@@ -985,7 +987,7 @@ describe("durable session command queue", () => {
       ],
     });
 
-    const response = await handleConversationQueueGet(
+    const response = await asLocalOperatorHandler(handleConversationQueueGet)(
       new Request("http://localhost/api/conversation/prompt?eventsAfter=1"),
       deps(db),
     );
@@ -1006,7 +1008,7 @@ describe("durable session command queue", () => {
     await insertCommand(raw, "cmd_counted", "pending", 10);
     const counted = countedDb(raw);
 
-    const response = await handleConversationQueueGet(
+    const response = await asLocalOperatorHandler(handleConversationQueueGet)(
       new Request("http://localhost/api/conversation/prompt?name=osprey"),
       deps(counted.db),
     );
@@ -1022,7 +1024,7 @@ describe("durable session command queue", () => {
     await insertCommand(raw, "cmd_returning", "pending", 10);
     const counted = countedDb(raw);
 
-    const response = await handleConversationQueuePost(
+    const response = await asLocalOperatorHandler(handleConversationQueuePost)(
       new Request("http://localhost/api/conversation/prompt", {
         method: "PATCH",
         headers: { "content-type": "application/json" },
@@ -1079,8 +1081,11 @@ describe("durable session command queue", () => {
         ('cookie-1', 'Alex', 'client-1', 'default', 'human-session-1', 1,
          'hu_aaaaaaaaaaaaaaaaaaaaaaaa', 'h_aaaaaaaaaaaaaaaaaaaaaaaa');
     `);
+    // The cookie above is a pre-credentials row: migrate it the way the store does on open.
+    for (const statement of CREDENTIALS_SCHEMA) await identityDb.execute(statement);
+    await migrateLegacyCredentials(identityDb);
 
-    const response = await handleConversationQueueGet(
+    const response = await asLocalOperatorHandler(handleConversationQueueGet)(
       new Request("http://localhost/api/conversation/prompt?name=osprey", {
         headers: { cookie: "nexus_human=cookie-1" },
       }),
@@ -1104,7 +1109,7 @@ describe("durable session command queue", () => {
     await runtimeDb.execute(
       "UPDATE command_intents SET caller_client_key = 'client-1', caller_principal_id = 'h_aaaaaaaaaaaaaaaaaaaaaaaa', caller_kind = 'local.human', caller_tier = 'admin' WHERE command_id = 'cmd_split_store'",
     );
-    const read = () => handleConversationQueueGet(
+    const read = () => asLocalOperatorHandler(handleConversationQueueGet)(
       new Request("http://localhost/api/conversation/prompt?name=osprey", {
         headers: { cookie: "nexus_human=cookie-1" },
       }),
@@ -1141,7 +1146,7 @@ describe("durable session command queue", () => {
       "UPDATE sessions SET name = 'osprey-renamed' WHERE session_id = 's_osprey'",
     );
 
-    const response = await handleConversationQueueGet(
+    const response = await asLocalOperatorHandler(handleConversationQueueGet)(
       new Request("http://localhost/api/conversation/prompt?name=osprey-renamed"),
       deps(db),
     );
@@ -1179,7 +1184,7 @@ describe("durable session command queue", () => {
     const db = await dbFor();
     await insertCommand(db, "cmd_wrong_identity", "pending", 10);
 
-    const response = await handleConversationQueueGet(
+    const response = await asLocalOperatorHandler(handleConversationQueueGet)(
       new Request(
         "http://localhost/api/conversation/prompt?name=osprey&agentId=a_different",
       ),
@@ -1199,7 +1204,7 @@ describe("durable session command queue", () => {
     const db = await dbFor();
     await insertCommand(db, "cmd_stable_identity", "pending", 10);
 
-    const response = await handleConversationQueueGet(
+    const response = await asLocalOperatorHandler(handleConversationQueueGet)(
       new Request(
         "http://localhost/api/conversation/prompt?name=stale-name&agentId=a_osprey",
       ),
@@ -1219,7 +1224,7 @@ describe("durable session command queue", () => {
     await insertActiveTurn(db);
     await insertCommand(db, "cmd_promote", "pending", 10);
 
-    const response = await handleConversationQueuePost(
+    const response = await asLocalOperatorHandler(handleConversationQueuePost)(
       new Request("http://localhost/api/conversation/prompt", {
         method: "PATCH",
         headers: { "content-type": "application/json" },
@@ -1256,7 +1261,7 @@ describe("durable session command queue", () => {
     const db = await dbFor();
     await insertCommand(db, "cmd_inactive", "pending", 10);
 
-    const response = await handleConversationQueuePost(
+    const response = await asLocalOperatorHandler(handleConversationQueuePost)(
       new Request("http://localhost/api/conversation/prompt", {
         method: "PATCH",
         headers: { "content-type": "application/json" },
@@ -1290,7 +1295,7 @@ describe("durable session command queue", () => {
     await insertActiveTurn(db);
     await insertCommand(db, "cmd_claimed", "claimed", 10, 12);
 
-    const response = await handleConversationQueuePost(
+    const response = await asLocalOperatorHandler(handleConversationQueuePost)(
       new Request("http://localhost/api/conversation/prompt", {
         method: "PATCH",
         headers: { "content-type": "application/json" },
@@ -1331,8 +1336,8 @@ describe("durable session command queue", () => {
         }),
       });
 
-    const first = await handleConversationQueuePost(request(), deps(db));
-    const retry = await handleConversationQueuePost(request(), deps(db));
+    const first = await asLocalOperatorHandler(handleConversationQueuePost)(request(), deps(db));
+    const retry = await asLocalOperatorHandler(handleConversationQueuePost)(request(), deps(db));
     expect(first.status).toBe(200);
     expect(retry.status).toBe(200);
     expect(await retry.json()).toEqual(await first.json());
@@ -1356,7 +1361,7 @@ describe("durable session command queue", () => {
     await insertActiveTurn(db);
     await insertCommand(db, "cmd_reuse", "pending", 10);
     const post = (action: string) =>
-      handleConversationQueuePost(
+      asLocalOperatorHandler(handleConversationQueuePost)(
         new Request("http://localhost/api/conversation/prompt", {
           method: "PATCH",
           headers: { "content-type": "application/json" },
@@ -1383,7 +1388,7 @@ describe("durable session command queue", () => {
 
   it("advertises the observed interrupt-and-send adapter mode", async () => {
     const db = await dbFor("opencode", "pty");
-    const response = await handleConversationQueueGet(
+    const response = await asLocalOperatorHandler(handleConversationQueueGet)(
       new Request("http://localhost/api/conversation/prompt?name=osprey"),
       {...deps(db), observeTurn:(sessionId) => ({sessionId, state:"unknown" as any, steerCapability:SteerCapability.InterruptAndSend})},
     );
@@ -1423,7 +1428,7 @@ describe("durable session command queue", () => {
         "WHERE command_id = 'cmd_current_owner'",
     );
 
-    const response = await handleConversationQueueGet(
+    const response = await asLocalOperatorHandler(handleConversationQueueGet)(
       new Request("http://localhost/api/conversation/prompt?name=osprey"),
       deps(db),
     );
@@ -1435,7 +1440,7 @@ describe("durable session command queue", () => {
     expect(byId("cmd_legacy_unowned").nativeQueued).toBeUndefined();
     expect(byId("cmd_current_owner").nativeQueued).toBe(true);
 
-    const eventsResponse = await handleConversationQueueGet(
+    const eventsResponse = await asLocalOperatorHandler(handleConversationQueueGet)(
       new Request("http://localhost/api/conversation/prompt?eventsAfter=0"),
       deps(db),
     );
@@ -1486,6 +1491,9 @@ describe("durable session command queue", () => {
         ('cookie-int', 'Alex', 'client-1', 'default', 'human-1', 1,
          'hu_aaaaaaaaaaaaaaaaaaaaaaaa', 'h_aaaaaaaaaaaaaaaaaaaaaaaa');
     `);
+    // The cookie above is a pre-credentials row: migrate it the way the store does on open.
+    for (const statement of CREDENTIALS_SCHEMA) await identityDb.execute(statement);
+    await migrateLegacyCredentials(identityDb);
     try {
       await insertCommand(db, "cmd_int", "claimed", 10, 11);
       await db.execute({
@@ -1505,7 +1513,7 @@ describe("durable session command queue", () => {
       const hub = new CommandQueueHub({
         commandQueueEventPollMs: 1,
         commandQueueObservationPollMs: 60_000,
-        fetchHandler: (req: Request) => handleConversationQueueGet(req, authDeps),
+        fetchHandler: (req: Request) => asLocalOperatorHandler(handleConversationQueueGet)(req, authDeps),
       });
       const transitions: Record<string, unknown>[] = [];
       const snapshots: Record<string, unknown>[] = [];
@@ -1552,7 +1560,7 @@ describe("durable session command queue", () => {
         unsubscribe();
       }
 
-      const snapRes = await handleConversationQueueGet(
+      const snapRes = await asLocalOperatorHandler(handleConversationQueueGet)(
         new Request("http://localhost/api/conversation/prompt?name=osprey", {
           headers: { cookie: "nexus_human=cookie-int" },
         }),
@@ -1570,7 +1578,7 @@ describe("durable session command queue", () => {
         },
       ]);
 
-      const evtRes = await handleConversationQueueGet(
+      const evtRes = await asLocalOperatorHandler(handleConversationQueueGet)(
         new Request("http://localhost/api/conversation/prompt?eventsAfter=0", {
           headers: { cookie: "nexus_human=cookie-int" },
         }),
@@ -1612,14 +1620,14 @@ describe("durable session command queue", () => {
         sql: "UPDATE command_intents SET revision = 2, error_json = ? WHERE command_id = 'cmd_bad_reason'",
         args: [JSON.stringify(errObj)],
       });
-      const snapRes = await handleConversationQueueGet(
+      const snapRes = await asLocalOperatorHandler(handleConversationQueueGet)(
         new Request("http://localhost/api/conversation/prompt?name=osprey"),
         deps(db),
       );
       const snap = await snapRes.json();
       expect(snap.commands[0]).not.toHaveProperty("errorReason");
 
-      const evtRes = await handleConversationQueueGet(
+      const evtRes = await asLocalOperatorHandler(handleConversationQueueGet)(
         new Request("http://localhost/api/conversation/prompt?eventsAfter=0"),
         deps(db),
       );

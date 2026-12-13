@@ -19,6 +19,9 @@ impl ModelObservationSink for GatewayRowObserver {
     fn bind_native_root(&self, root: &str) -> bool {
         self.handle.bind_native_root(root)
     }
+    fn rotate_native_root(&self, root: &str) -> bool {
+        self.handle.rotate_native_root(root)
+    }
     fn observe(&self, update: nexus_contracts::model_report::NativeModelUpdate) -> bool {
         use nexus_contracts::model_report::{ModelEvidenceField, ModelEvidenceValue};
         let activates = update.field == ModelEvidenceField::Configured
@@ -64,6 +67,9 @@ impl ModelObservationSink for ClaudeResponseObserver {
     fn bind_native_root(&self, root: &str) -> bool {
         self.handle.bind_native_root(root)
     }
+    fn rotate_native_root(&self, root: &str) -> bool {
+        self.handle.rotate_native_root(root)
+    }
     fn observe(&self, update: nexus_contracts::model_report::NativeModelUpdate) -> bool {
         use nexus_contracts::model_report::{ModelEvidenceField, ModelEvidenceValue};
         let activates = update.field == ModelEvidenceField::ResponseReported
@@ -101,6 +107,9 @@ impl ModelObservationSink for AntigravityResponseObserver {
     }
     fn bind_native_root(&self, root: &str) -> bool {
         self.handle.bind_native_root(root)
+    }
+    fn rotate_native_root(&self, root: &str) -> bool {
+        self.handle.rotate_native_root(root)
     }
     fn observe(&self, update: nexus_contracts::model_report::NativeModelUpdate) -> bool {
         use nexus_contracts::model_report::{ModelEvidenceField, ModelEvidenceValue};
@@ -541,7 +550,7 @@ impl AppState {
             .capture_stored_model_source(&self.store, session, paths)
             .await
             .map_err(|e| e.to_contract_error())?;
-        let _transition = self.store.lock_presence_transition().await;
+        let transition = self.store.lock_presence_transition().await;
         let runtime = AgentRuntimes::new(&self.store)
             .find_by_runtime_id(&session.0)
             .await
@@ -569,18 +578,26 @@ impl AppState {
                 coordinator: self.model_reporting.clone(),
             }))
             .map_err(|e| e.to_contract_error())?;
-        let accepted = self.pty.as_ref().and_then(|supervisor| {
-            supervisor.with_claude_owner(session, owner, || {
-                owner.attach_model_reporting(reporting, source)
+        let (accepted, should_notify) = self
+            .pty
+            .as_ref()
+            .and_then(|supervisor| {
+                supervisor.with_claude_owner(session, owner, || {
+                    owner.attach_model_reporting_deferred(reporting, source)
+                })
             })
-        });
-        if accepted != Some(true) {
+            .unwrap_or((false, false));
+        if !accepted {
             return Err(invalid(
                 "captured native owner or reporting source changed before attachment",
             ));
         }
         observation.armed = false;
         source_setup.disarm();
+        drop(transition);
+        if should_notify {
+            owner.notify_model_state();
+        }
         Ok(())
     }
 

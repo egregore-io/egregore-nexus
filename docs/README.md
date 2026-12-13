@@ -12,6 +12,7 @@ connects only to the Gateway.
 - [Getting started](getting-started.md) — install the facets, start services, launch a harness, and
   send a message.
 - [Architecture](architecture.md) — process, storage, delivery, and stream ownership.
+- [Consumer bus](consumer-bus.md) — addressed delivery, channel types, acknowledgements and dead letters.
 - [Headless auto-reply](headless-auto-reply.md) — default `humans` policy, opt-out (`off`/`all`),
   multi-origin behavior, fail-closed guards, and limits.
 - [CLI reference](cli.md) — commands, flags, output, and exit behavior.

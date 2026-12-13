@@ -304,7 +304,7 @@ describe.skipIf(!binary)("native Core → Gateway ACP context alias proof", () =
       // Owner A with a credential that still satisfies connect but lacks agent:attach, so it
       // cannot create. No product path narrows a bearer family's scopes (issue fixes them and
       // refresh copies them), so the proof narrows the family's stored token row directly.
-      await f.db.execute({ sql: "UPDATE rest_bearer_token SET scopes_json=? WHERE family_id=?", args: [JSON.stringify(["agent:configure", "agent:read", "message:send"]), owner.familyId] });
+      await f.db.execute({ sql: "UPDATE credentials SET scopes_json=? WHERE kind='bearer' AND json_extract(metadata_json, '$.family_id')=?", args: [JSON.stringify(["agent:configure", "agent:read", "message:send"]), owner.familyId] });
       const narrow = await reconnect(owner.accessToken);
       expect((await resolve(narrow, '"narrow"', alias)).value.result).toEqual(metadata);
       narrow.ws.send(newSession(f.workspace));

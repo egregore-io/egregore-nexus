@@ -495,6 +495,44 @@ impl CodexTurnTracker {
         true
     }
 
+    /// A setup or post-publish deferred-reconciliation response belongs only to the
+    /// live provisional or published owner for `thread` (never a revoked or foreign owner).
+    pub(super) fn observe_reconcile_model(&self, thread: &str, result: &Value) -> bool {
+        let mut inner = self.lock(thread);
+        let phase_ok = matches!(
+            &inner.phase,
+            OwnerPhase::Provisional(expected) if expected.as_deref().is_none_or(|id| id == thread)
+        ) || matches!(&inner.phase, OwnerPhase::Published(root) if root == thread);
+        if inner.disconnected || !phase_ok {
+            return false;
+        }
+        if result.pointer("/thread/id").and_then(Value::as_str) == Some(thread) {
+            inner.model_switch.model_provider = result["modelProvider"]
+                .as_str()
+                .filter(|provider| !provider.trim().is_empty())
+                .map(str::to_owned);
+        }
+        let Some(value) = super::model_reporting::decode_configured(result, thread) else {
+            return inner.model_reporting.is_none();
+        };
+        if let nexus_contracts::model_report::ModelEvidenceValue::Observed(observation) = &value {
+            inner
+                .model_switch
+                .observe(observation, result["reasoningEffort"].as_str());
+        }
+        let Some(reporting) = inner.model_reporting.as_ref() else {
+            return true;
+        };
+        reporting.sink().bind_native_root(thread)
+            && reporting
+                .sink()
+                .observe(nexus_contracts::model_report::NativeModelUpdate {
+                    native_session_id: thread.into(),
+                    field: nexus_contracts::model_report::ModelEvidenceField::Configured,
+                    value,
+                })
+    }
+
     /// A setup response belongs only to the provisional connection that submitted it.
     pub(super) fn observe_setup_model(&self, thread: &str, result: &Value) -> bool {
         let mut inner = self.lock(thread);
@@ -620,6 +658,31 @@ impl CodexTurnTracker {
     ) -> Result<T, CodexRpcError> {
         let inner = self.lock("");
         if !matches!(inner.phase, OwnerPhase::Provisional(_)) {
+            return Err(CodexRpcError::Closed);
+        }
+        submit()
+    }
+
+    /// Admit a launch-config reconciliation RPC (`thread/loaded/list`, `thread/resume`,
+    /// `thread/archive`, `thread/unarchive`) on either a provisional setup owner or a live
+    /// published owner bound to the exact target thread (T-997 R2). Revoked or disconnected
+    /// owners fail closed with [`CodexRpcError::Closed`].
+    pub(super) fn admit_reconcile<T>(
+        &self,
+        thread: Option<&str>,
+        submit: impl FnOnce() -> Result<T, CodexRpcError>,
+    ) -> Result<T, CodexRpcError> {
+        let inner = self.lock(thread.unwrap_or(""));
+        let phase_ok = match &inner.phase {
+            OwnerPhase::Provisional(expected) => thread
+                .zip(expected.as_deref())
+                .is_none_or(|(t, exp)| t == exp),
+            OwnerPhase::Published(root) => {
+                !inner.disconnected && thread.is_none_or(|t| root == t)
+            }
+            OwnerPhase::Revoked | OwnerPhase::Legacy => false,
+        };
+        if !phase_ok {
             return Err(CodexRpcError::Closed);
         }
         submit()
@@ -826,8 +889,11 @@ impl CodexTurnTracker {
     /// if no newer native notification arrived while that setup request was pending.
     pub(super) fn seed_idle(&self, thread: &str, before: u64) {
         let mut inner = self.lock(thread);
+        let phase_ok = matches!(inner.phase, OwnerPhase::Provisional(_))
+            || (!inner.disconnected
+                && matches!(&inner.phase, OwnerPhase::Published(root) if root == thread));
         if !thread.is_empty()
-            && matches!(inner.phase, OwnerPhase::Provisional(_))
+            && phase_ok
             && inner.native_revision == before
             && !inner.active_turn_ids.contains_key(thread)
             && inner.idle_threads.insert(thread.to_string())
@@ -871,7 +937,10 @@ impl CodexTurnTracker {
 
     pub(super) fn seed_resume(&self, thread: &str, turn: Option<&str>, before: u64) {
         let mut inner = self.lock(thread);
-        if matches!(inner.phase, OwnerPhase::Provisional(_)) && inner.native_revision == before {
+        let phase_ok = matches!(inner.phase, OwnerPhase::Provisional(_))
+            || (!inner.disconnected
+                && matches!(&inner.phase, OwnerPhase::Published(root) if root == thread));
+        if phase_ok && inner.native_revision == before {
             if let Some(turn) = turn {
                 if !inner
                     .native_terminals
@@ -968,16 +1037,60 @@ impl CodexTurnTracker {
                 inner.telemetry.ingest(note, thread, &reporting);
             }
         }
+        // Thread-level status and teardown notifications carry no turnId but authoritatively
+        // close any tracked active turn (for example `systemError` after cyber_policy, or
+        // `notLoaded` / `thread/archived` / `thread/closed` during cold reload).
+        match note.method.as_str() {
+            method::THREAD_STATUS_CHANGED => {
+                match note.params.pointer("/status/type").and_then(Value::as_str) {
+                    Some("idle") => {
+                        inner.native_revision = inner.native_revision.wrapping_add(1);
+                        if let Some(active) = inner.active_turn_ids.get(thread).cloned() {
+                            self.record_native_terminal(&mut inner, thread, &active);
+                        } else if inner.idle_threads.insert(thread.to_string()) {
+                            inner.fact_revision += 1;
+                        }
+                    }
+                    Some("systemError" | "notLoaded") => {
+                        inner.native_revision = inner.native_revision.wrapping_add(1);
+                        let active = inner.active_turn_ids.get(thread).cloned();
+                        clear_active_for_non_active_thread(&mut inner, thread, active.as_deref());
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            method::THREAD_ARCHIVED | method::THREAD_CLOSED => {
+                inner.native_revision = inner.native_revision.wrapping_add(1);
+                let active = inner.active_turn_ids.get(thread).cloned();
+                clear_active_for_non_active_thread(&mut inner, thread, active.as_deref());
+                return;
+            }
+            _ => {}
+        }
         // Token metadata is not native turn-start/status authority, including legacy owners.
         if note.method == method::TOKEN_USAGE_UPDATED {
             return;
         }
-        let Some(turn) = note
+        let is_terminal = note.method == method::TURN_COMPLETED
+            || note.method == method::LEGACY_TASK_COMPLETE
+            || note.method == method::LEGACY_TURN_ABORTED
+            || (note.method == method::TURN_FAILED && !turn_error_will_retry(&note.params));
+        let turn = note
             .params
             .get("turnId")
             .and_then(Value::as_str)
             .or_else(|| note.params.get("turn")?.get("id")?.as_str())
-        else {
+            .or_else(|| note.params.get("turn_id").and_then(Value::as_str))
+            .or_else(|| note.params.get("msg")?.get("turn_id")?.as_str())
+            .filter(|id| !id.is_empty());
+        let Some(turn) = turn else {
+            if is_terminal {
+                inner.native_revision = inner.native_revision.wrapping_add(1);
+                if let Some(active) = inner.active_turn_ids.get(thread).cloned() {
+                    self.record_native_terminal(&mut inner, thread, &active);
+                }
+            }
             return;
         };
         if matches!(&inner.phase,OwnerPhase::Published(root) if root == thread)
@@ -1006,9 +1119,7 @@ impl CodexTurnTracker {
             return;
         }
         inner.native_revision = inner.native_revision.wrapping_add(1);
-        if note.method == method::TURN_COMPLETED
-            || (note.method == method::TURN_FAILED && !turn_error_will_retry(&note.params))
-        {
+        if is_terminal {
             self.record_native_terminal(&mut inner, thread, turn);
         } else if !inner
             .native_terminals
@@ -1097,6 +1208,25 @@ impl CodexTurnTracker {
     /// Clear all active-turn authority for a thread after Codex reports there is no active turn.
     pub fn clear_active_turn(&self, thread_id: &str) {
         clear_authority(&mut self.lock(thread_id), thread_id);
+    }
+
+    /// Clear a stale `expected_turn` only if no newer native notification arrived since `before`.
+    /// Records the cleared turn in `native_terminals` so a late `turn/start` cannot resurrect it.
+    pub(super) fn clear_stale_active_turn_if_unchanged(
+        &self,
+        thread_id: &str,
+        expected_turn: &str,
+        before: u64,
+    ) -> bool {
+        let mut inner = self.lock(thread_id);
+        if matches!(inner.phase, OwnerPhase::Revoked)
+            || inner.native_revision != before
+            || inner.active_turn_ids.get(thread_id).map(String::as_str) != Some(expected_turn)
+        {
+            return false;
+        }
+        clear_active_for_non_active_thread(&mut inner, thread_id, Some(expected_turn));
+        true
     }
 
     /// Queue a session-visible accepted event for the next Codex turn notification on `thread_id`.
@@ -2474,6 +2604,37 @@ fn bind_accepted_echo_entry(inner: &mut Inner, thread_id: &str, echo: AcceptedUs
     queue.push_back(echo);
     while queue.len() > ACCEPTED_ECHO_LIMIT {
         queue.pop_front();
+    }
+}
+
+fn clear_active_for_non_active_thread(
+    inner: &mut Inner,
+    thread: &str,
+    active_turn: Option<&str>,
+) {
+    let mut changed = inner.active_turn_ids.remove(thread).is_some();
+    changed |= inner.idle_threads.remove(thread);
+    if let Some(turn) = active_turn {
+        let key = (thread.to_string(), turn.to_string());
+        if inner.native_terminals.insert(key.clone()) {
+            changed = true;
+            inner.native_terminal_order.push_back(key);
+            while inner.native_terminal_order.len() > RECENT_COMPLETIONS_LIMIT {
+                if let Some(old) = inner.native_terminal_order.pop_front() {
+                    inner.native_terminals.remove(&old);
+                    if !inner
+                        .native_terminals
+                        .iter()
+                        .any(|(thread, _)| thread == &old.0)
+                    {
+                        inner.idle_threads.remove(&old.0);
+                    }
+                }
+            }
+        }
+    }
+    if changed {
+        inner.fact_revision += 1;
     }
 }
 

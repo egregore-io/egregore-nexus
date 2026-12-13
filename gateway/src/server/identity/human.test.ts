@@ -97,7 +97,7 @@ describe("registerHuman + currentHuman", () => {
 
     const { cookieToken } = await registerHuman({ name: "alex", password: "pw" }, deps);
 
-    const human = await currentHuman(cookieToken, { db });
+    const human = await currentHuman(cookieToken, { db, now: () => 1_000_001 });
     expect(human).not.toBeNull();
     expect(human?.name).toBe("alex");
     expect(human?.project).toBe("default");
@@ -171,7 +171,7 @@ describe("registerHuman + currentHuman", () => {
     });
 
     const first = await registerHuman({ name: "alex", password: "pw" }, deps);
-    const firstIdentity = await currentHuman(first.cookieToken, { db });
+    const firstIdentity = await currentHuman(first.cookieToken, { db, now: () => 1_000_001 });
     expect(firstIdentity?.humanUserId).toMatch(/^hu_[a-f0-9]{24}$/);
     expect(firstIdentity?.principalId).toMatch(/^h_[a-f0-9]{24}$/);
     expect(calls[0]?.caller).toMatchObject({ principalId: firstIdentity?.principalId });
@@ -181,7 +181,7 @@ describe("registerHuman + currentHuman", () => {
       args: ["alex-renamed", "Alex Renamed", firstIdentity!.humanUserId],
     });
     const second = await registerHuman({ name: "alex-renamed", password: "pw" }, deps);
-    const secondIdentity = await currentHuman(second.cookieToken, { db });
+    const secondIdentity = await currentHuman(second.cookieToken, { db, now: () => 1_000_001 });
 
     expect(secondIdentity?.humanUserId).toBe(firstIdentity?.humanUserId);
     expect(secondIdentity?.principalId).toBe(firstIdentity?.principalId);

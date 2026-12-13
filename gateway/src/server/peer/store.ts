@@ -189,6 +189,7 @@ export interface PeerDmDeliveryRecord {
   senderName?: string;
   senderKind?: string;
   senderLocality?: string;
+  senderAccess?: string;
   createdAt: number;
 }
 
@@ -1479,7 +1480,14 @@ export async function replacePeerRemoteAgents(
                 current_work = excluded.current_work,
                 model_report_revision = excluded.model_report_revision,
                 model_report_json = excluded.model_report_json,
-                started_at = excluded.started_at,
+                started_at = CASE
+                  WHEN peer_remote_agents.session_id IS NOT NULL
+                   AND excluded.session_id IS NOT NULL
+                   AND peer_remote_agents.session_id = excluded.session_id
+                   AND peer_remote_agents.started_at > 0
+                  THEN peer_remote_agents.started_at
+                  ELSE excluded.started_at
+                END,
                 stopped_at = excluded.stopped_at,
                 last_heartbeat = excluded.last_heartbeat,
                 updated_at = excluded.updated_at`,
@@ -1947,7 +1955,7 @@ export async function getPeerDmDelivery(
     sql: `SELECT origin_node, delivery_id, caller_key, peer_node, target_name, target_agent_id,
                  remote_message_id, local_message_id, peer_link_id, peer_node_id,
                  peer_link_generation, sender_agent_id, sender_name, sender_kind,
-                 sender_locality, created_at
+                 sender_locality, sender_access, created_at
           FROM peer_dm_deliveries
           WHERE origin_node = ? AND delivery_id = ?
           LIMIT 1`,
@@ -1971,6 +1979,7 @@ export async function getPeerDmDelivery(
     senderName: optionalString(row.sender_name),
     senderKind: optionalString(row.sender_kind),
     senderLocality: optionalString(row.sender_locality),
+    senderAccess: optionalString(row.sender_access),
     createdAt: Number(row.created_at),
   };
 }
@@ -1996,6 +2005,7 @@ export async function bindPeerDmDelivery(
     senderName?: string;
     senderKind?: string;
     senderLocality?: string;
+    senderAccess?: string;
     now?: number;
   },
 ): Promise<PeerDmDeliveryRecord> {
@@ -2005,8 +2015,8 @@ export async function bindPeerDmDelivery(
           (origin_node, delivery_id, caller_key, peer_node, target_name, target_agent_id,
            remote_message_id, local_message_id, peer_link_id, peer_node_id,
            peer_link_generation, sender_agent_id, sender_name, sender_kind,
-           sender_locality, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           sender_locality, sender_access, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     args: [
       input.originNode,
       input.deliveryId,
@@ -2022,6 +2032,7 @@ export async function bindPeerDmDelivery(
       input.senderName ?? null,
       input.senderKind ?? null,
       input.senderLocality ?? null,
+      input.senderAccess ?? null,
       ts,
     ],
   });
@@ -2414,7 +2425,15 @@ export async function isPeerAuthorizedForAgent(
   if (link.approvalState !== "approved") return false;
   if (link.mode === "owner") return true;
   if (input.capability === "dm") return true;
-  if (input.capability === "session.hitl") return false;
+  if (
+    input.capability === "session.hitl" ||
+    input.capability === "session.switchMode" ||
+    input.capability === "session.control" ||
+    input.capability === "session.terminal" ||
+    input.capability === "agent.lifecycle"
+  ) {
+    return false;
+  }
   const res = await db.execute({
     sql: `SELECT capabilities_json
           FROM peer_grants

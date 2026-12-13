@@ -129,6 +129,9 @@ pub struct Authority {
     pub(crate) promotion: Option<Arc<dyn AcpBootstrapPromotion>>,
     /// The seam is active: this channel opted in and its driver accepted.
     pub(crate) context_descriptors: bool,
+    /// T-1296: the caller is a privileged agent (local admin-tier agent, own credential),
+    /// resolved once from the registered session at channel open.
+    pub(crate) operator_authority: bool,
 }
 impl Authority {
     /// Re-resolve retained credential evidence, not a copied principalId or requested access.
@@ -216,6 +219,12 @@ impl Authority {
                     method,
                     Some("initialize" | "authenticate" | "logout" | "_nexus/resume_initial_launch")
                 );
+        }
+        // T-1234: send-now presses a harness key in the agent's terminal, an operator control
+        // like the `send_now` RPC: only operator authority (T-1296: the verified local operator
+        // or a privileged agent), whatever the channel access.
+        if method == Some(crate::daemon::headed_acp::SEND_QUEUED_NOW) && !self.operator_authority {
+            return false;
         }
         match kind {
             AcpMessageKind::Response => self.access == Access::Control,
@@ -323,10 +332,8 @@ pub async fn handle_session_queue_request(
             match snapshot {
                 Ok(mut snapshot) => {
                     if let Some(session) = snapshot.session_id.clone() {
-                        let observed = authority
-                            .state
-                            .agent
-                            .observe_turn(&SessionId(session.clone()));
+                        let sid = SessionId(session.clone());
+                        let observed = authority.state.agent.observe_turn(&sid);
                         snapshot.steer_capability = observed.steer_capability;
                         match observed.state {
                             TurnState::VerifiedIdle => snapshot.turn_active = false,
@@ -335,6 +342,18 @@ pub async fn handle_session_queue_request(
                         }
                         snapshot.observation =
                             Some(QueueTurnObservation::from_observation(session, observed));
+                        if let Some(native_queue) = authority.state.agent.observe_native_queue(&sid)
+                        {
+                            snapshot.native_queue = Some(
+                                crate::daemon::antigravity_native_forwarder::enrich_native_queue_state(
+                                    &authority.state.store,
+                                    &sid,
+                                    native_queue,
+                                    Some(&snapshot.commands),
+                                )
+                                .await,
+                            );
+                        }
                     }
                     let value = serde_json::to_value(snapshot).map_err(|_| {
                         error(codes::INTERNAL_ERROR, "failed to serialize queue snapshot")
@@ -510,6 +529,8 @@ pub async fn open(
         )
     })?;
     let caller = before_shutdown(state, resolve_acp_channel_caller(state, &evidence)).await??;
+    let operator_authority = crate::daemon::routing::is_local_operator_caller(&caller)
+        || state.caller_is_admin_agent(&caller).await?;
     let mut authority = Authority {
         _lease: None,
         state: state.clone(),
@@ -525,6 +546,7 @@ pub async fn open(
         bootstrap: req.intent.is_some(),
         promotion: None,
         context_descriptors: false,
+        operator_authority,
     };
     let gate = authority.boundary(req.access == Access::Control).await?;
     // The supported backend waits only before constructing/returning an attachment. Cancellation

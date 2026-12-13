@@ -194,6 +194,8 @@ class HookDecisionsClientImpl {
 
   // Single multiplexed subscribe connection state.
   #subscribers = new Map(); // sessionId -> Set<Subscriber>
+  #globalSubscribers = new Set(); // Set<GlobalSubscriber>
+  #onGlobalChange = null;
   #openItemsBySession = new Map(); // sessionId -> Map<offerKey, sanitizedItem>
   #subscribeSocket = null;
   #connecting = false;
@@ -217,6 +219,21 @@ class HookDecisionsClientImpl {
       this.#reconnectBaseMs,
       positiveNumber(options.reconnectMaxMs, DEFAULT_RECONNECT_MAX_MS),
     );
+    this.#onGlobalChange =
+      typeof options.onGlobalChange === "function" ? options.onGlobalChange : null;
+  }
+
+  setOnGlobalChange(cb) {
+    this.#onGlobalChange = typeof cb === "function" ? cb : null;
+  }
+
+  #notifyGlobalChange() {
+    if (!this.#onGlobalChange) return;
+    try {
+      this.#onGlobalChange();
+    } catch {
+      // Isolate callback errors.
+    }
   }
 
   #resolveManifestPath() {
@@ -285,11 +302,90 @@ class HookDecisionsClientImpl {
   }
 
   #totalSubscribers() {
-    let total = 0;
+    let total = this.#globalSubscribers.size;
     for (const set of this.#subscribers.values()) {
       total += set.size;
     }
     return total;
+  }
+
+  listAllOpen() {
+    const out = [];
+    for (const sessionMap of this.#openItemsBySession.values()) {
+      for (const item of sessionMap.values()) {
+        out.push(item);
+      }
+    }
+    out.sort((a, b) => (a.createdAtMs ?? 0) - (b.createdAtMs ?? 0));
+    return out;
+  }
+
+  subscribeGlobal(handlers = {}) {
+    if (this.#closed) {
+      return { close: () => {} };
+    }
+    const sub = {
+      handlers,
+      seq: 0,
+      snapshotSent: false,
+      closed: false,
+    };
+    this.#globalSubscribers.add(sub);
+
+    if (this.#daemonConnected) {
+      queueMicrotask(() => {
+        if (sub.closed || this.#closed || sub.snapshotSent || !this.#daemonConnected) return;
+        sub.snapshotSent = true;
+        sub.seq = 0;
+        try {
+          sub.handlers.onSnapshot?.({
+            t: "permissions.snapshot",
+            seq: 0,
+            items: this.listAllOpen(),
+          });
+        } catch {
+          // Isolate subscriber callback errors.
+        }
+      });
+    } else {
+      if (this.#lastConnectFailed) {
+        queueMicrotask(() => {
+          if (sub.closed || this.#closed || sub.snapshotSent) return;
+          sub.snapshotSent = true;
+          try {
+            sub.handlers.onUnavailable?.({
+              t: "permissions.unavailable",
+              reason: "hook decisions daemon is unavailable",
+            });
+          } catch {
+            // Isolate subscriber callback errors.
+          }
+        });
+      }
+      this.#ensureSubscribeConnection();
+    }
+
+    return {
+      close: () => {
+        if (sub.closed) return;
+        sub.closed = true;
+        this.#globalSubscribers.delete(sub);
+        if (this.#totalSubscribers() === 0) {
+          this.#teardownSubscribeConnection();
+        }
+      },
+    };
+  }
+
+  ingestDaemonFrameForTest(frame) {
+    if (!frame || typeof frame !== "object") return;
+    if (frame.t === "acp.requests.snapshot") {
+      this.#handleDaemonSnapshot(frame, frame.streamIncarnation ?? "test");
+    } else if (frame.t === "acp.request") {
+      this.#handleDaemonOpen(frame);
+    } else if (frame.t === "acp.request.settled") {
+      this.#handleDaemonSettled(frame);
+    }
   }
 
   subscribe(sessionId, handlers = {}, defaults = {}) {
@@ -486,6 +582,18 @@ class HookDecisionsClientImpl {
         }
       }
     }
+    for (const sub of [...this.#globalSubscribers]) {
+      if (sub.closed) continue;
+      sub.snapshotSent = true;
+      try {
+        sub.handlers.onUnavailable?.({
+          t: "permissions.unavailable",
+          reason: "hook decisions daemon is unavailable",
+        });
+      } catch {
+        // Isolate subscriber callback errors.
+      }
+    }
     this.#scheduleReconnect();
   }
 
@@ -632,6 +740,22 @@ class HookDecisionsClientImpl {
     this.#reconnectAttempt = 0;
     this.#lastDaemonIncarnation = daemonInc;
 
+    for (const sub of [...this.#globalSubscribers]) {
+      if (sub.closed) continue;
+      sub.snapshotSent = true;
+      sub.seq = 0;
+      try {
+        sub.handlers.onSnapshot?.({
+          t: "permissions.snapshot",
+          seq: 0,
+          items: this.listAllOpen(),
+        });
+      } catch {
+        // Isolate subscriber callback errors.
+      }
+    }
+    this.#notifyGlobalChange();
+
     for (const bucket of this.#subscribers.values()) {
       for (const sub of [...bucket]) {
         if (sub.closed) continue;
@@ -679,6 +803,21 @@ class HookDecisionsClientImpl {
     }
     sessionMap.set(offerKey(item), item);
 
+    for (const sub of [...this.#globalSubscribers]) {
+      if (sub.closed) continue;
+      sub.seq += 1;
+      try {
+        sub.handlers.onOpen?.({
+          t: "permissions.open",
+          seq: sub.seq,
+          item,
+        });
+      } catch {
+        // Isolate subscriber callback errors.
+      }
+    }
+    this.#notifyGlobalChange();
+
     if (!bucket || bucket.size === 0) return;
 
     const itemRuntimeId = nonEmptyString(item.runtimeId);
@@ -721,15 +860,30 @@ class HookDecisionsClientImpl {
     if (!sessionMap?.delete(offerKey(frame))) return;
     if (sessionMap.size === 0) this.#openItemsBySession.delete(frame.sessionId);
 
-    const bucket = this.#subscribers.get(frame.sessionId);
-    if (!bucket || bucket.size === 0) return;
-
     const {
       t: _t,
       streamIncarnation: _frameInc,
       seq: _seq,
       ...rest
     } = frame;
+    for (const sub of [...this.#globalSubscribers]) {
+      if (sub.closed) continue;
+      sub.seq += 1;
+      try {
+        sub.handlers.onSettled?.({
+          t: "permissions.settled",
+          seq: sub.seq,
+          ...rest,
+        });
+      } catch {
+        // Isolate subscriber callback errors.
+      }
+    }
+    this.#notifyGlobalChange();
+
+    const bucket = this.#subscribers.get(frame.sessionId);
+    if (!bucket || bucket.size === 0) return;
+
     for (const sub of [...bucket]) {
       if (sub.closed || !sub.snapshotSent || !matchesAgent(sub, frame) ||
           frame.runtimeId !== sub.currentRuntimeId) continue;
@@ -965,9 +1119,15 @@ class HookDecisionsClientImpl {
       }
     }
     this.#subscribers.clear();
+    for (const sub of this.#globalSubscribers) {
+      sub.closed = true;
+    }
+    this.#globalSubscribers.clear();
     this.#manifestCache = null;
   }
 }
+
+export { HookDecisionsClientImpl as HookDecisionsClient };
 
 export function createHookDecisionsClient(options = {}) {
   return new HookDecisionsClientImpl(options);

@@ -14,6 +14,7 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createConnection } from "node:net";
+import { gatewayPushEvents } from "./pushEventsBus.mjs";
 
 let sharedConnection;
 const RECONNECT_BASE_MS = 100;
@@ -150,11 +151,41 @@ export function gatewayStreamEndpointManifestPath(env = process.env) {
   return join(home, "gateway-stream-endpoint.json");
 }
 
+const RAW_LIVE_FRAME_TYPES = new Set([
+  "now.live",
+  "live.signal",
+  "raw.live",
+  "identity.upserted",
+  "runtime.upserted",
+  "runtime.stopped",
+  "presence.changed",
+  "runtime.supervision.changed",
+  "runtime.subagents.changed",
+]);
+
+function isBootstrapSnapshotFrame(frame) {
+  return (
+    frame?.t === "bootstrap.snapshot"
+    || frame?.t === "bootstrapSnapshot"
+    || frame?.t === "BootstrapSnapshot"
+  );
+}
+
+function isProjectionOrDurableFrame(frame) {
+  return (
+    frame?.t === "projection"
+    || frame?.t === "projection.gap"
+    || frame?.t === "durable.event"
+    || frame?.t === "raw.durable"
+    || isBootstrapSnapshotFrame(frame)
+  );
+}
+
 /** A separately owned connection; its subscription cursors never share the live fanout's tail. */
 export function createManifestDaemonPushConnection(deps = {}) {
   const manifestPath = gatewayStreamEndpointManifestPath();
   if (!existsSync(manifestPath)) return undefined;
-  return new DaemonPushConnection(manifestPath, deps.readManifest);
+  return new DaemonPushConnection(manifestPath, deps.readManifest, deps);
 }
 
 class DaemonPushConnection {
@@ -162,6 +193,8 @@ class DaemonPushConnection {
   #buffer = Buffer.alloc(0);
   #connected = false;
   #turnObservationSupported = false;
+  #rawEventQueueRequested = true;
+  #rawEventQueueSupported = false;
   #closed = false;
   #manifest;
   #daemonBootId;
@@ -169,6 +202,7 @@ class DaemonPushConnection {
   #readManifest;
   #subscriptions = new Map();
   #projectionHandlers = new Set();
+  #rawLiveHandlers = new Set();
   #heldProjectionFrames = [];
   #heldProjectionBytes = 0;
   #projectionReplayNeeded = false;
@@ -185,9 +219,10 @@ class DaemonPushConnection {
   #paused = false;
   #consumeControl = () => false;
 
-  constructor(manifestPath, readManifest = (path) => readFile(path, "utf8")) {
+  constructor(manifestPath, readManifest = (path) => readFile(path, "utf8"), deps = {}) {
     this.#manifestPath = manifestPath;
     this.#readManifest = readManifest;
+    this.#rawEventQueueRequested = deps.rawEventQueue !== false;
     this.ready = this.#connect().catch((error) => {
       this.#broadcastError(error);
       this.#scheduleReconnect();
@@ -197,6 +232,10 @@ class DaemonPushConnection {
 
   get daemonBootId() {
     return this.#daemonBootId ?? this.#manifest?.daemonBootId;
+  }
+
+  get rawEventQueueSupported() {
+    return this.#rawEventQueueSupported;
   }
 
   subscribe(subscription, handlers) {
@@ -210,15 +249,7 @@ class DaemonPushConnection {
       this.#subscriptions.set(key, entry);
     }
     entry.handlers.add(handlers);
-    const fleet = subscription.lane === "developer_event" && subscription.sessionId === "fleet";
-    if (alreadySubscribed && fleet) {
-      // The upstream fleet lane is shared. A browser-local subscribe must reconcile only that new
-      // handler; asking the daemon to replay would fan its resync out to every existing browser.
-      const cursor = entry.subscription.afterId ?? 0;
-      queueMicrotask(() => {
-        if (entry?.handlers.has(handlers)) handlers.onFrame(fleetResyncFrame(cursor));
-      });
-    } else if (this.#connected &&
+    if (this.#connected &&
         (subscription.lane !== "turn_observation" || this.#turnObservationSupported) &&
         !(alreadySubscribed && subscription.lane === "turn_observation")) {
       this.#writeFrame({ t: "subscribe", ...subscription });
@@ -237,6 +268,11 @@ class DaemonPushConnection {
         }
       }
     };
+  }
+
+  subscribeRawLive(handlers) {
+    this.#rawLiveHandlers.add(handlers);
+    return () => this.#rawLiveHandlers.delete(handlers);
   }
 
   subscribeProjections(handlers) {
@@ -369,6 +405,7 @@ class DaemonPushConnection {
     this.#buffer = Buffer.alloc(0);
     this.#subscriptions.clear();
     this.#projectionHandlers.clear();
+    this.#rawLiveHandlers.clear();
     this.#dropHeldProjections();
     this.#hookProvider = undefined;
     this.#hookReadiness?.resolve();
@@ -389,11 +426,8 @@ class DaemonPushConnection {
         const previousBoot = this.#manifest?.daemonBootId;
         if (previousBoot && nextManifest.daemonBootId && previousBoot !== nextManifest.daemonBootId) {
           for (const entry of this.#subscriptions.values()) {
-            // Fleet has an explicit connection-local resync boundary that resets an ahead cursor.
-            // Other boot-scoped developer rings and the replaced agent stream store restart at zero.
-            if (entry.subscription.lane !== "developer_event" || entry.subscription.sessionId !== "fleet") {
-              entry.subscription.afterId = 0;
-            }
+            // Boot-scoped developer rings and the agent store restart at zero.
+            entry.subscription.afterId = 0;
           }
         }
         this.#manifest = nextManifest;
@@ -414,6 +448,7 @@ class DaemonPushConnection {
   async #openSocket() {
     if (this.#closed) return "closed";
     this.#turnObservationSupported = false;
+    this.#rawEventQueueSupported = false;
     return new Promise((resolve, reject) => {
       const socket = createConnection({ path: this.#manifest.path });
       this.#socket = socket;
@@ -431,13 +466,15 @@ class DaemonPushConnection {
           t: "hello",
           version: 1,
           token: this.#manifest.token,
+          ...(this.#rawEventQueueRequested ? { rawEventQueue: true } : {}),
           // Older daemons reject unknown lane enums in hello. Optional wake lanes are
           // subscribed only after this socket explicitly advertises support in ready.
           subscriptions: [...this.#subscriptions.values()]
             .filter((entry) => entry.subscription.lane !== "turn_observation")
             .map((entry) => entry.subscription),
           ...(helloAgentHook ? { hooks: { protocolVersion: 1, generation: hooks?.generation ?? "agent-hook",
-            events: [...new Set([...(hooks?.events ?? []), "agent.output"])] } }
+            events: [...new Set([...(hooks?.events ?? []), "agent.output"])],
+            ...(hooks?.activeEvents !== undefined ? { activeEvents: hooks.activeEvents } : {}) } }
             : hooks ? { hooks } : {}),
         });
       });
@@ -456,6 +493,8 @@ class DaemonPushConnection {
           this.#daemonBootId = frame.daemonBootId;
           const hadTurnObservation = this.#turnObservationSupported;
           this.#turnObservationSupported = frame.turnObservation === true;
+          this.#rawEventQueueSupported =
+            frame.rawEventQueue === true || frame.raw_event_queue === true;
           if (this.#turnObservationSupported && !hadTurnObservation) {
             for (const entry of this.#subscriptions.values()) {
               if (entry.subscription.lane === "turn_observation") {
@@ -506,6 +545,7 @@ class DaemonPushConnection {
         if (renegotiating) this.#renegotiatingSocket = undefined;
         this.#connected = false;
         this.#turnObservationSupported = false;
+        this.#rawEventQueueSupported = false;
         this.#agentHookSocket = undefined; clearTimeout(this.#agentHookTimer);
         this.#agentHook?.onError(new Error("agent_hook_disconnected"));
         this.#socket = undefined;
@@ -605,7 +645,7 @@ class DaemonPushConnection {
       void Promise.resolve(result).then(release, error => { release(); reportError(error); });
       return;
     }
-    if (frame.t === "projection" || frame.t === "projection.gap") {
+    if (isProjectionOrDurableFrame(frame)) {
       if (this.#projectionHandlers.size === 0 || this.#heldProjectionFrames.length > 0
           || this.#projectionReplayNeeded) {
         this.#holdProjectionFrame(frame);
@@ -617,9 +657,26 @@ class DaemonPushConnection {
       for (const handlers of [...this.#projectionHandlers]) handlers.onFrame(frame);
       return;
     }
-    if (frame.t !== "agent.update" && frame.t !== "raw" && frame.t !== "developer.event" && frame.t !== "turn.observation" && frame.t !== "gap") return;
+    if (RAW_LIVE_FRAME_TYPES.has(frame.t)) {
+      for (const handlers of [...this.#rawLiveHandlers]) handlers.onFrame?.(frame);
+      return;
+    }
+    if (frame.t === "session.model_state") {
+      if (typeof frame.sessionId === "string" && frame.sessionId) {
+        gatewayPushEvents.notifyDaemonModelState({
+          sessionId: frame.sessionId,
+          ...(typeof frame.agentId === "string" && frame.agentId ? { agentId: frame.agentId } : {}),
+          state: frame.state,
+        });
+      }
+      return;
+    }
+    if (frame.t !== "agent.update" && frame.t !== "raw" && frame.t !== "developer.event" && frame.t !== "turn.observation" && frame.t !== "queue.state" && frame.t !== "gap") return;
+    if (frame.t === "turn.observation" || frame.t === "queue.state") {
+      for (const handlers of [...this.#rawLiveHandlers]) handlers.onFrame?.(frame);
+    }
     if (!frame.sessionId) return;
-    const lane = frame.t === "turn.observation" || (frame.t === "gap" && frame.lane === "turn_observation")
+    const lane = frame.t === "turn.observation" || frame.t === "queue.state" || (frame.t === "gap" && frame.lane === "turn_observation")
       ? "turn_observation"
       : frame.t === "developer.event" || frame.lane === "developer_event"
       ? "developer_event"
@@ -676,12 +733,7 @@ class DaemonPushConnection {
     else if (frame.t === "raw") cursor = frame.streamRawId;
     else if (frame.t === "developer.event") cursor = frame.event?.seq;
     if (!Number.isInteger(cursor) || cursor < 0) return;
-    const fleetResync = frame.t === "developer.event"
-      && frame.sessionId === "fleet"
-      && frame.event?.lifecycle === "resync";
-    entry.subscription.afterId = fleetResync
-      ? cursor
-      : Math.max(entry.subscription.afterId ?? 0, cursor);
+    entry.subscription.afterId = Math.max(entry.subscription.afterId ?? 0, cursor);
   }
 
   #writeFrame(frame) {
@@ -739,20 +791,4 @@ function normalizeData(data) {
 
 function subscriptionKey(subscription) {
   return `${subscription.lane}:${subscription.sessionId}`;
-}
-
-function fleetResyncFrame(seq) {
-  return {
-    t: "developer.event",
-    sessionId: "fleet",
-    event: {
-      kind: "agent_lifecycle",
-      topic: "sys.fleet.status",
-      seq,
-      ts: Date.now(),
-      sessionId: "fleet",
-      lifecycle: "resync",
-      data: { reason: "subscribe", source: "members" },
-    },
-  };
 }

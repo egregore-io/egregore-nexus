@@ -1926,6 +1926,8 @@ export interface HotCacheDispatcherHooks<Context> {
   onWriteFailure?: (context: Context, error: unknown) => void;
   writeBatch?: (raws: unknown[], contexts: Context[], checkpoint: string) => Promise<void>;
   shouldFlushImmediately?: (context: Context) => boolean;
+  /** Optional callback notified with the durable HotCache row seq immediately after append. */
+  onAppended?: (context: Context, rowSeq: number) => void;
   /** Context builder used to continuously refill durable backlog rows into the bounded working set. */
   buildContext?: (raw: unknown, row: HotCacheEventRow) => Context | null;
   now?: () => number;
@@ -2132,6 +2134,7 @@ export class HotCacheLaneDispatcher<Context> {
       invocationId: this.hooks.invocationId?.(context) ?? `seq_${this.store.currentSeq + 1}`,
       payload,
     });
+    this.hooks.onAppended?.(context, notice.seq);
 
     if (this.durableMode) {
       const now = this.monotonicNow();

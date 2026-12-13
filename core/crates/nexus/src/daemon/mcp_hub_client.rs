@@ -378,7 +378,9 @@ pub async fn issue_launch_token_with_policy(
         harness: params.harness.as_deref(),
         client_key: params.client_key.as_deref(),
     })
-    .map_err(|err| NexusError::Internal(format!("failed serializing token issue request: {err}")))?;
+    .map_err(|err| {
+        NexusError::Internal(format!("failed serializing token issue request: {err}"))
+    })?;
 
     let client: HttpClient = Client::builder(TokioExecutor::new()).build_http();
     let request = Request::builder()
@@ -430,7 +432,10 @@ pub async fn issue_launch_token_with_policy(
             )));
         }
         Ok(Err(BodyReadError::Transport(err))) => {
-            let msg = redact_token(&format!("failed reading MCP hub response: {err}"), &admin_token);
+            let msg = redact_token(
+                &format!("failed reading MCP hub response: {err}"),
+                &admin_token,
+            );
             if required {
                 return Err(NexusError::Internal(msg));
             }
@@ -514,11 +519,45 @@ pub async fn issue_launch_token_with_policy(
     Ok(Some(cfg))
 }
 
+/// Best-effort read-only probe: returns `true` iff a live MCP Hub matching current cutover policy
+/// is configured AND actively listening on its loopback admin endpoint right now. Never mints or
+/// revokes tokens and never fails boot.
+pub async fn is_live_hub_reachable_for_cutover(nexus_home: &Path) -> bool {
+    let Ok(Some(discovery)) = read_and_validate_discovery(nexus_home) else {
+        return false;
+    };
+    let allow_stub = mcp_hub_allow_stub_from_env();
+    let mode_ok = match parse_broker_mode(discovery.broker_mode.as_deref(), "hub.json") {
+        Ok(Some(HubBrokerMode::Live)) => true,
+        Ok(Some(HubBrokerMode::Stub)) => allow_stub,
+        _ => false,
+    };
+    if !mode_ok || discovery.ready != Some(true) {
+        return false;
+    }
+    if read_admin_token(&discovery.admin_token_path).is_err() {
+        return false;
+    }
+    let Some(host_port) = discovery
+        .admin_base_url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split('/').next())
+        .filter(|hp| !hp.is_empty())
+    else {
+        return false;
+    };
+    matches!(
+        tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::net::TcpStream::connect(host_port),
+        )
+        .await,
+        Ok(Ok(_))
+    )
+}
+
 /// Best-effort revocation of MCP Hub tokens during agent teardown; never fails teardown.
-pub async fn revoke_tokens_best_effort(
-    nexus_home: &Path,
-    params: &HubTokenRevokeParams,
-) -> u64 {
+pub async fn revoke_tokens_best_effort(nexus_home: &Path, params: &HubTokenRevokeParams) -> u64 {
     if params.token.is_none()
         && params.session_id.is_none()
         && params.agent_id.is_none()
@@ -682,4 +721,217 @@ fn redact_token(text: &str, token: &str) -> String {
     } else {
         text.replace(token, "[REDACTED]")
     }
+}
+
+const GRANTS_CONTROL_TIMEOUT: Duration = Duration::from_secs(4);
+
+#[derive(Debug, Deserialize)]
+struct HubErrorBody {
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+}
+
+/// Send an admin-authenticated loopback HTTP request to the live MCP Hub control API.
+///
+/// Returns `Ok(None)` ONLY when `$NEXUS_HOME/mcp-hub/hub.json` does not exist (no live hub
+/// advertised). When `hub.json` IS present, connectivity/auth/protocol errors fail closed
+/// instead of returning `None` so callers never fall back to out-of-band file mutation while a
+/// live hub owns the directory.
+async fn hub_admin_json_request<Resp: serde::de::DeserializeOwned>(
+    nexus_home: &Path,
+    method: Method,
+    path_and_query: &str,
+    body: Option<Vec<u8>>,
+) -> Result<Option<Resp>, nexus_contracts::ContractError> {
+    let discovery = match read_and_validate_discovery(nexus_home) {
+        Ok(Some(d)) => d,
+        Ok(None) => return Ok(None),
+        Err(err) => return Err(err.to_contract_error()),
+    };
+    let admin_token =
+        read_admin_token(&discovery.admin_token_path).map_err(|e| e.to_contract_error())?;
+    let endpoint = format!(
+        "{}{}",
+        discovery.admin_base_url.trim_end_matches('/'),
+        path_and_query
+    );
+    let client: HttpClient = Client::builder(TokioExecutor::new()).build_http();
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(&endpoint)
+        .header(ACCEPT, "application/json")
+        .header(AUTHORIZATION, format!("Bearer {admin_token}"));
+    let req_body = if let Some(bytes) = body {
+        builder = builder.header(CONTENT_TYPE, "application/json");
+        Full::new(Bytes::from(bytes))
+    } else {
+        Full::new(Bytes::new())
+    };
+    let request = builder
+        .body(req_body)
+        .map_err(|err| nexus_contracts::ContractError {
+            code: nexus_contracts::codes::INTERNAL_ERROR,
+            message: format!("invalid MCP hub request: {err}"),
+        })?;
+
+    let response = match tokio::time::timeout(GRANTS_CONTROL_TIMEOUT, client.request(request)).await
+    {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(err)) => {
+            return Err(nexus_contracts::ContractError {
+                code: nexus_contracts::codes::INTERNAL_ERROR,
+                message: redact_token(
+                    &format!("MCP hub unreachable while hub.json is present: {err}"),
+                    &admin_token,
+                ),
+            });
+        }
+        Err(_) => {
+            return Err(nexus_contracts::ContractError {
+                code: nexus_contracts::codes::INTERNAL_ERROR,
+                message: format!(
+                    "MCP hub request '{path_and_query}' timed out after {}ms",
+                    GRANTS_CONTROL_TIMEOUT.as_millis()
+                ),
+            });
+        }
+    };
+
+    let status = response.status();
+    let resp_bytes = match tokio::time::timeout(
+        GRANTS_CONTROL_TIMEOUT,
+        collect_body_bounded(response.into_body(), MAX_CONTROL_BODY_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(BodyReadError::TooLarge(limit))) => {
+            return Err(nexus_contracts::ContractError {
+                code: nexus_contracts::codes::INTERNAL_ERROR,
+                message: format!("MCP hub response exceeded {limit} bytes"),
+            });
+        }
+        Ok(Err(BodyReadError::Transport(err))) => {
+            return Err(nexus_contracts::ContractError {
+                code: nexus_contracts::codes::INTERNAL_ERROR,
+                message: redact_token(
+                    &format!("failed reading MCP hub response: {err}"),
+                    &admin_token,
+                ),
+            });
+        }
+        Err(_) => {
+            return Err(nexus_contracts::ContractError {
+                code: nexus_contracts::codes::INTERNAL_ERROR,
+                message: "timed out reading MCP hub response".into(),
+            });
+        }
+    };
+
+    if status != StatusCode::OK {
+        let parsed = serde_json::from_slice::<HubErrorBody>(&resp_bytes).ok();
+        let raw_msg = parsed
+            .as_ref()
+            .and_then(|e| e.error.clone())
+            .unwrap_or_else(|| format!("MCP hub returned HTTP {}", status.as_u16()));
+        let msg = redact_token(&raw_msg, &admin_token);
+        let code = match status {
+            StatusCode::BAD_REQUEST => nexus_contracts::codes::INVALID_PARAMS,
+            StatusCode::UNAUTHORIZED => nexus_contracts::codes::UNAUTHORIZED,
+            StatusCode::FORBIDDEN => nexus_contracts::codes::FORBIDDEN,
+            StatusCode::CONFLICT => nexus_contracts::codes::CONFLICT,
+            StatusCode::NOT_FOUND => nexus_contracts::codes::NOT_FOUND,
+            _ => nexus_contracts::codes::INTERNAL_ERROR,
+        };
+        return Err(nexus_contracts::ContractError { code, message: msg });
+    }
+
+    let parsed: Resp =
+        serde_json::from_slice(&resp_bytes).map_err(|err| nexus_contracts::ContractError {
+            code: nexus_contracts::codes::INTERNAL_ERROR,
+            message: format!("invalid JSON from MCP hub '{path_and_query}': {err}"),
+        })?;
+    Ok(Some(parsed))
+}
+
+fn url_encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub async fn hub_set_grant(
+    nexus_home: &Path,
+    req: &nexus_mcp_hub::grants::SetGrantRequest,
+) -> Result<Option<nexus_mcp_hub::grants::SetGrantResult>, nexus_contracts::ContractError> {
+    let body = serde_json::to_vec(req).map_err(|err| nexus_contracts::ContractError {
+        code: nexus_contracts::codes::INTERNAL_ERROR,
+        message: format!("serialize hub grant request: {err}"),
+    })?;
+    hub_admin_json_request(nexus_home, Method::POST, "/grants/set", Some(body)).await
+}
+
+pub async fn hub_reset_grants(
+    nexus_home: &Path,
+    req: &nexus_mcp_hub::grants::ResetGrantsRequest,
+) -> Result<Option<nexus_mcp_hub::grants::ResetGrantsResult>, nexus_contracts::ContractError> {
+    let body = serde_json::to_vec(req).map_err(|err| nexus_contracts::ContractError {
+        code: nexus_contracts::codes::INTERNAL_ERROR,
+        message: format!("serialize hub grant reset request: {err}"),
+    })?;
+    hub_admin_json_request(nexus_home, Method::POST, "/grants/reset", Some(body)).await
+}
+
+pub async fn hub_list_grants(
+    nexus_home: &Path,
+    agent_id: Option<&str>,
+    provider: Option<&str>,
+) -> Result<Option<nexus_mcp_hub::grants::GrantsSnapshot>, nexus_contracts::ContractError> {
+    let mut params = Vec::new();
+    if let Some(aid) = agent_id {
+        params.push(format!("agentId={}", url_encode_query_component(aid)));
+    }
+    if let Some(p) = provider {
+        params.push(format!("provider={}", url_encode_query_component(p)));
+    }
+    let path = if params.is_empty() {
+        "/grants".to_string()
+    } else {
+        format!("/grants?{}", params.join("&"))
+    };
+    hub_admin_json_request(nexus_home, Method::GET, &path, None).await
+}
+
+pub async fn hub_effective_grants(
+    nexus_home: &Path,
+    agent_id: &str,
+) -> Result<Option<nexus_mcp_hub::grants::EffectiveGrantsReport>, nexus_contracts::ContractError> {
+    let path = format!(
+        "/grants/effective?agentId={}&origin=local",
+        url_encode_query_component(agent_id)
+    );
+    hub_admin_json_request(nexus_home, Method::GET, &path, None).await
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HubGrantsAuditPayload {
+    pub revision: u64,
+    pub entries: Vec<nexus_mcp_hub::grants::GrantAuditEntry>,
+}
+
+pub async fn hub_grants_audit(
+    nexus_home: &Path,
+    limit: usize,
+) -> Result<Option<HubGrantsAuditPayload>, nexus_contracts::ContractError> {
+    let path = format!("/grants/audit?limit={limit}");
+    hub_admin_json_request(nexus_home, Method::GET, &path, None).await
 }

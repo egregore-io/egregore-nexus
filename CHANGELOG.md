@@ -2,7 +2,75 @@
 
 ## Unreleased
 
+### Added
+
+- Android Lens can complete a fresh owner passkey login in a browser and return
+  a single-use, one-minute S256-bound code to the app (T-1302).
+
+- Serve the optional Lens desktop workbench at `/lens/` over the Nexus relay.
+  The owner's Gateway checks the paired passkey session for every asset and the
+  live WebSocket. Scoped device grants do not grant Lens access (T-1300).
+  The phone connection uses native WebSocket keepalives. Browsers can reuse
+  fingerprinted Lens assets privately between visits.
+- Optionally refuse agy launch and resume when `agy login --status` does not confirm the
+  node's `NEXUS_AGY_EXPECTED_ACCOUNT` (T-1291).
+- Give a privileged agent (a local agent with its own credential and the admin tier granted
+  through the keyring) the operator's authority: session stop, restart (keeping the session),
+  resume, recover and switch, send-now, MCP grants and ACL, roles, terminal attach and system
+  identity control. Daemon stop, shutdown and restart, agent delete and remove, tier grants,
+  approval mode and acts as the human stay with the human operator (T-1296).
+- Ship matched headless ACP bridges for Claude and Codex. Check installed CLI
+  compatibility on launch and resume, including native ACP for agy, OpenCode
+  and Hermes. Keep explicit adapter and PATH overrides (T-1294).
+- Share a durable consumer ledger across pull clients, legacy topics and native
+  harness adapters. Add node-addressed byte envelopes, expiring leases, per-consumer
+  dead letters and keyed ephemeral status subscriptions through the Gateway (T-1293).
+
+- Add an optional operator harness-readiness integration with per-agent retry windows,
+  persistent uncertain-command keys and existing memory settings. Expose neutral exact-runtime
+  intent snapshots and conditional recovery that respects newer Stop/replacement intent.
+  Keep silent boot recovery in Nexus and move steady-state restart policy outside it (T-636).
+
+- Expose a trusted opt-in ACP channel on an already running headed Hermes
+  session. A prompt settles from its own native Hermes result after its
+  published text, not from an unrelated display update (T-1212).
+- Add read-only `nexus plugin status egregore.proxy --json` over authenticated
+  daemon IPC and a reduced, restored historical grant/Control v1 health reader.
+  No setup, registration, epoch authoring or activation ships; production ready
+  remains unreachable until separately reviewed wiring exists.
+
+- Add an opt-in shared Chrome DevTools MCP provider with caller-owned pages,
+  generation-fenced cleanup and Nexus MCP grant checks. Keep native versions and
+  real-browser qualification separate from synthetic provider tests.
+
 ### Fixed
+
+- Keep headed Claude mail moving when a clipped session title makes approval
+  wording in an earlier reply or the paste look like an open dialog (T-1298).
+
+- Settle headed Antigravity ACP prompts when the first native input receipt has
+  second-precision timing or arrives after its own Stop was projected (T-1216).
+
+- Keep ordinary mail queued while an adopted Codex turn or unresolved archive
+  restoration blocks launch-config reconciliation. Deliver after reconciliation,
+  instead of reporting known-unsent mail as a terminal error (T-1197).
+
+- Install the bundled `nexus-bus` skill for headless Antigravity (`agy`) ACP sessions
+  in the workspace when the Nexus MCP bridge is configured. Preserve existing workspace
+  skills and bootstrap opt-outs without changing permission policy (`T-771`).
+- Restore headed Antigravity (`agy`) MCP Hub `nexus-bus` tool loading (`T-1135`):
+  - Launch-local `agy` plugins now connect to Nexus MCP Hub via stdio `nexus mcp-proxy --url <hub_url>`
+    reading `NEXUS_MCP_TOKEN` from the inherited process environment (zero bearer tokens on disk or in
+    `argv`), instead of HTTP `${NEXUS_MCP_TOKEN}` headers that `agy` does not expand.
+  - Per-session launch-local `agy` plugin folders now use a compact deterministic kebab-case name
+    `nx-<8hex>` (with `"version": "1.0.0"` in `plugin.json`) so tool names `mcp_nx-<8hex>_nexus-bus_<tool>`
+    fit within `agy`'s 64-character tool-name limit. Stale legacy `nexus-bridge-<session>` directories
+    are cleaned safely on launch/resume, and existing operator `deny`/`ask` permission rules targeting
+    `nexus-bridge-*` or `nexus-bridge-<session>_nexus-bus` are preserved as launch-local aliases for
+    `nx-<8hex>_nexus-bus` without mutating global or custom settings files.
+  - `nexus-mcp-hub` now returns `202 Accepted` with an empty body for authenticated JSON-RPC
+    notifications (such as `agy`'s `notifications/roots/list_changed`), and `nexus mcp-proxy`
+    suppresses unsolicited responses to notifications on stdout.
 
 - Keep headed Claude model and effort changes queued while the current turn is open or
   its native boundary is unverified. A blocked composer after verified idle reports that
@@ -53,6 +121,18 @@
   omitted from that peer's roster and return recipient-not-found for incoming DMs.
   Change an explicit list with `nexus link visibility <peer> --add <list>` and
   `--remove <list>` (repeatable); removing while visibility is all is refused.
+- Rename the Python SDK to the shared namespace: import `egregore.nexus` (was
+  `egregore_nexus`), distribution `egregore-nexus` (was `egregore-nexus-sdk`), with no
+  compatibility alias. The Gateway hook runner now launches `-m egregore.nexus.hooks.runner`,
+  so the SDK installed in the hook interpreter must be upgraded together with the Gateway.
+  Add the lazy `Nexus(url=..., token=...)` entry point and the default `nexus` client.
+
+- Add typed Nexus session extension calls to the JavaScript and Python SDK channel clients:
+  send queued now, background task, queue snapshot and mutate, advertised-extension discovery,
+  and typed reception and request-settled facts. Wire shapes only; no retry or policy.
+- Add `nexus launch --fresh` and the `freshName` spawn identity policy: a fresh-only launch
+  is refused with `DUPLICATE_NAME` before anything starts when the requested name already
+  belongs to any agent or session, instead of silently reusing that identity.
 
 - Discover headed Claude Code's real per-account model catalog and per-model effort levels
   from the installed `claude` CLI via its non-LLM `stream-json` `initialize` control handshake
@@ -135,6 +215,9 @@
   Gateway immediately to refresh the existing stamped queue observation instead of waiting
   for its periodic refresh. Keep acknowledgment separate from native idle evidence and add
   non-secret timing diagnostics. See `docs/contracts/stop-observation.md` (T-937).
+- `nexus attach` never launches, revives or resumes a runtime. A stopped, dead or headless
+  target now exits non-zero without submitting any daemon command and points to the explicit
+  `nexus resume`; previously attach submitted a name-resolved headed launch for it.
 
 - Preserve the canonical Nexus session ID on explicit operator resume by routing the exact
   stored target through the shared lifecycle instead of a name/native-key launch heuristic.

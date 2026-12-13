@@ -378,8 +378,58 @@ impl Store {
         if self.object_exists("table", "command_intents").await? {
             self.ensure_command_intents_indexes().await?;
         }
+        if self.schema_marker().await?.as_deref() != Some(TRANSPORT_SCHEMA_NAME) {
+            self.ensure_remote_device_authority_schema().await?;
+        }
         self.normalize_legacy_harness_token().await?;
+        self.hash_plaintext_client_keys().await?;
         self.ensure_ephemeral_stream_schema().await
+    }
+
+    /// Session handles are stored as `sha256:<hex>` (T-1234). Rows written before that hold the
+    /// plaintext key; hash them in place. Idempotent: already-prefixed values are left alone, so
+    /// this runs on every migrate and a row written between releases is picked up the next time.
+    /// Optional tables cover full, identity and transport stores.
+    pub(crate) async fn hash_plaintext_client_keys(&self) -> Result<(), NexusError> {
+        let mut pending: Vec<(&'static str, &'static str, i64, String)> = Vec::new();
+        for (table, column) in [
+            ("sessions", "client_key"),
+            ("identity_sessions", "client_key"),
+            ("command_intents", "caller_client_key"),
+            ("inbox_subscriptions", "caller_client_key"),
+        ] {
+            if !self.object_exists("table", table).await? {
+                continue;
+            }
+            // Identifiers are the fixed schema names above, never caller input.
+            let sql = format!(
+                "SELECT rowid, {column} FROM {table} WHERE {column} IS NOT NULL \
+                 AND {column} NOT LIKE 'sha256:%'"
+            );
+            let mut rows = self.conn.query(&sql, ()).await.map_err(store_err)?;
+            while let Some(row) = rows.next().await.map_err(store_err)? {
+                let rowid: i64 = row.get(0).map_err(store_err)?;
+                let plaintext: String = row.get(1).map_err(store_err)?;
+                pending.push((table, column, rowid, plaintext));
+            }
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let tx = self.begin_write_txn("hash_client_keys").await?;
+        for (table, column, rowid, plaintext) in &pending {
+            let sql = format!("UPDATE {table} SET {column} = ?1 WHERE rowid = ?2");
+            if let Err(error) = tx
+                .execute(
+                    &sql,
+                    libsql::params![crate::client_key::to_stored(plaintext), *rowid],
+                )
+                .await
+            {
+                return rollback_error(tx, error).await;
+            }
+        }
+        tx.commit().await
     }
 
     /// Upgrade prototype launch tokens without rewriting native ids, sidecars or
@@ -451,6 +501,54 @@ impl Store {
                 .map_err(store_err)?;
         }
         Ok(())
+    }
+
+    async fn ensure_remote_device_authority_schema(&self) -> Result<(), NexusError> {
+        let has_command_intents = self.object_exists("table", "command_intents").await?;
+        let needs_device_auth_col = has_command_intents
+            && !self
+                .column_exists("command_intents", "caller_device_authority_json")
+                .await?;
+        let tx = self
+            .begin_write_txn("remote_device_authority_schema")
+            .await?;
+        let result: Result<(), NexusError> = async {
+            tx.execute_batch(
+                "CREATE TABLE IF NOT EXISTS remote_device_policy (
+                   id              INTEGER PRIMARY KEY CHECK (id = 1),
+                   enabled         INTEGER NOT NULL DEFAULT 0,
+                   policy_revision INTEGER NOT NULL DEFAULT 1,
+                   updated_at      INTEGER NOT NULL
+                 );
+                 INSERT OR IGNORE INTO remote_device_policy (id, enabled, policy_revision, updated_at)
+                   VALUES (1, 0, 1, 0);
+                 CREATE TABLE IF NOT EXISTS remote_devices (
+                   device_id          TEXT PRIMARY KEY,
+                   label              TEXT NOT NULL,
+                   status             TEXT NOT NULL,
+                   key_epoch          INTEGER NOT NULL,
+                   grant_revision     INTEGER NOT NULL DEFAULT 1,
+                   scopes_json        TEXT NOT NULL,
+                   resources_json     TEXT NOT NULL,
+                   operate_expires_at INTEGER,
+                   updated_at         INTEGER NOT NULL
+                 );",
+            )
+            .await?;
+            if needs_device_auth_col {
+                tx.execute(
+                    "ALTER TABLE command_intents ADD COLUMN caller_device_authority_json TEXT",
+                    (),
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => tx.commit().await,
+            Err(error) => rollback_error(tx, error).await,
+        }
     }
 
     async fn ensure_command_intents_indexes(&self) -> Result<(), NexusError> {
@@ -1196,6 +1294,9 @@ pub async fn migrate_identity_with_fault(
     result?;
     if fault == MigrationFault::None && store.object_exists("table", "agents").await? {
         store.ensure_agent_metadata_revision_column().await?;
+    }
+    if fault == MigrationFault::None {
+        store.hash_plaintext_client_keys().await?;
     }
     Ok(())
 }

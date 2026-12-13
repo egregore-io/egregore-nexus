@@ -20,24 +20,32 @@
 //! The MCP server uses [`crate::cli::read_client::ReadClient`] for read-only tools and
 //! [`crate::cli::store_client::StoreClient`] for mutating tools.
 
+pub mod channel;
 pub mod tools;
 
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Args;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::sync::{watch, Mutex};
 
 use nexus_common::now;
 use nexus_contracts::{
-    codes, ContractError, DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, HarnessId, Kind,
-    RegisterRequest, Tier, DAEMON_IPC_PROTOCOL_VERSION,
+    codes, ContractError, DaemonIpcCall, DaemonIpcRequest, HarnessId, Kind, RegisterRequest,
+    RegisterResponse, Tier, DAEMON_IPC_PROTOCOL_VERSION,
 };
 use nexus_store::Store;
 
 use crate::cli::read_client::ReadClient;
 use crate::cli::store_client::StoreClient;
+
+use self::channel::{
+    run_channel_push_loop, ChannelDeliveryGate, ChannelLoopConfig, ACK_MESSAGE_ID_ARG,
+    CHANNEL_ACK_TOOL_NAME, CHANNEL_CAPABILITY_KEY, CHANNEL_INSTRUCTIONS,
+};
 
 /// `nexus mcp --as <name> --project <project>`.
 #[derive(Args, Debug)]
@@ -54,7 +62,20 @@ pub struct McpArgs {
     /// Harness label for a resumed agent identity (`claude`, `codex`, `opencode`, `hermes`, `pi`, `other`).
     #[arg(long, value_name = "AGENT")]
     pub agent: Option<String>,
+    /// Disable automatic external session registration when connecting as a standalone MCP server.
+    #[arg(long = "no-auto-register")]
+    pub no_auto_register: bool,
+    /// Opt in to Claude Code Channels capability declaration and inbound message push.
+    ///
+    /// Disabled by default so ordinary tools-only MCP clients never subscribe to or consume the
+    /// caller's inbox. When enabled, pushed notifications remain unacked until confirmed by exact
+    /// `message_id` via `channel_ack` or `ack_message_id` on `dm`/`post`/`reply`.
+    #[arg(long = "channel")]
+    pub channel: bool,
 }
+
+/// Instructions delivered in MCP `initialize` for desktop/external sessions.
+pub(crate) const DESKTOP_MCP_INSTRUCTIONS: &str = "You are connected to the Nexus bus via the nexus-bus MCP server. Use `dm`, `reply`, `post`, `members`, `threads`, and `read` to communicate. If your desktop app does not push incoming Nexus messages automatically, check `inbox` or run `nexus desktop bridge --mode watch` as a watcher fallback.";
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -75,6 +96,8 @@ pub(crate) async fn resolve_legacy_mcp_identity_in_daemon(
         project: request.project,
         client_key: None,
         agent: request.agent,
+        no_auto_register: false,
+        channel: false,
     };
     mcp_identity_for_store_with_claude_session(&args, store, request.claude_session_id.as_deref())
         .await
@@ -132,19 +155,7 @@ async fn resolve_mcp_identity(args: &McpArgs) -> RegisterRequest {
             version: DAEMON_IPC_PROTOCOL_VERSION,
             token: String::new(),
             request_id: format!("mcp-identity-{}", uuid::Uuid::new_v4()),
-            caller: Some(DaemonIpcCaller {
-                name: Some(crate::local_operator::display_name()),
-                project: args.project.clone(),
-                session_id: Some(crate::local_operator::LOCAL_OPERATOR_SESSION_ID.into()),
-                agent_id: None,
-                runtime_id: Some(crate::local_operator::LOCAL_OPERATOR_SESSION_ID.into()),
-                client_key: None,
-                kind: Kind::Human,
-                locality: Default::default(),
-                access: None,
-                principal_id: None,
-                tier: Tier::Admin,
-            }),
+            caller: Some(crate::local_operator::local_operator_ipc_caller(&args.project)),
             call: DaemonIpcCall::Query {
                 method: "local.mcp.resolveIdentity".into(),
                 params: serde_json::to_value(LegacyMcpIdentityRequest {
@@ -234,12 +245,71 @@ pub fn validate_mcp_client_key_env(
     Ok(())
 }
 
+/// Decide whether `nexus mcp` should auto-register an external (`harness = other`) session on
+/// startup.
+///
+/// Daemon-launched harnesses set `NEXUS_SESSION_ID` / `NEXUS_RUNTIME_CREDENTIAL` or pass a
+/// daemon-issued `--client-key` matching `NEXUS_CLIENT_KEY` (and typically a concrete harness
+/// label). Those identities are owned by the daemon and must NEVER be re-registered as external
+/// sessions. Standalone desktop-app MCP servers (Claude Desktop, Codex Desktop, OpenCode Desktop,
+/// hand-started CLIs) lack daemon-launch env and auto-register cleanly on connect.
+pub fn should_auto_register_mcp(
+    args: &McpArgs,
+    env_session_id: Option<&str>,
+    env_runtime_credential: Option<&str>,
+    env_client_key: Option<&str>,
+) -> bool {
+    if args.no_auto_register {
+        return false;
+    }
+    let non_empty = |v: Option<&str>| v.map(str::trim).is_some_and(|s| !s.is_empty());
+    if non_empty(env_session_id) || non_empty(env_runtime_credential) {
+        return false;
+    }
+    if let (Some(env_key), Some(arg_key)) = (
+        env_client_key.map(str::trim).filter(|s| !s.is_empty()),
+        args.client_key.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        if env_key == arg_key {
+            return false;
+        }
+    }
+    if let Some(agent) = args.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !agent.eq_ignore_ascii_case("other") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Auto-register (or idempotently refresh) a standalone external MCP session with the Nexus
+/// daemon so the desktop agent immediately has an identity, online presence, and durable inbox.
+pub async fn ensure_external_mcp_registered(
+    client: &StoreClient,
+    identity: &RegisterRequest,
+) -> Result<RegisterResponse, ContractError> {
+    let mut req = identity.clone();
+    req.harness = HarnessId::new("other").expect("builtin harness id is valid");
+    req.kind = Some(Kind::Agent);
+    req.runtime_credential = None;
+    if req.cwd.is_none() {
+        req.cwd = std::env::current_dir()
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_string));
+    }
+    client
+        .command(nexus_store::command_kinds::identity::REGISTER, &req)
+        .await
+}
+
 /// Run the MCP stdio server.
 ///
-/// Reads Content-Length framed JSON-RPC requests from stdin, dispatches them,
-/// and writes Content-Length framed JSON-RPC responses to stdout.
+/// Reads Content-Length or newline-delimited JSON-RPC requests from stdin, dispatches them,
+/// and writes JSON-RPC responses to stdout.
 pub async fn run_mcp(args: McpArgs) -> ExitCode {
     let env_client_key = std::env::var("NEXUS_CLIENT_KEY").ok();
+    let env_session_id = std::env::var("NEXUS_SESSION_ID").ok();
+    let env_runtime_credential = std::env::var("NEXUS_RUNTIME_CREDENTIAL").ok();
     if let Err(message) =
         validate_mcp_client_key_env(args.client_key.as_deref(), env_client_key.as_deref())
     {
@@ -247,6 +317,13 @@ pub async fn run_mcp(args: McpArgs) -> ExitCode {
         return ExitCode::from(64);
     }
     let identity = resolve_mcp_identity(&args).await;
+    let auto_register_identity = should_auto_register_mcp(
+        &args,
+        env_session_id.as_deref(),
+        env_runtime_credential.as_deref(),
+        env_client_key.as_deref(),
+    )
+    .then(|| identity.clone());
     let store_client = match StoreClient::from_config_with_identity(identity.clone()).await {
         Ok(client) => Some(client),
         Err(err) => {
@@ -263,9 +340,81 @@ pub async fn run_mcp(args: McpArgs) -> ExitCode {
     };
 
     let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
-    let mut reader = BufReader::new(stdin);
+    let stdout = tokio::io::stdout();
+    let reader = BufReader::new(stdin);
+    run_mcp_io_with_channel(
+        reader,
+        stdout,
+        read_client,
+        store_client,
+        auto_register_identity,
+        args.channel,
+        ChannelLoopConfig::default(),
+    )
+    .await
+}
+
+/// Core MCP stdio server loop, generic over reader/writer so unit and integration tests can
+/// drive auto-registration and JSON-RPC requests in-memory.
+#[doc(hidden)]
+pub async fn run_mcp_io<R, W>(
+    reader: R,
+    stdout: W,
+    read_client: Option<ReadClient>,
+    store_client: Option<StoreClient>,
+    auto_register_identity: Option<RegisterRequest>,
+) -> ExitCode
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    run_mcp_io_with_channel(
+        reader,
+        stdout,
+        read_client,
+        store_client,
+        auto_register_identity,
+        false,
+        ChannelLoopConfig::default(),
+    )
+    .await
+}
+
+/// Core MCP stdio server loop with optional Claude Code channel push delivery, generic over
+/// reader/writer so tests can drive both JSON-RPC requests and unsolicited
+/// `notifications/claude/channel` pushes in-memory.
+#[doc(hidden)]
+pub async fn run_mcp_io_with_channel<R, W>(
+    mut reader: R,
+    writer: W,
+    read_client: Option<ReadClient>,
+    store_client: Option<StoreClient>,
+    auto_register_identity: Option<RegisterRequest>,
+    channel_enabled: bool,
+    channel_config: ChannelLoopConfig,
+) -> ExitCode
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    if let (Some(client), Some(identity)) = (store_client.as_ref(), auto_register_identity.as_ref())
+    {
+        if let Err(err) = ensure_external_mcp_registered(client, identity).await {
+            tracing::warn!(
+                code = err.code,
+                message = %err.message,
+                "best-effort external MCP auto-registration failed; continuing"
+            );
+        }
+    }
+
+    let writer = Arc::new(Mutex::new(writer));
     let mcp_run_scope = new_mcp_run_scope();
+    let channel_gate = Arc::new(ChannelDeliveryGate::new());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut channel_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut negotiated_framing = Framing::Newline;
+    let mut exit_code = ExitCode::SUCCESS;
 
     loop {
         // Read one JSON-RPC message, auto-detecting newline vs Content-Length framing.
@@ -279,8 +428,10 @@ pub async fn run_mcp(args: McpArgs) -> ExitCode {
                     codes::INTERNAL_ERROR,
                     &format!("framing error: {e}"),
                 );
-                let _ = write_framed_message(&mut stdout, &err_resp, Framing::Newline).await;
-                return ExitCode::from(1);
+                let mut guard = writer.lock().await;
+                let _ = write_framed_message(&mut *guard, &err_resp, Framing::Newline).await;
+                exit_code = ExitCode::from(1);
+                break;
             }
         };
 
@@ -292,11 +443,13 @@ pub async fn run_mcp(args: McpArgs) -> ExitCode {
                     codes::PARSE_ERROR,
                     &format!("invalid JSON: {e}"),
                 );
-                if write_framed_message(&mut stdout, &err, framing)
+                let mut guard = writer.lock().await;
+                if write_framed_message(&mut *guard, &err, framing)
                     .await
                     .is_err()
                 {
-                    return ExitCode::from(1);
+                    exit_code = ExitCode::from(1);
+                    break;
                 }
                 continue;
             }
@@ -312,15 +465,40 @@ pub async fn run_mcp(args: McpArgs) -> ExitCode {
                 "notifications/initialized" | "notifications/cancelled"
             );
 
+        if method == "notifications/initialized" {
+            if channel_enabled && channel_task.is_none() {
+                if let Some(client) = store_client.clone() {
+                    let push_writer = Arc::clone(&writer);
+                    let push_gate = Arc::clone(&channel_gate);
+                    let push_shutdown = shutdown_rx.clone();
+                    let push_config = channel_config.clone();
+                    channel_task = Some(tokio::spawn(run_channel_push_loop(
+                        client,
+                        push_writer,
+                        negotiated_framing,
+                        push_gate,
+                        push_shutdown,
+                        push_config,
+                    )));
+                }
+            }
+            continue;
+        }
+
         let response = match method {
-            "initialize" => handle_initialize(&id),
-            "tools/list" => handle_tools_list(&id),
+            "initialize" => {
+                negotiated_framing = framing;
+                handle_initialize(&id, channel_enabled)
+            }
+            "tools/list" => handle_tools_list(&id, channel_enabled),
             "tools/call" => {
                 let params = request.get("params").cloned().unwrap_or(Value::Null);
                 handle_tools_call(
                     read_client.as_ref(),
                     store_client.as_ref(),
                     &mcp_run_scope,
+                    channel_enabled,
+                    &channel_gate,
                     &id,
                     &params,
                 )
@@ -335,39 +513,71 @@ pub async fn run_mcp(args: McpArgs) -> ExitCode {
             ),
         };
 
-        if write_framed_message(&mut stdout, &response, framing)
+        let mut guard = writer.lock().await;
+        if write_framed_message(&mut *guard, &response, framing)
             .await
             .is_err()
         {
-            return ExitCode::from(1);
+            exit_code = ExitCode::from(1);
+            break;
         }
     }
 
-    ExitCode::SUCCESS
+    let _ = shutdown_tx.send(true);
+    if let Some(task) = channel_task {
+        let _ = tokio::time::timeout(Duration::from_millis(250), task).await;
+    }
+
+    exit_code
 }
 
-/// Handle `initialize` — return protocol version, server info, and tool capabilities.
-fn handle_initialize(id: &Value) -> Value {
-    json_rpc_result(
-        id.clone(),
-        json!({
-            "protocolVersion": "2024-11-05",
-            "serverInfo": {
-                "name": "nexus",
-                "version": env!("CARGO_PKG_VERSION")
-            },
-            "capabilities": {
-                "tools": {}
-            }
-        }),
-    )
+/// Handle `initialize` — return protocol version, server info, tool capabilities, and either
+/// Claude Code's experimental `claude/channel` capability (only when explicitly opted in via
+/// `--channel`) or desktop/external bus instructions.
+fn handle_initialize(id: &Value, channel_enabled: bool) -> Value {
+    let mut capabilities = json!({
+        "tools": {}
+    });
+    let mut result = json!({
+        "protocolVersion": "2024-11-05",
+        "serverInfo": {
+            "name": "nexus",
+            "version": env!("CARGO_PKG_VERSION")
+        }
+    });
+    if channel_enabled {
+        capabilities["experimental"] = json!({
+            CHANNEL_CAPABILITY_KEY: {}
+        });
+        result["instructions"] = Value::String(CHANNEL_INSTRUCTIONS.to_string());
+    } else {
+        result["instructions"] = Value::String(DESKTOP_MCP_INSTRUCTIONS.to_string());
+    }
+    result["capabilities"] = capabilities;
+    json_rpc_result(id.clone(), result)
 }
 
-/// Handle `tools/list` — return the full bus tool registry.
-fn handle_tools_list(id: &Value) -> Value {
-    let tools: Vec<Value> = tools::registry()
+/// Handle `tools/list` — return the bus tool registry, adding `channel_ack` and optional
+/// `ack_message_id` fields on reply tools only when `--channel` is explicitly enabled.
+fn handle_tools_list(id: &Value, channel_enabled: bool) -> Value {
+    let mut tools: Vec<Value> = tools::registry()
         .into_iter()
-        .map(|t| {
+        .map(|mut t| {
+            if channel_enabled && matches!(t.name, "dm" | "post" | "reply") {
+                if let Some(props) = t
+                    .input_schema
+                    .get_mut("properties")
+                    .and_then(|v| v.as_object_mut())
+                {
+                    props.insert(
+                        ACK_MESSAGE_ID_ARG.into(),
+                        json!({
+                            "type": "string",
+                            "description": "Optional incoming channel message_id to confirm and ACK once this reply succeeds."
+                        }),
+                    );
+                }
+            }
             json!({
                 "name": t.name,
                 "description": t.description,
@@ -375,6 +585,23 @@ fn handle_tools_list(id: &Value) -> Value {
             })
         })
         .collect();
+
+    if channel_enabled {
+        tools.push(json!({
+            "name": CHANNEL_ACK_TOOL_NAME,
+            "description": "Positively confirm receipt of a pushed <channel> message by its exact message_id so Nexus marks it delivered and pushes the next message.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["message_id"],
+                "properties": {
+                    "message_id": {
+                        "type": "string",
+                        "description": "The exact message_id from the <channel> notification to acknowledge."
+                    }
+                }
+            }
+        }));
+    }
 
     json_rpc_result(id.clone(), json!({ "tools": tools }))
 }
@@ -384,6 +611,8 @@ async fn handle_tools_call(
     read_client: Option<&ReadClient>,
     store_client: Option<&StoreClient>,
     mcp_run_scope: &str,
+    channel_enabled: bool,
+    channel_gate: &ChannelDeliveryGate,
     id: &Value,
     params: &Value,
 ) -> Value {
@@ -400,6 +629,65 @@ async fn handle_tools_call(
 
     let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
 
+    if channel_enabled && name == CHANNEL_ACK_TOOL_NAME {
+        let message_id = arguments
+            .get("message_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(message_id) = message_id else {
+            return json_rpc_result(
+                id.clone(),
+                json!({
+                    "content": [{ "type": "text", "text": "missing required argument 'message_id'" }],
+                    "isError": true
+                }),
+            );
+        };
+        let Some(client) = store_client else {
+            return json_rpc_result(
+                id.clone(),
+                json!({
+                    "content": [{ "type": "text", "text": "store-backed command client is unavailable" }],
+                    "isError": true
+                }),
+            );
+        };
+        return match channel_gate.confirm_message(client, message_id).await {
+            Ok(true) => {
+                let text = serde_json::to_string_pretty(&json!({
+                    "acked": true,
+                    "message_id": message_id,
+                }))
+                .unwrap_or_else(|_| "{\"acked\":true}".to_string());
+                json_rpc_result(
+                    id.clone(),
+                    json!({
+                        "content": [{ "type": "text", "text": text }],
+                        "isError": false
+                    }),
+                )
+            }
+            Ok(false) => json_rpc_result(
+                id.clone(),
+                json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("no pending channel delivery matching message_id '{message_id}'")
+                    }],
+                    "isError": true
+                }),
+            ),
+            Err(ContractError { code: _, message }) => json_rpc_result(
+                id.clone(),
+                json!({
+                    "content": [{ "type": "text", "text": message }],
+                    "isError": true
+                }),
+            ),
+        };
+    }
+
     let idempotency_key = store_client
         .map(|client| mcp_idempotency_key(&client.idempotency_scope(), mcp_run_scope, name, id))
         .unwrap_or_else(|| mcp_idempotency_key("no-store-client", mcp_run_scope, name, id));
@@ -413,6 +701,25 @@ async fn handle_tools_call(
     .await
     {
         Ok(result) => {
+            if channel_enabled && matches!(name, "dm" | "post" | "reply") {
+                if let Some(ack_id) = arguments
+                    .get(ACK_MESSAGE_ID_ARG)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(client) = store_client {
+                        if let Err(err) = channel_gate.confirm_message(client, ack_id).await {
+                            tracing::warn!(
+                                error = %err.message,
+                                message_id = %ack_id,
+                                tool = name,
+                                "failed to confirm channel message after reply tool succeeded; leaving pending"
+                            );
+                        }
+                    }
+                }
+            }
             let text = serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string());
             json_rpc_result(
                 id.clone(),
@@ -451,7 +758,7 @@ fn mcp_idempotency_key(scope: &str, mcp_run_scope: &str, name: &str, id: &Value)
 /// use **Content-Length** headers instead. We auto-detect per message and reply
 /// in the SAME framing the request arrived in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Framing {
+pub(crate) enum Framing {
     /// `{...}\n` — MCP stdio spec.
     Newline,
     /// `Content-Length: N\r\n\r\n{...}` — LSP style.
@@ -584,6 +891,129 @@ mod tests {
         assert_eq!(args.project, "lens");
         assert!(args.client_key.is_none());
         assert!(args.agent.is_none());
+        assert!(!args.channel, "channel mode must be opt-in (default off)");
+    }
+
+    #[test]
+    fn mcp_args_parse_channel_flag() {
+        let args = parse_mcp(&["--as", "alpha", "--project", "lens", "--channel"]);
+        assert!(args.channel);
+    }
+
+    #[test]
+    fn initialize_declares_claude_channel_capability_and_instructions() {
+        let resp = handle_initialize(&json!(1), true);
+        assert_eq!(
+            resp["result"]["capabilities"]["experimental"]["claude/channel"],
+            json!({})
+        );
+        assert_eq!(resp["result"]["capabilities"]["tools"], json!({}));
+        let instructions = resp["result"]["instructions"]
+            .as_str()
+            .expect("instructions should be present when channel is enabled");
+        assert!(instructions.contains("<channel"));
+        assert!(instructions.contains("channel_ack"));
+        assert!(instructions.contains("ack_message_id"));
+    }
+
+    #[test]
+    fn initialize_omits_channel_capability_when_disabled() {
+        let resp = handle_initialize(&json!(1), false);
+        assert!(resp["result"]["capabilities"].get("experimental").is_none());
+        assert_eq!(
+            resp["result"]["instructions"],
+            json!(DESKTOP_MCP_INSTRUCTIONS)
+        );
+        assert_eq!(resp["result"]["capabilities"]["tools"], json!({}));
+    }
+
+    #[test]
+    fn tools_list_exposes_channel_ack_only_when_channel_enabled() {
+        let off = handle_tools_list(&json!(1), false);
+        let off_tools = off["result"]["tools"].as_array().unwrap();
+        assert!(off_tools.iter().all(|t| t["name"] != CHANNEL_ACK_TOOL_NAME));
+        let off_dm = off_tools.iter().find(|t| t["name"] == "dm").unwrap();
+        assert!(off_dm["inputSchema"]["properties"]
+            .get(ACK_MESSAGE_ID_ARG)
+            .is_none());
+
+        let on = handle_tools_list(&json!(2), true);
+        let on_tools = on["result"]["tools"].as_array().unwrap();
+        assert!(on_tools.iter().any(|t| t["name"] == CHANNEL_ACK_TOOL_NAME));
+        let on_dm = on_tools.iter().find(|t| t["name"] == "dm").unwrap();
+        assert!(on_dm["inputSchema"]["properties"]
+            .get(ACK_MESSAGE_ID_ARG)
+            .is_some());
+    }
+
+    #[test]
+    fn channel_notification_matches_claude_schema_for_dm_and_thread() {
+        use nexus_contracts::{BatchMessage, MessageId, Scope};
+
+        let dm = BatchMessage {
+            id: MessageId("m_dm_1".into()),
+            from: "triage".into(),
+            kind: Kind::Agent,
+            scope: Scope::Dm,
+            thread: None,
+            topic: None,
+            body: "hello from dm".into(),
+            truncated: false,
+            auto_reply: false,
+        };
+        let notif = channel::channel_notification_for_message(&dm);
+        assert_eq!(notif["jsonrpc"], json!("2.0"));
+        assert!(notif.get("id").is_none(), "notification must not have an id");
+        assert_eq!(notif["method"], json!("notifications/claude/channel"));
+        assert_eq!(notif["params"]["content"], json!("hello from dm"));
+        let meta = notif["params"]["meta"].as_object().unwrap();
+        assert_eq!(meta.get("message_id"), Some(&json!("m_dm_1")));
+        assert_eq!(meta.get("from"), Some(&json!("triage")));
+        assert_eq!(meta.get("kind"), Some(&json!("agent")));
+        assert_eq!(meta.get("scope"), Some(&json!("dm")));
+        assert!(!meta.contains_key("thread"));
+        assert!(!meta.contains_key("truncated"));
+
+        let thread_msg = BatchMessage {
+            id: MessageId("m_th_2".into()),
+            from: "owner".into(),
+            kind: Kind::Human,
+            scope: Scope::Thread,
+            thread: Some("t-1122".into()),
+            topic: None,
+            body: "preview...".into(),
+            truncated: true,
+            auto_reply: false,
+        };
+        let notif2 = channel::channel_notification_for_message(&thread_msg);
+        let meta2 = notif2["params"]["meta"].as_object().unwrap();
+        for (k, v) in meta2 {
+            assert!(
+                k.chars()
+                    .enumerate()
+                    .all(|(i, c)| if i == 0 { c.is_ascii_alphabetic() || c == '_' } else { c.is_ascii_alphanumeric() || c == '_' }),
+                "meta key '{k}' must match [a-zA-Z_][a-zA-Z0-9_]*"
+            );
+            assert!(v.is_string(), "meta value for '{k}' must be a string");
+        }
+        assert_eq!(meta2.get("thread"), Some(&json!("t-1122")));
+        assert_eq!(meta2.get("truncated"), Some(&json!("true")));
+    }
+
+    #[test]
+    fn permanent_channel_rejection_classifies_managed_and_auth_errors() {
+        assert!(channel::is_permanent_channel_rejection(&ContractError {
+            code: codes::INVALID_PARAMS,
+            message: "managed agent inbox is daemon-owned; use automatic delivery instead of inbox.subscribe".into(),
+        }));
+        assert!(channel::is_permanent_channel_rejection(&ContractError {
+            code: codes::UNAUTHORIZED,
+            message: "command intent caller client key is not registered (unauthorized)".into(),
+        }));
+        assert!(!channel::is_permanent_channel_rejection(&ContractError {
+            code: codes::INTERNAL_ERROR,
+            message: "database is locked".into(),
+        }));
     }
 
     #[test]
@@ -699,7 +1129,7 @@ mod tests {
     #[test]
     fn tools_list_response_has_all_tool_names() {
         let id = json!(1);
-        let resp = handle_tools_list(&id);
+        let resp = handle_tools_list(&id, false);
         let tools = resp["result"]["tools"]
             .as_array()
             .expect("tools should be an array");
@@ -718,7 +1148,7 @@ mod tests {
     #[test]
     fn tools_list_each_entry_has_input_schema() {
         let id = json!(1);
-        let resp = handle_tools_list(&id);
+        let resp = handle_tools_list(&id, false);
         let tools = resp["result"]["tools"].as_array().unwrap();
         for tool in tools {
             let name = tool["name"].as_str().unwrap_or("?");
@@ -739,7 +1169,8 @@ mod tests {
     async fn tools_call_unknown_tool_returns_is_error_true() {
         let id = json!(42);
         let params = json!({ "name": "no_such_tool", "arguments": {} });
-        let resp = handle_tools_call(None, None, "test-run", &id, &params).await;
+        let gate = ChannelDeliveryGate::new();
+        let resp = handle_tools_call(None, None, "test-run", false, &gate, &id, &params).await;
         // Should be a result (not a JSON-RPC error) with isError=true.
         assert_eq!(
             resp["result"]["isError"],

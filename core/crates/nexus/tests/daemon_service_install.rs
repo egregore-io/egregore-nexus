@@ -166,7 +166,7 @@ fn daemon_install_enables_and_starts_the_systemd_user_service() {
     let root = tempfile::tempdir().unwrap();
     let fake_bin = root.path().join("bin");
     let config = root.path().join("config");
-    let home = root.path().join("nexus-home");
+    let home = root.path().join(".nexus");
     let calls = root.path().join("systemctl.log");
     fs::create_dir_all(&fake_bin).unwrap();
 
@@ -232,6 +232,10 @@ fn daemon_install_enables_and_starts_the_systemd_user_service() {
         unit.contains(&fake_bin.display().to_string()),
         "install-time PATH missing from unit: {unit}"
     );
+    assert!(
+        unit.contains("Environment=\"RUST_LOG=error,nexus_dispatch::loop=warn,nexus::codex_bridge=warn\""),
+        "nexus-daemon.service must enable warn logging for deferred_loop and codex_bridge: {unit}"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -240,7 +244,7 @@ fn daemon_install_rejects_a_service_that_never_becomes_healthy() {
     let root = tempfile::tempdir().unwrap();
     let fake_bin = root.path().join("bin");
     let config = root.path().join("config");
-    let home = root.path().join("nexus-home");
+    let home = root.path().join(".nexus");
     let calls = root.path().join("systemctl.log");
     fs::create_dir_all(&fake_bin).unwrap();
 
@@ -278,7 +282,7 @@ fn daemon_uninstall_stops_disables_and_removes_the_systemd_user_service() {
     let root = tempfile::tempdir().unwrap();
     let fake_bin = root.path().join("bin");
     let config = root.path().join("config");
-    let home = root.path().join("nexus-home");
+    let home = root.path().join(".nexus");
     let calls = root.path().join("systemctl.log");
     let unit = config.join("systemd/user/nexus-daemon.service");
     fs::create_dir_all(&fake_bin).unwrap();
@@ -331,7 +335,7 @@ fn daemon_uninstall_removes_gateway_service_first() {
     let root = tempfile::tempdir().unwrap();
     let fake_bin = root.path().join("bin");
     let config = root.path().join("config");
-    let home = root.path().join("nexus-home");
+    let home = root.path().join(".nexus");
     let calls = root.path().join("systemctl.log");
     let units = config.join("systemd/user");
     fs::create_dir_all(&fake_bin).unwrap();
@@ -378,7 +382,7 @@ fn wsl_install_transfers_a_running_self_daemon_to_systemd() {
     let root = tempfile::tempdir().unwrap();
     let fake_bin = root.path().join("bin");
     let config = root.path().join("config");
-    let home = root.path().join("nexus-home");
+    let home = root.path().join(".nexus");
     let calls = root.path().join("systemctl.log");
     fs::create_dir_all(&fake_bin).unwrap();
     fs::create_dir_all(&home).unwrap();
@@ -462,7 +466,7 @@ fn daemon_install_applies_safe_stop_dropin_before_stopping_legacy_systemd_unit()
     let root = tempfile::tempdir().unwrap();
     let fake_bin = root.path().join("bin");
     let config = root.path().join("config");
-    let home = root.path().join("nexus-home");
+    let home = root.path().join(".nexus");
     let calls = root.path().join("systemctl.log");
     let units = config.join("systemd/user");
     fs::create_dir_all(&fake_bin).unwrap();
@@ -569,7 +573,7 @@ fn daemon_install_preserves_foreign_upgrade_dropin_on_collision_and_reload_error
         let root = tempfile::tempdir().unwrap();
         let fake_bin = root.path().join("bin");
         let config = root.path().join("config");
-        let home = root.path().join("nexus-home");
+        let home = root.path().join(".nexus");
         let calls = root.path().join("systemctl.log");
         let units = config.join("systemd/user");
         let dropin_dir = units.join("nexus-daemon.service.d");
@@ -656,7 +660,7 @@ fn daemon_install_protects_mixed_unit_with_short_timeout_stop_sec() {
     let root = tempfile::tempdir().unwrap();
     let fake_bin = root.path().join("bin");
     let config = root.path().join("config");
-    let home = root.path().join("nexus-home");
+    let home = root.path().join(".nexus");
     let calls = root.path().join("systemctl.log");
     let units = config.join("systemd/user");
     fs::create_dir_all(&fake_bin).unwrap();
@@ -739,7 +743,7 @@ fn daemon_install_refuses_stop_when_later_dropin_overrides_safe_stop() {
     let root = tempfile::tempdir().unwrap();
     let fake_bin = root.path().join("bin");
     let config = root.path().join("config");
-    let home = root.path().join("nexus-home");
+    let home = root.path().join(".nexus");
     let calls = root.path().join("systemctl.log");
     let units = config.join("systemd/user");
     let dropin_dir = units.join("nexus-daemon.service.d");
@@ -809,7 +813,7 @@ fn daemon_install_reloads_stale_loaded_systemd_state_when_disk_unit_is_safe() {
     let root = tempfile::tempdir().unwrap();
     let fake_bin = root.path().join("bin");
     let config = root.path().join("config");
-    let home = root.path().join("nexus-home");
+    let home = root.path().join(".nexus");
     let calls = root.path().join("systemctl.log");
     let loaded_state = root.path().join("loaded-state.txt");
     let stop_snapshot = root.path().join("stop-snapshot.txt");
@@ -917,7 +921,7 @@ fn daemon_install_refuses_stop_when_loaded_systemd_state_remains_unsafe_after_re
     let root = tempfile::tempdir().unwrap();
     let fake_bin = root.path().join("bin");
     let config = root.path().join("config");
-    let home = root.path().join("nexus-home");
+    let home = root.path().join(".nexus");
     let calls = root.path().join("systemctl.log");
     let units = config.join("systemd/user");
     fs::create_dir_all(&fake_bin).unwrap();
@@ -988,7 +992,7 @@ fn daemon_install_allows_safe_disk_unit_with_already_safe_loaded_state_without_d
     let root = tempfile::tempdir().unwrap();
     let fake_bin = root.path().join("bin");
     let config = root.path().join("config");
-    let home = root.path().join("nexus-home");
+    let home = root.path().join(".nexus");
     let calls = root.path().join("systemctl.log");
     let dropin_at_stop = root.path().join("dropin-at-stop.txt");
     let units = config.join("systemd/user");
@@ -1069,7 +1073,7 @@ fn daemon_install_refuses_stop_when_show_returns_empty_stdout() {
     let root = tempfile::tempdir().unwrap();
     let fake_bin = root.path().join("bin");
     let config = root.path().join("config");
-    let home = root.path().join("nexus-home");
+    let home = root.path().join(".nexus");
     let calls = root.path().join("systemctl.log");
     let units = config.join("systemd/user");
     fs::create_dir_all(&fake_bin).unwrap();
@@ -1140,7 +1144,7 @@ fn daemon_install_refuses_stop_when_show_exits_nonzero() {
     let root = tempfile::tempdir().unwrap();
     let fake_bin = root.path().join("bin");
     let config = root.path().join("config");
-    let home = root.path().join("nexus-home");
+    let home = root.path().join(".nexus");
     let calls = root.path().join("systemctl.log");
     let units = config.join("systemd/user");
     fs::create_dir_all(&fake_bin).unwrap();
@@ -1212,7 +1216,7 @@ fn daemon_install_refuses_stop_when_legacy_post_reload_show_unavailable() {
         let root = tempfile::tempdir().unwrap();
         let fake_bin = root.path().join("bin");
         let config = root.path().join("config");
-        let home = root.path().join("nexus-home");
+        let home = root.path().join(".nexus");
         let calls = root.path().join("systemctl.log");
         let units = config.join("systemd/user");
         let dropin_dir = units.join("nexus-daemon.service.d");

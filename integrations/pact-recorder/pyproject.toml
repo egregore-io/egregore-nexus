@@ -14,7 +14,7 @@ dependencies = []
 
 [project.optional-dependencies]
 native = ["pactree>=0.0.2"]
-legacy-stream = ["egregore-nexus-sdk>=0.1.0,<0.2"]
+legacy-stream = ["egregore-nexus>=0.1.0,<0.2"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

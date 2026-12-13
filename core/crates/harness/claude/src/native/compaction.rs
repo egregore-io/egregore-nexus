@@ -40,6 +40,10 @@ pub const CLAUDE_COMPACTION_SOURCE: &str = "claude-hook";
 const ACTIVE_FILE: &str = "compaction-active.json";
 const MAX_PENDING_COMPLETIONS: usize = 32;
 const MAX_TRAIL_HOOKS: usize = 64;
+/// How long a `SessionStart(source="compact")`-confirmed episode waits across a queued
+/// `UserPromptSubmit`/`Stop` for Claude to flush its transcript `compact_boundary` record
+/// before falling back to `ended` without token metrics (T-141).
+const COMPACT_BOUNDARY_FLUSH_GRACE_MS: u64 = 5_000;
 
 /// One hook-ordered compaction signal.
 #[derive(Debug, Clone)]
@@ -49,6 +53,9 @@ pub enum HookCompactionSignal {
         trigger: Option<String>,
         at: Option<u64>,
     },
+    /// `SessionStart` with `source == "compact"`: compaction completed and replaced the context,
+    /// though the transcript `compact_boundary` (with token/duration metrics) may still be flushing.
+    CompactCompleted { at: Option<u64> },
     /// The next prompt, Stop / StopFailure: any episode still open without an end is over.
     Clear { at: Option<u64> },
     /// An end read from the hook log (e.g. a legacy `PostCompact`).
@@ -61,7 +68,10 @@ pub enum HookCompactionSignal {
 impl HookCompactionSignal {
     fn at(&self) -> Option<u64> {
         match self {
-            Self::Start { at, .. } | Self::Clear { at } | Self::End { at, .. } => *at,
+            Self::Start { at, .. }
+            | Self::CompactCompleted { at }
+            | Self::Clear { at }
+            | Self::End { at, .. } => *at,
         }
     }
 }
@@ -156,16 +166,28 @@ struct Active {
     trigger: Option<String>,
     started_at: u64,
     native_started_at: Option<u64>,
+    /// Set when `SessionStart(source="compact")` confirms this episode took effect.
+    compact_confirmed_at: Option<u64>,
+    /// Set when a subsequent `Clear` arrived after `compact_confirmed_at` while awaiting the
+    /// transcript `compact_boundary` flush.
+    clear_pending_since_ms: Option<u64>,
 }
 
 impl Active {
     fn to_json(&self) -> Value {
-        json!({
+        let mut obj = json!({
             "operationId": self.operation_id,
             "trigger": self.trigger,
             "startedAt": self.started_at,
             "nativeStartedAt": self.native_started_at,
-        })
+        });
+        if let Some(at) = self.compact_confirmed_at {
+            obj["compactConfirmedAt"] = json!(at);
+        }
+        if let Some(since) = self.clear_pending_since_ms {
+            obj["clearPendingSinceMs"] = json!(since);
+        }
+        obj
     }
 
     fn from_json(value: &Value) -> Option<Self> {
@@ -177,6 +199,8 @@ impl Active {
                 .map(str::to_string),
             started_at: value.get("startedAt").and_then(Value::as_u64).unwrap_or(0),
             native_started_at: value.get("nativeStartedAt").and_then(Value::as_u64),
+            compact_confirmed_at: value.get("compactConfirmedAt").and_then(Value::as_u64),
+            clear_pending_since_ms: value.get("clearPendingSinceMs").and_then(Value::as_u64),
         })
     }
 }
@@ -197,6 +221,8 @@ impl From<&Active> for EpisodeStart {
 
 enum AppliedHook {
     Start(EpisodeStart),
+    CompactCompleted(Option<u64>),
+    DeferredClear(Option<u64>),
     Clear(Option<u64>),
     End(Option<u64>),
 }
@@ -205,7 +231,10 @@ impl AppliedHook {
     fn at(&self) -> Option<u64> {
         match self {
             Self::Start(start) => start.at,
-            Self::Clear(at) | Self::End(at) => *at,
+            Self::CompactCompleted(at)
+            | Self::DeferredClear(at)
+            | Self::Clear(at)
+            | Self::End(at) => *at,
         }
     }
 
@@ -214,6 +243,8 @@ impl AppliedHook {
             Self::Start(start) => json!({
                 "kind": "start", "operationId": start.operation_id, "at": start.at,
             }),
+            Self::CompactCompleted(at) => json!({"kind": "compact_completed", "at": at}),
+            Self::DeferredClear(at) => json!({"kind": "deferred_clear", "at": at}),
             Self::Clear(at) => json!({"kind": "clear", "at": at}),
             Self::End(at) => json!({"kind": "end", "at": at}),
         }
@@ -226,6 +257,8 @@ impl AppliedHook {
                 operation_id: value.get("operationId")?.as_str()?.to_owned(),
                 at,
             })),
+            "compact_completed" => Some(Self::CompactCompleted(at)),
+            "deferred_clear" => Some(Self::DeferredClear(at)),
             "clear" => Some(Self::Clear(at)),
             "end" => Some(Self::End(at)),
             _ => None,
@@ -254,14 +287,24 @@ impl HookTrail {
         }
     }
 
-    fn episode_at(&self, gap: usize) -> Option<&EpisodeStart> {
-        match gap.checked_sub(1) {
-            None => self.initial.as_ref(),
-            Some(index) => match &self.hooks[index] {
-                AppliedHook::Start(start) => Some(start),
-                AppliedHook::Clear(_) | AppliedHook::End(_) => None,
-            },
+    /// Return the open episode and its origin gap index (0 = `initial`, `i + 1` = `Start` at
+    /// `hooks[i]`). `CompactCompleted` and `DeferredClear` keep the preceding episode open.
+    fn episode_with_key_at(&self, gap: usize) -> Option<(usize, &EpisodeStart)> {
+        let mut cursor = gap;
+        while let Some(index) = cursor.checked_sub(1) {
+            match &self.hooks[index] {
+                AppliedHook::Start(start) => return Some((cursor, start)),
+                AppliedHook::CompactCompleted(_) | AppliedHook::DeferredClear(_) => {
+                    cursor = index;
+                }
+                AppliedHook::Clear(_) | AppliedHook::End(_) => return None,
+            }
         }
+        self.initial.as_ref().map(|start| (0, start))
+    }
+
+    fn episode_at(&self, gap: usize) -> Option<&EpisodeStart> {
+        self.episode_with_key_at(gap).map(|(_, start)| start)
     }
 
     fn to_json(&self) -> Value {
@@ -489,6 +532,15 @@ fn ended(active: &Active, end: &CompactionMarker) -> ClaudeNativeEvent {
     event(data)
 }
 
+fn ended_without_boundary(active: &Active) -> ClaudeNativeEvent {
+    let mut data = base(active, "ended");
+    let ended_at = active.compact_confirmed_at.unwrap_or_else(now_ms);
+    data.insert("endedAt".into(), json!(ended_at));
+    let duration = ended_at.saturating_sub(active.started_at);
+    data.insert("durationMs".into(), json!(duration));
+    event(data)
+}
+
 fn cleared(active: &Active, detail: Option<String>) -> ClaudeNativeEvent {
     let mut data = base(active, "cleared");
     data.insert("endedAt".into(), json!(now_ms()));
@@ -498,27 +550,61 @@ fn cleared(active: &Active, detail: Option<String>) -> ClaudeNativeEvent {
     event(data)
 }
 
+/// Apply one hook signal and return whether a `Clear` was deferred awaiting boundary flush.
 fn apply_hook(
     signal: &HookCompactionSignal,
     runtime_id: &str,
     active: &mut Option<Active>,
     out: &mut Vec<ClaudeNativeEvent>,
-) {
-    if let Some(open) = active.take() {
-        out.push(match signal {
-            HookCompactionSignal::End { marker, .. } => ended(&open, marker),
-            _ => cleared(&open, None),
-        });
-    }
-    if let HookCompactionSignal::Start { trigger, at } = signal {
-        let open = Active {
-            operation_id: new_operation_id(runtime_id),
-            trigger: trigger.clone(),
-            started_at: at.unwrap_or_else(now_ms),
-            native_started_at: *at,
-        };
-        out.push(started(&open));
-        *active = Some(open);
+    horizon_ms: Option<u64>,
+) -> bool {
+    match signal {
+        HookCompactionSignal::CompactCompleted { at } => {
+            if let Some(open) = active.as_mut() {
+                open.compact_confirmed_at
+                    .get_or_insert_with(|| at.or(horizon_ms).unwrap_or_else(now_ms));
+            }
+            false
+        }
+        HookCompactionSignal::Clear { at } => {
+            if let Some(open) = active.as_mut() {
+                if open.compact_confirmed_at.is_some() {
+                    open.clear_pending_since_ms
+                        .get_or_insert_with(|| at.or(horizon_ms).unwrap_or_else(now_ms));
+                    return true;
+                }
+            }
+            if let Some(open) = active.take() {
+                out.push(cleared(&open, None));
+            }
+            false
+        }
+        HookCompactionSignal::End { marker, .. } => {
+            if let Some(open) = active.take() {
+                out.push(ended(&open, marker));
+            }
+            false
+        }
+        HookCompactionSignal::Start { trigger, at } => {
+            if let Some(open) = active.take() {
+                out.push(if open.compact_confirmed_at.is_some() {
+                    ended_without_boundary(&open)
+                } else {
+                    cleared(&open, None)
+                });
+            }
+            let open = Active {
+                operation_id: new_operation_id(runtime_id),
+                trigger: trigger.clone(),
+                started_at: at.unwrap_or_else(now_ms),
+                native_started_at: *at,
+                compact_confirmed_at: None,
+                clear_pending_since_ms: None,
+            };
+            out.push(started(&open));
+            *active = Some(open);
+            false
+        }
     }
 }
 
@@ -528,14 +614,19 @@ fn apply_hooks(
     active: &mut Option<Active>,
     out: &mut Vec<ClaudeNativeEvent>,
     mut trail: Option<&mut HookTrail>,
+    horizon_ms: Option<u64>,
 ) {
     for signal in signals {
-        apply_hook(signal, runtime_id, active, out);
+        let deferred_clear = apply_hook(signal, runtime_id, active, out, horizon_ms);
         if let Some(trail) = trail.as_deref_mut() {
             trail.hooks.push(match signal {
                 HookCompactionSignal::Start { .. } => AppliedHook::Start(EpisodeStart::from(
                     active.as_ref().expect("start opens an episode"),
                 )),
+                HookCompactionSignal::CompactCompleted { at } => AppliedHook::CompactCompleted(*at),
+                HookCompactionSignal::Clear { at } if deferred_clear => {
+                    AppliedHook::DeferredClear(*at)
+                }
                 HookCompactionSignal::Clear { at } => AppliedHook::Clear(*at),
                 HookCompactionSignal::End { at, .. } => AppliedHook::End(*at),
             });
@@ -553,13 +644,62 @@ struct TranscriptPlacement {
 }
 
 impl TranscriptPlacement {
-    fn unique_gap(&self, mut opens_episode: impl FnMut(usize) -> bool) -> Option<usize> {
+    /// Return a gap in `first_gap..=last_gap` when every open gap in that range belongs to one
+    /// unique episode identity (so `CompactCompleted` / deferred `Clear` annotations on the same
+    /// episode never introduce false ambiguity).
+    fn unique_episode_gap(&self, mut episode_key: impl FnMut(usize) -> Option<usize>) -> Option<usize> {
         if self.tied {
             return None;
         }
-        let mut candidates = (self.first_gap..=self.last_gap).filter(|&gap| opens_episode(gap));
-        candidates.next().filter(|_| candidates.next().is_none())
+        let mut matched: Option<(usize, usize)> = None;
+        for gap in self.first_gap..=self.last_gap {
+            if let Some(key) = episode_key(gap) {
+                match matched {
+                    None => matched = Some((gap, key)),
+                    Some((_, existing_key)) if existing_key == key => {}
+                    Some(_) => return None,
+                }
+            }
+        }
+        matched.map(|(gap, _)| gap)
     }
+}
+
+/// Episode identity open at each gap in `remaining` starting from `(initial_open, initial_confirmed)`.
+fn remaining_episode_keys(
+    remaining: &[HookCompactionSignal],
+    initial_key: Option<usize>,
+    initial_confirmed: bool,
+    base_gap: usize,
+) -> Vec<Option<usize>> {
+    let mut keys = Vec::with_capacity(remaining.len() + 1);
+    let mut current = initial_key;
+    let mut confirmed = initial_key.is_some() && initial_confirmed;
+    keys.push(current);
+    for (offset, signal) in remaining.iter().enumerate() {
+        match signal {
+            HookCompactionSignal::Start { .. } => {
+                current = Some(base_gap + offset + 1);
+                confirmed = false;
+            }
+            HookCompactionSignal::CompactCompleted { .. } => {
+                if current.is_some() {
+                    confirmed = true;
+                }
+            }
+            HookCompactionSignal::Clear { .. } => {
+                if !confirmed {
+                    current = None;
+                }
+            }
+            HookCompactionSignal::End { .. } => {
+                current = None;
+                confirmed = false;
+            }
+        }
+        keys.push(current);
+    }
+    keys
 }
 
 fn placement_at(
@@ -606,14 +746,16 @@ impl HookTrail {
             return None;
         }
         let applied = self.hooks.len();
-        let target = placement.unique_gap(|gap| {
+        let tail_initial = self.episode_with_key_at(applied).map(|(key, _)| key);
+        let tail_confirmed = active.is_some_and(|a| a.compact_confirmed_at.is_some())
+            && self.matches_open(active);
+        let remaining_keys =
+            remaining_episode_keys(remaining_hooks, tail_initial, tail_confirmed, applied);
+        let target = placement.unique_episode_gap(|gap| {
             if gap <= applied {
-                self.episode_at(gap).is_some()
+                self.episode_with_key_at(gap).map(|(key, _)| key)
             } else {
-                matches!(
-                    &remaining_hooks[gap - applied - 1],
-                    HookCompactionSignal::Start { .. }
-                )
+                remaining_keys[gap - applied]
             }
         });
         let target = target
@@ -648,7 +790,11 @@ pub fn settle(
         was_backlogged = false;
         drop_completions = false;
         if let Some(open) = active.take() {
-            out.push(cleared(&open, None));
+            out.push(if open.compact_confirmed_at.is_some() {
+                ended_without_boundary(&open)
+            } else {
+                cleared(&open, None)
+            });
         }
     }
 
@@ -670,8 +816,12 @@ pub fn settle(
     }
     let keep_trail = unread_transcript || !deferred.is_empty();
     let backlog_retained = (was_backlogged || unread_transcript) && keep_trail;
+    let has_pending_clear_grace = active
+        .as_ref()
+        .is_some_and(|open| open.clear_pending_since_ms.is_some());
     if no_signals
         && eligible.is_empty()
+        && !has_pending_clear_grace
         && !drop_completions
         && !coverage_unknown
         && was_backlogged == backlog_retained
@@ -731,15 +881,15 @@ pub fn settle(
             {
                 continue;
             }
-            // After the current gap, only a Start opens an episode. A Clear or hook end rules
-            // out the episode that preceded it for every subsequent gap.
-            let target_gap = placement.unique_gap(|gap| {
-                if gap == next_hook {
-                    active.is_some()
-                } else {
-                    matches!(&signals.hook[gap - 1], HookCompactionSignal::Start { .. })
-                }
-            });
+            let remaining_keys = remaining_episode_keys(
+                &signals.hook[next_hook..],
+                active.as_ref().map(|_| next_hook),
+                active
+                    .as_ref()
+                    .is_some_and(|open| open.compact_confirmed_at.is_some()),
+                next_hook,
+            );
+            let target_gap = placement.unique_episode_gap(|gap| remaining_keys[gap - next_hook]);
             (placement.first_gap, target_gap)
         };
         let gap = target_gap.unwrap_or(first_gap);
@@ -749,6 +899,7 @@ pub fn settle(
             &mut active,
             &mut out,
             trail.as_mut(),
+            signals.hook_horizon_ms,
         );
         next_hook = gap;
         if target_gap.is_some() {
@@ -769,7 +920,24 @@ pub fn settle(
         &mut active,
         &mut out,
         trail.as_mut(),
+        signals.hook_horizon_ms,
     );
+    // If a SessionStart(source="compact") episode deferred a Clear awaiting boundary flush and
+    // the grace window has elapsed with no unread/pending transcript records, settle as `ended`
+    // without token metrics so the episode never hangs open.
+    if !unread_transcript && deferred.is_empty() {
+        let grace_elapsed = active.as_ref().is_some_and(|open| {
+            open.clear_pending_since_ms.is_some_and(|since| {
+                let now = signals.hook_horizon_ms.unwrap_or_else(now_ms);
+                now.saturating_sub(since) >= COMPACT_BOUNDARY_FLUSH_GRACE_MS
+            })
+        });
+        if grace_elapsed {
+            if let Some(open) = active.take() {
+                out.push(ended_without_boundary(&open));
+            }
+        }
+    }
     store(
         bridge_dir,
         active.as_ref(),

@@ -114,6 +114,46 @@ fn retained_acp_resume_model(
     profile: &nexus_agent::adapter::AdapterModelReportingProfile,
     allow_row_only_transport: bool,
 ) -> Result<Option<nexus_agent::adapter::ResumeConfiguredModel>, ContractError> {
+    retained_acp_resume_model_with_codex_homes(
+        row,
+        stored,
+        native_root,
+        profile,
+        allow_row_only_transport,
+        &[],
+    )
+}
+
+fn confirm_codex_model_from_rollout(
+    native_root: &str,
+    codex_rollout_homes: &[std::path::PathBuf],
+) -> Option<nexus_agent::adapter::ResumeConfiguredModel> {
+    for home in codex_rollout_homes {
+        if let Some(rollout_path) =
+            nexus_harness_codex::rollout_trim::find_codex_rollout_path(home, native_root)
+        {
+            if let Some(model_id) =
+                nexus_harness_codex::rollout_trim::latest_rollout_turn_context_model(&rollout_path)
+            {
+                if let Ok(model) =
+                    nexus_agent::adapter::ResumeConfiguredModel::new(native_root.into(), model_id)
+                {
+                    return Some(model);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn retained_acp_resume_model_with_codex_homes(
+    row: &SessionRow,
+    stored: &nexus_store::types::AgentRuntimeRow,
+    native_root: &str,
+    profile: &nexus_agent::adapter::AdapterModelReportingProfile,
+    allow_row_only_transport: bool,
+    codex_rollout_homes: &[std::path::PathBuf],
+) -> Result<Option<nexus_agent::adapter::ResumeConfiguredModel>, ContractError> {
     use nexus_agent::adapter::AcpModelMetadataDialect;
     use nexus_contracts::{ModelEvidenceCapability, ModelEvidenceSlot, ModelUnknownReason};
     let refused =
@@ -149,9 +189,25 @@ fn retained_acp_resume_model(
     if no_history {
         return Ok(None); // Genuine no-history runtime, not an erased replacement claim.
     }
-    let report = stored.model_report.as_ref().ok_or_else(refused)?;
+    let is_codex_acp =
+        stored.harness == "codex" && profile.backend().as_str() == "codex.acp";
+    let report = match stored.model_report.as_ref() {
+        Some(report) => report,
+        None => {
+            if is_codex_acp {
+                if let Some(model) =
+                    confirm_codex_model_from_rollout(native_root, codex_rollout_homes)
+                {
+                    return Ok(Some(model));
+                }
+            }
+            return Err(refused());
+        }
+    };
+    let is_headed_codex_report =
+        is_codex_acp && report.backend.as_str() == "codex.appserver";
     if report.validate().is_err()
-        || &report.backend != profile.backend()
+        || (&report.backend != profile.backend() && !is_headed_codex_report)
         || stored.model_report_revision <= 0
         || report.report_revision != stored.model_report_revision as u64
         || report.observer_active != stored.model_observer_token.is_some()
@@ -171,7 +227,18 @@ fn retained_acp_resume_model(
         } => return Ok(None),
         // ObserverReplaced marks a claimed but unconfirmed restore. Claim/revoke
         // cannot silently turn a previously selected model into "no history".
-        _ => return Err(refused()),
+        // For Codex, we may still confirm the exact model from the native rollout's
+        // latest turn_context when a matching rollout file is present.
+        _ => {
+            if is_codex_acp {
+                if let Some(model) =
+                    confirm_codex_model_from_rollout(native_root, codex_rollout_homes)
+                {
+                    return Ok(Some(model));
+                }
+            }
+            return Err(refused());
+        }
     };
     let expected_source = match profile.dialect() {
         AcpModelMetadataDialect::ConfigOptions { source } => source,
@@ -180,7 +247,10 @@ fn retained_acp_resume_model(
             ..
         } => config_options_source,
     };
-    if &observation.source != expected_source
+    let source_matches = &observation.source == expected_source
+        || (is_headed_codex_report
+            && observation.source.as_str() == "codex.appserver.thread");
+    if !source_matches
         || observation.native_session_id.as_deref() != Some(native_root)
     {
         return Err(refused());
@@ -198,6 +268,7 @@ pub(crate) enum PlanRejection {
     MissingNativeSessionId(ContractError),
     AmbiguousBackendProvenance(String),
     LiveMuxOwnerMissingUpstream(String),
+    LiveMuxOwnerUnresponsive(String),
     LiveMuxOwnerUnverified(String),
     Ineligible(ContractError),
 }
@@ -209,6 +280,7 @@ impl PlanRejection {
             Self::MissingNativeSessionId(_) => "missing_native_session_id",
             Self::AmbiguousBackendProvenance(_) => "ambiguous_backend_provenance",
             Self::LiveMuxOwnerMissingUpstream(_) => "mux_owner_missing_upstream",
+            Self::LiveMuxOwnerUnresponsive(_) => "mux_owner_unresponsive",
             Self::LiveMuxOwnerUnverified(_) => "mux_owner_unverified",
             Self::Ineligible(_) => "ineligible",
         }
@@ -219,6 +291,7 @@ impl PlanRejection {
             Self::MissingNativeSessionId(e) | Self::Ineligible(e) => e,
             Self::AmbiguousBackendProvenance(message)
             | Self::LiveMuxOwnerMissingUpstream(message)
+            | Self::LiveMuxOwnerUnresponsive(message)
             | Self::LiveMuxOwnerUnverified(message) => ContractError {
                 code: -32004,
                 message,
@@ -227,8 +300,49 @@ impl PlanRejection {
     }
 }
 
+fn format_unresponsive_mux_owner(
+    sid: &SessionId,
+    socket_path: &str,
+    manifest: &nexus_mux::MuxManifest,
+    peer_pid: Option<u32>,
+    reason: &str,
+) -> String {
+    let child_pid = manifest
+        .child_pid
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "<none>".to_owned());
+    let scope_unit = manifest.scope_unit.as_deref().unwrap_or("<none>");
+    let peer_pid = peer_pid
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "<unknown>".to_owned());
+    format!(
+        "canonical mux socket for session {} has unresponsive live owner (socket_path={}, pid={}, child_pid={}, scope_unit={}, peer_pid={}): {}",
+        sid, socket_path, manifest.pid, child_pid, scope_unit, peer_pid, reason
+    )
+}
+
+fn format_unverified_mux_owner(
+    sid: &SessionId,
+    socket_path: &str,
+    manifest: Option<&nexus_mux::MuxManifest>,
+    reason: &str,
+) -> String {
+    let pid_detail = manifest
+        .map(|m| m.pid.to_string())
+        .unwrap_or_else(|| "<unknown>".to_owned());
+    let scope_detail = manifest
+        .and_then(|m| m.scope_unit.as_deref())
+        .unwrap_or("<none>");
+    format!(
+        "canonical mux socket for session {} has unverified live owner (socket_path={}, pid={}, scope_unit={}): {}",
+        sid, socket_path, pid_detail, scope_detail, reason
+    )
+}
+
 #[derive(Debug)]
 pub(super) enum SpawnRuntimeError {
+    /// Exact unpublished ACP owner was cleaned up and confirmed absent.
+    NativeAbsent(ContractError),
     HostConflict(ContractError),
     Other(ContractError),
 }
@@ -236,7 +350,7 @@ pub(super) enum SpawnRuntimeError {
 impl SpawnRuntimeError {
     pub(super) fn into_contract_error(self) -> ContractError {
         match self {
-            Self::HostConflict(err) | Self::Other(err) => err,
+            Self::NativeAbsent(err) | Self::HostConflict(err) | Self::Other(err) => err,
         }
     }
 }
@@ -343,6 +457,8 @@ pub(super) enum RevivePlan {
         Vec<(String, String)>,
         Option<nexus_agent::adapter::ResumeConfiguredModel>,
         AcpResumeFallback,
+        Vec<String>,
+        Option<String>,
     ),
     CodexAppServer(
         PlanMeta,
@@ -380,11 +496,15 @@ pub(super) enum UnpublishedRuntime {
 }
 
 pub(crate) const OPERATOR_STOPPED_REVIVE_MESSAGE: &str = "runtime was stopped by operator";
+pub(crate) const SUPERVISION_OWNED_REVIVE_MESSAGE: &str =
+    "runtime recovery is owned by the durable supervisor";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EnsureAuthority {
     AutomaticWake,
     ExplicitOperatorResume,
+    /// Exact durable intent revision, consumed by one conditional recovery claim.
+    ConditionalRecovery(u64),
 }
 
 pub(super) enum PublicationFence {
@@ -470,6 +590,72 @@ pub(super) fn derive_codex_state_dir_from_socket<'a>(
 }
 
 impl AppState {
+    /// Inspect native ownership without creating a model turn, opening a native session, or
+    /// preparing a launch plan. Missing managers and uncertain external owners remain unverified.
+    pub(super) async fn recovery_native_status(
+        &self,
+        row: &SessionRow,
+        confirmed_absent: bool,
+    ) -> Result<nexus_contracts::RecoveryStatus, ContractError> {
+        let sid = &row.session_id;
+        if row.transport.as_deref() == Some("acp") {
+            return Ok(
+                match self
+                    .agent_concrete
+                    .as_ref()
+                    .map(|agent| agent.native_owner_alive(sid))
+                {
+                    Some(Some(true)) => nexus_contracts::RecoveryStatus::Running,
+                    Some(Some(false)) => nexus_contracts::RecoveryStatus::Exited,
+                    Some(None)
+                        if confirmed_absent
+                            && self.agent_concrete.as_ref().is_some_and(|agent| !agent.has_session(sid)) =>
+                    {
+                        nexus_contracts::RecoveryStatus::Exited
+                    }
+                    _ => nexus_contracts::RecoveryStatus::Unverified,
+                },
+            );
+        }
+        if !matches!(
+            revive_route(row.transport.as_deref()),
+            ReviveRoute::Pty | ReviveRoute::CodexAppServer | ReviveRoute::OpenCodePlugin
+        ) {
+            return Ok(nexus_contracts::RecoveryStatus::Unverified);
+        }
+        let Some(supervisor) = &self.pty else {
+            return Ok(nexus_contracts::RecoveryStatus::Unverified);
+        };
+        if supervisor.bound_harness_alive(sid) == Some(true) {
+            return Ok(nexus_contracts::RecoveryStatus::Running);
+        }
+        match supervisor.probe_mux_owner(sid).await {
+            nexus_mux::MuxOwnerProbe::LiveVerified { .. } => {
+                return Ok(nexus_contracts::RecoveryStatus::Running)
+            }
+            nexus_mux::MuxOwnerProbe::LiveUnresponsive { .. }
+            | nexus_mux::MuxOwnerProbe::LiveUnverified { .. } => {
+                return Ok(nexus_contracts::RecoveryStatus::Unverified)
+            }
+            nexus_mux::MuxOwnerProbe::NoOwner { .. } => {}
+        }
+        // An upstream owner may outlive its mux viewer. A failed probe is not native absence.
+        if revive_route(row.transport.as_deref()) == ReviveRoute::CodexAppServer {
+            let (socket, _) = self.codex_upstream_socket_and_pid(sid).await?;
+            match nexus_harness_codex::CodexAppServer::probe_socket_state_with_peer_pid(&socket)
+                .await
+                .0
+            {
+                nexus_harness_codex::SocketProbeState::Live => {
+                    return Ok(nexus_contracts::RecoveryStatus::Running)
+                }
+                nexus_harness_codex::SocketProbeState::AbsentOrRefused => {}
+                _ => return Ok(nexus_contracts::RecoveryStatus::Unverified),
+            }
+        }
+        Ok(nexus_contracts::RecoveryStatus::Exited)
+    }
+
     pub(super) async fn find_identity_capsule(
         &self,
         sid: &SessionId,
@@ -494,6 +680,38 @@ impl AppState {
             || self.is_stopped(rid, aid.unwrap_or_default()).await
     }
 
+    /// True when an automatic wake refusal must preserve pending mail without counting a revive
+    /// failure or tombstoning the delivery (operator stop or continuous-supervision ownership).
+    pub(crate) async fn is_non_terminal_revive_hold_error(
+        &self,
+        err: &ContractError,
+        rid: &str,
+        aid: Option<&str>,
+    ) -> bool {
+        err.message == SUPERVISION_OWNED_REVIVE_MESSAGE
+            || self.is_operator_stopped_revive_error(err, rid, aid).await
+    }
+
+    /// Mirror `respawn_pending_agents`: preserve mail for degraded sessions (`not_responding` /
+    /// `needs_setup`) and route daemon-owned continuous-supervision transports exclusively through
+    /// the durable supervisor so incoming wakes never accumulate secondary `pending_respawn_backoff`
+    /// failures or tombstone pending deliveries.
+    pub(crate) async fn handle_supervision_owned_wake(&self, row: &SessionRow) -> bool {
+        if matches!(
+            row.presence.as_deref(),
+            Some("not_responding") | Some("needs_setup")
+        ) {
+            tracing::debug!(
+                target: "nexus::revive",
+                session = %row.session_id,
+                presence = ?row.presence,
+                "preserving pending mail on degraded session until operator or supervision recovery"
+            );
+            return true;
+        }
+        false
+    }
+
     pub(crate) async fn ensure_via_two_stage(
         &self,
         row: SessionRow,
@@ -503,9 +721,7 @@ impl AppState {
         if authority == EnsureAuthority::AutomaticWake
             && self.hold_automatic_supervision(&row).await?
         {
-            return Err(pty_err(
-                "runtime recovery is owned by the durable supervisor",
-            ));
+            return Err(pty_err(SUPERVISION_OWNED_REVIVE_MESSAGE));
         }
         let sid = row.session_id.clone();
         let key = crate::daemon::runtime_revive_gate::LifecycleKey::for_runtime(
@@ -515,13 +731,25 @@ impl AppState {
         // Capture intent before waiting behind another resurrection. A newer operator stop
         // must invalidate an older explicit-resume request, even if it was queued here.
         let lease = self.acquire_revive_gate(&row).await;
-        let mut revocation_epoch = lease.revocation_epoch();
+        let revocation_epoch = lease.revocation_epoch();
         drop(lease);
         let _spawn = self
             .runtime_revive_gate
             .acquire_spawn(&key, &self.startup_revive.shutdown)
             .await
             .ok_or_else(|| pty_err(OPERATOR_STOPPED_REVIVE_MESSAGE))?;
+        self.ensure_via_two_stage_holding_spawn(row, requested_key, authority, revocation_epoch)
+            .await
+    }
+
+    pub(super) async fn ensure_via_two_stage_holding_spawn(
+        &self,
+        row: SessionRow,
+        requested_key: Option<&str>,
+        authority: EnsureAuthority,
+        mut revocation_epoch: u64,
+    ) -> Result<(SessionId, EnsureOutcome), ContractError> {
+        let sid = row.session_id.clone();
         let mut lease = self.acquire_revive_gate(&row).await;
         let mut hold_logged = false;
         let (mut plan, _permit) = loop {
@@ -560,6 +788,9 @@ impl AppState {
             .await
             {
                 Ok(RevivePlan::AlreadyLive) => {
+                    if matches!(authority, EnsureAuthority::ConditionalRecovery(_)) {
+                        return Err(pty_err("conditional recovery found a live native owner"));
+                    }
                     if authority == EnsureAuthority::ExplicitOperatorResume {
                         self.clear_operator_stop_under_lease(
                             &lease,
@@ -577,6 +808,13 @@ impl AppState {
                     return Ok((sid, EnsureOutcome::AlreadyLive));
                 }
                 Ok(plan) => {
+                    if matches!(authority, EnsureAuthority::ConditionalRecovery(_))
+                        && matches!(plan, RevivePlan::AdoptMux(_))
+                    {
+                        return Err(pty_err(
+                            "conditional recovery found an existing native owner",
+                        ));
+                    }
                     if authority == EnsureAuthority::ExplicitOperatorResume {
                         self.clear_operator_stop_under_lease(
                             &lease,
@@ -612,19 +850,29 @@ impl AppState {
             }
             lease = self.acquire_revive_gate(&row).await;
         };
+        let absence_binding_epoch = if matches!(authority, EnsureAuthority::ConditionalRecovery(_))
+        {
+            Some(
+                self.ds()
+                    .runtime_binding_epoch(&sid.0)
+                    .await
+                    .map_err(|e| e.to_contract_error())?,
+            )
+        } else {
+            None
+        };
         let cancel = lease.arm_attempt_cancel();
         drop(lease);
         let pre_issued_token = self.prepare_revive_mcp_hub(&mut plan).await?;
         // ACP cancellation is handled inside Agent, where the exact opening
         // adapter is still owned and can be disposed before this ensure returns.
         // An outer select here would drop that cleanup along with the open future.
-        let opened = if matches!(&plan, RevivePlan::Acp(..)) {
+        let opened_result = if matches!(&plan, RevivePlan::Acp(..)) {
             self.spawn_unpublished_runtime_with_cancellation(
                 plan,
                 Some((self.startup_revive.shutdown.clone(), cancel.clone())),
             )
             .await
-            .map_err(SpawnRuntimeError::into_contract_error)?
         } else {
             tokio::select! { biased;
                 _ = self.startup_revive.shutdown.cancelled() => {
@@ -636,14 +884,37 @@ impl AppState {
                     return Err(pty_err(OPERATOR_STOPPED_REVIVE_MESSAGE));
                 }
                 result = Box::pin(self.spawn_unpublished_runtime(plan)) => {
-                    result.map_err(SpawnRuntimeError::into_contract_error)?
+                    result
                 }
             }
+        };
+        let opened = match opened_result {
+            Ok(opened) => opened,
+            Err(SpawnRuntimeError::NativeAbsent(error)) => {
+                if let (EnsureAuthority::ConditionalRecovery(revision), Some(binding_epoch)) =
+                    (authority, absence_binding_epoch.as_deref())
+                {
+                    self.attest_native_absence_after_cleanup(
+                        &row,
+                        revision,
+                        binding_epoch,
+                        revocation_epoch,
+                    )
+                    .await;
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error.into_contract_error()),
         };
         let Some(u) = opened else {
             let lease = self.acquire_revive_gate(&row).await;
             self.check_revive_wait(&lease, &row, revocation_epoch, authority)
                 .await?;
+            if matches!(authority, EnsureAuthority::ConditionalRecovery(_)) {
+                return Err(pty_err(
+                    "conditional recovery lost native ownership admission",
+                ));
+            }
             self.complete_supervision_resume_locked(&row)
                 .await
                 .map_err(|e| e.to_contract_error())?;
@@ -672,7 +943,8 @@ impl AppState {
                 Ok((sid, outcome))
             }
             Err(BindFailure::Loser(loser, loss)) => {
-                let enrollment = if matches!(loss, BindLoss::AlreadyLive) {
+                let conditional = matches!(authority, EnsureAuthority::ConditionalRecovery(_));
+                let enrollment = if matches!(loss, BindLoss::AlreadyLive) && !conditional {
                     self.complete_supervision_resume_locked(&row).await
                 } else {
                     Ok(())
@@ -681,6 +953,9 @@ impl AppState {
                 loser.dispose_loser().await;
                 enrollment.map_err(|e| e.to_contract_error())?;
                 match loss {
+                    BindLoss::AlreadyLive if conditional => Err(pty_err(
+                        "conditional recovery lost native ownership admission",
+                    )),
                     BindLoss::AlreadyLive => Ok((sid, EnsureOutcome::AlreadyLive)),
                     BindLoss::Ineligible(msg) | BindLoss::LostRace(msg) => Err(pty_err(msg)),
                 }
@@ -703,9 +978,13 @@ impl AppState {
         authority: EnsureAuthority,
     ) -> Result<(), ContractError> {
         let aid = row.agent_id.as_deref().unwrap_or_default();
+        if let EnsureAuthority::ConditionalRecovery(revision) = authority {
+            self.check_conditional_recovery_intent(row, revision)
+                .await?;
+        }
         if self.startup_revive.shutdown.is_cancelled()
             || lease.revocation_epoch() != epoch
-            || (authority == EnsureAuthority::AutomaticWake
+            || (authority != EnsureAuthority::ExplicitOperatorResume
                 && self
                     .is_stopped_checked(&row.session_id.0, aid)
                     .await
@@ -719,6 +998,20 @@ impl AppState {
             .map_err(|e| e.to_contract_error())?
         {
             return Err(pty_err("runtime replaced during revive readiness wait"));
+        }
+        if row.agent_id.is_some() {
+            if let Some(cur) = Sessions::new(&self.store)
+                .find_by_session_id(&row.session_id)
+                .await
+                .map_err(|e| e.to_contract_error())?
+            {
+                if cur.agent_id != row.agent_id {
+                    return Err(NexusError::Invalid(
+                        "captured session and runtime agent bindings disagree".into(),
+                    )
+                    .to_contract_error());
+                }
+            }
         }
         if !self
             .is_agent_revive_eligible(aid)
@@ -735,6 +1028,26 @@ impl AppState {
         &self,
         row: &SessionRow,
     ) -> Result<(), &'static str> {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let hook = self
+                .startup_revive
+                .readiness_hook_for_test
+                .lock()
+                .unwrap()
+                .clone();
+            if let Some(hook) = hook {
+                return hook().await;
+            }
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        if self
+            .startup_revive
+            .skip_readiness_for_test
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(());
+        }
         let kind = harness_from_token(row.agent.as_deref());
         tokio::time::timeout(
             std::time::Duration::from_secs(4),
@@ -819,6 +1132,14 @@ impl AppState {
                     .await
                     .map_err(|e| PlanRejection::Ineligible(e.to_contract_error()))?
                     .unwrap_or_else(|| row.clone());
+                if row.agent_id.is_some() && fresh_row.agent_id != row.agent_id {
+                    return Err(PlanRejection::Ineligible(
+                        NexusError::Invalid(
+                            "captured session and runtime agent bindings disagree".into(),
+                        )
+                        .to_contract_error(),
+                    ));
+                }
                 if revive_route(fresh_row.transport.as_deref()) != ReviveRoute::Acp {
                     return Err(PlanRejection::Ineligible(ContractError {
                         code: nexus_contracts::codes::INVALID_PARAMS,
@@ -839,9 +1160,7 @@ impl AppState {
                         .and_then(|c| c.native_resume_key.as_deref()),
                 )
                 .map_err(PlanRejection::Ineligible)?;
-                let expected_key = requested_key
-                    .filter(|k| !k.is_empty())
-                    .map(str::to_owned);
+                let expected_key = requested_key.filter(|k| !k.is_empty()).map(str::to_owned);
                 if let Some(expected) = expected_key.as_deref() {
                     if native_root.as_deref() != Some(expected) {
                         return Err(PlanRejection::Ineligible(ContractError {
@@ -861,14 +1180,18 @@ impl AppState {
                 }
                 let fresh_kind = harness_from_token(fresh_row.agent.as_deref());
                 let fresh_name = fresh_row.name.as_deref().unwrap_or(&name);
-                let fresh_ck = fresh_row.client_key.as_deref().unwrap_or(&sid.0);
+                let fresh_ck_owned = self
+                    .launch_client_key(sid)
+                    .await
+                    .map_err(|e| PlanRejection::Ineligible(e.to_contract_error()))?;
+                let fresh_ck = fresh_ck_owned.as_str();
                 self.revive_readiness_for_row(&fresh_row)
                     .await
                     .map_err(PlanRejection::ReadinessHold)?;
                 let prep = agent
                     .prepare_adapter(&fresh_kind)
                     .map_err(PlanRejection::Ineligible)?;
-                if authority == EnsureAuthority::ExplicitOperatorResume && native_root.is_none() {
+                if authority != EnsureAuthority::AutomaticWake && native_root.is_none() {
                     return Err(PlanRejection::MissingNativeSessionId(pty_err(
                         "explicit ACP resume requires a stored native conversation; refusing session/new",
                     )));
@@ -888,17 +1211,46 @@ impl AppState {
                 } else {
                     None
                 };
+                let codex_rollout_homes: Vec<std::path::PathBuf> =
+                    if fresh_kind.as_str() == "codex" && native_root.is_some() {
+                        let mut homes = Vec::new();
+                        if let Ok(Some(sc)) =
+                            nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&self.store)
+                                .find_by_runtime_id(&fresh_row.session_id)
+                                .await
+                        {
+                            if let Some(h) = sc.codex_home {
+                                homes.push(h);
+                            }
+                        }
+                        if let Ok(env_home) = std::env::var("CODEX_HOME") {
+                            let p = std::path::PathBuf::from(env_home.trim());
+                            if !p.as_os_str().is_empty() && !homes.contains(&p) {
+                                homes.push(p);
+                            }
+                        }
+                        if let Ok(user_home) = std::env::var("HOME") {
+                            let default_home = std::path::PathBuf::from(user_home).join(".codex");
+                            if !homes.contains(&default_home) {
+                                homes.push(default_home);
+                            }
+                        }
+                        homes
+                    } else {
+                        Vec::new()
+                    };
                 let resume_model = if let Some(native_root) = native_root.as_deref() {
                     let mut selected_row = fresh_row.clone();
                     selected_row.harness_session_id = Some(native_root.into());
                     match (prep.profile(), stored.as_ref()) {
                         (Some(profile), Some(stored)) if profile.restores_configured_model() => {
-                            retained_acp_resume_model(
+                            retained_acp_resume_model_with_codex_homes(
                                 &selected_row,
                                 stored,
                                 native_root,
                                 profile,
                                 !self.store.has_split_authority(),
+                                &codex_rollout_homes,
                             )
                             .map_err(PlanRejection::Ineligible)?
                         }
@@ -912,6 +1264,25 @@ impl AppState {
                     }
                     None
                 };
+                if fresh_kind.as_str() == "codex" {
+                    if let Some(tid) = native_root.as_deref() {
+                        for home in &codex_rollout_homes {
+                            if let Some(rollout_path) =
+                                nexus_harness_codex::rollout_trim::find_codex_rollout_path(
+                                    home, tid,
+                                )
+                            {
+                                let _ = tokio::task::spawn_blocking(move || {
+                                    nexus_harness_codex::rollout_trim::try_auto_trim_codex_rollout(
+                                        &rollout_path,
+                                    )
+                                })
+                                .await;
+                                break;
+                            }
+                        }
+                    }
+                }
                 let rep = self
                     .capture_adapter_reporting_agent(&fresh_row, prep.profile())
                     .await
@@ -931,7 +1302,8 @@ impl AppState {
                     .as_deref()
                     .or(fresh_row.agent_id.as_deref())
                     .unwrap_or(fresh_name);
-                let (cwd, env) = self.agent_launch_ctx(
+                let (cwd, mut env) = self.agent_launch_ctx(
+                    sid,
                     akey,
                     Some(fresh_name),
                     &fresh_row.project,
@@ -939,6 +1311,40 @@ impl AppState {
                     fresh_ck,
                     fresh_row.cwd.clone(),
                 );
+                if fresh_kind.as_str() == "opencode" {
+                    if let Some(sc) = OpenCodeRuntimeStateRepo::new(&self.store)
+                        .find_by_runtime_id(&fresh_row.session_id)
+                        .await
+                        .map_err(|e| PlanRejection::Ineligible(e.to_contract_error()))?
+                    {
+                        if !sc.opencode_db_path.as_os_str().is_empty() {
+                            env.retain(|(k, _)| k != "NEXUS_OPENCODE_DB_PATH");
+                            env.push((
+                                "NEXUS_OPENCODE_DB_PATH".into(),
+                                sc.opencode_db_path.to_string_lossy().into_owned(),
+                            ));
+                        }
+                    }
+                }
+                let (extra_workspace_dirs, initial_session_mode) = if fresh_kind.as_str() == "agy" {
+                    self.cleanup_antigravity_managed_plugins(&fresh_row, cwd.as_deref())
+                        .await;
+                    let (_, dirs, mode) = self
+                        .antigravity_sidecar_revive_spec(&fresh_row.session_id)
+                        .await
+                        .map_err(PlanRejection::Ineligible)?;
+                    (dirs, mode)
+                } else {
+                    (Vec::new(), None)
+                };
+                // T-1234: the agent's default approval mode replaces a captured mode on resume.
+                let initial_session_mode = self
+                    .acp_initial_mode(
+                        fresh_row.agent_id.as_deref(),
+                        fresh_kind.as_str(),
+                        initial_session_mode,
+                    )
+                    .await;
                 let mut acp_meta = meta(cwd.clone().unwrap_or_default(), None);
                 acp_meta.kind = fresh_kind;
                 acp_meta.row = fresh_row.clone();
@@ -949,7 +1355,8 @@ impl AppState {
                     expected_key,
                 });
                 let fallback = match authority {
-                    EnsureAuthority::ExplicitOperatorResume => {
+                    EnsureAuthority::ExplicitOperatorResume
+                    | EnsureAuthority::ConditionalRecovery(_) => {
                         AcpResumeFallback::RefuseFreshSession
                     }
                     EnsureAuthority::AutomaticWake => AcpResumeFallback::AllowFreshSession,
@@ -962,6 +1369,8 @@ impl AppState {
                     env,
                     resume_model,
                     fallback,
+                    extra_workspace_dirs,
+                    initial_session_mode,
                 ))
             }
             ReviveRoute::CodexAppServer => {
@@ -979,7 +1388,8 @@ impl AppState {
                 {
                     return Ok(RevivePlan::AlreadyLive);
                 }
-                let (verified_upstream_sock, stale_v2_viewer) = match sup.probe_mux_owner(sid).await {
+                let (verified_upstream_sock, stale_v2_viewer) = match sup.probe_mux_owner(sid).await
+                {
                     nexus_mux::MuxOwnerProbe::LiveVerified { manifest, .. } => {
                         let (codex_sock, recorded_pid) = self
                             .codex_upstream_socket_and_pid(sid)
@@ -1046,7 +1456,8 @@ impl AppState {
                                 )));
                             }
                             nexus_harness_codex::SocketProbeState::AbsentOrRefused => {
-                                let is_current_mux_protocol = manifest.protocol_version == nexus_mux::PROTOCOL_VERSION;
+                                let is_current_mux_protocol =
+                                    manifest.protocol_version == nexus_mux::PROTOCOL_VERSION;
                                 if !is_current_mux_protocol {
                                     return Err(PlanRejection::LiveMuxOwnerMissingUpstream(format!(
                                         "live mux-host viewer holds session {} (pid={}, scope_unit={}, socket_path={}, protocol_version={}) while upstream codex app-server socket {} is absent or unreachable; stop the stale viewer or restore the app-server before resuming",
@@ -1096,19 +1507,35 @@ impl AppState {
                             }
                         }
                     }
+                    nexus_mux::MuxOwnerProbe::LiveUnresponsive {
+                        socket_path,
+                        manifest,
+                        peer_pid,
+                        reason,
+                    } => {
+                        return Err(PlanRejection::LiveMuxOwnerUnresponsive(
+                            format_unresponsive_mux_owner(
+                                sid,
+                                &socket_path,
+                                &manifest,
+                                peer_pid,
+                                &reason,
+                            ),
+                        ));
+                    }
                     nexus_mux::MuxOwnerProbe::LiveUnverified {
                         socket_path,
                         manifest,
                         reason,
                     } => {
-                        let pid_detail = manifest
-                            .as_ref()
-                            .map(|m| m.pid.to_string())
-                            .unwrap_or_else(|| "<unknown>".to_owned());
-                        return Err(PlanRejection::LiveMuxOwnerUnverified(format!(
-                            "canonical mux socket for session {} has unverified live owner (socket_path={}, pid={}): {}",
-                            sid, socket_path, pid_detail, reason
-                        )));
+                        return Err(PlanRejection::LiveMuxOwnerUnverified(
+                            format_unverified_mux_owner(
+                                sid,
+                                &socket_path,
+                                manifest.as_ref(),
+                                &reason,
+                            ),
+                        ));
                     }
                     nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
                         if stale_manifest {
@@ -1119,7 +1546,7 @@ impl AppState {
                 };
                 // An already-owned server/viewer is inspected before cold-revive evidence.
                 // Only a cold explicit resume forbids the historical latest-rollout fallback.
-                let explicit_key = if authority == EnsureAuthority::ExplicitOperatorResume
+                let explicit_key = if authority != EnsureAuthority::AutomaticWake
                     && verified_upstream_sock.is_none()
                 {
                     Some(
@@ -1184,8 +1611,7 @@ impl AppState {
                     .as_ref()
                     .and_then(|sock| sock.parent().map(std::path::Path::to_path_buf));
                 if let Some(codex_sock) = verified_upstream_sock {
-                    if let Some(derived_sdir) =
-                        derive_codex_state_dir_from_socket(&codex_sock, sid)
+                    if let Some(derived_sdir) = derive_codex_state_dir_from_socket(&codex_sock, sid)
                     {
                         sdir = derived_sdir.to_string_lossy().into_owned();
                     }
@@ -1256,19 +1682,35 @@ impl AppState {
                             manifest.protocol_version
                         )));
                     }
+                    nexus_mux::MuxOwnerProbe::LiveUnresponsive {
+                        socket_path,
+                        manifest,
+                        peer_pid,
+                        reason,
+                    } => {
+                        return Err(PlanRejection::LiveMuxOwnerUnresponsive(
+                            format_unresponsive_mux_owner(
+                                sid,
+                                &socket_path,
+                                &manifest,
+                                peer_pid,
+                                &reason,
+                            ),
+                        ));
+                    }
                     nexus_mux::MuxOwnerProbe::LiveUnverified {
                         socket_path,
                         manifest,
                         reason,
                     } => {
-                        let pid_detail = manifest
-                            .as_ref()
-                            .map(|m| m.pid.to_string())
-                            .unwrap_or_else(|| "<unknown>".to_owned());
-                        return Err(PlanRejection::LiveMuxOwnerUnverified(format!(
-                            "canonical mux socket for session {} has unverified live owner (socket_path={}, pid={}): {}",
-                            sid, socket_path, pid_detail, reason
-                        )));
+                        return Err(PlanRejection::LiveMuxOwnerUnverified(
+                            format_unverified_mux_owner(
+                                sid,
+                                &socket_path,
+                                manifest.as_ref(),
+                                &reason,
+                            ),
+                        ));
                     }
                     nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
                         if stale_manifest {
@@ -1328,6 +1770,22 @@ impl AppState {
                     nexus_mux::MuxOwnerProbe::LiveVerified { .. } => {
                         return Ok(RevivePlan::AdoptMux(meta(cwd, None)));
                     }
+                    nexus_mux::MuxOwnerProbe::LiveUnresponsive {
+                        socket_path,
+                        manifest,
+                        peer_pid,
+                        reason,
+                    } => {
+                        return Err(PlanRejection::LiveMuxOwnerUnresponsive(
+                            format_unresponsive_mux_owner(
+                                sid,
+                                &socket_path,
+                                &manifest,
+                                peer_pid,
+                                &reason,
+                            ),
+                        ));
+                    }
                     nexus_mux::MuxOwnerProbe::LiveUnverified {
                         socket_path,
                         manifest,
@@ -1336,14 +1794,14 @@ impl AppState {
                         if manifest.as_ref().is_some_and(|m| m.session_id != sid.0) {
                             return Err(PlanRejection::AmbiguousBackendProvenance(reason));
                         }
-                        let pid_detail = manifest
-                            .as_ref()
-                            .map(|m| m.pid.to_string())
-                            .unwrap_or_else(|| "<unknown>".to_owned());
-                        return Err(PlanRejection::LiveMuxOwnerUnverified(format!(
-                            "canonical mux socket for session {} has unverified live owner (socket_path={}, pid={}): {}",
-                            sid, socket_path, pid_detail, reason
-                        )));
+                        return Err(PlanRejection::LiveMuxOwnerUnverified(
+                            format_unverified_mux_owner(
+                                sid,
+                                &socket_path,
+                                manifest.as_ref(),
+                                &reason,
+                            ),
+                        ));
                     }
                     nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest } => {
                         if stale_manifest {
@@ -1353,7 +1811,7 @@ impl AppState {
                 }
                 // Live-owner adoption and unsupported headed programs retain their existing
                 // decisions. A cold explicit spawn alone requires exact stored native evidence.
-                let explicit_key = if authority == EnsureAuthority::ExplicitOperatorResume {
+                let explicit_key = if authority != EnsureAuthority::AutomaticWake {
                     Some(
                         self.explicit_headed_resume_key(row, &kind, cap.as_ref(), requested_key)
                             .await
@@ -1394,6 +1852,10 @@ impl AppState {
                         tail.extend(pair.iter().cloned());
                     }
                 }
+                // T-1234: reapply the agent's default approval mode on every headed resume.
+                let tail = self
+                    .revive_tail_with_default_mode(row.agent_id.as_deref(), kind.as_str(), &tail)
+                    .await;
                 let fb = (backend == "tmux").then_some("legacy_backend_fallback_to_pty");
                 Ok(RevivePlan::HeadedPty(meta(cwd, fb), tail, gw))
             }
@@ -1456,6 +1918,19 @@ impl AppState {
         &self,
         plan: &mut RevivePlan,
     ) -> Result<Option<String>, ContractError> {
+        // A respawn hands the new process a handle this daemon can still produce in plaintext
+        // (the store keeps only its hash); adopted live processes keep theirs.
+        if let RevivePlan::Acp(m, ..)
+        | RevivePlan::CodexAppServer(m, ..)
+        | RevivePlan::OpenCodePlugin(m, ..)
+        | RevivePlan::HeadedPty(m, ..) = plan
+        {
+            let key = self
+                .launch_client_key(&m.row.session_id)
+                .await
+                .map_err(|error| error.to_contract_error())?;
+            m.row.client_key = Some(key);
+        }
         let meta = match plan {
             RevivePlan::AlreadyLive | RevivePlan::AdoptMux(_) => return Ok(None),
             RevivePlan::CodexAppServer(_, _, _, _, _, _, true, ..) => return Ok(None),
@@ -1525,52 +2000,49 @@ impl AppState {
         };
         match plan {
             RevivePlan::AlreadyLive => Ok(None),
-            RevivePlan::Acp(mut m, prep, obs, cwd, env, resume_model, fallback) => {
+            RevivePlan::Acp(
+                mut m,
+                prep,
+                obs,
+                cwd,
+                env,
+                resume_model,
+                fallback,
+                extra_workspace_dirs,
+                initial_session_mode,
+            ) => {
                 let agent = self
                     .agent_concrete
                     .as_ref()
                     .ok_or_else(|| SpawnRuntimeError::Other(pty_err("missing concrete agent")))?;
                 let mcp_hub = m.mcp_hub.clone();
-                let res = if let Some((shutdown, attempt)) = cancellation {
-                    agent
-                        .spawn_unpublished_session_with_resume_policy_cancellable_and_mcp_hub(
-                            m.row.session_id.clone(),
-                            m.name(),
-                            &m.row.project,
-                            prep,
-                            cwd,
-                            env,
-                            m.row.harness_session_id.as_deref(),
-                            obs.as_ref().map(|o| o.sink()),
-                            resume_model,
-                            fallback,
-                            shutdown,
-                            attempt,
-                            mcp_hub,
-                        )
-                        .await
-                } else {
-                    agent
-                        .spawn_unpublished_session_with_resume_policy_and_mcp_hub(
-                            m.row.session_id.clone(),
-                            m.name(),
-                            &m.row.project,
-                            prep,
-                            cwd,
-                            env,
-                            m.row.harness_session_id.as_deref(),
-                            obs.as_ref().map(|o| o.sink()),
-                            resume_model,
-                            fallback,
-                            mcp_hub,
-                        )
-                        .await
-                };
+                let res = agent
+                    .spawn_unpublished_session_with_cleanup_evidence(
+                        m.row.session_id.clone(),
+                        m.name(),
+                        &m.row.project,
+                        prep,
+                        cwd,
+                        env,
+                        m.row.harness_session_id.as_deref(),
+                        obs.as_ref().map(|o| o.sink()),
+                        resume_model,
+                        fallback,
+                        cancellation,
+                        mcp_hub,
+                        extra_workspace_dirs,
+                        initial_session_mode,
+                    )
+                    .await;
                 match res {
                     Ok(u) => Ok(Some(UnpublishedRuntime::Acp(m, u, obs))),
-                    Err(err) => {
+                    Err(failure) => {
                         m.revoke_mcp_hub_now().await;
-                        Err(SpawnRuntimeError::Other(err))
+                        if failure.native_owner_absent {
+                            Err(SpawnRuntimeError::NativeAbsent(failure.error))
+                        } else {
+                            Err(SpawnRuntimeError::Other(failure.error))
+                        }
                     }
                 }
             }
@@ -1632,7 +2104,28 @@ impl AppState {
             }
             RevivePlan::OpenCodePlugin(mut m, sdir, argv, nkey, iso, obs) => {
                 let mcp_hub = m.mcp_hub.clone();
-                match sup()?
+                let supervisor = sup()?;
+                let mut opencode_proxy_attached = false;
+                if crate::daemon::proxy_control::opencode_route::proxy_opencode_enabled() {
+                    match crate::daemon::proxy_control::opencode_route::prepare_opencode_proxy_route(
+                        self,
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        &m.row.session_id.0,
+                    )
+                    .await
+                    {
+                        Ok(route) => {
+                            supervisor.attach_opencode_proxy_route(m.row.session_id.clone(), route);
+                            opencode_proxy_attached = true;
+                        }
+                        Err(error) => {
+                            m.revoke_mcp_hub_now().await;
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
+                }
+                match supervisor
                     .spawn_unpublished_opencode_plugin_with_mcp_hub(
                         m.target(m.agent_id(), size),
                         evs()?,
@@ -1648,6 +2141,13 @@ impl AppState {
                 {
                     Ok(u) => Ok(Some(UnpublishedRuntime::OpenCodePlugin(m, u, obs))),
                     Err(err) => {
+                        if opencode_proxy_attached {
+                            if let Some(route) =
+                                supervisor.detach_opencode_proxy_route(&m.row.session_id)
+                            {
+                                let _ = route.retire().await;
+                            }
+                        }
                         m.revoke_mcp_hub_now().await;
                         Err(map_pty_spawn_error(err))
                     }
@@ -1659,7 +2159,96 @@ impl AppState {
                     self.loop_wiring.as_ref().map(|w| w.bell()),
                 );
                 let mcp_hub = m.mcp_hub.clone();
-                match sup()?
+                let supervisor = sup()?;
+                let mut claude_proxy_attached = false;
+                let mut agy_proxy_attached = false;
+                let mut hermes_proxy_attached = false;
+                let mut pi_proxy_attached = false;
+                if m.kind.as_str() == "claude"
+                    && crate::daemon::proxy_control::claude_route::proxy_claude_enabled()
+                {
+                    match crate::daemon::proxy_control::claude_route::prepare_claude_proxy_route(
+                        self,
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        &m.row.session_id.0,
+                    )
+                    .await
+                    {
+                        Ok(route) => {
+                            supervisor.attach_claude_proxy_route(m.row.session_id.clone(), route);
+                            claude_proxy_attached = true;
+                        }
+                        Err(error) => {
+                            m.revoke_mcp_hub_now().await;
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
+                }
+                if m.kind.as_str() == "agy"
+                    && crate::daemon::proxy_control::agy_route::proxy_agy_enabled()
+                {
+                    match crate::daemon::proxy_control::agy_route::prepare_agy_proxy_route(
+                        self,
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        &m.row.session_id.0,
+                    )
+                    .await
+                    {
+                        Ok(route) => {
+                            supervisor.attach_agy_proxy_route(m.row.session_id.clone(), route);
+                            agy_proxy_attached = true;
+                        }
+                        Err(error) => {
+                            m.revoke_mcp_hub_now().await;
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
+                }
+                if m.kind.as_str() == "hermes"
+                    && crate::daemon::proxy_control::hermes_route::proxy_hermes_enabled()
+                {
+                    match crate::daemon::proxy_control::hermes_route::prepare_hermes_proxy_route(
+                        self,
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        &m.row.session_id.0,
+                    )
+                    .await
+                    {
+                        Ok(route) => {
+                            supervisor.attach_hermes_proxy_route(m.row.session_id.clone(), route);
+                            hermes_proxy_attached = true;
+                        }
+                        Err(error) => {
+                            m.revoke_mcp_hub_now().await;
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
+                }
+                if m.kind.as_str() == "pi"
+                    && crate::daemon::proxy_control::pi_route::proxy_pi_enabled()
+                {
+                    match crate::daemon::proxy_control::pi_route::prepare_pi_proxy_route(
+                        self,
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        &m.row.session_id.0,
+                    )
+                    .await
+                    {
+                        Ok(route) => {
+                            supervisor.attach_pi_proxy_route(m.row.session_id.clone(), route);
+                            pi_proxy_attached = true;
+                        }
+                        Err(error) => {
+                            m.revoke_mcp_hub_now().await;
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
+                }
+                match supervisor
                     .spawn_unpublished_mux_with_mcp_hub(
                         m.target(m.agent_id(), size),
                         &m.kind,
@@ -1674,17 +2263,146 @@ impl AppState {
                 {
                     Ok(u) => Ok(Some(UnpublishedRuntime::HeadedPty(m, u, gw))),
                     Err(err) => {
+                        if claude_proxy_attached {
+                            if let Some(route) =
+                                supervisor.detach_claude_proxy_route(&m.row.session_id)
+                            {
+                                let _ = route.retire().await;
+                            }
+                        }
+                        if agy_proxy_attached {
+                            if let Some(route) =
+                                supervisor.detach_agy_proxy_route(&m.row.session_id)
+                            {
+                                let _ = route.retire().await;
+                            }
+                        }
+                        if hermes_proxy_attached {
+                            if let Some(route) =
+                                supervisor.detach_hermes_proxy_route(&m.row.session_id)
+                            {
+                                let _ = route.retire().await;
+                            }
+                        }
+                        if pi_proxy_attached {
+                            if let Some(route) =
+                                supervisor.detach_pi_proxy_route(&m.row.session_id)
+                            {
+                                let _ = route.retire().await;
+                            }
+                        }
                         m.revoke_mcp_hub_now().await;
                         Err(map_pty_spawn_error(err))
                     }
                 }
             }
             RevivePlan::AdoptMux(m) => {
-                let u = sup()?
+                let supervisor = sup()?;
+                let mut claude_proxy_attached = false;
+                let mut agy_proxy_attached = false;
+                let mut hermes_proxy_attached = false;
+                let mut pi_proxy_attached = false;
+                if m.kind.as_str() == "claude"
+                    && crate::daemon::proxy_control::claude_route::proxy_claude_enabled()
+                {
+                    match crate::daemon::proxy_control::claude_route::restore_proxy_route(
+                        self,
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        &m.row.session_id.0,
+                    )
+                    .await
+                    {
+                        Ok(route) => {
+                            supervisor.attach_claude_proxy_route(m.row.session_id.clone(), route);
+                            claude_proxy_attached = true;
+                        }
+                        Err(error) => {
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
+                }
+                if m.kind.as_str() == "agy"
+                    && crate::daemon::proxy_control::agy_route::proxy_agy_enabled()
+                {
+                    match crate::daemon::proxy_control::agy_route::restore_agy_proxy_route(
+                        self,
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        &m.row.session_id.0,
+                    )
+                    .await
+                    {
+                        Ok(route) => {
+                            supervisor.attach_agy_proxy_route(m.row.session_id.clone(), route);
+                            agy_proxy_attached = true;
+                        }
+                        Err(error) => {
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
+                }
+                if m.kind.as_str() == "hermes"
+                    && crate::daemon::proxy_control::hermes_route::proxy_hermes_enabled()
+                {
+                    match crate::daemon::proxy_control::hermes_route::restore_hermes_proxy_route(
+                        self,
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        &m.row.session_id.0,
+                    )
+                    .await
+                    {
+                        Ok(route) => {
+                            supervisor.attach_hermes_proxy_route(m.row.session_id.clone(), route);
+                            hermes_proxy_attached = true;
+                        }
+                        Err(error) => {
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
+                }
+                if m.kind.as_str() == "pi"
+                    && crate::daemon::proxy_control::pi_route::proxy_pi_enabled()
+                {
+                    match crate::daemon::proxy_control::pi_route::restore_pi_proxy_route(
+                        self,
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        &m.row.session_id.0,
+                    )
+                    .await
+                    {
+                        Ok(route) => {
+                            supervisor.attach_pi_proxy_route(m.row.session_id.clone(), route);
+                            pi_proxy_attached = true;
+                        }
+                        Err(error) => {
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
+                }
+                match supervisor
                     .prepare_adopted_mux(&m.row.session_id, headed_runtime_kind(&m.kind))
                     .await
-                    .map_err(map_pty_spawn_error)?;
-                Ok(Some(UnpublishedRuntime::AdoptedMux(m, u)))
+                {
+                    Ok(u) => Ok(Some(UnpublishedRuntime::AdoptedMux(m, u))),
+                    Err(err) => {
+                        if claude_proxy_attached {
+                            let _ = supervisor.detach_claude_proxy_route(&m.row.session_id);
+                        }
+                        if agy_proxy_attached {
+                            let _ = supervisor.detach_agy_proxy_route(&m.row.session_id);
+                        }
+                        if hermes_proxy_attached {
+                            let _ = supervisor.detach_hermes_proxy_route(&m.row.session_id);
+                        }
+                        if pi_proxy_attached {
+                            let _ = supervisor.detach_pi_proxy_route(&m.row.session_id);
+                        }
+                        Err(map_pty_spawn_error(err))
+                    }
+                }
             }
         }
     }
@@ -1740,7 +2458,9 @@ impl AppState {
             return if observation.is_none() {
                 Ok(())
             } else {
-                Err(refused())
+                Err(pty_err(
+                    "opened adapter supplied no native root for owned native ACP identity publication",
+                ))
             };
         };
         let prior = meta.acp_identity.as_ref().ok_or_else(refused)?;
@@ -1855,7 +2575,15 @@ impl AppState {
                         ),
                     ));
                 }
-                if authority == EnsureAuthority::AutomaticWake {
+                if let EnsureAuthority::ConditionalRecovery(revision) = authority {
+                    if let Err(error) = self
+                        .check_conditional_recovery_intent(&unpublished.meta().row, revision)
+                        .await
+                    {
+                        return Err(BindFailure::Error(Some(unpublished), error));
+                    }
+                }
+                if authority != EnsureAuthority::ExplicitOperatorResume {
                     match self.is_stopped_checked(&sid.0, aid).await {
                         Ok(true) => {
                             return Err(BindFailure::Loser(
@@ -1983,6 +2711,9 @@ impl AppState {
                 }
                 self.make_live_agent_wakeable(&m.row.session_id, &m.row.project, m.row.paused)
                     .await;
+                let _ = self
+                    .append_agent_lifecycle_for_session(&m.row.session_id, "resume")
+                    .await;
                 m.disarm_mcp_hub_guard();
                 Ok(EnsureOutcome::Respawned {
                     fallback_reason: None,
@@ -2052,18 +2783,23 @@ impl AppState {
             }
             UnpublishedRuntime::HeadedPty(mut m, u, mut gw) => {
                 let sup = self.pty.as_ref().expect("checked");
+                let defer_online = matches!(fence, PublicationFence::Coordinator { .. });
                 if let Err(err) = sup.publish_mux(u).await {
+                    if let Some(route) = sup.detach_claude_proxy_route(&m.row.session_id) {
+                        let _ = route.retire().await;
+                    }
                     m.revoke_mcp_hub_now().await;
                     return Err(fail(pty_err(err)));
                 }
                 if let Some(o) = gw.as_mut() {
                     if let Err(err) = self
-                        .attach_pty_session_machinery_checked(
+                        .attach_pty_session_machinery_with_online_mode(
                             sup,
                             &m.row.session_id,
                             &m.row.project,
                             m.row.agent.as_deref(),
                             m.row.paused,
+                            defer_online,
                         )
                         .await
                     {
@@ -2075,14 +2811,16 @@ impl AppState {
                         return Err(fail(err));
                     }
                 } else {
-                    self.attach_pty_session_machinery(
-                        sup,
-                        &m.row.session_id,
-                        &m.row.project,
-                        m.row.agent.as_deref(),
-                        m.row.paused,
-                    )
-                    .await;
+                    let _ = self
+                        .attach_pty_session_machinery_with_online_mode(
+                            sup,
+                            &m.row.session_id,
+                            &m.row.project,
+                            m.row.agent.as_deref(),
+                            m.row.paused,
+                            defer_online,
+                        )
+                        .await;
                 }
                 self.upgrade_legacy_tmux_capsule_backend(&m.row.session_id)
                     .await;
@@ -2163,6 +2901,50 @@ impl AppState {
             .clone()
             .unwrap_or_else(|| default_agent_cwd_for(row.agent_id.as_deref(), name));
         (cwd, row.cwd.is_none(), Vec::new())
+    }
+
+    pub(super) async fn cleanup_antigravity_managed_plugins(
+        &self,
+        row: &SessionRow,
+        extra_cwd: Option<&str>,
+    ) {
+        let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+        for candidate in [row.cwd.as_deref(), extra_cwd].into_iter().flatten() {
+            let trimmed = candidate.trim();
+            if !trimmed.is_empty() {
+                let path = std::path::PathBuf::from(trimmed);
+                if !dirs.contains(&path) {
+                    dirs.push(path);
+                }
+            }
+        }
+        let kind = HarnessId::new("agy").expect("agy is a valid HarnessId");
+        let name = row.name.as_deref().unwrap_or(&row.session_id.0);
+        let (headed_cwd, _, _) = self.resolve_headed_revive_cwd_and_extra_args(&kind, row, name);
+        let headed_trimmed = headed_cwd.trim();
+        if !headed_trimmed.is_empty() {
+            let path = std::path::PathBuf::from(headed_trimmed);
+            if !dirs.contains(&path) {
+                dirs.push(path);
+            }
+        }
+        if let Ok(Some(state)) =
+            nexus_harness_antigravity::storage::AntigravityRuntimeStateRepo::new(&self.store)
+                .find_by_runtime_id(&row.session_id)
+                .await
+        {
+            if let Some(launch_cwd) = state.launch_cwd {
+                if !launch_cwd.as_os_str().is_empty() && !dirs.contains(&launch_cwd) {
+                    dirs.push(launch_cwd);
+                }
+            }
+        }
+        for dir in dirs {
+            let _ = nexus_harness_antigravity::native::bridge::remove_managed_plugins_for_session(
+                &dir,
+                Some(&row.session_id),
+            );
+        }
     }
 
     pub(super) async fn antigravity_sidecar_revive_spec(

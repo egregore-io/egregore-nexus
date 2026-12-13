@@ -27,8 +27,9 @@ uses exact-version optional dependencies, and npm selects the package for the cu
 | macOS Apple Silicon | `@egregore/nexus-cli-darwin-arm64` |
 | Windows x64 | `@egregore/nexus-cli-win32-x64-msvc` |
 
-Each implementation contains one executable and an `integrity.json` with its exact version,
-target and final binary SHA-256. The launcher checks that identity and digest. A missing,
+Each implementation contains the Nexus executable, its matched `acp/` tree and
+`integrity.json` with the exact version, target, binary SHA-256 and ACP inventory
+SHA-256. The launcher verifies both against the installed files. A missing,
 mismatched or damaged optional package produces a reinstall error; it does not run a different
 Cargo installation. An explicit `NEXUS_NATIVE_BIN` remains available for intentional overrides.
 Do not omit optional dependencies when installing a prebuilt release.
@@ -38,7 +39,8 @@ Postinstall atomically materializes the selected verified executable at the hist
 canonical native pathname captured by the 0.2.3 updater and existing service definitions. It
 replaces the directory entry without truncating the inode an existing daemon may still use.
 It uses a hard link where possible and an exclusive copy on a different filesystem. The
-compatibility copy is generated locally; it is not included in the facade tarball. A fresh
+compatibility copy and adjacent adapters are materialized together. A failed binary
+replacement restores the previous adapters. Neither is in the facade tarball. A fresh
 `--ignore-scripts` install can execute the selected optional package directly.
 
 Native release builds use ThinLTO, one codegen unit and optimization level 3, with symbol
@@ -190,8 +192,25 @@ operator can inspect the structured receipt under the Nexus home after completio
 | macOS x64 | Release baseline | Loopback startup and health | Provider and GUI checks are separate |
 | macOS arm64 | Release baseline | Loopback startup and health | Provider and GUI checks are separate |
 
-Harness executables are external prerequisites. Nexus adapter support is maintained separately per
-harness but released and documented uniformly.
+Harness executables are external prerequisites. See [headless ACP compatibility](cli.md#headless-acp-compatibility).
+
+### Sealing a desktop runtime
+
+Stage the executable at `bin/nexus` in a new release directory. Run
+`node scripts/nexus-runtime-acp.mjs --runtime /absolute/runtime` before sealing
+the installer. This builds standalone bridges from the locked dependencies in
+`scripts/acp/` and prints one digest binding the executable to the adapter inventory.
+Include the entire `acp/` directory in the release checksums. In installer verify
+and preflight, pass the same runtime path and `--verify <digest>` to that script;
+verification is offline and refuses missing, extra or changed files.
+Rollback selects the previous release directory, verified against its own digest.
+Keep the original verifier for releases predating the adapter bundle. Never copy
+a new bridge over the previous runtime.
+
+On a disposable validator with test-account CLIs and no adapters on PATH, run
+`python3 scripts/bundled-acp-smoke.py --runtime /absolute/runtime` to check the
+deployed Claude and Codex processes and their completed replies. This is separate
+from the offline fixture and packaging checks.
 
 Linux contributors can reproduce the native Windows source gate with the disposable fixture in
 [Windows validation](windows-validation.md). The canonical public workflow runs the Windows build,

@@ -11,6 +11,7 @@ import { handle } from "@server/api/router";
 import { bindLane } from "@server/store/repos/lane-bindings";
 import { migrateGatewayStore } from "@server/store/migrations";
 import { applyCanonicalProjection } from "@server/projection/apply";
+import { addImPolicyRule } from "@server/im/policy";
 import { setTransportSecret } from "./secrets";
 import {
   bindIngressAuthority,
@@ -167,10 +168,12 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
     db.close();
   });
 
-  it("binds first private contact to the external principal DM and routes the reply to that chat", async () => {
+  it("binds an allowed first private contact to the external principal DM and routes the reply to that chat", async () => {
     const fixture = await hostFixture("dm-first-contact");
     const db = createClient({ url: `file:${fixture.dbPath}` });
     await migrateGatewayStore(db);
+    // DMs are denied by default (host.im.test.ts); one allow rule admits this sender.
+    await addImPolicyRule(db, { subject: "im:fake:private-user", resource: "im:fake/dm", action: "deliver", effect: "allow" });
     await setTransportSecret(db, "fake.token", "secret");
     const ingress = vi.fn<(event: TransportIngressEvent) => Promise<void>>(async () => undefined);
     const host = createTransportHost({
@@ -187,6 +190,7 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
       externalChatId: "private-chat-1",
       laneKind: "dm",
       laneName: event.principal.principalId,
+      accountId: "",
     });
 
     await applyCanonicalProjection(db, {
@@ -219,24 +223,31 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
     db.close();
   });
 
-  it("rolls back the subject when first-contact lane binding fails", async () => {
+  it("mints first-contact subject atomically and never binds a lane implicitly", async () => {
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
-    await db.execute(`CREATE TRIGGER refuse_first_contact_lane
-      BEFORE INSERT ON transport_lane_bindings
-      BEGIN SELECT RAISE(ABORT, 'injected lane failure'); END`);
+    await db.execute(`CREATE TRIGGER refuse_first_contact_subject
+      BEFORE INSERT ON subject_bindings
+      BEGIN SELECT RAISE(ABORT, 'injected subject failure'); END`);
 
     await expect(bindIngressAuthority(db, {
       provider: "fake",
       externalUserId: "atomic-user",
       displayName: "Atomic User",
       externalChatId: "atomic-chat",
-    })).rejects.toThrow(/injected lane failure/);
-
+    })).rejects.toThrow(/injected subject failure/);
     for (const table of ["principals", "subject_bindings", "transport_lane_bindings"]) {
       const rows = await db.execute(`SELECT COUNT(*) AS count FROM ${table}`);
       expect(Number(rows.rows[0]?.count), table).toBe(0);
     }
+    await db.execute("DROP TRIGGER refuse_first_contact_subject");
+    await bindIngressAuthority(db, {
+      provider: "fake",
+      externalUserId: "atomic-user",
+      externalChatId: "atomic-chat",
+    });
+    expect(Number((await db.execute("SELECT COUNT(*) AS count FROM subject_bindings")).rows[0]?.count)).toBe(1);
+    expect(Number((await db.execute("SELECT COUNT(*) AS count FROM transport_lane_bindings")).rows[0]?.count)).toBe(0);
     db.close();
   });
 

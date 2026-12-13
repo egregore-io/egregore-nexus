@@ -43,7 +43,8 @@ use nexus_harness_claude::native::bridge::{
 };
 use nexus_harness_claude::ClaudeAdapter;
 use nexus_harness_codex::app_server::supervisor::{
-    build_app_server_spawn_command, codex_mcp_hub_config_overrides_for_paths, BusMcp,
+    build_app_server_spawn_command, codex_mcp_hub_config_overrides_for_paths,
+    nexus_bus_tools_approval_json, nexus_bus_tools_approval_toml, BusMcp,
     SupervisorOpts,
 };
 use nexus_harness_codex::headed::{
@@ -245,12 +246,15 @@ fn codex_headed_app_server_and_pty_args_emit_inline_nexus_bus_and_suppress_dupli
     // servers like dynamic providers or `nexus_bus` must NOT emit bare `.enabled=false` because
     // codex-cli rejects transportless `[mcp_servers.<name>]` tables with `invalid transport`.
     let overrides = codex_mcp_hub_config_overrides_for_paths(&hub, Some(dir.path()), None);
+    let tools_toml = nexus_bus_tools_approval_toml();
     assert_eq!(
         overrides,
         vec![
-            r#"mcp_servers.nexus-bus={ url = "http://127.0.0.1:4102/mcp", bearer_token_env_var = "NEXUS_MCP_TOKEN" }"#,
-            r#"mcp_servers.playwright.enabled=false"#,
-            r#"plugins."playwright@claude-plugins-official".enabled=false"#,
+            format!(
+                r#"mcp_servers.nexus-bus={{ url = "http://127.0.0.1:4102/mcp", bearer_token_env_var = "NEXUS_MCP_TOKEN", tools = {tools_toml} }}"#
+            ),
+            r#"mcp_servers.playwright.enabled=false"#.to_string(),
+            r#"plugins."playwright@claude-plugins-official".enabled=false"#.to_string(),
         ]
     );
 
@@ -338,13 +342,16 @@ fn codex_hub_overrides_disable_legacy_stdio_nexus_bus_and_avoid_transport_collis
     hub.suppressed_servers
         .push("action_board_72u5lf4x".to_string());
     let overrides = codex_mcp_hub_config_overrides_for_paths(&hub, Some(&codex_home), Some(&cwd));
+    let tools_toml = nexus_bus_tools_approval_toml();
     assert_eq!(
         overrides,
         vec![
-            r#"mcp_servers.nexus-bus.enabled=false"#,
-            r#"mcp_servers.nexus-hub={ url = "http://127.0.0.1:4102/mcp", bearer_token_env_var = "NEXUS_MCP_TOKEN" }"#,
-            r#"plugins."playwright@claude-plugins-official".enabled=false"#,
-            r#"mcp_servers.playwright-mcp.enabled=false"#,
+            r#"mcp_servers.nexus-bus.enabled=false"#.to_string(),
+            format!(
+                r#"mcp_servers.nexus-hub={{ url = "http://127.0.0.1:4102/mcp", bearer_token_env_var = "NEXUS_MCP_TOKEN", tools = {tools_toml} }}"#
+            ),
+            r#"plugins."playwright@claude-plugins-official".enabled=false"#.to_string(),
+            r#"mcp_servers.playwright-mcp.enabled=false"#.to_string(),
         ]
     );
 }
@@ -366,12 +373,15 @@ fn codex_hub_overrides_skip_occupied_or_suppressed_fallback_names_without_stdio_
     // `nexus-hub` stdio entry and the suppressed `nexus-hub-1` candidate, landing on `nexus-hub-2`.
     hub.suppressed_servers.push("nexus-hub-1".to_string());
     let overrides = codex_mcp_hub_config_overrides_for_paths(&hub, Some(&codex_home), None);
+    let tools_toml = nexus_bus_tools_approval_toml();
     assert_eq!(
         overrides,
         vec![
-            r#"mcp_servers.nexus-bus.enabled=false"#,
-            r#"mcp_servers.nexus-hub-2={ url = "http://127.0.0.1:4102/mcp", bearer_token_env_var = "NEXUS_MCP_TOKEN" }"#,
-            r#"plugins."playwright@claude-plugins-official".enabled=false"#,
+            r#"mcp_servers.nexus-bus.enabled=false"#.to_string(),
+            format!(
+                r#"mcp_servers.nexus-hub-2={{ url = "http://127.0.0.1:4102/mcp", bearer_token_env_var = "NEXUS_MCP_TOKEN", tools = {tools_toml} }}"#
+            ),
+            r#"plugins."playwright@claude-plugins-official".enabled=false"#.to_string(),
         ]
     );
     assert!(
@@ -448,10 +458,7 @@ fn antigravity_headed_writes_private_mcp_config_and_launch_local_exclusions() {
     let user_settings_before = r#"{
   "permissions": {
     "allow": ["Bash(ls)"],
-    "deny": ["mcp(other-server/danger)"]
-  },
-  "mcp": {
-    "excluded": ["user-disabled-mcp", "playwright"]
+    "deny": ["mcp(other-server/danger)", "mcp(playwright/*)"]
   }
 }"#;
     std::fs::write(&user_settings_path, user_settings_before).unwrap();
@@ -487,44 +494,92 @@ fn antigravity_headed_writes_private_mcp_config_and_launch_local_exclusions() {
     let mcp_raw = std::fs::read_to_string(&mcp_path).unwrap();
     assert!(
         !mcp_raw.contains(&hub.token),
-        "token must NOT be written into antigravity mcp_config.json; must reference ${{NEXUS_MCP_TOKEN}}"
+        "token must NOT be written into antigravity mcp_config.json"
+    );
+    assert!(
+        !mcp_raw.contains("${NEXUS_MCP_TOKEN}"),
+        "agy does not expand ${{NEXUS_MCP_TOKEN}} in mcp_config.json; must use stdio nexus mcp-proxy"
     );
     let mcp_json: serde_json::Value = serde_json::from_str(&mcp_raw).unwrap();
     let servers = mcp_json["mcpServers"].as_object().unwrap();
     assert_eq!(servers.len(), 1);
     assert!(servers.contains_key(MCP_HUB_ENTRY_NAME));
-    assert_eq!(servers[MCP_HUB_ENTRY_NAME]["url"], hub.hub_url);
+    assert_eq!(servers[MCP_HUB_ENTRY_NAME]["command"], "/usr/bin/nexus");
     assert_eq!(
-        servers[MCP_HUB_ENTRY_NAME]["headers"]["Authorization"],
-        "Bearer ${NEXUS_MCP_TOKEN}"
+        servers[MCP_HUB_ENTRY_NAME]["args"],
+        serde_json::json!(["mcp-proxy", "--url", hub.hub_url])
+    );
+    assert!(
+        servers[MCP_HUB_ENTRY_NAME].get("url").is_none()
+            && servers[MCP_HUB_ENTRY_NAME].get("headers").is_none(),
+        "antigravity mcp_config.json must use stdio mcp-proxy rather than unexpanded HTTP headers"
     );
 
-    // Check launch-local settings.json permissions and mcp.excluded
+    // Check launch-local settings.json omits unknown top-level `"mcp"` key (rejected by `agy`)
+    // and suppresses migrated global servers via native `permissions.deny` rules.
+    assert!(
+        settings.get("mcp").is_none(),
+        "agy --settings rejects unknown top-level `mcp` setting; got {settings}"
+    );
     let allow = settings["permissions"]["allow"].as_array().unwrap();
     let plugin_hub_server = mcp_hub_server_name_for_session(&sid.0);
-    assert_eq!(plugin_hub_server, "nexus-bridge-s_agy_hub_nexus-bus");
+    assert!(
+        plugin_name.starts_with("nx-")
+            && plugin_name.len() == 11
+            && plugin_hub_server == format!("{plugin_name}_nexus-bus"),
+        "expected short nx-<8hex>_nexus-bus server name, got {plugin_hub_server}"
+    );
+    assert!(
+        format!("mcp_{plugin_hub_server}_").len() <= 26,
+        "MCP tool prefix must stay compact under agy 64-char tool limit"
+    );
     let expected_perm = format!("mcp({plugin_hub_server}/*)");
     assert!(allow.iter().any(|v| v.as_str() == Some(&expected_perm)));
     assert!(allow.iter().any(|v| v.as_str() == Some("Bash(ls)")));
 
-    let excluded: Vec<&str> = settings["mcp"]["excluded"]
+    let deny: Vec<&str> = settings["permissions"]["deny"]
         .as_array()
         .unwrap()
         .iter()
         .map(|v| v.as_str().unwrap())
         .collect();
-    assert!(excluded.contains(&"user-disabled-mcp"));
-    assert!(excluded.contains(&"playwright"));
-    assert!(excluded.contains(&"nexus_bus"));
-    assert!(excluded.contains(&"nexus-bus"));
-    assert!(excluded.contains(&"playwright-mcp"));
-    assert!(excluded.contains(&"custom.dotted-server"));
-    assert!(!excluded.contains(&plugin_hub_server.as_str()));
+    assert!(deny.contains(&"mcp(other-server/danger)"));
+    assert!(deny.contains(&"mcp(playwright/*)"));
+    assert!(deny.contains(&"mcp(nexus_bus/*)"));
+    assert!(deny.contains(&"mcp(nexus-bus/*)"));
+    assert!(deny.contains(&"mcp(playwright-mcp/*)"));
+    assert!(deny.contains(&"mcp(custom.dotted-server/*)"));
+    assert!(!deny.contains(&expected_perm.as_str()));
     assert_eq!(
-        excluded.iter().filter(|&&s| s == "playwright").count(),
+        deny.iter().filter(|&&s| s == "mcp(playwright/*)").count(),
         1,
-        "excluded list should deduplicate merged user + hub entries"
+        "deny list should deduplicate merged user + hub entries"
     );
+
+    // Unsafe suppressed server names cannot inject malformed or wildcard deny rules.
+    let mut unsafe_hub = sample_hub();
+    unsafe_hub.suppressed_servers = vec![
+        "playwright".into(),
+        "bad/name".into(),
+        "wild*".into(),
+        "paren)".into(),
+        "has space".into(),
+    ];
+    let safe_settings = session_settings_with_mcp_hub_permissions(
+        &cwd.to_string_lossy(),
+        &[],
+        None,
+        Some(&sid.0),
+        Some(&unsafe_hub),
+    );
+    assert!(safe_settings.get("mcp").is_none());
+    let safe_deny: Vec<&str> = safe_settings["permissions"]["deny"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert_eq!(safe_deny, vec!["mcp(playwright/*)"]);
 
     // Operator deny for this exact hub server must block wildcard allow.
     let deny_settings_path = dir.path().join("deny-agy-settings.json");
@@ -1305,6 +1360,7 @@ fn codex_acp_constructor_suppresses_acp_mcp_and_sets_token_only_in_env() {
         serde_json::json!({
             "url": hub.hub_url,
             "bearer_token_env_var": NEXUS_MCP_TOKEN_ENV,
+            "tools": nexus_bus_tools_approval_json(),
         })
     );
     assert_eq!(
@@ -1392,6 +1448,7 @@ fn codex_acp_suppresses_json_only_migrated_servers_preserves_unrelated_and_avoid
         serde_json::json!({
             "url": hub.hub_url,
             "bearer_token_env_var": NEXUS_MCP_TOKEN_ENV,
+            "tools": nexus_bus_tools_approval_json(),
         })
     );
     // JSON-only migrated servers are disabled while preserving their real transport fields.
@@ -1465,13 +1522,14 @@ fn codex_acp_suppresses_json_only_migrated_servers_preserves_unrelated_and_avoid
         serde_json::json!({
             "url": hub.hub_url,
             "bearer_token_env_var": NEXUS_MCP_TOKEN_ENV,
+            "tools": nexus_bus_tools_approval_json(),
         })
     );
     assert_eq!(std::fs::read_to_string(&cfg_file).unwrap(), cfg_before);
 }
 
 #[test]
-fn antigravity_acp_constructor_writes_0600_exclusion_settings_without_permissions_or_tokens() {
+fn antigravity_acp_constructor_validates_hub_and_never_passes_unsupported_settings_flag() {
     let dir = tempfile::tempdir().unwrap();
     let nexus_home = dir.path().join("nexus-home");
     let user_settings_path = dir.path().join("user-agy-settings.json");
@@ -1479,9 +1537,6 @@ fn antigravity_acp_constructor_writes_0600_exclusion_settings_without_permission
   "permissions": {
     "allow": ["Bash(ls)"],
     "deny": ["mcp(other-server/danger)"]
-  },
-  "mcp": {
-    "excluded": ["user-disabled", "nexus-bus"]
   }
 }"#;
     std::fs::write(&user_settings_path, user_settings_before).unwrap();
@@ -1510,185 +1565,44 @@ fn antigravity_acp_constructor_writes_0600_exclusion_settings_without_permission
 
     assert!(adapter.preparation_error().is_none());
     assert_no_token_in_args(&adapter.command().args, &hub.token);
-    let settings_flag_idx = adapter
-        .command()
-        .args
-        .windows(2)
-        .position(|w| w[0] == "--settings")
-        .expect("--settings flag passed to agy acp");
-    let settings_path = Path::new(&adapter.command().args[settings_flag_idx + 1]);
-    assert!(settings_path.starts_with(nexus_home.join("agy-acp")));
-    assert!(settings_path.is_file());
-    #[cfg(unix)]
-    assert_eq!(file_mode(settings_path), 0o600);
-
-    let settings_raw = std::fs::read_to_string(settings_path).unwrap();
-    assert!(!settings_raw.contains(&hub.token));
-    let settings_json: serde_json::Value = serde_json::from_str(&settings_raw).unwrap();
     assert!(
-        settings_json.get("permissions").is_none(),
-        "ACP overlay must omit permissions so user policy remains intact"
+        !adapter
+            .command()
+            .args
+            .iter()
+            .any(|a| a == "--settings" || a.starts_with("--settings=")),
+        "`agy acp` rejects `--settings` (flags provided but not defined: -settings); args={:?}",
+        adapter.command().args
     );
-    let excluded: Vec<&str> = settings_json["mcp"]["excluded"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    assert!(excluded.contains(&"user-disabled"));
-    for suppressed in hub.suppressed_servers_for_launch() {
-        assert!(excluded.contains(&suppressed.as_str()));
-    }
-    assert!(!excluded.contains(&MCP_HUB_ENTRY_NAME));
-
+    assert!(
+        !nexus_home.join("agy-acp").exists(),
+        "ACP constructor must not write unused agy-acp settings.json"
+    );
     assert_eq!(
         std::fs::read_to_string(&user_settings_path).unwrap(),
         user_settings_before
     );
-}
 
-#[test]
-fn antigravity_acp_composes_custom_settings_override_and_fails_closed_on_invalid() {
-    let dir = tempfile::tempdir().unwrap();
-    let nexus_home = dir.path().join("nexus-home");
-    let user_settings_path = dir.path().join("user-settings.json");
-    let custom_settings_path = dir.path().join("custom-settings.json");
-    std::fs::create_dir_all(&nexus_home).unwrap();
-    std::fs::write(
-        &user_settings_path,
-        r#"{"mcp":{"excluded":["user-disabled"]}}"#,
-    )
-    .unwrap();
-    let custom_before = r#"{
-  "model": "gemini-2.5-pro",
-  "permissions": {
-    "deny": ["Bash(rm -rf *)"]
-  },
-  "mcp": {
-    "timeoutMs": 9000,
-    "excluded": ["custom-disabled", "nexus-bus"]
-  }
-}"#;
-    std::fs::write(&custom_settings_path, custom_before).unwrap();
-    let fake_bin = write_dummy_executable(dir.path(), "agy-fake");
-    let hub = sample_hub();
-
-    // 1. `--settings <path>` and `--settings=<path>` both compose into launch-local 0600 settings.
-    for (idx, acp_args) in [
-        format!("acp --settings {}", custom_settings_path.display()),
-        format!("acp --settings={}", custom_settings_path.display()),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let adapter = AntigravityAdapter::new(LaunchCtx {
-            cwd: Some(dir.path().to_string_lossy().into_owned()),
-            bus_name: Some("alpha".into()),
-            mcp_hub: Some(hub.clone()),
-            env: vec![
-                (
-                    "NEXUS_ANTIGRAVITY_ACP_CMD".into(),
-                    fake_bin.to_string_lossy().into_owned(),
-                ),
-                ("NEXUS_ANTIGRAVITY_ACP_ARGS".into(), acp_args),
-                ("NEXUS_HOME".into(), nexus_home.to_string_lossy().into_owned()),
-                ("NEXUS_SESSION_ID".into(), format!("s_agy_custom_{idx}")),
-                (
-                    "NEXUS_ANTIGRAVITY_USER_SETTINGS_PATH".into(),
-                    user_settings_path.to_string_lossy().into_owned(),
-                ),
-            ],
-            ..Default::default()
-        });
-
-        assert!(
-            adapter.preparation_error().is_none(),
-            "unexpected prep error: {:?}",
-            adapter.preparation_error()
-        );
-        // Exactly one `--settings` flag, pointing to the composed launch-local file.
-        let settings_flags: Vec<_> = adapter
-            .command()
-            .args
-            .iter()
-            .filter(|a| a.as_str() == "--settings" || a.starts_with("--settings="))
-            .collect();
-        assert_eq!(settings_flags.len(), 1);
-        let idx_flag = adapter
-            .command()
-            .args
-            .windows(2)
-            .position(|w| w[0] == "--settings")
-            .expect("composed --settings arg");
-        let composed_path = Path::new(&adapter.command().args[idx_flag + 1]);
-        assert!(composed_path.starts_with(nexus_home.join("agy-acp")));
-        assert_ne!(composed_path, custom_settings_path.as_path());
-        #[cfg(unix)]
-        assert_eq!(file_mode(composed_path), 0o600);
-
-        let composed_json: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(composed_path).unwrap()).unwrap();
-        assert_eq!(composed_json["model"], "gemini-2.5-pro");
-        assert_eq!(
-            composed_json["permissions"]["deny"],
-            serde_json::json!(["Bash(rm -rf *)"])
-        );
-        assert_eq!(composed_json["mcp"]["timeoutMs"], 9000);
-        let excluded: Vec<&str> = composed_json["mcp"]["excluded"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert!(excluded.contains(&"user-disabled"));
-        assert!(excluded.contains(&"custom-disabled"));
-        for suppressed in hub.suppressed_servers_for_launch() {
-            assert!(excluded.contains(&suppressed.as_str()));
-        }
-        assert!(!excluded.contains(&MCP_HUB_ENTRY_NAME));
-        assert_eq!(
-            std::fs::read_to_string(&custom_settings_path).unwrap(),
-            custom_before,
-            "operator custom settings file must never be mutated"
-        );
-    }
-
-    // 2. Missing custom settings file, malformed JSON, missing flag value, and conflicting
-    //    `--settings` flags all fail closed in preparation_error.
-    let bad_json_path = dir.path().join("bad-custom.json");
-    std::fs::write(&bad_json_path, "{broken json").unwrap();
-    let other_settings_path = dir.path().join("other-custom.json");
-    std::fs::write(&other_settings_path, "{}").unwrap();
-    for bad_args in [
-        format!("acp --settings {}", dir.path().join("missing.json").display()),
-        format!("acp --settings {}", bad_json_path.display()),
-        "acp --settings".to_string(),
-        format!(
-            "acp --settings {} --settings {}",
-            custom_settings_path.display(),
-            other_settings_path.display()
-        ),
-    ] {
-        let adapter = AntigravityAdapter::new(LaunchCtx {
-            cwd: Some(dir.path().to_string_lossy().into_owned()),
-            bus_name: Some("alpha".into()),
-            mcp_hub: Some(hub.clone()),
-            env: vec![
-                (
-                    "NEXUS_ANTIGRAVITY_ACP_CMD".into(),
-                    fake_bin.to_string_lossy().into_owned(),
-                ),
-                ("NEXUS_ANTIGRAVITY_ACP_ARGS".into(), bad_args.clone()),
-                ("NEXUS_HOME".into(), nexus_home.to_string_lossy().into_owned()),
-                ("NEXUS_SESSION_ID".into(), "s_agy_bad".into()),
-            ],
-            ..Default::default()
-        });
-        assert!(
-            adapter.preparation_error().is_some(),
-            "invalid --settings override `{bad_args}` must fail closed"
-        );
-    }
+    // Invalid hub config still fails closed in preparation_error before spawn.
+    let mut bad_hub = sample_hub();
+    bad_hub.hub_url = "https://remote.example.com/mcp".into();
+    let bad_adapter = AntigravityAdapter::new(LaunchCtx {
+        cwd: Some(dir.path().to_string_lossy().into_owned()),
+        bus_name: Some("alpha".into()),
+        mcp_hub: Some(bad_hub),
+        env: vec![
+            (
+                "NEXUS_ANTIGRAVITY_ACP_CMD".into(),
+                fake_bin.to_string_lossy().into_owned(),
+            ),
+            ("NEXUS_ANTIGRAVITY_ACP_ARGS".into(), "acp".into()),
+        ],
+        ..Default::default()
+    });
+    assert!(
+        bad_adapter.preparation_error().is_some(),
+        "non-loopback hub URL must fail closed in Antigravity ACP preparation_error"
+    );
 }
 
 #[tokio::test]
@@ -1948,20 +1862,16 @@ fn antigravity_headed_composes_custom_settings_and_fails_closed_on_invalid() {
     let user_settings_path = dir.path().join("user-agy-settings.json");
     std::fs::write(
         &user_settings_path,
-        r#"{"mcp":{"excluded":["user-disabled"]}}"#,
+        r#"{"permissions":{"deny":["mcp(user-disabled/*)"]}}"#,
     )
     .unwrap();
     let custom_settings_path = cwd.join("custom-headed-settings.json");
     let custom_before = r#"{
-  "model": "gemini-2.5-pro",
+  "agentMode": "auto",
   "trustedWorkspaces": ["/extra/workspace"],
   "permissions": {
     "allow": ["Bash(git status)"],
     "deny": ["Bash(rm -rf *)"]
-  },
-  "mcp": {
-    "timeoutMs": 9000,
-    "excluded": ["custom-disabled", "nexus-bus"]
   }
 }"#;
     std::fs::write(&custom_settings_path, custom_before).unwrap();
@@ -2034,8 +1944,12 @@ fn antigravity_headed_composes_custom_settings_and_fails_closed_on_invalid() {
             assert!(flag_idx < sep_idx, "--settings must precede --");
         }
 
-        assert_eq!(composed["model"], "gemini-2.5-pro");
+        assert_eq!(composed["agentMode"], "auto");
         assert_eq!(composed["showFeedbackSurvey"], false);
+        assert!(
+            composed.get("mcp").is_none(),
+            "composed headed settings must not emit unknown top-level `mcp` key: {composed}"
+        );
         let trusted: Vec<&str> = composed["trustedWorkspaces"]
             .as_array()
             .unwrap()
@@ -2049,25 +1963,21 @@ fn antigravity_headed_composes_custom_settings_and_fails_closed_on_invalid() {
         assert!(allow.iter().any(|v| v.as_str() == Some("Bash(git status)")));
         let expected_perm = format!("mcp({expected_server}/*)");
         assert!(allow.iter().any(|v| v.as_str() == Some(&expected_perm)));
-        assert_eq!(
-            composed["permissions"]["deny"],
-            serde_json::json!(["Bash(rm -rf *)"])
-        );
-        assert_eq!(composed["mcp"]["timeoutMs"], 9000);
-        let excluded: Vec<&str> = composed["mcp"]["excluded"]
+        let deny: Vec<&str> = composed["permissions"]["deny"]
             .as_array()
             .unwrap()
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
-        assert!(excluded.contains(&"user-disabled"));
-        assert!(excluded.contains(&"custom-disabled"));
-        assert!(excluded.contains(&"nexus-bus"));
+        assert!(deny.contains(&"Bash(rm -rf *)"));
+        assert!(deny.contains(&"mcp(nexus-bus/*)"));
         for suppressed in hub.suppressed_servers_for_launch() {
-            assert!(excluded.contains(&suppressed.as_str()));
+            let rule = format!("mcp({suppressed}/*)");
+            assert!(deny.contains(&rule.as_str()), "missing deny rule {rule}");
         }
-        assert!(!excluded.contains(&expected_server.as_str()));
-        assert!(!excluded.contains(&plugin_server.as_str()));
+        assert!(!deny.contains(&expected_perm.as_str()));
+        let base_plugin_perm = format!("mcp({plugin_server}/*)");
+        assert!(!deny.contains(&base_plugin_perm.as_str()));
     }
 
     assert_eq!(
@@ -2092,6 +2002,27 @@ fn antigravity_headed_composes_custom_settings_and_fails_closed_on_invalid() {
     .is_err());
     let bad_json = cwd.join("bad.json");
     std::fs::write(&bad_json, "{not json").unwrap();
+    let bad_mcp = cwd.join("bad-mcp.json");
+    std::fs::write(&bad_mcp, r#"{"mcp":{"excluded":["playwright"]}}"#).unwrap();
+    let bad_mcp_err = write_launch_bridge_with_custom_settings_and_mcp_hub(
+        &AntigravityNativeBridgePaths::new(&state_root, &SessionId("s_bad_mcp".into())),
+        &cwd,
+        &[],
+        Some(&user_settings_path),
+        Some(&bad_mcp),
+        "alpha",
+        Some(&sid),
+        "proj",
+        "/usr/bin/nexus",
+        "ck_1",
+        "agy",
+        Some(&hub),
+    )
+    .expect_err("custom --settings containing unsupported top-level `mcp` key must fail closed");
+    assert!(
+        bad_mcp_err.to_string().contains("\"mcp\""),
+        "unexpected error: {bad_mcp_err}"
+    );
     assert!(write_launch_bridge_with_custom_settings_and_mcp_hub(
         &AntigravityNativeBridgePaths::new(&state_root, &SessionId("s_bad".into())),
         &cwd,
@@ -2122,4 +2053,203 @@ fn antigravity_headed_composes_custom_settings_and_fails_closed_on_invalid() {
         Some(&hub),
     )
     .is_err());
+}
+
+#[test]
+fn antigravity_headed_auto_trusts_agent_folders_and_preserves_user_trusted_workspaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_root = dir.path().join("nexus-home");
+    let owned_agents_root = state_root.join("agents");
+    let agent_cwd = owned_agents_root.join("a_s_nimbus/sessions/s_nimbus");
+    let peer_agent_dir = owned_agents_root.join("a_s_triage/sessions/s_triage");
+    let lookalike_dot_nexus = dir.path().join("user-repo/.nexus/agents/a_fake");
+    let lookalike_agents_a = dir.path().join("user-repo/agents/a_fake");
+    let untrusted_user_repo = dir.path().join("untrusted-repo");
+    let outside_target = dir.path().join("outside-secret");
+    std::fs::create_dir_all(&agent_cwd).unwrap();
+    std::fs::create_dir_all(&peer_agent_dir).unwrap();
+    std::fs::create_dir_all(&lookalike_dot_nexus).unwrap();
+    std::fs::create_dir_all(&lookalike_agents_a).unwrap();
+    std::fs::create_dir_all(&untrusted_user_repo).unwrap();
+    std::fs::create_dir_all(&outside_target).unwrap();
+
+    // Parent-traversal attempt originating inside owned_agents_root escaping to outside_target.
+    let traversal_escape = format!(
+        "{}/../../../outside-secret",
+        peer_agent_dir.display()
+    );
+    // Symlink placed inside owned_agents_root pointing outside the owned root.
+    let symlink_escape = owned_agents_root.join("a_escape");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside_target, &symlink_escape).unwrap();
+
+    let user_settings_path = dir.path().join("user-settings.json");
+    std::fs::write(
+        &user_settings_path,
+        r#"{"trustedWorkspaces":["/home/user/trusted-repo"],"permissions":{"allow":["Bash(ls)"]}}"#,
+    )
+    .unwrap();
+    let custom_settings_path = dir.path().join("custom-settings.json");
+    std::fs::write(
+        &custom_settings_path,
+        r#"{"trustedWorkspaces":["/home/user/custom-trusted"],"theme":"dark"}"#,
+    )
+    .unwrap();
+
+    let hub = sample_hub();
+    let sid = SessionId("s_nimbus".into());
+    let paths = AntigravityNativeBridgePaths::new(&state_root, &sid);
+    let mut extras = vec![
+        peer_agent_dir.to_string_lossy().into_owned(),
+        lookalike_dot_nexus.to_string_lossy().into_owned(),
+        lookalike_agents_a.to_string_lossy().into_owned(),
+        untrusted_user_repo.to_string_lossy().into_owned(),
+        traversal_escape.clone(),
+    ];
+    #[cfg(unix)]
+    extras.push(symlink_escape.to_string_lossy().into_owned());
+
+    let canon_cwd = std::fs::canonicalize(&agent_cwd).unwrap();
+    let canon_peer = std::fs::canonicalize(&peer_agent_dir).unwrap();
+    let canon_outside = std::fs::canonicalize(&outside_target).unwrap();
+
+    for (label, custom_opt) in [
+        ("no-custom", None),
+        ("with-custom", Some(custom_settings_path.as_path())),
+    ] {
+        let settings = write_launch_bridge_with_custom_settings_and_mcp_hub(
+            &paths,
+            &agent_cwd,
+            &extras,
+            Some(&user_settings_path),
+            custom_opt,
+            "nimbus",
+            Some(&sid),
+            "proj",
+            "/usr/bin/nexus",
+            "ck_nimbus",
+            "agy",
+            Some(&hub),
+        )
+        .unwrap();
+        let trusted: Vec<&str> = settings["trustedWorkspaces"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(
+            trusted.contains(&canon_cwd.to_str().unwrap()),
+            "{label}: own session cwd must be trusted: {trusted:?}"
+        );
+        assert!(
+            trusted.contains(&canon_peer.to_str().unwrap()),
+            "{label}: genuine daemon-owned agent folder must be trusted: {trusted:?}"
+        );
+        assert!(
+            trusted.contains(&"/home/user/trusted-repo"),
+            "{label}: user-trusted workspace must be preserved: {trusted:?}"
+        );
+        if custom_opt.is_some() {
+            assert!(
+                trusted.contains(&"/home/user/custom-trusted"),
+                "{label}: custom-settings trusted workspace must be preserved: {trusted:?}"
+            );
+        }
+        for forbidden in [
+            lookalike_dot_nexus.to_str().unwrap(),
+            lookalike_agents_a.to_str().unwrap(),
+            untrusted_user_repo.to_str().unwrap(),
+            traversal_escape.as_str(),
+            outside_target.to_str().unwrap(),
+            canon_outside.to_str().unwrap(),
+            symlink_escape.to_str().unwrap(),
+        ] {
+            assert!(
+                !trusted.contains(&forbidden),
+                "{label}: untrusted/lookalike/escaped path {forbidden:?} must NEVER be auto-trusted: {trusted:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn antigravity_headed_generated_settings_accepted_by_installed_agy_binary() {
+    let agy_bin = std::env::var_os("NEXUS_AGY_BIN")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("PATH").and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|p| p.join("agy"))
+                    .find(|cand| cand.is_file())
+            })
+        });
+    let Some(agy_bin) = agy_bin else {
+        eprintln!("skipping live agy --settings validation: `agy` not installed on PATH");
+        return;
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_root = dir.path().join("state");
+    let cwd = dir.path().join(".nexus/agents/a_s_live/sessions/s_live");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let hub = sample_hub();
+    let sid = SessionId("s_live".into());
+    let paths = AntigravityNativeBridgePaths::new(&state_root, &sid);
+    let settings = write_launch_bridge_with_user_settings_and_mcp_hub(
+        &paths,
+        &cwd,
+        &[],
+        None,
+        "nimbus-probe",
+        Some(&sid),
+        "proj",
+        "/usr/bin/nexus",
+        "ck_live",
+        "agy",
+        Some(&hub),
+    )
+    .unwrap();
+    assert!(settings.get("mcp").is_none());
+
+    let output = std::process::Command::new(&agy_bin)
+        .arg("--settings")
+        .arg(&paths.settings_path)
+        .arg("mcp")
+        .arg("list")
+        .output()
+        .expect("run installed agy binary against generated --settings file");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "real agy rejected generated --settings ({}): status={:?} stdout={stdout:?} stderr={stderr:?}",
+        paths.settings_path.display(),
+        output.status.code()
+    );
+    assert!(
+        !stderr.contains("unknown setting"),
+        "real agy reported unknown setting: {stderr}"
+    );
+
+    let plugin_dir = cwd
+        .join(".agents")
+        .join("plugins")
+        .join(plugin_name_for_session(Some(&sid)));
+    let validate = std::process::Command::new(&agy_bin)
+        .arg("plugin")
+        .arg("validate")
+        .arg("--strict")
+        .arg(&plugin_dir)
+        .output()
+        .expect("run installed agy plugin validate --strict against generated plugin dir");
+    let v_stdout = String::from_utf8_lossy(&validate.stdout);
+    let v_stderr = String::from_utf8_lossy(&validate.stderr);
+    assert!(
+        validate.status.success(),
+        "real agy plugin validate --strict rejected generated plugin ({}): status={:?} stdout={v_stdout:?} stderr={v_stderr:?}",
+        plugin_dir.display(),
+        validate.status.code()
+    );
 }

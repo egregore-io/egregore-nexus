@@ -93,6 +93,39 @@ impl HarnessContract for HermesHarness {
 static PI: GenericHarness = GenericHarness::new("pi", "");
 static OTHER: GenericHarness = GenericHarness::new("other", "");
 
+/// Honest hook/approval capability declaration for `pi`.
+///
+/// Headed `pi` runs in a raw PTY with no structured approval hook or screen-dialog protocol, so
+/// Nexus explicitly surfaces `"approval not observable"` rather than pretending approvals are
+/// captured on the permissions lane.
+pub fn pi_hook_capabilities(
+    mode: nexus_harness_core::HarnessMode,
+) -> nexus_harness_core::HarnessHookCapabilities {
+    use nexus_harness_core::{
+        AcpMapping, CapabilitySupport, HarnessHookCapabilities, HarnessMode, HookCapabilityEntry,
+        HookKind, HOOK_CONTRACT_SCHEMA_VERSION,
+    };
+    match mode {
+        HarnessMode::Headed => HarnessHookCapabilities {
+            schema_version: HOOK_CONTRACT_SCHEMA_VERSION,
+            harness: "pi".to_string(),
+            mode,
+            vendor_version: None,
+            entries: vec![HookCapabilityEntry {
+                kind: HookKind::Request,
+                event: "approval".to_string(),
+                support: CapabilitySupport::Unavailable {
+                    reason: "approval not observable: pi headed runs in a raw PTY with no structured approval hook or screen-dialog protocol".to_string(),
+                },
+                acp_mapping: AcpMapping::SessionRequestPermission,
+            }],
+        },
+        HarnessMode::HeadlessAcp | HarnessMode::AppServer => {
+            HarnessHookCapabilities::unavailable("pi", mode)
+        }
+    }
+}
+
 /// The built-in harness contracts. This list is the only enumeration of in-tree harnesses.
 fn builtin_contracts() -> [&'static dyn HarnessContract; 7] {
     [

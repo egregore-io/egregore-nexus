@@ -25,6 +25,30 @@ export function normalizePresence(value: string | undefined): PresenceValue {
   return "online";
 }
 
+/**
+ * Presence for a member row that keeps `idle` (present, not working) distinct from `online`.
+ * Used where the roster shows idle on its own (the phone agents list, the DM header); every
+ * other value follows `normalizePresence`.
+ */
+export function memberPresence(value: string | undefined): PresenceValue {
+  return value?.trim().toLowerCase() === "idle" ? "idle" : normalizePresence(value);
+}
+
+const PRESENCE_LABEL: Record<string, string> = {
+  online: "Online",
+  idle: "Idle",
+  busy: "Working",
+  offline: "Offline",
+  unreachable: "Unreachable",
+  needs_setup: "Needs setup",
+  not_responding: "Not responding",
+};
+
+/** A short human label for a member presence ("Working" for busy). */
+export function presenceLabel(presence: PresenceValue): string {
+  return PRESENCE_LABEL[String(presence)] ?? String(presence);
+}
+
 /** Mirrors the Gateway's peer node-name rule (`[a-z0-9][a-z0-9._-]{0,63}`). */
 const NODE_NAME = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 

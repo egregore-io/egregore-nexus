@@ -237,10 +237,14 @@ function inventoryRow(table, spec, columns, row) {
   for (const column of [...columns].sort()) {
     values[column] = serializeValue(table, column, row[column], spec.secrets.has(column));
   }
-  return {
-    row: rowIdentity(table, spec, row),
-    values,
-  };
+  const inventory = { row: rowIdentity(table, spec, row), values };
+  // T-1234: the Gateway later moves login cookies into hashed `credentials` rows. The snapshot
+  // keeps the same sha256 the credentials table will hold, so verify can prove the cookie
+  // survived the migration without the cookie itself ever being written to the snapshot.
+  if (table === "human_session" && typeof row.cookie_token === "string" && row.cookie_token !== "") {
+    inventory.credentialSha256 = createHash("sha256").update(row.cookie_token).digest("hex");
+  }
+  return inventory;
 }
 
 function parseSnapshot(bytes) {
@@ -324,15 +328,45 @@ async function verifyStoreRows(db, inventories, specs) {
     }
 
     for (const expected of inventory.rows) {
-      const current = currentByRow.get(expected.row);
+      let current = currentByRow.get(expected.row);
+      // A login cookie migrated into `credentials` no longer keys its human_session row by the
+      // cookie, and the session's client key is no longer stored there.
+      const migratedColumns = new Set();
+      if (!current && table === "human_session" && typeof expected.credentialSha256 === "string") {
+        current = await migratedHumanSession(db, expected.credentialSha256, expectedColumns, spec);
+        migratedColumns.add("cookie_token");
+        migratedColumns.add("client_key");
+      }
       if (!current) drift(table, expected.row, "row");
       for (const column of expectedColumns) {
+        if (migratedColumns.has(column)) continue;
         if (canonicalJson(current[column]) !== canonicalJson(expected.values[column])) {
           drift(table, expected.row, column);
         }
       }
     }
   }
+}
+
+async function migratedHumanSession(db, credentialSha256, expectedColumns, spec) {
+  let result;
+  try {
+    result = await db.execute({
+      sql: `SELECT s.* FROM source.credentials c
+              JOIN source.human_session s ON s.cookie_token = c.credential_id
+             WHERE c.secret_hash = ? AND c.kind = 'human' AND c.revoked_at IS NULL`,
+      args: [credentialSha256],
+    });
+  } catch {
+    return undefined;
+  }
+  const row = result.rows[0];
+  if (!row) return undefined;
+  const projected = {};
+  for (const column of expectedColumns) {
+    projected[column] = serializeValue("human_session", column, row[column], spec.secrets.has(column));
+  }
+  return projected;
 }
 
 async function verifyHumanIdentityShape(db) {
@@ -366,10 +400,15 @@ async function verifyHumanIdentityShape(db) {
   }
 
   const sessions = (await db.execute(
+    // T-1234: login cookies and session client keys are no longer stored in human_session
+    // (the cookie lives hashed in `credentials`, the key on human_user), so a scrubbed row has
+    // an empty client_key and is matched to its account by the immutable human_user_id.
     `SELECT s.cookie_token, s.human_user_id, s.principal_id,
             u.human_user_id AS expected_human_user_id
        FROM source.human_session s
-       LEFT JOIN source.human_user u ON u.client_key = s.client_key`,
+       LEFT JOIN source.human_user u
+         ON u.client_key = s.client_key
+         OR (s.client_key = '' AND u.human_user_id = s.human_user_id)`,
   )).rows;
   for (const session of sessions) {
     const row = `cookie_token:${fingerprint("human_session", "cookie_token", session.cookie_token)}`;

@@ -827,10 +827,12 @@ fn offline_gateway_storage_reads_db_and_wal_metadata_and_json_report_is_additive
         log_path: temp.path().join("gateway.log"),
         storage: None,
         retention: None,
+        projection: None,
     };
     let json_without = serde_json::to_value(&without_storage).unwrap();
     assert!(json_without.get("storage").is_none());
     assert!(json_without.get("retention").is_none());
+    assert!(json_without.get("projection").is_none());
 
     let with_storage = GatewayStatusReport {
         storage,
@@ -944,3 +946,41 @@ fn make_executable(path: &std::path::Path) {
 
 #[cfg(windows)]
 fn make_executable(_path: &std::path::Path) {}
+
+#[test]
+fn gateway_status_reports_a_stalled_projection_plainly() {
+    let body = r#"{"status":"ok","store":"gateway","projection":{"status":"degraded","lastError":"projection_stalled","since":1796928536532,"throughSeq":2939,"daemonEpoch":"boot_1","consecutiveFailures":1}}"#;
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0_u8; 256];
+        let _ = stream.read(&mut request);
+        stream.write_all(response.as_bytes()).unwrap();
+    });
+
+    let projection = probe_gateway_health_projection(&format!("http://{address}"))
+        .expect("health body carries projection status");
+    server.join().unwrap();
+
+    assert!(projection.is_stalled());
+    assert_eq!(projection.through_seq, Some(2939));
+    let line = format_projection_line(&projection);
+    assert!(
+        line.starts_with("projection: STALLED at seq 2939"),
+        "{line}"
+    );
+
+    let healthy = GatewayProjectionHealth {
+        status: "ok".into(),
+        last_error: None,
+        since: None,
+        through_seq: Some(7),
+        daemon_epoch: Some("boot_1".into()),
+    };
+    assert_eq!(format_projection_line(&healthy), "projection: ok at seq 7");
+}

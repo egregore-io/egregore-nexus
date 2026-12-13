@@ -74,6 +74,7 @@ pub(super) fn stop_after(
                                 access: None,
                                 principal_id: None,
                                 tier: Tier::Admin,
+                                device_authority: None,
                             }),
                             call: DaemonIpcCall::Query {
                                 method: "local.daemon.shutdown".into(),

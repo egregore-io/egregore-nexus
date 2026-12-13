@@ -111,4 +111,30 @@ describe("Gateway hook bridge", () => {
       }),
     ).rejects.toThrow(/unsupported hook event after_receipt/);
   });
+
+  it("advertises activeEvents when provided so the daemon can skip zero-hook round-trips", () => {
+    let capabilities: GatewayHookCapabilities | undefined;
+    const connection: GatewayHookConnection = {
+      registerHooks(nextCapabilities) {
+        capabilities = nextCapabilities;
+        return () => {};
+      },
+    };
+    const engine = new HookEngine({
+      snapshot: () => ({ generation: "generation", createdAt: 1, hooks: [] }),
+      runner: { run: async () => ({}) },
+    });
+    registerGatewayHookBridge({
+      connection,
+      engine,
+      generation: () => "generation",
+      activeEvents: () => [],
+    });
+    expect(capabilities).toEqual({
+      protocolVersion: 1,
+      generation: "generation",
+      events: ["before_send", "before_auto_reply"],
+      activeEvents: [],
+    });
+  });
 });

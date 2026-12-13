@@ -4,6 +4,8 @@
 // endpoint. A direct Client can be injected only by focused unit tests exercising
 // the legacy row/receipt algorithms without opening the canonical store.
 import { randomUUID } from "node:crypto";
+import { storedClientKey } from "@server/identity/clientKeyHandle";
+import { isDeepStrictEqual } from "node:util";
 
 import type { Client } from "@libsql/client";
 
@@ -16,14 +18,21 @@ import {
   type DaemonIpcCaller,
   type DaemonIpcCallOptions,
   type DaemonIpcCommandOptions,
+  type DeviceCallerAuthority,
 } from "@server/daemon/ipc";
 import type {
   CommandIntentSender,
   GatewayCallerIdentity,
 } from "@server/api/http";
 import { Kind, Locality, Tier } from "@shared/types";
+import { hasOperatorAuthority } from "../permissions/authorize";
 import { dottedEntityKind } from "@server/identity/entityKind";
 import { beginIngress, settleIngress, type GatewayIngressRow } from "@server/store/repos/ingress";
+import {
+  gatewayPushEvents,
+  type AgentLifecycleAction,
+  type AgentLifecyclePhase,
+} from "@server/agui/pushEventsBus.mjs";
 
 export const COMMAND_KINDS = {
   messagePostSend: "message.post.send",
@@ -52,6 +61,12 @@ export const COMMAND_KINDS = {
   harnessInterrupt: "harness.interrupt",
   harnessCompact: "harness.compact",
   harnessWarm: "harness.warm",
+  harnessSwitchMode: "harness.switch_mode",
+  harnessRevive: "harness.revive",
+  harnessRecover: "harness.recover",
+  harnessRemove: "harness.remove",
+  harnessRestart: "harness.restart",
+  harnessStop: "harness.stop",
   adminSpawn: "admin.spawn",
   adminRemove: "admin.remove",
   adminEvict: "admin.evict",
@@ -73,6 +88,12 @@ export const COMMAND_KINDS = {
   sourceRotate: "source.rotate",
   sourceRemove: "source.remove",
   sourcePush: "source.push",
+  mcpHubGrant: "mcp_hub.grant",
+  mcpHubRevoke: "mcp_hub.revoke",
+  mcpHubReset: "mcp_hub.reset",
+  mcpHubList: "mcp_hub.list",
+  mcpHubEffective: "mcp_hub.effective",
+  mcpHubAudit: "mcp_hub.audit",
 } as const;
 
 type DbProvider = Client | (() => Client | Promise<Client>);
@@ -143,6 +164,7 @@ interface CommandCallerRow {
   access?: string;
   principalId?: string;
   tier: string;
+  deviceAuthority?: DeviceCallerAuthority;
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -163,7 +185,26 @@ export function createCommandIngressSubmitter(
   return {
     submit: (kind, req, caller, submitOpts) =>
       submitCommandIntent(kind, req, caller, opts, submitOpts?.idempotencyKey),
+    enqueue: (kind, req, caller, enqueueOpts) =>
+      enqueueCommandIntent(kind, req, caller, opts, enqueueOpts?.idempotencyKey),
   };
+}
+
+/** Operator runtime lifecycle kinds (POST /agents/:id/lifecycle); one shared idempotency domain. */
+export const LIFECYCLE_COMMAND_KINDS: ReadonlySet<string> = new Set([
+  COMMAND_KINDS.harnessStop, COMMAND_KINDS.harnessRestart, COMMAND_KINDS.harnessRevive,
+  COMMAND_KINDS.harnessRecover,
+]);
+
+/** Operator lifecycle (session stop, restart, resume, recover) needs operator authority: an explicit
+ *  human admin or (T-1296) a privileged agent; an absent kind is never authority. */
+export function assertLifecycleOperator(
+  caller: GatewayCallerIdentity | undefined,
+): asserts caller is GatewayCallerIdentity {
+  if (!caller) throw new GatewayError(401, "agent lifecycle requires an authenticated operator");
+  if (!hasOperatorAuthority(caller)) {
+    throw new GatewayError(403, "agent lifecycle requires a human admin operator or a privileged agent");
+  }
 }
 
 /**
@@ -179,42 +220,61 @@ export async function submitCommandIntent<T = unknown>(
   opts: CommandIngressOptions = {},
   idempotencyKey?: string,
 ): Promise<T> {
+  const lifecycleAction = lifecycleActionForCommand(kind, req);
   const currentCaller = await ensureHumanCallerForDaemonBoot(kind, caller, opts);
   const commandCaller = callerRow(currentCaller);
   if (!opts.db) {
     const invoke = opts.daemonCommand ?? callDaemonCommand;
     const commandId = opts.genCommandId?.() ?? `cmd_${randomUUID()}`;
+    emitLifecycleStart(lifecycleAction, commandId, req);
     if (opts.ingressDb && idempotencyKey) {
-      return submitThroughGatewayIngress<T>({
-        db: await resolveDb(opts.ingressDb),
-        kind,
-        req,
-        caller: commandCaller,
-        idempotencyKey,
-        commandId,
-        now: opts.now ?? Date.now,
-        invoke: (stableCommandId) => invoke(kind, req, daemonCaller(commandCaller), {
-          commandId: stableCommandId,
+      try {
+        const result = await submitThroughGatewayIngress<T>({
+          db: await resolveDb(opts.ingressDb),
+          kind,
+          req,
+          caller: commandCaller,
           idempotencyKey,
-          ...(opts.nexusHome ? { nexusHome: opts.nexusHome } : {}),
-          timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-        }) as Promise<T>,
-      });
+          commandId,
+          now: opts.now ?? Date.now,
+          invoke: (stableCommandId) => invoke(kind, req, daemonCaller(commandCaller), {
+            commandId: stableCommandId,
+            idempotencyKey,
+            ...(opts.nexusHome ? { nexusHome: opts.nexusHome } : {}),
+            timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+          }) as Promise<T>,
+        });
+        emitLifecycleOutcome(lifecycleAction, commandId, req, result);
+        return result;
+      } catch (error) {
+        emitLifecycleFailure(lifecycleAction, commandId, req, error);
+        throw error;
+      }
     }
     try {
-      return await invoke(kind, req, daemonCaller(commandCaller), {
+      const result = await invoke(kind, req, daemonCaller(commandCaller), {
         commandId,
         ...(idempotencyKey ? { idempotencyKey } : {}),
         ...(opts.nexusHome ? { nexusHome: opts.nexusHome } : {}),
         timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       }) as T;
+      emitLifecycleOutcome(lifecycleAction, commandId, req, result);
+      return result;
     } catch (error) {
+      emitLifecycleFailure(lifecycleAction, commandId, req, error);
       throw gatewayIpcError(error);
     }
   }
   const db = await resolveDb(opts.db);
   const receipt = await enqueueCommandIntent(kind, req, caller, { ...opts, db }, idempotencyKey);
-  return pollForResult<T>(db, receipt.commandId, receipt.createdAt, opts);
+  try {
+    const result = await pollForResult<T>(db, receipt.commandId, receipt.createdAt, opts);
+    emitLifecycleOutcome(lifecycleAction, receipt.commandId, req, result);
+    return result;
+  } catch (error) {
+    emitLifecycleFailure(lifecycleAction, receipt.commandId, req, error);
+    throw error;
+  }
 }
 
 /**
@@ -229,6 +289,7 @@ export async function enqueueCommandIntent(
   opts: CommandIngressOptions = {},
   idempotencyKey?: string,
 ): Promise<CommandEnqueueReceipt> {
+  const lifecycleAction = lifecycleActionForCommand(kind, req);
   const now = opts.now ?? Date.now;
   const createdAt = now();
   const commandId = opts.genCommandId?.() ?? `cmd_${randomUUID()}`;
@@ -237,35 +298,45 @@ export async function enqueueCommandIntent(
   if (!opts.db) {
     const invoke = opts.daemonEnqueue ?? callDaemonEnqueue;
     if (opts.ingressDb && idempotencyKey) {
-      return submitThroughGatewayIngress<CommandEnqueueReceipt>({
-        db: await resolveDb(opts.ingressDb),
-        kind,
-        req,
-        caller: commandCaller,
-        idempotencyKey,
-        commandId,
-        now,
-        invoke: (stableCommandId) => invoke(kind, req, daemonCaller(commandCaller), {
-          commandId: stableCommandId,
+      try {
+        const receipt = await submitThroughGatewayIngress<CommandEnqueueReceipt>({
+          db: await resolveDb(opts.ingressDb),
+          kind,
+          req,
+          caller: commandCaller,
           idempotencyKey,
-          ...(opts.nexusHome ? { nexusHome: opts.nexusHome } : {}),
-          timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-        }) as Promise<CommandEnqueueReceipt>,
-      });
+          commandId,
+          now,
+          invoke: (stableCommandId) => invoke(kind, req, daemonCaller(commandCaller), {
+            commandId: stableCommandId,
+            idempotencyKey,
+            ...(opts.nexusHome ? { nexusHome: opts.nexusHome } : {}),
+            timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+          }) as Promise<CommandEnqueueReceipt>,
+        });
+        emitLifecycleQueued(lifecycleAction, receipt.commandId, req, receipt.sessionId);
+        return receipt;
+      } catch (error) {
+        emitLifecycleFailure(lifecycleAction, commandId, req, error);
+        throw error;
+      }
     }
     try {
-      return await invoke(kind, req, daemonCaller(commandCaller), {
+      const receipt = await invoke(kind, req, daemonCaller(commandCaller), {
         commandId,
         ...(idempotencyKey ? { idempotencyKey } : {}),
         ...(opts.nexusHome ? { nexusHome: opts.nexusHome } : {}),
         timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
       }) as CommandEnqueueReceipt;
+      emitLifecycleQueued(lifecycleAction, receipt.commandId, req, receipt.sessionId);
+      return receipt;
     } catch (error) {
+      emitLifecycleFailure(lifecycleAction, commandId, req, error);
       throw gatewayIpcError(error);
     }
   }
   const db = await resolveDb(opts.db);
-  return insertCommandIntent(db, {
+  const receipt = await insertCommandIntent(db, {
     commandId,
     kind,
     req,
@@ -273,6 +344,8 @@ export async function enqueueCommandIntent(
     createdAt,
     idempotencyKey: cleanEnv(idempotencyKey),
   });
+  emitLifecycleQueued(lifecycleAction, receipt.commandId, req, receipt.sessionId);
+  return receipt;
 }
 
 async function ensureHumanCallerForDaemonBoot(
@@ -282,6 +355,12 @@ async function ensureHumanCallerForDaemonBoot(
   signal?: AbortSignal,
 ): Promise<GatewayCallerIdentity | undefined> {
   signal?.throwIfAborted();
+  if (caller?.devicePrincipal) {
+    if (caller.clientKey || caller.agentId || caller.tier === Tier.Admin) {
+      throw new GatewayError(403, "device principal cannot carry clientKey, agentId, or admin tier");
+    }
+    return caller;
+  }
   if (
     opts.db ||
     commandKind === COMMAND_KINDS.identityRegister ||
@@ -425,6 +504,12 @@ async function submitThroughGatewayIngress<T>(input: GatewayIngressSubmission<T>
     now: input.now(),
   });
   if (!begun.created) {
+    if (LIFECYCLE_COMMAND_KINDS.has(input.kind)) {
+      const previous = begun.row.request as { kind?: unknown; params?: unknown } | null;
+      if (previous?.kind !== input.kind || !isDeepStrictEqual(previous.params, input.req)) {
+        throw new GatewayError(409, "Idempotency-Key is already bound to a different lifecycle request");
+      }
+    }
     if (begun.row.status === "accepted") return begun.row.result as T;
     if (begun.row.status === "rejected") throwIngressError(begun.row);
   }
@@ -455,7 +540,9 @@ async function submitThroughGatewayIngress<T>(input: GatewayIngressSubmission<T>
 function ingressScope(input: GatewayIngressSubmission<unknown>): string {
   const principal = input.caller.principalId ?? input.caller.clientKey ?? input.caller.sessionId ??
     input.caller.agentId ?? input.caller.name;
-  return `${input.kind}:${principal}:${input.idempotencyKey}`;
+  // Lifecycle actions share one key domain so a reused key cannot accept a different action.
+  const domain = LIFECYCLE_COMMAND_KINDS.has(input.kind) ? "harness.lifecycle" : input.kind;
+  return `${domain}:${principal}:${input.idempotencyKey}`;
 }
 
 function gatewayCallerEvidence(caller: CommandCallerRow): Record<string, unknown> {
@@ -529,7 +616,7 @@ async function insertCommandIntent(
         insert.commandCaller.sessionId ?? null,
         insert.commandCaller.agentId ?? null,
         insert.commandCaller.runtimeId ?? insert.commandCaller.sessionId ?? null,
-        insert.commandCaller.clientKey ?? null,
+        insert.commandCaller.clientKey ? storedClientKey(insert.commandCaller.clientKey) : null,
         insert.commandCaller.principalId ?? null,
         dottedEntityKind(insert.commandCaller.locality, insert.commandCaller.kind),
         insert.commandCaller.tier,
@@ -575,7 +662,7 @@ async function findIdempotentCommand(
     args: [
       insert.commandCaller.project,
       ...kinds,
-      insert.commandCaller.clientKey ?? null,
+      insert.commandCaller.clientKey ? storedClientKey(insert.commandCaller.clientKey) : null,
       insert.commandCaller.sessionId ?? null,
       insert.commandCaller.name,
       insert.idempotencyKey,
@@ -615,6 +702,27 @@ function callerRow(caller: GatewayCallerIdentity | undefined): CommandCallerRow 
   if (!caller) {
     throw new GatewayError(401, "command intent requires an explicit Principal");
   }
+  if (caller.devicePrincipal) {
+    const dp = caller.devicePrincipal;
+    return {
+      project: caller.project,
+      name: caller.name.trim() || dp.deviceId,
+      sessionId: dp.sessionId,
+      runtimeId: dp.sessionId,
+      kind: Kind.Human,
+      locality: Locality.External,
+      access: "device",
+      principalId: `device:${dp.deviceId}`,
+      tier: Tier.Agent,
+      deviceAuthority: {
+        deviceId: dp.deviceId,
+        sessionId: dp.sessionId,
+        keyEpoch: dp.keyEpoch,
+        policyRevision: dp.policyRevision,
+        grantRevision: dp.grantRevision,
+      },
+    };
+  }
   return {
     project: caller.project,
     name: caller.name,
@@ -624,7 +732,10 @@ function callerRow(caller: GatewayCallerIdentity | undefined): CommandCallerRow 
     clientKey: caller.clientKey,
     kind: caller.kind ?? Kind.Human,
     locality: caller.locality ?? Locality.Local,
-    access: caller.access,
+    access:
+      caller.access === "peer" && caller.peerLinkMode === "owner"
+        ? "peer:owner"
+        : caller.access,
     principalId: caller.principalId,
     tier: caller.tier ?? Tier.Admin,
   };
@@ -643,6 +754,7 @@ function daemonCaller(caller: CommandCallerRow): DaemonIpcCaller {
     ...(caller.access ? { access: caller.access } : {}),
     ...(caller.principalId ? { principalId: caller.principalId } : {}),
     tier: caller.tier as DaemonIpcCaller["tier"],
+    ...(caller.deviceAuthority ? { deviceAuthority: caller.deviceAuthority } : {}),
   };
 }
 
@@ -863,4 +975,165 @@ function delay(ms: number): Promise<void> {
 function cleanEnv(value: string | undefined): string | undefined {
   const trimmed = value?.trim();
   return trimmed ? trimmed : undefined;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function lifecycleActionForCommand(kind: string, req: unknown): AgentLifecycleAction | undefined {
+  const record = asRecord(req);
+  switch (kind) {
+    case COMMAND_KINDS.adminSpawn:
+    case "admin.start":
+    case "agent.start":
+      return "start";
+    case COMMAND_KINDS.adminRemove:
+      return record?.kill === true ? "kill" : "stop";
+    case "admin.stop":
+    case "agent.stop":
+    case COMMAND_KINDS.harnessStop:
+      return "stop";
+    case "admin.restart":
+    case "agent.restart":
+    case COMMAND_KINDS.harnessRestart:
+      return "restart";
+    case "admin.kill":
+    case "agent.kill":
+      return "kill";
+    case COMMAND_KINDS.adminEvict:
+      return "evict";
+    case COMMAND_KINDS.adminDelete:
+      return "delete";
+    default:
+      return undefined;
+  }
+}
+
+function lifecycleTargets(req: unknown, result?: unknown, receiptSessionId?: string) {
+  const reqRec = asRecord(req);
+  const resRec = asRecord(result);
+  const name = nonEmptyString(resRec?.name) ?? nonEmptyString(reqRec?.name);
+  const sessionId =
+    nonEmptyString(resRec?.sessionId) ??
+    nonEmptyString(receiptSessionId) ??
+    nonEmptyString(reqRec?.expectedSessionId) ??
+    nonEmptyString(reqRec?.sessionId) ??
+    null;
+  const agentId =
+    nonEmptyString(resRec?.agentId) ??
+    nonEmptyString(reqRec?.agentId) ??
+    gatewayPushEvents.resolveAgentId({ sessionId: sessionId ?? undefined, name });
+  return { agentId, sessionId, name };
+}
+
+function emitLifecycleQueued(
+  action: AgentLifecycleAction | undefined,
+  commandId: string,
+  req: unknown,
+  receiptSessionId?: string,
+): void {
+  if (!action) return;
+  const { agentId, sessionId, name } = lifecycleTargets(req, undefined, receiptSessionId);
+  gatewayPushEvents.rememberLifecycleCommand({ commandId, agentId, sessionId, name, action });
+  if (!agentId) return;
+  gatewayPushEvents.emitAgentLifecycle({
+    commandId,
+    agentId,
+    sessionId,
+    action,
+    phase: "queued",
+  });
+}
+
+function emitLifecycleStart(
+  action: AgentLifecycleAction | undefined,
+  commandId: string,
+  req: unknown,
+): void {
+  if (!action) return;
+  const { agentId, sessionId, name } = lifecycleTargets(req);
+  gatewayPushEvents.rememberLifecycleCommand({ commandId, agentId, sessionId, name, action });
+  if (!agentId) return;
+  gatewayPushEvents.emitAgentLifecycle({
+    commandId,
+    agentId,
+    sessionId,
+    action,
+    phase: action === "start" || action === "restart" ? "starting" : "stopping",
+  });
+}
+
+function emitLifecycleOutcome(
+  action: AgentLifecycleAction | undefined,
+  commandId: string,
+  req: unknown,
+  result: unknown,
+): void {
+  if (!action) return;
+  const { agentId, sessionId, name } = lifecycleTargets(req, result);
+  if (!agentId) return;
+  gatewayPushEvents.rememberLifecycleCommand({ commandId, agentId, sessionId, name, action });
+  const resRec = asRecord(result);
+  const status = nonEmptyString(resRec?.status);
+  if (status === "not_found") {
+    gatewayPushEvents.emitAgentLifecycle({
+      commandId,
+      agentId,
+      sessionId,
+      action,
+      phase: "failed",
+      error: "agent not found",
+    });
+    return;
+  }
+  const runtimeId = nonEmptyString(resRec?.runtimeId);
+  const startedAt = typeof resRec?.startedAt === "number" && Number.isFinite(resRec.startedAt) && resRec.startedAt > 0
+    ? resRec.startedAt
+    : undefined;
+  const incarnation = runtimeId && startedAt !== undefined ? { id: runtimeId, startedAt } : null;
+  let phase: AgentLifecyclePhase;
+  if (action === "start" || action === "restart") {
+    phase = status === "ready" ? "ready" : "spawning";
+  } else if (action === "evict" || action === "delete") {
+    phase = "completed";
+  } else {
+    phase = "stopped";
+  }
+  gatewayPushEvents.emitAgentLifecycle({
+    commandId,
+    agentId,
+    sessionId,
+    action,
+    phase,
+    detail: status ?? action,
+    incarnation,
+    incarnationRevision: null,
+  });
+}
+
+function emitLifecycleFailure(
+  action: AgentLifecycleAction | undefined,
+  commandId: string,
+  req: unknown,
+  error: unknown,
+): void {
+  if (!action) return;
+  const { agentId, sessionId } = lifecycleTargets(req);
+  if (!agentId) return;
+  const message = error instanceof Error ? error.message : String(error);
+  gatewayPushEvents.emitAgentLifecycle({
+    commandId,
+    agentId,
+    sessionId,
+    action,
+    phase: "failed",
+    error: message,
+  });
 }

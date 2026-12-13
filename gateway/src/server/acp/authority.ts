@@ -2,14 +2,16 @@ import type { Client } from "@libsql/client";
 import type { GatewayCallerIdentity } from "../api/http";
 import { resolveGatewayCaller, type GatewayIdentityDeps } from "../auth/requestIdentity";
 import { principalHasScope } from "../auth/principal";
+import { isOperatorControlCaller } from "../permissions/authorize";
+import { agentAccessCaller, agentAccessTarget, decideAgentAccess, matchingGrants } from "../permissions/agentAccess";
 import { browserMutationCsrfFailure, bindWebSocketCsrf } from "../auth/browserMutationAuth.mjs";
 import { isLocalOperatorWebAuthMode, webAuthModeFromEnv } from "../auth/webAuthMode";
 import { canonicalAgentAccessGrantsByAgentId, canonicalAgentSessionTarget } from "../read/canonical";
 import type { AgentOwnerRow, AgentAccessGrantRow } from "../read/queries";
-import { Kind, Tier } from "@shared/types";
+import { Tier } from "@shared/types";
 
 export interface AcpChannelBinding { agentId: string; runtimeId: string; sessionId: string }
-export type AcpAuthorityOperation = "connect" | "read" | "prompt" | "configure" | "create" | "respond" | "resources" | "admin" | "bootstrap" | "bootstrap-create";
+export type AcpAuthorityOperation = "connect" | "read" | "prompt" | "operator-control" | "configure" | "create" | "respond" | "resources" | "admin" | "bootstrap" | "bootstrap-create";
 export interface AcpAuthorityDeps extends GatewayIdentityDeps { canonicalDb?(): Promise<Client> | Client }
 export interface AcpChannelAuthority { caller: GatewayCallerIdentity; binding: AcpChannelBinding }
 
@@ -24,6 +26,8 @@ const scopes: Record<AcpAuthorityOperation, readonly string[]> = {
   connect: ["agent:read", "message:send", "agent:configure"],
   read: ["agent:read"],
   prompt: ["agent:read", "message:send"],
+  // T-1234: send-now presses a harness key; on top of prompt scopes, only a human operator.
+  "operator-control": ["agent:read", "message:send"],
   configure: ["agent:read", "agent:configure"],
   // Even same-process creation may execute existing workspace bootstrap/hooks.
   // This surface scope does not grant Core's independent captured workspace policy.
@@ -36,10 +40,7 @@ const scopes: Record<AcpAuthorityOperation, readonly string[]> = {
 };
 
 export function boundAcpGrants(grants: AgentAccessGrantRow[], caller: GatewayCallerIdentity, control: boolean) {
-  return grants.filter(grant =>
-    grant.principalProject === caller.project && (grant.role === "co_owner" || (!control && grant.role === "viewer")) &&
-    (!grant.principalAgentId || grant.principalAgentId === caller.agentId) &&
-    (!grant.principalSessionId || grant.principalSessionId === caller.sessionId));
+  return matchingGrants(grants, agentAccessCaller(caller), control ? "control" : "read");
 }
 
 /** Private in-process authorization. Never serialize the returned caller to a client. */
@@ -60,6 +61,14 @@ export function makeAcpAuthorizer(deps: AcpAuthorityDeps) {
       const post = new Request(request.url, { method: "POST", headers: request.headers });
       if (browserMutationCsrfFailure(post, { enforce: !isLocalOperatorWebAuthMode(mode) })) throw new AcpAuthorityError(403);
     }
+    if (
+      caller.devicePrincipal &&
+      operation === "respond" &&
+      !caller.devicePrincipal.scopes.has("operate")
+    ) {
+      throw new AcpAuthorityError(403);
+    }
+    if (operation === "operator-control" && !isOperatorControlCaller(caller)) throw new AcpAuthorityError(403);
     if (!scopes[operation].every(scope => principalHasScope(caller, scope))) throw new AcpAuthorityError(403);
     if ((operation === "bootstrap" || operation === "bootstrap-create") && caller.tier !== Tier.Admin) throw new AcpAuthorityError(403);
     if (!deps.canonicalDb) throw new AcpAuthorityError(503);
@@ -102,14 +111,11 @@ export function makeAcpAuthorizer(deps: AcpAuthorityDeps) {
 
 /** Unlike legacy observation, absent ownership never means open ACP control. */
 export function canAccessAcpTarget(owner: AgentOwnerRow, caller: GatewayCallerIdentity, grants: AgentAccessGrantRow[], ownerProject: unknown): boolean {
-  const protectedTarget = owner.tier === Tier.Admin || owner.sessionKind === Kind.Human || owner.sessionTier === Tier.Admin;
-  if (caller.tier === Tier.Admin && (caller.kind === Kind.Human || !protectedTarget)) return true;
-  if (owner.ownerAgentId ? owner.ownerAgentId === caller.agentId
-    : owner.ownerSessionId ? owner.ownerSessionId === caller.sessionId
-      : owner.ownerName !== undefined && owner.ownerName === caller.name && ownerProject === caller.project) return true;
-  return grants.some(grant => grant.principalAgentId ? grant.principalAgentId === caller.agentId
-    : grant.principalSessionId ? grant.principalSessionId === caller.sessionId
-      : grant.principalName === caller.name);
+  // T-1234 2(b): the one shared agent-access rule. `grants` arrive bound for the operation
+  // (boundAcpGrants), so "read" here never widens a control decision.
+  // Self is withheld: callers decide self per operation (a respond never lets an agent approve itself).
+  const target = { ...agentAccessTarget(owner), agentId: null, sessionId: null, ownerProject: typeof ownerProject === "string" ? ownerProject : owner.ownerProject ?? null };
+  return decideAgentAccess(agentAccessCaller(caller), target, grants, "read").allow;
 }
 
 /** A long-lived connection must not change identity when credential precedence changes. */

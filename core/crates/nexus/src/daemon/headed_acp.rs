@@ -3,8 +3,8 @@
 //! The bridge adds no hooks, receipts or completion evidence of its own:
 //! - a prompt is accepted only when the binding's own receipt observer fires (the harness's
 //!   native submit record);
-//! - a prompt result is returned only on the first native turn-end record (`agent.update`
-//!   `turn_end`, projected from the harness's own records) after that receipt;
+//! - a prompt result requires the harness's own correlated terminal receipt, or, for the
+//!   existing projection backends, the first native projected turn-end after acceptance;
 //! - live updates are the daemon's existing `agent.update` projection of the same records.
 //!
 //! Unknown outcomes are JSON-RPC errors. Nothing is retried, replayed or inferred from screen
@@ -21,7 +21,7 @@ use nexus_contracts::{
     AcpPortError, AcpPortResult, AcpRequestResponder, AcpSessionBackend, AcpSessionTarget,
     AgentUpdateKind, OperatorPromptAdmission,
 };
-use nexus_pty::TurnAcceptanceObserver;
+use nexus_pty::{NativeTurnResult, TurnAcceptanceObserver};
 use serde_json::{json, value::RawValue, Value};
 use tokio::sync::{broadcast, Notify};
 use tokio_util::sync::CancellationToken;
@@ -76,6 +76,12 @@ pub trait HeadedTurnPort: Send + Sync {
     ) -> Result<OperatorPromptAdmission, String>;
     async fn interrupt(&self) -> Result<(), String>;
     async fn send_queued_now(&self) -> Result<bool, String>;
+    fn uses_native_result(&self) -> bool {
+        false
+    }
+    fn supports_prompt_controls(&self) -> bool {
+        true
+    }
     fn supports_background_active_task(&self) -> bool {
         false
     }
@@ -269,13 +275,17 @@ pub fn attach_with_requests(
         .as_ref()
         .map(|broker| broker.subscribe(&target.session_id.0));
     let HeadedUpdateSource { feed, watermark } = updates;
+    let initial_projection_watermark = watermark();
     let scope = Arc::new(Scope {
         port,
         requests,
         watermark,
         session_id: target.session_id.0.clone(),
         runtime_id: target.runtime_id.0.clone(),
-        state: Mutex::default(),
+        state: Mutex::new(State {
+            last_projected_event_id: initial_projection_watermark,
+            ..State::default()
+        }),
         changed: Notify::new(),
         retired: CancellationToken::new(),
     });
@@ -293,7 +303,7 @@ pub fn attach_with_requests(
     let has_background_task = scope.port.supports_background_active_task();
     let attachment = AcpAttachment::new(
         target.clone(),
-        profile(has_requests, has_background_task),
+        profile(has_requests, has_background_task, scope.port.as_ref()),
         Arc::new(Sender(scope.clone())),
         Box::new(Receiver(scope.clone())),
     )?;
@@ -303,21 +313,21 @@ pub fn attach_with_requests(
     Ok(attachment)
 }
 
-fn profile(has_requests: bool, has_background_task: bool) -> AcpCapabilityProfile {
+fn profile(
+    has_requests: bool,
+    has_background_task: bool,
+    port: &dyn HeadedTurnPort,
+) -> AcpCapabilityProfile {
     let approval_note = if has_requests {
         "Trusted Core existing-native-policy grant required; daemon permission and elicitation requests are bridged via session/request_permission and elicitation/create through the single-settlement broker"
     } else {
         "Trusted Core existing-native-policy grant required; the harness's own UI and policy remain the only approval owner"
     };
-    let mut send_methods: std::collections::BTreeSet<String> = [
-        "initialize",
-        "session/prompt",
-        "session/cancel",
-        SEND_QUEUED_NOW,
-    ]
-    .into_iter()
-    .map(Into::into)
-    .collect();
+    let mut send_methods: std::collections::BTreeSet<String> =
+        ["initialize", "session/prompt"].into_iter().map(Into::into).collect();
+    if port.supports_prompt_controls() {
+        send_methods.extend(["session/cancel".into(), SEND_QUEUED_NOW.into()]);
+    }
     if has_background_task {
         send_methods.insert(BACKGROUND_TASK.into());
     }
@@ -328,9 +338,17 @@ fn profile(has_requests: bool, has_background_task: bool) -> AcpCapabilityProfil
         limitations: vec![
             approval_note.into(),
             "Existing public primary only; ordered nonempty text blocks only (16 blocks, 128 KiB); no images/config/auth/new/load".into(),
-            "Acceptance is the harness's own submit record; stopReason is the first native turn-end record after it. Natively queued prompts can share one native turn".into(),
+            if port.uses_native_result() {
+                "Acceptance and stopReason require separate native receipts matched to this exact prompt".into()
+            } else {
+                "Acceptance and stopReason require the harness's own submit and turn-end records. Natively queued prompts can share one native turn".into()
+            },
             "Updates are the daemon's existing agent.update projection, including manual terminal work; a lagged subscription fails the attachment, never silently drops".into(),
-            "session/cancel sends the harness's interrupt; the prompt reports cancelled only on the following native turn-end record".into(),
+            if port.supports_prompt_controls() {
+                "session/cancel sends the harness's interrupt; the prompt reports cancelled only on the following native turn-end record".into()
+            } else {
+                "This backend does not expose session/cancel or send_queued_now".into()
+            },
             "Closing discards disclosure, not native work; delivery failure before acceptance is reported, never retried".into(),
         ],
         live_buffer_capacity: NonZeroUsize::new(MAX_FRAMES).unwrap(),
@@ -357,6 +375,8 @@ struct State {
     next_prompt: u64,
     /// Highest `stream_event_id` processed for this session on this attachment.
     last_seen_event_id: i64,
+    /// Highest event whose frame (if any) has already been enqueued for ACP.
+    last_projected_event_id: i64,
     /// Bridged broker requests awaiting a client JSON-RPC response on this attachment.
     pending_requests: HashSet<String>,
     /// Request ids forwarded on this attachment and not yet observed settled.
@@ -445,8 +465,9 @@ struct Pending {
     /// Attachment-local identity, so a late observer cannot settle a successor prompt.
     serial: u64,
     /// Authoritative publication `stream_event_id` watermark captured at native acceptance.
-    /// Only a `TurnEnd` with `stream_event_id > accepted_after_event_id` completes this prompt.
+    /// Watermark for projected `TurnEnd` events. An explicit native result bypasses this fence.
     accepted_after_event_id: Option<i64>,
+    native_result: Option<(i64, NativeTurnResult)>,
     cancel_requested: bool,
 }
 
@@ -608,9 +629,59 @@ impl Scope {
         if let Some(update) = update {
             self.update(update);
         }
+        let mut state = self.state.lock().unwrap();
+        state.last_projected_event_id = state.last_projected_event_id.max(stream_event_id);
+        if state
+            .prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.native_result.is_some())
+        {
+            let prompt = state.prompt.take().unwrap();
+            state.prompt = self.settle_native_result_locked(&mut state, prompt);
+        }
+    }
+
+    fn settle_native_result_locked(&self, state: &mut State, prompt: Pending) -> Option<Pending> {
+        if self.check(state).is_err() {
+            return None;
+        }
+        let Some((project_through, result)) = prompt.native_result else {
+            return Some(prompt);
+        };
+        if project_through > state.last_projected_event_id {
+            return Some(prompt);
+        }
+        match (prompt.accepted_after_event_id.is_some(), result) {
+            (true, NativeTurnResult::Completed | NativeTurnResult::Cancelled) => {
+                let stop = if result == NativeTurnResult::Cancelled
+                    || (!self.port.uses_native_result() && prompt.cancel_requested)
+                {
+                    "cancelled"
+                } else {
+                    "end_turn"
+                };
+                let response = if self.port.uses_native_result() {
+                    json!({"stopReason": stop})
+                } else {
+                    json!({"stopReason": stop,
+                        "_meta": {"nexus": {"evidence": "native-turn-end-record"}}})
+                };
+                self.result_locked(state, &prompt.id, response);
+            }
+            (true, NativeTurnResult::Failed) => {
+                self.error_locked(state, &prompt.id, "native processing failed", json!({}));
+            }
+            _ => {
+                self.error_locked(state, &prompt.id, "native processing outcome unknown", json!({}));
+            }
+        }
+        None
     }
 
     fn on_turn_end(&self, stream_event_id: i64) {
+        if self.port.uses_native_result() {
+            return;
+        }
         let mut state = self.state.lock().unwrap();
         if self.check(&state).is_err() {
             return;
@@ -930,6 +1001,16 @@ impl TurnAcceptanceObserver for Observer {
         });
     }
 
+    async fn native_result(&self, result: NativeTurnResult) {
+        self.with_prompt(|scope, state, mut prompt| {
+            // The native adapter has published its output before this signal,
+            // but the ACP subscription may not yet have consumed that output.
+            // Use publication only as a delivery barrier, not terminal evidence.
+            prompt.native_result.get_or_insert(((scope.watermark)(), result));
+            scope.settle_native_result_locked(state, prompt)
+        });
+    }
+
     async fn delivery_unknown(&self, reason: &str) {
         self.with_prompt(|scope, state, prompt| {
             if prompt.accepted_after_event_id.is_some() {
@@ -954,6 +1035,32 @@ impl TurnAcceptanceObserver for Observer {
             );
             None
         });
+    }
+
+    /// T-1050: an interrupted Claude turn fires no `Stop` hook, so no `TurnEnd` follows; the
+    /// daemon settles it from the transcript's structured interrupted record. That record ends
+    /// this prompt as `cancelled`, whether the interrupt came from `session/cancel` or elsewhere.
+    async fn input_interrupted(&self, reason: &str, delivered: bool) -> Result<(), String> {
+        self.with_prompt(|scope, state, prompt| {
+            tracing::info!(
+                session_id = %scope.session_id,
+                runtime_id = %scope.runtime_id,
+                transport = "structured-bridge",
+                msg_id = %prompt.id,
+                stage = "prompt",
+                action = "turn_end",
+                outcome = "cancelled",
+                cancel_requested = prompt.cancel_requested,
+                delivered,
+                %reason,
+                "headed ACP prompt interrupted by native record"
+            );
+            let result = json!({"stopReason": "cancelled",
+                "_meta": {"nexus": {"evidence": "native-interrupted-record"}}});
+            scope.result_locked(state, &prompt.id, result);
+            None
+        });
+        Ok(())
     }
 }
 
@@ -992,6 +1099,7 @@ impl Sender {
             id: id.clone(),
             serial,
             accepted_after_event_id: None,
+            native_result: None,
             cancel_requested: false,
         });
         drop(state);
@@ -1294,7 +1402,10 @@ impl AcpMessageSender for Sender {
                     raw_member(message.raw_json(), "id").ok_or(AcpPortError::InvalidMessageKind)?;
                 match method {
                     "initialize" => {
-                        let mut extensions = vec![SEND_QUEUED_NOW, RECEPTION];
+                        let mut extensions = vec![RECEPTION];
+                        if self.0.port.supports_prompt_controls() {
+                            extensions.insert(0, SEND_QUEUED_NOW);
+                        }
                         if self.0.port.supports_background_active_task() {
                             extensions.push(BACKGROUND_TASK);
                         }
@@ -1319,7 +1430,7 @@ impl AcpMessageSender for Sender {
                         Ok(())
                     }
                     "session/prompt" => self.prompt(id, &params),
-                    SEND_QUEUED_NOW => {
+                    SEND_QUEUED_NOW if self.0.port.supports_prompt_controls() => {
                         self.send_queued_now(id);
                         Ok(())
                     }
@@ -1327,7 +1438,7 @@ impl AcpMessageSender for Sender {
                     _ => Err(AcpPortError::UnsupportedMethod),
                 }
             }
-            (AcpMessageKind::Notification, Some("session/cancel")) => {
+            (AcpMessageKind::Notification, Some("session/cancel")) if self.0.port.supports_prompt_controls() => {
                 self.cancel(&params);
                 Ok(())
             }

@@ -29,6 +29,7 @@ use nexus_harness_antigravity::native::forwarder::{
     AntigravityHookObservationSink, AntigravityToolObservationSink,
     AntigravityTranscriptUserInputRow,
 };
+use nexus_harness_antigravity::native::input_queue::{queue_entry_shows_with_kind, QueueEntry};
 use nexus_harness_antigravity::native::model_reporting::{
     capture_response_source, capture_response_source_in_brain_root, AntigravityResponseModel,
     AntigravityTranscriptCheckpoint, AntigravityTranscriptRead, CapturedAntigravityResponseSource,
@@ -46,7 +47,7 @@ use sha2::{Digest, Sha256};
 use super::adopted_idle::{AdoptedIdleProof, Boundary};
 
 use crate::daemon::gateway_stream_socket::GatewayStreamPublisher;
-use crate::daemon::subagents::RuntimeSubagentRegistry;
+use crate::daemon::subagents::{HarnessSubagentSink, RuntimeSubagentRegistry, SubagentSourceSink};
 use crate::daemon::transcript_archive::archive_antigravity_once;
 
 /// Default polling cadence for launch-local Antigravity hook & transcript JSONL files.
@@ -59,6 +60,11 @@ const FAST_OBSERVATION_WINDOW: Duration = Duration::from_secs(2);
 /// Operator prompts agy has queued natively and whose receipt is still owed, per binding. Beyond
 /// this a new queued admission is refused before any write; admitted ones are never evicted.
 pub(crate) const MAX_RETAINED_NATIVE_QUEUE_INPUTS: usize = 16;
+/// Number of waiting messages in headed agy's queue tray that triggers automatic `Alt+M`
+/// (send immediately) so busy bursts never wait indefinitely for turn end (T-1095).
+pub(crate) const ANTIGRAVITY_AUTO_SEND_NOW_THRESHOLD: usize = 10;
+/// Minimum cooldown before re-pressing automatic `Alt+M` if agy has not yet started draining.
+const AUTO_SEND_NOW_COOLDOWN: Duration = Duration::from_secs(3);
 pub(crate) const ANTIGRAVITY_NATIVE_QUEUE_FULL: &str =
     "Antigravity native queue receipt capacity reached; input was not submitted";
 /// An input accepted from agy's transcript stays registered this long so the same submit's late
@@ -120,8 +126,23 @@ pub struct AntigravityTurnCompletion {
     operator_notify: tokio::sync::Notify,
     /// Open native question or permission request for this session (hook-decision broker).
     question_probe: Mutex<Option<Arc<dyn Fn() -> bool + Send + Sync>>>,
-    /// Whether agy's native queue shows any row above its composer; `None` when unknown.
+    /// Whether the binding's native queue shows any row above its composer; `None` when unknown.
     queue_probe: Mutex<Option<Arc<dyn Fn() -> Option<Vec<String>> + Send + Sync>>>,
+    /// Structured live TUI queue tray probe (entries + `Sending to agent...` state).
+    queue_screen_probe: Mutex<
+        Option<
+            Arc<
+                dyn Fn() -> Option<nexus_harness_antigravity::native::input_queue::NativeQueueScreenState>
+                    + Send
+                    + Sync,
+            >,
+        >,
+    >,
+    /// Live TUI queue-state revision, send-now history, and auto-Alt+M debounce state.
+    native_queue_tracking: Mutex<AntigravityNativeQueueTracking>,
+    /// Optional Gateway push publisher for live `queue.state` updates (T-1120).
+    queue_state_publisher: Mutex<Option<GatewayStreamPublisher>>,
+    stop_queue_probe: Mutex<Option<Arc<dyn Fn() -> Option<QueueEntry> + Send + Sync>>>,
     /// Until this instant a Lens prompt that is being retried keeps its place ahead of bus input
     /// (see the Claude counterpart).
     operator_retry_until: Mutex<Option<std::time::Instant>>,
@@ -139,13 +160,36 @@ pub struct AntigravityTurnCompletion {
 struct AntigravitySubagentTracker {
     runtime_id: String,
     agent_id: Option<String>,
-    registry: Arc<RuntimeSubagentRegistry>,
+    sink: HarnessSubagentSink,
+}
+
+#[derive(Default)]
+struct AntigravityNativeQueueTracking {
+    revision: u64,
+    next_send_now_seq: u64,
+    last_send_now: Option<nexus_contracts::NativeQueueSendNowEvent>,
+    last_auto_send_now_at: Option<std::time::Instant>,
+    auto_send_now_armed: bool,
+    last_published_fingerprint: Option<NativeQueueFingerprint>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NativeQueueFingerprint {
+    tray_observable: bool,
+    sending: bool,
+    send_now_available: bool,
+    tray: Vec<(String, bool, bool, nexus_contracts::NativeQueueItemOrigin, u32, Vec<String>)>,
+    overflow_ids: Vec<String>,
+    last_send_now_seq: Option<u64>,
 }
 
 struct AntigravityActivity {
     revision: u64,
     valid_owner: bool,
     native_session: Option<String>,
+    retired_roots: Vec<String>,
+    /// Verified SessionStart for the first root of a fresh launch.
+    first_root_start: Option<AntigravityHookRecord>,
     offset: u64,
     unknown: bool,
     ambiguous: bool,
@@ -218,6 +262,21 @@ struct PendingAcceptedInput {
     registered_at_ns: i128,
     /// Retained as a bus input's queue receipt (bus backlog has its own capacity).
     bus_queue: bool,
+    stop_release_attempted: bool,
+    stop_queue_keyed: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    stop_queue_entered: bool,
+    stop_queue_row: Option<QueueEntry>,
+}
+
+pub(crate) struct AntigravityStopQueueInput {
+    id: u64,
+    owner: uuid::Uuid,
+    native_session: String,
+    revision: u64,
+    terminal_generation: u64,
+    submission_generation: u64,
+    invocation_prompt: Option<PromptIdentity>,
+    pub(crate) text: String,
 }
 
 impl PendingAcceptedInput {
@@ -408,6 +467,7 @@ impl AntigravityAcceptedInputRegistration {
     }
 
     fn retain_queued(mut self, bus: bool) -> bool {
+        let queue_row = self.completion.stop_queue_admission_row(self.id);
         let retained = {
             // Acceptance stores its flag under this lock, so the check cannot race it.
             let mut inputs = self.completion.accepted_inputs.lock().unwrap();
@@ -415,6 +475,7 @@ impl AntigravityAcceptedInputRegistration {
                 Some(pending) if !self.accepted.load(Ordering::SeqCst) => {
                     pending.retained_after_queue_admission = true;
                     pending.bus_queue = bus;
+                    pending.stop_queue_row = queue_row;
                     true
                 }
                 _ => false,
@@ -497,6 +558,8 @@ impl AntigravityTurnCompletion {
                 revision: 0,
                 valid_owner: true,
                 native_session,
+                retired_roots: Vec::new(),
+                first_root_start: None,
                 offset,
                 unknown: true,
                 ambiguous: false,
@@ -519,6 +582,13 @@ impl AntigravityTurnCompletion {
             operator_notify: tokio::sync::Notify::new(),
             question_probe: Mutex::new(None),
             queue_probe: Mutex::new(None),
+            queue_screen_probe: Mutex::new(None),
+            native_queue_tracking: Mutex::new(AntigravityNativeQueueTracking {
+                auto_send_now_armed: true,
+                ..Default::default()
+            }),
+            queue_state_publisher: Mutex::new(None),
+            stop_queue_probe: Mutex::new(None),
             operator_retry_until: Mutex::new(None),
             bus_lane_putbacks: Arc::new(AtomicU64::new(0)),
             setup_kick: Mutex::new(None),
@@ -676,9 +746,326 @@ impl AntigravityTurnCompletion {
         *self.queue_probe.lock().unwrap() = Some(probe);
     }
 
+    pub(crate) fn set_queue_screen_probe(
+        &self,
+        probe: Arc<
+            dyn Fn() -> Option<nexus_harness_antigravity::native::input_queue::NativeQueueScreenState>
+                + Send
+                + Sync,
+        >,
+    ) {
+        *self.queue_screen_probe.lock().unwrap() = Some(probe);
+    }
+
+    pub(crate) fn set_queue_state_publisher(&self, publisher: GatewayStreamPublisher) {
+        *self.queue_state_publisher.lock().unwrap() = Some(publisher);
+    }
+
+    /// Wake the forwarder promptly so a fresh `queue.state` frame is pushed to Gateway/Lens.
+    pub(crate) fn notify_queue_state_changed(&self) {
+        {
+            let mut tracking = self.native_queue_tracking.lock().unwrap();
+            tracking.revision = tracking.revision.saturating_add(1);
+        }
+        self.receipt_poll_wake.notify_one();
+    }
+
+    fn native_queue_screen_state(
+        &self,
+    ) -> Option<nexus_harness_antigravity::native::input_queue::NativeQueueScreenState> {
+        if let Some(probe) = self.queue_screen_probe.lock().unwrap().clone() {
+            return probe();
+        }
+        // Fallback for unit tests that only installed `set_queue_rows_probe`.
+        self.native_queue_rows().map(|rows| {
+            let count = rows.len();
+            nexus_harness_antigravity::native::input_queue::NativeQueueScreenState {
+                entries: rows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, preview)| nexus_harness_antigravity::native::input_queue::QueueEntry {
+                        preview,
+                        truncated: false,
+                        send_now: idx + 1 == count,
+                    })
+                    .collect(),
+                sending: false,
+            }
+        })
+    }
+
+    pub(crate) fn set_stop_queue_probe(
+        &self,
+        probe: Arc<dyn Fn() -> Option<QueueEntry> + Send + Sync>,
+    ) {
+        *self.stop_queue_probe.lock().unwrap() = Some(probe);
+    }
+
     fn native_queue_rows(&self) -> Option<Vec<String>> {
-        let probe = self.queue_probe.lock().unwrap().clone();
-        probe.and_then(|probe| probe())
+        if let Some(probe) = self.queue_probe.lock().unwrap().clone() {
+            return probe();
+        }
+        self.queue_screen_probe
+            .lock()
+            .unwrap()
+            .clone()
+            .and_then(|probe| probe())
+            .map(|state| state.entries.into_iter().map(|entry| entry.preview).collect())
+    }
+
+    /// Total logical messages currently waiting in agy's native TUI queue tray (counting each
+    /// coalesced bus batch by its message count, each operator prompt as 1, and any extra visible
+    /// TUI rows typed directly in the terminal).
+    pub(crate) fn tray_waiting_message_count(&self) -> usize {
+        let observed = self.observe_native_queue("");
+        if observed.tray_observable {
+            return observed.tray_message_count as usize;
+        }
+        self.accepted_inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|pending| {
+                pending.owner == self.owner
+                    && pending.retained_after_queue_admission
+                    && !pending.accepted.load(Ordering::SeqCst)
+            })
+            .map(pending_message_count)
+            .sum()
+    }
+
+    /// Whether Nexus should automatically press `Alt+M` right now (tray at or above threshold,
+    /// not already actively `Sending to agent...`, and not within cooldown of a prior auto-press).
+    pub(crate) fn should_auto_send_now(&self) -> bool {
+        if !self.is_current() {
+            return false;
+        }
+        let waiting = self.tray_waiting_message_count();
+        let screen = self.native_queue_screen_state();
+        let sending = screen.as_ref().is_some_and(|s| s.sending);
+        let mut tracking = self.native_queue_tracking.lock().unwrap();
+        if waiting < ANTIGRAVITY_AUTO_SEND_NOW_THRESHOLD {
+            tracking.auto_send_now_armed = true;
+            return false;
+        }
+        if sending {
+            tracking.auto_send_now_armed = false;
+            return false;
+        }
+        if !tracking.auto_send_now_armed {
+            if tracking
+                .last_auto_send_now_at
+                .is_some_and(|at| at.elapsed() < AUTO_SEND_NOW_COOLDOWN)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Record a completed `Alt+M` send-now press (manual or automatic at 10 waiting).
+    pub(crate) fn record_send_now(
+        &self,
+        trigger: nexus_contracts::NativeQueueSendNowTrigger,
+        tray_count: u32,
+        message_count: u32,
+    ) -> nexus_contracts::NativeQueueSendNowEvent {
+        let mut tracking = self.native_queue_tracking.lock().unwrap();
+        tracking.next_send_now_seq = tracking.next_send_now_seq.saturating_add(1);
+        tracking.revision = tracking.revision.saturating_add(1);
+        if trigger == nexus_contracts::NativeQueueSendNowTrigger::AutoThreshold {
+            tracking.last_auto_send_now_at = Some(std::time::Instant::now());
+            tracking.auto_send_now_armed = false;
+        }
+        let event = nexus_contracts::NativeQueueSendNowEvent {
+            seq: tracking.next_send_now_seq,
+            trigger,
+            tray_count,
+            message_count,
+            triggered_at: nexus_common::now(),
+        };
+        tracking.last_send_now = Some(event.clone());
+        drop(tracking);
+        self.receipt_poll_wake.notify_one();
+        event
+    }
+
+    /// Build the live TUI tray + send-now snapshot (before store overflow/command enrichment).
+    pub(crate) fn observe_native_queue(
+        &self,
+        session_id: &str,
+    ) -> nexus_contracts::NativeQueueState {
+        use nexus_contracts::{NativeQueueItemOrigin, NativeQueueState, NativeQueueTrayItem};
+        use nexus_harness_antigravity::native::input_queue::queue_entry_shows_with_kind;
+
+        self.sweep_retained_queue_receipts();
+        let screen = self.native_queue_screen_state();
+        let tray_observable = screen.is_some();
+        let (entries, sending) = match screen {
+            Some(s) => (s.entries, s.sending),
+            None => (Vec::new(), false),
+        };
+        let send_now_available = !sending && entries.iter().any(|entry| entry.send_now);
+
+        struct TrackedCandidate {
+            text: String,
+            kind: InputReceiptKind,
+            bus: bool,
+            message_count: u32,
+            message_ids: Vec<String>,
+            used: bool,
+        }
+        let mut candidates: Vec<TrackedCandidate> = {
+            let inputs = self.accepted_inputs.lock().unwrap();
+            inputs
+                .iter()
+                .filter(|pending| {
+                    pending.owner == self.owner
+                        && pending.retained_after_queue_admission
+                        && !pending.accepted.load(Ordering::SeqCst)
+                })
+                .map(|pending| {
+                    let message_ids = match &pending.receipt_kind {
+                        InputReceiptKind::BusEnvelope { expected_ids } => expected_ids.clone(),
+                        InputReceiptKind::ExactPrompt => Vec::new(),
+                    };
+                    TrackedCandidate {
+                        text: pending.text.clone(),
+                        kind: pending.receipt_kind.clone(),
+                        bus: pending.bus_queue,
+                        message_count: pending_message_count(pending) as u32,
+                        message_ids,
+                        used: false,
+                    }
+                })
+                .collect()
+        };
+
+        let mut tray = Vec::with_capacity(entries.len());
+        for (idx, entry) in entries.into_iter().enumerate() {
+            let matched_idx = candidates
+                .iter()
+                .position(|c| !c.used && queue_entry_shows_with_kind(&entry, &c.text, &c.kind))
+                .or_else(|| {
+                    candidates.iter().position(|c| {
+                        !c.used && queue_preview_prefix(&c.text, &entry.preview).is_some()
+                    })
+                });
+            let (origin, message_count, message_ids) = if let Some(pos) = matched_idx {
+                let cand = &mut candidates[pos];
+                cand.used = true;
+                let origin = if cand.bus {
+                    NativeQueueItemOrigin::Bus
+                } else {
+                    NativeQueueItemOrigin::Operator
+                };
+                (origin, cand.message_count.max(1), cand.message_ids.clone())
+            } else {
+                let mut ids: Vec<String> = record_ids(&entry.preview)
+                    .into_iter()
+                    .map(|id| match id {
+                        nexus_common::input_receipt::InputId::Bus(raw) => raw.to_string(),
+                    })
+                    .collect();
+                ids.sort();
+                if !ids.is_empty() || entry.preview.trim_start().starts_with("<nexus") {
+                    (
+                        NativeQueueItemOrigin::Bus,
+                        (ids.len().max(1)) as u32,
+                        ids,
+                    )
+                } else {
+                    (NativeQueueItemOrigin::Terminal, 1, Vec::new())
+                }
+            };
+            tray.push(NativeQueueTrayItem {
+                index: idx as u32,
+                preview: entry.preview,
+                truncated: entry.truncated,
+                send_now: entry.send_now,
+                origin,
+                message_count,
+                message_ids,
+                command_id: None,
+                client_message_id: None,
+            });
+        }
+        let tray_count = tray.len() as u32;
+        let tray_message_count: u32 = tray.iter().map(|item| item.message_count).sum();
+        let (revision, last_send_now) = {
+            let mut tracking = self.native_queue_tracking.lock().unwrap();
+            if tray_message_count < ANTIGRAVITY_AUTO_SEND_NOW_THRESHOLD as u32 && !sending {
+                tracking.auto_send_now_armed = true;
+            }
+            (tracking.revision, tracking.last_send_now.clone())
+        };
+        NativeQueueState {
+            session_id: session_id.to_string(),
+            owner: self.is_current().then(|| self.owner.to_string()),
+            revision,
+            tray_observable,
+            tray_count,
+            tray_message_count,
+            tray_capacity: MAX_RETAINED_NATIVE_QUEUE_INPUTS as u32,
+            auto_send_now_threshold: ANTIGRAVITY_AUTO_SEND_NOW_THRESHOLD as u32,
+            send_now_available,
+            sending,
+            tray,
+            overflow_count: 0,
+            overflow: Vec::new(),
+            last_send_now,
+        }
+    }
+
+    /// Re-read live tray + Nexus overflow state and publish `queue.state` when anything changed.
+    pub(crate) async fn publish_native_queue_if_changed(
+        &self,
+        store: &Store,
+        session: &SessionId,
+    ) {
+        let Some(publisher) = self.queue_state_publisher.lock().unwrap().clone() else {
+            return;
+        };
+        if !self.is_current() {
+            return;
+        }
+        let base = self.observe_native_queue(&session.0);
+        let mut state = enrich_native_queue_state(store, session, base, None).await;
+        if !self.is_current() {
+            return;
+        }
+        let fp = NativeQueueFingerprint {
+            tray_observable: state.tray_observable,
+            sending: state.sending,
+            send_now_available: state.send_now_available,
+            tray: state
+                .tray
+                .iter()
+                .map(|item| {
+                    (
+                        item.preview.clone(),
+                        item.truncated,
+                        item.send_now,
+                        item.origin,
+                        item.message_count,
+                        item.message_ids.clone(),
+                    )
+                })
+                .collect(),
+            overflow_ids: state.overflow.iter().map(|item| item.id.clone()).collect(),
+            last_send_now_seq: state.last_send_now.as_ref().map(|e| e.seq),
+        };
+        let revision = {
+            let mut tracking = self.native_queue_tracking.lock().unwrap();
+            if tracking.last_published_fingerprint.as_ref() == Some(&fp) {
+                return;
+            }
+            tracking.revision = tracking.revision.saturating_add(1);
+            tracking.last_published_fingerprint = Some(fp);
+            tracking.revision
+        };
+        state.revision = revision;
+        publisher.publish_native_queue_state(&session.0, state);
     }
 
     pub(crate) fn has_unique_queue_prefix(&self, written: &str, prefix: &str) -> bool {
@@ -695,6 +1082,153 @@ impl AntigravityTurnCompletion {
             prefix,
             pending.map(|pending| pending.text.as_str()),
         )
+    }
+
+    fn stop_queue_admission_row(&self, id: u64) -> Option<QueueEntry> {
+        let (text, kind, keyed) = {
+            let inputs = self.accepted_inputs.lock().unwrap();
+            let mut unresolved = inputs.iter().filter(|pending| {
+                pending.receipt.is_none()
+                    && !pending.accepting
+                    && !pending.transcript_credited
+                    && !pending.accepted.load(Ordering::SeqCst)
+            });
+            let pending = unresolved.next()?;
+            if unresolved.next().is_some() || pending.id != id || !pending.stop_queue_entered {
+                return None;
+            }
+            (
+                pending.text.clone(),
+                pending.receipt_kind.clone(),
+                pending.stop_queue_keyed.clone()?,
+            )
+        };
+        if keyed() {
+            return None;
+        }
+        // Probe outside accepted_inputs: the production callback reads the terminal screen.
+        let probe = self.stop_queue_probe.lock().unwrap().clone()?;
+        let row = probe()?;
+        (queue_entry_shows_with_kind(&row, &text, &kind)
+            || queue_preview_prefix(&text, &row.preview).is_some())
+        .then_some(row)
+    }
+
+    /// Capture one unchanged receipt-bound native queue admission in the pinned conversation.
+    /// The queue policy preserves the binding's truncated multiline preview metadata.
+    pub(crate) fn capture_stop_queue_input(
+        &self,
+        row: &QueueEntry,
+    ) -> Option<AntigravityStopQueueInput> {
+        let state = self.activity.lock().unwrap();
+        if !state.valid_owner || state.unknown || state.ambiguous || state.open.is_none() {
+            return None;
+        }
+        let native_session = state.native_session.clone()?;
+        let inputs = self.accepted_inputs.lock().unwrap();
+        let mut candidates = inputs.iter().filter(|pending| {
+            pending.receipt.is_none()
+                && !pending.accepting
+                && !pending.accepted.load(Ordering::SeqCst)
+                && !pending.transcript_credited
+        });
+        let pending = candidates.next()?;
+        if candidates.next().is_some()
+            || pending.owner != self.owner
+            || !pending.retained_after_queue_admission
+            || pending.stop_release_attempted
+            || !pending
+                .stop_queue_keyed
+                .as_ref()
+                .is_some_and(|keyed| !keyed())
+            || pending.stop_queue_row.as_ref() != Some(row)
+        {
+            return None;
+        }
+        Some(AntigravityStopQueueInput {
+            id: pending.id,
+            owner: self.owner,
+            native_session,
+            revision: state.revision,
+            terminal_generation: self.snapshot(),
+            submission_generation: self.submission_snapshot(),
+            invocation_prompt: state.last_invocation_prompt.clone(),
+            text: pending.text.clone(),
+        })
+    }
+
+    pub(crate) fn stop_queue_input_pending(&self, captured: &AntigravityStopQueueInput) -> bool {
+        let state = self.activity.lock().unwrap();
+        state.valid_owner
+            && !state.unknown
+            && !state.ambiguous
+            && captured.owner == self.owner
+            && state.native_session.as_deref() == Some(captured.native_session.as_str())
+            && state.last_invocation_prompt == captured.invocation_prompt
+            && self.submission_snapshot() == captured.submission_generation
+            && self.accepted_inputs.lock().unwrap().iter().any(|pending| {
+                pending.id == captured.id
+                    && pending.owner == captured.owner
+                    && pending.text == captured.text
+                    && pending.retained_after_queue_admission
+                    && !pending.stop_release_attempted
+                    && pending.receipt.is_none()
+                    && !pending.accepting
+                    && !pending.transcript_credited
+                    && !pending.accepted.load(Ordering::SeqCst)
+            })
+    }
+
+    /// Admission remains under native fact exclusion until the captured queue key is enqueued.
+    /// A matched root Stop must be newer, with no successor or intervening queue consumption.
+    pub(crate) fn with_stopped_queue_input<T>(
+        &self,
+        captured: &AntigravityStopQueueInput,
+        write: impl FnOnce() -> Option<T>,
+    ) -> Option<T> {
+        let state = self.activity.lock().unwrap();
+        if !state.valid_owner
+            || state.unknown
+            || state.ambiguous
+            || state.open.is_some()
+            || captured.owner != self.owner
+            || state.native_session.as_deref() != Some(captured.native_session.as_str())
+            || state.last_invocation_prompt != captured.invocation_prompt
+            || state.revision <= captured.revision
+            || self.snapshot() <= captured.terminal_generation
+            || self.submission_snapshot() != captured.submission_generation
+        {
+            return None;
+        }
+        let mut inputs = self.accepted_inputs.lock().unwrap();
+        if inputs
+            .iter()
+            .filter(|pending| {
+                pending.text == captured.text
+                    && pending.receipt.is_none()
+                    && !pending.accepting
+                    && !pending.transcript_credited
+                    && !pending.accepted.load(Ordering::SeqCst)
+            })
+            .count()
+            != 1
+        {
+            return None;
+        }
+        let pending = inputs.iter_mut().find(|pending| {
+            pending.id == captured.id
+                && pending.owner == captured.owner
+                && pending.text == captured.text
+                && pending.retained_after_queue_admission
+                && !pending.stop_release_attempted
+                && pending.receipt.is_none()
+                && !pending.accepting
+                && !pending.transcript_credited
+                && !pending.accepted.load(Ordering::SeqCst)
+        })?;
+        let written = write()?;
+        pending.stop_release_attempted = true;
+        Some(written)
     }
 
     /// Drop retained queue receipts whose input can no longer be in agy's native queue: no queue
@@ -849,15 +1383,13 @@ impl AntigravityTurnCompletion {
         *self.subagents.lock().unwrap() = Some(AntigravitySubagentTracker {
             runtime_id,
             agent_id,
-            registry,
+            sink: HarnessSubagentSink::antigravity(registry),
         });
     }
 
     pub fn clear_tracked_subagents(&self) {
         if let Some(tracker) = self.subagents.lock().unwrap().clone() {
-            tracker
-                .registry
-                .clear_kind(&tracker.runtime_id, RuntimeSubagentKind::AgySubagent);
+            tracker.sink.clear_all(&tracker.runtime_id);
         }
     }
 
@@ -1381,6 +1913,10 @@ impl AntigravityTurnCompletion {
             awaiting_enter: None,
             registered_at_ns,
             bus_queue: false,
+            stop_release_attempted: false,
+            stop_queue_keyed: None,
+            stop_queue_entered: false,
+            stop_queue_row: None,
         });
         drop(inputs);
         drop(state);
@@ -1401,7 +1937,12 @@ impl AntigravityTurnCompletion {
         written: &str,
         keyed: Arc<dyn Fn() -> bool + Send + Sync>,
     ) {
-        self.with_driven_input(written, |pending| pending.awaiting_enter = Some(keyed));
+        self.with_driven_input(written, |pending| {
+            pending
+                .stop_queue_keyed
+                .get_or_insert_with(|| keyed.clone());
+            pending.awaiting_enter = Some(keyed);
+        });
     }
 
     /// The composer driver is about to press its first Enter for `written`: from now on a
@@ -1420,6 +1961,7 @@ impl AntigravityTurnCompletion {
         drop(state);
         self.with_driven_input(written, |pending| {
             if pending.awaiting_enter.take().is_some() {
+                pending.stop_queue_entered = true;
                 pending.after_offset = pending.after_offset.max(offset);
                 pending.registered_at_ns = pending.registered_at_ns.max(now_ns);
             }
@@ -1446,12 +1988,13 @@ impl AntigravityTurnCompletion {
 
     fn remove_accepted_input(&self, id: u64) {
         let mut inputs = self.accepted_inputs.lock().unwrap();
-        // An input accepted from the transcript before its hook stays briefly, so the hook of
-        // that same submit is absorbed rather than echoed as a second input.
+        // An input accepted from the transcript before its hook was absorbed stays briefly,
+        // so the hook of that same submit is absorbed rather than echoed as a second input
+        // (even when `observe_hooks` already bound `pending.receipt` before `Drop` ran).
         inputs.retain(|pending| {
             pending.id != id
                 || (pending.transcript_credited
-                    && pending.receipt.is_none()
+                    && !pending.hook_absorbed
                     && pending.accepted_at.is_some())
         });
         prune_accepted_retention(&mut inputs);
@@ -1493,7 +2036,7 @@ impl AntigravityTurnCompletion {
                 let pending = &mut inputs[index];
                 pending.accepted_at = Some(std::time::Instant::now());
                 if pending.retained_after_queue_admission
-                    && !(pending.transcript_credited && pending.receipt.is_none())
+                    && !(pending.transcript_credited && !pending.hook_absorbed)
                 {
                     inputs.remove(index);
                 }
@@ -1564,12 +2107,8 @@ impl AntigravityTurnCompletion {
         &self,
         rows: &[AntigravityTranscriptUserInputRow],
     ) {
-        let current_file_id = self
-            .transcript_source
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|(_, fid, _)| fid.clone());
+        let transcript = self.transcript_source.lock().unwrap().clone();
+        let current_file_id = transcript.as_ref().and_then(|(_, fid, _)| fid.as_deref());
         let state = self.activity.lock().unwrap();
         if !state.valid_owner {
             return;
@@ -1577,7 +2116,7 @@ impl AntigravityTurnCompletion {
         let mut inputs = self.accepted_inputs.lock().unwrap();
         for row in rows {
             let ids = record_ids(&row.prompt);
-            let row_identity = agy_row_identity(row, current_file_id.as_deref());
+            let row_identity = agy_row_identity(row, current_file_id);
             let (exact_consumed_before, bus_consumed_before) = {
                 let fence = self.transcript_row_fence.lock().unwrap();
                 (
@@ -1597,14 +2136,46 @@ impl AntigravityTurnCompletion {
                     {
                         continue;
                     }
-                    if !row_is_fresh_for_pending(
-                        pending.transcript_file_id.as_deref(),
-                        pending.transcript_after_offset,
-                        pending.registered_at_ns,
-                        current_file_id.as_deref(),
-                        row.end_offset,
-                        row.timestamp,
-                    ) {
+                    let fresh_cold_start = transcript.as_ref().is_some_and(|(path, file_id, _)| {
+                        file_id.is_some()
+                            && pending.transcript_file_id.is_none()
+                            && pending.transcript_after_offset == 0
+                            && row.step_index == Some(0)
+                            && row.end_offset > 0
+                            && row.timestamp.is_some_and(|ts| {
+                                !ts.has_subsecond
+                                    && ts.is_not_before_for_same_file_append(
+                                        pending.registered_at_ns,
+                                    )
+                            })
+                            && state.first_root_start.as_ref().is_some_and(|start| {
+                                // A first-root file has no pre-Enter inode. Only a verified root
+                                // Start and the registration's own subsequent PreInvocation can
+                                // substitute for its byte floor. Existing and rotated roots still
+                                // use the shared freshness rules.
+                                pending.after_offset < start.end_offset
+                                    && start
+                                        .transcript_path
+                                        .as_deref()
+                                        .is_some_and(|p| Path::new(p) == path)
+                                    && pending.receipt.as_ref().is_some_and(|submit| {
+                                        submit.is_turn_start()
+                                            && start.end_offset < submit.end_offset
+                                            && submit.conversation_id == start.conversation_id
+                                            && submit.conversation_id == state.native_session
+                                    })
+                            })
+                    });
+                    if !fresh_cold_start
+                        && !row_is_fresh_for_pending(
+                            pending.transcript_file_id.as_deref(),
+                            pending.transcript_after_offset,
+                            pending.registered_at_ns,
+                            current_file_id,
+                            row.end_offset,
+                            row.timestamp,
+                        )
+                    {
                         continue;
                     }
                     let (entry_is_bus, expected_ids) = match &pending.receipt_kind {
@@ -1679,6 +2250,9 @@ impl AntigravityTurnCompletion {
                             && !pending.accepting
                             && !pending.accepted.load(Ordering::SeqCst)
                             && pending.transcript_credited
+                            // After a paired Stop, let the forwarder finish publishing this
+                            // pass before it signals the caller's native result.
+                            && (before_stop_offset.is_some() || !pending.terminal.load(Ordering::SeqCst))
                             && before_stop_offset
                                 .is_none_or(|stop_offset| pending.after_offset < stop_offset)
                             && matches_input_with_kind(&pending.receipt_kind, &pending.text, prompt)
@@ -1728,15 +2302,24 @@ impl AntigravityTurnCompletion {
                             pending.id,
                             pending.observer.clone(),
                             pending.accepted.clone(),
+                            pending.terminal.load(Ordering::SeqCst)
+                                && pending.receipt.as_ref().is_some_and(|submit| {
+                                    submit.conversation_id == state.native_session
+                                }),
                         )
                     })
             };
-            let Some((id, observer, accepted)) = claimed else {
+            let Some((id, observer, accepted, matched_stop)) = claimed else {
                 return;
             };
             observer.accepted().await;
             if !self.is_current() {
                 return;
+            }
+            if matched_stop {
+                observer
+                    .native_result(nexus_pty::NativeTurnResult::Completed)
+                    .await;
             }
             self.signal_submission();
             self.finish_acceptance(id, &accepted);
@@ -1748,7 +2331,7 @@ impl AntigravityTurnCompletion {
 fn prune_accepted_retention(inputs: &mut VecDeque<PendingAcceptedInput>) {
     inputs.retain(|pending| {
         !(pending.transcript_credited
-            && pending.receipt.is_none()
+            && !pending.hook_absorbed
             && pending
                 .accepted_at
                 .is_some_and(|at| at.elapsed() >= TRANSCRIPT_ACCEPTED_RETENTION))
@@ -1931,6 +2514,7 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
         file_len: Option<u64>,
         complete: bool,
     ) {
+        let hook_log_path = self.hook_log.lock().unwrap().clone();
         let mut state = self.activity.lock().unwrap();
         if !state.valid_owner {
             return;
@@ -1958,8 +2542,70 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
                 state.ambiguous = true;
                 continue;
             }
+            // Late hooks from a root already rotated away (or its subagents) must never rotate the
+            // active root back, clear the new root's open turn, or poison it into Unknown.
+            let from_retired_root = record
+                .conversation_id
+                .as_deref()
+                .is_some_and(|cid| state.retired_roots.iter().any(|retired| retired == cid))
+                || record
+                    .root_conversation_id
+                    .as_deref()
+                    .is_some_and(|rid| state.retired_roots.iter().any(|retired| retired == rid));
+            if from_retired_root {
+                continue;
+            }
             // Pin the first observed conversation id once. A foreign or missing conversation id
             // must never overwrite the bound session, clear open work, or settle receipts.
+            // Any verified root hook (`rootConversationId == conversationId`) rotates the runtime
+            // forward to the new root conversation (e.g. account switch, `/new`, fresh conversation
+            // after a 429, or recovering past a `SessionStart` already skipped by an older daemon)
+            // without letting subagents hijack the root or letting a retired root rotate back.
+            if let Some(conv_id) = record.conversation_id.as_ref() {
+                let is_verified_root =
+                    record.root_conversation_id.as_deref() == Some(conv_id.as_str());
+                if is_verified_root && state.native_session.as_deref() != Some(conv_id.as_str()) {
+                    state.first_root_start = (!self.adopting
+                        && state.native_session.is_none()
+                        && record.event.as_deref() == Some("SessionStart"))
+                    .then(|| record.clone());
+                    if let Some(prev) = state.native_session.replace(conv_id.clone()) {
+                        nexus_harness_antigravity::storage::record_retired_root(
+                            &mut state.retired_roots,
+                            &prev,
+                        );
+                    }
+                    state.open = None;
+                    state.ambiguous = false;
+                    state.unknown = false;
+                    state.last_invocation_prompt = None;
+                    subagent_actions.push(AgySubagentHookAction::ClearAll);
+                    let rotated_ok = state.model_reporting.as_mut().map(|reporter| {
+                        if reporter.reporting.sink().rotate_native_root(conv_id) {
+                            reporter.source = None;
+                            reporter.offset = 0;
+                            reporter.messages.clear();
+                            reporter.message_bytes = 0;
+                            reporter.usage_messages.clear();
+                            reporter.usage_message_bytes = 0;
+                            reporter.pending = hook_log_path.as_ref().map(|hook_path| {
+                                AntigravityModelSource::Pending {
+                                    hook_path: hook_path.clone(),
+                                    after_offset: 0,
+                                    root: Some(conv_id.clone()),
+                                    stored: None,
+                                }
+                            });
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if rotated_ok == Some(false) {
+                        state.model_reporting.take();
+                    }
+                }
+            }
             if state.native_session.is_none() {
                 if let Some(conv_id) = record.conversation_id.as_ref() {
                     state.native_session = Some(conv_id.clone());
@@ -1971,15 +2617,36 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
                 }
             }
             if state.native_session != record.conversation_id {
-                if let Some(conv_id) = record.conversation_id.as_deref() {
-                    if let Some(action) = subagent_action_for_foreign_hook(conv_id, record) {
-                        subagent_actions.push(action);
+                let recognized_subagent = record
+                    .conversation_id
+                    .as_deref()
+                    .and_then(|conv_id| {
+                        let belongs_to_this_root = match record.root_conversation_id.as_deref() {
+                            Some(root) => state.native_session.as_deref() == Some(root),
+                            None => true,
+                        };
+                        belongs_to_this_root
+                            .then(|| subagent_action_for_foreign_hook(conv_id, record))
+                            .flatten()
+                    });
+                if let Some(action) = recognized_subagent {
+                    subagent_actions.push(action);
+                    // Subagent hooks belong to a child conversation, not the root turn. When a
+                    // root turn is open, stay fail-closed (foreign Stop must never settle or
+                    // verify the open root turn). When root is already idle (`open.is_none()`),
+                    // do not poison the idle root into sticky `TurnState::Unknown`; subagent
+                    // liveness is tracked independently via `RuntimeSubagentRegistry`.
+                    if state.open.is_some() {
+                        state.unknown = true;
+                        state.ambiguous = true;
                     }
                 } else {
-                    record_degraded_once(&mut state, record);
+                    if record.conversation_id.is_none() {
+                        record_degraded_once(&mut state, record);
+                    }
+                    state.unknown = true;
+                    state.ambiguous |= state.open.is_some();
                 }
-                state.unknown = true;
-                state.ambiguous |= state.open.is_some();
                 continue;
             }
             record_degraded_once(&mut state, record);
@@ -2047,7 +2714,52 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
                         }
                     }
                 }
+                Some("PostToolUse") => {
+                    if let Some(event) = record.subagent_event.as_ref() {
+                        match event {
+                            nexus_harness_antigravity::native::transcript::AntigravitySubagentToolEvent::Invoked {
+                                conversation_id,
+                                who,
+                                task,
+                                model,
+                            } => {
+                                subagent_actions.push(AgySubagentHookAction::Upsert(
+                                    RuntimeSubagentSummary {
+                                        id: format!("subagent-{conversation_id}"),
+                                        who: who.clone(),
+                                        kind: RuntimeSubagentKind::AgySubagent,
+                                        task: task.clone(),
+                                        started_at: record
+                                            .hook_at_ms
+                                            .and_then(|ms| i64::try_from(ms).ok())
+                                            .unwrap_or_else(nexus_common::now),
+                                        model: model.clone(),
+                                        live: true,
+                                    },
+                                ));
+                            }
+                            nexus_harness_antigravity::native::transcript::AntigravitySubagentToolEvent::Killed {
+                                conversation_ids,
+                            } => {
+                                for cid in conversation_ids {
+                                    subagent_actions.push(AgySubagentHookAction::Remove(format!(
+                                        "subagent-{cid}"
+                                    )));
+                                }
+                            }
+                            nexus_harness_antigravity::native::transcript::AntigravitySubagentToolEvent::KilledAll => {
+                                subagent_actions.push(AgySubagentHookAction::ClearAll);
+                            }
+                        }
+                    }
+                }
                 Some("Stop") => {
+                    if record.is_terminal_stop() {
+                        // `fullyIdle == true` on the parent conversation certifies that both the
+                        // parent turn and all background subagents are idle, retiring any stale
+                        // subagent whose own `Stop` hook was omitted.
+                        subagent_actions.push(AgySubagentHookAction::ClearAll);
+                    }
                     if record.is_turn_stop() {
                         let singleton = (!state.ambiguous)
                             .then(|| state.open.as_ref().map(|open| open.end_offset))
@@ -2143,6 +2855,10 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
             .await;
     }
 
+    async fn finish_transcript_pass(&self) {
+        self.accept_drained_inputs().await;
+    }
+
     fn observe_transcript_user_inputs(&self, prompts: &[String]) {
         self.credit_transcript_user_inputs(prompts);
     }
@@ -2157,6 +2873,25 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
 
     fn observe_transcript_user_input_entries(&self, rows: &[AntigravityTranscriptUserInputRow]) {
         self.credit_transcript_user_input_entries(rows);
+    }
+
+    fn seed_retired_roots(&self, retired_roots: &[String]) {
+        if retired_roots.is_empty() {
+            return;
+        }
+        let mut state = self.activity.lock().unwrap();
+        if !state.valid_owner {
+            return;
+        }
+        let current = state.native_session.clone();
+        for retired in retired_roots {
+            if current.as_deref() != Some(retired.as_str()) {
+                nexus_harness_antigravity::storage::record_retired_root(
+                    &mut state.retired_roots,
+                    retired,
+                );
+            }
+        }
     }
 
     async fn resolve_pending_model_source(&self, brain_root: Option<&Path>) {
@@ -2258,6 +2993,9 @@ pub fn spawn_antigravity_native_forwarder_with_approval_tracker(
             if completion.as_ref().is_some_and(|c| !c.is_current()) {
                 break;
             }
+            let bus_queue_full_before_pass = completion
+                .as_ref()
+                .is_some_and(|c| c.bus_native_queue_is_full());
             match forward_once_with_observations(
                 store.clone(),
                 session.clone(),
@@ -2272,7 +3010,12 @@ pub fn spawn_antigravity_native_forwarder_with_approval_tracker(
             {
                 Ok(stats) => {
                     if let Some(completion) = completion.as_ref() {
+                        let had_full_bus_queue =
+                            bus_queue_full_before_pass || completion.bus_native_queue_is_full();
                         completion.accept_drained_inputs().await;
+                        if had_full_bus_queue && !completion.bus_native_queue_is_full() {
+                            bell.ring(&session);
+                        }
                     }
                     spawn_archive_for_lifecycle_stats(store.clone(), session.clone(), stats);
                     if should_ring_delivery_for_stats(stats) {
@@ -2308,6 +3051,9 @@ pub fn spawn_antigravity_native_forwarder_with_approval_tracker(
             }
             if let Some(tracker) = approval_tracker.as_mut() {
                 tracker.poll_once().await;
+            }
+            if let Some(owner) = completion.as_ref() {
+                owner.publish_native_queue_if_changed(&store, &session).await;
             }
             if let Some(owner) = completion.as_ref() {
                 if owner.should_poll_fast() {
@@ -2390,6 +3136,7 @@ fn default_nexus_state_dir() -> PathBuf {
 enum AgySubagentHookAction {
     Upsert(RuntimeSubagentSummary),
     Remove(String),
+    ClearAll,
 }
 
 fn subagent_action_for_foreign_hook(
@@ -2432,7 +3179,7 @@ fn subagent_action_for_foreign_hook(
                 live: true,
             }))
         }
-        Some("Stop") if record.is_terminal_stop() => Some(AgySubagentHookAction::Remove(id)),
+        Some("Stop") if record.fully_idle != Some(false) => Some(AgySubagentHookAction::Remove(id)),
         _ => None,
     }
 }
@@ -2444,15 +3191,17 @@ fn apply_agy_subagent_actions(
     for action in actions {
         match action {
             AgySubagentHookAction::Upsert(summary) => {
-                tracker.registry.upsert_with_source(
+                tracker.sink.upsert_live(
                     &tracker.runtime_id,
                     tracker.agent_id.as_deref(),
-                    "hook",
                     summary,
                 );
             }
             AgySubagentHookAction::Remove(id) => {
-                tracker.registry.remove(&tracker.runtime_id, &id);
+                tracker.sink.remove_live(&tracker.runtime_id, &id);
+            }
+            AgySubagentHookAction::ClearAll => {
+                tracker.sink.clear_all(&tracker.runtime_id);
             }
         }
     }
@@ -2469,4 +3218,104 @@ fn bound_subagent_task(raw: &str) -> Option<String> {
     let mut s: String = collapsed.chars().take(159).collect();
     s.push('…');
     Some(s)
+}
+
+fn pending_message_count(pending: &PendingAcceptedInput) -> usize {
+    match &pending.receipt_kind {
+        InputReceiptKind::BusEnvelope { expected_ids } => expected_ids.len().max(1),
+        InputReceiptKind::ExactPrompt => 1,
+    }
+}
+
+fn single_line_preview(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() <= max_chars {
+        return collapsed;
+    }
+    let mut out: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// Enrich a live TUI [`nexus_contracts::NativeQueueState`] with Nexus's durable overflow queue
+/// (waiting bus inbox rows + queued operator commands) and correlate `commandId` /
+/// `clientMessageId` onto operator tray entries (T-1095/T-1120).
+pub(crate) async fn enrich_native_queue_state(
+    store: &Store,
+    session: &SessionId,
+    mut state: nexus_contracts::NativeQueueState,
+    commands: Option<&[nexus_contracts::CommandQueueEntry]>,
+) -> nexus_contracts::NativeQueueState {
+    use nexus_contracts::{CommandQueueState, NativeQueueItemOrigin, NativeQueueOverflowItem};
+    use nexus_harness_antigravity::native::input_queue::{queue_entry_shows, QueueEntry};
+
+    let mut overflow = Vec::new();
+    if let Ok(rows) = nexus_store::repos::Inbox::new(store)
+        .pending_timed_for(session, "", 100)
+        .await
+    {
+        for row in rows {
+            overflow.push(NativeQueueOverflowItem {
+                index: 0,
+                origin: NativeQueueItemOrigin::Bus,
+                id: row.message.id.0,
+                from: (!row.message.from.is_empty()).then_some(row.message.from),
+                preview: single_line_preview(&row.message.body, 140),
+                created_at: row.message.created_at,
+                client_message_id: None,
+            });
+        }
+    }
+
+    if let Some(commands) = commands {
+        let mut native_queued_cmds: Vec<(&nexus_contracts::CommandQueueEntry, bool)> = commands
+            .iter()
+            .filter(|cmd| cmd.native_queued == Some(true))
+            .map(|cmd| (cmd, false))
+            .collect();
+
+        for item in &mut state.tray {
+            if item.origin == NativeQueueItemOrigin::Bus || item.command_id.is_some() {
+                continue;
+            }
+            let entry = QueueEntry {
+                preview: item.preview.clone(),
+                truncated: item.truncated,
+                send_now: item.send_now,
+            };
+            if let Some((cmd, used)) = native_queued_cmds.iter_mut().find(|(cmd, used)| {
+                !*used
+                    && (queue_entry_shows(&entry, &cmd.text)
+                        || queue_preview_prefix(&cmd.text, &item.preview).is_some())
+            }) {
+                *used = true;
+                item.origin = NativeQueueItemOrigin::Operator;
+                item.command_id = Some(cmd.command_id.clone());
+                item.client_message_id = cmd.client_message_id.clone();
+            }
+        }
+
+        for cmd in commands
+            .iter()
+            .filter(|cmd| cmd.state == CommandQueueState::Queued)
+        {
+            overflow.push(NativeQueueOverflowItem {
+                index: 0,
+                origin: NativeQueueItemOrigin::Operator,
+                id: cmd.command_id.clone(),
+                from: None,
+                preview: single_line_preview(&cmd.text, 140),
+                created_at: cmd.created_at,
+                client_message_id: cmd.client_message_id.clone(),
+            });
+        }
+    }
+
+    overflow.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.id.cmp(&b.id)));
+    for (idx, item) in overflow.iter_mut().enumerate() {
+        item.index = idx as u32;
+    }
+    state.overflow_count = overflow.len() as u32;
+    state.overflow = overflow;
+    state
 }

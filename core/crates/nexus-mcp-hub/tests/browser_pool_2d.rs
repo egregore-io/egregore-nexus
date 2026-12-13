@@ -590,6 +590,7 @@ async fn from_config_registers_shared_playwright_provider_lazily_and_advertises_
         bind_addr: "127.0.0.1:4102".parse().unwrap(),
         state_dir: Some(dir.path().to_path_buf()),
         admin_token: Some("admin-secret".into()),
+        chrome_devtools: None,
         playwright: Some(PlaywrightPoolConfig {
             id: DEFAULT_BROWSER_PROVIDER_ID.into(),
             display_name: "Playwright Browser".into(),

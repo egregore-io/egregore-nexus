@@ -1157,6 +1157,246 @@ async fn cancelled_response_after_local_cancel_proves_idle_only_when_native_repl
     );
 }
 
+// T-963 controls use only disposable fake ACP sessions. The journal witnesses actual native
+// prompt requests independently of caller completion, output quiescence and local Stop ACK.
+fn native_prompt_count(dir: &std::path::Path) -> usize {
+    std::fs::read_to_string(dir.join("prompts"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
+async fn explicit_stop_fixture(
+    harness: Option<&str>,
+    raw_response: Option<&str>,
+) -> (Arc<AcpEngine>, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(nexus_common::new_binding_id());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut command = fake_command();
+    command.env.extend([
+        (
+            "FAKE_ACP_PROMPT_JOURNAL".into(),
+            dir.join("prompts").display().to_string(),
+        ),
+        (
+            "FAKE_ACP_CANCELLED_ONCE".into(),
+            dir.join("cancelled").display().to_string(),
+        ),
+        (
+            if raw_response.is_some() {
+                "FAKE_ACP_PROMPT_RESPONSE_GATE"
+            } else {
+                "FAKE_ACP_RESPONSE_GATE"
+            }
+            .into(),
+            dir.join("response").display().to_string(),
+        ),
+    ]);
+    if let Some(raw) = raw_response {
+        command.env.push(("FAKE_ACP_RAW_PROMPT".into(), raw.into()));
+    }
+    let engine = Arc::new(match harness {
+        Some(harness) => AcpEngine::for_harness(HarnessId::new(harness).unwrap()),
+        None => AcpEngine::new(),
+    });
+    engine.spawn_and_initialize(&command).await.unwrap();
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    (engine, dir)
+}
+
+#[tokio::test]
+async fn explicit_stop_holds_queued_prompt_until_matching_native_cancelled_terminal() {
+    let (engine, dir) = explicit_stop_fixture(None, None).await;
+    let first = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.inject_completion_observed("A".into()).await }
+    });
+    wait_fixture_marker(&dir.join("response.entered")).await;
+    let submitted = engine.observe_turn();
+    let second = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.inject_completion_observed("B".into()).await }
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        engine.stop_active_turn_native(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    // Parent cancellation cannot surrender the native Stop admission obligation.
+    first.abort();
+    let _ = first.await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let held_count = native_prompt_count(&dir);
+    let held_observation = engine.observe_turn();
+    let held_busy = engine.is_turn_busy();
+    let held_second = !second.is_finished();
+    std::fs::write(dir.join("response.release"), b"release").unwrap();
+    let completed = tokio::time::timeout(std::time::Duration::from_secs(3), second).await;
+    let final_count = native_prompt_count(&dir);
+    let final_state = engine.observe_turn().state;
+    engine.kill().await;
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(held_count, 1, "Stop ACK must not write queued B");
+    assert!(held_busy && held_second);
+    assert_eq!(held_observation, submitted, "Stop ACK cannot invent idle");
+    completed.unwrap().unwrap().unwrap();
+    assert_eq!(
+        final_count, 2,
+        "matching A terminal releases B exactly once"
+    );
+    assert_eq!(final_state, nexus_contracts::TurnState::VerifiedIdle);
+}
+
+#[tokio::test]
+async fn explicit_stop_disconnect_and_unknown_response_never_release_successor() {
+    // A malformed native response is not a terminal. Disconnection is not a terminal either.
+    for raw in [None, Some("{}")] {
+        let (engine, dir) = explicit_stop_fixture(None, raw).await;
+        let first = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.inject_completion_observed("A".into()).await }
+        });
+        wait_fixture_marker(&dir.join("response.entered")).await;
+        engine.stop_active_turn_native().await.unwrap();
+        first.abort();
+        let _ = first.await;
+        let second = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.inject_completion_observed("B".into()).await }
+        });
+        if raw.is_some() {
+            let revision = engine.observe_turn().stamp.unwrap().revision;
+            std::fs::write(dir.join("response.release"), b"release").unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while engine.observe_turn().stamp.as_ref().unwrap().revision == revision {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        } else {
+            engine.kill().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let count = native_prompt_count(&dir);
+        let busy = engine.is_turn_busy();
+        let pending = !second.is_finished();
+        second.abort();
+        let _ = second.await;
+        engine.kill().await;
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(count, 1);
+        assert!(
+            busy && pending,
+            "unresolved native Stop must retain admission"
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_stop_binding_replacement_and_late_old_terminal_cannot_release_successor() {
+    let (engine, dir) = explicit_stop_fixture(None, None).await;
+    let first = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.inject_completion_observed("A".into()).await }
+    });
+    wait_fixture_marker(&dir.join("response.entered")).await;
+    engine.stop_active_turn_native().await.unwrap();
+    first.abort();
+    let _ = first.await;
+    let old_owner = engine.observe_turn().stamp.unwrap().owner;
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    assert_ne!(engine.observe_turn().stamp.unwrap().owner, old_owner);
+    let second = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.inject_completion_observed("B".into()).await }
+    });
+    std::fs::write(dir.join("response.release"), b"release").unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let count = native_prompt_count(&dir);
+    let pending = !second.is_finished();
+    let state = engine.observe_turn().state;
+    second.abort();
+    let _ = second.await;
+    engine.kill().await;
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(count, 1);
+    assert!(pending);
+    assert_eq!(state, nexus_contracts::TurnState::Unknown);
+}
+
+#[tokio::test]
+async fn explicit_stop_compatibility_quiescence_cannot_release_successor() {
+    // Existing environment-based quiescence configuration stays isolated from parallel tests.
+    if std::env::var_os("NEXUS_TEST_STOP_ACP_QUIESCENCE").is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "explicit_stop_compatibility_quiescence_cannot_release_successor",
+                "--nocapture",
+            ])
+            .env("NEXUS_TEST_STOP_ACP_QUIESCENCE", "1")
+            .env("NEXUS_ACP_QUIESCENCE_MS", "10")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    // Hermes retains compatibility quiescence for Hermes 0.17; Codex now awaits real PromptResponse.
+    for harness in ["hermes"] {
+        let (engine, dir) = explicit_stop_fixture(Some(harness), None).await;
+        let first = tokio::spawn({
+            let engine = engine.clone();
+            async move {
+                engine
+                    .inject_with_accepted_event("A".into(), Some(StreamEvent::text("accepted A")))
+                    .await
+            }
+        });
+        wait_fixture_marker(&dir.join("response.entered")).await;
+        engine.stop_active_turn_native().await.unwrap();
+        // The compatibility parent may finish on content + silence. Its actual native request
+        // remains unanswered, so NativeTurnGuard must retain the same serialization mutex.
+        tokio::time::timeout(std::time::Duration::from_secs(3), first)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let second = tokio::spawn({
+            let engine = engine.clone();
+            async move { engine.inject_completion_observed("B".into()).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let count = native_prompt_count(&dir);
+        let pending = !second.is_finished();
+        std::fs::write(dir.join("response.release"), b"release").unwrap();
+        let completed = tokio::time::timeout(std::time::Duration::from_secs(3), second).await;
+        let final_count = native_prompt_count(&dir);
+        let state = engine.observe_turn().state;
+        engine.kill().await;
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(count, 1);
+        assert!(pending);
+        completed.unwrap().unwrap().unwrap();
+        assert_eq!(final_count, 2);
+        assert_eq!(state, nexus_contracts::TurnState::VerifiedIdle);
+    }
+}
+
 /// A newer cancelled terminal cannot erase an older unanswered native request.
 #[tokio::test]
 async fn unanswered_wire_request_followed_by_cancelled_turn_stays_unknown() {
@@ -2201,16 +2441,14 @@ async fn observed_engine_inject_rejects_quiescence_without_terminal_response() {
     std::env::remove_var("NEXUS_ACP_QUIESCENCE_MS");
 }
 
-/// The pinned codex-acp bridge can render a complete model reply and then leave
-/// `session/prompt` unanswered. A durable observed delivery may settle only after a real Codex
-/// model event from this turn reaches quiescence; the synthetic accepted-input event alone is
-/// insufficient. Other ACP harnesses retain the strict terminal-response rule above.
+/// Observed Codex deliveries require the authoritative `PromptResponse` from `codex-acp`
+/// (bounded by inactivity timeout). A bridge that omits `PromptResponse` must NOT settle on
+/// quiescence (which prematurely drops `turn_lock` mid-turn and leaks `normal_requests` slots);
+/// it must surface a typed `CompletionTimeout`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn codex_observed_engine_settles_rendered_reply_via_quiescence() {
-    std::env::set_var("NEXUS_ACP_TURN_TIMEOUT_SECS", "2");
-    std::env::set_var("NEXUS_ACP_QUIESCENCE_MS", "100");
-
-    let engine = AcpEngine::for_harness(HarnessId::new("codex").unwrap());
+async fn codex_observed_engine_rejects_quiescence_without_terminal_response() {
+    let engine = AcpEngine::for_harness(HarnessId::new("codex").unwrap())
+        .with_turn_timeout(std::time::Duration::from_secs(1));
     let cmd = HarnessCommand {
         program: FAKE_HARNESS.to_string(),
         args: vec![],
@@ -2233,10 +2471,10 @@ async fn codex_observed_engine_settles_rendered_reply_via_quiescence() {
         .await
         .expect("session/new");
 
-    tokio::time::timeout(
+    let error = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         engine.inject_with_accepted_event(
-            "Codex must visibly receive this delivery".to_string(),
+            "Codex must wait for real PromptResponse".to_string(),
             Some(StreamEvent {
                 kind: AgentUpdateKind::UserInput,
                 data: json!({"text": "accepted input"}),
@@ -2244,17 +2482,16 @@ async fn codex_observed_engine_settles_rendered_reply_via_quiescence() {
         ),
     )
     .await
-    .expect("Codex observed delivery must settle after rendered output goes quiet")
-    .expect("rendered Codex output is recipient-side delivery evidence");
-
-    assert_eq!(
-        reply_text(engine.take_updates()),
-        "codex-rendered-reply",
-        "the rendered reply must remain available to the stream relay"
+    .expect("timeout must fire within 5s")
+    .expect_err("missing Codex PromptResponse must NOT settle via quiescence");
+    assert!(
+        matches!(
+            error,
+            AdapterInjectError::CompletionTimeout { ref origin }
+                if origin == "codex.acp.turn_completion"
+        ),
+        "expected CompletionTimeout for unanswered Codex prompt, got {error:?}"
     );
-
-    std::env::remove_var("NEXUS_ACP_TURN_TIMEOUT_SECS");
-    std::env::remove_var("NEXUS_ACP_QUIESCENCE_MS");
 }
 
 /// Codex's observed-delivery fallback must never treat the synthetic accepted-input event as model
@@ -2544,6 +2781,48 @@ async fn adapter_is_object_safe_and_shareable() {
         reply_chunks(events),
         vec!["echo: ".to_string(), "hi".to_string()]
     );
+}
+
+/// T-636: physical liveness follows the exact owned child, including external exit and
+/// confirmed failed-open cleanup. A live generic adapter must never inherit the trait's default.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn generic_acp_owner_liveness_tracks_live_exit_and_failed_open_cleanup() {
+    use nexus_agent::adapter::SpawnSpecAdapter;
+    use std::time::Duration;
+    let adapter = SpawnSpecAdapter::new(
+        HarnessId::new("other").unwrap(), fake_command(), LaunchCtx::default(),
+    );
+    assert_eq!(adapter.native_owner_alive(), Some(false));
+    adapter.open_session().await.unwrap();
+    assert_eq!(adapter.native_owner_alive(), Some(true));
+    assert!(adapter.is_alive());
+    let pid = adapter.runtime_process_ids().unwrap().os_pid;
+    // SAFETY: this PID belongs to the child just spawned by this private test adapter.
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while adapter.native_owner_alive() != Some(false) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("owned child exit and group cleanup must be retained");
+    assert!(!adapter.is_alive());
+    assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+
+    let engine = AcpEngine::new().with_session_open_timeout(Duration::from_millis(100));
+    let mut command = fake_command();
+    command.env.push(("FAKE_ACP_FAIL_SESSION_NEW".into(), "1".into()));
+    engine.spawn_and_initialize(&command).await.unwrap();
+    assert_eq!(engine.native_owner_alive(), Some(true));
+    assert!(engine.new_session(None, &LaunchCtx::default()).await.is_err());
+    assert_eq!(engine.native_owner_alive(), Some(false), "completed failed-open cleanup is affirmative absence");
+
+    let never_spawned = SpawnSpecAdapter::new(
+        HarnessId::new("other").unwrap(),
+        HarnessCommand { program: "/t636-missing-private-fixture".into(), ..Default::default() },
+        LaunchCtx::default(),
+    );
+    assert!(never_spawned.open_session().await.is_err());
+    assert_eq!(never_spawned.native_owner_alive(), Some(false), "failed OS spawn created no owner");
 }
 
 /// `AcpEngine::kill()` terminates a real spawned child process group.
@@ -2951,5 +3230,478 @@ async fn acp_spawn_does_not_trap_orphaned_grandchildren_as_zombies() {
     assert!(
         zombies.is_empty(),
         "daemon process must not accumulate unreaped zombie children (orphan_pid={orphan_pid:?}, zombies={zombies:?})"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_steering_discovers_capability_and_steers_active_turn_over_stdio() {
+    use nexus_agent::NativeSteerOutcome;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let dir = std::env::temp_dir().join(format!(
+        "nexus-t1085-steer-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gate = dir.join("prompt_gate");
+    let steer_log = dir.join("steer.jsonl");
+    let raw_init = serde_json::json!({
+        "protocolVersion": 1,
+        "agentCapabilities": {},
+        "_meta": { "steering": { "supported": true } }
+    })
+    .to_string();
+
+    let engine = Arc::new(AcpEngine::for_harness(HarnessId::new("claude").unwrap()));
+    let cmd = HarnessCommand {
+        program: FAKE_HARNESS.to_string(),
+        args: vec![],
+        cwd: None,
+        env: vec![
+            ("FAKE_ACP_RAW_INITIALIZE".into(), raw_init),
+            ("FAKE_ACP_BUSY_PROMPT".into(), "1".into()),
+            ("FAKE_ACP_BUSY_EMIT_FIRST_EVENT".into(), "1".into()),
+            ("FAKE_ACP_PROMPT_GATE".into(), gate.display().to_string()),
+            ("FAKE_ACP_STEER_MODE".into(), "auto".into()),
+            ("FAKE_ACP_STEER_LOG".into(), steer_log.display().to_string()),
+        ],
+    };
+    engine.spawn_and_initialize(&cmd).await.expect("init");
+    assert!(
+        engine.supports_native_steer(),
+        "engine must detect _meta.steering.supported == true from initialize"
+    );
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .expect("session/new");
+
+    // Start an active turn held on prompt_gate.
+    let turn_engine = engine.clone();
+    let turn_task = tokio::spawn(async move {
+        turn_engine
+            .inject_with_accepted_event("first turn".into(), None)
+            .await
+    });
+    let entered = format!("{}.entered", gate.display());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !std::path::Path::new(&entered).exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("active turn must enter prompt gate");
+
+    // Mid-turn steer must succeed immediately without waiting for turn_lock / prompt_gate.
+    let steer_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        engine.steer_active_turn("mid-turn steer message".into()),
+    )
+    .await
+    .expect("mid-turn _session/steering must not wait for active turn completion")
+    .expect("mid-turn steer must return Injected");
+    assert_eq!(steer_res, NativeSteerOutcome::Injected);
+
+    // Release active turn and confirm idle steer returns PromptRequired (zero side effect).
+    std::fs::write(format!("{}.release", gate.display()), b"go").unwrap();
+    turn_task.await.unwrap().expect("active turn finishes cleanly");
+
+    let idle_res = engine
+        .steer_active_turn("idle steer".into())
+        .await
+        .expect("idle steer returns PromptRequired");
+    assert_eq!(idle_res, NativeSteerOutcome::PromptRequired);
+
+    // Verify exact wire params sent over stdio.
+    let logged = std::fs::read_to_string(&steer_log).unwrap();
+    let lines: Vec<serde_json::Value> = logged
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["sessionId"], "fake-session-1");
+    assert_eq!(lines[0]["prompt"][0]["type"], "text");
+    assert_eq!(lines[0]["prompt"][0]["text"], "mid-turn steer message");
+    assert_eq!(
+        lines[0]["_meta"]["steering"]["idleBehavior"],
+        "promptRequired"
+    );
+
+    engine.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_steering_negatives_unsupported_malformed_and_timeout_fail_closed() {
+    use nexus_agent::NativeSteerError;
+    use std::time::Duration;
+
+    let raw_init = serde_json::json!({
+        "protocolVersion": 1,
+        "agentCapabilities": {},
+        "_meta": { "steering": { "supported": true } }
+    })
+    .to_string();
+
+    // 1. -32601 MethodNotFound returns Unsupported and latches supports_native_steer() -> false.
+    let engine_unsup = AcpEngine::for_harness(HarnessId::new("claude").unwrap());
+    engine_unsup
+        .spawn_and_initialize(&HarnessCommand {
+            program: FAKE_HARNESS.to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![
+                ("FAKE_ACP_RAW_INITIALIZE".into(), raw_init.clone()),
+                ("FAKE_ACP_STEER_MODE".into(), "unsupported".into()),
+            ],
+        })
+        .await
+        .unwrap();
+    engine_unsup
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    assert!(engine_unsup.supports_native_steer());
+    let err = engine_unsup
+        .steer_active_turn("test".into())
+        .await
+        .expect_err("-32601 must fail as Unsupported");
+    assert!(matches!(err, NativeSteerError::Unsupported));
+    assert!(
+        !engine_unsup.supports_native_steer(),
+        "-32601 must latch native steering unsupported for this connection"
+    );
+    engine_unsup.kill().await;
+
+    // 2. Malformed response fails closed as Uncertain.
+    let engine_bad = AcpEngine::for_harness(HarnessId::new("claude").unwrap());
+    engine_bad
+        .spawn_and_initialize(&HarnessCommand {
+            program: FAKE_HARNESS.to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![
+                ("FAKE_ACP_RAW_INITIALIZE".into(), raw_init.clone()),
+                ("FAKE_ACP_STEER_MODE".into(), "malformed".into()),
+            ],
+        })
+        .await
+        .unwrap();
+    engine_bad
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    let err = engine_bad
+        .steer_active_turn("test".into())
+        .await
+        .expect_err("malformed _session/steering response must fail closed");
+    assert!(matches!(err, NativeSteerError::Uncertain(_)));
+    engine_bad.kill().await;
+
+    // 3. Hung _session/steering RPC times out and fails closed as Uncertain.
+    let engine_hang = AcpEngine::for_harness(HarnessId::new("claude").unwrap())
+        .with_steer_timeout(Duration::from_millis(150));
+    engine_hang
+        .spawn_and_initialize(&HarnessCommand {
+            program: FAKE_HARNESS.to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![
+                ("FAKE_ACP_RAW_INITIALIZE".into(), raw_init),
+                ("FAKE_ACP_STEER_MODE".into(), "hang".into()),
+            ],
+        })
+        .await
+        .unwrap();
+    engine_hang
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    let err = engine_hang
+        .steer_active_turn("test".into())
+        .await
+        .expect_err("hung _session/steering must time out as Uncertain");
+    assert!(matches!(err, NativeSteerError::Uncertain(_)));
+    engine_hang.kill().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_streaming_turn_outlives_turn_timeout_while_silent_turn_times_out() {
+    use std::time::Duration;
+    // Live turn streaming 8 chunks * 80ms (~640ms) MUST succeed even with a 250ms inactivity timeout.
+    let live_engine = AcpEngine::for_harness(HarnessId::new("claude").unwrap())
+        .with_turn_timeout(Duration::from_millis(250));
+    live_engine
+        .spawn_and_initialize(&HarnessCommand {
+            program: FAKE_HARNESS.to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![
+                ("FAKE_ACP_BUSY_PROMPT".into(), "1".into()),
+                ("FAKE_ACP_BUSY_STREAM_TICKS".into(), "8".into()),
+                ("FAKE_ACP_BUSY_STREAM_INTERVAL_MS".into(), "80".into()),
+            ],
+        })
+        .await
+        .unwrap();
+    live_engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    live_engine
+        .inject_with_accepted_event("long live turn".into(), Some(StreamEvent::text("accepted")))
+        .await
+        .expect("live streaming turn exceeding inactivity window must NOT falsely time out");
+    live_engine.kill().await;
+
+    // Silent wedged bridge with zero activity for > 250ms MUST still return CompletionTimeout.
+    let silent_engine = AcpEngine::for_harness(HarnessId::new("claude").unwrap())
+        .with_turn_timeout(Duration::from_millis(250));
+    silent_engine
+        .spawn_and_initialize(&HarnessCommand {
+            program: FAKE_HARNESS.to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![
+                ("FAKE_ACP_NO_TURN_END".into(), "1".into()),
+                ("FAKE_ACP_REPLY".into(), "bare".into()),
+                ("FAKE_ACP_REPLY_BODY".into(), "one-chunk-then-hung".into()),
+            ],
+        })
+        .await
+        .unwrap();
+    silent_engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    let err = silent_engine
+        .inject_with_accepted_event("stalled turn".into(), Some(StreamEvent::text("accepted")))
+        .await
+        .expect_err("silent wedged turn must still hit CompletionTimeout");
+    assert!(
+        matches!(err, AdapterInjectError::CompletionTimeout { .. }),
+        "expected CompletionTimeout, got {err:?}"
+    );
+    silent_engine.kill().await;
+}
+
+// T-1050: OpenCode 2.4.1 advertises `compact` after `session/new`; headless compact sends that
+// advertised command instead of failing closed.
+#[tokio::test]
+async fn opencode_compact_sends_the_advertised_acp_compact_command() {
+    let adapter = OpenCodeAdapter::with_command(HarnessCommand {
+        env: vec![("FAKE_ACP_ADVERTISE_COMMANDS".to_string(), "1".to_string())],
+        ..fake_command()
+    });
+    adapter.open_session().await.expect("open_session");
+
+    adapter.compact().await.expect("advertised compact");
+
+    let chunks = reply_chunks(adapter.stream_updates().await.expect("stream_updates"));
+    assert_eq!(chunks, vec!["echo: ".to_string(), "/compact".to_string()]);
+    adapter.kill().await;
+}
+
+/// A headless Codex ACP turn that emits a model update and then goes quiet for longer than
+/// `QUIESCENCE_WINDOW` (e.g. during a tool call, build, or test run) must keep holding
+/// `lock_turn` until `codex-acp` sends the authoritative `PromptResponse`. Exiting early on
+/// quiescence drops `lock_turn` mid-turn and leaks `normal_requests` permits in
+/// `session_protocol.rs` until subsequent deliveries fail with "native ACP prompt admission refused".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_observed_turn_holds_lock_across_quiet_pause_until_prompt_response() {
+    if std::env::var_os("NEXUS_TEST_CODEX_QUIET_PAUSE").is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "codex_observed_turn_holds_lock_across_quiet_pause_until_prompt_response",
+                "--nocapture",
+            ])
+            .env("NEXUS_TEST_CODEX_QUIET_PAUSE", "1")
+            .env("NEXUS_ACP_QUIESCENCE_MS", "100")
+            .env("NEXUS_ACP_TURN_TIMEOUT_SECS", "10")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "nexus-codex-quiet-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gate = dir.join("prompt.gate");
+    let engine = Arc::new(
+        AcpEngine::for_harness(HarnessId::new("codex").unwrap())
+            .with_turn_timeout(std::time::Duration::from_secs(10)),
+    );
+    engine
+        .spawn_and_initialize(&HarnessCommand {
+            program: FAKE_HARNESS.to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![
+                ("FAKE_ACP_BUSY_PROMPT".into(), "1".into()),
+                ("FAKE_ACP_BUSY_EMIT_FIRST_EVENT".into(), "1".into()),
+                (
+                    "FAKE_ACP_PROMPT_GATE".into(),
+                    gate.to_string_lossy().into_owned(),
+                ),
+            ],
+        })
+        .await
+        .expect("spawn + initialize");
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .expect("session/new");
+
+    let first = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        async move {
+            engine
+                .inject_with_accepted_event(
+                    "long codex turn".into(),
+                    Some(StreamEvent::text("accepted")),
+                )
+                .await
+        }
+    });
+
+    // Wait 3.5x the 100ms quiescence window while codex-acp is still mid-turn (gate unopened).
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    assert!(
+        !first.is_finished(),
+        "Codex observed turn must NOT settle early on quiescence while codex-acp is mid-turn"
+    );
+    assert!(
+        engine.is_turn_busy(),
+        "Codex turn lock must remain held across quiet mid-turn pauses until PromptResponse"
+    );
+
+    // Release the gate so codex-acp emits PromptResponse; the turn must now complete cleanly.
+    std::fs::write(format!("{}.release", gate.to_string_lossy()), "go").unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), first)
+        .await
+        .expect("turn must complete once PromptResponse arrives")
+        .expect("turn task must not panic")
+        .expect("Codex observed turn must succeed on PromptResponse");
+    engine.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Pre-write ACP capacity refusal (`normal_requests` / `inbound_slots` exhausted) must map to
+/// `InjectError::Deferred` so `nexus-dispatch` restores the notified batch and retries at the
+/// turn boundary instead of dropping the message as a terminal contract error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_prompt_capacity_refusal_defers_instead_of_terminal_contract_error() {
+    if std::env::var_os("NEXUS_TEST_ACP_CAPACITY_DEFER").is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "acp_prompt_capacity_refusal_defers_instead_of_terminal_contract_error",
+                "--nocapture",
+            ])
+            .env("NEXUS_TEST_ACP_CAPACITY_DEFER", "1")
+            .env("NEXUS_ACP_QUIESCENCE_MS", "50")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    // `normal_requests` capacity is `native_inflight - 2`, so `native_inflight = 3` gives 1 slot.
+    let limits = nexus_agent::adapter::engine::AcpBridgeLimits {
+        public_inflight: 2,
+        native_inflight: 3,
+        ..Default::default()
+    };
+    let engine = AcpEngine::for_harness(HarnessId::new("claude").unwrap())
+        .with_bridge_limits(limits)
+        .expect("valid bridge limits");
+    engine
+        .spawn_and_initialize(&HarnessCommand {
+            program: FAKE_HARNESS.to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![
+                ("FAKE_ACP_NO_TURN_END".into(), "1".into()),
+                ("FAKE_ACP_REPLY".into(), "bare".into()),
+                ("FAKE_ACP_REPLY_BODY".into(), "occupy-slot".into()),
+            ],
+        })
+        .await
+        .expect("spawn + initialize");
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .expect("session/new");
+
+    // Occupy the single `normal_requests` slot via legacy non-observed `inject` (which returns via
+    // quiescence while the child still has not answered `session/prompt`).
+    engine
+        .inject("occupy the only normal_requests slot".into())
+        .await
+        .expect("first legacy prompt occupies the slot");
+
+    // Next observed bus delivery hits `normal_requests` exhaustion BEFORE any bytes are written.
+    let err = engine
+        .inject_with_accepted_event(
+            "must defer, not drop".into(),
+            Some(StreamEvent::text("accepted")),
+        )
+        .await
+        .expect_err("capacity-refused prompt must return an error");
+    let inject_err = err.into_inject_error(&nexus_contracts::SessionId("s_test".into()));
+    assert!(
+        matches!(inject_err, nexus_contracts::InjectError::Deferred { .. }),
+        "pre-write ACP capacity refusal must map to InjectError::Deferred (retryable), got {inject_err:?}"
+    );
+    engine.kill().await;
+}
+
+/// A genuinely disconnected ACP engine must still fail as a non-deferred Contract error,
+/// never looping forever in Deferred retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_disconnected_prompt_admission_stays_terminal_contract_error() {
+    let engine = AcpEngine::for_harness(HarnessId::new("claude").unwrap());
+    engine
+        .spawn_and_initialize(&fake_command())
+        .await
+        .expect("spawn + initialize");
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .expect("session/new");
+    engine.kill().await;
+
+    let err = engine
+        .inject_with_accepted_event(
+            "after disconnect".into(),
+            Some(StreamEvent::text("accepted")),
+        )
+        .await
+        .expect_err("disconnected engine must fail prompt");
+    let inject_err = err.into_inject_error(&nexus_contracts::SessionId("s_test".into()));
+    assert!(
+        matches!(inject_err, nexus_contracts::InjectError::Contract(_)),
+        "disconnected ACP engine must remain InjectError::Contract, got {inject_err:?}"
     );
 }

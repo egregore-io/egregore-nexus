@@ -662,8 +662,9 @@ fn hermes_gateway_profile_is_isolated_and_loads_nexus_platform() {
     );
     assert!(
         adapter.contains("async def on_processing_complete")
-            && adapter.contains("self._client.delivered(event.message_id)"),
-        "Hermes terminal completion must still release the serialized lane"
+            && adapter.contains("self._client.delivered(event.message_id, getattr(outcome, \"value\", None))")
+            && bridge_client.contains(r#"{"t": "delivered", "id": msg_id, "outcome": outcome}"#),
+        "the Hermes processing-complete callback must carry its exact input ID and outcome"
     );
     assert!(
         !adapter.contains("fut.add_done_callback"),

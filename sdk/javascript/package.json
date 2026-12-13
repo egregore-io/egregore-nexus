@@ -12,6 +12,12 @@
     ".": {
       "types": "./src/index.d.mts",
       "import": "./src/index.mjs"
+    },
+    "./im": {
+      "import": "./src/im.mjs"
+    },
+    "./hooks": {
+      "import": "./src/hooks.mjs"
     }
   },
   "files": [

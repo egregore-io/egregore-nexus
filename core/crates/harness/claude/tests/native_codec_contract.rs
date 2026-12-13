@@ -102,6 +102,9 @@ fn turn_boundaries() -> Vec<TurnBoundary> {
             last_assistant_message: None,
         });
     }
+    boundaries.push(TurnBoundary::Interrupted {
+        prompt_id: "p_interrupted".into(),
+    });
     boundaries
 }
 

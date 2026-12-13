@@ -4,6 +4,7 @@
 // "operator must be a member"). The HTTP receipt confirms durable acceptance;
 // turn execution and the reply continue over the agent-session observe lane
 // (`/api/agui/observe?session=...`).
+import { randomUUID } from "node:crypto";
 import type { Client } from "@libsql/client";
 
 import {
@@ -12,8 +13,10 @@ import {
   type CommandIngressOptions,
 } from "@server/command/ingress";
 import { QUEUE_MODEL_SWITCH } from "@server/acp/session";
+import { gatewayPushEvents } from "@server/agui/pushEventsBus.mjs";
 import { resolveGatewayCaller } from "@server/auth/requestIdentity";
 import { browserMutationCsrfFailure } from "@server/auth/browserMutationAuth.mjs";
+import { deviceScopeFailureResponse } from "@server/devices/auth";
 import {
   canonicalAgentSessionTarget,
   canonicalSessionRuntimeId,
@@ -32,7 +35,12 @@ import {
   isLocalOperatorWebAuthMode,
   webAuthModeFromEnv,
 } from "@server/auth/webAuthMode";
-import { Tier } from "@shared/types";
+import { Tier, type HookExecutedBy, type HookMessage } from "@shared/types";
+import {
+  gatewayBeforeSendEvaluator,
+  type BeforeSendEvaluator,
+} from "@server/hooks/diagnostics";
+import { isPlainObject } from "@server/hooks/merge";
 import {
   handleConversationQueueGet,
   handleConversationQueuePost,
@@ -67,6 +75,7 @@ function getWriteDbLazy(): Promise<Client> {
 
 interface ConversationPromptDeps {
   env?: NodeJS.ProcessEnv;
+  now?: () => number;
   getWriteDb?: () => Promise<Client>;
   commandIngress?: CommandIngressOptions;
   canonicalDb?: () => Client | Promise<Client>;
@@ -74,6 +83,10 @@ interface ConversationPromptDeps {
   peerLinks?: () => PeerLinkManager | undefined;
   /** Verified home-side delegated peer caller context; NEVER local-operator. */
   peerAuth?: PeerHomeAuthorizedContext;
+  /** Optional verifier for daemon-minted `nx_op_...` operator tokens. */
+  verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
+  /** Optional `before_send` hook evaluator for prompt ingress (defaults to active GatewayHookService). */
+  evaluateBeforeSend?: BeforeSendEvaluator;
 }
 
 /** Submit a typed switch with the same credentials, scope, ACL and exact binding as the picker. */
@@ -90,9 +103,27 @@ async function submitModelSwitch(
   const authMode = webAuthModeFromEnv(deps.env ?? process.env);
   const csrf = browserMutationCsrfFailure(request, { enforce: !isLocalOperatorWebAuthMode(authMode) });
   if (csrf) return csrf;
-  const identity = await resolveGatewayCaller(request, { authMode, db: deps.getWriteDb ?? getWriteDbLazy },
-    { requireIdentity: true, rejectInvalidExplicit: true });
+    const identity = await resolveGatewayCaller(
+    request,
+    {
+      authMode,
+      now: deps.now,
+      db: deps.getWriteDb ?? getWriteDbLazy,
+      canonicalDb: deps.canonicalDb,
+      verifyLocalOperatorToken: deps.verifyLocalOperatorToken,
+    },
+    { requireIdentity: true, rejectInvalidExplicit: true },
+  );
   if ("rejection" in identity) return identity.rejection;
+    const caller = identity.caller!;
+    if (caller.devicePrincipal) {
+      return json(
+        { error: { code: "direct_harness_input_forbidden", message: "direct harness prompt is forbidden for owner devices" } },
+        403,
+      );
+    }
+    const scopeDenied = deviceScopeFailureResponse(caller, "operate");
+    if (scopeDenied) return scopeDenied;
 
   let { agentId, expectedSessionId: sessionId } = target;
   try {
@@ -130,6 +161,11 @@ async function submitModelSwitch(
   if (response.headers.get("x-nexus-session-id") !== sessionId || rpc.result?.modelSwitch?.requested?.modelId !== words[1]) {
     return json({ error: "model switch acknowledgement unavailable; outcome is unconfirmed" }, 502);
   }
+  gatewayPushEvents.invalidateSessionModel({
+    agentId,
+    sessionId,
+    runtimeId: response.headers.get("x-nexus-runtime-id"),
+  });
   return json({ ok: true, sessionId, modelSwitch: rpc.result.modelSwitch });
 }
 
@@ -152,6 +188,7 @@ export async function handleConversationPromptPost(
     node?: string;
     text?: string;
     clientMessageId?: string;
+    metadata?: unknown;
     delivery?: unknown;
     modelSelection?: unknown;
   };
@@ -169,8 +206,16 @@ export async function handleConversationPromptPost(
       return json({ error: `${option} is not supported by this prompt endpoint` }, 400);
     }
   }
+  if (body.metadata !== undefined && !isPlainObject(body.metadata)) {
+    return json({ error: "metadata must be a JSON object" }, 400);
+  }
+  const promptMetadata: Record<string, unknown> = isPlainObject(body.metadata)
+    ? body.metadata
+    : {};
   const targetName = body.name ?? body.agentId;
   if (!targetName || !body.text) return json({ error: "name and text are required" }, 400);
+  let promptText = body.text;
+  let executedBy: readonly HookExecutedBy[] = [];
   const hasRemoteHint =
     body.node !== undefined ||
     Boolean(typeof body.name === "string" && body.name && parseQualifiedRemoteAddress(body.name));
@@ -225,21 +270,56 @@ export async function handleConversationPromptPost(
     observedRuntimeId = liveRuntimeId;
     identity = deps.peerAuth.caller;
   } else {
-    // Same identity resolution as every other gateway surface (`/api/v1/$`,
-    // `agui.observe`): cookie first, then the local-operator caller in local web
-    // auth mode. Without the fallback a zero-login local console gets a 401
-    // ("command intent requires an explicit Principal") on every /agent send.
     const mode = webAuthModeFromEnv(deps.env ?? process.env);
-    const token = parseCookies(request.headers.get("cookie")).get("nexus_human");
     const getWriteDb = deps.getWriteDb ?? getWriteDbLazy;
-    const cookieIdentity = token
-      ? await currentHuman(token, { db: await getWriteDb() }).catch(() => null)
-      : null;
-    identity =
-      cookieIdentity ?? (isLocalOperatorWebAuthMode(mode) ? localOperatorCaller() : null);
+    const resolvedIdentity = await resolveGatewayCaller(
+      request,
+      {
+        authMode: mode,
+        now: deps.now,
+        db: getWriteDb,
+        canonicalDb: deps.canonicalDb,
+        verifyLocalOperatorToken: deps.verifyLocalOperatorToken,
+      },
+      { rejectInvalidExplicit: false, requireIdentity: false },
+    );
+    if ("rejection" in resolvedIdentity) return resolvedIdentity.rejection;
+    identity = resolvedIdentity.caller ?? null;
 
     if (!identity) {
       return json({ error: "not logged in" }, 401);
+    }
+    if (identity.devicePrincipal) {
+      return json(
+        { error: { code: "direct_harness_input_forbidden", message: "direct harness prompt is forbidden for owner devices" } },
+        403,
+      );
+    }
+    const scopeDenied = deviceScopeFailureResponse(identity, "message");
+    if (scopeDenied) return scopeDenied;
+
+    const evaluator = deps.evaluateBeforeSend ?? gatewayBeforeSendEvaluator();
+    if (evaluator) {
+      const hookMessage: HookMessage = {
+        sender: {
+          name: identity.name || "operator",
+          ...(identity.agentId ? { agentId: identity.agentId } : {}),
+        },
+        target: {
+          verb: "dm",
+          name: targetName,
+          ...(body.agentId ? { agentId: body.agentId } : {}),
+        },
+        body: promptText,
+        mention: [],
+        metadata: promptMetadata,
+      };
+      const outcome = await evaluator(hookMessage, `he_prompt_${randomUUID()}`);
+      if (outcome.action === "reject") {
+        return json({ error: "prompt rejected by hook" }, 403);
+      }
+      promptText = outcome.message.body;
+      executedBy = outcome.executedBy;
     }
 
     const db = await Promise.resolve()
@@ -282,7 +362,7 @@ export async function handleConversationPromptPost(
           remoteLookup.target,
           originAuth.peerCaller,
           {
-            text: body.text,
+            text: promptText,
             clientMessageId: body.clientMessageId,
           },
         );
@@ -296,7 +376,7 @@ export async function handleConversationPromptPost(
       {
         ...target,
         ...(observedRuntimeId ? { expectedRuntimeId: observedRuntimeId } : {}),
-        text: body.text,
+        text: promptText,
         ...(body.clientMessageId ? { clientMessageId: body.clientMessageId } : {}),
       },
       identity ?? undefined,
@@ -320,6 +400,7 @@ export async function handleConversationPromptPost(
         state: queueState(queued.status),
         revision: queued.revision,
         seq: queued.seq,
+        ...(executedBy.length > 0 ? { executedBy: [...executedBy] } : {}),
       },
     }, 201, observedHeaders);
   } catch (err) {

@@ -43,12 +43,12 @@ use nexus_harness_core::{
     resolve_harness_executable_in_context, NativeProcessPlatform, HERMES_BIN_ENV_VARS,
 };
 
-use super::super::engine::{AcpEngine, HarnessCommand, LaunchCtx};
+use super::super::engine::{AcpEngine, HarnessCommand, LaunchCtx, NativeAcpLaunch};
 use super::super::{Adapter, AdapterInjectError, StreamEvent};
 
 /// Hermes ACP adapter. Owns the resolved spawn command and the live ACP engine.
 pub struct HermesAdapter {
-    command: HarnessCommand,
+    launch: NativeAcpLaunch,
     engine: AcpEngine,
     ctx: LaunchCtx,
     preparation_error: Option<String>,
@@ -115,18 +115,19 @@ impl HermesAdapter {
         // engine's stdio injection: the bus is wired via hermes's `config.yaml` written below.
         ctx.suppress_acp_mcp = true;
         let launch_cwd = ctx.cwd.as_deref().map(Path::new);
-        let (mut command, binary_error) = match hermes_command_in_context(launch_cwd, &ctx.env) {
+        let (mut launch, binary_error) = match resolve_launch(launch_cwd, &ctx.env) {
             Ok(cmd) => (cmd, None),
             Err(err) => (
-                HarnessCommand {
+                NativeAcpLaunch::explicit(HarnessCommand {
                     program: default_native_program(),
                     args: vec!["acp".into(), "--accept-hooks".into()],
                     cwd: ctx.cwd.clone(),
                     ..Default::default()
-                },
+                }),
                 Some(err),
             ),
         };
+        let command = &mut launch.command;
         command.env = ctx.env.clone();
         let hub_error = if let Some(hub) = ctx.mcp_hub.clone() {
             let nexus_exe = ctx
@@ -176,7 +177,7 @@ impl HermesAdapter {
             None
         };
         let preparation_error = hub_error.or(binary_error);
-        let mut adapter = Self::with_command_and_context(command, ctx);
+        let mut adapter = Self::build(launch, ctx);
         adapter.preparation_error = preparation_error;
         adapter
     }
@@ -195,10 +196,14 @@ impl HermesAdapter {
     /// Construct over an explicit command with an already-captured launch context.
     /// The command is used verbatim; launch bootstrap/config preparation stays in `new`.
     /// Reporting is seeded before initialize through the same assembly as normal launches.
-    pub fn with_command_and_context(command: HarnessCommand, mut ctx: LaunchCtx) -> Self {
+    pub fn with_command_and_context(command: HarnessCommand, ctx: LaunchCtx) -> Self {
+        Self::build(NativeAcpLaunch::explicit(command), ctx)
+    }
+
+    fn build(launch: NativeAcpLaunch, mut ctx: LaunchCtx) -> Self {
         ctx.suppress_acp_mcp = true;
         Self {
-            command,
+            launch,
             engine: AcpEngine::for_harness(
                 HarnessId::new("hermes").expect("builtin harness id is valid"),
             )
@@ -214,7 +219,7 @@ impl HermesAdapter {
 
     /// The resolved spawn command this adapter will run (program + args + cwd).
     pub fn command(&self) -> &HarnessCommand {
-        &self.command
+        &self.launch.command
     }
 
     /// Captured launch context for this adapter (`suppress_acp_mcp`, `mcp_hub`, etc.).
@@ -247,27 +252,21 @@ pub fn hermes_command_in_context(
     cwd: Option<&Path>,
     env: &[(String, String)],
 ) -> Result<HarnessCommand, String> {
-    let cwd_string = cwd.map(|p| p.to_string_lossy().into_owned());
-    if let Some((program, args)) = resolve_acp_cmd_override(
+    resolve_launch(cwd, env).map(|launch| launch.command)
+}
+
+fn resolve_launch(cwd: Option<&Path>, env: &[(String, String)]) -> Result<NativeAcpLaunch, String> {
+    NativeAcpLaunch::resolve(
+        cwd,
+        env,
         "NEXUS_HERMES_ACP_CMD",
         "NEXUS_HERMES_ACP_ARGS",
         &["acp", "--accept-hooks"],
-        env,
-    ) {
-        return Ok(HarnessCommand {
-            program,
-            args,
-            cwd: cwd_string,
-            ..Default::default()
-        });
-    }
-    let executable = resolve_harness_executable_in_context("hermes", cwd, env)?;
-    Ok(HarnessCommand {
-        program: executable.to_string_lossy().into_owned(),
-        args: vec!["acp".into(), "--accept-hooks".into()],
-        cwd: cwd_string,
-        ..Default::default()
-    })
+        || {
+            resolve_harness_executable_in_context("hermes", cwd, env)
+                .map(|path| path.to_string_lossy().into_owned())
+        },
+    )
 }
 
 /// Resolve the exact subprocess to put **Hermes** into ACP mode.
@@ -346,7 +345,7 @@ impl Adapter for HermesAdapter {
         if let Some(error) = &self.preparation_error {
             return Err(NexusError::Adapter(error.clone()));
         }
-        self.engine.spawn_and_initialize(&self.command).await?;
+        self.launch.spawn(&self.engine).await?;
         self.engine
             .new_session(self.ctx.cwd.as_deref(), &self.ctx)
             .await
@@ -356,7 +355,7 @@ impl Adapter for HermesAdapter {
         if let Some(error) = &self.preparation_error {
             return Err(NexusError::Adapter(error.clone()));
         }
-        self.engine.spawn_and_initialize(&self.command).await?;
+        self.launch.spawn(&self.engine).await?;
         self.engine
             .load_session(resume_key, self.ctx.cwd.as_deref(), &self.ctx)
             .await
@@ -370,6 +369,10 @@ impl Adapter for HermesAdapter {
         SteerCapability::InterruptAndSend
     }
 
+    fn relay_mid_turn_user_input(&self, event: StreamEvent) -> bool {
+        self.engine.relay_mid_turn_user_input(event)
+    }
+
     fn observe_turn(&self) -> nexus_contracts::TurnObservation {
         nexus_contracts::TurnObservation {
             steer_capability: self.steer_capability(),
@@ -379,6 +382,10 @@ impl Adapter for HermesAdapter {
 
     async fn interrupt_active_turn(&self) -> Result<(), NexusError> {
         self.engine.cancel_active_turn().await
+    }
+
+    async fn stop_active_turn(&self) -> Result<(), NexusError> {
+        self.engine.stop_active_turn_native().await
     }
 
     async fn inject_with_accepted_event(
@@ -404,6 +411,14 @@ impl Adapter for HermesAdapter {
 
     async fn kill(&self) {
         self.engine.kill().await
+    }
+
+    fn is_alive(&self) -> bool {
+        self.engine.native_owner_alive().unwrap_or(true)
+    }
+
+    fn native_owner_alive(&self) -> Option<bool> {
+        self.engine.native_owner_alive()
     }
 
     fn install_live(&self) -> Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>> {

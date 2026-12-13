@@ -170,7 +170,7 @@ async function main() {
   mkdirSync(dataRoot, { recursive: true });
   const resumeIsolated = process.env.NEXUS_OPENCODE_RESUME_ISOLATED === "1";
   const isolatedStore = !native.session || resumeIsolated;
-  const dbPath = join(dataRoot, "opencode.db");
+  const dbPath = process.env.NEXUS_OPENCODE_DB_PATH?.trim() || join(dataRoot, "opencode.db");
   const pidFile = join(dataRoot, "serve.pid");
   const baseEnv = { ...process.env };
   if (!isolatedStore) delete baseEnv.OPENCODE_DB;
@@ -287,6 +287,38 @@ async function main() {
     config.default_agent = "nexus";
   }
   if (native.agent) config.default_agent = native.agent;
+
+  const proxyBaseUrl = baseEnv.NEXUS_PROXY_OPENCODE_BASE_URL?.trim();
+  if (proxyBaseUrl) {
+    const allowedProviders = new Set(["openai", "opencode", "opencode-go", "zai-coding-plan", "zai"]);
+    const providerIds = (baseEnv.NEXUS_PROXY_OPENCODE_PROVIDERS?.trim() || "openai,opencode,opencode-go,zai-coding-plan,zai")
+      .split(",")
+      .map((s) => s.trim())
+      .filter((id) => allowedProviders.has(id));
+    const nextProvider =
+      config.provider && typeof config.provider === "object" && !Array.isArray(config.provider)
+        ? { ...config.provider }
+        : {};
+    const trimmedBase = proxyBaseUrl.replace(/\/+$/, "");
+    for (const providerId of providerIds) {
+      const existing =
+        nextProvider[providerId] && typeof nextProvider[providerId] === "object" && !Array.isArray(nextProvider[providerId])
+          ? nextProvider[providerId]
+          : {};
+      const existingOptions =
+        existing.options && typeof existing.options === "object" && !Array.isArray(existing.options)
+          ? existing.options
+          : {};
+      nextProvider[providerId] = {
+        ...existing,
+        options: {
+          ...existingOptions,
+          baseURL: `${trimmedBase}/${providerId}`,
+        },
+      };
+    }
+    config.provider = nextProvider;
+  }
 
   const serve = spawn(bin, ["serve", "--hostname", "127.0.0.1", "--port", port], {
     env: {

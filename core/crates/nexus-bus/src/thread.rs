@@ -32,6 +32,7 @@ pub(crate) fn spec_checked<'a>(
         thread: Some(thread_id.clone()),
         topic: None,
         dm_name: None,
+        dm_agent_id: None,
         thread_name: Some(thread_name),
         topic_name: None,
         project: Some(thread_project),

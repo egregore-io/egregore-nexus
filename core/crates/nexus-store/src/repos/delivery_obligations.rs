@@ -60,19 +60,29 @@ impl<'a> DeliveryObligations<'a> {
     }
 
     pub async fn insert(&self, obligation: NewDeliveryObligation) -> Result<(), NexusError> {
-        self.restore_requeued(&[obligation]).await
+        self.insert_batch(&[obligation]).await
     }
 
-    /// Commit continuity before the caller acquires or commits transport state.
-    /// Every writer must own the identity gate, including ordinary admission:
-    /// otherwise it could accidentally participate in another owner's rollback.
-    pub(crate) async fn restore_requeued(
+    /// Admit an entire fan-out in one identity write, before exposing a transport row.
+    pub async fn insert_batch(
         &self,
         obligations: &[NewDeliveryObligation],
     ) -> Result<(), NexusError> {
         if obligations.is_empty() {
             return Ok(());
         }
+        self.store
+            .execute_identity_write_batch(
+                "delivery_obligation_upsert",
+                &Self::upsert_sql(obligations)?,
+            )
+            .await
+    }
+
+    /// Commit continuity before the caller acquires or commits transport state.
+    /// Every writer must own the identity gate, including ordinary admission:
+    /// otherwise it could accidentally participate in another owner's rollback.
+    pub(crate) fn upsert_sql(obligations: &[NewDeliveryObligation]) -> Result<String, NexusError> {
         let data = obligations
             .iter()
             .map(|obligation| {
@@ -89,7 +99,7 @@ impl<'a> DeliveryObligations<'a> {
             })
             .collect::<Vec<_>>();
         let data = json_sql_literal(&serde_json::Value::Array(data))?;
-        self.store.execute_identity_write_batch("delivery_obligation_upsert", &format!(
+        Ok(format!(
                     "INSERT INTO delivery_obligations
                  (message_id, recipient_agent_id, recipient_runtime_id, payload_json,
                   dedupe_key, attempt, state, created_at, updated_at)
@@ -105,7 +115,7 @@ impl<'a> DeliveryObligations<'a> {
                    attempt = excluded.attempt,
                    state = excluded.state,
                    updated_at = excluded.updated_at"
-        )).await
+        ))
     }
 
     /// Fence a native write in the durable identity store before the external call.
@@ -146,6 +156,27 @@ impl<'a> DeliveryObligations<'a> {
         Ok(())
     }
 
+    /// Undo a pre-entry claim that never crossed the harness boundary (so deferred retries
+    /// do not inflate `attempt`).
+    pub(crate) async fn restore_deferred_pre_entry(
+        &self,
+        message: &str,
+        runtime: &str,
+    ) -> Result<(), NexusError> {
+        self.store
+            .execute_identity_parameterized_write(
+                "delivery_obligation_deferred_pre_entry",
+                "UPDATE delivery_obligations
+             SET state = 'pending',
+                 attempt = CASE WHEN attempt > 0 THEN attempt - 1 ELSE 0 END,
+                 updated_at = ?3
+             WHERE message_id = ?1 AND recipient_runtime_id = ?2 AND state = 'injecting'",
+                params![message, runtime, nexus_common::now()],
+            )
+            .await?;
+        Ok(())
+    }
+
     pub async fn pending(&self) -> Result<Vec<DeliveryObligationRow>, NexusError> {
         let mut rows = self
             .store
@@ -154,7 +185,7 @@ impl<'a> DeliveryObligations<'a> {
                 "SELECT message_id, recipient_agent_id, recipient_runtime_id, payload_json,
                         dedupe_key, attempt, state, created_at, updated_at
                  FROM delivery_obligations
-                 WHERE state NOT IN ('delivered', 'rejected')
+                 WHERE state NOT IN ('delivered', 'rejected', 'queued')
                  ORDER BY created_at, message_id, recipient_agent_id",
                 (),
             )
@@ -175,6 +206,16 @@ impl<'a> DeliveryObligations<'a> {
             });
         }
         Ok(obligations)
+    }
+
+    /// A transport commit failed: unlike an ACK this also cancels the admission receipt.
+    pub async fn abort_admission(&self, message: &str, recipient: &str) -> Result<(), NexusError> {
+        let tx = self.store.begin_identity_write_txn("abort_admission").await?;
+        tx.execute("DELETE FROM bus_receipts WHERE fingerprint='native' AND result=?1",
+            params![message]).await?;
+        tx.execute("DELETE FROM delivery_obligations WHERE message_id=?1 AND recipient_agent_id=?2",
+            params![message, recipient]).await?;
+        tx.commit().await
     }
 
     pub async fn remove(
@@ -202,12 +243,45 @@ impl<'a> DeliveryObligations<'a> {
             .execute_identity_parameterized_write(
                 "delivery_obligation_remove_runtime",
                 "DELETE FROM delivery_obligations
-                 WHERE message_id = ?1 AND (
+                 WHERE state!='queued' AND message_id = ?1 AND (
                    recipient_runtime_id = ?2 OR recipient_agent_id = (
                      SELECT agent_id FROM agent_runtimes WHERE runtime_id = ?2 LIMIT 1
                    )
                  )",
                 params![message_id, recipient_runtime_id],
+            )
+            .await
+    }
+
+    /// Durably settle only the exact pending `(message_id, recipient_agent_id, recipient_runtime_id, attempt)`
+    /// tuples that an atomic `UPDATE in_flight ... RETURNING` just terminalized.
+    ///
+    /// Never removes an `injecting` obligation or a newer retry attempt (`attempt != expected`).
+    pub async fn settle_pending_recipients(
+        &self,
+        recipients: &[(String, Option<String>, Option<String>, i64)],
+    ) -> Result<u64, NexusError> {
+        if recipients.is_empty() {
+            return Ok(0);
+        }
+        let recipients_json = serde_json::to_string(recipients)
+            .map_err(|error| NexusError::Store(error.to_string()))?;
+        self.store
+            .execute_identity_parameterized_write(
+                "delivery_obligation_pending_settlement",
+                "DELETE FROM delivery_obligations
+                 WHERE state = 'pending' AND EXISTS (
+                   SELECT 1 FROM json_each(?1) AS recipient
+                   WHERE message_id = json_extract(recipient.value, '$[0]')
+                     AND attempt = json_extract(recipient.value, '$[3]')
+                     AND (
+                       (json_extract(recipient.value, '$[1]') IS NOT NULL AND
+                        recipient_agent_id = json_extract(recipient.value, '$[1]')) OR
+                       (json_extract(recipient.value, '$[1]') IS NULL AND
+                        recipient_runtime_id = json_extract(recipient.value, '$[2]'))
+                     )
+                 )",
+                params![recipients_json],
             )
             .await
     }
@@ -225,6 +299,7 @@ impl<'a> DeliveryObligations<'a> {
     pub(crate) async fn settle_expired_recipients(
         &self,
         recipients: &[(String, Option<String>, Option<String>)],
+        now_ms: i64,
     ) -> Result<(), NexusError> {
         if recipients.is_empty() {
             return Ok(());
@@ -234,7 +309,19 @@ impl<'a> DeliveryObligations<'a> {
             .execute_identity_write_batch(
                 "inbox_expiry_settlement",
                 &format!(
-                    "DELETE FROM delivery_obligations WHERE EXISTS (
+                    "INSERT INTO bus_dead
+                    SELECT b.seq,b.id,d.message_id,b.consumer,d.recipient_runtime_id,d.payload_json,
+                           d.dedupe_key,d.attempt,d.state,{now_ms},'timeout'
+                    FROM delivery_obligations d JOIN bus_positions b
+                      ON d.message_id=b.message_id AND d.recipient_agent_id=b.consumer
+                    WHERE d.state!='queued' AND EXISTS (
+                      SELECT 1 FROM json_each({recipients_json}) AS recipient
+                      WHERE d.message_id=json_extract(recipient.value,'$[0]') AND
+                        CASE WHEN json_extract(recipient.value,'$[1]') IS NOT NULL
+                          THEN d.recipient_agent_id=json_extract(recipient.value,'$[1]')
+                          ELSE d.recipient_runtime_id=json_extract(recipient.value,'$[2]') END
+                    );
+                    DELETE FROM delivery_obligations WHERE state!='queued' AND EXISTS (
                    SELECT 1 FROM json_each({recipients_json}) AS recipient
                    WHERE message_id = json_extract(recipient.value, '$[0]') AND (
                      (json_extract(recipient.value, '$[1]') IS NOT NULL AND
@@ -275,7 +362,7 @@ impl<'a> DeliveryObligations<'a> {
             .execute_identity_parameterized_write(
                 "delivery_obligation_pull_settlement",
                 "DELETE FROM delivery_obligations
-                 WHERE message_id IN (SELECT value FROM json_each(?1)) AND (
+                 WHERE state!='queued' AND message_id IN (SELECT value FROM json_each(?1)) AND (
                    recipient_runtime_id = ?2 OR recipient_agent_id = (
                      SELECT agent_id FROM agent_runtimes WHERE runtime_id = ?2 LIMIT 1
                    )

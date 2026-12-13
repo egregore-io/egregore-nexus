@@ -264,6 +264,8 @@ pub enum HubError {
     ProviderOwned(String),
     #[error("stale registration: {0}")]
     StaleRegistration(String),
+    #[error("revision conflict: {0}")]
+    Conflict(String),
     #[error("invalid arguments: {0}")]
     InvalidArguments(String),
     #[error("permission denied: {0}")]
@@ -301,6 +303,7 @@ impl HubError {
             HubError::Timeout(_) => -32005,
             HubError::DuplicateProvider(_)
             | HubError::StaleRegistration(_)
+            | HubError::Conflict(_)
             | HubError::ToolNameCollision(_)
             | HubError::Upstream(_)
             | HubError::Vault(_)
@@ -332,6 +335,7 @@ impl HubError {
             HubError::RegistrationReplaced(_) | HubError::StaleRegistration(_) => {
                 "registration_replaced"
             }
+            HubError::Conflict(_) => "revision_conflict",
             HubError::InvalidArguments(_) => "invalid_arguments",
             HubError::PermissionDenied(_) => "permission_denied",
             HubError::SessionNotFound(_) => "session_not_found",
@@ -514,4 +518,99 @@ pub fn parse_wire_tool_name(wire: &str) -> Result<RoutedTool, HubError> {
         }
         _ => Err(HubError::UnknownTool(wire.to_string())),
     }
+}
+
+/// Canonical SHA-256 hex digest over sorted-key JSON encoding of tool call arguments (T-976).
+/// Ensures original-call policy evaluation binds an unambiguous digest independent of JSON key order.
+pub fn canonical_arguments_digest(arguments: &Value) -> String {
+    use sha2::{Digest, Sha256};
+
+    fn write_canonical(val: &Value, out: &mut String) {
+        match val {
+            Value::Object(map) => {
+                out.push('{');
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                for (i, k) in keys.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                    out.push(':');
+                    write_canonical(&map[*k], out);
+                }
+                out.push('}');
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_canonical(item, out);
+                }
+                out.push(']');
+            }
+            other => {
+                out.push_str(&serde_json::to_string(other).unwrap_or_default());
+            }
+        }
+    }
+
+    let mut canonical = String::new();
+    write_canonical(arguments, &mut canonical);
+    hex::encode(Sha256::digest(canonical.as_bytes()))
+}
+
+/// Neutral original-call admission request emitted by `McpHub` before provider dispatch (T-976).
+/// Contains no secrets or internal credentials; `caller` is redacted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolAdmissionRequest {
+    pub schema_version: u32,
+    pub call_id: String,
+    pub caller: VerifiedCaller,
+    pub provider_id: String,
+    pub tool_id: String,
+    pub wire_name: String,
+    pub original_arguments: Value,
+    pub original_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_session_id: Option<String>,
+}
+
+/// Closed admission decision returned by an external Manager/proxy admission seam (T-976).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum ToolAdmissionDecision {
+    /// Continue original call through remaining Hub/provider checks (never bypasses grants).
+    Pass,
+    /// Refuse execution without invoking any provider.
+    Deny {
+        reason_code: String,
+        message: String,
+    },
+    /// Operator approval required; synchronous MCP dispatch fails closed until approved.
+    Ask {
+        offer_id: String,
+        reason_code: String,
+    },
+    /// Keep original tool identity, replace effective arguments (original digest remains bound).
+    Rewrite { effective_arguments: Value },
+    /// Reroute to an authorized target provider/tool (Hub MUST re-check target grants & focus).
+    Reroute {
+        target_provider_id: String,
+        target_tool_id: String,
+        effective_arguments: Value,
+    },
+}
+
+/// Neutral pluggable admission seam on `McpHub` (T-976).
+/// Core contains no policy rules; external Manager/proxy extensions implement this seam.
+#[async_trait]
+pub trait ToolAdmissionHook: Send + Sync {
+    async fn evaluate(
+        &self,
+        request: ToolAdmissionRequest,
+    ) -> Result<ToolAdmissionDecision, HubError>;
 }

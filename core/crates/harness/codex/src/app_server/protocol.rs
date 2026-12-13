@@ -60,6 +60,9 @@ pub mod method {
     pub const THREAD_START: &str = "thread/start";
     pub const THREAD_RESUME: &str = "thread/resume";
     pub const THREAD_READ: &str = "thread/read";
+    pub const THREAD_LOADED_LIST: &str = "thread/loaded/list";
+    pub const THREAD_ARCHIVE: &str = "thread/archive";
+    pub const THREAD_UNARCHIVE: &str = "thread/unarchive";
     pub const TURN_START: &str = "turn/start";
     /// Append user input to the currently active regular turn.
     pub const TURN_STEER: &str = "turn/steer";
@@ -89,6 +92,11 @@ pub mod method {
     pub const COMMAND_OUTPUT_DELTA: &str = "item/commandExecution/outputDelta";
     pub const TOKEN_USAGE_UPDATED: &str = "thread/tokenUsage/updated";
     pub const THREAD_COMPACTED: &str = "thread/compacted";
+    pub const THREAD_STATUS_CHANGED: &str = "thread/status/changed";
+    pub const THREAD_ARCHIVED: &str = "thread/archived";
+    pub const THREAD_CLOSED: &str = "thread/closed";
+    pub const LEGACY_TASK_COMPLETE: &str = "codex/event/task_complete";
+    pub const LEGACY_TURN_ABORTED: &str = "codex/event/turn_aborted";
 
     // server → client requests (ServerRequest.json, approval methods)
     pub const CMD_REQUEST_APPROVAL: &str = "item/commandExecution/requestApproval";
@@ -236,6 +244,63 @@ fn apply_policy(params: &mut Value, policy: CodexPolicy) {
 /// not attach to the thread and intentionally carries no permission or configuration overrides.
 pub fn thread_read_saved_params(thread_id: &str) -> Value {
     json!({ "threadId": thread_id, "includeTurns": true })
+}
+
+/// Read lightweight thread metadata (`status`, `id`) without hydrating full rollout turns.
+pub fn thread_read_metadata_params(thread_id: &str) -> Value {
+    json!({ "threadId": thread_id, "includeTurns": false })
+}
+
+/// Build params for `thread/loaded/list`.
+pub fn thread_loaded_list_params(cursor: Option<&str>) -> Value {
+    match cursor {
+        Some(cursor) => json!({ "cursor": cursor }),
+        None => json!({}),
+    }
+}
+
+/// Build params for `thread/archive`.
+pub fn thread_archive_params(thread_id: &str) -> Value {
+    json!({ "threadId": thread_id })
+}
+
+/// Build params for `thread/unarchive`.
+pub fn thread_unarchive_params(thread_id: &str) -> Value {
+    json!({ "threadId": thread_id })
+}
+
+fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            let mut out = serde_json::Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                out.insert(k.clone(), canonicalize_json(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        _ => value.clone(),
+    }
+}
+
+/// Compute a deterministic SHA-256 digest binding `(server_pid, thread_id, policy, launch)` so the
+/// bridge can verify whether an already-loaded thread on a surviving shared `codex app-server`
+/// was loaded with this exact per-thread Nexus identity and MCP configuration (without ever
+/// persisting raw credentials).
+pub fn thread_launch_config_digest(
+    server_pid: u32,
+    thread_id: &str,
+    policy: CodexPolicy,
+    launch: &ThreadLaunchConfig,
+) -> String {
+    let params = canonicalize_json(&thread_resume_params_with_config(
+        thread_id, None, policy, launch,
+    ));
+    let canonical = serde_json::to_string(&params).unwrap_or_default();
+    let pid_str = server_pid.to_string();
+    nexus_common::input_receipt::sha256_hex_parts(&["codex-launch-v1", &pid_str, thread_id, &canonical])
 }
 
 /// Build params for `turn/start`.

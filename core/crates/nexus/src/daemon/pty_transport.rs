@@ -68,9 +68,47 @@ impl std::ops::Deref for HeadedBinding {
     }
 }
 
+/// Atomic snapshot of one captured headed PTY registration occurrence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeadedWitnessState {
+    /// Exact registration occurrence is still bound, alive, and input-healthy.
+    Healthy,
+    /// Exact registration occurrence is still bound and alive, but input screen is unresponsive.
+    Unresponsive,
+    /// Exact registration occurrence is still bound (not replaced/unbound), but its child exited.
+    ChildExited,
+    /// Binding occurrence was replaced by a newer registration or explicitly unbound.
+    ReplacedOrUnbound,
+}
+
 impl HeadedBinding {
+    pub(crate) fn is_current(&self) -> bool {
+        self.live.lock().unwrap().current
+    }
+
     pub(crate) fn is_alive(&self) -> bool {
         self.input.is_alive()
+    }
+
+    /// Check that THIS exact registration occurrence is still current and its underlying child is
+    /// still alive, retiring it if the child has exited.
+    pub(crate) fn is_current_and_alive(&self) -> bool {
+        if !self.is_current() {
+            return false;
+        }
+        let alive = self.input.is_alive();
+        if !alive {
+            self.retire();
+        }
+        alive
+    }
+
+    /// Fresh input-readiness check bound strictly to THIS exact registration occurrence.
+    pub(crate) fn current_input_health(&self) -> InputHealth {
+        if !self.is_current_and_alive() {
+            return InputHealth::Dead;
+        }
+        self.input.check_input_health()
     }
 
     fn retire(&self) {
@@ -117,6 +155,14 @@ impl CapturedHeadedTurns {
 impl super::headed_acp::HeadedTurnPort for CapturedHeadedTurns {
     fn is_current(&self) -> bool {
         self.binding.live.lock().unwrap().current
+    }
+
+    fn uses_native_result(&self) -> bool {
+        self.binding.input.headed_acp_uses_native_result()
+    }
+
+    fn supports_prompt_controls(&self) -> bool {
+        self.binding.input.headed_acp_supports_prompt_controls()
     }
 
     async fn admit_prompt(
@@ -277,6 +323,48 @@ impl PtyTransport {
         self.sessions.lock().unwrap().get(session).cloned()
     }
 
+    /// Whether `expected` is still the exact registered occurrence for `session` (even if its
+    /// child has since exited and retired it). Returns `false` if replaced or unbound.
+    pub(crate) fn is_same_registered_binding(
+        &self,
+        session: &SessionId,
+        expected: &Arc<HeadedBinding>,
+    ) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(session)
+            .is_some_and(|cur| Arc::ptr_eq(cur, expected))
+    }
+
+    /// Atomically inspect `expected` under the transport map lock, distinguishing replacement or
+    /// unbind from child exit even if an earlier liveness probe already retired the dead child.
+    pub(crate) fn inspect_binding_state(
+        &self,
+        session: &SessionId,
+        expected: &Arc<HeadedBinding>,
+    ) -> HeadedWitnessState {
+        let sessions = self.sessions.lock().unwrap();
+        let Some(current) = sessions.get(session) else {
+            return HeadedWitnessState::ReplacedOrUnbound;
+        };
+        if !Arc::ptr_eq(current, expected) {
+            return HeadedWitnessState::ReplacedOrUnbound;
+        }
+        if !expected.is_current() || !expected.input.is_alive() {
+            expected.retire();
+            return HeadedWitnessState::ChildExited;
+        }
+        match expected.input.check_input_health() {
+            InputHealth::Healthy => HeadedWitnessState::Healthy,
+            InputHealth::Dead => {
+                expected.retire();
+                HeadedWitnessState::ChildExited
+            }
+            InputHealth::Unresponsive(_) => HeadedWitnessState::Unresponsive,
+        }
+    }
+
     /// Conditionally unbind and retire `session` only if `expected` is still the current binding
     /// registration occurrence. Returns `false` if a replacement binding already won.
     pub(crate) fn unbind_if_current(
@@ -359,10 +447,15 @@ impl PtyTransport {
         let input = self.harness_for(recipient)?;
         let _active_turn = self.active_turns.begin(recipient);
         let context = self.bus_context(recipient, batch);
-        let result = send_turn_with_prompt_retries(
-            input,
-            &render_identified_input_for(batch, &recipient.0),
-            Some(&context),
+        let trace_ids: Vec<String> = batch.message_ids.iter().map(|id| id.0.clone()).collect();
+        let result = crate::daemon::delivery_timeline::with_delivery_trace(
+            recipient.0.clone(),
+            trace_ids,
+            send_turn_with_prompt_retries(
+                input,
+                &render_identified_input_for(batch, &recipient.0),
+                Some(&context),
+            ),
         )
         .await;
         if result.is_err() {
@@ -673,11 +766,16 @@ impl AgentTurnExecutionPort for PtyTransport {
         }
         let _active_turn = self.active_turns.begin(recipient);
         let context = self.bus_context(recipient, batch);
-        let result = send_turn_observed_with_prompt_retries(
-            input,
-            &render_identified_input_for(batch, &recipient.0),
-            Arc::new(EmitAcceptedEvent::new(events, accepted_event)),
-            Some(&context),
+        let trace_ids: Vec<String> = batch.message_ids.iter().map(|id| id.0.clone()).collect();
+        let result = crate::daemon::delivery_timeline::with_delivery_trace(
+            recipient.0.clone(),
+            trace_ids,
+            send_turn_observed_with_prompt_retries(
+                input,
+                &render_identified_input_for(batch, &recipient.0),
+                Arc::new(EmitAcceptedEvent::new(events, accepted_event)),
+                Some(&context),
+            ),
         )
         .await;
         if result.is_err() {
@@ -824,18 +922,24 @@ impl AgentTurnExecutionPort for PtyTransport {
     }
 
     fn busy_input_behavior(&self, recipient: &SessionId) -> nexus_contracts::BusyInputBehavior {
-        self.sessions.lock().unwrap().get(recipient).map_or(
+        let input = self.sessions.lock().unwrap().get(recipient).cloned();
+        input.map_or(
             nexus_contracts::BusyInputBehavior::NexusMainTurnQueue,
             |input| input.busy_input_behavior(),
         )
     }
 
     fn accepts_prompt_while_busy(&self, recipient: &SessionId) -> bool {
+        let input = self.sessions.lock().unwrap().get(recipient).cloned();
+        input.is_some_and(|input| input.accepts_prompt_while_busy())
+    }
+
+    fn admits_operator_prompt_while_busy(&self, recipient: &SessionId) -> bool {
         self.sessions
             .lock()
             .unwrap()
             .get(recipient)
-            .is_some_and(|input| input.accepts_prompt_while_busy())
+            .is_some_and(|input| input.admits_operator_prompt_while_busy())
     }
 
     /// Ordinary bus dispatch must never acquire interrupt authority, even if a separate
@@ -846,14 +950,15 @@ impl AgentTurnExecutionPort for PtyTransport {
     }
 
     fn request_fast_turn_observation(&self, recipient: &SessionId) {
-        if let Some(input) = self.sessions.lock().unwrap().get(recipient) {
+        let input = self.sessions.lock().unwrap().get(recipient).cloned();
+        if let Some(input) = input {
             input.request_fast_turn_observation();
         }
     }
 
     fn observe_turn(&self, recipient: &SessionId) -> nexus_contracts::TurnObservation {
-        let sessions = self.sessions.lock().unwrap();
-        match sessions.get(recipient) {
+        let input = self.sessions.lock().unwrap().get(recipient).cloned();
+        match input {
             Some(input) => nexus_contracts::TurnObservation {
                 steer_capability: SteerCapability::InterruptAndSend,
                 ..input.observe_turn()
@@ -865,11 +970,26 @@ impl AgentTurnExecutionPort for PtyTransport {
         }
     }
 
+    fn observe_native_queue(
+        &self,
+        recipient: &SessionId,
+    ) -> Option<nexus_contracts::NativeQueueState> {
+        let input = self.sessions.lock().unwrap().get(recipient).cloned()?;
+        input.observe_native_queue(&recipient.0)
+    }
+
     fn active_turn_sessions(&self) -> Vec<SessionId> {
         let mut active = self.active_turns.sessions();
-        for (session, input) in self.sessions.lock().unwrap().iter() {
-            if input.has_observed_open_turn() && !active.contains(session) {
-                active.push(session.clone());
+        let sessions: Vec<(SessionId, Arc<HeadedBinding>)> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(session, input)| (session.clone(), input.clone()))
+            .collect();
+        for (session, input) in sessions {
+            if input.has_observed_open_turn() && !active.contains(&session) {
+                active.push(session);
             }
         }
         active
@@ -902,6 +1022,22 @@ impl AgentTurnExecutionPort for PtyTransport {
                 code: -32004,
                 message,
             })
+    }
+
+    async fn stop_active_turn(
+        &self,
+        recipient: &SessionId,
+        mode: nexus_contracts::ports::StopMode,
+    ) -> PortResult<()> {
+        let input = self.harness_for(recipient)?;
+        let result = match mode {
+            nexus_contracts::ports::StopMode::DeliverQueued => input.stop_active_turn().await,
+            nexus_contracts::ports::StopMode::InterruptOnly => input.interrupt_active_turn().await,
+        };
+        result.map_err(|message| ContractError {
+            code: -32004,
+            message,
+        })
     }
 
     /// Native compaction for a HEADED harness: ask the bound harness input to run its compaction

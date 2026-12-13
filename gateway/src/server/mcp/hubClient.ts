@@ -15,6 +15,7 @@ import type { ApiResponse, GatewayCallerIdentity } from "@server/api/http";
 import { fail, ok } from "@server/api/http";
 import { Kind } from "@shared/types";
 import { isLocalOperator } from "./acl";
+import { isPrivilegedAgent } from "@server/permissions/authorize";
 import {
   createMcpHubDiscovery,
   type McpHubEndpoint,
@@ -139,7 +140,8 @@ export function hubIdentityFor(caller: GatewayCallerIdentity): HubTokenRequest {
  * its own provider.
  */
 function mayActOnOthersProviders(caller: GatewayCallerIdentity): boolean {
-  return isLocalOperator(caller);
+  // T-1296: a privileged agent has the operator's authority over other providers.
+  return isLocalOperator(caller) || isPrivilegedAgent(caller);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

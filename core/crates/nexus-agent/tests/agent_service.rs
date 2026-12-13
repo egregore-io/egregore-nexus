@@ -415,6 +415,7 @@ async fn adapter_init_failure_surfaces_errored_status_and_retains_session() {
         headless: false,
         backend: None,
         auto_reply: None,
+        launch_config: None,
     };
     let err = agent
         .launch(req)
@@ -1063,6 +1064,12 @@ fn is_harness_alive_returns_some_false_for_errored_session() {
         Some(false),
         "is_harness_alive must return Some(false) for an errored ACP session"
     );
+    assert_eq!(
+        agent.native_owner_alive(&session),
+        Some(true),
+        "errored readiness is not proof that the retained native process exited"
+    );
+    assert_eq!(agent.native_owner_alive(&SessionId("absent".into())), None);
 }
 
 /// A live-relay adapter that streams one model event for the turn, then holds the turn open
@@ -1214,9 +1221,11 @@ async fn sink() {
 async fn acp_bus_without_a_model_event_settles_at_completion() {
     // P1-5: advertised commands or a compaction notice before the model saw the prompt are not
     // its receipt.
-    for (settles_early, stream_model_event, stream_noise_first) in
-        [(true, false, false), (false, true, false), (true, false, true)]
-    {
+    for (settles_early, stream_model_event, stream_noise_first) in [
+        (true, false, false),
+        (false, true, false),
+        (true, false, true),
+    ] {
         let sink = RecordingSink::default();
         let agent = Agent::new(
             AdapterRegistry::with_builtins(),
@@ -1250,5 +1259,82 @@ async fn acp_bus_without_a_model_event_settles_at_completion() {
         assert!(!turn.is_finished());
         adapter.release.add_permits(1);
         turn.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn recovery_cleanup_evidence_requires_exact_native_owner_to_be_absent() {
+    struct CleanupProbe {
+        alive: std::sync::atomic::AtomicBool,
+        refuse_cleanup: bool,
+    }
+    #[async_trait]
+    impl Adapter for CleanupProbe {
+        async fn open_session(&self) -> Result<(), NexusError> {
+            self.alive.store(true, Ordering::SeqCst);
+            Err(NexusError::Adapter("native open rejected".into()))
+        }
+        async fn resume(&self, _: &str) -> Result<(), NexusError> {
+            self.open_session().await
+        }
+        async fn inject(&self, _: String) -> Result<(), AdapterInjectError> {
+            panic!("cleanup cannot inject")
+        }
+        async fn stream_updates(&self) -> Result<Vec<StreamEvent>, NexusError> {
+            Ok(Vec::new())
+        }
+        async fn kill(&self) {
+            if !self.refuse_cleanup {
+                self.alive.store(false, Ordering::SeqCst);
+            }
+        }
+        fn is_alive(&self) -> bool {
+            self.alive.load(Ordering::SeqCst)
+        }
+    }
+    for refuse_cleanup in [false, true] {
+        let adapter = Arc::new(CleanupProbe {
+            alive: std::sync::atomic::AtomicBool::new(false),
+            refuse_cleanup,
+        });
+        let mut registry = AdapterRegistry::new();
+        let owned = adapter.clone();
+        let kind = HarnessId::new("other").unwrap();
+        registry.register(&kind, Arc::new(move |_| owned.clone() as Arc<dyn Adapter>));
+        let sink = RecordingSink::default();
+        let agent = Agent::new(registry, Arc::new(StubIdentity), Arc::new(sink.clone()));
+        let session = SessionId("s_cleanup_evidence".into());
+        let result = agent
+            .spawn_unpublished_session_with_cleanup_evidence(
+                session.clone(),
+                "cleanup",
+                "demo",
+                agent.prepare_adapter(&kind).unwrap(),
+                None,
+                Vec::new(),
+                Some("native-root"),
+                None,
+                None,
+                nexus_agent::service::AcpResumeFallback::RefuseFreshSession,
+                None,
+                None,
+                Vec::new(),
+                None,
+            )
+            .await;
+        let failure = match result {
+            Err(failure) => failure,
+            Ok(_) => panic!("open must fail"),
+        };
+        assert_eq!(failure.native_owner_absent, !refuse_cleanup);
+        assert_eq!(
+            agent.native_owner_alive(&session),
+            None,
+            "unpublished failures must not install a binding"
+        );
+        assert!(
+            sink.events().is_empty(),
+            "cleanup must create no native input or turn events"
+        );
     }
 }

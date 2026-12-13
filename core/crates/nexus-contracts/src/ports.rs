@@ -398,6 +398,17 @@ pub trait IdentityPort: Send + Sync {
     async fn set_resume_key(&self, _session: &SessionId, _resume_key: &str) -> PortResult<()> {
         Ok(())
     }
+
+    /// Ensure the node's durable human owner identity (`h_*`) exists in `nexus-identity`,
+    /// is bound to the `"local-operator"` human session, and has been projected to Gateway.
+    /// Default returns `Ok(None)` so minimal unit-test doubles need not implement it.
+    async fn ensure_owner_identity(
+        &self,
+        _project: &str,
+        _fallback_name: &str,
+    ) -> PortResult<Option<AgentId>> {
+        Ok(None)
+    }
 }
 
 /// Inbox + bell + per-agent loop (backend §2). Implemented by `nexus-dispatch`.
@@ -831,6 +842,15 @@ pub trait BusTurnCompletionObserver: Send + Sync {
     fn on_bus_turn_aborted(&self, _session_id: &SessionId, _turn_token: BusTurnToken) {}
 }
 
+/// Private adapter policy for an explicit Stop; this is not a wire or delivery receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopMode {
+    /// Interrupt only; do not authorize a native queued-input key afterwards.
+    InterruptOnly,
+    /// The verified operator also authorizes release of captured owned queued input.
+    DeliverQueued,
+}
+
 /// Drives ACP `session/prompt` and relays `session/update` (backend §2.3). Implemented by `nexus-agent`.
 #[async_trait]
 pub trait AgentTurnExecutionPort: Send + Sync {
@@ -991,6 +1011,12 @@ pub trait AgentTurnExecutionPort: Send + Sync {
         }
     }
 
+    /// Observe live TUI native queue tray and send-now state for headed harnesses (T-1095/T-1120).
+    /// Returns `None` for harnesses without a TUI queue tray.
+    fn observe_native_queue(&self, _recipient: &SessionId) -> Option<crate::NativeQueueState> {
+        None
+    }
+
     /// Request a bounded, observation-only native reread after an explicit control action.
     /// This must not submit input, change turn state, or infer idle from a deadline. Backends
     /// without a polling observer need no wake; their protocol events remain authoritative.
@@ -1003,6 +1029,13 @@ pub trait AgentTurnExecutionPort: Send + Sync {
             code: crate::codes::METHOD_NOT_FOUND,
             message: "this harness does not support redirecting an active turn".into(),
         })
+    }
+
+    /// Explicit operator Stop. Native backends may retain exact-turn settlement and release
+    /// their already-owned queued input afterwards. An interrupt acknowledgment is not terminal
+    /// or delivery proof; ordinary mail and legacy redirect keep their separate paths.
+    async fn stop_active_turn(&self, recipient: &SessionId, _mode: StopMode) -> PortResult<()> {
+        self.interrupt_active_turn(recipient).await
     }
 
     /// Trigger native CONTEXT COMPACTION on `recipient`'s session. Transport-specific:
@@ -1072,6 +1105,14 @@ pub trait AgentTurnExecutionPort: Send + Sync {
     /// a terminal write. Explicit boundary-timed mail and non-opted-in backends keep their policy.
     fn accepts_prompt_while_busy(&self, recipient: &SessionId) -> bool {
         self.busy_input_behavior(recipient) != BusyInputBehavior::NexusMainTurnQueue
+    }
+
+    /// Whether queued operator `harness.prompt` commands (`mode=queue`) may be claimed and admitted
+    /// while `recipient` has an active turn. Defaults to [`accepts_prompt_while_busy`](Self::accepts_prompt_while_busy);
+    /// harnesses that reserve native composer queuing for bus mail override this to `false` so
+    /// queued operator prompts remain in `command_intents` until the active turn finishes.
+    fn admits_operator_prompt_while_busy(&self, recipient: &SessionId) -> bool {
+        self.accepts_prompt_while_busy(recipient)
     }
 
     /// The concrete adapter's ordinary input mechanism. Never infer this from "headed" alone,
@@ -1218,4 +1259,11 @@ pub trait EventSink: Send + Sync {
     /// This is not a new spawn or a compatibility presence transition. The production sink
     /// re-reads and validates both identities; embedders without projections remain unchanged.
     async fn project_runtime_binding(&self, _session: &SessionId, _agent: &AgentId) {}
+
+    /// Re-emit the current runtime descriptor for a live binding after the Gateway accepted a
+    /// projection loss (T-1004), bypassing any already-projected dedupe. Sinks without a Gateway
+    /// projection ignore it.
+    async fn resync_runtime_binding(&self, session: &SessionId, agent: &AgentId) {
+        self.project_runtime_binding(session, agent).await;
+    }
 }

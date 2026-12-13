@@ -423,6 +423,16 @@ impl MuxScreen {
             .contains(Flags::INVERSE)
     }
 
+    /// Whether visible cell `(row, col)` (0-indexed) has the faint/dim (`SGR 2`) attribute.
+    pub fn cell_is_dim(&self, row: u16, col: u16) -> bool {
+        if row >= self.rows || col >= self.cols {
+            return false;
+        }
+        self.term.grid()[Line(i32::from(row))][Column(usize::from(col))]
+            .flags
+            .contains(Flags::DIM)
+    }
+
     /// Whether visible cell `(row, col)` is whitespace or matches the foreground color of
     /// `(ref_row, ref_col)`, and `(ref_row, ref_col)` uses a non-default foreground color.
     pub fn cell_blank_or_matches_non_default_fg(

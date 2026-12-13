@@ -29,7 +29,7 @@ pub use nexus_harness_hermes::gateway_profile::{
     write_hermes_gateway_profile, write_hermes_gateway_profile_with_mcp_hub, HermesGatewayProfile,
 };
 use nexus_harness_hermes::hooks as hermes_hooks;
-use nexus_pty::TurnCompletionEvidence;
+use nexus_pty::{NativeTurnResult, TurnAcceptanceObserver, TurnCompletionEvidence};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::task::JoinHandle;
@@ -56,6 +56,7 @@ struct BridgeState {
     awaiting_id: Option<String>,
     awaiting_text: Option<String>,
     awaiting_receipt_kind: Option<InputReceiptKind>,
+    turn_observer: Option<Arc<dyn TurnAcceptanceObserver>>,
     native_started: bool,
     processing_started_id: Option<String>,
     delivered_id: Option<String>,
@@ -63,6 +64,22 @@ struct BridgeState {
     model: Option<ModelCapture>,
     config: model_config::ModelConfiguration,
     adapter_owner: Option<uuid::Uuid>,
+    model_state_publisher: Option<Arc<dyn Fn(Value) + Send + Sync>>,
+    decision_port: Option<Arc<dyn nexus_harness_core::HookDecisionPort>>,
+}
+
+/// Receipts and projections from the active adapter use the same FIFO, so a
+/// fast terminal result cannot overtake its own processing-start callback.
+enum BridgeEvent {
+    Projection(WsEvent),
+    Accepted(Arc<dyn TurnAcceptanceObserver>),
+    Terminal(Arc<dyn TurnAcceptanceObserver>, NativeTurnResult),
+}
+
+fn emit_bridge_event(tx: Option<&mpsc::UnboundedSender<BridgeEvent>>, event: BridgeEvent) {
+    if let Some(tx) = tx {
+        let _ = tx.send(event);
+    }
 }
 
 struct ModelCapture {
@@ -329,6 +346,7 @@ pub struct HermesGatewayBridge {
     /// so the running turn is held here until its completion callback acks (or the lane-readiness
     /// bound). New input defers while it is held; it is never interrupted.
     turn: Arc<AsyncMutex<()>>,
+    event_tx: Option<mpsc::UnboundedSender<BridgeEvent>>,
     hooks: Arc<HookRecorder>,
 }
 
@@ -618,11 +636,17 @@ impl HermesGatewayBridge {
         ));
         let handle = tokio::runtime::Handle::try_current().ok();
         let event_tx = handle.as_ref().map(|rt| {
-            let (tx, mut rx) = mpsc::unbounded_channel::<WsEvent>();
+            let (tx, mut rx) = mpsc::unbounded_channel::<BridgeEvent>();
             let sink = events.clone();
             rt.spawn(async move {
                 while let Some(event) = rx.recv().await {
-                    sink.emit(event).await;
+                    match event {
+                        BridgeEvent::Projection(event) => sink.emit(event).await,
+                        BridgeEvent::Accepted(observer) => observer.accepted().await,
+                        BridgeEvent::Terminal(observer, result) => {
+                            observer.native_result(result).await;
+                        }
+                    }
                 }
             });
             tx
@@ -633,6 +657,7 @@ impl HermesGatewayBridge {
             endpoint,
             delivery: Default::default(),
             turn: Arc::new(AsyncMutex::new(())),
+            event_tx: event_tx.clone(),
             hooks: hooks.clone(),
         });
         thread::Builder::new()
@@ -675,10 +700,27 @@ impl HermesGatewayBridge {
         let _ = self.hooks.port.set(port);
     }
 
+    /// Attach a [`nexus_harness_core::HookDecisionPort`] so Hermes gateway approval requests
+    /// flow through the unified Nexus permissions lane.
+    pub fn attach_decision_port(&self, port: Arc<dyn nexus_harness_core::HookDecisionPort>) {
+        let mut guard = self.state.0.lock().unwrap();
+        guard.decision_port = Some(port);
+    }
+
     /// Override the bounded append timeout for [`HookRecordPort`] calls (used in hermetic tests).
     pub fn set_hook_record_timeout(&self, timeout: Duration) {
         let ms = timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
         self.hooks.timeout_ms.store(ms, Ordering::SeqCst);
+    }
+
+    pub fn set_model_state_publisher(&self, publisher: Arc<dyn Fn(Value) + Send + Sync>) {
+        let mut guard = self.state.0.lock().unwrap();
+        guard.model_state_publisher = Some(publisher);
+    }
+
+    #[doc(hidden)]
+    pub fn model_state_snapshot(&self) -> Value {
+        self.model_state()
     }
 
     /// Override the bounded FIFO queue capacity for observational hook records before the worker
@@ -734,14 +776,28 @@ impl HermesGatewayBridge {
     /// callback (or its bounded timeout), but a provider stall after context admission is not
     /// transport loss.
     pub async fn send_rendered_turn(&self, text: &str) -> Result<(), String> {
-        self.send_rendered_turn_with_kind(text, InputReceiptKind::exact_prompt())
+        self.send_rendered_turn_with_kind(text, InputReceiptKind::exact_prompt(), None)
+            .await
+    }
+
+    /// Use the same native delivery lane, retaining the observer only for the
+    /// bridge-generated input ID. The legacy display stream owns no result.
+    pub async fn send_rendered_turn_observed(
+        &self,
+        text: &str,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+    ) -> Result<(), String> {
+        if self.event_tx.is_none() {
+            return Err("Hermes native receipt stream is not available".into());
+        }
+        self.send_rendered_turn_with_kind(text, InputReceiptKind::exact_prompt(), Some(observer))
             .await
     }
 
     /// Trusted bus-origin variant of [`send_rendered_turn`](Self::send_rendered_turn): expects
     /// bus message IDs carried by the submitted `<nexus-batch>` envelope rather than exact text.
     pub async fn send_bus_rendered_turn(&self, text: &str) -> Result<(), String> {
-        self.send_rendered_turn_with_kind(text, InputReceiptKind::bus_from_envelope(text))
+        self.send_rendered_turn_with_kind(text, InputReceiptKind::bus_from_envelope(text), None)
             .await
     }
 
@@ -749,6 +805,7 @@ impl HermesGatewayBridge {
         &self,
         text: &str,
         receipt_kind: InputReceiptKind,
+        observer: Option<Arc<dyn TurnAcceptanceObserver>>,
     ) -> Result<(), String> {
         let operator = crate::daemon::input_priority::is_operator_prompt();
         let wait_until = Instant::now() + OPERATOR_TURN_WAIT;
@@ -776,7 +833,7 @@ impl HermesGatewayBridge {
         let text = text.to_string();
         let state = self.state.clone();
         let (id, confirmed) =
-            tokio::task::spawn_blocking(move || send_blocking(state, &text, receipt_kind))
+            tokio::task::spawn_blocking(move || send_blocking(state, &text, receipt_kind, observer))
                 .await
                 .map_err(gateway_bridge::worker_panic_error)??;
 
@@ -798,6 +855,7 @@ impl HermesGatewayBridge {
         drop(lane);
 
         let state = self.state.clone();
+        let event_tx = self.event_tx.clone();
         tokio::spawn(async move {
             tokio::time::sleep(TURN_COMPLETION_TIMEOUT).await;
             let (lock, cv) = &*state;
@@ -812,6 +870,9 @@ impl HermesGatewayBridge {
                     guard.awaiting_id = None;
                     guard.awaiting_text = None;
                     guard.awaiting_receipt_kind = None;
+                    if let Some(observer) = guard.turn_observer.take() {
+                        emit_bridge_event(event_tx.as_ref(), BridgeEvent::Terminal(observer, NativeTurnResult::Unknown));
+                    }
                 }
                 cv.notify_all();
                 tracing::warn!(turn_id = %id, "{}", gateway_bridge::WARN_TURN_READINESS_TIMEOUT);
@@ -856,6 +917,7 @@ fn send_blocking(
     state: Arc<(Mutex<BridgeState>, Condvar)>,
     text: &str,
     receipt_kind: InputReceiptKind,
+    observer: Option<Arc<dyn TurnAcceptanceObserver>>,
 ) -> Result<(String, bool), String> {
     let id = format!(
         "nexus_turn_{}",
@@ -890,6 +952,7 @@ fn send_blocking(
     guard.awaiting_id = Some(id.clone());
     guard.awaiting_text = Some(text.to_owned());
     guard.awaiting_receipt_kind = Some(receipt_kind);
+    guard.turn_observer = observer;
     guard.native_started = false;
     guard.processing_started_id = None;
     guard.delivered_id = None;
@@ -909,6 +972,9 @@ fn send_blocking(
         guard.awaiting_id = None;
         guard.awaiting_receipt_kind = None;
     }
+    // Returning an unconfirmed receipt is already an admission error; a
+    // subsequent native terminal must never settle a different prompt.
+    guard.turn_observer = None;
     guard.awaiting_text = None;
     Ok((id, false))
 }
@@ -919,7 +985,7 @@ fn handle_client(
     state: Arc<(Mutex<BridgeState>, Condvar)>,
     token: String,
     session: SessionId,
-    event_tx: Option<mpsc::UnboundedSender<WsEvent>>,
+    event_tx: Option<mpsc::UnboundedSender<BridgeEvent>>,
     bell: Bell,
     handle: Option<tokio::runtime::Handle>,
     hooks: Arc<HookRecorder>,
@@ -953,6 +1019,9 @@ fn handle_client(
                         if superseded {
                             guard.model.take();
                             guard.config = Default::default();
+                            if let Some(observer) = guard.turn_observer.take() {
+                                emit_bridge_event(event_tx.as_ref(), BridgeEvent::Terminal(observer, NativeTurnResult::Unknown));
+                            }
                         }
                         guard.adapter = Some(writer);
                         guard.adapter_owner = Some(connection);
@@ -969,20 +1038,31 @@ fn handle_client(
                 }
             }
             Some("model_catalog" | "model_binding" | "model_config_result") => {
-                let (lock, changed) = &*state;
-                let mut guard = lock.lock().unwrap();
-                if subscribed && guard.adapter_owner == Some(connection) {
-                    if frame["t"] == "model_catalog" {
-                        guard.config.register_catalog(&frame["options"]);
-                    } else if frame["t"] == "model_binding" {
-                        guard.config.bind_root(&frame["sessionId"]);
-                    } else if guard
-                        .model_root()
-                        .is_some_and(|root| frame["sessionId"] == root)
-                    {
-                        guard.config.accept_receipt(&frame);
+                let notify = {
+                    let (lock, changed) = &*state;
+                    let mut guard = lock.lock().unwrap();
+                    if subscribed && guard.adapter_owner == Some(connection) {
+                        if frame["t"] == "model_catalog" {
+                            guard.config.register_catalog(&frame["options"]);
+                        } else if frame["t"] == "model_binding" {
+                            guard.config.bind_root(&frame["sessionId"]);
+                        } else if guard
+                            .model_root()
+                            .is_some_and(|root| frame["sessionId"] == root)
+                        {
+                            guard.config.accept_receipt(&frame);
+                        }
+                        changed.notify_all();
+                        guard
+                            .model_state_publisher
+                            .clone()
+                            .map(|cb| (cb, model_config::model_state_from_guard(&guard)))
+                    } else {
+                        None
                     }
-                    changed.notify_all();
+                };
+                if let Some((cb, snapshot)) = notify {
+                    cb(snapshot);
                 }
             }
             Some("telemetry") => {
@@ -1038,7 +1118,7 @@ fn handle_client(
                                 .unwrap_or_else(InputReceiptKind::exact_prompt);
                             match frame.get("text").and_then(Value::as_str) {
                                 Some(text) => matches_input_with_kind(&kind, expected, text),
-                                None => !kind.is_bus(),
+                                None => !kind.is_bus() && guard.turn_observer.is_none(),
                             }
                         });
                         if guard.adapter_owner == Some(connection)
@@ -1046,6 +1126,11 @@ fn handle_client(
                         {
                             guard.native_started = true;
                             if matches {
+                                if guard.processing_started_id.as_deref() != Some(id) {
+                                    if let Some(observer) = guard.turn_observer.clone() {
+                                        emit_bridge_event(event_tx.as_ref(), BridgeEvent::Accepted(observer));
+                                    }
+                                }
                                 guard.processing_started_id = Some(id.to_string());
                                 cv.notify_all();
                             }
@@ -1079,6 +1164,19 @@ fn handle_client(
                         if guard.adapter_owner == Some(connection)
                             && guard.awaiting_id.as_deref() == Some(id)
                         {
+                            if let Some(observer) = guard.turn_observer.take() {
+                                let outcome = if guard.processing_started_id.as_deref() == Some(id) {
+                                    match frame["outcome"].as_str() {
+                                        Some("success") => NativeTurnResult::Completed,
+                                        Some("cancelled") => NativeTurnResult::Cancelled,
+                                        Some("failure") => NativeTurnResult::Failed,
+                                        _ => NativeTurnResult::Unknown,
+                                    }
+                                } else {
+                                    NativeTurnResult::Unknown
+                                };
+                                emit_bridge_event(event_tx.as_ref(), BridgeEvent::Terminal(observer, outcome));
+                            }
                             // Backward-compatible with an adapter generated by an older daemon: its
                             // terminal receipt is also sufficient context-acceptance evidence.
                             if !guard
@@ -1113,6 +1211,66 @@ fn handle_client(
                         }
                         hooks.enqueue_record(handle.as_ref(), &session, "turn.delivered", payload);
                     }
+                }
+            }
+            Some("approval_request") => {
+                let req_id = frame
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("hermes:{}:{}", session.0, uuid::Uuid::new_v4().simple()));
+                let port = state.0.lock().unwrap().decision_port.clone();
+                let decision = if let Some(port) = port {
+                    let perm_req = nexus_harness_core::PermissionRequestRecord {
+                        request_id: req_id.clone(),
+                        session_id: session.0.clone(),
+                        runtime_id: session.0.clone(),
+                        harness: "hermes".to_string(),
+                        mode: nexus_harness_core::HarnessMode::Headed,
+                        tool_call_id: frame
+                            .get("tool_call_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("hermes_approval")
+                            .to_string(),
+                        tool_title: frame
+                            .get("title")
+                            .or_else(|| frame.get("command"))
+                            .and_then(Value::as_str)
+                            .map(|s| s.chars().take(160).collect()),
+                        options: vec![
+                            nexus_harness_core::PermissionOptionSpec {
+                                option_id: "allow_once".to_string(),
+                                name: "Allow once".to_string(),
+                                kind: nexus_harness_core::PermissionOptionKindSpec::AllowOnce,
+                            },
+                            nexus_harness_core::PermissionOptionSpec {
+                                option_id: "reject_once".to_string(),
+                                name: "Deny".to_string(),
+                                kind: nexus_harness_core::PermissionOptionKindSpec::RejectOnce,
+                            },
+                        ],
+                        deadline_ms: Some(300_000),
+                        raw_input: Some(frame.clone()),
+                    };
+                    match handle.as_ref().map(|h| h.block_on(port.request_permission(perm_req))) {
+                        Some(Ok(nexus_harness_core::PermissionDecisionOutcome::Selected {
+                            option_id,
+                            ..
+                        })) if option_id == "allow_once" || option_id == "allow_always" => "allow",
+                        _ => "deny",
+                    }
+                } else {
+                    "deny"
+                };
+                let reply = json!({
+                    "type": "approval_response",
+                    "request_id": req_id,
+                    "decision": decision,
+                });
+                let mut guard = state.0.lock().unwrap();
+                if let Some(adapter) = guard.adapter.as_mut() {
+                    let _ = writeln!(adapter, "{reply}");
+                    let _ = adapter.flush();
                 }
             }
             Some("agent_update") => {
@@ -1151,9 +1309,7 @@ fn handle_client(
                 if kind == AgentUpdateKind::TurnEnd {
                     bell.ring(&session);
                 }
-                if let Some(tx) = &event_tx {
-                    let _ = tx.send(event);
-                }
+                emit_bridge_event(event_tx.as_ref(), BridgeEvent::Projection(event));
             }
             _ => {}
         }
@@ -1163,6 +1319,9 @@ fn handle_client(
         if guard.adapter_owner == Some(connection) {
             guard.model.take();
             guard.config = Default::default();
+            if let Some(observer) = guard.turn_observer.take() {
+                emit_bridge_event(event_tx.as_ref(), BridgeEvent::Terminal(observer, NativeTurnResult::Unknown));
+            }
             state.1.notify_all();
         }
     }

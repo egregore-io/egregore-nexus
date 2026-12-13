@@ -246,6 +246,62 @@ impl<'a> Messages<'a> {
             auto_reply,
         })
     }
+
+    /// Return `(project, from_name)` pairs for non-notification, non-remote DM/thread messages in
+    /// `message_ids` so pre-injection terminal settlements can notify local agent senders without
+    /// looping on `Kind::Notification` or double-reporting remote peer deliveries.
+    pub async fn local_failure_notice_senders(
+        &self,
+        message_ids: &[MessageId],
+    ) -> Result<Vec<(String, String)>, NexusError> {
+        if message_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids_json = serde_json::to_string(
+            &message_ids
+                .iter()
+                .map(|id| id.0.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .map_err(store_msg)?;
+        let mut rows = self
+            .store
+            .conn
+            .query(
+                "SELECT project, from_name, kind, provenance, metadata_json
+                 FROM messages
+                 WHERE message_id IN (SELECT value FROM json_each(?1))",
+                params![ids_json],
+            )
+            .await
+            .map_err(store_err)?;
+
+        let mut results = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            let project = get_text(&row, 0)?;
+            let from_name = get_text(&row, 1)?;
+            let kind = get_text(&row, 2)?;
+            if !matches!(kind.as_str(), "dm" | "thread") {
+                continue;
+            }
+            let provenance_raw = get_text(&row, 3)?;
+            let Ok(provenance) = serde_json::from_str::<Provenance>(&provenance_raw) else {
+                continue;
+            };
+            if provenance.kind == Kind::Notification {
+                continue;
+            }
+            if let Some(meta_raw) = get_opt_text(&row, 4)? {
+                if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta_raw) {
+                    if meta.get("peer").is_some_and(|v| !v.is_null()) {
+                        continue;
+                    }
+                }
+            }
+            results.push((project, from_name));
+        }
+        Ok(results)
+    }
 }
 
 fn row_to_message(row: &libsql::Row) -> Result<Message, NexusError> {

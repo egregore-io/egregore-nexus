@@ -1,0 +1,17 @@
+version = 1
+id = "action-board-attribution-tool-calls"
+event = "tool_calls"
+order = 20
+timeout_ms = 2000
+on_failure = "continue"
+enabled = true
+
+[handler]
+kind = "local"
+entry = "action-board-attribution/entry.mjs"
+entrypoint = "actionBoardAttributionToolCalls"
+run = ["/usr/bin/env", "node", "{entry}"]
+pass_env = [
+  "HOME",
+  "LENS_ATTRIBUTION_SPOOL_DIR",
+]

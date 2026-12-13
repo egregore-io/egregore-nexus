@@ -26,9 +26,9 @@ pub use adapter::hermes::skill::write_hermes_mcp_config;
 pub use adapter::opencode::harness::write_opencode_mcp_config;
 pub use adapter::{
     Adapter, AdapterInjectError, AdapterProviderError, AdapterProviderLimit, HermesAdapter,
-    MockAdapter, StreamEvent,
+    MockAdapter, NativeSteerError, NativeSteerOutcome, StreamEvent,
 };
 pub use error::AgentError;
 pub use launcher::Launcher;
 pub use registry::{AdapterFactory, AdapterRegistry};
-pub use service::Agent;
+pub use service::{AcpIdleTeardownGuard, Agent};

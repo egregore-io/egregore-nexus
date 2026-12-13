@@ -42,6 +42,7 @@ use crate::bell::Bell;
 use crate::delivery_timing::{delivery_action_with_native_queue, DeliveryAction};
 use crate::drain::InboxDrainer;
 use crate::wake_policy::{AgentState, WakeDecision, WakePolicy};
+use crate::AgentRegistry;
 
 /// Daemon-to-agent delivery is model context, not a human preview. The CLI `listen` path still
 /// applies `msg_preview_chars`; the per-agent loop must preserve full bodies so agents do not make
@@ -549,6 +550,20 @@ async fn run(session: SessionId, deps: LoopDeps) {
                 break;
             }
             operator_action_hold.storage_retry.clear();
+            let timeline_ids = batch
+                .message_ids
+                .iter()
+                .map(|id| id.0.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            tracing::info!(
+                target: nexus_common::log::DELIVERY_TIMELINE_TARGET,
+                stage = "queued",
+                session = %session,
+                message_ids = %timeline_ids,
+                count = batch.counts.total,
+                "delivery timeline: queued for consumer"
+            );
 
             // Inject the whole batch as a single turn. The await is BOUNDED: adapters that wait
             // for harness turn-completion (structured app-server RPC or ACP transports) can hang
@@ -594,6 +609,15 @@ async fn run(session: SessionId, deps: LoopDeps) {
                                     count = batch.counts.total,
                                     "turn injected; marking delivered"
                                 );
+                                tracing::info!(
+                                    target: nexus_common::log::DELIVERY_TIMELINE_TARGET,
+                                    stage = "receipt",
+                                    session = %session,
+                                    message_ids = %timeline_ids,
+                                    outcome = "delivered",
+                                    detail = "turn_injected",
+                                    "delivery timeline: receipt"
+                                );
                                 if operator_action_hold.active {
                                     operator_action_hold.clear_all();
                                     deps.registry.compare_and_set(
@@ -616,6 +640,17 @@ async fn run(session: SessionId, deps: LoopDeps) {
                                     reason = %reason,
                                     count = batch.counts.total,
                                     "pre-entry delivery deferred; restoring notified batch for retry"
+                                );
+                                tracing::info!(
+                                    target: nexus_common::log::DELIVERY_TIMELINE_TARGET,
+                                    stage = "gate_decision",
+                                    session = %session,
+                                    label = "dispatch",
+                                    message_ids = %timeline_ids,
+                                    decision = "deferred",
+                                    reason = %reason,
+                                    matched_words = "-",
+                                    "delivery timeline: gate decision"
                                 );
                                 deferred_loop.record_and_warn(
                                     &session,
@@ -652,6 +687,17 @@ async fn run(session: SessionId, deps: LoopDeps) {
                                     reason = %reason,
                                     count = batch.counts.total,
                                     "operator action required; holding pre-entry delivery for retry"
+                                );
+                                tracing::info!(
+                                    target: nexus_common::log::DELIVERY_TIMELINE_TARGET,
+                                    stage = "gate_decision",
+                                    session = %session,
+                                    label = "dispatch",
+                                    message_ids = %timeline_ids,
+                                    decision = "held",
+                                    reason = "operator_action",
+                                    matched_words = %reason,
+                                    "delivery timeline: gate decision"
                                 );
                                 let failed_restore_ids =
                                     restore_deferred_batch(&session, &inbox, &batch).await;
@@ -1248,6 +1294,35 @@ enum QueueBatchOutcome {
     },
 }
 
+async fn restore_rejected_steer_batch(
+    session: &SessionId,
+    inbox: &Inbox<'_>,
+    batch: &NexusBatch,
+) -> Vec<MessageId> {
+    let mut failed_ids = Vec::new();
+    for id in &batch.message_ids {
+        match inbox.restore_rejected_steer(id, session).await {
+            Ok(1) => {}
+            Ok(affected) => tracing::error!(
+                %session,
+                message = %id,
+                affected,
+                "rejected steer claim was not restored exactly once (stale or already settled); releasing restore obligation"
+            ),
+            Err(restore_error) => {
+                tracing::error!(
+                    error = %restore_error,
+                    %session,
+                    message = %id,
+                    "rejected steer claim restore failed; retaining supervised restore obligation"
+                );
+                failed_ids.push(id.clone());
+            }
+        }
+    }
+    failed_ids
+}
+
 async fn restore_deferred_batch(
     session: &SessionId,
     inbox: &Inbox<'_>,
@@ -1316,7 +1391,8 @@ fn parse_operator_action_deferred_contract(error: &nexus_contracts::ContractErro
 }
 
 fn delivery_uncertain_contract(error: &nexus_contracts::ContractError) -> bool {
-    error.message.starts_with("headed_delivery_uncertain:")
+    error.code == nexus_contracts::codes::DELIVERY_UNCERTAIN
+        || error.message.starts_with("headed_delivery_uncertain:")
 }
 
 fn parse_pre_entry_deferred_contract(error: &nexus_contracts::ContractError) -> Option<&str> {
@@ -1399,11 +1475,12 @@ async fn queue_claimed_batch(
         }
         Ok(Err(error)) if native_steer_was_not_admitted(&error) => {
             // The ordinary queue port may implement a non-cancelling native steer. A rejected
-            // precondition proves this input was not admitted; retain it for the main boundary.
+            // precondition proves this input was not admitted; retain it for the main boundary
+            // while keeping the RPC-boundary attempt count via `restore_rejected_steer`.
             QueueBatchOutcome::Deferred {
                 delay: BOUNDARY_RECHECK_DELAY,
                 reason: error.message,
-                failed_restore_ids: restore_deferred_batch(session, inbox, batch).await,
+                failed_restore_ids: restore_rejected_steer_batch(session, inbox, batch).await,
             }
         }
         Ok(Err(error)) if parse_pre_entry_deferred_contract(&error).is_some() => {
@@ -1524,9 +1601,14 @@ fn settle_natively_queued_batch(
 
 fn native_steer_was_not_admitted(error: &nexus_contracts::ContractError) -> bool {
     error.code == nexus_contracts::codes::ACTIVE_TURN_REQUIRED
+        || error.code == -32002
         || matches!(
             error.message.as_str(),
-            "cannot steer a review turn" | "cannot steer a compact turn"
+            "cannot steer a review turn"
+                | "cannot steer a compact turn"
+                | "native ACP request capacity refused"
+                | "native ACP submission capacity refused"
+                | "ACP native Stop settlement is pending; prompt was not submitted"
         )
 }
 
@@ -1657,7 +1739,6 @@ async fn handle_inject_error(
             .mark_delivery_error(id, session, code, &reason, details.as_deref())
             .await
         {
-            Ok(1) if code == DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE => {}
             Ok(1) => project_delivery_settlement(session, deps, inbox, id).await,
             Ok(affected) => tracing::error!(
                 %session,
@@ -1759,7 +1840,73 @@ async fn notify_operator_action_hold(
          Your message is queued and will be delivered automatically once setup completes.",
         session.0
     );
-    emit_sender_delivery_notices(session, deps, &senders, &body, true).await;
+    emit_sender_delivery_notices_with_ports(
+        session,
+        &deps.store,
+        &deps.events,
+        Some((&deps.registry, &deps.bell)),
+        &deps.project,
+        &senders,
+        &body,
+        true,
+    )
+    .await;
+}
+
+/// Notify local agent senders when a receiver fails delivery terminally (either on harness
+/// injection failure/timeout or on daemon pre-injection dead/unreachable settlement).
+///
+/// Anti-loop: callers filter out `Kind::Notification` messages before building `senders`, and the
+/// emitted notice itself uses `Kind::Notification` with `emit_even_without_session = false`.
+pub async fn notify_terminal_delivery_failure_to_senders(
+    recipient_session: &SessionId,
+    store: &Store,
+    events: &Arc<dyn EventSink>,
+    wake: Option<(&AgentRegistry, &Bell)>,
+    default_project: &str,
+    senders: &[String],
+    code: &str,
+    reason: &str,
+) {
+    let sessions = Sessions::new(store);
+    let recipient_label = sessions
+        .find_by_session_id(recipient_session)
+        .await
+        .ok()
+        .flatten()
+        .map(|row| row.display_name().to_string())
+        .unwrap_or_else(|| recipient_session.0.clone());
+
+    let mut seen = HashSet::new();
+    let mut unique_senders = Vec::new();
+    for raw in senders {
+        let sender = raw.trim();
+        if sender.is_empty() || sender == recipient_label || sender == recipient_session.0 {
+            continue;
+        }
+        if seen.insert(sender.to_string()) {
+            unique_senders.push(sender.to_string());
+        }
+    }
+    if unique_senders.is_empty() {
+        return;
+    }
+
+    let body = format!(
+        "Delivery to {recipient_label} ({}) failed ({code}): {reason}.",
+        recipient_session.0
+    );
+    emit_sender_delivery_notices_with_ports(
+        recipient_session,
+        store,
+        events,
+        wake,
+        default_project,
+        &unique_senders,
+        &body,
+        false,
+    )
+    .await;
 }
 
 async fn notify_terminal_delivery_failure(
@@ -1769,52 +1916,45 @@ async fn notify_terminal_delivery_failure(
     code: &str,
     reason: &str,
 ) {
-    let sessions = Sessions::new(&deps.store);
-    let recipient_label = sessions
-        .find_by_session_id(session)
-        .await
-        .ok()
-        .flatten()
-        .map(|row| row.display_name().to_string())
-        .unwrap_or_else(|| session.0.clone());
-
-    let mut seen = HashSet::new();
-    let mut senders = Vec::new();
-    for msg in batch.dms.iter().chain(batch.threads.iter()) {
-        if msg.kind == Kind::Notification {
-            continue;
-        }
-        let sender = msg.from.trim();
-        if sender.is_empty() || sender == recipient_label || sender == session.0 {
-            continue;
-        }
-        if seen.insert(sender.to_string()) {
-            senders.push(sender.to_string());
-        }
-    }
+    let senders: Vec<String> = batch
+        .dms
+        .iter()
+        .chain(batch.threads.iter())
+        .filter(|msg| msg.kind != Kind::Notification)
+        .map(|msg| msg.from.clone())
+        .collect();
     if senders.is_empty() {
         return;
     }
-
-    let body = format!(
-        "Delivery to {recipient_label} ({}) failed ({code}): {reason}.",
-        session.0
-    );
-    emit_sender_delivery_notices(session, deps, &senders, &body, false).await;
+    notify_terminal_delivery_failure_to_senders(
+        session,
+        &deps.store,
+        &deps.events,
+        Some((&deps.registry, &deps.bell)),
+        &deps.project,
+        &senders,
+        code,
+        reason,
+    )
+    .await;
 }
 
-async fn emit_sender_delivery_notices(
+#[allow(clippy::too_many_arguments)]
+async fn emit_sender_delivery_notices_with_ports(
     recipient_session: &SessionId,
-    deps: &LoopDeps,
+    store: &Store,
+    events: &Arc<dyn EventSink>,
+    wake: Option<(&AgentRegistry, &Bell)>,
+    default_project: &str,
     senders: &[String],
     body: &str,
     emit_even_without_session: bool,
 ) {
-    let sessions = Sessions::new(&deps.store);
-    let messages = Messages::new(&deps.store);
-    let inbox = Inbox::new(&deps.store);
+    let sessions = Sessions::new(store);
+    let messages = Messages::new(store);
+    let inbox = Inbox::new(store);
     for sender in senders {
-        let sender_row = match sessions.find_by_name(&deps.project, sender).await {
+        let sender_row = match sessions.find_by_name(default_project, sender).await {
             Ok(Some(row)) => Some(row),
             Ok(None) => sessions
                 .find_by_name_any_project(sender)
@@ -1833,7 +1973,12 @@ async fn emit_sender_delivery_notices(
 
         let notice = Message {
             id: nexus_common::new_message_id(),
-            project: ProjectId(deps.project.clone()),
+            project: ProjectId(
+                sender_row
+                    .as_ref()
+                    .map(|row| row.project.clone())
+                    .unwrap_or_else(|| default_project.to_string()),
+            ),
             from: "nexus".to_string(),
             scope: Scope::Dm,
             thread: None,
@@ -1873,20 +2018,20 @@ async fn emit_sender_delivery_notices(
                     sender_session = %row.session_id,
                     "failed to enqueue sender delivery notice"
                 );
-            } else if WakePolicy::should_wake(
-                deps.registry.get(&row.session_id),
-                Kind::Notification,
-            ) != WakeDecision::Hold
-            {
-                deps.bell.ring(&row.session_id);
+            } else if let Some((registry, bell)) = wake {
+                if WakePolicy::should_wake(registry.get(&row.session_id), Kind::Notification)
+                    != WakeDecision::Hold
+                {
+                    bell.ring(&row.session_id);
+                }
             }
         }
         if let Ok(effects) = messages.gateway_projection_effects(&notice.id).await {
             for effect in effects {
-                deps.events.project(effect).await;
+                events.project(effect).await;
             }
         }
-        deps.events
+        events
             .emit(WsEvent::NotificationReceived {
                 notif_id: notice.id,
                 routed_to: vec![sender.clone()],

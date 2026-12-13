@@ -26,6 +26,11 @@ use serde_json::json;
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
+use nexus_contracts::{
+    McpGrantAuditRequest, McpGrantAuditResponse, McpGrantEffect, McpGrantEffectiveRequest,
+    McpGrantEffectiveResponse, McpGrantListRequest, McpGrantListResponse, McpGrantMutationResponse,
+    McpGrantResetRequest, McpGrantResetResponse, McpGrantSetRequest,
+};
 use nexus_mcp_hub::broker::{BrokerClient, BrokerMode, StubBrokerClient};
 use nexus_mcp_hub::browser_pool::PlaywrightPoolConfig;
 use nexus_mcp_hub::builtin_bus::NexusBusProvider;
@@ -33,6 +38,9 @@ use nexus_mcp_hub::focus::FocusDefaults;
 use nexus_mcp_hub::tokens::generate_admin_token;
 use nexus_mcp_hub::vault::open_default_vault;
 use nexus_mcp_hub::{HubConfig, McpHub, DEFAULT_HUB_BIND};
+
+use crate::cli::render::finish_with;
+use crate::cli::store_client::StoreClient;
 
 use super::mcp_hub_broker::LiveBrokerClient;
 
@@ -52,6 +60,99 @@ pub enum McpHubCmd {
     Run(McpHubRunArgs),
     /// Inspect MCP Hub configuration, vault backend, and default focus settings.
     Doctor(McpHubDoctorArgs),
+    /// Grant an agent access to an MCP provider or tool (local human owner only).
+    Grant {
+        /// Durable `a_*` agent id or unique agent name.
+        agent: String,
+        /// Target: `*`, `<provider>`, or `<provider>/<tool>` (also accepts `<provider>__<tool>`).
+        target: String,
+        /// Optional audit note explaining why this grant was added.
+        #[arg(long)]
+        note: Option<String>,
+        /// Compare-and-set revision guard.
+        #[arg(long)]
+        expected_revision: Option<u64>,
+    },
+    /// Revoke (deny) an agent's access to an MCP provider or tool (local human owner only).
+    Revoke {
+        /// Durable `a_*` agent id or unique agent name.
+        agent: String,
+        /// Target: `*`, `<provider>`, or `<provider>/<tool>` (also accepts `<provider>__<tool>`).
+        target: String,
+        /// Optional audit note explaining why this access was revoked.
+        #[arg(long)]
+        note: Option<String>,
+        /// Compare-and-set revision guard.
+        #[arg(long)]
+        expected_revision: Option<u64>,
+    },
+    /// Reset (remove) explicit per-agent MCP grant override(s) back to default policy.
+    Reset {
+        /// Durable `a_*` agent id or unique agent name.
+        agent: String,
+        /// Optional single target (`*`, `<provider>`, or `<provider>/<tool>`). Omit to reset all.
+        target: Option<String>,
+        /// Compare-and-set revision guard.
+        #[arg(long)]
+        expected_revision: Option<u64>,
+    },
+    /// List Nexus-owned MCP access grants (optionally filtered by agent and/or provider).
+    List {
+        /// Optional `a_*` agent id or unique agent name filter.
+        agent: Option<String>,
+        /// Optional provider filter (e.g. `playwright`, `chrome_devtools`).
+        #[arg(long)]
+        provider: Option<String>,
+    },
+    /// Explain effective MCP provider/tool access for one agent ("why can't X see/call this tool?").
+    Effective {
+        /// Durable `a_*` agent id or unique agent name.
+        agent: String,
+    },
+    /// Show recent Nexus MCP access grant audit entries.
+    Audit {
+        /// Maximum number of recent audit entries to return (1..=200).
+        #[arg(long)]
+        limit: Option<u32>,
+    },
+    /// Install and start an independent MCP Hub background service on a fixed loopback port.
+    Install(McpHubInstallArgs),
+    /// Stop and remove the installed MCP Hub background service.
+    Uninstall,
+    /// Start the installed MCP Hub background service.
+    Start(McpHubServiceHomeArgs),
+    /// Stop the installed MCP Hub background service.
+    Stop,
+    /// Restart the installed MCP Hub background service on its saved fixed port.
+    Restart(McpHubServiceHomeArgs),
+    /// Show MCP Hub background service registration and runtime health.
+    Status(McpHubServiceHomeArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct McpHubInstallArgs {
+    /// Fixed non-zero loopback TCP address to bind (`127.0.0.1:4102` by default; port 0 rejected).
+    #[arg(long, default_value = DEFAULT_HUB_BIND)]
+    pub bind: String,
+    /// Nexus home directory for daemon IPC, Gateway discovery, and hub state (defaults to `$NEXUS_HOME`).
+    #[arg(long)]
+    pub nexus_home: Option<PathBuf>,
+    /// Explicit `nexus` binary path to execute in the service definition (defaults to current executable).
+    #[arg(long)]
+    pub binary: Option<PathBuf>,
+    /// Disable automatic registration of the lazy shared Playwright browser pool.
+    #[arg(long)]
+    pub no_playwright: bool,
+    /// Opt into the pinned, caller-fenced shared Chrome DevTools provider.
+    #[arg(long)]
+    pub chrome_devtools: bool,
+}
+
+#[derive(Args, Debug, Default)]
+pub struct McpHubServiceHomeArgs {
+    /// Nexus home directory to inspect for `mcp-hub/hub.json` (defaults to `$NEXUS_HOME`).
+    #[arg(long)]
+    pub nexus_home: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -80,6 +181,9 @@ pub struct McpHubRunArgs {
     /// Override arguments passed to `--playwright-command` (repeatable).
     #[arg(long)]
     pub playwright_arg: Vec<String>,
+    /// Opt into the pinned, caller-fenced shared Chrome DevTools provider.
+    #[arg(long)]
+    pub chrome_devtools: bool,
 }
 
 #[derive(Args, Debug)]
@@ -151,10 +255,7 @@ fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::E
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("hub");
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("hub");
     let tmp = path.with_file_name(format!(".{name}.{}.tmp", Uuid::new_v4().simple()));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -268,6 +369,9 @@ impl BoundHubServer {
             state_dir: Some(state_dir.clone()),
             admin_token: Some(admin_token.clone()),
             playwright,
+            chrome_devtools: args
+                .chrome_devtools
+                .then(nexus_mcp_hub::chrome_pool::ChromePoolConfig::default_npx),
         };
 
         let broker: Arc<dyn BrokerClient> = if stub_broker_allowed(args.allow_stub_broker) {
@@ -356,10 +460,345 @@ pub async fn run(args: McpHubArgs, json_mode: bool) -> ExitCode {
         no_playwright: false,
         playwright_command: None,
         playwright_arg: Vec::new(),
+        chrome_devtools: false,
     })) {
         McpHubCmd::Run(run_args) => run_server(run_args).await,
         McpHubCmd::Doctor(doc_args) => run_doctor(doc_args, json_mode),
+        McpHubCmd::Grant {
+            agent,
+            target,
+            note,
+            expected_revision,
+        } => {
+            run_grant_mutation(
+                nexus_store::command_kinds::mcp_hub::GRANT,
+                McpGrantSetRequest {
+                    agent,
+                    target,
+                    note,
+                    expected_revision,
+                },
+                json_mode,
+            )
+            .await
+        }
+        McpHubCmd::Revoke {
+            agent,
+            target,
+            note,
+            expected_revision,
+        } => {
+            run_grant_mutation(
+                nexus_store::command_kinds::mcp_hub::REVOKE,
+                McpGrantSetRequest {
+                    agent,
+                    target,
+                    note,
+                    expected_revision,
+                },
+                json_mode,
+            )
+            .await
+        }
+        McpHubCmd::Reset {
+            agent,
+            target,
+            expected_revision,
+        } => {
+            run_grant_reset(
+                McpGrantResetRequest {
+                    agent,
+                    target,
+                    expected_revision,
+                },
+                json_mode,
+            )
+            .await
+        }
+        McpHubCmd::List { agent, provider } => {
+            run_grant_list(McpGrantListRequest { agent, provider }, json_mode).await
+        }
+        McpHubCmd::Effective { agent } => {
+            run_grant_effective(McpGrantEffectiveRequest { agent }, json_mode).await
+        }
+        McpHubCmd::Audit { limit } => {
+            run_grant_audit(McpGrantAuditRequest { limit }, json_mode).await
+        }
+        McpHubCmd::Install(install_args) => run_install(install_args, json_mode).await,
+        McpHubCmd::Uninstall => run_uninstall(json_mode),
+        McpHubCmd::Start(home_args) => run_service_start(home_args, false, json_mode).await,
+        McpHubCmd::Stop => run_service_stop(json_mode),
+        McpHubCmd::Restart(home_args) => run_service_start(home_args, true, json_mode).await,
+        McpHubCmd::Status(home_args) => run_service_status(home_args, json_mode),
     }
+}
+
+fn effect_label(effect: McpGrantEffect) -> &'static str {
+    match effect {
+        McpGrantEffect::Allow => "allow",
+        McpGrantEffect::Deny => "deny",
+    }
+}
+
+fn agent_display(agent_id: &str, agent_name: Option<&str>) -> String {
+    match agent_name {
+        Some(name) if !name.is_empty() => format!("{name} ({agent_id})"),
+        _ => agent_id.to_string(),
+    }
+}
+
+async fn run_grant_mutation(kind: &str, req: McpGrantSetRequest, json_mode: bool) -> ExitCode {
+    let client = match StoreClient::from_config().await {
+        Ok(c) => c,
+        Err(e) => {
+            return finish_with::<McpGrantMutationResponse>(Err(e), json_mode, |_| String::new())
+        }
+    };
+    let res: Result<McpGrantMutationResponse, _> = client.command(kind, &req).await;
+    finish_with(res, json_mode, |r| {
+        let who = agent_display(&r.entry.agent_id, r.entry.agent_name.as_deref());
+        let verb = if r.changed { "updated" } else { "unchanged" };
+        format!(
+            "{} {} {} (rev {}, {verb})",
+            effect_label(r.entry.effect),
+            who,
+            r.entry.target,
+            r.revision
+        )
+    })
+}
+
+async fn run_grant_reset(req: McpGrantResetRequest, json_mode: bool) -> ExitCode {
+    let client = match StoreClient::from_config().await {
+        Ok(c) => c,
+        Err(e) => {
+            return finish_with::<McpGrantResetResponse>(Err(e), json_mode, |_| String::new())
+        }
+    };
+    let res: Result<McpGrantResetResponse, _> = client
+        .command(nexus_store::command_kinds::mcp_hub::RESET, &req)
+        .await;
+    finish_with(res, json_mode, |r| {
+        let who = agent_display(&r.agent_id, r.agent_name.as_deref());
+        format!(
+            "reset {} ({} override(s) removed, rev {})",
+            who, r.removed_count, r.revision
+        )
+    })
+}
+
+async fn run_grant_list(req: McpGrantListRequest, json_mode: bool) -> ExitCode {
+    let client = match StoreClient::from_config().await {
+        Ok(c) => c,
+        Err(e) => return finish_with::<McpGrantListResponse>(Err(e), json_mode, |_| String::new()),
+    };
+    let res: Result<McpGrantListResponse, _> = client
+        .command(nexus_store::command_kinds::mcp_hub::LIST, &req)
+        .await;
+    finish_with(res, json_mode, |r| {
+        let mut lines = vec![format!(
+            "mcp-hub grants (rev {}, default={})",
+            r.revision, r.default_policy
+        )];
+        if r.grants.is_empty() {
+            lines.push("  (no explicit overrides)".into());
+        } else {
+            for g in &r.grants {
+                let who = agent_display(&g.agent_id, g.agent_name.as_deref());
+                let note = g
+                    .note
+                    .as_deref()
+                    .map(|n| format!(" — {n}"))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "  {}  {}  {}  (by {}){note}",
+                    effect_label(g.effect),
+                    who,
+                    g.target,
+                    g.updated_by
+                ));
+            }
+        }
+        lines.join("\n")
+    })
+}
+
+async fn run_grant_effective(req: McpGrantEffectiveRequest, json_mode: bool) -> ExitCode {
+    let client = match StoreClient::from_config().await {
+        Ok(c) => c,
+        Err(e) => {
+            return finish_with::<McpGrantEffectiveResponse>(Err(e), json_mode, |_| String::new())
+        }
+    };
+    let res: Result<McpGrantEffectiveResponse, _> = client
+        .command(nexus_store::command_kinds::mcp_hub::EFFECTIVE, &req)
+        .await;
+    finish_with(res, json_mode, |r| {
+        let who = agent_display(&r.agent_id, r.agent_name.as_deref());
+        let mut lines = vec![format!(
+            "effective mcp-hub access for {} (origin={}, rev {}, default={})",
+            who, r.origin, r.revision, r.default_policy
+        )];
+        if r.providers.is_empty() {
+            lines.push("  (no live hub providers reported)".into());
+        }
+        for p in &r.providers {
+            let status = if p.allowed { "allow" } else { "deny" };
+            let matched = p
+                .matched_target
+                .as_deref()
+                .map(|m| format!(" [{m}]"))
+                .unwrap_or_default();
+            lines.push(format!(
+                "  provider {} -> {status} ({}{matched})",
+                p.provider_id, p.reason
+            ));
+            for t in &p.tools {
+                let ts = if t.allowed { "allow" } else { "deny" };
+                let tm = t
+                    .matched_target
+                    .as_deref()
+                    .map(|m| format!(" [{m}]"))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "    tool {}/{} -> {ts} ({}{tm})",
+                    p.provider_id, t.tool_id, t.reason
+                ));
+            }
+        }
+        lines.join("\n")
+    })
+}
+
+async fn run_grant_audit(req: McpGrantAuditRequest, json_mode: bool) -> ExitCode {
+    let client = match StoreClient::from_config().await {
+        Ok(c) => c,
+        Err(e) => {
+            return finish_with::<McpGrantAuditResponse>(Err(e), json_mode, |_| String::new())
+        }
+    };
+    let res: Result<McpGrantAuditResponse, _> = client
+        .command(nexus_store::command_kinds::mcp_hub::AUDIT, &req)
+        .await;
+    finish_with(res, json_mode, |r| {
+        let mut lines = vec![format!("mcp-hub grant audit (rev {})", r.revision)];
+        if r.entries.is_empty() {
+            lines.push("  (no audit entries)".into());
+        } else {
+            for e in &r.entries {
+                let who = agent_display(&e.agent_id, e.agent_name.as_deref());
+                let target = e.target.as_deref().unwrap_or("*");
+                lines.push(format!(
+                    "  rev {}  {}  {}  {}  by {}",
+                    e.revision, e.op, who, target, e.actor
+                ));
+            }
+        }
+        lines.join("\n")
+    })
+}
+
+fn render_service_error(err: &str, json_mode: bool) -> ExitCode {
+    if json_mode {
+        println!("{}", json!({ "ok": false, "error": err }));
+    } else {
+        eprintln!("error: {err}");
+    }
+    ExitCode::from(1)
+}
+
+fn render_service_status(
+    st: &crate::mcp_hub_service::McpHubServiceStatus,
+    json_mode: bool,
+) -> ExitCode {
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(st).unwrap_or_else(|_| "{}".to_string())
+        );
+    } else {
+        println!("nexus mcp-hub service");
+        println!("  installed: {}", st.installed);
+        println!("  running: {}", st.running);
+        println!("  ready: {}", st.ready);
+        if let Some(pid) = st.pid {
+            println!("  pid: {pid}");
+        }
+        if let Some(ref bind) = st.bind_addr {
+            println!("  bind_addr: {bind}");
+        }
+        if let Some(ref url) = st.mcp_url {
+            println!("  mcp_url: {url}");
+        }
+        if let Some(ref mode) = st.broker_mode {
+            println!("  broker_mode: {mode}");
+        }
+        println!("  definition: {}", st.definition_path.display());
+    }
+    ExitCode::SUCCESS
+}
+
+async fn run_install(args: McpHubInstallArgs, json_mode: bool) -> ExitCode {
+    let opts = crate::mcp_hub_service::McpHubServiceInstallOptions {
+        bind: args.bind,
+        nexus_home: args.nexus_home,
+        binary: args.binary,
+        no_playwright: args.no_playwright,
+        chrome_devtools: args.chrome_devtools,
+    };
+    match crate::mcp_hub_service::install(opts).await {
+        Ok(st) => render_service_status(&st, json_mode),
+        Err(err) => render_service_error(&err, json_mode),
+    }
+}
+
+fn run_uninstall(json_mode: bool) -> ExitCode {
+    match crate::mcp_hub_service::uninstall() {
+        Ok(()) => {
+            if json_mode {
+                println!("{}", json!({ "installed": false }));
+            } else {
+                println!("Nexus MCP Hub service removed");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => render_service_error(&err, json_mode),
+    }
+}
+
+async fn run_service_start(
+    args: McpHubServiceHomeArgs,
+    restart: bool,
+    json_mode: bool,
+) -> ExitCode {
+    let res = if restart {
+        crate::mcp_hub_service::restart(args.nexus_home.as_deref()).await
+    } else {
+        crate::mcp_hub_service::start(args.nexus_home.as_deref()).await
+    };
+    match res {
+        Ok(st) => render_service_status(&st, json_mode),
+        Err(err) => render_service_error(&err, json_mode),
+    }
+}
+
+fn run_service_stop(json_mode: bool) -> ExitCode {
+    match crate::mcp_hub_service::stop() {
+        Ok(()) => {
+            if json_mode {
+                println!("{}", json!({ "service": "stopped", "installed": true }));
+            } else {
+                println!("Nexus MCP Hub service stopped");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => render_service_error(&err, json_mode),
+    }
+}
+
+fn run_service_status(args: McpHubServiceHomeArgs, json_mode: bool) -> ExitCode {
+    let st = crate::mcp_hub_service::status(args.nexus_home.as_deref());
+    render_service_status(&st, json_mode)
 }
 
 fn install_shutdown_signal() -> impl std::future::Future<Output = ()> + Send + 'static {
@@ -432,9 +871,7 @@ fn run_doctor(args: McpHubDoctorArgs, json_mode: bool) -> ExitCode {
     let nexus_home = args
         .nexus_home
         .unwrap_or_else(crate::daemon::lifecycle::nexus_home);
-    let state_dir = args
-        .state_dir
-        .unwrap_or_else(|| nexus_home.join("mcp-hub"));
+    let state_dir = args.state_dir.unwrap_or_else(|| nexus_home.join("mcp-hub"));
     let broker_mode = if stub_broker_allowed(args.allow_stub_broker) {
         BrokerMode::Stub
     } else {
@@ -479,7 +916,11 @@ fn run_doctor(args: McpHubDoctorArgs, json_mode: bool) -> ExitCode {
         );
         println!(
             "  focus_mode: {} (enabled={:?}, disabled={:?})",
-            if defaults.strict_focus { "strict" } else { "soft" },
+            if defaults.strict_focus {
+                "strict"
+            } else {
+                "soft"
+            },
             defaults.enabled_providers,
             defaults.disabled_providers,
         );

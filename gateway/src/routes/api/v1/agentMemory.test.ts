@@ -145,6 +145,7 @@ describe("admin agent-memory settings routes", () => {
         expect.objectContaining({
           global: { memoryHigh: "2G", memoryMax: "3G" },
         }),
+        expect.objectContaining({ tier: "admin" }),
       );
     } finally {
       db.close();
@@ -368,7 +369,7 @@ describe("admin agent-memory settings routes", () => {
       expect(okDelete.status).toBe(200);
       expect(daemonQuery).toHaveBeenCalledWith("local.settings.agentMemory.deleteAgent", {
         agentId: "a_quartz",
-      });
+      }, expect.objectContaining({ tier: "admin" }));
     } finally {
       db.close();
     }
@@ -488,7 +489,7 @@ describe("admin agent-memory settings routes", () => {
         memoryMax: "6G",
         tasksMax: 512,
         agyGoMemLimit: "3000MiB",
-      });
+      }, expect.objectContaining({ tier: "admin" }));
 
       const noneRes = await dispatch(
         new Request("http://localhost/api/v1/admin/settings/agent-memory/agents/a_quartz", {

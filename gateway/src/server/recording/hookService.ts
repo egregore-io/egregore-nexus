@@ -6,6 +6,7 @@ import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { performance } from "node:perf_hooks";
 import { sharedDaemonPushConnector, type DaemonPushConnection } from "../agui/daemonPushRelay.mjs";
+import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
 import { AgentEventHook, agentHookRequest } from "../hooks/agentEventHook";
 import { ProcessingAdapterError } from "../hooks/processingAdapter";
 import { acquireRecordingRoot, recordingConfig, RecordingError, type RecordingConfig } from "./config";
@@ -90,6 +91,8 @@ export interface HookRecordingOptions extends HotCacheDispatcherLimits {
   durableMode?: boolean;
   /** Minimum per-lane retry cooldown in ms after durable write failure. Default: 25. */
   minRetryDelayMs?: number;
+  /** Optional post-commit transcript notification hook. Defaults to gatewayPushEvents.publishTranscriptUpdated. */
+  onCommitted?: (event: { agentId: string; sessionId: string; seq: number }) => void;
 }
 
 interface DiagnosticMeta {
@@ -247,6 +250,7 @@ type RecordingAdmission = {
   seq: number;
   fault: RecordingFault | undefined;
   meta: DiagnosticMeta;
+  binding: { agentId: string; sessionId: string };
   lane: RecordingLane;
 };
 
@@ -275,6 +279,7 @@ export class HookRecordingHealth {
   private readonly laneBackoff = new Map<string, LaneBackoff>();
   private readonly reportedErrors = new WeakSet<object>();
   private readonly recordBatch?: (events: unknown[], checkpoint?: string) => Promise<void>;
+  private readonly onCommitted: (event: { agentId: string; sessionId: string; seq: number }) => void;
   private readonly cache: HotCacheLaneDispatcher<RecordingAdmission>;
 
   constructor(
@@ -287,6 +292,7 @@ export class HookRecordingHealth {
     this.maxCooldownMs = options.maxCooldownMs ?? Math.max(this.cooldownMs, DEFAULT_MAX_COOLDOWN_MS);
     this.rawNow = options.now ?? defaultMonotonicNow;
     this.recordBatch = options.recordBatch;
+    this.onCommitted = options.onCommitted ?? ((committed) => gatewayPushEvents.publishTranscriptUpdated(committed));
     if (!Number.isSafeInteger(this.outageThreshold) || this.outageThreshold < 1 || this.outageThreshold > 100
       || !Number.isSafeInteger(this.cooldownMs) || this.cooldownMs < 1 || this.cooldownMs > 300_000
       || !Number.isSafeInteger(this.maxCooldownMs) || this.maxCooldownMs < this.cooldownMs || this.maxCooldownMs > 300_000) {
@@ -300,6 +306,7 @@ export class HookRecordingHealth {
         eventKind: admission => admission.meta.eventKind,
         invocationId: admission => admission.meta.invocationId,
         nextAttemptDelayMs: admission => this.entryDelayMs(admission.key),
+        onAppended: (admission, rowSeq) => { admission.seq = rowSeq; },
         buildContext: (raw, row) => this.buildAdmissionFromRow(raw, row),
         now: () => this.monotonicNow(),
         ...(options.hotCacheStore ? { store: options.hotCacheStore } : {}),
@@ -455,6 +462,7 @@ export class HookRecordingHealth {
       seq: ++this.admittedSeq,
       fault: this.fault,
       meta,
+      binding: { agentId: request.binding.agentId, sessionId: request.binding.sessionId },
       lane: { state: "waiting", error: null, invocation: request.invocationId },
     };
   }
@@ -508,6 +516,7 @@ export class HookRecordingHealth {
         seq: row.seq,
         fault: this.fault,
         meta,
+        binding: { agentId: request.binding.agentId, sessionId: request.binding.sessionId },
         lane: { state: "waiting", error: null, invocation: request.invocationId },
       };
       this.admitted(admission);
@@ -537,8 +546,23 @@ export class HookRecordingHealth {
 
   private async commitBatch(raws: unknown[], admissions: RecordingAdmission[], checkpoint?: string): Promise<void> {
     const last = admissions[admissions.length - 1]!;
-    const effectiveCheckpoint = checkpoint ?? JSON.stringify({ hotcache_epoch: this.serviceEpoch, seq: last.seq });
-    return this.commitWith(() => this.recordBatch!(raws, effectiveCheckpoint), last);
+    let batchSeq = last.seq;
+    for (const admission of admissions) {
+      if (admission.seq > batchSeq) batchSeq = admission.seq;
+    }
+    if (checkpoint) {
+      try {
+        const parsed = JSON.parse(checkpoint) as { seq?: unknown };
+        if (typeof parsed?.seq === "number" && Number.isSafeInteger(parsed.seq) && parsed.seq > batchSeq) {
+          batchSeq = parsed.seq;
+        }
+      } catch {
+        // Non-JSON custom checkpoints fall back to admission seqs.
+      }
+    }
+    const effectiveCheckpoint = checkpoint ?? JSON.stringify({ hotcache_epoch: this.serviceEpoch, seq: batchSeq });
+    const committedAdmission = batchSeq === last.seq ? last : { ...last, seq: batchSeq };
+    return this.commitWith(() => this.recordBatch!(raws, effectiveCheckpoint), committedAdmission);
   }
 
   private async commit(raw: unknown, admission: RecordingAdmission): Promise<void> {
@@ -547,7 +571,7 @@ export class HookRecordingHealth {
 
   private async commitWith(
     write: () => Promise<void>,
-    { key, epoch, fault, meta, lane }: RecordingAdmission,
+    { key, epoch, fault, meta, lane, seq, binding }: RecordingAdmission,
   ): Promise<void> {
     try {
       await write();
@@ -604,6 +628,15 @@ export class HookRecordingHealth {
       }
       if (error && typeof error === "object") this.reportedErrors.add(error);
       throw error;
+    }
+    try {
+      this.onCommitted({
+        agentId: binding.agentId,
+        sessionId: binding.sessionId,
+        seq,
+      });
+    } catch {
+      // Post-commit observer errors must never fail the commit or look like writer storage faults.
     }
   }
 }
@@ -715,6 +748,10 @@ export async function createHookRecordingService(
   } catch (error) { await stop(); throw error; }
 }
 
+/** Default initial retry interval while waiting for the daemon stream endpoint manifest. */
+const TRANSPORT_RETRY_BASE_MS = 250;
+const TRANSPORT_RETRY_MAX_MS = 1_000;
+
 /** Both packaged and headless Gateway select this attachment instead of SSE intake. */
 export function attachGatewayHookRecording(server: Server,
   options: {
@@ -722,10 +759,66 @@ export function attachGatewayHookRecording(server: Server,
     hotCacheStore?: HotCacheStore;
     cursorStore?: HotCacheCursorStore;
     db?: () => Promise<Client>;
+    transportRetryMs?: number;
   } = {}): { stop(): Promise<void> } {
   let stopped = false; let pending: Promise<void> = Promise.resolve();
   let service: Awaited<ReturnType<typeof createHookRecordingService>> | undefined;
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let retryAttempt = 0;
   const owner = {}; const registry = recordingRegistry();
+  const clearRetry = () => {
+    if (retryTimer) { clearTimeout(retryTimer); retryTimer = undefined; }
+  };
+  const attemptConnect = async (
+    hookConfig: NonNullable<Awaited<ReturnType<typeof recordingConfig>>>,
+    gateway: string,
+    env: NodeJS.ProcessEnv,
+  ): Promise<void> => {
+    if (stopped || (registry.owner && registry.owner !== owner)) return;
+    try {
+      const connection = sharedDaemonPushConnector();
+      if (!connection) {
+        if (!registry.owner || registry.owner === owner) {
+          Object.assign(registry, { owner, gateway, error: "recording_hook_transport_unavailable" });
+        }
+        if (retryAttempt === 0) {
+          process.stderr.write("[gateway:recording] recording_hook_transport_unavailable (waiting for daemon stream endpoint)\n");
+        }
+        const baseMs = Math.max(10, options.transportRetryMs ?? TRANSPORT_RETRY_BASE_MS);
+        const maxMs = Math.max(baseMs, TRANSPORT_RETRY_MAX_MS);
+        const delay = Math.min(baseMs * (2 ** Math.min(retryAttempt, 2)), maxMs);
+        retryAttempt += 1;
+        clearRetry();
+        if (!stopped) {
+          retryTimer = setTimeout(() => {
+            retryTimer = undefined;
+            if (!stopped) pending = attemptConnect(hookConfig, gateway, env);
+          }, delay);
+          retryTimer.unref?.();
+        }
+        return;
+      }
+      const sharedHotCache = options.hotCacheStore ?? getGatewayHotCache();
+      const cursorStore = options.cursorStore
+        ?? new GatewayHotCacheCursorRepo(await (options.db ?? (() => getGatewayStore(env)))());
+      if (stopped || (registry.owner && registry.owner !== owner)) return;
+      const created = await createHookRecordingService(hookConfig, gateway, connection, {
+        ...(sharedHotCache ? { hotCacheStore: sharedHotCache } : {}),
+        cursorStore,
+      });
+      if (stopped || (registry.owner && registry.owner !== owner)) {
+        await created.stop();
+        return;
+      }
+      service = created;
+      delete registry.error;
+      registry.reader = created;
+    } catch (error) {
+      const code = error instanceof RecordingError ? error.code : "recording_hook_unavailable";
+      if (!registry.owner || registry.owner === owner) Object.assign(registry, { owner, error: code });
+      process.stderr.write(`[gateway:recording] ${code}\n`);
+    }
+  };
   const listening = () => { pending = (async () => {
     try {
       const env = options.env ?? process.env;
@@ -742,16 +835,8 @@ export function attachGatewayHookRecording(server: Server,
       // Explicit new format/directory: never reopen or clear legacy source-gap targets.
       const hookConfig = await recordingConfig({ NEXUS_RECORDING_PYTHON: config.python,
         NEXUS_RECORDING_ROOT: join(config.root, "hooks"), NEXUS_RECORDING_GATEWAY_URL: gateway });
-      const connection = sharedDaemonPushConnector();
-      if (!connection || !hookConfig) throw new RecordingError("recording_hook_transport_unavailable");
-      const sharedHotCache = options.hotCacheStore ?? getGatewayHotCache();
-      const cursorStore = options.cursorStore
-        ?? new GatewayHotCacheCursorRepo(await (options.db ?? (() => getGatewayStore(env)))());
-      service = await createHookRecordingService(hookConfig, gateway, connection, {
-        ...(sharedHotCache ? { hotCacheStore: sharedHotCache } : {}),
-        cursorStore,
-      });
-      if (stopped) await service.stop(); else registry.reader = service;
+      if (!hookConfig) throw new RecordingError("recording_hook_transport_unavailable");
+      await attemptConnect(hookConfig, gateway, env);
     } catch (error) {
       const code = error instanceof RecordingError ? error.code : "recording_hook_unavailable";
       if (!registry.owner || registry.owner === owner) Object.assign(registry, { owner, error: code });
@@ -762,7 +847,7 @@ export function attachGatewayHookRecording(server: Server,
   if (server.listening) { server.removeListener("listening", listening); listening(); }
   let stopping: Promise<void> | undefined;
   return { stop() {
-    stopped = true; server.removeListener("listening", listening);
+    stopped = true; clearRetry(); server.removeListener("listening", listening);
     return stopping ??= (async () => {
       try {
         // Observe both promises immediately: stop may reject while startup settles.
@@ -771,6 +856,7 @@ export function attachGatewayHookRecording(server: Server,
         const failed = results.find(result => result.status === "rejected");
         if (failed?.status === "rejected") throw failed.reason;
       } finally {
+        clearRetry();
         if (registry.owner === owner) { delete registry.reader; delete registry.owner; delete registry.gateway; delete registry.error; }
       }
     })();

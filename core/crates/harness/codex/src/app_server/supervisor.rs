@@ -1240,9 +1240,14 @@ fn witness_matches_pid(witness: AdoptedProcessWitness) -> bool {
         .is_some_and(|ident| identity_matches_witness(ident, witness))
 }
 
-fn adopted_witness_is_live(witness: AdoptedProcessWitness) -> bool {
-    process_identity_for_pid(witness.ids.os_pid)
-        .is_some_and(|ident| ident.is_live && identity_matches_witness(ident, witness))
+fn adopted_witness_is_live(witness: AdoptedProcessWitness) -> Option<bool> {
+    match probe_process_identity(witness.ids.os_pid) {
+        ProcessIdentityProbe::Found(ident) => {
+            Some(ident.is_live && identity_matches_witness(ident, witness))
+        }
+        ProcessIdentityProbe::NotFound => Some(false),
+        ProcessIdentityProbe::Unavailable(_) => None,
+    }
 }
 
 #[cfg(unix)]
@@ -1270,7 +1275,7 @@ async fn terminate_adopted_process_group_async(
         if group_mode {
             witness_matches_pid(expected) || process_group_exists(ids.os_pgid)
         } else {
-            adopted_witness_is_live(expected)
+            adopted_witness_is_live(expected) != Some(false)
         }
     };
     match send_signal(SIGTERM) {
@@ -1385,12 +1390,56 @@ impl CodexAppServer {
         opts: SupervisorOpts,
         limits: &nexus_common::ScopeMemoryLimits,
     ) -> Result<CodexAppServer, CodexRpcError> {
+        Self::start_with_memory_limits_and_launch_config(opts, limits, None).await
+    }
+
+    pub async fn start_with_memory_limits_and_launch_config(
+        opts: SupervisorOpts,
+        limits: &nexus_common::ScopeMemoryLimits,
+        launch_config: Option<&nexus_contracts::LaunchConfig>,
+    ) -> Result<CodexAppServer, CodexRpcError> {
+        Self::start_with_memory_limits_launch_config_and_proxy(opts, limits, launch_config, None)
+            .await
+    }
+
+    pub async fn start_with_memory_limits_launch_config_and_proxy(
+        opts: SupervisorOpts,
+        limits: &nexus_common::ScopeMemoryLimits,
+        launch_config: Option<&nexus_contracts::LaunchConfig>,
+        proxy_base_url: Option<&str>,
+    ) -> Result<CodexAppServer, CodexRpcError> {
         validate_scope_memory_limits(limits)?;
         let shared_mode = is_shared_app_server_dir(&opts.session_dir);
         if shared_mode && opts.mcp_hub.is_some() {
             return Err(CodexRpcError::Connect(
                 "a scoped MCP Hub token requires a dedicated Codex app-server".into(),
             ));
+        }
+        if shared_mode && launch_config.is_some_and(|c| !c.is_empty()) {
+            return Err(CodexRpcError::Connect(
+                "a per-agent launchConfig requires a dedicated Codex app-server".into(),
+            ));
+        }
+        if shared_mode && proxy_base_url.is_some() {
+            return Err(CodexRpcError::Connect(
+                "per-agent proxy routing requires a dedicated Codex app-server".into(),
+            ));
+        }
+        let mut caller_launch_overrides = if let Some(cfg) = launch_config {
+            let suppressed = opts
+                .mcp_hub
+                .as_ref()
+                .map(|h| h.suppressed_servers.as_slice())
+                .unwrap_or(&[]);
+            crate::headed::codex_caller_launch_config_overrides(suppressed, cfg)
+                .map_err(CodexRpcError::Connect)?
+        } else {
+            Vec::new()
+        };
+        if let Some(base_url) = proxy_base_url {
+            let proxy_overrides = crate::headed::codex_proxy_config_overrides(base_url)
+                .map_err(CodexRpcError::Connect)?;
+            caller_launch_overrides.extend(proxy_overrides);
         }
         // 1. Prepare the machine-owned CODEX_HOME directory. An inherited Nexus session home is
         // legacy runtime state, not machine authority, so the resolver falls back to HOME/.codex.
@@ -1435,7 +1484,8 @@ impl CodexAppServer {
         .map_err(|error| {
             CodexRpcError::Connect(format!("resolve native Codex executable: {error}"))
         })?;
-        let codex_args = build_codex_app_server_args(&opts, &listen_url);
+        let codex_args =
+            build_codex_app_server_args(&opts, &listen_url, &caller_launch_overrides);
 
         let stderr_path = opts.session_dir.join("app-server.stderr.log");
         let stderr_file = std::fs::File::create(&stderr_path).map_err(|error| {
@@ -1478,6 +1528,7 @@ impl CodexAppServer {
                 if libc::setsid() == -1 {
                     libc::setpgid(0, 0);
                 }
+                nexus_common::isolate_child_session_keyring_for_pre_exec()?;
                 Ok(())
             });
         }
@@ -2036,7 +2087,7 @@ impl CodexAppServer {
                     .is_some_and(|ident| ident.is_live);
             }
         }
-        self.adopted_witness.is_some_and(adopted_witness_is_live)
+        self.adopted_witness.and_then(adopted_witness_is_live) == Some(true)
     }
 
     /// Whether this handle is wrapped in its own transient systemd user scope AND currently alive,
@@ -2108,7 +2159,18 @@ impl CodexAppServer {
                 return child.try_wait().ok().map(|status| status.is_none());
             }
         }
-        self.adopted_witness.map(adopted_witness_is_live)
+        self.adopted_witness.and_then(adopted_witness_is_live)
+    }
+
+    /// Reap this exact owned child only after a kernel-confirmed exit. A running child,
+    /// adopted process, or uncertain probe is left untouched. Its waitable PID pins the
+    /// process-group identity until the existing zero-grace cleanup and try_wait complete.
+    pub fn reap_exited_owned_child(&mut self) -> bool {
+        if self.child.as_ref().and_then(Child::id).is_none()
+            || self.owned_child_alive() != Some(false) { return false; }
+        let child = self.child.as_mut().expect("owned waitable child checked above");
+        terminate_child_process_group_sync(child, Duration::ZERO, "exited-owned-child");
+        child.id().is_none()
     }
 
     /// Explicitly terminate the sole-owner app-server, whether spawned or adopted, stop any
@@ -2385,6 +2447,10 @@ pub fn config_overrides(
             "mcp_servers.nexus-bus.args={}",
             toml_string_array(&bus.args)
         ));
+        args.push(format!(
+            "mcp_servers.nexus-bus.tools={}",
+            nexus_bus_tools_approval_toml()
+        ));
     }
     if let Some(project) = trusted_project {
         args.push(format!(
@@ -2534,6 +2600,7 @@ pub fn thread_launch_config_from_opts(opts: &SupervisorOpts) -> ThreadLaunchConf
         if !mcp_env.is_empty() {
             bus_obj.insert("env".into(), serde_json::Value::Object(mcp_env));
         }
+        bus_obj.insert("tools".into(), nexus_bus_tools_approval_json());
         let mut servers = serde_json::Map::new();
         servers.insert("nexus-bus".into(), serde_json::Value::Object(bus_obj));
         config.insert("mcp_servers".into(), serde_json::Value::Object(servers));
@@ -2684,6 +2751,39 @@ pub fn select_codex_hub_entry_name(
     unreachable!("unbounded candidate sequence always yields a free name")
 }
 
+/// Built-in `nexus-bus` MCP tools that Nexus auto-approves on its OWN bus server for Codex
+/// (`tools.<tool>.approval_mode = "approve"`). Mirrors the built-in tool list in
+/// `nexus-mcp-hub/src/builtin_bus.rs` and `antigravity/src/native/bridge.rs`.
+/// NEVER applied to any non-Nexus MCP server.
+pub const NEXUS_BUS_AUTO_APPROVE_TOOLS: &[&str] = &[
+    "dm", "post", "reply", "publish", "members", "rename", "threads", "history", "read", "search",
+    "inbox",
+];
+
+/// JSON `tools` table for Codex `CODEX_CONFIG` / `thread/start` config that auto-approves ONLY
+/// Nexus's 11 built-in `nexus-bus` MCP tools.
+pub fn nexus_bus_tools_approval_json() -> serde_json::Value {
+    let mut map = serde_json::Map::with_capacity(NEXUS_BUS_AUTO_APPROVE_TOOLS.len());
+    for tool in NEXUS_BUS_AUTO_APPROVE_TOOLS {
+        map.insert(
+            (*tool).to_string(),
+            serde_json::json!({ "approval_mode": "approve" }),
+        );
+    }
+    serde_json::Value::Object(map)
+}
+
+/// Inline TOML `tools` table for Codex `-c` overrides that auto-approves ONLY Nexus's 11 built-in
+/// `nexus-bus` MCP tools.
+pub fn nexus_bus_tools_approval_toml() -> String {
+    let entries = NEXUS_BUS_AUTO_APPROVE_TOOLS
+        .iter()
+        .map(|tool| format!("{tool} = {{ approval_mode = \"approve\" }}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{{ {entries} }}")
+}
+
 /// Build Codex `-c` TOML overrides for the MCP Hub entry and launch-local suppression against an
 /// inspected set of configured Codex MCP servers (zero tokens in `argv`).
 ///
@@ -2708,10 +2808,11 @@ pub fn codex_mcp_hub_config_overrides_for_config(
         ));
     }
     overrides.push(format!(
-        "mcp_servers.{}={{ url = {}, bearer_token_env_var = {} }}",
+        "mcp_servers.{}={{ url = {}, bearer_token_env_var = {}, tools = {} }}",
         codex_toml_key_segment(&hub_entry_name),
         toml_string(&hub.hub_url),
         toml_string(nexus_common::NEXUS_MCP_TOKEN_ENV),
+        nexus_bus_tools_approval_toml(),
     ));
     let mut playwright_plugin_suppressed = false;
     for server in suppressed {
@@ -2762,7 +2863,11 @@ fn codex_toml_key_segment(key: &str) -> String {
     }
 }
 
-fn build_codex_app_server_args(opts: &SupervisorOpts, listen_url: &str) -> Vec<String> {
+fn build_codex_app_server_args(
+    opts: &SupervisorOpts,
+    listen_url: &str,
+    caller_launch_overrides: &[String],
+) -> Vec<String> {
     let mut args = vec!["app-server".to_string()];
     if is_shared_app_server_dir(&opts.session_dir) {
         // Shared server carries ONLY machine-wide feature toggles — never per-agent model,
@@ -2774,6 +2879,10 @@ fn build_codex_app_server_args(opts: &SupervisorOpts, listen_url: &str) -> Vec<S
         args.push("--listen".to_string());
         args.push(listen_url.to_string());
         return args;
+    }
+    for override_arg in caller_launch_overrides {
+        args.push("-c".to_string());
+        args.push(override_arg.clone());
     }
     let developer_instructions = nexus_identity_developer_instructions(&opts.env);
     let legacy_bus_mcp = if opts.mcp_hub.is_some() {
@@ -2840,7 +2949,7 @@ pub fn build_app_server_spawn_command(
     wrap_scope: bool,
 ) -> Result<(String, Vec<String>), CodexRpcError> {
     validate_scope_memory_limits(limits)?;
-    let codex_args = build_codex_app_server_args(opts, listen_url);
+    let codex_args = build_codex_app_server_args(opts, listen_url, &[]);
     if wrap_scope {
         let session_label = if is_shared_app_server_dir(&opts.session_dir) {
             "app-server"

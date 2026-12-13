@@ -28,14 +28,16 @@ pub use approvals::{
 };
 pub use bridge::{
     adaptive_resume_timeout_for_rollout_bytes, adaptive_revive_attempt_timeout_for_rollout_bytes,
-    latest_rollout_thread_id, BridgeLaunchOptions, CodexBridge, ThreadDiscovered,
-    UnpublishedCodexBridge, ADAPTIVE_ATTEMPT_MAX_TIMEOUT, ADAPTIVE_RESUME_BASE_TIMEOUT,
-    ADAPTIVE_RESUME_MAX_TIMEOUT,
+    latest_rollout_thread_id, nexus_managed_codex_home, BridgeLaunchOptions, CodexBridge,
+    SharedServerReady, ThreadDiscovered, UnpublishedCodexBridge, ADAPTIVE_ATTEMPT_MAX_TIMEOUT,
+    ADAPTIVE_RESUME_BASE_TIMEOUT, ADAPTIVE_RESUME_MAX_TIMEOUT,
 };
 pub use bridge::{
     thread_spawn_meta, thread_spawn_meta_with_budget, RolloutScanBudget, ThreadSpawnMeta,
 };
-pub use client::CodexAppServerClient;
+pub use client::{
+    CodexAppServerClient, LoadedThreadInventory, LoadedThreadInventoryUncertainty,
+};
 pub use forwarder::{
     notification_thread_identity, route_notification, spawn_codex_forwarder,
     spawn_codex_forwarder_scoped, spawn_codex_forwarder_with_child_observer,
@@ -52,9 +54,10 @@ pub use jsonrpc::{CodexRpcError, JsonRpc, Notification};
 pub use policy::CodexPolicy;
 pub use protocol::method;
 pub use protocol::{
-    initialize_params, thread_id_of, thread_resume_params, thread_resume_params_with_config,
-    thread_start_params, thread_start_params_with_config, turn_interrupt_params, turn_start_params,
-    turn_steer_params, ThreadLaunchConfig,
+    initialize_params, thread_archive_params, thread_id_of, thread_launch_config_digest,
+    thread_loaded_list_params, thread_resume_params, thread_resume_params_with_config,
+    thread_start_params, thread_start_params_with_config, thread_unarchive_params,
+    turn_interrupt_params, turn_start_params, turn_steer_params, ThreadLaunchConfig,
 };
 pub use questions::{CodexQuestionConfig, QuestionPort};
 #[doc(hidden)]
@@ -63,9 +66,11 @@ pub use supervisor::{
     canonicalize_codex_home_path, codex_homes_match, codex_mcp_hub_config_overrides,
     codex_mcp_hub_config_overrides_for_config, codex_mcp_hub_config_overrides_for_paths,
     inspect_codex_mcp_servers, is_shared_app_server_dir, is_shared_app_server_socket,
-    select_codex_hub_entry_name, thread_launch_config_from_opts, AppServerDeathWitness,
-    AppServerPidFile, BusMcp, CodexAppServer, CodexConfiguredMcpServers, RecordedProcessStatus,
-    SocketProbeState, SupervisorOpts, CODEX_MCP_HUB_FALLBACK_ENTRY_NAME,
+    nexus_bus_tools_approval_json, nexus_bus_tools_approval_toml,
+    resolve_machine_codex_home_from_env, select_codex_hub_entry_name,
+    thread_launch_config_from_opts, AppServerDeathWitness, AppServerPidFile, BusMcp,
+    CodexAppServer, CodexConfiguredMcpServers, RecordedProcessStatus, SocketProbeState,
+    SupervisorOpts, CODEX_MCP_HUB_FALLBACK_ENTRY_NAME, NEXUS_BUS_AUTO_APPROVE_TOOLS,
     SHARED_APP_SERVER_DIR_NAME, SHARED_APP_SERVER_SCOPE_PREFIX,
 };
 pub use translate::{tool_call_observations, translate_codex};

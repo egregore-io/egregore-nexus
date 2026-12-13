@@ -33,12 +33,14 @@ use nexus_contracts::{
     InboxSubscribeRequest, InboxSubscribeResponse, InboxSubscriptionAckRequest,
     InboxSubscriptionBatch, InboxSubscriptionNextRequest, InboxSubscriptionNextResponse,
     InboxSubscriptionStatusResponse, InboxUnsubscribeRequest, InterruptRequest, InterruptResponse,
-    JoinThreadRequest, LeaveThreadRequest, MemberListRequest, MessageMetadataMergeRequest,
-    MetadataGetRequest, MetadataSetRequest, MonitorRequest, NexusBatch, NotifyRequest,
-    NotifySendRequest, NotifyTarget, PushRequest, ReadRequest, RegisterRequest, RemoveRequest,
-    RemoveResponse, RenameThreadRequest, Request, Response, RouteForwardRequest, RpcError,
-    SearchRequest, SendRequest, SourceRef, SourceRegisterRequest, SpawnRequest, StatusRequest,
-    SteerRequest, SubscribeRequest, ThreadMembersRequest, Tier, UnsubscribeRequest, WsEvent,
+    JoinThreadRequest, LeaveThreadRequest, McpGrantAuditRequest, McpGrantEffect,
+    McpGrantEffectiveRequest, McpGrantListRequest, McpGrantResetRequest, McpGrantSetRequest,
+    MemberListRequest, MessageMetadataMergeRequest, MetadataGetRequest, MetadataSetRequest,
+    MonitorRequest, NexusBatch, NotifyRequest, NotifySendRequest, NotifyTarget, PushRequest,
+    ReadRequest, RegisterRequest, RemoveRequest, RemoveResponse, RenameThreadRequest, Request,
+    Response, RouteForwardRequest, RpcError, SearchRequest, SendRequest, SourceRef,
+    SourceRegisterRequest, SpawnRequest, StatusRequest, SteerRequest, SubscribeRequest,
+    ThreadMembersRequest, Tier, UnsubscribeRequest, WsEvent,
 };
 use nexus_store::repos::{
     caller_subscription_id, subscription_now, Agents, DeadLetterFilter, DeadLetterMutation,
@@ -293,6 +295,25 @@ async fn ensure_alive_agent_by_id(
 fn require_admin<'a>(caller: &'a Option<Caller>) -> Result<&'a Caller, RpcError> {
     let c = require(caller)?;
     if c.tier == Tier::Admin {
+        Ok(c)
+    } else {
+        Err(unauthorized("admin tier required"))
+    }
+}
+
+/// The user's reach (admin, or a system identity; the `thread.write` action) without any admin
+/// command. Used for user abilities such as thread management.
+fn require_user_reach<'a>(caller: &'a Option<Caller>) -> Result<&'a Caller, RpcError> {
+    let c = require(caller)?;
+    match nexus_identity::permissions::authorize(c, "thread.write") {
+        Ok(()) => Ok(c),
+        Err(_) => Err(unauthorized("admin or system tier required")),
+    }
+}
+
+fn require_admin_or_owner_peer<'a>(caller: &'a Option<Caller>) -> Result<&'a Caller, RpcError> {
+    let c = require(caller)?;
+    if c.tier == Tier::Admin || super::device_authority::is_verified_owner_peer_caller(c) {
         Ok(c)
     } else {
         Err(unauthorized("admin tier required"))
@@ -609,7 +630,7 @@ async fn session_client_key(state: &AppState, caller: &Caller) -> Result<Option<
 
 /// The verified local operator (zero-login local mode): the only principal allowed to press
 /// harness controls such as send_now.
-fn is_local_operator_caller(caller: &Caller) -> bool {
+pub(crate) fn is_local_operator_caller(caller: &Caller) -> bool {
     caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
         && caller.tier == Tier::Admin
         && caller.locality == nexus_contracts::Locality::Local
@@ -620,6 +641,24 @@ async fn authenticated_caller_kind(state: &AppState, caller: &Caller) -> Result<
     if caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID {
         return Ok(nexus_contracts::entity_kind::dotted(
             nexus_contracts::Locality::Local,
+            nexus_contracts::Kind::Human,
+        ));
+    }
+    if super::device_authority::is_verified_owner_peer_caller(caller) {
+        return Ok(nexus_contracts::entity_kind::dotted(
+            nexus_contracts::Locality::Trusted,
+            nexus_contracts::Kind::Human,
+        ));
+    }
+    if super::device_authority::is_verified_gateway_owner_caller(caller) {
+        return Ok(nexus_contracts::entity_kind::dotted(
+            caller.locality,
+            nexus_contracts::Kind::Human,
+        ));
+    }
+    if super::device_authority::is_verified_device_caller(caller) {
+        return Ok(nexus_contracts::entity_kind::dotted(
+            nexus_contracts::Locality::External,
             nexus_contracts::Kind::Human,
         ));
     }
@@ -693,6 +732,10 @@ pub(crate) async fn route_request_with_sender_kind(
     let result = match req.method.as_str() {
         "launch" | "admin.spawn" => Box::pin(route_launch(state, &caller, &req)).await,
         "revive" => Box::pin(route_revive(state, &caller, &req)).await,
+        "recoverySnapshot" | "recover" => Box::pin(route_recovery(state, &caller, &req)).await,
+        "switchMode" => Box::pin(route_switch_mode(state, &caller, &req)).await,
+        "restart" => Box::pin(route_restart(state, &caller, &req)).await,
+        "stop" => Box::pin(route_stop(state, &caller, &req)).await,
         "prompt" => Box::pin(route_prompt(state, &caller, &req, attempt)).await,
         "steer" => Box::pin(route_steer(state, &caller, &req, attempt)).await,
         "interrupt" => Box::pin(route_interrupt(state, &caller, &req)).await,
@@ -727,11 +770,32 @@ async fn route_launch(
     req: &Request,
 ) -> Result<Value, RpcError> {
     let caller = if req.method == "admin.spawn" {
-        require_admin(caller)?
+        require_admin_or_owner_peer(caller)?
     } else {
         require(caller)?
     };
     let request: SpawnRequest = parse(&req.params)?;
+    if request.launch_config.is_some() && !is_privileged_agent(state, caller).await? {
+        if super::device_authority::is_verified_device_caller(caller)
+            || caller.agent_id.is_some()
+            || caller.tier != nexus_contracts::Tier::Admin
+            || (caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
+                && !is_local_operator_caller(caller))
+        {
+            return Err(unauthorized(
+                "launchConfig is restricted to owner operator launches",
+            ));
+        }
+        let kind = authenticated_caller_kind(state, caller).await?;
+        if !matches!(
+            nexus_contracts::entity_kind::parse(&kind),
+            Some((_, nexus_contracts::Kind::Human))
+        ) {
+            return Err(unauthorized(
+                "launchConfig is restricted to owner operator launches",
+            ));
+        }
+    }
     let out = state
         .launch_agent(request, &caller.project, Some(caller))
         .await
@@ -746,25 +810,193 @@ async fn route_revive(
     caller: &Option<Caller>,
     req: &Request,
 ) -> Result<Value, RpcError> {
+    let request: nexus_contracts::ReviveRequest = if caller
+        .as_ref()
+        .is_some_and(super::device_authority::is_verified_device_caller)
+    {
+        let device_caller = caller.as_ref().expect("checked above");
+        let request: nexus_contracts::ReviveRequest = parse(&req.params)?;
+        if request.launch_config.is_some() {
+            return Err(unauthorized(
+                "launchConfig is restricted to owner operator resumes",
+            ));
+        }
+        let session = Sessions::new(&state.store)
+            .find_by_session_id(&request.session_id)
+            .await
+            .map_err(|e| contract_to_rpc(&e.to_contract_error()))?
+            .ok_or_else(|| unauthorized("revive target session not found"))?;
+        let agent_id = session
+            .agent_id
+            .as_deref()
+            .ok_or_else(|| unauthorized("revive target session has no durable agent identity"))?;
+        super::device_authority::recheck_verified_device_caller(
+            &state.store,
+            device_caller,
+            agent_id,
+            "operate",
+            Some("resume"),
+            nexus_common::now(),
+        )
+        .await
+        .map_err(|e| contract_to_rpc(&e))?;
+        request
+    } else {
+        let caller = require_admin_or_owner_peer(caller)?;
+        let privileged_agent = is_privileged_agent(state, caller).await?;
+        if !privileged_agent
+            && (caller.agent_id.is_some()
+                || (caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
+                    && !is_local_operator_caller(caller)))
+        {
+            return Err(unauthorized("resume requires a verified human operator"));
+        }
+        let kind = authenticated_caller_kind(state, caller).await?;
+        if !privileged_agent
+            && !matches!(
+                nexus_contracts::entity_kind::parse(&kind),
+                Some((_, nexus_contracts::Kind::Human))
+            )
+        {
+            return Err(unauthorized(
+                "resume is an operator control; a human admin is required",
+            ));
+        }
+        parse(&req.params)?
+    };
+    let response = state
+        .resume_registered_session(&request.session_id, request.launch_config.as_ref())
+        .await
+        .map_err(|error| contract_to_rpc(&error))?;
+    Ok(serde_json::to_value(response).unwrap())
+}
+
+/// Operator-controlled mechanism for optional, external recovery policy. Authorize before parse.
+async fn route_recovery(
+    state: &AppState,
+    caller: &Option<Caller>,
+    req: &Request,
+) -> Result<Value, RpcError> {
+    require_operator_authority(state, caller, "recovery").await?;
+    if req.method == "recoverySnapshot" {
+        let request: nexus_contracts::RecoverySnapshotRequest = parse(&req.params)?;
+        let snapshot = state
+            .recovery_snapshot(&request.session_id)
+            .await
+            .map_err(|error| contract_to_rpc(&error))?;
+        Ok(serde_json::to_value(snapshot).unwrap())
+    } else {
+        let request: nexus_contracts::RecoverRequest = parse(&req.params)?;
+        let response = state
+            .recover_registered_session(request)
+            .await
+            .map_err(|error| contract_to_rpc(&error))?;
+        Ok(serde_json::to_value(response).unwrap())
+    }
+}
+
+/// Exact-session headed<->headless mode switch is operator-only before payload parsing or target
+/// lookup. Native identifiers and launch options are never accepted as substitutes for canonical
+/// identity.
+async fn route_switch_mode(
+    state: &AppState,
+    caller: &Option<Caller>,
+    req: &Request,
+) -> Result<Value, RpcError> {
+    let caller = require_admin_or_owner_peer(caller)?;
+    let privileged_agent = is_privileged_agent(state, caller).await?;
+    if !privileged_agent
+        && (caller.agent_id.is_some()
+            || (caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
+                && !is_local_operator_caller(caller)))
+    {
+        return Err(unauthorized(
+            "mode switch requires a verified human operator",
+        ));
+    }
+    let kind = authenticated_caller_kind(state, caller).await?;
+    if !privileged_agent
+        && !matches!(
+            nexus_contracts::entity_kind::parse(&kind),
+            Some((_, nexus_contracts::Kind::Human))
+        )
+    {
+        return Err(unauthorized(
+            "mode switch is an operator control; a human admin is required",
+        ));
+    }
+    let request: nexus_contracts::SwitchModeRequest = parse(&req.params)?;
+    let response = state
+        .switch_runtime_mode(request)
+        .await
+        .map_err(|error| contract_to_rpc(&error))?;
+    Ok(serde_json::to_value(response).unwrap())
+}
+
+/// T-1296: a local admin-tier agent with its own credential (granted through the keyring).
+async fn is_privileged_agent(state: &AppState, caller: &Caller) -> Result<bool, RpcError> {
+    state
+        .caller_is_admin_agent(caller)
+        .await
+        .map_err(|error| contract_to_rpc(&error))
+}
+
+/// Operator lifecycle controls (session restart, stop, recovery) admit a verified human admin or
+/// (T-1296) a privileged agent, before payload parsing or target lookup.
+async fn require_operator_authority<'a>(
+    state: &AppState,
+    caller: &'a Option<Caller>,
+    action: &str,
+) -> Result<&'a Caller, RpcError> {
     let caller = require_admin(caller)?;
+    if is_privileged_agent(state, caller).await? {
+        return Ok(caller);
+    }
     if caller.agent_id.is_some()
         || (caller.session.0 == crate::local_operator::LOCAL_OPERATOR_SESSION_ID
             && !is_local_operator_caller(caller))
     {
-        return Err(unauthorized("resume requires a verified human operator"));
+        return Err(unauthorized(format!(
+            "{action} requires a verified human operator"
+        )));
     }
     let kind = authenticated_caller_kind(state, caller).await?;
     if !matches!(
         nexus_contracts::entity_kind::parse(&kind),
         Some((_, nexus_contracts::Kind::Human))
     ) {
-        return Err(unauthorized(
-            "resume is an operator control; a human admin is required",
-        ));
+        return Err(unauthorized(format!(
+            "{action} is an operator control; a human admin is required"
+        )));
     }
-    let request: nexus_contracts::ReviveRequest = parse(&req.params)?;
+    Ok(caller)
+}
+
+/// Exact-session operator restart: the mode-switch machinery forced to cycle in the current mode.
+async fn route_restart(
+    state: &AppState,
+    caller: &Option<Caller>,
+    req: &Request,
+) -> Result<Value, RpcError> {
+    require_operator_authority(state, caller, "restart").await?;
+    let request: nexus_contracts::RestartRequest = parse(&req.params)?;
     let response = state
-        .resume_registered_session(&request.session_id)
+        .restart_runtime(&request.session_id)
+        .await
+        .map_err(|error| contract_to_rpc(&error))?;
+    Ok(serde_json::to_value(response).unwrap())
+}
+
+/// Exact-session operator stop: `admin.remove --kill` teardown that keeps grants and identity.
+async fn route_stop(
+    state: &AppState,
+    caller: &Option<Caller>,
+    req: &Request,
+) -> Result<Value, RpcError> {
+    let caller = require_operator_authority(state, caller, "stop").await?;
+    let request: nexus_contracts::StopRequest = parse(&req.params)?;
+    let response = state
+        .stop_agent_session(caller, &request.session_id)
         .await
         .map_err(|error| contract_to_rpc(&error))?;
     Ok(serde_json::to_value(response).unwrap())
@@ -904,35 +1136,35 @@ async fn route_prompt(
             message: format!("{}; prompt deferred", nexus_pty::WAITING_ON_A_QUESTION),
         }));
     }
-    let tracked = attempt.and_then(|attempt| attempt.command_claim()).map(
-        |(command_id, attempts)| {
-            std::sync::Arc::new(PromptDeliveryEvents {
-                store: state.store.clone(),
-                events: state.ws.clone(),
-                pending: nexus_store::repos::daemon_state::PendingPromptReceipt {
-                    command_id: command_id.clone(),
-                    attempt: *attempts,
-                    session: session.0.clone(),
-                    harness: row.agent.clone().unwrap_or_else(|| "unknown".into()),
-                    message_id: r.client_message_id.clone().unwrap_or_default(),
-                },
-                arm_pending: tracked_command.is_some(),
-                delivered: std::sync::atomic::AtomicBool::new(false),
-                interrupted: std::sync::atomic::AtomicBool::new(false),
-                settlement_lock: tokio::sync::Mutex::new(()),
-                timing: timing.clone(),
-            })
-        },
-    );
-    let delivery: std::sync::Arc<dyn nexus_contracts::EventSink> =
-        if let Some(tracked) = &tracked {
-            if let Some(attempt) = attempt {
-                attempt.track_tagged_input(tracked.clone());
-            }
-            tracked.clone()
-        } else {
-            std::sync::Arc::new(state.ws.clone())
-        };
+    let tracked =
+        attempt
+            .and_then(|attempt| attempt.command_claim())
+            .map(|(command_id, attempts)| {
+                std::sync::Arc::new(PromptDeliveryEvents {
+                    store: state.store.clone(),
+                    events: state.ws.clone(),
+                    pending: nexus_store::repos::daemon_state::PendingPromptReceipt {
+                        command_id: command_id.clone(),
+                        attempt: *attempts,
+                        session: session.0.clone(),
+                        harness: row.agent.clone().unwrap_or_else(|| "unknown".into()),
+                        message_id: r.client_message_id.clone().unwrap_or_default(),
+                    },
+                    arm_pending: tracked_command.is_some(),
+                    delivered: std::sync::atomic::AtomicBool::new(false),
+                    interrupted: std::sync::atomic::AtomicBool::new(false),
+                    settlement_lock: tokio::sync::Mutex::new(()),
+                    timing: timing.clone(),
+                })
+            });
+    let delivery: std::sync::Arc<dyn nexus_contracts::EventSink> = if let Some(tracked) = &tracked {
+        if let Some(attempt) = attempt {
+            attempt.track_tagged_input(tracked.clone());
+        }
+        tracked.clone()
+    } else {
+        std::sync::Arc::new(state.ws.clone())
+    };
     let daemon_state = nexus_store::repos::DaemonState::new(&state.store);
     let captured_boot_epoch = daemon_state
         .boot_epoch()
@@ -946,8 +1178,60 @@ async fn route_prompt(
         .ok()
         .filter(|epoch| !epoch.is_empty());
     use nexus_contracts::OperatorPromptAdmission as Admission;
+    let stop_fence_tripped = {
+        let stop_fence = state.stop_fence().clone();
+        let fence_claim = attempt.and_then(|attempt| attempt.stop_fence().cloned());
+        move || {
+            fence_claim.as_ref().is_some_and(|(session_id, epoch)| {
+                stop_fence.was_interrupted_since(session_id, *epoch)
+            })
+        }
+    };
+    if stop_fence_tripped() {
+        settle_tracked_interrupted(&tracked, &session, &prompt_client_message_id)
+            .await
+            .map_err(|error| {
+                contract_to_rpc(&ContractError {
+                    code: nexus_contracts::codes::INTERNAL_ERROR,
+                    message: format!("failed to persist interrupted prompt settlement: {error}"),
+                })
+            })?;
+        if let Some(attempt) = attempt {
+            attempt.mark_interrupted_settled();
+        }
+        if let Some(timing) = timing.as_ref() {
+            timing.finish_and_log("interrupted");
+        }
+        return Err(contract_to_rpc(&ContractError {
+            code: -32004,
+            message: "prompt interrupted before reply".into(),
+        }));
+    }
+    if attempt.is_some()
+        && !state.agent.admits_operator_prompt_while_busy(&session)
+        && state.agent.active_turn_sessions().contains(&session)
+    {
+        if let Some(attempt) = attempt {
+            attempt.mark_busy_deferred();
+        }
+        if let Some(timing) = timing.as_ref() {
+            timing.finish_and_log("busy_deferred");
+        }
+        return Err(contract_to_rpc(&ContractError {
+            code: nexus_contracts::codes::INTERNAL_ERROR,
+            message: nexus_pty::headed_pre_entry_deferred_error(
+                "native turn is active; operator prompt deferred",
+            ),
+        }));
+    }
     let admission = state
         .prompt_entry_before_shutdown(attempt, async {
+            if stop_fence_tripped() {
+                return Err(ContractError {
+                    code: -32004,
+                    message: crate::daemon::input_priority::PRE_WRITE_INTERRUPTED_ERROR.into(),
+                });
+            }
             if let Some(tracked) = tracked.as_ref().filter(|tracked| tracked.is_armed()) {
                 tracked
                     .pending
@@ -962,12 +1246,7 @@ async fn route_prompt(
             }
             state
                 .agent
-                .admit_operator_prompt(
-                    &session,
-                    native_text,
-                    delivery.clone(),
-                    accepted_event,
-                )
+                .admit_operator_prompt(&session, native_text, delivery.clone(), accepted_event)
                 .await
         })
         .await;
@@ -1001,8 +1280,38 @@ async fn route_prompt(
             }
             None
         }
-        Err(error) if tracked.as_ref().is_some_and(|tracked| tracked.was_interrupted()) => {
-            return Err(contract_to_rpc(&error));
+        Err(error)
+            if error.message == crate::daemon::input_priority::PRE_WRITE_INTERRUPTED_ERROR
+                || tracked
+                    .as_ref()
+                    .is_some_and(|tracked| tracked.was_interrupted())
+                || attempt.is_some_and(|attempt| attempt.was_interrupted_settled()) =>
+        {
+            if !tracked
+                .as_ref()
+                .is_some_and(|tracked| tracked.was_interrupted())
+            {
+                settle_tracked_interrupted(&tracked, &session, &prompt_client_message_id)
+                    .await
+                    .map_err(|err| {
+                        contract_to_rpc(&ContractError {
+                            code: nexus_contracts::codes::INTERNAL_ERROR,
+                            message: format!(
+                                "failed to persist interrupted prompt settlement: {err}"
+                            ),
+                        })
+                    })?;
+                if let Some(attempt) = attempt {
+                    attempt.mark_interrupted_settled();
+                }
+            }
+            if let Some(timing) = timing.as_ref() {
+                timing.finish_and_log("interrupted");
+            }
+            return Err(contract_to_rpc(&ContractError {
+                code: -32004,
+                message: "prompt interrupted before reply".into(),
+            }));
         }
         Err(error)
             if tracked_command.is_some()
@@ -1047,6 +1356,30 @@ async fn route_prompt(
         session_id: Some(session),
     })
     .unwrap())
+}
+
+async fn settle_tracked_interrupted(
+    tracked: &Option<std::sync::Arc<PromptDeliveryEvents>>,
+    session: &nexus_contracts::SessionId,
+    client_message_id: &str,
+) -> Result<(), String> {
+    let Some(tracked) = tracked.as_ref() else {
+        return Ok(());
+    };
+    tracked
+        .settle_pre_write_interrupted(
+            WsEvent::AgentUpdate {
+                session_id: session.clone(),
+                kind: AgentUpdateKind::TurnEnd,
+                data: json!({
+                    "status": "interrupted",
+                    "reason": "interrupted",
+                    "clientMessageId": client_message_id,
+                }),
+            },
+            "prompt interrupted before reply",
+        )
+        .await
 }
 
 #[inline(never)]
@@ -1141,11 +1474,19 @@ async fn route_interrupt(
     let request_fallback = serde_json::to_string(&req.id).unwrap_or_default();
     let diagnostic = super::app::stop_observation::StopDiagnostic::new(
         &session,
-        r.client_message_id
-            .as_deref()
-            .unwrap_or(&request_fallback),
+        r.client_message_id.as_deref().unwrap_or(&request_fallback),
     );
     diagnostic.record("stop.dispatch");
+    let cancelled_now = nexus_common::now();
+    let _stop_guard = {
+        let _claim_and_ingress_fence = state.store.write_lock().lock_owned().await;
+        let guard = state.begin_session_stop(&session.0);
+        nexus_store::repos::CommandIntents::new(&state.store)
+            .cancel_pending_prompts_for_session_under_write_lock(&session.0, cancelled_now)
+            .await
+            .map_err(|error| contract_to_rpc(&error.to_contract_error()))?;
+        guard
+    };
     let obs = state.agent.observe_turn(&session);
     if obs.state == nexus_contracts::TurnState::VerifiedIdle {
         diagnostic.record("stop.already_idle");
@@ -1168,14 +1509,29 @@ async fn route_interrupt(
         .unwrap());
     }
     let observation_watch = state.begin_fast_stop_observation(&session, &obs, &diagnostic);
-    let span = tracing::info_span!("explicit_stop", stop_id=%diagnostic.stop_id, session_id=%session.0);
+    let span =
+        tracing::info_span!("explicit_stop", stop_id=%diagnostic.stop_id, session_id=%session.0);
     use tracing::Instrument;
     if let Err(error) = super::app::stop_observation::with_stop_diagnostic(
         diagnostic.clone(),
-        state.agent.interrupt_active_turn(&session).instrument(span),
+        // Keep native queued-input keys under the existing send-now operator policy.
+        // Every Stop still uses native settlement; non-operator callers gain no key.
+        state
+            .agent
+            .stop_active_turn(
+                &session,
+                if is_local_operator_caller(c) || is_privileged_agent(state, c).await? {
+                    nexus_contracts::ports::StopMode::DeliverQueued
+                } else {
+                    nexus_contracts::ports::StopMode::InterruptOnly
+                },
+            )
+            .instrument(span),
     )
     .await
     {
+        // Not sent (a model switch holds the lane, the binding moved): Stop can be
+        // pressed again at once.
         state.refund_interrupt(&session);
         return Err(contract_to_rpc(&error));
     }
@@ -1241,6 +1597,14 @@ async fn route_request_inner(
         }
 
         // ---- Identity (authenticated) ----
+        "plugin.status" => {
+            let caller = require(caller)?;
+            let request: nexus_contracts::ProxyStatusRequest = parse(p)?;
+            let out = super::proxy_control::discovery::inspect(state, caller, request)
+                .await
+                .map_err(|error| contract_to_rpc(&error))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
         "whoami" => {
             let c = require(caller)?;
             let out = state
@@ -1445,6 +1809,17 @@ async fn route_request_inner(
         }
 
         // ---- Bus / realtime ----
+        method if method.starts_with("bus.") => {
+            let c = require(caller)?;
+            Box::pin(super::consumer_bus::route(
+                state,
+                c,
+                &method[4..],
+                p.clone().unwrap_or_else(|| json!({})),
+                sender_kind,
+            ))
+            .await
+        }
         "send" => {
             let c = require(caller)?;
             let expected_thread_id = extract_expected_thread_id(p.as_ref())?;
@@ -1485,9 +1860,25 @@ async fn route_request_inner(
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
             if let Some((name, agent_id)) = dm_target {
+                let to_label = name
+                    .as_deref()
+                    .or_else(|| agent_id.as_ref().map(|id| id.0.as_str()))
+                    .unwrap_or("-");
+                crate::daemon::delivery_timeline::log_accepted(
+                    &out.message_id.0,
+                    &c.name,
+                    to_label,
+                    "dm",
+                );
                 state.wake_dm_agent(name, agent_id, c.project.clone(), out.message_id.clone());
             }
             if let Some(thread) = post_thread {
+                crate::daemon::delivery_timeline::log_accepted(
+                    &out.message_id.0,
+                    &c.name,
+                    &thread,
+                    "thread",
+                );
                 state
                     .wake_thread_agents_checked(
                         &thread,
@@ -1537,8 +1928,9 @@ async fn route_request_inner(
             let c = require(caller)?;
             // Target write authorization (narrow, documented policy): send_now presses a harness
             // key in an agent's terminal, an operator control like Stop. Only the verified local
-            // operator may use it; agents and other principals are refused before anything resolves.
-            if !is_local_operator_caller(c) {
+            // operator may use it, or (T-1296) a privileged agent; other agents and principals are
+            // refused before anything resolves.
+            if !is_local_operator_caller(c) && !is_privileged_agent(state, c).await? {
                 return Err(unauthorized(
                     "send_now is an operator control: only the local operator may press a harness send-now key",
                 ));
@@ -1691,7 +2083,7 @@ async fn route_request_inner(
             Ok(Value::Null)
         }
         "thread.rename" => {
-            let c = require_admin(caller)?;
+            let c = require_user_reach(caller)?;
             let r: RenameThreadRequest = parse(p)?;
             state
                 .bus
@@ -1707,7 +2099,7 @@ async fn route_request_inner(
             // Delegated peer callers carry synthetic project `"default"` and MUST NEVER
             // reassign a local agent's workspace via `ensure_in_workspace`.
             let is_delegated_peer = c.locality == nexus_contracts::Locality::Trusted
-                && c.access.as_deref() == Some("peer");
+                && matches!(c.access.as_deref(), Some("peer" | "peer:owner"));
             if !is_delegated_peer {
                 // The member must live in the thread's workspace or fan-out can't reach it (spec §12.4).
                 state
@@ -1905,7 +2297,7 @@ async fn route_request_inner(
 
         // ---- Admin (tier-gated before target parsing/lookup; AdminPort also guards) ----
         "admin.remove" => {
-            let c = require_admin(caller)?;
+            let c = require_admin_or_owner_peer(caller)?;
             let r: RemoveRequest = parse(p)?;
             let out = state
                 .remove_agent(c, r.agent_id.as_ref(), &r.name, r.kill)
@@ -1915,7 +2307,7 @@ async fn route_request_inner(
         }
         // EVICT — remove the agent from every thread it's in (session + process untouched).
         "admin.evict" => {
-            let c = require_admin(caller)?;
+            let c = require_admin_or_owner_peer(caller)?;
             let r: RemoveRequest = parse(p)?;
             let name = state
                 .evict_agent(r.agent_id.as_ref(), &r.name, &c.project)
@@ -1929,7 +2321,7 @@ async fn route_request_inner(
         }
         // DELETE — purge the agent entirely (kill process + erase all daemon-store rows).
         "admin.delete" => {
-            let c = require_admin(caller)?;
+            let c = require_admin_or_owner_peer(caller)?;
             let r: RemoveRequest = parse(p)?;
             let out = state
                 .delete_agent(c, r.agent_id.as_ref(), &r.name)
@@ -2047,6 +2439,92 @@ async fn route_request_inner(
                 .map_err(|e| contract_to_rpc(&e))?;
             Ok(serde_json::to_value(out).unwrap())
         }
+        "plugin.register" => {
+            let caller = require(caller)?;
+            let request: nexus_contracts::RegisterPlugin = parse(p)?;
+            let result = super::proxy_control::registration::register(state, caller, request)
+                .await
+                .map_err(|error| contract_to_rpc(&error))?;
+            Ok(serde_json::to_value(result).unwrap())
+        }
+        "mcp_hub.grant" => {
+            let c = require(caller)?;
+            state
+                .require_mcp_grant_operator(c)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            let r: McpGrantSetRequest = parse(p)?;
+            let out = state
+                .mcp_hub_set_grant(c, r, McpGrantEffect::Allow)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
+        "mcp_hub.revoke" => {
+            let c = require(caller)?;
+            state
+                .require_mcp_grant_operator(c)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            let r: McpGrantSetRequest = parse(p)?;
+            let out = state
+                .mcp_hub_set_grant(c, r, McpGrantEffect::Deny)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
+        "mcp_hub.reset" => {
+            let c = require(caller)?;
+            state
+                .require_mcp_grant_operator(c)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            let r: McpGrantResetRequest = parse(p)?;
+            let out = state
+                .mcp_hub_reset_grants(c, r)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
+        "mcp_hub.list" => {
+            let c = require(caller)?;
+            state
+                .require_mcp_grant_operator(c)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            let r: McpGrantListRequest = parse(p)?;
+            let out = state
+                .mcp_hub_list_grants(c, r)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
+        "mcp_hub.effective" => {
+            let c = require(caller)?;
+            state
+                .require_mcp_grant_operator(c)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            let r: McpGrantEffectiveRequest = parse(p)?;
+            let out = state
+                .mcp_hub_effective_grants(c, r)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
+        "mcp_hub.audit" => {
+            let c = require(caller)?;
+            state
+                .require_mcp_grant_operator(c)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            let r: McpGrantAuditRequest = parse(p)?;
+            let out = state
+                .mcp_hub_grants_audit(c, r)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
 
         other => Err(method_not_found(other)),
     }
@@ -2116,11 +2594,44 @@ impl nexus_contracts::EventSink for PromptDeliveryEvents {
         reason: &str,
         delivered: bool,
     ) -> Result<(), String> {
+        self.settle_interrupted_with_accepted(event, reason, delivered, true)
+            .await?;
+        Ok(())
+    }
+}
+
+impl PromptDeliveryEvents {
+    pub(super) async fn settle_pre_write_interrupted(
+        &self,
+        event: WsEvent,
+        reason: &str,
+    ) -> Result<(), String> {
+        let updated = self
+            .settle_interrupted_with_accepted(event, reason, false, false)
+            .await?;
+        if !updated && !self.was_interrupted() {
+            return Err("interrupted prompt settlement did not match an active claim".into());
+        }
+        Ok(())
+    }
+
+    async fn settle_interrupted_with_accepted(
+        &self,
+        event: WsEvent,
+        reason: &str,
+        delivered: bool,
+        accepted: bool,
+    ) -> Result<bool, String> {
         let _guard = self.settlement_lock.lock().await;
-        self.interrupted
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let updated = self.mark_interrupted(reason, delivered).await?;
+        if self.was_interrupted() {
+            return Ok(true);
+        }
+        let updated = self
+            .mark_interrupted_with_accepted(reason, delivered, accepted)
+            .await?;
         if updated {
+            self.interrupted
+                .store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(timing) = &self.timing {
                 timing.finish_and_log("interrupted");
             }
@@ -2129,11 +2640,8 @@ impl nexus_contracts::EventSink for PromptDeliveryEvents {
                 self.clear_pending().await;
             }
         }
-        Ok(())
+        Ok(updated)
     }
-}
-
-impl PromptDeliveryEvents {
     pub(super) fn is_armed(&self) -> bool {
         self.arm_pending
     }
@@ -2166,7 +2674,19 @@ impl PromptDeliveryEvents {
         reason: &str,
         native_recorded: bool,
     ) -> Result<bool, String> {
-        let result_json = self.interrupted_receipt(native_recorded).to_string();
+        self.mark_interrupted_with_accepted(reason, native_recorded, true)
+            .await
+    }
+
+    async fn mark_interrupted_with_accepted(
+        &self,
+        reason: &str,
+        native_recorded: bool,
+        accepted: bool,
+    ) -> Result<bool, String> {
+        let result_json = self
+            .interrupted_receipt_with_accepted(native_recorded, accepted)
+            .to_string();
         let error_json = json!({
             "code": -32004,
             "reason": "interrupted",
@@ -2194,10 +2714,13 @@ impl PromptDeliveryEvents {
     }
 
     pub(super) fn interrupted_receipt(&self, native_recorded: bool) -> Value {
-        let delivered =
-            self.delivered.load(std::sync::atomic::Ordering::SeqCst) || native_recorded;
+        self.interrupted_receipt_with_accepted(native_recorded, true)
+    }
+
+    fn interrupted_receipt_with_accepted(&self, native_recorded: bool, accepted: bool) -> Value {
+        let delivered = self.delivered.load(std::sync::atomic::Ordering::SeqCst) || native_recorded;
         let mut receipt = json!({
-            "accepted": true,
+            "accepted": accepted,
             "delivered": delivered,
             "interrupted": true,
             "answered": false,

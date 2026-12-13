@@ -37,6 +37,7 @@ pub struct CodexRuntimeState {
     pub tmux_socket: Option<String>,
     pub tmux_session: Option<String>,
     pub rollout_path: Option<PathBuf>,
+    pub launch_config_digest: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -84,6 +85,8 @@ impl<'a> CodexRuntimeStateRepo<'a> {
             .map_err(store_err)?;
         self.ensure_column("codex_runtime_state", "mcp_sidecar_pids_json", "TEXT")
             .await?;
+        self.ensure_column("codex_runtime_state", "launch_config_digest", "TEXT")
+            .await?;
         Ok(())
     }
 
@@ -122,6 +125,27 @@ impl<'a> CodexRuntimeStateRepo<'a> {
                     launch.app_server_adopted as i64,
                     ts,
                 ],
+            )
+            .await
+            .map_err(store_err)?;
+        Ok(())
+    }
+
+    /// Persist the SHA-256 digest of the per-thread launch config (`mcp_servers` +
+    /// `shell_environment_policy` + policy) verified on the current `codex app-server` PID.
+    pub async fn set_launch_config_digest(
+        &self,
+        runtime_id: &SessionId,
+        digest: Option<&str>,
+    ) -> Result<(), NexusError> {
+        self.ensure_schema().await?;
+        self.store
+            .conn
+            .execute(
+                "UPDATE codex_runtime_state
+                 SET launch_config_digest = ?2, updated_at = ?3
+                 WHERE runtime_id = ?1",
+                params![runtime_id.0.clone(), digest, now()],
             )
             .await
             .map_err(store_err)?;
@@ -273,7 +297,7 @@ impl<'a> CodexRuntimeStateRepo<'a> {
             .query(
                 "SELECT runtime_id, codex_thread_id, codex_home, app_server_sock,
                     app_server_pid, mcp_sidecar_pids_json, app_server_adopted, tmux_socket, tmux_session,
-                    rollout_path, created_at, updated_at
+                    rollout_path, launch_config_digest, created_at, updated_at
                  FROM codex_runtime_state
                  WHERE runtime_id = ?1",
                 params![runtime_id.0.clone()],
@@ -298,7 +322,7 @@ impl<'a> CodexRuntimeStateRepo<'a> {
             .query(
                 "SELECT runtime_id, codex_thread_id, codex_home, app_server_sock,
                     app_server_pid, mcp_sidecar_pids_json, app_server_adopted, tmux_socket, tmux_session,
-                    rollout_path, created_at, updated_at
+                    rollout_path, launch_config_digest, created_at, updated_at
                  FROM codex_runtime_state
                  WHERE codex_thread_id = ?1
                  ORDER BY created_at",
@@ -343,8 +367,9 @@ fn row_to_state(row: &libsql::Row) -> Result<CodexRuntimeState, NexusError> {
         tmux_socket: get_opt_text(row, 7)?,
         tmux_session: get_opt_text(row, 8)?,
         rollout_path: get_opt_text(row, 9)?.map(PathBuf::from),
-        created_at: get_opt_int(row, 10)?.unwrap_or(0),
-        updated_at: get_opt_int(row, 11)?.unwrap_or(0),
+        launch_config_digest: get_opt_text(row, 10)?,
+        created_at: get_opt_int(row, 11)?.unwrap_or(0),
+        updated_at: get_opt_int(row, 12)?.unwrap_or(0),
     })
 }
 
