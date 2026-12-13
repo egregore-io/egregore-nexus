@@ -107,3 +107,82 @@ test('normalizeBusInvocation converts build-queue receipt and spools atomically,
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('entry.mjs handles Gateway tool_calls invocations for git commit, worktree, file write, and ignores reads', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { fileURLToPath } = await import('node:url');
+  const { dirname } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'nexus-attr-tc-'));
+  const entryPath = join(dirname(fileURLToPath(import.meta.url)), 'entry.mjs');
+  try {
+    const runEntry = (payload) => {
+      const r = spawnSync(process.execPath, [entryPath], {
+        input: JSON.stringify(payload),
+        env: { ...process.env, LENS_ATTRIBUTION_SPOOL_DIR: dir },
+        encoding: 'utf8',
+      });
+      assert.equal(r.status, 0, r.stderr);
+      return JSON.parse(r.stdout);
+    };
+
+    // 1. Git commit via Bash
+    const r1 = runEntry({
+      event: 'tool_calls',
+      agentName: 'vega',
+      sessionId: 's_1',
+      harness: 'claude',
+      cwd: '/repo',
+      toolCallId: 'tc_commit',
+      tool: 'Bash',
+      exitCode: 0,
+      durationMs: 120,
+      input: { command: 'git commit -m "T-1202 fix" --token=sk-secret12345678' },
+      output: { summary: '[feat/t1202-x-vega abc1234] T-1202 fix' },
+    });
+    assert.equal(r1.metadata.actionBoardAttribution.observed, true);
+    assert.equal(r1.metadata.actionBoardAttribution.kind, 'git.commit');
+
+    // 2. File write in internal-docs
+    const r2 = runEntry({
+      event: 'tool_calls',
+      agentName: 'vega',
+      sessionId: 's_1',
+      harness: 'agy',
+      cwd: '/repo',
+      toolCallId: 'tc_write',
+      tool: 'write_file',
+      exitCode: 0,
+      input: { path: '/repo/internal-docs/t1202-plan.md' },
+      output: { summary: 'Created file' },
+    });
+    assert.equal(r2.metadata.actionBoardAttribution.observed, true);
+    assert.equal(r2.metadata.actionBoardAttribution.kind, 'file.write');
+
+    // 3. Read-only tool is ignored (not spooled)
+    const r3 = runEntry({
+      event: 'tool_calls',
+      agentName: 'vega',
+      sessionId: 's_1',
+      harness: 'agy',
+      cwd: '/repo',
+      toolCallId: 'tc_read',
+      tool: 'read_file',
+      exitCode: 0,
+      input: { path: '/repo/README.md' },
+      output: { summary: 'ok' },
+    });
+    assert.equal(r3.metadata.actionBoardAttribution.observed, false);
+
+    const lines = readFileSync(join(dir, 'events.jsonl'), 'utf8').trim().split('\n');
+    assert.equal(lines.length, 2);
+    const ev1 = JSON.parse(lines[0]);
+    assert.equal(ev1.kind, 'git.commit');
+    assert.equal(ev1.payload.commitSha, 'abc1234');
+    assert.ok(!ev1.payload.command.includes('sk-secret'));
+    const ev2 = JSON.parse(lines[1]);
+    assert.equal(ev2.kind, 'file.write');
+    assert.equal(ev2.payload.path, '/repo/internal-docs/t1202-plan.md');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

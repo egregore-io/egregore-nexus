@@ -67,9 +67,9 @@ export function evaluateR1BranchNaming(branch) {
   };
 }
 
-export function parseGitCommand(command, stdout = '', cwd = '') {
-  if (typeof command !== 'string' || !command.includes('git')) return null;
-  const tokens = command.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || [];
+function parseSingleGitSegment(segment, stdout = '', cwd = '') {
+  if (typeof segment !== 'string' || !segment.includes('git')) return null;
+  const tokens = segment.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || [];
   const cleanTokens = tokens.map((t) =>
     (t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))
       ? t.slice(1, -1)
@@ -160,6 +160,24 @@ export function parseGitCommand(command, stdout = '', cwd = '') {
   return null;
 }
 
+export function parseGitCommand(command, stdout = '', cwd = '') {
+  if (typeof command !== 'string' || !command.includes('git')) return null;
+  // Unwrap shell wrapper invocations like `/usr/bin/zsh -lc "..."` or `/bin/bash -c '...'`
+  let unwrapped = command.trim();
+  const shellWrap = /^(?:\/\S+\/)?(?:ba|z|da)?sh\s+-[a-zA-Z]*c\s+(["'])([\s\S]*)\1$/.exec(unwrapped);
+  if (shellWrap) {
+    unwrapped = shellWrap[2].replace(/\\"/g, '"').replace(/\\'/g, "'");
+  }
+  // Split compound shell commands (&&, ||, ;, newline) so `git add ... && git commit -m ...`
+  // still classifies as git.commit instead of stopping at `git add`.
+  const segments = unwrapped.split(/\s*(?:&&|\|\||;|\r?\n)\s*/);
+  for (const seg of segments) {
+    const parsed = parseSingleGitSegment(seg, stdout, cwd);
+    if (parsed) return parsed;
+  }
+  return null;
+}
+
 function sha256Hex(input) {
   return createHash('sha256').update(String(input)).digest('hex');
 }
@@ -228,23 +246,88 @@ export function normalizeBusInvocation(invocation) {
   return null;
 }
 
+const FILE_WRITE_TOOLS = new Set([
+  'write_file',
+  'edit_file',
+  'write',
+  'edit',
+  'multi_edit',
+  'multiedit',
+  'apply_patch',
+  'create_file',
+  'notebook_edit',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'write_to_file',
+]);
+
+const SHELL_EXEC_TOOLS = new Set([
+  'run_command',
+  'bash',
+  'shell',
+  'exec_command',
+  'execute_command',
+  'terminal',
+  'sh',
+  'command',
+]);
+
 export function normalizeToolCallEvent(event) {
   if (!event || typeof event !== 'object') return { envelope: null, reminder: null };
   const tsMs = Number.isFinite(Number(event.timestampMs)) ? Number(event.timestampMs) : Date.now();
-  const agentId = String(event.agentId || '');
+  const agentId = String(event.agentName || event.agentId || '');
   const sessionId = String(event.sessionId || '');
-  const cwd = String(event.cwd || '');
-  const exitCode = typeof event.exitCode === 'number' ? event.exitCode : 0;
-  const durationMs = typeof event.durationMs === 'number' ? event.durationMs : 0;
+  const rawInput = event.input && typeof event.input === 'object' ? event.input : {};
+  const rawOutput = event.output && typeof event.output === 'object' ? event.output : {};
   const rawPayload = event.payload && typeof event.payload === 'object' ? event.payload : {};
+  const cwd = String(event.cwd || rawInput.cwd || rawPayload.cwd || '');
+  const exitCode =
+    typeof event.exitCode === 'number'
+      ? event.exitCode
+      : typeof rawOutput.exitCode === 'number'
+        ? rawOutput.exitCode
+        : 0;
+  const durationMs = typeof event.durationMs === 'number' ? event.durationMs : 0;
 
-  let kind = String(event.kind || 'cmd.exec');
-  const payload = {};
-  if (typeof rawPayload.path === 'string' && rawPayload.path) {
-    payload.path = redactSecrets(rawPayload.path, MAX_COMMAND_CHARS);
+  const toolName = String(event.tool || '').trim().toLowerCase();
+  const rawCommand =
+    typeof rawPayload.command === 'string' && rawPayload.command
+      ? rawPayload.command
+      : typeof rawInput.command === 'string' && rawInput.command
+        ? rawInput.command
+        : '';
+  const rawPath =
+    typeof rawPayload.path === 'string' && rawPayload.path
+      ? rawPayload.path
+      : typeof rawInput.path === 'string' && rawInput.path
+        ? rawInput.path
+        : '';
+  const rawStdout =
+    typeof rawPayload.stdout === 'string' && rawPayload.stdout
+      ? rawPayload.stdout
+      : typeof rawOutput.summary === 'string' && rawOutput.summary
+        ? rawOutput.summary
+        : '';
+
+  // For Gateway `tool_calls` events (where `event.kind` is not pre-classified),
+  // ignore read-only / non-mutating tools so we only spool git, shell, and file writes.
+  let kind = typeof event.kind === 'string' && event.kind ? String(event.kind) : '';
+  if (!kind) {
+    if (FILE_WRITE_TOOLS.has(toolName) && rawPath) {
+      kind = 'file.write';
+    } else if (rawCommand && (SHELL_EXEC_TOOLS.has(toolName) || !toolName || rawCommand.includes('git'))) {
+      kind = 'cmd.exec';
+    } else {
+      return { envelope: null, reminder: null };
+    }
   }
-  if (typeof rawPayload.command === 'string' && rawPayload.command) {
-    const parsedGit = parseGitCommand(rawPayload.command, String(rawPayload.stdout || ''), cwd);
+
+  const payload = {};
+  if (rawPath) {
+    payload.path = redactSecrets(rawPath, MAX_COMMAND_CHARS);
+  }
+  if (rawCommand) {
+    const parsedGit = parseGitCommand(rawCommand, rawStdout, cwd);
     if (parsedGit) {
       kind = parsedGit.kind;
       if (parsedGit.branch) payload.branch = parsedGit.branch;
@@ -255,7 +338,7 @@ export function normalizeToolCallEvent(event) {
       }
       if (parsedGit.mergedRef) payload.mergedRef = parsedGit.mergedRef;
     }
-    payload.command = redactSecrets(rawPayload.command, MAX_COMMAND_CHARS);
+    payload.command = redactSecrets(rawCommand, MAX_COMMAND_CHARS);
   }
   if (rawPayload.testTotals && typeof rawPayload.testTotals === 'object') {
     payload.testTotals = {
@@ -264,7 +347,10 @@ export function normalizeToolCallEvent(event) {
     };
   }
 
-  const toolCallId = String(event.toolCallId || sha256Hex(`${sessionId}:${kind}:${tsMs}:${payload.command || payload.path || ''}`).slice(0, 16));
+  const toolCallId = String(
+    event.toolCallId ||
+      sha256Hex(`${sessionId}:${kind}:${tsMs}:${payload.command || payload.path || ''}`).slice(0, 16),
+  );
   const envelope = {
     schemaVersion: 1,
     eventId: `evt_tc_${sha256Hex(`${sessionId}:${toolCallId}`).slice(0, 16)}`,

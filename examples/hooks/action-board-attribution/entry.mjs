@@ -1,15 +1,9 @@
 #!/usr/bin/env node
-/**
- * Gateway `after_receipt` local-command entrypoint for the deterministic
- * Action Board attribution userland hook (§10).
- *
- * Non-blocking, fail-open, zero LLM calls.
- */
-import { HookRegistry } from '../../../sdk/javascript/src/hooks.mjs';
 import {
-  ACTION_BOARD_ATTRIBUTION_HOOK_ID,
+  appendEnvelopeToSpool,
   defaultSpoolDir,
-  registerActionBoardAttributionHook,
+  normalizeBusInvocation,
+  normalizeToolCallEvent,
 } from './action-board-attribution.mjs';
 
 const MAX_STDIN_BYTES = 256 * 1024;
@@ -29,18 +23,44 @@ async function readStdin() {
 }
 
 async function main() {
-  const registry = new HookRegistry();
-  const registration = registerActionBoardAttributionHook(registry, {
-    hookId: ACTION_BOARD_ATTRIBUTION_HOOK_ID,
-    spoolDir: defaultSpoolDir(process.env),
-    env: process.env,
-  });
-
+  const spoolDir = defaultSpoolDir(process.env);
   try {
     const raw = await readStdin();
     const invocation = JSON.parse(raw);
-    const result = await registration.callback(invocation);
-    process.stdout.write(JSON.stringify(result));
+    if (invocation && typeof invocation === 'object' && invocation.event === 'tool_calls') {
+      const { envelope, reminder } = normalizeToolCallEvent(invocation);
+      if (envelope) {
+        appendEnvelopeToSpool(envelope, spoolDir);
+      }
+      process.stdout.write(
+        JSON.stringify({
+          action: 'continue',
+          metadata: {
+            actionBoardAttribution: {
+              observed: Boolean(envelope),
+              ...(envelope ? { eventId: envelope.eventId, kind: envelope.kind } : {}),
+              ...(reminder ? { reminder } : {}),
+            },
+          },
+        }),
+      );
+      return;
+    }
+    const envelope = normalizeBusInvocation(invocation);
+    if (envelope) {
+      appendEnvelopeToSpool(envelope, spoolDir);
+    }
+    process.stdout.write(
+      JSON.stringify({
+        action: 'continue',
+        metadata: {
+          actionBoardAttribution: {
+            observed: Boolean(envelope),
+            ...(envelope ? { eventId: envelope.eventId, kind: envelope.kind } : {}),
+          },
+        },
+      }),
+    );
   } catch {
     process.stdout.write(
       JSON.stringify({

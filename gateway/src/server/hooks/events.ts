@@ -3,4 +3,5 @@ export const HOOK_EVENTS = Object.freeze([
   "before_send",
   "after_receipt",
   "before_auto_reply",
+  "tool_calls",
 ] as const);
