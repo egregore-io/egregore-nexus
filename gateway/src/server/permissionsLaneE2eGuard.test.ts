@@ -13,6 +13,7 @@ import { makeDispatch } from "./httpApi/v1/$";
 import { migrateGatewayStore } from "./store/migrations";
 import { issueBearerToken } from "./identity/bearer";
 import { mintCredential } from "./identity/credentials";
+import { classifyTunnelHttpRoute } from "./remote/tunnelProtocol";
 import { asLocalOperator, testLocalOperatorDeps } from "../test/localOperator";
 import { Kind, Locality, Tier } from "../shared/types";
 
@@ -440,5 +441,94 @@ describe("P0 E2E Regression Guard: Global Permissions Routing Across All Harness
       }),
     );
     expect(selfToggleRes.status).toBe(403);
+
+    // 7. Security (rudy r1 finding 1): agent bearer CANNOT read GET /api/v1/permissions
+    //    or other agents' auto-approve settings; phone devicePrincipal IS filtered to granted agents
+    //    and items pass through sanitizeHookRequestItem.
+    const agentListRes = await rawDispatch(
+      new Request("http://127.0.0.1/api/v1/permissions", {
+        method: "GET",
+        headers: { authorization: `Bearer ${agentTok.accessToken}` },
+      }),
+    );
+    expect(agentListRes.status).toBe(403);
+
+    const agentGetToggleRes = await rawDispatch(
+      new Request("http://127.0.0.1/api/v1/agents/a_guard_claude/permissions/auto-approve", {
+        method: "GET",
+        headers: { authorization: `Bearer ${agentTok.accessToken}` },
+      }),
+    );
+    expect(agentGetToggleRes.status).toBe(403);
+
+    // Restricted phone granted ONLY a_guard_opencode must see ONLY a_guard_opencode on GET /api/v1/permissions.
+    const restrictedToken = "nx_dev_restricted_e2e_guard_1234567890";
+    const restrictedHash = createHash("sha256").update(restrictedToken).digest("hex");
+    await db.execute({
+      sql: `INSERT INTO owner_devices (device_id, label, device_kind, auth_kind, public_key_spki_b64, key_epoch, role, status, grant_revision, resources_json, approved_at, created_at)
+            VALUES ('dev_restricted', 'Scoped Phone', 'phone', 'ed25519', 'CCCC', 1, 'device', 'active', 1, ?, ?, ?)`,
+      args: [
+        JSON.stringify({
+          agentIds: ["a_guard_opencode"],
+          threadIds: [],
+          projectIds: [],
+          denyAgentIds: [],
+          denyThreadIds: [],
+        }),
+        now,
+        now,
+      ],
+    });
+    await db.execute({
+      sql: `INSERT INTO device_grants (device_id, scope, granted_at, updated_at) VALUES ('dev_restricted', 'read', ?, ?)`,
+      args: [now, now],
+    });
+    await db.execute({
+      sql: `INSERT INTO device_sessions (session_id, token_hash, device_id, key_epoch, policy_revision, expires_at, created_at, last_seen_at, last_activity_at)
+            VALUES ('ds_restricted', ?, 'dev_restricted', 1, 1, ?, ?, ?, ?)`,
+      args: [restrictedHash, now + 3_600_000, now, now, now],
+    });
+    await mintCredential(db, {
+      kind: "device",
+      principalId: "dev_restricted",
+      ttlMs: 3_600_000,
+      now,
+      credentialId: "ds_restricted",
+      metadata: { device_id: "dev_restricted" },
+      token: restrictedToken,
+    });
+
+    const restrictedListRes = await rawDispatch(
+      new Request("http://127.0.0.1/api/v1/permissions", {
+        method: "GET",
+        headers: { cookie: `nexus_device_session=${restrictedToken}` },
+      }),
+    );
+    expect(restrictedListRes.status).toBe(200);
+    const restrictedListBody = await restrictedListRes.json();
+    expect(restrictedListBody.items.map((i: any) => i.agentId)).toEqual(["a_guard_opencode"]);
+
+    // Granted phone can read GET /api/v1/agents/:id/permissions/auto-approve, denied for ungranted agent.
+    const phoneGetToggleOk = await rawDispatch(
+      new Request("http://127.0.0.1/api/v1/agents/a_guard_opencode/permissions/auto-approve", {
+        method: "GET",
+        headers: { cookie: `nexus_device_session=${restrictedToken}` },
+      }),
+    );
+    expect(phoneGetToggleOk.status).toBe(200);
+
+    const phoneGetToggleDenied = await rawDispatch(
+      new Request("http://127.0.0.1/api/v1/agents/a_guard_codex/permissions/auto-approve", {
+        method: "GET",
+        headers: { cookie: `nexus_device_session=${restrictedToken}` },
+      }),
+    );
+    expect(phoneGetToggleDenied.status).toBe(403);
+
+    // 8. Tunnel routing (rudy r1 finding 2): all 4 phone permissions endpoints classify as device_auth.
+    expect(classifyTunnelHttpRoute("GET", "/api/v1/permissions")).toBe("device_auth");
+    expect(classifyTunnelHttpRoute("GET", "/api/v1/agents/a_guard_codex/permissions/auto-approve")).toBe("device_auth");
+    expect(classifyTunnelHttpRoute("PUT", "/api/v1/agents/a_guard_codex/permissions/auto-approve")).toBe("device_auth");
+    expect(classifyTunnelHttpRoute("POST", "/api/v1/sessions/s_guard_codex/acp-requests/req_codex_1/respond")).toBe("device_auth");
   });
 });

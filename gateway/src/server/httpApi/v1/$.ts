@@ -736,6 +736,28 @@ export function makeDispatch(deps: DispatchDeps) {
       if (!apiReq.caller) {
         return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
       }
+      const isAgentCaller =
+        Boolean(apiReq.caller.agentId) || apiReq.caller.credentialFacet === "agent";
+      const dp = apiReq.caller.devicePrincipal;
+      if (isAgentCaller) {
+        return json(
+          { error: { code: "forbidden", message: "agents cannot read global pending permissions" } },
+          403,
+        );
+      }
+      if (dp) {
+        if (!dp.scopes.has("read")) {
+          return json(
+            { error: { code: "scope_not_granted", message: "owner device lacks required scope: read" } },
+            403,
+          );
+        }
+      } else if (!isOperatorControlCaller(apiReq.caller)) {
+        return json(
+          { error: { code: "forbidden", message: "only operator or granted owner device can read global permissions" } },
+          403,
+        );
+      }
       const query = new URL(request.url).searchParams;
       const filterAgentId = query.get("agentId")?.trim() || undefined;
       const filterSessionId = query.get("sessionId")?.trim() || undefined;
@@ -744,11 +766,19 @@ export function makeDispatch(deps: DispatchDeps) {
         typeof (hookDecisions as any).listAllOpen === "function"
           ? ((hookDecisions as any).listAllOpen() as Record<string, unknown>[])
           : [];
-      const filtered = rawItems.filter((item) => {
-        if (filterAgentId && item.agentId !== filterAgentId) return false;
-        if (filterSessionId && item.sessionId !== filterSessionId) return false;
-        return true;
-      });
+      const filtered = rawItems
+        .filter((item) => {
+          if (filterAgentId && item.agentId !== filterAgentId) return false;
+          if (filterSessionId && item.sessionId !== filterSessionId) return false;
+          if (dp) {
+            const itemAgentId = typeof item.agentId === "string" ? item.agentId : "";
+            if (!itemAgentId || !isDeviceResourceAllowed(dp, "agent", itemAgentId)) {
+              return false;
+            }
+          }
+          return true;
+        })
+        .map((item) => sanitizeHookRequestItem(item));
       return json({
         ok: true,
         items: filtered,
@@ -770,6 +800,20 @@ export function makeDispatch(deps: DispatchDeps) {
         return json({ error: { code: "bad_request", message: "agentId is required" } }, 400);
       }
       if (apiReq.method.toUpperCase() === "GET") {
+        const isAgentCaller =
+          Boolean(apiReq.caller.agentId) || apiReq.caller.credentialFacet === "agent";
+        const dp = apiReq.caller.devicePrincipal;
+        const canRead =
+          !isAgentCaller &&
+          (dp
+            ? dp.scopes.has("read") && isDeviceResourceAllowed(dp, "agent", targetAgentId)
+            : isOperatorControlCaller(apiReq.caller));
+        if (!canRead) {
+          return json(
+            { error: { code: "forbidden", message: "cannot read agent auto-approve setting" } },
+            403,
+          );
+        }
         let enabled = true;
         if (deps.canonicalDb) {
           const canonicalDb = await Promise.resolve().then(() => deps.canonicalDb!());
@@ -2409,6 +2453,9 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
     return { action: /\/(receive|subscribe|ack|nack|dlq)$/.test(path) ? "message.read" : "message.send" };
   }
 
+  if (method === "GET" && path === "/api/v1/permissions") return { action: "agent.read" };
+  if (method === "GET" && /^\/api\/v1\/agents\/[^/]+\/permissions\/auto-approve$/.test(path)) return { action: "agent.read" };
+  if (method === "PUT" && /^\/api\/v1\/agents\/[^/]+\/permissions\/auto-approve$/.test(path)) return { action: "agent.configure" };
   if (method === "GET" && /^\/api\/v1\/sessions\/[^/]+\/(config|models|acp-requests|hitl-status)$/.test(path)) return { action: "agent.read" };
   if (method === "POST" && /^\/api\/v1\/sessions\/[^/]+\/acp-requests\/[^/]+\/respond$/.test(path)) return { action: "agent.configure" };
   if (method === "POST" && /^\/api\/v1\/sessions\/[^/]+\/acp$/.test(path)) {
