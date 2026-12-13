@@ -32,6 +32,6 @@ Attach voice-origin metadata on bus `send` or session `prompt` (`POST /api/conve
 
 Uses `codex exec --model gpt-5.4-mini` via the operator's existing ChatGPT/Codex subscription (`--ephemeral`, `--sandbox read-only`, `--ignore-user-config`, `--ignore-rules`, all tools/plugins/hooks disabled, scrubbed environment, isolated temporary working directory, 7s timeout). Override with `VOICE_CLEANUP_MODEL` or `VOICE_CLEANUP_TIMEOUT_MS`.
 
-## Install in `~/.nexus/hooks/`
+## Install in `~/.nexus/gateway/hooks.d/`
 
-Copy `voice-cleanup.toml`, `entry.mjs`, and `voice-cleanup.mjs` (preserving the relative import to `@egregore/nexus-sdk` or `sdk/javascript/src/hooks.mjs`) into `~/.nexus/hooks/`.
+Copy `voice-cleanup.toml`, `entry.mjs`, and `voice-cleanup.mjs` (preserving the relative import to `@egregore/nexus-sdk` or `sdk/javascript/src/hooks.mjs`) into `~/.nexus/gateway/hooks.d/`.

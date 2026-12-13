@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { migrateGatewayStore } from "@server/store/migrations";
 import { DaemonIpcError } from "@server/daemon/ipc";
 import { issueBearerToken } from "@server/identity/bearer";
-import { Kind, Tier } from "@shared/types";
+import { Kind, Tier, type HookMessage } from "@shared/types";
 import { makeDispatch } from "./v1/$";
 
 import { localOperatorCaller } from "@server/auth/webAuthMode";
@@ -513,7 +513,7 @@ describe("POST /api/conversation/prompt", () => {
     const db = await makeCommandDb();
     try {
       const seen: Array<{ body: string; metadata: Record<string, unknown> }> = [];
-      const evaluateBeforeSend = vi.fn(async (message: { body: string; metadata: Record<string, unknown> }) => {
+      const evaluateBeforeSend = vi.fn(async (message: HookMessage) => {
         seen.push({ body: message.body, metadata: message.metadata });
         if (message.metadata.origin === "voice") {
           return {
@@ -556,7 +556,7 @@ describe("POST /api/conversation/prompt", () => {
           verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
           commandIngress: { db, genCommandId: () => "cmd_voice_1" },
           evaluateBeforeSend,
-        } as Parameters<typeof handleConversationPromptPost>[1],
+        },
       );
 
       expect(voiceRes.status).toBe(201);
@@ -593,12 +593,12 @@ describe("POST /api/conversation/prompt", () => {
           env: { NEXUS_WEB_AUTH_MODE: "local" },
           verifyLocalOperatorToken: async (tok) => tok === "nx_op_conv_prompt",
           commandIngress: { db, genCommandId: () => "cmd_rejected_1" },
-          evaluateBeforeSend: async (message: unknown) => ({
+          evaluateBeforeSend: async (message: HookMessage) => ({
             action: "reject" as const,
             message,
             executedBy: [],
           }),
-        } as Parameters<typeof handleConversationPromptPost>[1],
+        },
       );
       expect(rejectRes.status).toBe(403);
       const rejectedRows = await db.execute("SELECT command_id FROM command_intents WHERE command_id = 'cmd_rejected_1'");

@@ -178,7 +178,10 @@ export class GatewayHookService {
     message: HookMessage,
     evaluationId = `he_prompt_${randomUUID()}`,
   ): Promise<BeforeSendOutcome> {
-    if (this.registry.hooksFor("before_send").length === 0) {
+    const hasBeforeSend = this.registry
+      .snapshot()
+      .hooks.some((hook) => hook.enabled && hook.event === "before_send");
+    if (!hasBeforeSend) {
       return { action: "continue", message, executedBy: [] };
     }
     return this.engine.run(createBeforeSendAdapter(), message, {

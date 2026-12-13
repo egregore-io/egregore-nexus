@@ -279,8 +279,8 @@ describe("Gateway hook service", () => {
 
   it("evaluates direct before_send calls for prompt ingress with fast-path when no hooks are loaded", async () => {
     const root = await mkdtemp(join(tmpdir(), "nexus-hook-prompt-"));
-    const hooks = join(root, "hooks");
-    const db = await makeDb();
+    const hooks = join(root, "gateway", "hooks.d");
+    const db = await createGatewayStore({ url: `file:${join(root, "gateway.db")}` });
     try {
       const emptyService = await createGatewayHookService({ db, nexusHome: root });
       const passthrough = await emptyService.evaluateBeforeSend({
