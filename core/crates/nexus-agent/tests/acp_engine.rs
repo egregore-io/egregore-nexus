@@ -3508,3 +3508,193 @@ async fn opencode_compact_sends_the_advertised_acp_compact_command() {
     assert_eq!(chunks, vec!["echo: ".to_string(), "/compact".to_string()]);
     adapter.kill().await;
 }
+
+/// A headless Codex ACP turn that emits a model update and then goes quiet for longer than
+/// `QUIESCENCE_WINDOW` (e.g. during a tool call, build, or test run) must keep holding
+/// `lock_turn` until `codex-acp` sends the authoritative `PromptResponse`. Exiting early on
+/// quiescence drops `lock_turn` mid-turn and leaks `normal_requests` permits in
+/// `session_protocol.rs` until subsequent deliveries fail with "native ACP prompt admission refused".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn codex_observed_turn_holds_lock_across_quiet_pause_until_prompt_response() {
+    if std::env::var_os("NEXUS_TEST_CODEX_QUIET_PAUSE").is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "codex_observed_turn_holds_lock_across_quiet_pause_until_prompt_response",
+                "--nocapture",
+            ])
+            .env("NEXUS_TEST_CODEX_QUIET_PAUSE", "1")
+            .env("NEXUS_ACP_QUIESCENCE_MS", "100")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("prompt.gate");
+    let engine = Arc::new(AcpEngine::for_harness(HarnessId::new("codex").unwrap()));
+    engine
+        .spawn_and_initialize(&HarnessCommand {
+            program: FAKE_HARNESS.to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![
+                ("FAKE_ACP_BUSY_PROMPT".into(), "1".into()),
+                ("FAKE_ACP_BUSY_EMIT_FIRST_EVENT".into(), "1".into()),
+                (
+                    "FAKE_ACP_PROMPT_GATE".into(),
+                    gate.to_string_lossy().into_owned(),
+                ),
+            ],
+        })
+        .await
+        .expect("spawn + initialize");
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .expect("session/new");
+
+    let first = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        async move {
+            engine
+                .inject_with_accepted_event(
+                    "long codex turn".into(),
+                    Some(StreamEvent::text("accepted")),
+                )
+                .await
+        }
+    });
+
+    // Wait 3.5x the 100ms quiescence window while codex-acp is still mid-turn (gate unopened).
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(
+        !first.is_finished(),
+        "Codex observed turn must NOT settle early on quiescence while codex-acp is mid-turn"
+    );
+    assert!(
+        engine.is_turn_busy(),
+        "Codex turn lock must remain held across quiet mid-turn pauses until PromptResponse"
+    );
+
+    // Release the gate so codex-acp emits PromptResponse; the turn must now complete cleanly.
+    std::fs::write(&gate, "go").unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("turn must complete once PromptResponse arrives")
+        .expect("turn task must not panic")
+        .expect("Codex observed turn must succeed on PromptResponse");
+    assert_eq!(outcome, nexus_contracts::BusTurnOutcome::Completed);
+    engine.kill().await;
+}
+
+/// Pre-write ACP capacity refusal (`normal_requests` / `inbound_slots` exhausted) must map to
+/// `InjectError::Deferred` so `nexus-dispatch` restores the notified batch and retries at the
+/// turn boundary instead of dropping the message as a terminal contract error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_prompt_capacity_refusal_defers_instead_of_terminal_contract_error() {
+    if std::env::var_os("NEXUS_TEST_ACP_CAPACITY_DEFER").is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "acp_prompt_capacity_refusal_defers_instead_of_terminal_contract_error",
+                "--nocapture",
+            ])
+            .env("NEXUS_TEST_ACP_CAPACITY_DEFER", "1")
+            .env("NEXUS_ACP_QUIESCENCE_MS", "50")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    // `normal_requests` capacity is `native_inflight - 2`, so `native_inflight = 3` gives 1 slot.
+    let limits = nexus_agent::adapter::engine::AcpBridgeLimits {
+        public_inflight: 2,
+        native_inflight: 3,
+        ..Default::default()
+    };
+    let engine = AcpEngine::for_harness(HarnessId::new("claude").unwrap())
+        .with_bridge_limits(limits);
+    engine
+        .spawn_and_initialize(&HarnessCommand {
+            program: FAKE_HARNESS.to_string(),
+            args: vec![],
+            cwd: None,
+            env: vec![
+                ("FAKE_ACP_NO_TURN_END".into(), "1".into()),
+                ("FAKE_ACP_REPLY".into(), "bare".into()),
+                ("FAKE_ACP_REPLY_BODY".into(), "occupy-slot".into()),
+            ],
+        })
+        .await
+        .expect("spawn + initialize");
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .expect("session/new");
+
+    // Occupy the single `normal_requests` slot via legacy non-observed `inject` (which returns via
+    // quiescence while the child still has not answered `session/prompt`).
+    engine
+        .inject("occupy the only normal_requests slot".into())
+        .await
+        .expect("first legacy prompt occupies the slot");
+
+    // Next observed bus delivery hits `normal_requests` exhaustion BEFORE any bytes are written.
+    let err = engine
+        .inject_with_accepted_event(
+            "must defer, not drop".into(),
+            Some(StreamEvent::text("accepted")),
+        )
+        .await
+        .expect_err("capacity-refused prompt must return an error");
+    let inject_err = err.into_inject_error(&nexus_contracts::SessionId("s_test".into()));
+    assert!(
+        matches!(inject_err, nexus_contracts::InjectError::Deferred { .. }),
+        "pre-write ACP capacity refusal must map to InjectError::Deferred (retryable), got {inject_err:?}"
+    );
+    engine.kill().await;
+}
+
+/// A genuinely disconnected ACP engine must still fail as a non-deferred Contract error,
+/// never looping forever in Deferred retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_disconnected_prompt_admission_stays_terminal_contract_error() {
+    let engine = AcpEngine::for_harness(HarnessId::new("claude").unwrap());
+    engine
+        .spawn_and_initialize(&fake_command())
+        .await
+        .expect("spawn + initialize");
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .expect("session/new");
+    engine.kill().await;
+
+    let err = engine
+        .inject_with_accepted_event(
+            "after disconnect".into(),
+            Some(StreamEvent::text("accepted")),
+        )
+        .await
+        .expect_err("disconnected engine must fail prompt");
+    let inject_err = err.into_inject_error(&nexus_contracts::SessionId("s_test".into()));
+    assert!(
+        matches!(inject_err, nexus_contracts::InjectError::Contract(_)),
+        "disconnected ACP engine must remain InjectError::Contract, got {inject_err:?}"
+    );
+}
