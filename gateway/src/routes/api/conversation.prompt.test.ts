@@ -514,8 +514,9 @@ describe("POST /api/conversation/prompt", () => {
     try {
       const seen: Array<{ body: string; metadata: Record<string, unknown> }> = [];
       const evaluateBeforeSend = vi.fn(async (message: HookMessage) => {
-        seen.push({ body: message.body, metadata: message.metadata });
-        if (message.metadata.origin === "voice") {
+        const meta = message.metadata ?? {};
+        seen.push({ body: message.body, metadata: meta });
+        if (meta.origin === "voice") {
           return {
             action: "continue" as const,
             message: { ...message, body: "Make it 24 on Nexus." },
