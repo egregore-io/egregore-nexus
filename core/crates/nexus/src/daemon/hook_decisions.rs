@@ -1610,6 +1610,102 @@ impl HookDecisionBroker {
             deadline_ms: effective_deadline_ms,
             params: acp_params,
         };
+        if let Some((option_id, answered_by)) = self
+            .evaluate_central_auto_approve_policy(agent_id, &perm_record)
+            .await
+        {
+            let decision_outcome = PermissionDecisionOutcome::Selected {
+                option_id: option_id.clone(),
+                answered_by: answered_by.clone(),
+            };
+            let bytes =
+                detector.answer_bytes_for_decision(&detected.prompt_kind, &decision_outcome);
+            if !bytes.is_empty() {
+                // Re-verify live screen + human input sequence before writing keystrokes.
+                let before_seq = surface.human_input_seq();
+                let current_screen = surface.screen_contents();
+                let human_unchanged = human_seq_unchanged(before_seq, surface.human_input_seq());
+                let still_matching = human_unchanged
+                    && detector
+                        .detect_screen_approval(&current_screen)
+                        .is_some_and(|d| {
+                            d.prompt_kind == detected.prompt_kind
+                                && d.fingerprint == detected.fingerprint
+                                && d.region_hash == detected.region_hash
+                                && d.can_approve_directly
+                        });
+                if !still_matching {
+                    return Err(HookPortError::DecisionUnavailable(
+                        "headed approval prompt changed before auto-approve write".into(),
+                    ));
+                }
+
+                // 1. Record-first (T-209): strictly byte-capped, fsynced HarnessHookRecord.
+                {
+                    let io_guard = self.io_lock.lock().unwrap();
+                    self.append_hook_record_under_io_lock(&io_guard, &hook_record)?;
+                }
+
+                // 2. Deliver the keystroke through the HeadedScreen path outside locks.
+                let write_ok = surface.write_terminal_bytes(&bytes).is_ok();
+                let settled_at_ms = now_ms();
+                let (state_str, lifecycle_state) = if write_ok {
+                    ("settled", DecisionLifecycleState::ResponseWrittenLocally)
+                } else {
+                    ("delivery_unknown", DecisionLifecycleState::DeliveryUnknown)
+                };
+                let settled_event = AcpRequestSettledEvent {
+                    request_id: item.request_id.clone(),
+                    agent_id: item.agent_id.clone(),
+                    session_id: item.session_id.clone(),
+                    runtime_id: item.runtime_id.clone(),
+                    state: state_str.to_string(),
+                    resolved_by: DecisionResolvedBy::Policy,
+                    selected_option_id: Some(option_id.clone()),
+                    settled_at_ms,
+                    native_evidence: None,
+                };
+                let audit = DecisionAuditRecord {
+                    request_id: item.request_id.clone(),
+                    session_id: item.session_id.clone(),
+                    runtime_id: item.runtime_id.clone(),
+                    harness: item.harness.clone(),
+                    tool_call_id: perm_record.tool_call_id.clone(),
+                    answered_by,
+                    outcome_kind: "selected".to_string(),
+                    selected_option_id: Some(option_id),
+                    cancel_reason: None,
+                    state: lifecycle_state,
+                    recorded_at_ms: settled_at_ms,
+                    native_evidence: None,
+                    reason: None,
+                };
+
+                {
+                    let io_guard = self.io_lock.lock().unwrap();
+                    let _ = append_bounded_jsonl_synced_locked(
+                        &self.audit_path,
+                        &audit,
+                        self.config.max_audit_records_entries,
+                        self.config.max_audit_records_bytes,
+                    );
+                    let _ = append_jsonl_synced_locked(
+                        &self.pending_path,
+                        &PendingJournalEntry::Settled {
+                            event: settled_event.clone(),
+                        },
+                        MAX_LINE_BYTES,
+                    );
+                    let mut guard = self.state.lock().unwrap();
+                    guard.record_settled(settled_event.clone());
+                }
+
+                // 3. Publish settled (auto) event on sys.permissions & wire for audit;
+                //    do NOT emit an open card.
+                self.publish_settled(settled_event);
+                return Ok(item);
+            }
+        }
         let opened_entry = PendingJournalEntry::Opened {
             item: Box::new(item.clone()),
             permission: Box::new(perm_record.clone()),
