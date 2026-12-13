@@ -1601,9 +1601,14 @@ fn settle_natively_queued_batch(
 
 fn native_steer_was_not_admitted(error: &nexus_contracts::ContractError) -> bool {
     error.code == nexus_contracts::codes::ACTIVE_TURN_REQUIRED
+        || error.code == -32002
         || matches!(
             error.message.as_str(),
-            "cannot steer a review turn" | "cannot steer a compact turn"
+            "cannot steer a review turn"
+                | "cannot steer a compact turn"
+                | "native ACP request capacity refused"
+                | "native ACP submission capacity refused"
+                | "ACP native Stop settlement is pending; prompt was not submitted"
         )
 }
 

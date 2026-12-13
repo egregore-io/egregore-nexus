@@ -791,9 +791,22 @@ impl Adapter for CodexAdapter {
     }
 
     fn steer_capability(&self) -> SteerCapability {
-        // The ACP adapter has session/cancel but no native turn/steer. Headed Codex app-server
-        // advertises NativeSteer from its separate transport implementation.
-        SteerCapability::InterruptAndSend
+        if self.engine.supports_native_steer() {
+            SteerCapability::NativeSteer
+        } else {
+            SteerCapability::InterruptAndSend
+        }
+    }
+
+    async fn steer_active_turn(
+        &self,
+        prompt: String,
+    ) -> Result<nexus_agent::NativeSteerOutcome, nexus_agent::NativeSteerError> {
+        self.engine.steer_active_turn(prompt).await
+    }
+
+    fn relay_mid_turn_user_input(&self, event: StreamEvent) -> bool {
+        self.engine.relay_mid_turn_user_input(event)
     }
 
     async fn interrupt_active_turn(&self) -> Result<(), NexusError> {

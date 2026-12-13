@@ -1356,7 +1356,8 @@ async fn explicit_stop_compatibility_quiescence_cannot_release_successor() {
         );
         return;
     }
-    for harness in ["codex", "hermes"] {
+    // Hermes retains compatibility quiescence for Hermes 0.17; Codex now awaits real PromptResponse.
+    for harness in ["hermes"] {
         let (engine, dir) = explicit_stop_fixture(Some(harness), None).await;
         let first = tokio::spawn({
             let engine = engine.clone();
@@ -2440,13 +2441,13 @@ async fn observed_engine_inject_rejects_quiescence_without_terminal_response() {
     std::env::remove_var("NEXUS_ACP_QUIESCENCE_MS");
 }
 
-/// The pinned codex-acp bridge can render a complete model reply and then leave
-/// `session/prompt` unanswered. A durable observed delivery may settle only after a real Codex
-/// model event from this turn reaches quiescence; the synthetic accepted-input event alone is
-/// insufficient. Other ACP harnesses retain the strict terminal-response rule above.
+/// Observed Codex deliveries require the authoritative `PromptResponse` from `codex-acp`
+/// (bounded by inactivity timeout). A bridge that omits `PromptResponse` must NOT settle on
+/// quiescence (which prematurely drops `turn_lock` mid-turn and leaks `normal_requests` slots);
+/// it must surface a typed `CompletionTimeout`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn codex_observed_engine_settles_rendered_reply_via_quiescence() {
-    std::env::set_var("NEXUS_ACP_TURN_TIMEOUT_SECS", "2");
+async fn codex_observed_engine_rejects_quiescence_without_terminal_response() {
+    std::env::set_var("NEXUS_ACP_TURN_TIMEOUT_SECS", "1");
     std::env::set_var("NEXUS_ACP_QUIESCENCE_MS", "100");
 
     let engine = AcpEngine::for_harness(HarnessId::new("codex").unwrap());
@@ -2472,10 +2473,10 @@ async fn codex_observed_engine_settles_rendered_reply_via_quiescence() {
         .await
         .expect("session/new");
 
-    tokio::time::timeout(
+    let error = tokio::time::timeout(
         std::time::Duration::from_secs(5),
         engine.inject_with_accepted_event(
-            "Codex must visibly receive this delivery".to_string(),
+            "Codex must wait for real PromptResponse".to_string(),
             Some(StreamEvent {
                 kind: AgentUpdateKind::UserInput,
                 data: json!({"text": "accepted input"}),
@@ -2483,13 +2484,15 @@ async fn codex_observed_engine_settles_rendered_reply_via_quiescence() {
         ),
     )
     .await
-    .expect("Codex observed delivery must settle after rendered output goes quiet")
-    .expect("rendered Codex output is recipient-side delivery evidence");
-
-    assert_eq!(
-        reply_text(engine.take_updates()),
-        "codex-rendered-reply",
-        "the rendered reply must remain available to the stream relay"
+    .expect("timeout must fire within 5s")
+    .expect_err("missing Codex PromptResponse must NOT settle via quiescence");
+    assert!(
+        matches!(
+            error,
+            AdapterInjectError::CompletionTimeout { ref origin }
+                if origin == "codex.acp.turn_completion"
+        ),
+        "expected CompletionTimeout for unanswered Codex prompt, got {error:?}"
     );
 
     std::env::remove_var("NEXUS_ACP_TURN_TIMEOUT_SECS");

@@ -2,6 +2,7 @@
 // Only the build host resolves packages. The installed runtime needs Node, not npm.
 import { execFileSync } from "node:child_process";
 import { acpChecksums as checksums } from "../packages/nexus-cli/lib/native-package.mjs";
+import { patchClaudeAcpSteering, patchCodexAcpSteering } from "./acp/patch-steering.mjs";
 import {
   chmodSync,
   copyFileSync,
@@ -73,7 +74,9 @@ function build(work, out) {
     if (harness === "codex") {
       // This release is already a self-contained ESM build. Do not copy its
       // @openai/codex dependency or allow the unconfigured fallback.
-      const source = readFileSync(join(work, pkg, meta.bin[bridge]), "utf8").replace(/^#!.*\n/, "");
+      const source = patchCodexAcpSteering(
+        readFileSync(join(work, pkg, meta.bin[bridge]), "utf8").replace(/^#!.*\n/, ""),
+      );
       writeFileSync(outfile, guard + "\n" + source);
     } else {
       // Native Claude binaries are optional SDK dependencies, never inputs.
@@ -96,6 +99,7 @@ function build(work, out) {
             '\nimport {createRequire as nexusRequire} from "node:module"; const require = nexusRequire(import.meta.url);',
         },
       });
+      writeFileSync(outfile, patchClaudeAcpSteering(readFileSync(outfile, "utf8")));
       for (const file of Object.keys(result.metafile.inputs)) {
         const dep = file.match(/^node_modules\/((?:@[^/]+\/)?[^/]+)/)?.[1];
         if (

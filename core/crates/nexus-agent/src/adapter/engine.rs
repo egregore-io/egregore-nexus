@@ -2566,6 +2566,9 @@ impl AcpEngine {
         if !self.supports_native_steer() {
             return Err(NativeSteerError::Unsupported);
         }
+        if self.evidence.lock().unwrap().native_stop.is_some() {
+            return Ok(NativeSteerOutcome::PromptRequired);
+        }
         let (connection, session_id, protocol) = {
             let guard = self.conn.lock().await;
             let live = guard.as_ref().ok_or_else(|| {
@@ -2601,8 +2604,13 @@ impl AcpEngine {
                 },
             )
             .map_err(|err| {
+                let code = if is_transient_acp_admission_refusal(&err) {
+                    codes::ACTIVE_TURN_REQUIRED
+                } else {
+                    err.code.into()
+                };
                 NativeSteerError::RejectedBeforeWrite(ContractError {
-                    code: err.code.into(),
+                    code,
                     message: err.message,
                 })
             })?;
@@ -4022,6 +4030,14 @@ impl AcpEngine {
             let mut metadata = self.model_metadata.lock().unwrap();
             let mut evidence = self.evidence.lock().unwrap();
             if evidence.native_stop.is_some() {
+                if !strict {
+                    return Err(AdapterInjectError::Deferred {
+                        reason:
+                            "ACP native Stop settlement is pending; prompt was not submitted"
+                                .into(),
+                        retry_after_ms: Some(1_000),
+                    });
+                }
                 return Err(NexusError::Adapter(
                     "ACP native Stop settlement is pending; prompt was not submitted".into(),
                 )
@@ -4035,7 +4051,22 @@ impl AcpEngine {
                         vec![ContentBlock::Text(TextContent::new(prompt))],
                     ),
                 )
-                .map_err(|_| NexusError::Adapter("native ACP prompt admission refused".into()))?;
+                .map_err(|err| {
+                    if !strict && is_transient_acp_admission_refusal(&err) {
+                        AdapterInjectError::Deferred {
+                            reason: format!(
+                                "native ACP prompt admission deferred: {}",
+                                err.message
+                            ),
+                            retry_after_ms: Some(1_000),
+                        }
+                    } else {
+                        AdapterInjectError::Contract(NexusError::Adapter(format!(
+                            "native ACP prompt admission refused: {}",
+                            err.message
+                        )))
+                    }
+                })?;
             if evidence.owner == owner && evidence.state != TurnState::Unavailable {
                 evidence.submitted(sent.id());
             }
@@ -4927,8 +4958,21 @@ async fn wait_for_cancel_after_shared(
     }
 }
 
-fn is_quiescence_compat_harness(harness: Option<&HarnessId>) -> bool {
-    harness.is_some_and(|h| h.as_str() == "codex")
+fn is_transient_acp_admission_refusal(err: &agent_client_protocol::Error) -> bool {
+    matches!(
+        err.message.as_str(),
+        "native ACP request capacity refused" | "native ACP submission capacity refused"
+    )
+}
+
+fn is_quiescence_compat_harness(_harness: Option<&HarnessId>) -> bool {
+    // Bundled `@agentclientprotocol/codex-acp` always returns an authoritative `PromptResponse`
+    // via `runTurn` -> `awaitTurnCompleted`. Exiting observed Codex turns early on an 8s quiet
+    // pause (e.g. during a tool call or build) drops `turn_lock` mid-turn and leaks
+    // `normal_requests` permits in `session_protocol.rs` until subsequent deliveries fail.
+    // Codex now awaits the real `PromptResponse` bounded by inactivity timeout, matching Claude,
+    // Antigravity, and OpenCode.
+    false
 }
 
 fn acp_completion_source(harness: Option<&HarnessId>) -> String {

@@ -1594,6 +1594,14 @@ async fn settle_bus_at_first_model_event<G: Send + 'static>(
     match receipt {
         Some(joined) => match joined {
             Ok((result, completed)) => {
+                if matches!(result, Err(InjectError::Deferred { .. })) {
+                    if has_bus_batch {
+                        if let Some(observer) = bus_turn_observer.get() {
+                            observer.on_bus_turn_aborted(&session, turn_token);
+                        }
+                    }
+                    return result;
+                }
                 if let (Some(completed), Some(observer)) = (completed, bus_turn_observer.get()) {
                     let mut completion_abort = AbortTokenOnDrop {
                         observer: Some(observer.clone()),
@@ -1908,16 +1916,16 @@ async fn relay_turn(
 
     // TURN-END marker: the reply is complete (StopReason / quiescence). Emit it ALWAYS — success or
     // error — so the web console closes its streaming row (the gateway maps this to AG-UI
-    // `RUN_FINISHED`). Direct Agent Session input has no bus `message.created` to end the turn, so
-    // without this the UI's row streams forever. Session-scoped like every `agent.update`, so only
-    // this agent's pane sees it.
-    events
-        .emit(WsEvent::AgentUpdate {
-            session_id: recipient.clone(),
-            kind: AgentUpdateKind::TurnEnd,
-            data: serde_json::json!({}),
-        })
-        .await;
+    // `RUN_FINISHED`). Skip only on pre-write `Deferred`, where no turn ever started.
+    if !matches!(result, Err(InjectError::Deferred { .. })) {
+        events
+            .emit(WsEvent::AgentUpdate {
+                session_id: recipient.clone(),
+                kind: AgentUpdateKind::TurnEnd,
+                data: serde_json::json!({}),
+            })
+            .await;
+    }
     let final_text = std::mem::take(&mut *captured_text.lock().unwrap());
     (result, outcome, final_text)
 }

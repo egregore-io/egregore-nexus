@@ -493,7 +493,10 @@ impl Bridge {
         let refused =
             || agent_client_protocol::Error::new(-32000, "native ACP submission capacity refused");
         if raw.len() > self.limits.native_frame_bytes {
-            return Err(refused());
+            return Err(agent_client_protocol::Error::new(
+                -32000,
+                "native ACP frame size limit refused",
+            ));
         }
         let charge = raw
             .len()

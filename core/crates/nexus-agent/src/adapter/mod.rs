@@ -400,6 +400,11 @@ pub enum AdapterInjectError {
     OperatorAction(AdapterOperatorAction),
     #[error("harness turn completion timed out ({origin})")]
     CompletionTimeout { origin: String },
+    #[error("prompt admission deferred before write: {reason}")]
+    Deferred {
+        reason: String,
+        retry_after_ms: Option<u64>,
+    },
     #[error(transparent)]
     Contract(#[from] NexusError),
 }
@@ -445,6 +450,14 @@ impl AdapterInjectError {
             AdapterInjectError::CompletionTimeout { origin } => InjectError::CompletionTimeout {
                 session: session.clone(),
                 source: origin,
+            },
+            AdapterInjectError::Deferred {
+                reason,
+                retry_after_ms,
+            } => InjectError::Deferred {
+                session: session.clone(),
+                reason,
+                retry_after_ms,
             },
             AdapterInjectError::Contract(error) => InjectError::Contract(error.to_contract_error()),
         }
