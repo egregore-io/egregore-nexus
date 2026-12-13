@@ -33,12 +33,19 @@ async function setup(authMode: "local" | "remote") {
 describe("IM admin REST (local human operator only)", () => {
   it("creates a relay account without SecretStore, rejects inline tokens, links the operator and maps a room", async () => {
     const { db, call } = await setup("local");
-    // Inline plaintext tokens in config are refused so secrets never land in gateway.db.
-    const inlineRefused = await call("POST", "/admin/im/accounts", {
-      accountId: "slack-bad", adapter: "slack", provider: "slack", agentId: "nexus-slack-relay", agentName: "nexus",
-      mode: "relay", config: { botToken: BOT },
-    });
-    expect(inlineRefused.status).toBe(400);
+    // Inline plaintext tokens in config (top-level, mixed-case, nested, array) are refused so secrets never land in gateway.db.
+    for (const badConfig of [
+      { botToken: BOT },
+      { BotToken: BOT },
+      { nested: { botToken: BOT } },
+      { items: [{ apiKey: "sk-SENTINEL" }] },
+    ]) {
+      const inlineRefused = await call("POST", "/admin/im/accounts", {
+        accountId: "slack-bad", adapter: "slack", provider: "slack", agentId: "nexus-slack-relay", agentName: "nexus",
+        mode: "relay", config: badConfig,
+      });
+      expect(inlineRefused.status).toBe(400);
+    }
 
     const created = await call("POST", "/admin/im/accounts", {
       accountId: "slack", adapter: "slack", provider: "slack", agentId: "nexus-slack-relay", agentName: "nexus",

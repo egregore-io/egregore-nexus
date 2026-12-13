@@ -30,6 +30,7 @@ import {
 } from "@server/im/rooms";
 import {
   assertNoInlineSecretsInConfig,
+  redactConfigForOutput,
   resolveAccountRuntimeCredentials,
 } from "@server/im/runtimeCredentials";
 import { gatewayQueryImAccount, gatewayReconcileImAccounts } from "@server/transport/registry";
@@ -59,10 +60,10 @@ async function db(deps: ApiDeps) {
 
 /** Accounts as the API shows them: never credentials, only whether runtime env/file credentials exist. */
 function publicAccount(account: ImAccount) {
-  const { secretKey: _secretKey, ...rest } = account;
+  const { secretKey: _secretKey, config, ...rest } = account;
   const resolved = resolveAccountRuntimeCredentials(account);
   const hasSession = resolved.ok && Object.keys(resolved.credentials).length > 0;
-  return { ...rest, hasSession };
+  return { ...rest, config: redactConfigForOutput(config), hasSession };
 }
 
 async function reconcile(restart?: string): Promise<void> {

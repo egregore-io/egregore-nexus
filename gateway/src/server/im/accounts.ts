@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import type { Row } from "@libsql/client";
 
 import { optionalText, requiredText, type SqlExecutor } from "./db";
+import { assertNoInlineSecretsInConfig } from "./runtimeCredentials";
 
 export type ImAccountMode = "personal" | "relay";
 
@@ -54,6 +55,8 @@ export async function createImAccount(
   const provider = requiredText(input.provider, "provider");
   const workspace = input.workspace?.trim() ?? "";
   if (mode !== "personal" && mode !== "relay") throw new Error(`unsupported IM account mode ${String(mode)}`);
+  const config = input.config ?? {};
+  assertNoInlineSecretsInConfig(config);
   // One statement: the provider-exclusivity check is part of the write (R3), so concurrent
   // creates and pins cannot both commit different workspaces.
   const inserted = await db.execute({
@@ -249,6 +252,7 @@ export async function setImAccountConfig(
   config: Record<string, unknown>,
   now = Date.now(),
 ): Promise<boolean> {
+  assertNoInlineSecretsInConfig(config);
   const result = await db.execute({
     sql: "UPDATE im_accounts SET config_json = ?, updated_at = ? WHERE account_id = ?",
     args: [JSON.stringify(config), now, accountId],

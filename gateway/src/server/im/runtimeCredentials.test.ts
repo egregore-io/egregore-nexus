@@ -5,8 +5,12 @@ import { afterEach, describe, expect, it } from "vitest";
 
 import {
   assertNoInlineSecretsInConfig,
+  redactConfigForOutput,
   resolveAccountRuntimeCredentials,
 } from "./runtimeCredentials";
+import { createClient } from "@libsql/client";
+import { migrateGatewayStore } from "@server/store/migrations";
+import { createImAccount, setImAccountConfig } from "./accounts";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -14,10 +18,15 @@ afterEach(() => {
 });
 
 describe("IM runtime credentials (no SecretStore in 1.0)", () => {
-  it("refuses plaintext secret keys in account config", () => {
+  it("refuses plaintext secret keys in account config (recursive and case-insensitive)", () => {
     for (const key of ["botToken", "appToken", "token", "secret", "password", "credentials"]) {
       expect(() => assertNoInlineSecretsInConfig({ [key]: "xoxb-secret" })).toThrow(/forbidden/);
     }
+    // Rudy HOLD repros: mixed-case top-level, nested object, nested array, and malformed credentialEnv
+    expect(() => assertNoInlineSecretsInConfig({ BotToken: "xoxb-secret" })).toThrow(/forbidden/);
+    expect(() => assertNoInlineSecretsInConfig({ nested: { botToken: "xoxb-secret" } })).toThrow(/forbidden/);
+    expect(() => assertNoInlineSecretsInConfig({ items: [{ apiKey: "sk-secret" }] })).toThrow(/forbidden/);
+    expect(() => assertNoInlineSecretsInConfig({ credentialEnv: { botToken: "xoxb-not-an-env-name" } })).toThrow(/credentialEnv/);
     expect(() => assertNoInlineSecretsInConfig({ mirrorThreads: true, credentialEnv: { botToken: "MY_BOT" } })).not.toThrow();
   });
 
@@ -72,5 +81,59 @@ describe("IM runtime credentials (no SecretStore in 1.0)", () => {
     expect(
       resolveAccountRuntimeCredentials({ adapter: "slack", provider: "slack", config: { credentialsFile: "relative.json" } }, {}),
     ).toEqual({ ok: false, reason: "credentials_file_invalid" });
+
+    // Oversized file (> 32 KiB) fails closed via bounded fd read
+    const bigFile = join(dir, "big.json");
+    writeFileSync(bigFile, JSON.stringify({ botToken: "x".repeat(40 * 1024) }), { mode: 0o600 });
+    chmodSync(bigFile, 0o600);
+    expect(
+      resolveAccountRuntimeCredentials({ adapter: "slack", provider: "slack", config: { credentialsFile: bigFile } }, {}),
+    ).toEqual({ ok: false, reason: "credentials_file_too_large" });
+  });
+
+  it("enforces recursive inline-secret guard in accounts.ts createImAccount and setImAccountConfig, and redacts on output", async () => {
+    const db = createClient({ url: ":memory:" });
+    try {
+      await migrateGatewayStore(db);
+      for (const badConfig of [
+        { BotToken: "xoxb-secret" },
+        { nested: { botToken: "xoxb-secret" } },
+        { items: [{ apiKey: "sk-secret" }] },
+      ]) {
+        await expect(
+          createImAccount(db, {
+            accountId: "bad",
+            adapter: "slack",
+            provider: "slack",
+            agentId: "a_1",
+            agentName: "bot",
+            config: badConfig,
+          }),
+        ).rejects.toThrow(/forbidden/);
+      }
+      await createImAccount(db, {
+        accountId: "good",
+        adapter: "slack",
+        provider: "slack",
+        agentId: "a_1",
+        agentName: "bot",
+        config: { mirrorThreads: true, credentialEnv: { botToken: "SLACK_BOT_TOKEN" } },
+      });
+      await expect(
+        setImAccountConfig(db, "good", { nested: { apiKey: "sk-secret" } }),
+      ).rejects.toThrow(/forbidden/);
+
+      const redacted = redactConfigForOutput({
+        mirrorThreads: true,
+        credentialEnv: { botToken: "SLACK_BOT_TOKEN" },
+        nested: { botToken: "xoxb-leak" },
+        items: [{ apiKey: "sk-leak" }],
+      });
+      expect(JSON.stringify(redacted)).not.toContain("xoxb-leak");
+      expect(JSON.stringify(redacted)).not.toContain("sk-leak");
+      expect(redacted.credentialEnv).toEqual({ botToken: "SLACK_BOT_TOKEN" });
+    } finally {
+      db.close();
+    }
   });
 });
