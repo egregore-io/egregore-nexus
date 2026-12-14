@@ -314,6 +314,15 @@ impl GatewayReadClient {
             .await
     }
 
+    pub(crate) async fn put_link_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, GatewayHttpError> {
+        self.request_local_admin_json(Method::PUT, path, Some(body), true)
+            .await
+    }
+
     pub(crate) async fn delete_link_json(
         &self,
         path: &str,

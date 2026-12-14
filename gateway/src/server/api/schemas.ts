@@ -1033,6 +1033,14 @@ export const peerRelayMemberCreateSchema = z
   })
   .strict();
 
+export const peerLinkRelayUpdateSchema = z
+  .object({
+    relayUrl: z.string().max(2048).nullable().optional(),
+    disabled: z.boolean().optional(),
+    reset: z.boolean().optional(),
+  })
+  .strict();
+
 // Inferred output types (used by handlers for typed command-intent params).
 export type PeerLinkUpsertBody = z.infer<typeof peerLinkUpsertSchema>;
 export type PeerInviteCreateBody = z.infer<typeof peerInviteCreateSchema>;

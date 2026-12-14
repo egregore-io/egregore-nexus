@@ -191,6 +191,74 @@ async fn spawn_mock_gateway(
             }),
         )
         .route(
+            "/api/v1/links/relay",
+            get(|State(st): State<Arc<Mutex<MockGatewayState>>>| async move {
+                st.lock()
+                    .unwrap()
+                    .requests
+                    .push(("GET".into(), "/api/v1/links/relay".into(), None, false));
+                Json(json!({
+                    "relayUrl": "https://relay.example.test",
+                    "source": "catalog",
+                    "connected": true,
+                    "authMode": "node-identity",
+                    "lastError": null,
+                    "publicUrl": null,
+                    "catalog": [
+                        { "id": "default", "url": "https://relay.example.test", "default": true }
+                    ]
+                }))
+            })
+            .put(
+                |State(st): State<Arc<Mutex<MockGatewayState>>>,
+                 headers: HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    let has_ipc = headers.contains_key("x-nexus-local-ipc-token");
+                    st.lock().unwrap().requests.push((
+                        "PUT".into(),
+                        "/api/v1/links/relay".into(),
+                        Some(body.clone()),
+                        has_ipc,
+                    ));
+                    if body.get("disabled").and_then(Value::as_bool) == Some(true) {
+                        return Json(json!({
+                            "relayUrl": null,
+                            "source": "disabled",
+                            "connected": false,
+                            "authMode": "none",
+                            "lastError": null,
+                            "publicUrl": null,
+                            "catalog": []
+                        }));
+                    }
+                    if body.get("reset").and_then(Value::as_bool) == Some(true) {
+                        return Json(json!({
+                            "relayUrl": null,
+                            "source": "unset",
+                            "connected": false,
+                            "authMode": "none",
+                            "lastError": null,
+                            "publicUrl": null,
+                            "catalog": []
+                        }));
+                    }
+                    let url = body
+                        .get("relayUrl")
+                        .and_then(Value::as_str)
+                        .unwrap_or("https://selfhost.example.test");
+                    Json(json!({
+                        "relayUrl": url,
+                        "source": "user",
+                        "connected": true,
+                        "authMode": "node-identity",
+                        "lastError": null,
+                        "publicUrl": null,
+                        "catalog": []
+                    }))
+                },
+            ),
+        )
+        .route(
             "/api/v1/links/earl",
             get(|| async {
                 Json(json!({
@@ -762,4 +830,111 @@ fn visibility_change_output_names_entries_setting_and_warnings() {
         ),
         "Updated peer visibility for earl: no change; now none"
     );
+}
+
+#[test]
+fn invite_formatting_shows_human_expiry_relay_and_accept_command() {
+    let now_ms = 1_765_700_000_000i64;
+    let one_day = format_expires_human(now_ms + 86_400_000, now_ms);
+    assert!(one_day.starts_with("in 1d ("), "got: {one_day}");
+    assert!(one_day.ends_with(" UTC)"), "got: {one_day}");
+
+    let expired = format_expires_human(now_ms - 1_000, now_ms);
+    assert!(expired.starts_with("expired ("), "got: {expired}");
+
+    let out = format_invite_result(&json!({
+        "invite": { "inviteId": "inv_1", "mode": "talk", "node": "*", "expiresAt": current_unix_ms() + 86_400_000 },
+        "token": "nxinv_secret",
+        "inviteCode": "nxinvite_demo",
+        "transport": "relay",
+        "relayUrl": "https://relay.example.test"
+    }));
+    assert!(out.contains("Expires:   in "), "out: {out}");
+    assert!(out.contains("Via:       relay (https://relay.example.test)"), "out: {out}");
+    assert!(out.contains("nexus link accept nxinvite_demo"), "out: {out}");
+}
+
+#[tokio::test]
+async fn link_relay_subcommand_reads_sets_disables_and_resets_without_ipc_token() {
+    let dir = TempDir::new().unwrap();
+    let (url, state, _server) = spawn_mock_gateway(true).await;
+    std::fs::write(
+        dir.path().join("gateway.json"),
+        serde_json::to_string(&json!({ "url": url, "localBusToken": "secret_ipc_tok" })).unwrap(),
+    )
+    .unwrap();
+    let boot = TestBootstrap {
+        talk_flag: Arc::new(Mutex::new(true)),
+        started_calls: Arc::new(Mutex::new(Vec::new())),
+        restart_calls: Arc::new(Mutex::new(0)),
+    };
+
+    // Parse CLI shapes for `nexus link relay`
+    assert!(Cli::try_parse_from(["nexus", "link", "relay"]).is_ok());
+    assert!(Cli::try_parse_from(["nexus", "link", "relay", "https://selfhost.example.test"]).is_ok());
+    assert!(Cli::try_parse_from(["nexus", "link", "relay", "--off"]).is_ok());
+    assert!(Cli::try_parse_from(["nexus", "link", "relay", "--reset"]).is_ok());
+    assert!(Cli::try_parse_from(["nexus", "link", "relay", "--off", "--reset"]).is_err());
+
+    let (_, show_out) = run_with(
+        dir.path(),
+        &boot,
+        LinkCmd::Relay(LinkRelayArgs {
+            url: None,
+            off: false,
+            reset: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(show_out.contains("Peer relay: https://relay.example.test"), "out: {show_out}");
+    assert!(show_out.contains("Auth:       node-identity"), "out: {show_out}");
+    assert!(show_out.contains("Source:     catalog"), "out: {show_out}");
+
+    let (_, set_out) = run_with(
+        dir.path(),
+        &boot,
+        LinkCmd::Relay(LinkRelayArgs {
+            url: Some("https://selfhost.example.test".into()),
+            off: false,
+            reset: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(set_out.contains("Peer relay: https://selfhost.example.test"), "out: {set_out}");
+    assert!(set_out.contains("Source:     user"), "out: {set_out}");
+
+    let (_, off_out) = run_with(
+        dir.path(),
+        &boot,
+        LinkCmd::Relay(LinkRelayArgs {
+            url: None,
+            off: true,
+            reset: false,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(off_out.contains("Source:     disabled"), "out: {off_out}");
+
+    let (_, reset_out) = run_with(
+        dir.path(),
+        &boot,
+        LinkCmd::Relay(LinkRelayArgs {
+            url: None,
+            off: false,
+            reset: true,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(reset_out.contains("Source:     unset"), "out: {reset_out}");
+
+    assert!(state
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .all(|(_, _, _, ipc)| !ipc));
 }

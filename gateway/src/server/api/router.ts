@@ -273,6 +273,8 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: "/links/invites", projection: { read: "peer.link.invites.list" }, handler: h.getLinkInvites },
   { method: "POST", pattern: "/links/invites", projection: { command: "gateway.peer.invite.create", status: 201 }, handler: h.postLinkInvite },
   { method: "DELETE", pattern: "/links/invites/:inviteId", projection: { command: "gateway.peer.invite.revoke" }, handler: h.deleteLinkInvite },
+  { method: "GET", pattern: "/links/relay", projection: { read: "peer.link.relay.get" }, handler: h.getLinkRelay },
+  { method: "PUT", pattern: "/links/relay", projection: { command: "gateway.peer.relay.configure" }, handler: h.putLinkRelay },
   { method: "POST", pattern: "/links/accept/preview", projection: { read: "peer.invite.preview" }, handler: h.postLinkAcceptPreview },
   { method: "POST", pattern: "/links/accept", projection: { command: "gateway.peer.invite.accept", status: 201 }, handler: h.postLinkAccept },
   { method: "GET", pattern: "/links/:node", projection: { read: "peer.link.detail" }, handler: h.getLinkDetail },

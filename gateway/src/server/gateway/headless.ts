@@ -94,6 +94,7 @@ import { publishGatewayTransportHost } from "../transport/registry";
 import { createCommandIngressSubmitter } from "../command/ingress";
 import { fetchDaemonActiveThread, PeerBusBridge } from "../peer/busBridge";
 import { PeerLinkManager } from "../peer/manager";
+import { resolveHeadlessAllowTalkLinks } from "../peer/relayConfig";
 import { loadOrCreateNodeSigningIdentity, resolveNexusHome } from "../peer/nodeIdentity";
 import { PeerRelay } from "../peer/relay";
 import {
@@ -312,9 +313,12 @@ const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
   },
   stopTransports: async (host) => host?.stop(),
   startPeerLinks: async () => {
+    const nexusHome = resolveNexusHome();
     const manager = new PeerLinkManager({
       db: getGatewayStore,
-      nexusHome: resolveNexusHome(),
+      nexusHome,
+      allowTalkMode: resolveHeadlessAllowTalkLinks(nexusHome),
+      nodeSigningIdentity: () => loadOrCreateNodeSigningIdentity({ nexusHome }),
       publicUrl: process.env.NEXUS_PUBLIC_URL?.trim() || process.env.NEXUS_WEB_PUBLIC_URL?.trim() || undefined,
       relayUrl: process.env.NEXUS_PEER_RELAY_URL?.trim() || undefined,
       relayToken: process.env.NEXUS_PEER_RELAY_TOKEN?.trim() || undefined,

@@ -18,6 +18,55 @@ export function linkProtocolCompatibilityError(value: unknown): string | null {
 export const PEER_WS_PATH = "/api/v1/peer/ws";
 export const PEER_RELAY_WS_PATH = "/api/v1/peer/relay";
 export const PEER_RELAY_REDACTED_FRAGMENT = "#…";
+export const PEER_RELAY_AUTH_SCHEME_NODE_V1 = "node-v1";
+export const PEER_RELAY_AUTH_HEADER = "x-nexus-relay-auth";
+export const PEER_RELAY_NODE_ID_HEADER = "x-nexus-node-id";
+export const PEER_RELAY_NODE_KEY_EPOCH_HEADER = "x-nexus-node-key-epoch";
+export const PEER_RELAY_NODE_PUBKEY_HEADER = "x-nexus-node-pubkey";
+export const PEER_RELAY_NODE_TS_HEADER = "x-nexus-node-ts";
+export const PEER_RELAY_NODE_NONCE_HEADER = "x-nexus-node-nonce";
+export const PEER_RELAY_NODE_SIG_HEADER = "x-nexus-node-sig";
+export const PEER_RELAY_NODE_PREV_SIG_HEADER = "x-nexus-node-prev-sig";
+export const PEER_RELAY_TIME_HEADER = "x-nexus-relay-time";
+export const PEER_RELAY_AUTH_ERROR_HEADER = "x-nexus-relay-auth-error";
+export const PEER_RELAY_NODE_AUTH_MAX_SKEW_MS = 15 * 60 * 1000;
+export const PEER_RELAY_NODE_NONCE_REGEX = /^[A-Za-z0-9_-]{16,128}$/;
+
+export function canonicalPeerRelayAuthStatement(params: {
+  role: "listen" | "accept";
+  target: string;
+  nodeId: string;
+  keyEpoch: number;
+  ts: number;
+  nonce: string;
+}): string {
+  return [
+    "nexus-peer-relay-v1",
+    `role=${params.role}`,
+    `target=${params.target}`,
+    `nodeId=${params.nodeId.trim().toLowerCase()}`,
+    `keyEpoch=${params.keyEpoch}`,
+    `ts=${params.ts}`,
+    `nonce=${params.nonce}`,
+  ].join("\n");
+}
+
+export function canonicalPeerRelayRotateStatement(params: {
+  nodeId: string;
+  keyEpoch: number;
+  newPublicKeyFingerprint: string;
+  ts: number;
+  nonce: string;
+}): string {
+  return [
+    "nexus-peer-relay-rotate-v1",
+    `nodeId=${params.nodeId.trim().toLowerCase()}`,
+    `keyEpoch=${params.keyEpoch}`,
+    `newFingerprint=${params.newPublicKeyFingerprint.trim().toLowerCase()}`,
+    `ts=${params.ts}`,
+    `nonce=${params.nonce}`,
+  ].join("\n");
+}
 export const MAX_PEER_FRAME_BYTES = 4 * 1024 * 1024;
 export const PEER_NODE_NAME_REGEX = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 export const PEER_NODE_UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

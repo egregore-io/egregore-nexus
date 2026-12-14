@@ -6,6 +6,7 @@ import {
   MIN_LINK_PROTOCOL_VERSION,
   DEFAULT_TALK_AGENT_CAPABILITIES,
   DEFAULT_TALK_THREAD_CAPABILITIES,
+  canonicalPeerRelayRotateStatement,
   formatQualifiedRemoteName,
   isValidNodeName,
   isValidNodeUuid,
@@ -19,6 +20,7 @@ import {
   type PeerLinkMode,
   type PeerThreadCapability,
 } from "./protocol";
+import { verifyNodeStatement } from "./nodeIdentity";
 
 export type PeerLinkDirection = "inbound" | "outbound";
 export type PeerLinkStatus = "connecting" | "connected" | "disconnected" | "error";
@@ -243,6 +245,24 @@ export interface PeerRelayMemberRow {
 export const PEER_TOKEN_PREFIX = "nxlink_";
 export const PEER_INVITE_TOKEN_PREFIX = "nxinv_";
 export const PEER_RELAY_TOKEN_PREFIX = "nxrelay_";
+export const PEER_RELAY_NODE_MEMBER_PREFIX = "node:";
+export const DEFAULT_PEER_INVITE_TTL_MS = 24 * 60 * 60 * 1000;
+
+export type PeerRelaySettingSource = "catalog" | "user" | "disabled";
+
+export interface PeerRelayStateRow {
+  slotId: string;
+  relayUrl: string | null;
+  relaySource: PeerRelaySettingSource | null;
+  createdAt: number;
+}
+
+export interface PeerRelayNodeRow {
+  nodeId: string;
+  publicKeyFingerprint: string;
+  keyEpoch: number;
+  revokedAt?: number;
+}
 
 export function hashPeerToken(token: string): string {
   return createHash("sha256").update(token, "utf8").digest("hex");
@@ -2494,7 +2514,10 @@ export async function createPeerInvite(
     throw new Error(`invalid peer node name: ${input.node ?? ""}`);
   }
   const now = input.now ?? Date.now();
-  const ttl = Math.max(1_000, Math.min(7 * 24 * 60 * 60 * 1000, input.expiresInMs ?? 15 * 60 * 1000));
+  const ttl = Math.max(
+    1_000,
+    Math.min(7 * 24 * 60 * 60 * 1000, input.expiresInMs ?? DEFAULT_PEER_INVITE_TTL_MS),
+  );
   const expiresAt = now + ttl;
   const inviteId = `inv_${randomUUID()}`;
   const token = generatePeerToken(PEER_INVITE_TOKEN_PREFIX);
@@ -2861,6 +2884,253 @@ export async function getOrCreatePeerRelaySlot(
     throw new Error("failed to persist peer relay slot id");
   }
   return slot;
+}
+
+async function peerRelayStateColumnsExist(db: Pick<Client, "execute">): Promise<boolean> {
+  try {
+    const res = await db.execute(
+      "SELECT 1 FROM pragma_table_info('peer_relay_state') WHERE name = 'relay_url' LIMIT 1",
+    );
+    return res.rows.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function peerRelayNodesTableExists(db: Pick<Client, "execute">): Promise<boolean> {
+  const result = await db.execute(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'peer_relay_nodes' LIMIT 1",
+  );
+  return result.rows.length > 0;
+}
+
+/** Read the persisted peer relay slot + onboarded/user-configured relay URL setting. */
+export async function getPeerRelayState(db: Client): Promise<PeerRelayStateRow | null> {
+  if (!(await peerRelayStateColumnsExist(db))) return null;
+  const res = await db.execute(
+    "SELECT slot_id, relay_url, relay_source, created_at FROM peer_relay_state WHERE id = 1 LIMIT 1",
+  );
+  const row = res.rows[0];
+  if (!row) return null;
+  const slotId = optionalString(row.slot_id);
+  if (!slotId) return null;
+  const rawUrl = typeof row.relay_url === "string" ? row.relay_url.trim() : null;
+  const rawSource = optionalString(row.relay_source);
+  const relaySource: PeerRelaySettingSource | null =
+    rawSource === "catalog" || rawSource === "user" || rawSource === "disabled"
+      ? rawSource
+      : null;
+  return {
+    slotId,
+    relayUrl: rawUrl && rawUrl.length > 0 ? rawUrl : null,
+    relaySource,
+    createdAt: Number(row.created_at ?? 0),
+  };
+}
+
+/** Persist this node's peer relay URL setting (picked once at onboarding or explicitly overridden). */
+export async function setPeerRelaySetting(
+  db: Client,
+  input: {
+    relayUrl: string | null;
+    relaySource: PeerRelaySettingSource;
+    now?: number;
+  },
+): Promise<PeerRelayStateRow> {
+  const now = input.now ?? Date.now();
+  const slotId = await getOrCreatePeerRelaySlot(db, now);
+  if (await peerRelayStateColumnsExist(db)) {
+    const storedUrl = input.relayUrl?.trim() ? input.relayUrl.trim() : null;
+    await db.execute({
+      sql: "UPDATE peer_relay_state SET relay_url = ?, relay_source = ? WHERE id = 1",
+      args: [storedUrl, input.relaySource],
+    });
+  }
+  return {
+    slotId,
+    relayUrl: input.relayUrl?.trim() ? input.relayUrl.trim() : null,
+    relaySource: input.relaySource,
+    createdAt: now,
+  };
+}
+
+/** Clear any persisted peer relay URL setting while preserving the persistent slot ID. */
+export async function clearPeerRelaySetting(db: Client): Promise<void> {
+  if (!(await peerRelayStateColumnsExist(db))) return;
+  await db.execute(
+    "UPDATE peer_relay_state SET relay_url = NULL, relay_source = NULL WHERE id = 1",
+  );
+}
+
+/** True when this node has an active inbound link or unexpired invite that needs the relay listener. */
+export async function hasActivePeerRelayNeeds(db: Client, now = Date.now()): Promise<boolean> {
+  if (!(await peerTablesExist(db))) return false;
+  const [linkRes, inviteRes] = await Promise.all([
+    db.execute(
+      `SELECT 1 FROM peer_links
+       WHERE direction = 'inbound' AND approval_state <> 'refused'
+       LIMIT 1`,
+    ),
+    db.execute({
+      sql: `SELECT 1 FROM peer_invites
+            WHERE consumed_at IS NULL AND revoked_at IS NULL AND expires_at > ?
+            LIMIT 1`,
+      args: [now],
+    }),
+  ]);
+  return linkRes.rows.length > 0 || inviteRes.rows.length > 0;
+}
+
+/**
+ * Verify and TOFU-enroll a node identity on the PeerRelay (`peer_relay_nodes`).
+ * Zero per-node timestamps are persisted (`first_seen_at = 0, last_seen_at = 0`).
+ */
+export async function verifyAndEnrollPeerRelayNode(
+  db: Client,
+  params: {
+    nodeId: string;
+    fingerprint: string;
+    publicKeySpkiB64: string;
+    keyEpoch: number;
+    ts: number;
+    nonce: string;
+    previousKeySignatureB64?: string;
+  },
+): Promise<
+  | { ok: true; member: PeerRelayMemberRow }
+  | { ok: false; status: 401 | 403; reason: string }
+> {
+  if (!(await peerRelayNodesTableExists(db))) {
+    return { ok: false, status: 401, reason: "peer relay node registry unavailable" };
+  }
+  const nodeId = params.nodeId.trim().toLowerCase();
+  if (!isValidNodeUuid(nodeId)) {
+    return { ok: false, status: 401, reason: "invalid nodeId" };
+  }
+  const tx = await db.transaction("write");
+  let committed = false;
+  try {
+    const existing = await tx.execute({
+      sql: `SELECT public_key_fingerprint, public_key_spki_b64, key_epoch, revoked_at
+            FROM peer_relay_nodes
+            WHERE node_id = ?
+            LIMIT 1`,
+      args: [nodeId],
+    });
+    const row = existing.rows[0];
+    if (!row) {
+      await tx.execute({
+        sql: `INSERT INTO peer_relay_nodes
+                (node_id, public_key_fingerprint, public_key_spki_b64, key_epoch, revoked_at, first_seen_at, last_seen_at)
+              VALUES (?, ?, ?, ?, NULL, 0, 0)`,
+        args: [nodeId, params.fingerprint, params.publicKeySpkiB64, params.keyEpoch],
+      });
+    } else {
+      if (row.revoked_at !== null && row.revoked_at !== undefined) {
+        await tx.rollback().catch(() => undefined);
+        return { ok: false, status: 403, reason: "relay node revoked" };
+      }
+      const pinnedFingerprint = String(row.public_key_fingerprint);
+      const pinnedSpkiB64 =
+        typeof row.public_key_spki_b64 === "string" ? row.public_key_spki_b64 : "";
+      const pinnedEpoch = Number(row.key_epoch);
+      if (pinnedFingerprint !== params.fingerprint) {
+        const rotateStatement = canonicalPeerRelayRotateStatement({
+          nodeId,
+          keyEpoch: params.keyEpoch,
+          newPublicKeyFingerprint: params.fingerprint,
+          ts: params.ts,
+          nonce: params.nonce,
+        });
+        const validRotation =
+          params.keyEpoch > pinnedEpoch &&
+          Boolean(params.previousKeySignatureB64) &&
+          Boolean(pinnedSpkiB64) &&
+          verifyNodeStatement(rotateStatement, params.previousKeySignatureB64!, pinnedSpkiB64);
+        if (!validRotation) {
+          await tx.rollback().catch(() => undefined);
+          return { ok: false, status: 401, reason: "node public key mismatch" };
+        }
+        await tx.execute({
+          sql: `UPDATE peer_relay_nodes
+                SET public_key_fingerprint = ?, public_key_spki_b64 = ?, key_epoch = ?, last_seen_at = 0
+                WHERE node_id = ?`,
+          args: [params.fingerprint, params.publicKeySpkiB64, params.keyEpoch, nodeId],
+        });
+      } else {
+        if (params.keyEpoch < pinnedEpoch) {
+          await tx.rollback().catch(() => undefined);
+          return { ok: false, status: 401, reason: "node key epoch rollback rejected" };
+        }
+        if (params.keyEpoch > pinnedEpoch) {
+          await tx.execute({
+            sql: `UPDATE peer_relay_nodes
+                  SET key_epoch = ?, last_seen_at = 0
+                  WHERE node_id = ?`,
+            args: [params.keyEpoch, nodeId],
+          });
+        }
+      }
+    }
+    await tx.commit();
+    committed = true;
+    return {
+      ok: true,
+      member: {
+        memberId: `${PEER_RELAY_NODE_MEMBER_PREFIX}${nodeId}`,
+        label: nodeId,
+        createdAt: 0,
+      },
+    };
+  } finally {
+    if (!committed) await tx.rollback().catch(() => undefined);
+  }
+}
+
+export async function revokePeerRelayNode(
+  db: Client,
+  nodeId: string,
+  now = Date.now(),
+): Promise<PeerRelayMemberRow | undefined> {
+  if (!(await peerRelayNodesTableExists(db))) return undefined;
+  const clean = nodeId.trim().toLowerCase();
+  if (!clean) return undefined;
+  const existing = await db.execute({
+    sql: "SELECT node_id, revoked_at FROM peer_relay_nodes WHERE node_id = ? LIMIT 1",
+    args: [clean],
+  });
+  if (existing.rows.length === 0) return undefined;
+  await db.execute({
+    sql: "UPDATE peer_relay_nodes SET revoked_at = COALESCE(revoked_at, ?) WHERE node_id = ?",
+    args: [now, clean],
+  });
+  const updated = await db.execute({
+    sql: "SELECT node_id, revoked_at FROM peer_relay_nodes WHERE node_id = ? LIMIT 1",
+    args: [clean],
+  });
+  const row = updated.rows[0];
+  if (!row) return undefined;
+  return {
+    memberId: `${PEER_RELAY_NODE_MEMBER_PREFIX}${String(row.node_id)}`,
+    label: String(row.node_id),
+    createdAt: 0,
+    revokedAt: optionalNumber(row.revoked_at),
+  };
+}
+
+export async function listPeerRelayNodes(db: Client): Promise<PeerRelayNodeRow[]> {
+  if (!(await peerRelayNodesTableExists(db))) return [];
+  const res = await db.execute(
+    `SELECT node_id, public_key_fingerprint, key_epoch, revoked_at
+     FROM peer_relay_nodes
+     ORDER BY node_id ASC`,
+  );
+  return res.rows.map((row) => ({
+    nodeId: String(row.node_id),
+    publicKeyFingerprint: String(row.public_key_fingerprint),
+    keyEpoch: Number(row.key_epoch ?? 1),
+    revokedAt: optionalNumber(row.revoked_at),
+  }));
 }
 
 /**

@@ -112,6 +112,7 @@ import {
   peerInviteInspectSchema,
   peerInviteAcceptSchema,
   peerSharedThreadSchema,
+  peerLinkRelayUpdateSchema,
   peerRelayMemberCreateSchema,
   mcpAclPutSchema,
   mcpAclPreviewSchema,
@@ -3329,6 +3330,30 @@ export const getSessionHitlStatus: Handler = async ({ deps, params, req }) => {
     pendingCount,
     updatedAt: Date.now(),
   });
+};
+
+export const getLinkRelay: Handler = async ({ deps }) => {
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  return ok(await manager.getRelayConfig());
+};
+
+export const putLinkRelay: Handler = async ({ deps, ...rest }) => {
+  const body = parseBody({ deps, ...rest }, peerLinkRelayUpdateSchema);
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  try {
+    return ok(await manager.updateRelayConfig(body));
+  } catch (error) {
+    if (error instanceof PeerLinkError) {
+      return fail(error.status, error.message, error.code, error.extra);
+    }
+    throw error;
+  }
 };
 
 export const deleteLink: Handler = async ({ deps, params }) => {

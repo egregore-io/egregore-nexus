@@ -192,7 +192,18 @@ const PEER_LINK_SCHEMA: InStatement[] = [
   `CREATE TABLE IF NOT EXISTS peer_relay_state (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     slot_id TEXT NOT NULL,
+    relay_url TEXT,
+    relay_source TEXT,
     created_at INTEGER NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS peer_relay_nodes (
+    node_id TEXT PRIMARY KEY,
+    public_key_fingerprint TEXT NOT NULL,
+    public_key_spki_b64 TEXT NOT NULL,
+    key_epoch INTEGER NOT NULL DEFAULT 1,
+    revoked_at INTEGER,
+    first_seen_at INTEGER NOT NULL DEFAULT 0,
+    last_seen_at INTEGER NOT NULL DEFAULT 0
   )`,
 ];
 
@@ -2198,6 +2209,8 @@ async function ensurePeerLinkTables(db: Client): Promise<void> {
     ["peer_dm_deliveries", "sender_kind", "TEXT"],
     ["peer_dm_deliveries", "sender_locality", "TEXT"],
     ["peer_dm_deliveries", "sender_access", "TEXT"],
+    ["peer_relay_state", "relay_url", "TEXT"],
+    ["peer_relay_state", "relay_source", "TEXT"],
   ];
   for (const [table, column, ddl] of additiveColumns) {
     if (!(await columnExists(db, table, column))) {
@@ -2282,7 +2295,19 @@ async function ensurePeerLinkTables(db: Client): Promise<void> {
     ["peer_grants", ["node_name", "subject_kind", "subject_id", "thread_id", "capabilities_json", "created_at"]],
     ["peer_invites", ["invite_id", "node_name", "mode", "token_hash", "expires_at", "created_at", "protocol_version", "visibility_json"]],
     ["peer_relay_members", ["member_id", "label", "token_hash", "created_at", "revoked_at"]],
-    ["peer_relay_state", ["id", "slot_id", "created_at"]],
+    ["peer_relay_state", ["id", "slot_id", "relay_url", "relay_source", "created_at"]],
+    [
+      "peer_relay_nodes",
+      [
+        "node_id",
+        "public_key_fingerprint",
+        "public_key_spki_b64",
+        "key_epoch",
+        "revoked_at",
+        "first_seen_at",
+        "last_seen_at",
+      ],
+    ],
   ];
   for (const [table, columns] of requiredTables) {
     const info = await db.execute(`PRAGMA table_info(${table})`);
