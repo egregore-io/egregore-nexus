@@ -86,6 +86,9 @@ const IDLE_COMMAND_QUEUE_OBSERVATION_POLL_MS = 60_000;
 const SESSION_OUTBOUND = new WeakMap();
 
 export function handleWs(socket, request, deps = {}) {
+  let currentRequest = request;
+  const initialHasBearer = Boolean(extractBearerFromRequest(request));
+  let verifiedBearerPrincipal;
   const observe = deps.observe ?? ((req) => routeThroughFetchHandler(deps, req));
   const sessionInput = deps.sessionInput ?? defaultSessionInput(deps);
   const busInput = deps.busInput ?? defaultBusInput(deps);
@@ -310,9 +313,56 @@ export function handleWs(socket, request, deps = {}) {
         }
         unregisterDeviceHub?.touchActivity?.();
       }
+      const refreshAuth = async (bearer) => {
+        if (finished) return { ok: false, status: 401, error: "socket closed" };
+        if (deviceCred.hasExplicitDeviceCredential || devicePrincipal || ownerSession) {
+          return { ok: false, status: 403, error: "auth.refresh is not supported on device sessions" };
+        }
+        if (!initialHasBearer) {
+          return { ok: false, status: 403, error: "auth.refresh requires a bearer-authenticated socket" };
+        }
+        if (!isValidBearerToken(bearer)) {
+          return { ok: false, status: 400, error: "invalid bearer token" };
+        }
+        const currentBearer = extractBearerFromRequest(currentRequest);
+        if (currentBearer === bearer) {
+          return { ok: true };
+        }
+        const nextHeaders = new Headers(currentRequest.headers);
+        nextHeaders.set("authorization", `Bearer ${bearer}`);
+        const nextRequest = new Request(currentRequest.url, {
+          method: currentRequest.method,
+          headers: nextHeaders,
+        });
+        const baseline = verifiedBearerPrincipal
+          ?? await resolveBearerPrincipal(currentRequest, deps, abort.signal);
+        if (finished || !baseline) {
+          return { ok: false, status: 401, error: "invalid bearer token" };
+        }
+        const nextPrincipal = await resolveBearerPrincipal(nextRequest, deps, abort.signal);
+        if (finished || !nextPrincipal) {
+          return { ok: false, status: 401, error: "invalid bearer token" };
+        }
+        if (!sameBearerPrincipal(baseline, nextPrincipal)) {
+          return { ok: false, status: 403, error: "bearer principal mismatch" };
+        }
+        verifiedBearerPrincipal = nextPrincipal;
+        if (localIdentity) {
+          LOCAL_SOCKET_IDENTITY.set(nextRequest, localIdentity);
+        }
+        currentRequest = nextRequest;
+        sessionLane.updateRequest(nextRequest);
+        commands.updateRequest(nextRequest);
+        commandQueue.updateRequest(nextRequest);
+        subscriptions.updateRequest(nextRequest);
+        runtimeSubscriptions.updateRequest(nextRequest);
+        permissionsSubscriptions.updateRequest(nextRequest);
+        return { ok: true };
+      };
       await handleClientFrame(String(data), {
         socket,
-        request,
+        request: currentRequest,
+        refreshAuth,
         sessionInput,
         busInput,
         steerInput,
@@ -382,7 +432,7 @@ export function handleWs(socket, request, deps = {}) {
           url.searchParams.set("agentId", boundTarget.agentId);
           if (remoteNode) url.searchParams.set("node", remoteNode);
           const response = await deps.fetchHandler(new Request(url, {
-            headers: request.headers, signal: abort.signal,
+            headers: currentRequest.headers, signal: abort.signal,
           }));
           if (!response.ok) return;
           const binding = await response.json();
@@ -393,8 +443,8 @@ export function handleWs(socket, request, deps = {}) {
         const resolvePeerCaller = deps.fetchHandler && (async () => {
           const localNode = stringField(deps.peerLinkManager?.localNodeName);
           if (!localNode) return undefined;
-          const whoamiRes = await deps.fetchHandler(new Request(new URL("/api/v1/whoami", request.url), {
-            headers: request.headers,
+          const whoamiRes = await deps.fetchHandler(new Request(new URL("/api/v1/whoami", currentRequest.url), {
+            headers: currentRequest.headers,
             signal: abort.signal,
           }));
           if (!whoamiRes.ok) return undefined;
@@ -437,7 +487,7 @@ export function handleWs(socket, request, deps = {}) {
           );
           if (deps.sessionModels) {
             const modelSub = deps.sessionModels.subscribeSession(
-              request,
+              currentRequest,
               {
                 agentId: boundTarget.agentId,
                 sessionId: boundTarget.expectedSessionId,
@@ -555,6 +605,9 @@ class PermissionsSubscriptions {
     this.#hookDecisions = hookDecisions;
     this.#deps = deps;
   }
+  updateRequest(nextRequest) {
+    this.#request = nextRequest;
+  }
   subscribe(frame, devicePrincipal) {
     if (this.#closed) return;
     const { subscriptionId, agentId } = frame;
@@ -647,6 +700,9 @@ class RuntimeSnapshotSubscriptions {
   constructor(socket, request, source, deps = {}, pushEvents = gatewayPushEvents) {
     this.#socket = socket; this.#request = request; this.#source = source;
     this.#deps = deps; this.#pushEvents = pushEvents;
+  }
+  updateRequest(nextRequest) {
+    this.#request = nextRequest;
   }
   subscribe(frame, devicePrincipal) {
     if (this.#closed) return;
@@ -1250,6 +1306,7 @@ async function handleClientFrame(
   {
     socket,
     request,
+    refreshAuth,
     sessionInput,
     busInput,
     steerInput,
@@ -1281,6 +1338,23 @@ async function handleClientFrame(
   }
   if (frame?.t === "ping") {
     sendJson(socket, { t: "pong" });
+    return;
+  }
+  if (frame?.t === "auth.refresh") {
+    if (typeof refreshAuth !== "function") {
+      sendJson(socket, { t: "auth.refresh.err", status: 501, error: "auth.refresh unavailable" });
+      return;
+    }
+    const result = await refreshAuth(frame?.bearer);
+    if (result.ok) {
+      sendJson(socket, { t: "auth.refresh.ack" });
+    } else {
+      sendJson(socket, {
+        t: "auth.refresh.err",
+        status: result.status ?? 401,
+        error: result.error ?? "invalid bearer token",
+      });
+    }
     return;
   }
   if (frame?.t === "bus.subscribe" || frame?.t === "bus.unsubscribe") {
@@ -1829,6 +1903,15 @@ class SessionCommandQueue {
   close() {
     this.#unsubscribe?.();
     this.#unsubscribe = undefined;
+  }
+
+  updateRequest(nextRequest) {
+    this.#request = nextRequest;
+    if (this.#unsubscribe && this.#target && this.#deps.commandQueueHub) {
+      this.#unsubscribe();
+      this.#unsubscribe = undefined;
+      this.start(this.#target);
+    }
   }
 
   observeReceipt(receipt) {
@@ -2984,6 +3067,10 @@ class CommandFrames {
     this.#signal = signal;
   }
 
+  updateRequest(nextRequest) {
+    this.#request = nextRequest;
+  }
+
   async list(frame) {
     let target;
     try {
@@ -3310,6 +3397,12 @@ class DeveloperEventSubscriptions {
     this.#daemonFleetSource = Object.prototype.hasOwnProperty.call(deps, "daemonFleetStatusEvents")
       ? deps.daemonFleetStatusEvents
       : legacyStatusAdapter(deps, request);
+  }
+
+  updateRequest(nextRequest) {
+    this.#request = nextRequest;
+    this.#cachedCaller = undefined;
+    this.#cachedCallerAuthRev = -1;
   }
 
   bindSession(name, remoteNode, boundTarget) {
@@ -4649,6 +4742,10 @@ class SessionLaneBinding {
     return this.#expectedNode;
   }
 
+  updateRequest(nextRequest) {
+    this.#request = nextRequest;
+  }
+
   get nodeError() {
     return this.#nodeError;
   }
@@ -5489,4 +5586,62 @@ async function authenticateDeviceWs(request, deviceCred, deps, signal) {
     };
   }
   return { ok: false, closeCode: 4401, reason: "device authentication unavailable" };
+}
+
+function extractBearerFromRequest(request) {
+  const raw = request?.headers?.get?.("authorization") ?? "";
+  const match = /^\s*Bearer\s+(\S+)\s*$/i.exec(raw);
+  return match ? match[1] : undefined;
+}
+
+function isValidBearerToken(token) {
+  return (
+    typeof token === "string"
+    && token.length > 0
+    && token.length <= 4096
+    && !/[\u0000-\u0020\u007f-\u009f]/.test(token)
+  );
+}
+
+function normalizeBearerPrincipal(raw) {
+  if (!raw || typeof raw !== "object") return undefined;
+  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  if (!name) return undefined;
+  return {
+    name,
+    kind: raw.kind === "agent" ? "agent" : "human",
+    tier: typeof raw.tier === "string" ? raw.tier.trim().toLowerCase() : "",
+    principalId: typeof raw.principalId === "string" ? raw.principalId.trim() : "",
+  };
+}
+
+async function resolveBearerPrincipal(request, deps, signal) {
+  try {
+    if (typeof deps.resolveCaller === "function") {
+      return normalizeBearerPrincipal(await deps.resolveCaller(request));
+    }
+    if (typeof deps.fetchHandler === "function") {
+      const res = await deps.fetchHandler(
+        new Request(new URL("/api/v1/whoami", request.url), {
+          method: "GET",
+          headers: request.headers,
+          signal,
+        }),
+      );
+      if (!res || !res.ok) return undefined;
+      return normalizeBearerPrincipal(await res.json().catch(() => null));
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function sameBearerPrincipal(a, b) {
+  return (
+    a.name === b.name
+    && a.kind === b.kind
+    && a.tier === b.tier
+    && a.principalId === b.principalId
+  );
 }
