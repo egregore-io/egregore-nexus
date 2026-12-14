@@ -26,7 +26,10 @@ const SafeIdSchema = z
   .trim()
   .min(1)
   .max(128)
-  .regex(/^[A-Za-z0-9_-]+$/, "must contain only ASCII alphanumeric, '_', or '-'");
+  .regex(
+    /^[A-Za-z0-9][A-Za-z0-9_-]*$/,
+    "must start with an ASCII alphanumeric character and contain only ASCII alphanumeric, '_', or '-'",
+  );
 
 const HarnessSchema = z.enum(["claude", "codex", "antigravity", "agy", "opencode", "hermes"]);
 

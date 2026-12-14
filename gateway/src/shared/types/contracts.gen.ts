@@ -1862,7 +1862,7 @@ export enum ProxyCapability {
 
 /**
  * Immutable, secret-free binding captured by Core at launch/reuse/revive/restart (T-976).
- * Holds only opaque references (`account_ref` owned by the separate `nexus-accounts` extension);
+ * Holds only opaque references (`account_ref` owned by an installed accounts provider plugin);
  * never stores credentials, tokens, or policy rules.
  */
 export interface ManagerBindingRef {

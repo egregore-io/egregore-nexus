@@ -21,7 +21,9 @@ use nexus_store::Store;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-use crate::cli::plugin_registry::has_enabled_accounts_provider;
+use crate::cli::plugin_registry::{
+    get_plugin, has_enabled_accounts_provider, PluginState, PLUGIN_REGISTRY_FILENAME,
+};
 
 /// Ambient subscription-incompatible API key env vars scrubbed on subscription account launches.
 pub const AMBIENT_API_KEY_SCRUBS: &[&str] = &[
@@ -67,6 +69,39 @@ pub async fn resolve_launch_account_binding(
             "agent '{agent_id}' has no attached {canonical_harness} account; run 'nexus identities attach-account {agent_id} <account>' or 'nexus accounts onboard'"
         )));
     };
+
+    // Reconcile against live plugin registry on disk so offline `nexus plugins disable` /
+    // `nexus plugins remove` (when the daemon was stopped) never fail open or block stock launches.
+    let reg_path = nexus_home.join("plugins").join(PLUGIN_REGISTRY_FILENAME);
+    if reg_path.exists() {
+        match get_plugin(nexus_home, &row.provider_id) {
+            Ok(Some(rec)) if rec.state != PluginState::Enabled => {
+                return Err(NexusError::Invalid(format!(
+                    "accounts provider '{}' is disabled for agent '{agent_id}'; run 'nexus plugins enable {}'",
+                    row.provider_id, row.provider_id
+                )));
+            }
+            Ok(None) if !provider_enabled => {
+                let _ = AccountBindings::new(store)
+                    .clear_provider(&row.provider_id)
+                    .await;
+                return Ok(ResolvedLaunchAccount::default());
+            }
+            Ok(None) => {
+                return Err(NexusError::Invalid(format!(
+                    "accounts provider '{}' was removed for agent '{agent_id}'; attach an active account with 'nexus identities attach-account {agent_id} <account> --replace'",
+                    row.provider_id
+                )));
+            }
+            Ok(Some(_)) => {}
+            Err(err) => {
+                return Err(NexusError::Invalid(format!(
+                    "cannot verify accounts provider '{}' state for agent '{agent_id}': {}",
+                    row.provider_id, err.message
+                )));
+            }
+        }
+    }
 
     // Branch 2: Active enforcement — fail closed on any non-active status.
     match row.status {

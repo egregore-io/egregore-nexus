@@ -165,11 +165,17 @@ if (req.method === "accounts.list") {
 `;
     const mockIdentitiesScript = `#!/usr/bin/env node
 const args = process.argv.slice(2);
-if (args[1] === "agt_LOCKED") {
+const dashIdx = args.indexOf("--");
+if (dashIdx === -1) {
+  process.stderr.write("missing -- separator before positional args\\n");
+  process.exit(2);
+}
+const pos = args.slice(dashIdx + 1);
+if (pos[0] === "agt_LOCKED") {
   console.error("operator_key_unavailable");
   process.exit(1);
 }
-console.log(JSON.stringify({ agentId: args[1], byHarness: args[0] === "detach-account" ? {} : { claude: args[2] }, version: 3 }));
+console.log(JSON.stringify({ agentId: pos[0], byHarness: args[0] === "detach-account" ? {} : { claude: pos[1] }, version: 3 }));
 `;
     installSyntheticPlugin(home, {
       id: "custom-accounts-alt",
@@ -250,6 +256,18 @@ console.log(JSON.stringify({ agentId: args[1], byHarness: args[0] === "detach-ac
     );
     expect(detached.status).toBe(200);
     expect((detached.body as any).attachments.byHarness).toEqual({});
+
+    // Leading '-' option-like IDs are rejected (400).
+    const badId = await handle(
+      { method: "PATCH", path: "/api/v1/accounts/-flag/label", caller: humanAdmin, body: { label: "Ok" } },
+      deps,
+    );
+    expect(badId.status).toBe(400);
+    const badAttach = await handle(
+      { method: "POST", path: "/api/v1/identities/-agent/accounts/attach", caller: humanAdmin, body: { accountId: "acc_01SYNTH" } },
+      deps,
+    );
+    expect(badAttach.status).toBe(400);
   });
 
   it("refuses tampered plugin binary (SHA-256 mismatch) and symlinked plugin binary", async () => {

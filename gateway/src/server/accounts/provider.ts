@@ -503,18 +503,20 @@ export function createPluginAccountsProvider(nexusHomeOverride?: string): Accoun
     },
 
     async attachIdentityAccount(agentId: string, accountId: string, replace = false) {
-      const args = ["attach-account", agentId, accountId, "--json"];
+      const args = ["attach-account", "--json"];
       if (replace) args.push("--replace");
+      args.push("--", agentId, accountId);
       return callIdentitiesPlugin(args);
     },
 
     async detachIdentityAccount(agentId: string, harness: string) {
       return callIdentitiesPlugin([
         "detach-account",
-        agentId,
         "--harness",
         harness,
         "--json",
+        "--",
+        agentId,
       ]);
     },
   };

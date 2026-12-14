@@ -289,6 +289,79 @@ async fn t1310_account_binding_ipc_auth_and_two_branch_launch_resolution() {
         .unwrap_err();
     assert!(unattached_err.to_string().contains("no attached claude account"));
 
+    // 7b) Offline `plugins disable`: re-sync an `active` row for agt_01A/claude in SQLite,
+    // verify it launches while Enabled, then flip registry.json to `Disabled` WITHOUT touching
+    // SQLite -> launch MUST fail closed with provider_disabled!
+    let mut by_h2 = BTreeMap::new();
+    by_h2.insert("claude".into(), "acc_claude_2".into());
+    let signed_v2 = sign_attachments(&sk, "agt_01A", by_h2, 2);
+    let resync_ok = ipc_query(
+        &state,
+        local_human_caller(),
+        "account_binding.sync",
+        json!({
+            "agentId": "agt_01A",
+            "providerId": "accounts",
+            "signedAttachments": signed_v2,
+            "resolvedByHarness": {
+                "claude": {
+                    "profileMode": "host_default",
+                    "envOverrides": {},
+                    "envUnset": ["ANTHROPIC_API_KEY"],
+                    "expectedHandle": "earl@example.com",
+                    "status": "active"
+                }
+            }
+        }),
+    )
+    .await;
+    assert!(resync_ok.error.is_none(), "{resync_ok:?}");
+    let active_while_enabled =
+        resolve_launch_account_binding(&store, &nexus_home, "agt_01A", "claude")
+            .await
+            .unwrap();
+    assert_eq!(active_while_enabled.account_ref.as_deref(), Some("acc_claude_2"));
+
+    let mut reg_disabled = reg.clone();
+    reg_disabled.plugins.get_mut("accounts").unwrap().state = PluginState::Disabled;
+    fs::write(
+        plugins_dir.join(PLUGIN_REGISTRY_FILENAME),
+        serde_json::to_vec(&reg_disabled).unwrap(),
+    )
+    .unwrap();
+    let offline_dis_err = resolve_launch_account_binding(&store, &nexus_home, "agt_01A", "claude")
+        .await
+        .unwrap_err();
+    assert!(
+        offline_dis_err.to_string().contains("is disabled"),
+        "expected fail-closed provider_disabled on offline disable, got: {offline_dis_err}"
+    );
+
+    // 7c) Offline `plugins remove`: registry.json removes provider (`plugins: {}`) while stale
+    // active row remains in SQLite -> clears stale row and resumes stock launch cleanly!
+    let reg_removed = PluginRegistryFile {
+        schema_version: 1,
+        plugins: BTreeMap::new(),
+    };
+    fs::write(
+        plugins_dir.join(PLUGIN_REGISTRY_FILENAME),
+        serde_json::to_vec(&reg_removed).unwrap(),
+    )
+    .unwrap();
+    let resumed_stock = resolve_launch_account_binding(&store, &nexus_home, "agt_01A", "claude")
+        .await
+        .unwrap();
+    assert_eq!(resumed_stock, ResolvedLaunchAccount::default());
+    // Stale provider rows were cleaned up in SQLite.
+    let after_clear = ipc_query(
+        &state,
+        local_human_caller(),
+        "account_binding.list",
+        json!({}),
+    )
+    .await;
+    assert_eq!(after_clear.result.unwrap()["bindings"].as_array().unwrap().len(), 0);
+
     // 8) Telemetry account_ref round-trip validation.
     let usage_slot = TokenUsageSlot {
         status: TelemetryAvailability::Unknown,
