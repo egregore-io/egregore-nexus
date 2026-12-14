@@ -402,6 +402,53 @@ async fn seam2_ipc_auth_strictly_blocks_privileged_agents_and_handles_delivery_l
     let dead_row = dead_rows.next().await.unwrap().expect("bus_dead row exists");
     let reason: String = dead_row.get(0).unwrap();
     assert_eq!(reason, "recipient_archived");
+
+    // 6. Sending a new DM to an already-archived agent dead-letters durably and inserts ZERO
+    //    pending volatile `in_flight` rows (Finding 3 regression).
+    let ack2 = state
+        .bus
+        .send(
+            &sender_caller,
+            SendRequest {
+                to: SendTarget::Dm {
+                    name: Some("alpha".into()),
+                    agent_id: Some(AgentId(agent_id.into())),
+                },
+                summary: None,
+                body: "sent after archive".into(),
+                mention: vec![],
+                metadata: None,
+                idempotency_key: None,
+                auto_reply: false,
+            },
+        )
+        .await
+        .expect("send to archived agent settles cleanly");
+    let mut pending_rows = state
+        .store
+        .conn
+        .query(
+            "SELECT COUNT(*) FROM in_flight WHERE message_id = ?1 AND recipient_agent_id = ?2 AND state = 'pending'",
+            libsql::params![ack2.message_id.0.clone(), agent_id.to_string()],
+        )
+        .await
+        .unwrap();
+    let pending_count: i64 = pending_rows.next().await.unwrap().unwrap().get(0).unwrap();
+    assert_eq!(
+        pending_count, 0,
+        "archived recipient must never get a pending volatile in_flight row"
+    );
+    let mut dead2_rows = state
+        .store
+        .identity_conn()
+        .query(
+            "SELECT reason FROM bus_dead WHERE message_id = ?1 AND consumer = ?2",
+            libsql::params![ack2.message_id.0.clone(), agent_id.to_string()],
+        )
+        .await
+        .unwrap();
+    let dead2_reason: String = dead2_rows.next().await.unwrap().expect("bus_dead row for archived send").get(0).unwrap();
+    assert_eq!(dead2_reason, "recipient_archived");
     let _ = Inbox::new(&state.store);
 }
 
@@ -446,6 +493,11 @@ async fn seam3_live_tier_downgrade_key_revocation_and_seam4_lifecycle_cursor() {
     assert_eq!(r1["tierVersion"], 1);
     assert_eq!(r1["keyId"], "key_1");
     assert_eq!(r1["senderKind"], "agent");
+    let r1_scopes = r1["scopes"].as_array().unwrap();
+    assert!(
+        !r1_scopes.iter().any(|s| s == "mcp:policy" || s == "admin:*"),
+        "privileged agent scopes must never include mcp:policy or admin:*"
+    );
 
     // 2. Operator downgrades to restricted v2 + revokes key_1 -> applies on next request
     let up2 = ipc_query(
@@ -515,8 +567,31 @@ async fn seam3_live_tier_downgrade_key_revocation_and_seam4_lifecycle_cursor() {
     assert!(tokens.verify(&issued.token).is_some());
     assert_eq!(tokens.update_agent_tier(agent_id, "restricted", 2).unwrap(), 1);
     assert_eq!(tokens.verify(&issued.token).unwrap().tier, "restricted");
+    // Upgrade back restricted -> agent (v3) updates live token tier as well (Finding 2b).
+    assert_eq!(tokens.update_agent_tier(agent_id, "agent", 3).unwrap(), 1);
+    assert_eq!(tokens.verify(&issued.token).unwrap().tier, "agent");
+    assert_eq!(tokens.verify(&issued.token).unwrap().tier_version, 3);
     assert_eq!(tokens.revoke_by_agent_key(agent_id, "key_1").unwrap().len(), 1);
     assert!(tokens.verify(&issued.token).is_none());
+
+    // Upgrade back restricted (v2) -> agent (v3) via daemon IPC update_auth
+    let up3 = ipc_query(
+        temp.path(),
+        local_operator_caller(),
+        "session_binding.update_auth",
+        json!({
+            "agentId": agent_id,
+            "keyId": "key_2",
+            "publicKey": pk2,
+            "revokedKeyIds": ["key_1"],
+            "signedTier": make_signed_tier(&op_sk, agent_id, "agent", 3, "2026-12-14T10:10:00Z"),
+        }),
+    )
+    .await;
+    assert!(up3.error.is_none(), "{:?}", up3.error);
+    assert_eq!(up3.result.as_ref().unwrap()["tierDowngraded"], false);
+    assert_eq!(up3.result.as_ref().unwrap()["binding"]["tier"], "agent");
+    assert_eq!(up3.result.as_ref().unwrap()["binding"]["tierVersion"], 3);
 
     // 5. Seam 4: events.lifecycle.since returns structured cursor events
     let ts = now();

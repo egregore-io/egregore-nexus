@@ -308,6 +308,12 @@ pub(crate) async fn broadcast_messages(
     let recipients_json = serde_json::to_string(
         &delivered
             .iter()
+            .filter(|recipient| {
+                recipient
+                    .agent_id
+                    .as_ref()
+                    .is_none_or(|id| !archived_recipients.contains(&id.0))
+            })
             .map(|recipient| {
                 let target_session = recipient
                     .agent_id

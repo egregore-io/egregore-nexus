@@ -282,8 +282,10 @@ pub(super) async fn handle_query(
                     libsql::params![t1234_tier, outcome.binding.agent_id.clone()],
                 )
                 .await;
-            // If keys were revoked or tier downgraded, revoke live MCP Hub tokens / refresh tier.
-            if outcome.tier_downgraded || !outcome.newly_revoked_keys.is_empty() {
+            // Sync live MCP Hub tokens on any tier change (upgrade or downgrade) or key revocation.
+            if outcome.previous_tier != Some(outcome.binding.tier)
+                || !outcome.newly_revoked_keys.is_empty()
+            {
                 crate::daemon::mcp_hub_client::sync_agent_auth_best_effort(
                     Path::new(state.nexus_home()),
                     &outcome.binding.agent_id,

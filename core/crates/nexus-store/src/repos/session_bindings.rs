@@ -97,6 +97,8 @@ impl IdentityTierLevel {
     }
 
     /// Canonical T-1234 principal scopes enforced by Gateway `authorize()` (`principalHasScope`).
+    /// Aligned 1:1 with `agent-identities` (`PRIVILEGED_AGENT_SCOPES`, `STANDARD_AGENT_SCOPES`,
+    /// `RESTRICTED_AGENT_SCOPES`). Note: `admin:*` is human-only and never granted to agents.
     pub fn t1234_scopes(self) -> Vec<String> {
         match self {
             Self::Privileged => vec![
@@ -107,23 +109,22 @@ impl IdentityTierLevel {
                 "agent:lifecycle",
                 "agent:launch",
                 "runtime:register",
-                "message:send",
                 "message:read",
-                "search:read",
+                "message:send",
                 "thread:read",
                 "thread:write",
+                "search:read",
+                "source:manage",
                 "mcp:provide",
                 "mcp:call",
-                "mcp:policy",
-                "source:manage",
             ],
             Self::Agent => vec![
                 "agent:read",
                 "agent:configure",
                 "agent:attach",
                 "runtime:register",
-                "message:send",
                 "message:read",
+                "message:send",
                 "search:read",
                 "mcp:provide",
                 "mcp:call",
@@ -507,6 +508,8 @@ impl<'a> SessionBindings<'a> {
     }
 
     /// Mark `agent_id` `offline` ONLY when `active_session_id == session_id` and not `archived`.
+    /// An empty `session_id` is only accepted to repair an `active` row whose `active_session_id`
+    /// is already `NULL`, never to clear a bound session.
     pub async fn detach(
         &self,
         agent_id: &str,
@@ -515,9 +518,6 @@ impl<'a> SessionBindings<'a> {
     ) -> Result<Option<SessionBindingRow>, NexusError> {
         let agent_id = validate_binding_agent_id(agent_id)?;
         let session_id = session_id.trim();
-        if session_id.is_empty() {
-            return Err(NexusError::Invalid("sessionId must not be empty".into()));
-        }
         let tx = self
             .store
             .begin_identity_write_txn("session_binding_detach")
@@ -529,7 +529,22 @@ impl<'a> SessionBindings<'a> {
             if existing.status == SessionBindingStatus::Archived {
                 return Ok(Some(existing));
             }
-            if existing.active_session_id.as_deref() == Some(session_id) {
+            if session_id.is_empty() {
+                if existing.active_session_id.is_some() {
+                    return Err(NexusError::Invalid(
+                        "sessionId must not be empty when detaching a bound session".into(),
+                    ));
+                }
+                if existing.status == SessionBindingStatus::Active {
+                    tx.execute(
+                        "UPDATE session_bindings \
+                         SET active_session_id = NULL, status = 'offline', updated_at = ?2 \
+                         WHERE agent_id = ?1 AND active_session_id IS NULL AND status != 'archived'",
+                        params![agent_id.clone(), now_ms],
+                    )
+                    .await?;
+                }
+            } else if existing.active_session_id.as_deref() == Some(session_id) {
                 tx.execute(
                     "UPDATE session_bindings \
                      SET active_session_id = NULL, status = 'offline', updated_at = ?2 \

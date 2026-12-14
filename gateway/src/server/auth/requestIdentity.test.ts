@@ -12,6 +12,7 @@ import type { CommandIntentSender } from "../api/http";
 import { writeGatewayDiscovery } from "../gateway/discovery";
 import { createHeadlessGatewayServer } from "../gateway/headless";
 import { makeDispatch } from "../../routes/api/v1/$";
+import { authorize } from "../permissions/authorize";
 import {
   hasForwardedProxyHeaders,
   LOCAL_BUS_BRIDGE_SESSION_ID,
@@ -564,4 +565,99 @@ it("resolves a local-IPC system identity caller with tier system", async () => {
   expect(res.caller?.scopes).not.toContain("admin:*");
   expect(res.caller?.scopes).not.toContain("agent:lifecycle");
   expect(res.caller?.scopes).not.toContain("agent:launch");
+});
+
+it("honors daemon-resolved scopes for restricted and privileged agents and strips admin:* for non-humans", async () => {
+  const f = await fixture("local");
+  const deps: GatewayIdentityDeps = {
+    ...f.deps,
+    verifyLocalIpcToken: async token => token === "boot-secret-1",
+    resolveLocalClientKey: async key => {
+      if (key === "ck_restricted") {
+        return {
+          agentId: "agt_01JFX9K2M4N6P8Q0R2S4T6V8W0",
+          name: "restricted-agent",
+          project: "default",
+          sessionId: "s_restricted",
+          kind: "agent",
+          locality: "local",
+          tier: "agent",
+          identityTier: "restricted",
+          tierVersion: 2,
+          keyId: "key_2",
+          scopes: ["agent:read", "message:read", "search:read"],
+        };
+      }
+      if (key === "ck_privileged") {
+        return {
+          agentId: "agt_01JFX9K2M4N6P8Q0R2S4T6V8W1",
+          name: "priv-agent",
+          project: "default",
+          sessionId: "s_priv",
+          kind: "agent",
+          locality: "local",
+          tier: "admin",
+          identityTier: "privileged",
+          tierVersion: 1,
+          keyId: "key_1",
+          scopes: [
+            "agent:read",
+            "agent:launch",
+            "agent:lifecycle",
+            "message:send",
+            "message:read",
+            "admin:*",
+            "not:a:scope",
+          ],
+        };
+      }
+      return null;
+    },
+  };
+
+  const restrictedRes = await resolveGatewayCaller(
+    new Request("http://localhost/api/v1/messages", {
+      method: "POST",
+      headers: {
+        [LOCAL_IPC_TOKEN_HEADER]: "boot-secret-1",
+        [LOCAL_CLIENT_KEY_HEADER]: "ck_restricted",
+      },
+    }),
+    deps,
+    { rejectInvalidExplicit: false, requireIdentity: false, allowLocalIpc: true },
+  );
+  expect("caller" in restrictedRes).toBe(true);
+  if (!("caller" in restrictedRes)) return;
+  expect(restrictedRes.caller?.scopes).toEqual(["agent:read", "message:read", "search:read"]);
+  expect(authorize(restrictedRes.caller, "message.send")).toMatchObject({
+    allow: false,
+    status: 403,
+    reason: "scope",
+  });
+  expect(authorize(restrictedRes.caller, "message.read").allow).toBe(true);
+  expect(authorize(restrictedRes.caller, "search.read").allow).toBe(true);
+  expect(authorize(restrictedRes.caller, "agent.read").allow).toBe(true);
+
+  const privRes = await resolveGatewayCaller(
+    new Request("http://localhost/api/v1/agents", {
+      method: "POST",
+      headers: {
+        [LOCAL_IPC_TOKEN_HEADER]: "boot-secret-1",
+        [LOCAL_CLIENT_KEY_HEADER]: "ck_privileged",
+      },
+    }),
+    deps,
+    { rejectInvalidExplicit: false, requireIdentity: false, allowLocalIpc: true },
+  );
+  expect("caller" in privRes).toBe(true);
+  if (!("caller" in privRes)) return;
+  expect(privRes.caller?.scopes).not.toContain("admin:*");
+  expect(privRes.caller?.scopes).not.toContain("not:a:scope");
+  expect(authorize(privRes.caller, "agent.launch").allow).toBe(true);
+  expect(authorize(privRes.caller, "agent.lifecycle").allow).toBe(true);
+  expect(authorize(privRes.caller, "mcp.policy")).toMatchObject({
+    allow: false,
+    status: 403,
+    reason: "scope",
+  });
 });

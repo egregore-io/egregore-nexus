@@ -128,8 +128,13 @@ export interface ResolvedLocalCaller {
   project: string;
   sessionId: string;
   kind: DaemonCallerKind;
+  senderKind?: string;
   locality: DaemonCallerLocality;
   tier: DaemonCallerTier;
+  identityTier?: string | null;
+  tierVersion?: number;
+  keyId?: string | null;
+  scopes?: string[] | null;
 }
 
 export type ResolvedDaemonReplyTarget =
