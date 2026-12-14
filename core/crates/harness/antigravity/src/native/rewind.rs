@@ -136,12 +136,38 @@ impl ScreenRewindDriver {
             driver
                 .write_bytes(b"\x1b[B")
                 .map_err(AgyRewindError::Transport)?;
+            if !req.poll_interval.is_zero() {
+                std::thread::sleep(req.poll_interval);
+            }
         }
 
         // 5. Verify highlighted row matches target prompt snippet before confirming.
-        let screen_after_nav = driver.capture_pane().map_err(AgyRewindError::Transport)?;
         let expected_trimmed = req.target_prompt_snippet.trim();
-        if !expected_trimmed.is_empty() && !screen_after_nav.contains(expected_trimmed) {
+        let mut screen_after_nav = String::new();
+        let mut matched_target = expected_trimmed.is_empty();
+        for attempt in 0..polls {
+            screen_after_nav = driver.capture_pane().map_err(AgyRewindError::Transport)?;
+            if expected_trimmed.is_empty() {
+                matched_target = true;
+                break;
+            }
+            let highlighted_matches = screen_after_nav.lines().any(|line| {
+                let t = line.trim_start();
+                (t.starts_with('❯') || t.starts_with('>')) && line.contains(expected_trimmed)
+            });
+            let any_marker = screen_after_nav.lines().any(|line| {
+                let t = line.trim_start();
+                t.starts_with('❯') || t.starts_with('>')
+            });
+            if highlighted_matches || (!any_marker && screen_after_nav.contains(expected_trimmed)) {
+                matched_target = true;
+                break;
+            }
+            if attempt + 1 < polls && !req.poll_interval.is_zero() {
+                std::thread::sleep(req.poll_interval);
+            }
+        }
+        if !matched_target {
             let _ = driver.write_bytes(b"\x1b");
             return Err(AgyRewindError::TargetMismatch {
                 expected: expected_trimmed.to_string(),
@@ -153,6 +179,9 @@ impl ScreenRewindDriver {
         driver
             .write_bytes(b"\r")
             .map_err(AgyRewindError::Transport)?;
+        if !req.poll_interval.is_zero() {
+            std::thread::sleep(req.poll_interval);
+        }
 
         // 7. If a code-restore choice is presented, select conversation-only (v1 is warn-only).
         let post_confirm = driver.capture_pane().map_err(AgyRewindError::Transport)?;

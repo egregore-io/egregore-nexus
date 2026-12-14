@@ -168,6 +168,8 @@ pub struct SessionRewindParams {
     pub native_turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_prompt_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps_from_newest: Option<u64>,
     #[serde(default)]
     pub context_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

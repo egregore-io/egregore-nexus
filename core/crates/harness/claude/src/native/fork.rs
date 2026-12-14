@@ -72,6 +72,38 @@ pub fn fork_claude_session_jsonl(
     original_session_id: &str,
     up_to_message_uuid: Option<&str>,
 ) -> Result<ClaudeForkOutcome, ClaudeForkError> {
+    fork_claude_session_jsonl_with_options(
+        claude_projects_dir,
+        original_session_id,
+        up_to_message_uuid,
+        None,
+        false,
+    )
+}
+
+fn is_claude_conversation_message(entry: &Value) -> bool {
+    let kind = entry.get("type").and_then(Value::as_str);
+    if !matches!(kind, Some("user") | Some("assistant")) {
+        return false;
+    }
+    if entry.get("isMeta").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    entry.get("message").is_some()
+}
+
+/// Fork a Claude session JSONL file up to an explicit target message UUID or 0-based conversation
+/// message ordinal. When `exclude_target` is true (e.g. `mode = "before"`), truncation stops
+/// strictly before the matched entry; otherwise it stops immediately after (inclusive).
+///
+/// The original JSONL file is strictly read-only and never altered.
+pub fn fork_claude_session_jsonl_with_options(
+    claude_projects_dir: &Path,
+    original_session_id: &str,
+    up_to_message_uuid: Option<&str>,
+    target_message_ordinal: Option<u64>,
+    exclude_target: bool,
+) -> Result<ClaudeForkOutcome, ClaudeForkError> {
     let original_path = find_claude_session_jsonl(claude_projects_dir, original_session_id)
         .ok_or_else(|| ClaudeForkError::NotFound(original_session_id.to_string()))?;
     let parent_dir = original_path.parent().ok_or_else(|| {
@@ -81,9 +113,11 @@ pub fn fork_claude_session_jsonl(
     let raw = fs::read_to_string(&original_path)
         .map_err(|e| ClaudeForkError::Io(format!("read {}: {e}", original_path.display())))?;
 
+    let target_uuid = up_to_message_uuid.map(str::trim).filter(|s| !s.is_empty());
     let forked_session_id = Uuid::new_v4().to_string();
     let mut out_lines: Vec<String> = Vec::new();
-    let mut found_target = up_to_message_uuid.is_none();
+    let mut found_target = target_uuid.is_none() && target_message_ordinal.is_none();
+    let mut seen_messages: u64 = 0;
 
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -110,6 +144,25 @@ pub fn fork_claude_session_jsonl(
             })
             .map(str::to_string);
 
+        let matched_this_line = if let Some(target) = target_uuid {
+            line_uuid.as_deref() == Some(target)
+        } else if let Some(target_ord) = target_message_ordinal {
+            if is_claude_conversation_message(&parsed) {
+                let current_ord = seen_messages;
+                seen_messages += 1;
+                current_ord == target_ord
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if matched_this_line && exclude_target {
+            found_target = true;
+            break;
+        }
+
         if let Some(obj) = parsed.as_object_mut() {
             if obj.contains_key("sessionId") {
                 obj.insert(
@@ -123,18 +176,18 @@ pub fn fork_claude_session_jsonl(
                 .map_err(|e| ClaudeForkError::Io(format!("serialize jsonl line: {e}")))?,
         );
 
-        if let Some(target) = up_to_message_uuid {
-            if line_uuid.as_deref() == Some(target) {
-                found_target = true;
-                break;
-            }
+        if matched_this_line {
+            found_target = true;
+            break;
         }
     }
 
     if !found_target {
-        return Err(ClaudeForkError::TargetMessageNotFound(
-            up_to_message_uuid.unwrap_or_default().to_string(),
-        ));
+        let label = target_uuid
+            .map(str::to_string)
+            .or_else(|| target_message_ordinal.map(|o| format!("ordinal:{o}")))
+            .unwrap_or_default();
+        return Err(ClaudeForkError::TargetMessageNotFound(label));
     }
 
     let forked_path = parent_dir.join(format!("{forked_session_id}.jsonl"));

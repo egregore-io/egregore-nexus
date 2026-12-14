@@ -6037,6 +6037,54 @@ async fn finish_held_agy_operator_prompt(
     }
 }
 
+struct PtyScreenRewindDriver {
+    completion: Arc<AntigravityTurnCompletion>,
+    screen: Arc<ScreenModelBackend>,
+    handle: tokio::runtime::Handle,
+}
+
+impl nexus_harness_antigravity::native::rewind::TerminalRewindDriver for PtyScreenRewindDriver {
+    fn is_prompt_idle(&self) -> Result<bool, String> {
+        if self.completion.has_open_turn() {
+            return Ok(false);
+        }
+        let strategy = AntigravityRawPtyInput::COMPOSER_PROFILE.strategy;
+        Ok(self
+            .screen
+            .with_input_frame(strategy, |frame| strategy.prompt_rendered(&frame.full))
+            .unwrap_or(false))
+    }
+
+    fn has_human_draft(&self) -> Result<bool, String> {
+        if !TerminalBackend::saved_drafts(self.screen.as_ref()).is_empty() {
+            return Ok(true);
+        }
+        let strategy = AntigravityRawPtyInput::COMPOSER_PROFILE.strategy;
+        Ok(self
+            .screen
+            .with_input_frame(strategy, |frame| {
+                matches!(
+                    strategy.inspect_composer_draft(&frame.full, &frame.non_dim),
+                    nexus_pty::ComposerDraftState::Readable(_)
+                )
+            })
+            .unwrap_or(false))
+    }
+
+    fn capture_pane(&self) -> Result<String, String> {
+        self.screen
+            .contents_for_input()
+            .ok_or_else(|| "headed Antigravity terminal pane is unavailable".to_string())
+    }
+
+    fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+        let mux_viewer_seq = self.screen.human_input_snapshot().mux_viewer_seq;
+        self.handle
+            .block_on(self.screen.write_automated_fenced(bytes, mux_viewer_seq))
+            .map_err(|err| err.to_string())
+    }
+}
+
 #[async_trait]
 impl HarnessInput for AntigravityNativeHarness {
     /// Acceptance is the harness's own submit record and its records project a native turn end.
@@ -6044,9 +6092,12 @@ impl HarnessInput for AntigravityNativeHarness {
         true
     }
     fn acp_config_methods(&self) -> std::collections::BTreeSet<&'static str> {
-        [nexus_contracts::headed_models::QUEUE_MODEL_SWITCH]
-            .into_iter()
-            .collect()
+        [
+            nexus_contracts::headed_models::QUEUE_MODEL_SWITCH,
+            nexus_contracts::history_ops::NEXUS_SESSION_REWIND,
+        ]
+        .into_iter()
+        .collect()
     }
 
     async fn acp_state(&self) -> nexus_contracts::PortResult<serde_json::Value> {
@@ -6064,11 +6115,16 @@ impl HarnessInput for AntigravityNativeHarness {
             .model_binding()
             .filter(|current| root.as_ref() == Some(current));
         let available = root.is_some() && catalog.is_some();
-        let methods = if available {
-            self.acp_config_methods()
+        let mut methods: std::collections::BTreeSet<&'static str> = if available {
+            [nexus_contracts::headed_models::QUEUE_MODEL_SWITCH]
+                .into_iter()
+                .collect()
         } else {
             Default::default()
         };
+        if self.terminal.is_some() {
+            methods.insert(nexus_contracts::history_ops::NEXUS_SESSION_REWIND);
+        }
         let (revision, switch) = self
             .model_choice
             .snapshot(&self.completion.owner_id().to_string());
@@ -6091,8 +6147,66 @@ impl HarnessInput for AntigravityNativeHarness {
         use nexus_contracts::{
             codes,
             headed_models::{QueuedModelSwitchParams, QUEUE_MODEL_SWITCH},
+            history_ops::{SessionRewindParams, NEXUS_SESSION_REWIND},
             ContractError,
         };
+        if method == NEXUS_SESSION_REWIND {
+            let request: SessionRewindParams =
+                serde_json::from_value(params).map_err(|error| ContractError {
+                    code: codes::INVALID_PARAMS,
+                    message: error.to_string(),
+                })?;
+            let screen = self.terminal.clone().ok_or_else(|| ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "headed Antigravity terminal is unavailable for rewind".into(),
+            })?;
+            let completion = self.completion.clone();
+            let handle = tokio::runtime::Handle::current();
+            let snippet = request
+                .target_prompt_text
+                .as_deref()
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(60)
+                .collect::<String>();
+            let steps = request.steps_from_newest.unwrap_or(0) as usize;
+            let outcome = tokio::task::spawn_blocking(move || {
+                let _raw = completion.raw_write_lane.lock().unwrap();
+                let driver = PtyScreenRewindDriver {
+                    completion: completion.clone(),
+                    screen,
+                    handle,
+                };
+                let rewind_req = nexus_harness_antigravity::native::rewind::AgyRewindRequest {
+                    target_prompt_snippet: snippet,
+                    steps_from_newest: steps,
+                    max_polls: 30,
+                    poll_interval: Duration::from_millis(100),
+                };
+                nexus_harness_antigravity::native::rewind::ScreenRewindDriver::execute(
+                    &driver,
+                    &rewind_req,
+                )
+            })
+            .await
+            .map_err(|err| ContractError {
+                code: codes::INTERNAL_ERROR,
+                message: format!("Antigravity rewind task failed: {err}"),
+            })?
+            .map_err(|err| ContractError {
+                code: codes::INVALID_PARAMS,
+                message: err.to_string(),
+            })?;
+            return Ok(serde_json::json!({
+                "inPlace": true,
+                "stepsMoved": outcome.steps_moved,
+                "conversationOnly": outcome.conversation_only,
+            }));
+        }
         if method != QUEUE_MODEL_SWITCH {
             return Err(ContractError {
                 code: codes::METHOD_NOT_FOUND,

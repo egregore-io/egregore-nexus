@@ -613,3 +613,164 @@ fn t1161_native_model_choice_on_change_with_gateway_stream_and_reentrancy() {
         let _ = server_task.await;
     });
 }
+
+#[test]
+fn t529_headed_agy_acp_call_executes_screen_rewind_driver_end_to_end() {
+    use nexus_contracts::history_ops::NEXUS_SESSION_REWIND;
+    use nexus_pty::HarnessInput;
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum RewindScreen {
+        Idle,
+        PickerRow0,
+        PickerRow1,
+        ConversationOnlyChoice,
+        Done,
+    }
+
+    struct FakeRewindAgy {
+        output: tokio::sync::broadcast::Sender<Vec<u8>>,
+        human_input: Arc<HumanInputTracker>,
+        writes: Mutex<Vec<Vec<u8>>>,
+        phase: Mutex<RewindScreen>,
+    }
+
+    impl FakeRewindAgy {
+        fn frame(&self, phase: RewindScreen) -> String {
+            match phase {
+                RewindScreen::Idle => format!(
+                    "\x1b[2J\x1b[H● earlier reply\r\n\r\n{RULE}\r\n> \r\n{RULE}\r\n{INITIAL_FOOTER}\x1b[4;3H"
+                ),
+                RewindScreen::PickerRow0 => {
+                    "\x1b[2J\x1b[HRewind to checkpoint\r\n❯ second prompt\r\n  first prompt\r\n".to_owned()
+                }
+                RewindScreen::PickerRow1 => {
+                    "\x1b[2J\x1b[HRewind to checkpoint\r\n  second prompt\r\n❯ first prompt\r\n".to_owned()
+                }
+                RewindScreen::ConversationOnlyChoice => {
+                    "\x1b[2J\x1b[HConversation only\r\nRestore code and conversation\r\n".to_owned()
+                }
+                RewindScreen::Done => format!(
+                    "\x1b[2J\x1b[H● rewound\r\n\r\n{RULE}\r\n> \r\n{RULE}\r\n{INITIAL_FOOTER}\x1b[4;3H"
+                ),
+            }
+        }
+
+        fn paint(&self) {
+            let phase = *self.phase.lock().unwrap();
+            let _ = self.output.send(self.frame(phase).into_bytes());
+        }
+
+        fn handle_write(&self, bytes: &[u8]) -> Result<(), String> {
+            self.writes.lock().unwrap().push(bytes.to_vec());
+            let cur = *self.phase.lock().unwrap();
+            let next = match (cur, bytes) {
+                (RewindScreen::Idle, b"/rewind\r") => RewindScreen::PickerRow0,
+                (RewindScreen::PickerRow0, b"\x1b[B") => RewindScreen::PickerRow1,
+                (RewindScreen::PickerRow1, b"\r") => RewindScreen::ConversationOnlyChoice,
+                (RewindScreen::ConversationOnlyChoice, b"\r") => RewindScreen::Done,
+                (_, b"\x1b") => RewindScreen::Idle,
+                _ => cur,
+            };
+            *self.phase.lock().unwrap() = next;
+            self.paint();
+            Ok(())
+        }
+    }
+
+    impl TerminalWriter for FakeRewindAgy {
+        fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+            self.handle_write(bytes)
+        }
+    }
+
+    struct FakeRewindTerminal(Arc<FakeRewindAgy>);
+
+    impl TerminalBackend for FakeRewindTerminal {
+        fn attach(&self) -> TerminalAttachment {
+            TerminalAttachment {
+                reader: self.0.output.subscribe(),
+                writer: self.0.clone(),
+            }
+        }
+        fn resize(&self, _cols: u16, _rows: u16) -> Result<(), String> {
+            Ok(())
+        }
+        fn current_size(&self) -> Option<(u16, u16)> {
+            Some((120, 38))
+        }
+        fn shared_human_input(&self) -> Option<Arc<HumanInputTracker>> {
+            Some(self.0.human_input.clone())
+        }
+        fn begin_automated_fenced_write(
+            &self,
+            bytes: &[u8],
+            _expected_mux_viewer_seq: u64,
+        ) -> PendingAutomatedWrite {
+            PendingAutomatedWrite::Ready(self.0.handle_write(bytes).map_err(PtyError::Io))
+        }
+    }
+
+    struct DummyInput;
+    #[async_trait::async_trait]
+    impl HarnessInput for DummyInput {
+        async fn send_turn(&self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    run_with_watchdog("t529_headed_agy_rewind_driver", || async {
+        let human_input = Arc::new(HumanInputTracker::default());
+        human_input.advance_to_watermark(EXPECTED_MUX_VIEWER_SEQ, 0);
+        let (output, _keepalive) = tokio::sync::broadcast::channel(64);
+        let fake = Arc::new(FakeRewindAgy {
+            output,
+            human_input,
+            writes: Mutex::new(Vec::new()),
+            phase: Mutex::new(RewindScreen::Idle),
+        });
+        let screen = ScreenModelBackend::wrap_with_witness(
+            Arc::new(FakeRewindTerminal(fake.clone())),
+            RepaintWitness::FullWidthComposer(TuiSubmitStrategy::Antigravity),
+        );
+        fake.paint();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !(screen.input_screen_available() && screen.contents().contains(INITIAL_FOOTER)) {
+            assert!(Instant::now() < deadline, "timed out waiting for idle agy screen");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let owner = Arc::new(AntigravityTurnCompletion::new(Some(MODEL_ROOT.into()), None));
+        let harness = super::super::AntigravityNativeHarness {
+            model_choice: Arc::new(NativeModelChoice::default()),
+            input: Arc::new(DummyInput),
+            completion: owner,
+            terminal: Some(screen),
+        };
+
+        assert!(harness.acp_config_methods().contains(NEXUS_SESSION_REWIND));
+        let res = harness
+            .acp_call(
+                NEXUS_SESSION_REWIND,
+                serde_json::json!({
+                    "sessionId": "s_agy_rew",
+                    "targetPromptText": "first prompt",
+                    "stepsFromNewest": 1,
+                    "contextOnly": true
+                }),
+            )
+            .await
+            .expect("headed agy rewind via ScreenRewindDriver must succeed");
+        assert_eq!(res["inPlace"], true);
+        assert_eq!(res["stepsMoved"], 1);
+        assert_eq!(
+            *fake.writes.lock().unwrap(),
+            vec![
+                b"/rewind\r".to_vec(),
+                b"\x1b[B".to_vec(),
+                b"\r".to_vec(),
+                b"\r".to_vec(),
+            ]
+        );
+    });
+}

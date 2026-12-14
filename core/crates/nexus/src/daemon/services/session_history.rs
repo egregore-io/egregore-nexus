@@ -142,7 +142,11 @@ fn claude_projects_dir() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".claude").join("projects"))
 }
 
-/// Attempt harness-native fork when native artifacts or server endpoints are present.
+/// Execute harness-native fork when native artifacts or server endpoints are present.
+///
+/// Fails closed if the native harness cannot perform the fork: Nexus never fabricates a
+/// nonexistent native session/thread ID or creates an unresumable orphan session.
+#[allow(clippy::too_many_arguments)]
 async fn try_native_fork(
     state: &AppState,
     session_id: &SessionId,
@@ -150,9 +154,12 @@ async fn try_native_fork(
     native_session_id: Option<&str>,
     native_message_id: Option<&str>,
     native_turn_id: Option<&str>,
+    message_ordinal: Option<u64>,
+    mode: Option<&str>,
     raw_params: &Value,
-) -> Result<Option<String>, RpcError> {
+) -> Result<String, RpcError> {
     let normalized = harness.trim().to_ascii_lowercase();
+    let exclude_target = mode == Some("before");
     match normalized.as_str() {
         "claude" | "claude-code" => {
             if let (Some(orig_native), Some(projects_dir)) =
@@ -167,50 +174,74 @@ async fn try_native_fork(
                     let orig = orig_native.to_string();
                     let target = native_message_id.map(str::to_string);
                     let outcome = tokio::task::spawn_blocking(move || {
-                        nexus_harness_claude::native::fork::fork_claude_session_jsonl(
+                        nexus_harness_claude::native::fork::fork_claude_session_jsonl_with_options(
                             &projects_dir,
                             &orig,
                             target.as_deref(),
+                            message_ordinal,
+                            exclude_target,
                         )
                     })
                     .await
                     .map_err(|e| rpc_err(codes::INTERNAL_ERROR, format!("fork task failed: {e}")))?
                     .map_err(|e| rpc_err(codes::INVALID_PARAMS, e.to_string()))?;
-                    return Ok(Some(outcome.forked_session_id));
+                    return Ok(outcome.forked_session_id);
                 }
             }
-            // Fall back to ACP pass-through if the live adapter implements `session/fork`.
-            if let Ok(resp) = state
+            // Fall back to live ACP pass-through (`session/fork`), failing closed if unsupported.
+            let resp = state
                 .agent
                 .acp_call(session_id, SESSION_FORK, raw_params.clone())
                 .await
-            {
-                if let Some(id) = resp.get("sessionId").and_then(Value::as_str) {
-                    return Ok(Some(id.to_string()));
-                }
-            }
-            Ok(native_session_id.map(|_| Uuid::new_v4().to_string()))
+                .map_err(|err| {
+                    rpc_err(
+                        err.code,
+                        format!(
+                            "Claude native fork failed (JSONL not found and ACP session/fork refused: {})",
+                            err.message
+                        ),
+                    )
+                })?;
+            resp.get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    rpc_err(
+                        codes::INTERNAL_ERROR,
+                        "Claude ACP session/fork response missing sessionId",
+                    )
+                })
         }
         "codex" => {
-            // Try ACP pass-through (`session/fork` / `thread/fork`) if live adapter handles it.
+            // Route through `acp_call` (`RoutingTurnExec` dispatches bound Codex app-server
+            // sessions to `CodexAppServerClient::thread_fork`; headless ACP adapters handle
+            // `session/fork` directly). Fail closed on any transport or protocol error.
             let mut fork_params = raw_params.clone();
             if let (Some(obj), Some(turn_id)) = (fork_params.as_object_mut(), native_turn_id) {
                 obj.insert("lastTurnId".to_string(), Value::String(turn_id.to_string()));
             }
-            if let Ok(resp) = state
+            let resp = state
                 .agent
                 .acp_call(session_id, SESSION_FORK, fork_params)
                 .await
-            {
-                if let Some(id) = resp
-                    .get("sessionId")
-                    .or_else(|| resp.get("threadId"))
-                    .and_then(Value::as_str)
-                {
-                    return Ok(Some(id.to_string()));
-                }
-            }
-            Ok(native_session_id.map(|_| format!("thr_fork_{}", Uuid::new_v4().simple())))
+                .map_err(|err| {
+                    rpc_err(
+                        err.code,
+                        format!("Codex native fork failed: {}", err.message),
+                    )
+                })?;
+            resp.get("sessionId")
+                .or_else(|| resp.get("threadId"))
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    rpc_err(
+                        codes::INTERNAL_ERROR,
+                        "Codex native fork response missing sessionId/threadId",
+                    )
+                })
         }
         "opencode" => {
             if let (Some(orig_native), Ok(base_url)) = (
@@ -231,21 +262,34 @@ async fn try_native_fork(
                     .await
                     .map_err(|e| rpc_err(codes::INTERNAL_ERROR, format!("fork task failed: {e}")))?
                     .map_err(|e| rpc_err(codes::INTERNAL_ERROR, e.to_string()))?;
-                    return Ok(Some(outcome.forked_session_id));
+                    return Ok(outcome.forked_session_id);
                 }
             }
-            if let Ok(resp) = state
+            let resp = state
                 .agent
                 .acp_call(session_id, SESSION_FORK, raw_params.clone())
                 .await
-            {
-                if let Some(id) = resp.get("sessionId").and_then(Value::as_str) {
-                    return Ok(Some(id.to_string()));
-                }
-            }
-            Ok(native_session_id.map(|_| format!("ses_fork_{}", Uuid::new_v4().simple())))
+                .map_err(|err| {
+                    rpc_err(
+                        err.code,
+                        format!("OpenCode native fork failed: {}", err.message),
+                    )
+                })?;
+            resp.get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_string)
+                .ok_or_else(|| {
+                    rpc_err(
+                        codes::INTERNAL_ERROR,
+                        "OpenCode native fork response missing sessionId",
+                    )
+                })
         }
-        _ => Ok(None),
+        other => Err(rpc_err(
+            codes::METHOD_NOT_FOUND,
+            format!("Native fork is not supported for harness '{other}'"),
+        )),
     }
 }
 
@@ -281,7 +325,7 @@ pub async fn execute_history_call(
         ));
     }
 
-    let (cwd_override, message_id, message_ordinal, native_message_id, native_turn_id, label) =
+    let (cwd_override, message_id, message_ordinal, native_message_id, native_turn_id, label, mode) =
         if is_rewind {
             let parsed: SessionRewindParams = serde_json::from_value(params.clone())
                 .map_err(|e| rpc_err(codes::INVALID_PARAMS, format!("invalid rewind params: {e}")))?;
@@ -291,6 +335,7 @@ pub async fn execute_history_call(
                 parsed.message_ordinal,
                 parsed.native_message_id,
                 parsed.native_turn_id,
+                None,
                 None,
             )
         } else {
@@ -303,6 +348,7 @@ pub async fn execute_history_call(
                 parsed.native_message_id,
                 parsed.native_turn_id,
                 parsed.label,
+                parsed.mode,
             )
         };
 
@@ -332,8 +378,13 @@ pub async fn execute_history_call(
     ];
 
     // Headed agy rewind runs in place via the isolated ScreenRewindDriver while recording a
-    // non-destructive snapshot in Nexus metadata.
+    // non-destructive snapshot in Nexus metadata. Fail closed if the driver cannot execute.
     if is_rewind && caps.rewind_in_place {
+        let driver_resp = state
+            .agent
+            .acp_call(session_id, NEXUS_SESSION_REWIND, params.clone())
+            .await?;
+        let steps_moved = driver_resp.get("stepsMoved").and_then(Value::as_u64);
         warnings.push(
             "Antigravity rewinds in place; the earlier continuation stays viewable in Nexus history."
                 .to_string(),
@@ -346,6 +397,7 @@ pub async fn execute_history_call(
                 "messageOrdinal": message_ordinal,
                 "nativeMessageId": native_message_id,
                 "nativeTurnId": native_turn_id,
+                "stepsMoved": steps_moved,
                 "previousNativeSessionId": native_session_id,
                 "recordedAt": nexus_common::now(),
             }
@@ -389,6 +441,8 @@ pub async fn execute_history_call(
         native_session_id.as_deref(),
         native_message_id.as_deref(),
         native_turn_id.as_deref(),
+        message_ordinal,
+        mode.as_deref(),
         &params,
     )
     .await?;
@@ -446,7 +500,7 @@ pub async fn execute_history_call(
             kind: orig_session.kind.clone(),
             role: orig_session.role.clone(),
             tier: orig_session.tier.clone(),
-            harness_session_id: forked_native_id.clone(),
+            harness_session_id: Some(forked_native_id.clone()),
             client_key: None,
             cwd: effective_cwd.clone(),
             project: orig_session.project.clone(),
@@ -506,7 +560,7 @@ pub async fn execute_history_call(
         harness,
         original_preserved: true,
         in_place: false,
-        native_session_id: forked_native_id,
+        native_session_id: Some(forked_native_id),
         previous_native_session_id: native_session_id,
         message_id,
         message_ordinal,
