@@ -1,7 +1,8 @@
 //! Seam 1 (T-1333): neutral CLI subcommand pass-through (`nexus <name> ...` -> `nexus-<name>`).
 //!
 //! Built-in subcommands can never be shadowed. External subcommands are resolved in order:
-//! 1. Sibling directory of the running `nexus` executable.
+//! 1. Sibling directory of the resolved (canonicalized) `nexus` executable (falling back to the
+//!    invoked symlink's parent directory if distinct).
 //! 2. `$NEXUS_HOME/bin`.
 //! 3. Absolute directories in `PATH` (empty and relative entries such as `.` are ignored).
 //!
@@ -187,6 +188,32 @@ fn check_binary_safe(candidate: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Canonicalize the running `nexus` executable path (resolving any symlink chain such as
+/// `~/.local/bin/nexus -> .../runtime/bin/nexus`) and return `(resolved_exe, sibling_dirs)` in
+/// priority order: canonical binary's parent directory first, followed by the original `raw_exe`
+/// parent directory if distinct.
+pub fn resolved_exe_and_sibling_dirs(raw_exe: Option<&Path>) -> (Option<PathBuf>, Vec<PathBuf>) {
+    let Some(raw) = raw_exe else {
+        return (None, Vec::new());
+    };
+    let canonical = fs::canonicalize(raw).ok();
+    let resolved = canonical.clone().unwrap_or_else(|| raw.to_path_buf());
+    let mut dirs = Vec::new();
+    if let Some(canon) = canonical.as_deref() {
+        if let Some(parent) = canon.parent() {
+            if parent.is_absolute() {
+                dirs.push(parent.to_path_buf());
+            }
+        }
+    }
+    if let Some(parent) = raw.parent() {
+        if parent.is_absolute() && !dirs.iter().any(|d| d == parent) {
+            dirs.push(parent.to_path_buf());
+        }
+    }
+    (Some(resolved), dirs)
+}
+
 /// Resolve `nexus-<name>` across (1) `sibling_dir`, (2) `$NEXUS_HOME/bin`, (3) absolute `PATH`
 /// entries. Returns `Ok(None)` when `name` is built-in, invalid, or no matching binary exists.
 /// Returns `Err(...)` if a matching file exists in a search directory but fails safety checks.
@@ -196,19 +223,31 @@ pub fn resolve_external_subcommand(
     nexus_home: &Path,
     path_env: Option<&OsStr>,
 ) -> Result<Option<PathBuf>, ExternalSubcommandError> {
+    let sibling_dirs: Vec<PathBuf> = sibling_dir.into_iter().map(Path::to_path_buf).collect();
+    resolve_external_subcommand_with_sibling_dirs(name, &sibling_dirs, nexus_home, path_env)
+}
+
+/// Resolve `nexus-<name>` across (1) ordered `sibling_dirs` (canonicalized exe dir first),
+/// (2) `$NEXUS_HOME/bin`, and (3) absolute `PATH` entries.
+pub fn resolve_external_subcommand_with_sibling_dirs(
+    name: &str,
+    sibling_dirs: &[PathBuf],
+    nexus_home: &Path,
+    path_env: Option<&OsStr>,
+) -> Result<Option<PathBuf>, ExternalSubcommandError> {
     if !is_valid_external_subcommand_name(name) || is_builtin_subcommand(name) {
         return Ok(None);
     }
 
     let bin_name = external_binary_name(name);
     let mut search_dirs: Vec<(PathBuf, bool)> = Vec::new();
-    if let Some(dir) = sibling_dir {
-        if dir.is_absolute() {
-            search_dirs.push((dir.to_path_buf(), false));
+    for dir in sibling_dirs {
+        if dir.is_absolute() && !search_dirs.iter().any(|(existing, _)| existing == dir) {
+            search_dirs.push((dir.clone(), false));
         }
     }
     let home_bin = nexus_home.join("bin");
-    if home_bin.is_absolute() {
+    if home_bin.is_absolute() && !search_dirs.iter().any(|(existing, _)| existing == &home_bin) {
         search_dirs.push((home_bin, true));
     }
     if let Some(raw_path) = path_env {
@@ -300,11 +339,16 @@ pub fn try_run_external_subcommand(args: &[String]) -> Option<ExitCode> {
     }
 
     let nexus_home = nexus_common::resolve_nexus_home();
-    let current_exe = std::env::current_exe().ok();
-    let sibling_dir = current_exe.as_deref().and_then(Path::parent);
+    let raw_exe = std::env::current_exe().ok();
+    let (resolved_exe, sibling_dirs) = resolved_exe_and_sibling_dirs(raw_exe.as_deref());
     let path_env = std::env::var_os("PATH");
 
-    match resolve_external_subcommand(subcommand, sibling_dir, &nexus_home, path_env.as_deref()) {
+    match resolve_external_subcommand_with_sibling_dirs(
+        subcommand,
+        &sibling_dirs,
+        &nexus_home,
+        path_env.as_deref(),
+    ) {
         Ok(None) => {
             if let Some(plugin_id) =
                 crate::cli::plugin_registry::disabled_plugin_for_subcommand(&nexus_home, subcommand)
@@ -321,7 +365,7 @@ pub fn try_run_external_subcommand(args: &[String]) -> Option<ExitCode> {
             Some(ExitCode::from(1))
         }
         Ok(Some(binary)) => {
-            let nexus_bin = current_exe.unwrap_or_else(|| PathBuf::from("nexus"));
+            let nexus_bin = resolved_exe.unwrap_or_else(|| PathBuf::from("nexus"));
             match exec_external_subcommand(&binary, &args[2..], &nexus_home, &nexus_bin) {
                 Ok(code) => Some(code),
                 Err(err) => {
@@ -485,5 +529,58 @@ mod tests {
             captured.trim(),
             format!("{}|{}|show|--json", home.display(), nexus_bin.display())
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolves_sibling_binary_when_nexus_invoked_through_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let real_bin_dir = tmp.path().join("runtime").join("bin");
+        let link_dir = tmp.path().join("local-bin");
+        let link2_dir = tmp.path().join("hop-bin");
+        let home = tmp.path().join("home");
+        for d in [&real_bin_dir, &link_dir, &link2_dir, &home] {
+            fs::create_dir_all(d).unwrap();
+            fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let real_nexus = write_exec_script(&real_bin_dir, "nexus", "#!/bin/sh\nexit 0\n", 0o700);
+        let real_identities =
+            write_exec_script(&real_bin_dir, "nexus-identities", "#!/bin/sh\nexit 0\n", 0o700);
+        let symlink_nexus = link_dir.join("nexus");
+        symlink(&real_nexus, &symlink_nexus).unwrap();
+        let hop_symlink_nexus = link2_dir.join("nexus");
+        symlink(&symlink_nexus, &hop_symlink_nexus).unwrap();
+
+        let canon_real_dir = fs::canonicalize(&real_bin_dir).unwrap();
+        let canon_real_nexus = fs::canonicalize(&real_nexus).unwrap();
+        let canon_real_identities = fs::canonicalize(&real_identities).unwrap();
+
+        // Single-hop symlink (~/.local/bin/nexus -> .../runtime/bin/nexus) resolves sibling next
+        // to the real binary even when PATH is unset and link_dir has no nexus-identities.
+        let (resolved_exe, sibling_dirs) = resolved_exe_and_sibling_dirs(Some(&symlink_nexus));
+        assert_eq!(resolved_exe.as_deref(), Some(canon_real_nexus.as_path()));
+        assert_eq!(sibling_dirs.first().map(PathBuf::as_path), Some(canon_real_dir.as_path()));
+        let found = resolve_external_subcommand_with_sibling_dirs(
+            "identities",
+            &sibling_dirs,
+            &home,
+            None,
+        )
+        .unwrap();
+        assert_eq!(found, Some(canon_real_identities.clone()));
+
+        // Multi-hop symlink chain resolves cleanly as well.
+        let (resolved_hop, hop_dirs) = resolved_exe_and_sibling_dirs(Some(&hop_symlink_nexus));
+        assert_eq!(resolved_hop.as_deref(), Some(canon_real_nexus.as_path()));
+        let found_hop = resolve_external_subcommand_with_sibling_dirs(
+            "identities",
+            &hop_dirs,
+            &home,
+            None,
+        )
+        .unwrap();
+        assert_eq!(found_hop, Some(canon_real_identities));
     }
 }
