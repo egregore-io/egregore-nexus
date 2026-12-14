@@ -78,6 +78,7 @@ pub mod events;
 pub mod gateway_projection;
 pub mod harness;
 pub mod headed_models;
+pub mod history_ops;
 pub mod hook_decisions;
 pub mod hook_ports;
 pub mod hooks;

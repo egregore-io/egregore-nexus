@@ -32,6 +32,18 @@ export function createSessionAcpBackend(options: CommandIngressOptions = {}): Se
 const object = z.record(z.string(), z.unknown());
 const nativeSession = object.refine(value => typeof value.sessionId === "string" && value.sessionId.length > 0);
 export const QUEUE_MODEL_SWITCH = "_nexus/session/queue_model_switch";
+export const SESSION_FORK = "session/fork";
+export const NEXUS_SESSION_FORK = "_nexus/session/fork";
+export const NEXUS_SESSION_REWIND = "_nexus/session/rewind";
+const historyCapabilitiesSchema = z.object({
+  canFork: z.boolean(),
+  canRewind: z.boolean(),
+  forkReason: z.string().nullable().optional(),
+  rewindReason: z.string().nullable().optional(),
+  restoresFiles: z.boolean(),
+  granularity: z.enum(["message", "turn"]),
+  rewindInPlace: z.boolean().optional(),
+}).passthrough();
 const effortAvailabilitySchema = z.enum(["available", "unavailable", "unsupported"]);
 const catalogEffortAvailabilitySchema = z.enum(["available", "unavailable"]);
 const catalogSchema = z.object({
@@ -62,6 +74,7 @@ const stateSchema = z.object({
   backend: z.enum(["acp", "headed", "unsupported"]), revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   initialize: object.nullable(), session: nativeSession.nullable(), methods: z.array(z.string()),
   nativeSessionId: z.string().min(1).nullish(), modelCatalog: catalogSchema.nullish(), reportedActive: reportedModel.nullish(), reason: z.string().nullish(), modelSwitch: object.nullish(),
+  historyCapabilities: historyCapabilitiesSchema.nullish(),
   // Core's live managed-connection incarnation: string when live, null when none, absent for
   // non-engine adapters. Only an exact string equal to captured evidence proves currency.
   nativeConnection: z.string().min(1).max(256).nullable().optional(),
@@ -114,11 +127,20 @@ export function projectSessionModels(value: ReturnType<typeof parseSessionAcpSta
     ...(legacy === undefined ? {} : { models: legacy }),
     // Configuration is not evidence of the model used to generate an actual response.
     reportedActive, methods: value.methods,
+    ...(value.historyCapabilities ? { historyCapabilities: value.historyCapabilities } : {}),
     ...(!reportedActive && storedReport?.reason ? { reportedActiveReason: storedReport.reason } : {}),
   };
 }
 
-export const ACP_CONFIG_METHODS = ["session/set_config_option", "session/set_mode", "session/cancel", QUEUE_MODEL_SWITCH] as const;
+export const ACP_CONFIG_METHODS = [
+  "session/set_config_option",
+  "session/set_mode",
+  "session/cancel",
+  QUEUE_MODEL_SWITCH,
+  SESSION_FORK,
+  NEXUS_SESSION_FORK,
+  NEXUS_SESSION_REWIND,
+] as const;
 export const ACP_READ_METHODS = ["initialize", "_nexus/session/state"] as const;
 const rpcId = z.union([z.string(), z.number().int().min(-Number.MAX_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER), z.null()]);
 const rpcRequest = z.object({ jsonrpc: z.literal("2.0"), id: rpcId.optional(), method: z.string().min(1), params: object.optional() }).strict();

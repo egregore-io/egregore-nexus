@@ -307,4 +307,20 @@ describe("exact session ACP configuration", () => {
     const change = await f.request("acp", { jsonrpc: "2.0", id: 2, method: "session/set_config_option", params: { sessionId: "s_target", configId: "provider-model", value: "m/b" } }, access);
     expect(change.status).toBe(403); expect(f.call).not.toHaveBeenCalled();
   });
+  it("forwards session/fork, _nexus/session/fork, and _nexus/session/rewind with historyCapabilities", async () => {
+    const f = await fixture();
+    const caps = { canFork: true, canRewind: true, restoresFiles: false, granularity: "turn", rewindInPlace: false };
+    f.read.mockResolvedValueOnce({ ...state, historyCapabilities: caps, methods: [...state.methods, "session/fork", "_nexus/session/fork", "_nexus/session/rewind"] });
+    const modelsRes = await f.request("models");
+    expect(modelsRes.status).toBe(200);
+    expect(await modelsRes.json()).toMatchObject({ historyCapabilities: caps });
+
+    for (const method of ["session/fork", "_nexus/session/fork", "_nexus/session/rewind"] as const) {
+      f.call.mockResolvedValueOnce({ sessionId: "s_forked", parentSessionId: "s_target", forkKind: method.endsWith("rewind") ? "rewind" : "fork", originalPreserved: true, inPlace: false });
+      const res = await f.request("acp", { jsonrpc: "2.0", id: 9, method, params: { sessionId: "s_target", messageId: "m_1", messageOrdinal: 1 } });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ jsonrpc: "2.0", id: 9, result: { sessionId: "s_forked", parentSessionId: "s_target", originalPreserved: true } });
+    }
+    expect(f.call).toHaveBeenCalledTimes(3);
+  });
 });

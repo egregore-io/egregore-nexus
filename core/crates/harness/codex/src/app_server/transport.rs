@@ -2171,6 +2171,28 @@ impl CodexAppServerTransport {
         Ok(())
     }
 
+    /// Non-destructively fork the bound Codex thread via `thread/fork` (T-529).
+    ///
+    /// Fails closed if the session has no current bound app-server thread or if the Codex
+    /// app-server rejects `thread/fork`.
+    pub async fn thread_fork(
+        &self,
+        recipient: &SessionId,
+        last_turn_id: Option<&str>,
+    ) -> PortResult<String> {
+        let owner = self.capture_viewer_readiness(recipient)?;
+        owner.ensure_current()?;
+        owner
+            .binding
+            .client
+            .thread_fork(owner.thread_id(), last_turn_id)
+            .await
+            .map_err(|e| ContractError {
+                code: -32004,
+                message: format!("codex app-server thread/fork failed: {e}"),
+            })
+    }
+
     /// Interrupt the currently active native Codex turn for a bound session.
     pub async fn interrupt_active_turn(&self, recipient: &SessionId) -> PortResult<()> {
         let Binding {

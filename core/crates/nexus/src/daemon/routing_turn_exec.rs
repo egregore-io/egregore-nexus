@@ -181,6 +181,24 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                     .await
                     .map_err(Into::into);
             }
+            if matches!(
+                method,
+                nexus_contracts::history_ops::SESSION_FORK
+                    | nexus_contracts::history_ops::NEXUS_SESSION_FORK
+            ) && backend.is_bound(recipient)
+            {
+                let last_turn_id = params
+                    .get("lastTurnId")
+                    .or_else(|| params.get("nativeTurnId"))
+                    .and_then(serde_json::Value::as_str);
+                let forked_thread_id = backend
+                    .thread_fork(recipient, last_turn_id)
+                    .await?;
+                return Ok(serde_json::json!({
+                    "sessionId": forked_thread_id,
+                    "threadId": forked_thread_id,
+                }));
+            }
             return Err(ContractError {
                 code: nexus_contracts::codes::METHOD_NOT_FOUND,
                 message: "headed transport has no native ACP configuration API".into(),

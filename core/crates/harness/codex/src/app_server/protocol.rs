@@ -59,6 +59,8 @@ pub mod method {
     pub const MODEL_LIST: &str = "model/list";
     pub const THREAD_START: &str = "thread/start";
     pub const THREAD_RESUME: &str = "thread/resume";
+    /// Non-destructive thread fork up to an optional `lastTurnId` (T-529).
+    pub const THREAD_FORK: &str = "thread/fork";
     pub const THREAD_READ: &str = "thread/read";
     pub const THREAD_LOADED_LIST: &str = "thread/loaded/list";
     pub const THREAD_ARCHIVE: &str = "thread/archive";
@@ -331,6 +333,17 @@ pub fn turn_steer_params(thread_id: &str, text: &str, expected_turn_id: &str) ->
 /// Build params for `thread/compact/start`.
 pub fn thread_compact_params(thread_id: &str) -> Value {
     json!({ "threadId": thread_id })
+}
+
+/// Build params for `thread/fork` (T-529).
+///
+/// Non-destructively forks `thread_id` through `last_turn_id` (inclusive, if provided), leaving
+/// the original thread untouched and resumable.
+pub fn thread_fork_params(thread_id: &str, last_turn_id: Option<&str>) -> Value {
+    match last_turn_id.filter(|s| !s.trim().is_empty()) {
+        Some(turn_id) => json!({ "threadId": thread_id, "lastTurnId": turn_id }),
+        None => json!({ "threadId": thread_id }),
+    }
 }
 
 /// Build params for `turn/interrupt`.
