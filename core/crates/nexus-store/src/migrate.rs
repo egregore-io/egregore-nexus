@@ -532,7 +532,25 @@ impl Store {
                    resources_json     TEXT NOT NULL,
                    operate_expires_at INTEGER,
                    updated_at         INTEGER NOT NULL
-                 );",
+                 );
+                 CREATE TABLE IF NOT EXISTS session_bindings (
+                   agent_id             TEXT PRIMARY KEY,
+                   active_session_id    TEXT,
+                   status               TEXT NOT NULL DEFAULT 'offline',
+                   key_id               TEXT,
+                   public_key           TEXT,
+                   revoked_key_ids_json TEXT NOT NULL DEFAULT '[]',
+                   tier                 TEXT NOT NULL DEFAULT 'agent',
+                   tier_version         INTEGER NOT NULL DEFAULT 0,
+                   tier_updated_at      TEXT,
+                   tier_signed_by       TEXT,
+                   tier_signature       TEXT,
+                   scopes_json          TEXT NOT NULL DEFAULT '[]',
+                   updated_at           INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_session_bindings_active_session
+                   ON session_bindings(active_session_id)
+                   WHERE active_session_id IS NOT NULL;",
             )
             .await?;
             if needs_device_auth_col {

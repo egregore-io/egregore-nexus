@@ -23,6 +23,10 @@ fn caller(name: &str) -> VerifiedCaller {
         origin: CallerOrigin::Local,
         node: "fixture".into(),
         client_key: None,
+        sender_kind: "agent".into(),
+        tier: "agent".into(),
+        tier_version: 0,
+        key_id: None,
     }
 }
 

@@ -524,15 +524,36 @@ impl AppState {
     }
 
     /// Append an agent lifecycle event through the shared developer-event surface. This is
-    /// telemetry-only and mirrors the existing `started`/`stopped` lifecycle rows.
+    /// telemetry-only and mirrors the existing `started`/`stopped` lifecycle rows, carrying
+    /// structured Seam 4 fields (`agentId`, `sessionId`, `node`, `harness`, `mode`, `phase`, `ts`).
     pub(crate) async fn append_agent_lifecycle(
         &self,
         name: &str,
         session: &SessionId,
         lifecycle: &str,
     ) -> Result<(), NexusError> {
+        let ts = now();
+        let row = Sessions::new(&self.store)
+            .find_by_session_id(session)
+            .await
+            .ok()
+            .flatten();
+        let mode = row
+            .as_ref()
+            .and_then(|r| r.transport.as_deref())
+            .map(|t| if t == "pty" { "headed" } else { "headless" });
+        let data = serde_json::json!({
+            "agentId": row.as_ref().and_then(|r| r.agent_id.as_deref()),
+            "sessionId": session.0,
+            "node": nexus_common::derive_node_id().ok(),
+            "harness": row.as_ref().and_then(|r| r.agent.as_deref()),
+            "mode": mode,
+            "phase": lifecycle,
+            "ts": ts,
+        })
+        .to_string();
         DeveloperEvents::new(&self.store)
-            .append_agent_lifecycle(name, session, lifecycle, None, now())
+            .append_agent_lifecycle_with_data(name, session, lifecycle, None, Some(&data), ts)
             .await?;
         self.store.events().session_lifecycle_changed().signal();
         Ok(())

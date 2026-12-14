@@ -106,6 +106,7 @@ const ROUTES: Route[] = [
           body: {
             status: "ok",
             store: deps.canonicalDb ? "gateway" : "legacy",
+            permissionsVersion: 1,
             ...(projection ? { projection } : {}),
             ...(hooks ? { hooks } : {}),
             ...(storageDiagnostics ? storageDiagnostics : {}),
@@ -394,6 +395,12 @@ async function getCapabilities({ deps }: HandlerCtx) {
         notify: { version: 1, idempotency: true },
         hooks: { version: 1, events: [...HOOK_EVENTS] },
         transports: { version: 1, providers: [...(deps.transportStates?.() ?? [])] },
+        permissions: {
+          version: 1,
+          module: "t1234",
+          authorize: true,
+          minNexusVersion: "8.3.4",
+        },
       },
     },
     routes: restCapabilityRoutes(),

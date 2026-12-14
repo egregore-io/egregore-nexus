@@ -2511,6 +2511,12 @@ describe("public API — EXTENDED surface dispatches to command ingress", () => 
             events: [...HOOK_EVENTS],
           },
           transports: { version: 1, providers: [] },
+          permissions: {
+            version: 1,
+            module: "t1234",
+            authorize: true,
+            minNexusVersion: "8.3.4",
+          },
         },
       },
       routes: expect.arrayContaining([

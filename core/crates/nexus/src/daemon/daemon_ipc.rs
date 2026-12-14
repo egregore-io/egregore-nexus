@@ -26,6 +26,7 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 mod peer_visibility_group;
+mod session_bindings;
 
 use crate::daemon::AppState;
 use crate::local_operator::{
@@ -1143,6 +1144,9 @@ async fn handle_query(
     }
     if method == "local.peerVisibility.resolveGroup" {
         return peer_visibility_group::handle_query(state, request_id, caller, params).await;
+    }
+    if session_bindings::is_session_binding_method(&method) {
+        return session_bindings::handle_query(state, request_id, caller, &method, params).await;
     }
     if method == "local.daemon.shutdown" {
         if !caller.as_ref().is_some_and(is_local_operator) {
@@ -2917,6 +2921,26 @@ async fn handle_local_caller_resolve_query(
                 Ok(parsed) => parsed,
                 Err(error) => return store_failure(request_id, error.to_contract_error()),
             };
+            let binding = match resolved.agent_id.as_ref() {
+                Some(aid) => nexus_store::repos::SessionBindings::new(&state.store)
+                    .get(&aid.0)
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            };
+            let sender_kind = match kind {
+                Kind::Human => "user",
+                Kind::App => "system",
+                Kind::Agent => {
+                    if resolved.tier == Tier::System {
+                        "system"
+                    } else {
+                        "agent"
+                    }
+                }
+                Kind::Notification => "system",
+            };
             DaemonIpcResponse::success(
                 request_id,
                 json!({
@@ -2925,8 +2949,13 @@ async fn handle_local_caller_resolve_query(
                     "project": resolved.project,
                     "sessionId": resolved.session.0,
                     "kind": kind,
+                    "senderKind": sender_kind,
                     "locality": locality,
                     "tier": resolved.tier,
+                    "identityTier": binding.as_ref().map(|b| b.tier),
+                    "tierVersion": binding.as_ref().map(|b| b.tier_version).unwrap_or(0),
+                    "keyId": binding.as_ref().and_then(|b| b.key_id.clone()),
+                    "scopes": binding.as_ref().map(|b| b.scopes.clone()),
                 }),
             )
         }
@@ -2954,12 +2983,36 @@ async fn resolve_registered_client_key(
                 .ok_or_else(|| {
                     unauthorized("daemon IPC caller stored agent id is not registered")
                 })?;
+            let mut resolved_tier = Tier::from_stored(session.tier.as_str());
+            // T-1333 Seam 3: consult neutral session_bindings on every request for live
+            // archive/key revocation and operator-signed tier updates.
+            if let Some(binding) = nexus_store::repos::SessionBindings::new(store)
+                .get(&agent.agent_id)
+                .await
+                .map_err(|error| error.to_contract_error())?
+            {
+                if binding.status == nexus_store::repos::SessionBindingStatus::Archived {
+                    return Err(unauthorized(
+                        "daemon IPC caller agent identity is archived",
+                    ));
+                }
+                if let Some(ref presented_key) = principal_id {
+                    if binding.is_key_revoked(presented_key) {
+                        return Err(unauthorized(
+                            "daemon IPC caller credential key has been revoked",
+                        ));
+                    }
+                }
+                if binding.tier_version > 0 {
+                    resolved_tier = binding.t1234_tier();
+                }
+            }
             Caller {
                 agent_id: Some(AgentId(agent.agent_id)),
                 session: session.session_id.clone(),
                 name: agent.name.unwrap_or_else(|| session.display_name()),
                 project: agent.project,
-                tier: Tier::from_stored(session.tier.as_str()),
+                tier: resolved_tier,
                 locality: session
                     .entity_kind()
                     .map_err(|error| error.to_contract_error())?

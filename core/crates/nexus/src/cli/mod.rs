@@ -5,6 +5,7 @@
 
 pub mod ambient;
 pub mod commands;
+pub mod external_subcommand;
 #[doc(hidden)]
 pub mod gateway_read_client;
 pub mod qr;

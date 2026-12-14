@@ -72,6 +72,7 @@ pub struct RevokeTokenRequest {
     pub session_id: Option<String>,
     pub agent_id: Option<String>,
     pub incarnation_id: Option<String>,
+    pub key_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -170,6 +171,18 @@ impl TokenRegistry {
     /// Issue a fresh random hub token bound to `(agent_id, session_id, incarnation_id)`.
     /// Persists digest state BEFORE committing in memory so persistence failures fail honestly.
     pub fn issue(&self, req: IssueTokenRequest) -> Result<IssuedToken, HubError> {
+        self.issue_with_identity(req, None, None, None, None)
+    }
+
+    /// Issue a fresh random hub token with optional Seam 3 verified identity metadata.
+    pub fn issue_with_identity(
+        &self,
+        req: IssueTokenRequest,
+        sender_kind: Option<String>,
+        tier: Option<String>,
+        tier_version: Option<u64>,
+        key_id: Option<String>,
+    ) -> Result<IssuedToken, HubError> {
         let mut raw_bytes = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut raw_bytes);
         let token = format!("{HUB_TOKEN_PREFIX}{}", hex::encode(raw_bytes));
@@ -188,6 +201,10 @@ impl TokenRegistry {
             origin: CallerOrigin::Local,
             node: self.node_name.clone(),
             client_key,
+            sender_kind: sender_kind.unwrap_or_else(|| "agent".to_string()),
+            tier: tier.unwrap_or_else(|| "agent".to_string()),
+            tier_version: tier_version.unwrap_or(0),
+            key_id,
         };
 
         let _plock = self.persist_lock.lock().expect("token persist lock poisoned");
@@ -279,6 +296,87 @@ impl TokenRegistry {
             *self.tokens.write().expect("token registry lock poisoned") = next;
         }
         Ok(removed)
+    }
+
+    /// Revoke all tokens bound to `agent_id` (used when an agent identity is archived).
+    pub fn revoke_by_agent(&self, agent_id: &str) -> Result<Vec<VerifiedCaller>, HubError> {
+        let _plock = self.persist_lock.lock().expect("token persist lock poisoned");
+        let mut next = self
+            .tokens
+            .read()
+            .expect("token registry lock poisoned")
+            .clone();
+        let mut removed = Vec::new();
+        next.retain(|_, caller| {
+            if caller.agent_id == agent_id {
+                removed.push(caller.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !removed.is_empty() {
+            self.persist_snapshot_locked(&next)?;
+            *self.tokens.write().expect("token registry lock poisoned") = next;
+        }
+        Ok(removed)
+    }
+
+    /// Revoke all tokens bound to `(agent_id, key_id)` immediately on key rotation.
+    pub fn revoke_by_agent_key(
+        &self,
+        agent_id: &str,
+        key_id: &str,
+    ) -> Result<Vec<VerifiedCaller>, HubError> {
+        let _plock = self.persist_lock.lock().expect("token persist lock poisoned");
+        let mut next = self
+            .tokens
+            .read()
+            .expect("token registry lock poisoned")
+            .clone();
+        let mut removed = Vec::new();
+        next.retain(|_, caller| {
+            if caller.agent_id == agent_id && caller.key_id.as_deref() == Some(key_id) {
+                removed.push(caller.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if !removed.is_empty() {
+            self.persist_snapshot_locked(&next)?;
+            *self.tokens.write().expect("token registry lock poisoned") = next;
+        }
+        Ok(removed)
+    }
+
+    /// Update live `(tier, tier_version)` for all active tokens of `agent_id` so downgrades apply
+    /// on the very next request without waiting for a session restart.
+    pub fn update_agent_tier(
+        &self,
+        agent_id: &str,
+        tier: &str,
+        tier_version: u64,
+    ) -> Result<usize, HubError> {
+        let _plock = self.persist_lock.lock().expect("token persist lock poisoned");
+        let mut next = self
+            .tokens
+            .read()
+            .expect("token registry lock poisoned")
+            .clone();
+        let mut updated = 0usize;
+        for caller in next.values_mut() {
+            if caller.agent_id == agent_id && tier_version >= caller.tier_version {
+                caller.tier = tier.to_string();
+                caller.tier_version = tier_version;
+                updated += 1;
+            }
+        }
+        if updated > 0 {
+            self.persist_snapshot_locked(&next)?;
+            *self.tokens.write().expect("token registry lock poisoned") = next;
+        }
+        Ok(updated)
     }
 
     pub fn active_count(&self) -> usize {

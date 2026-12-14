@@ -46,6 +46,14 @@ pub enum CallerOrigin {
     Remote,
 }
 
+fn default_sender_kind() -> String {
+    "agent".to_string()
+}
+
+fn default_caller_tier() -> String {
+    "agent".to_string()
+}
+
 /// Verified caller identity derived strictly from an authenticated hub token (never from tool args).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,6 +68,18 @@ pub struct VerifiedCaller {
     pub node: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_key: Option<String>,
+    /// Seam 3 caller kind (`"agent" | "system" | "user"`).
+    #[serde(default = "default_sender_kind")]
+    pub sender_kind: String,
+    /// Seam 3 identity tier (`"privileged" | "agent" | "restricted" | "system"`).
+    #[serde(default = "default_caller_tier")]
+    pub tier: String,
+    /// Seam 3 monotonic operator-signed tier version.
+    #[serde(default)]
+    pub tier_version: u64,
+    /// Seam 3 active identity key id bound to this caller token, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
 }
 
 impl VerifiedCaller {
@@ -83,6 +103,10 @@ impl fmt::Debug for VerifiedCaller {
             .field("role", &self.role)
             .field("origin", &self.origin)
             .field("node", &self.node)
+            .field("sender_kind", &self.sender_kind)
+            .field("tier", &self.tier)
+            .field("tier_version", &self.tier_version)
+            .field("key_id", &self.key_id)
             .field("client_key", &self.client_key.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }

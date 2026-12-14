@@ -378,8 +378,28 @@ impl<'a> StreamEvents<'a> {
             return Ok(());
         };
         if let Some(name) = row.name.as_deref() {
+            let mode = match row.transport.as_deref() {
+                Some("pty") => "headed",
+                _ => "headless",
+            };
+            let data = serde_json::json!({
+                "agentId": row.agent_id.as_deref(),
+                "sessionId": session_id.0,
+                "harness": row.agent.as_deref(),
+                "mode": mode,
+                "phase": "turn_end",
+                "ts": created_at,
+            })
+            .to_string();
             DeveloperEvents::new(self.store)
-                .append_agent_lifecycle(name, session_id, "turn_end", None, created_at)
+                .append_agent_lifecycle_with_data(
+                    name,
+                    session_id,
+                    "turn_end",
+                    None,
+                    Some(&data),
+                    created_at,
+                )
                 .await?;
         }
         Ok(())
