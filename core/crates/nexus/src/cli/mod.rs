@@ -8,6 +8,7 @@ pub mod commands;
 pub mod external_subcommand;
 #[doc(hidden)]
 pub mod gateway_read_client;
+pub mod plugin_registry;
 pub mod qr;
 pub mod read_client;
 pub mod render;
@@ -125,8 +126,8 @@ pub enum Command {
     // agents roster (§3-ext)
     #[command(subcommand)]
     Agents(commands::agents::AgentsCmd),
-    /// Inspect separately installed, operator-registered Nexus plugins.
-    #[command(subcommand)]
+    /// Manage and inspect separately installed Nexus plugins.
+    #[command(name = "plugins", alias = "plugin", subcommand)]
     Plugin(commands::plugin::PluginCmd),
     /// Manage the separately installed Nexus REST/WebSocket gateway.
     #[command(subcommand)]

@@ -140,6 +140,7 @@ export interface AccountQuotaSlot {
 	status: TelemetryAvailability;
 	capability: ModelEvidenceCapability;
 	observation?: AccountQuotaObservation;
+	accountRef?: string;
 }
 
 /**
@@ -420,6 +421,7 @@ export interface TokenUsageSlot {
 	status: TelemetryAvailability;
 	capability: ModelEvidenceCapability;
 	observation?: TokenUsageObservation;
+	accountRef?: string;
 }
 
 export enum TelemetryProvenance {
@@ -1849,6 +1851,33 @@ export interface LeaveThreadRequest {
 	name: string;
 }
 
+/** Closed v1 plugin capabilities. */
+export enum ProxyCapability {
+	ModelProxy = "model.proxy",
+	Health = "health",
+	EgressProxy = "egress.proxy",
+	UsageObserve = "usage.observe",
+	ToolAdmit = "tool.admit",
+}
+
+/**
+ * Immutable, secret-free binding captured by Core at launch/reuse/revive/restart (T-976).
+ * Holds only opaque references (`account_ref` owned by the separate `nexus-accounts` extension);
+ * never stores credentials, tokens, or policy rules.
+ */
+export interface ManagerBindingRef {
+	schemaVersion: number;
+	agentId: string;
+	sessionId: string;
+	runtimeId: string;
+	launchIncarnation: number;
+	declarationId: string;
+	declarationRevision: number;
+	declarationDigest: string;
+	accountRef?: string;
+	requiredCapabilities: ProxyCapability[];
+}
+
 /** Effect of an explicit Nexus-owned per-agent MCP access rule (`allow` or `deny`). */
 export enum McpGrantEffect {
 	Allow = "allow",
@@ -2455,6 +2484,8 @@ export interface ProxyDiscoveryError {
 export enum ProxyProtocol {
 	AnthropicMessages = "anthropic.messages",
 	OpenaiResponses = "openai.responses",
+	GoogleCloudcode = "google.cloudcode",
+	OpenaiChat = "openai.chat",
 }
 
 /** Authenticated health snapshot, not a grant to start a model request or a native turn. */
@@ -2519,23 +2550,6 @@ export interface ReadRequest {
 	id: MessageId;
 }
 
-/** Closed v1 plugin capabilities. */
-export enum ProxyCapability {
-	ModelProxy = "model.proxy",
-	Health = "health",
-}
-
-/** Closed operator request; unknown fields/versions refuse before effects. */
-export interface RegisterPlugin {
-	schemaVersion: number;
-	kind: string;
-	manifestPath: string;
-	packageRoot: string;
-	manifestSha256: string;
-	grant: ProxyCapability[];
-	expectedRegistryRevision: number;
-}
-
 /**
  * Attempt one same-conversation native recovery against exact, unchanged running intent.
  * Never clears operator stop or resets a restart budget. Returns [`SpawnResponse`].
@@ -2573,6 +2587,17 @@ export interface RecoverySnapshot {
 /** Exact canonical runtime whose neutral lifecycle intent is requested. */
 export interface RecoverySnapshotRequest {
 	sessionId: SessionId;
+}
+
+/** Closed operator request; unknown fields/versions refuse before effects. */
+export interface RegisterPlugin {
+	schemaVersion: number;
+	kind: string;
+	manifestPath: string;
+	packageRoot: string;
+	manifestSha256: string;
+	grant: ProxyCapability[];
+	expectedRegistryRevision: number;
 }
 
 /**
@@ -3229,6 +3254,22 @@ export interface TopicSummary {
 /** `GET /topics` / `nexus msg topics` response. */
 export interface TopicListResponse {
 	topics: TopicSummary[];
+}
+
+/** Phase of an authoritative native turn boundary reported by Core over Control v1 (T-976). */
+export enum TurnBoundaryPhase {
+	Start = "start",
+	End = "end",
+}
+
+/** Authoritative native turn-boundary notification sent from Core to the proxy extension. */
+export interface TurnBoundaryEvent {
+	schemaVersion: number;
+	bindingId: string;
+	runtimeId: string;
+	incarnation: number;
+	turnId: string;
+	phase: TurnBoundaryPhase;
 }
 
 /** `nexus msg unsubscribe <topic>`. */

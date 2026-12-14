@@ -550,7 +550,36 @@ impl Store {
                  );
                  CREATE INDEX IF NOT EXISTS idx_session_bindings_active_session
                    ON session_bindings(active_session_id)
-                   WHERE active_session_id IS NOT NULL;",
+                   WHERE active_session_id IS NOT NULL;
+                 CREATE TABLE IF NOT EXISTS account_attachment_versions (
+                   agent_id       TEXT PRIMARY KEY,
+                   version        INTEGER NOT NULL DEFAULT 0,
+                   updated_at_iso TEXT,
+                   signed_by      TEXT,
+                   signature      TEXT,
+                   updated_at     INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS account_bindings (
+                   agent_id            TEXT NOT NULL,
+                   harness             TEXT NOT NULL,
+                   account_id          TEXT NOT NULL,
+                   provider_id         TEXT NOT NULL DEFAULT 'accounts',
+                   profile_mode        TEXT NOT NULL DEFAULT 'host_default',
+                   env_overrides_json  TEXT NOT NULL DEFAULT '{}',
+                   env_unset_json      TEXT NOT NULL DEFAULT '[]',
+                   expected_handle     TEXT,
+                   status              TEXT NOT NULL DEFAULT 'active',
+                   attachments_version INTEGER NOT NULL DEFAULT 0,
+                   updated_at_iso      TEXT,
+                   signed_by           TEXT,
+                   signature           TEXT,
+                   updated_at          INTEGER NOT NULL,
+                   PRIMARY KEY (agent_id, harness)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_account_bindings_account_id
+                   ON account_bindings(account_id);
+                 CREATE INDEX IF NOT EXISTS idx_account_bindings_provider_id
+                   ON account_bindings(provider_id);",
             )
             .await?;
             if needs_device_auth_col {

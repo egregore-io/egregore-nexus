@@ -329,6 +329,7 @@ pub struct PtySupervisor {
     opencode_plugins: Arc<Mutex<HashMap<SessionId, Arc<OpenCodePluginBridge>>>>,
     native_gateways: Arc<Mutex<HashMap<SessionId, Arc<HermesGatewayBridge>>>>,
     runtime_store: Option<Arc<Store>>,
+    nexus_home: Option<PathBuf>,
     /// Optional daemon-to-gateway publisher used for Codex app-server tool-call observations.
     gateway_stream: Option<GatewayStreamPublisher>,
     /// Shared per-runtime subagent and worker registry.
@@ -6826,6 +6827,7 @@ impl Default for PtySupervisor {
             opencode_plugins: Arc::new(Mutex::new(HashMap::new())),
             native_gateways: Arc::new(Mutex::new(HashMap::new())),
             runtime_store: None,
+            nexus_home: None,
             gateway_stream: None,
             subagents,
             hook_decisions: Arc::new(std::sync::OnceLock::new()),
@@ -7355,6 +7357,11 @@ impl PtySupervisor {
         self
     }
 
+    pub fn with_nexus_home(mut self, nexus_home: PathBuf) -> Self {
+        self.nexus_home = Some(nexus_home);
+        self
+    }
+
     /// Return the supervisor's shared [`AgentMemorySettings`] handle.
     pub fn agent_memory(&self) -> Arc<std::sync::RwLock<nexus_common::AgentMemorySettings>> {
         self.agent_memory.clone()
@@ -7571,6 +7578,35 @@ impl PtySupervisor {
         register_completions: bool,
         mcp_hub: Option<McpHubLaunchConfig>,
     ) -> Result<PreparedHeadedLaunch, PtyError> {
+        self.prepare_headed_launch_with_account(
+            t,
+            kind,
+            nexus_exe,
+            harness_args,
+            events,
+            bell,
+            model_reporting,
+            register_completions,
+            mcp_hub,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_headed_launch_with_account(
+        &self,
+        t: SpawnTarget<'_>,
+        kind: &HarnessId,
+        nexus_exe: &str,
+        harness_args: &[String],
+        events: Option<Arc<dyn EventSink>>,
+        bell: Option<Bell>,
+        model_reporting: Option<nexus_agent::adapter::NativeModelReporting>,
+        register_completions: bool,
+        mcp_hub: Option<McpHubLaunchConfig>,
+        explicit_account: Option<&crate::daemon::account_launch::ResolvedLaunchAccount>,
+    ) -> Result<PreparedHeadedLaunch, PtyError> {
         let harness = require_headed_harness(kind)?;
         let launch_label = t.name.unwrap_or(t.agent_id);
         let (program, agent, runtime) = (
@@ -7578,6 +7614,24 @@ impl PtySupervisor {
             harness.agent_token(),
             harness.headed_runtime_kind(),
         );
+        let resolved_account = match explicit_account {
+            Some(acc) => acc.clone(),
+            None => {
+                if let Some(store) = self.runtime_store.as_ref() {
+                    let home = self
+                        .nexus_home
+                        .clone()
+                        .unwrap_or_else(nexus_common::resolve_nexus_home);
+                    crate::daemon::account_launch::resolve_launch_account_binding(
+                        store, &home, t.agent_id, agent,
+                    )
+                    .await
+                    .map_err(|e| PtyError::Spawn(e.to_string()))?
+                } else {
+                    crate::daemon::account_launch::ResolvedLaunchAccount::default()
+                }
+            }
+        };
         let command = harness
             .headed_pty_command(
                 &ContractHarnessIdentity {
@@ -7593,10 +7647,17 @@ impl PtySupervisor {
         let (prog, mut args) = (command.program, command.args);
         let prog = resolve_headed_harness_program(agent, program, &prog, Path::new(t.cwd))?;
         // Check before capture_antigravity_binding can invalidate an existing turn owner.
-        if runtime == HeadedRuntimeKind::AntigravityNative {
-            nexus_harness_antigravity::check_account(&prog, Some(Path::new(t.cwd)), &[], &[])
-                .await
-                .map_err(PtyError::Spawn)?;
+        if resolved_account.expected_handle.is_some() {
+            crate::daemon::account_launch::verify_harness_account_prelaunch(
+                agent,
+                &prog,
+                Some(Path::new(t.cwd)),
+                &resolved_account.env_overrides,
+                &resolved_account.env_unset,
+                resolved_account.expected_handle.as_deref(),
+            )
+            .await
+            .map_err(PtyError::Spawn)?;
         }
         let (claude_completion, antigravity_completion) = if register_completions {
             (
@@ -7882,12 +7943,19 @@ impl PtySupervisor {
         } else {
             None
         };
+        let memory_limits = resolved_memory.scope_limits();
+        let mut memory_env_remove = resolved_memory.unset_env;
+        crate::daemon::account_launch::apply_resolved_account_env(
+            &mut env,
+            &mut memory_env_remove,
+            &resolved_account,
+        );
         Ok(PreparedHeadedLaunch {
             prog,
             args,
             env,
-            memory_limits: resolved_memory.scope_limits(),
-            memory_env_remove: resolved_memory.unset_env,
+            memory_limits,
+            memory_env_remove,
             runtime,
             hermes_bridge,
             claude_completion,
@@ -11178,6 +11246,51 @@ impl PtySupervisor {
             viewer_memory,
             launch_config,
         ))
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_headed_launch_with_account_for_test(
+        &self,
+        session: &SessionId,
+        kind: &HarnessId,
+        agent_id: &str,
+        name: Option<&str>,
+        project: &str,
+        client_key: &str,
+        nexus_exe: &str,
+        cwd: &str,
+        account: &crate::daemon::account_launch::ResolvedLaunchAccount,
+    ) -> Result<(Vec<(String, String)>, Vec<String>), PtyError> {
+        let prepared = self
+            .prepare_headed_launch_with_account(
+                SpawnTarget {
+                    session,
+                    agent_id,
+                    name,
+                    project,
+                    client_key,
+                    cwd,
+                    size: PtySize {
+                        rows: 24,
+                        cols: 80,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    },
+                },
+                kind,
+                nexus_exe,
+                &[],
+                None,
+                None,
+                None,
+                false,
+                None,
+                Some(account),
+            )
+            .await?;
+        Ok((prepared.env, prepared.memory_env_remove))
     }
 
     #[cfg(feature = "test-support")]

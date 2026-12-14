@@ -305,7 +305,17 @@ pub fn try_run_external_subcommand(args: &[String]) -> Option<ExitCode> {
     let path_env = std::env::var_os("PATH");
 
     match resolve_external_subcommand(subcommand, sibling_dir, &nexus_home, path_env.as_deref()) {
-        Ok(None) => None,
+        Ok(None) => {
+            if let Some(plugin_id) =
+                crate::cli::plugin_registry::disabled_plugin_for_subcommand(&nexus_home, subcommand)
+            {
+                eprintln!(
+                    "plugin '{plugin_id}' is disabled; run 'nexus plugins enable {plugin_id}'"
+                );
+                return Some(ExitCode::from(1));
+            }
+            None
+        }
         Err(err) => {
             eprintln!("error: {err}");
             Some(ExitCode::from(1))

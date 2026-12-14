@@ -597,6 +597,7 @@ impl AppState {
             agent.attach_acp_host(Arc::new(acp_host::DaemonAcpHost {
                 store: self.store.clone(),
                 broker: broker.clone(),
+                nexus_home: std::path::PathBuf::from(self.nexus_home()),
             }));
         }
         if let Some(pty) = &self.pty {
@@ -1256,7 +1257,14 @@ impl AppState {
                 store.clone(),
                 gateway_stream_publisher.clone(),
             )
-            .with_agent_memory(agent_memory),
+            .with_agent_memory(agent_memory)
+            .with_nexus_home(
+                std::path::Path::new(&config.db_path)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(nexus_common::resolve_nexus_home),
+            ),
         );
         let subagents = supervisor.subagents();
 
@@ -1489,6 +1497,12 @@ impl AppState {
                     .and_then(|agent| agent.agent_memory())
             })
             .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(config.agent_memory.clone())));
+        if let Some(parent) = std::path::Path::new(&config.db_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            state.nexus_home = parent.to_string_lossy().into_owned();
+        }
         state.agent_concrete = agent_concrete;
         state.pty = pty;
         // Native health is reported with the actual transport handles mounted. The detector

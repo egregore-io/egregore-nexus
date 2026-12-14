@@ -929,6 +929,34 @@ impl Agent {
         } else {
             None
         };
+        let memory_limits = resolved_memory.scope_limits();
+        let (hook_context, account_ref, expected_account, env, env_remove) = {
+            let mut env = env;
+            let mut env_remove = resolved_memory.unset_env;
+            match host {
+                Some(host) => {
+                    for key in &host.account.env_unset {
+                        env.retain(|(k, _)| k != key);
+                        if !env_remove.iter().any(|k| k == key) {
+                            env_remove.push(key.clone());
+                        }
+                    }
+                    for (key, value) in &host.account.env_overrides {
+                        env.retain(|(k, _)| k != key);
+                        env_remove.retain(|k| k != key);
+                        env.push((key.clone(), value.clone()));
+                    }
+                    (
+                        Some(host.hooks),
+                        host.account.account_ref,
+                        host.account.expected_account,
+                        env,
+                        env_remove,
+                    )
+                }
+                None => (None, None, None, env, env_remove),
+            }
+        };
         let ctx = LaunchCtx {
             cwd,
             resume_configured_model: resume_model,
@@ -938,13 +966,15 @@ impl Agent {
             env,
             bus_name: Some(name.to_string()),
             bus_project: Some(project.to_string()),
-            hook_context: host.map(|host| host.hooks),
-            memory_limits: resolved_memory.scope_limits(),
-            env_remove: resolved_memory.unset_env,
+            hook_context,
+            memory_limits,
+            env_remove,
             mcp_hub,
             extra_workspace_dirs,
             initial_session_mode,
             launch_config,
+            account_ref,
+            expected_account,
             ..Default::default()
         };
         let adapter = match &pending.0 {

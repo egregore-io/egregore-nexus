@@ -685,6 +685,7 @@ struct CellState {
     committed: bool,
     activated: bool,
     native_root: Option<String>,
+    account_ref: Option<String>,
     sequence: i64,
     report: RuntimeModelReport,
 }
@@ -870,6 +871,7 @@ impl ModelObservationSink for ModelObserverHandle {
                     status,
                     capability: profile.usage().capability(),
                     observation,
+                    account_ref: state.account_ref.clone(),
                 };
             }
             NativeTelemetryUpdate::Context {
@@ -905,6 +907,7 @@ impl ModelObservationSink for ModelObserverHandle {
                     status,
                     capability: profile.quota().capability(),
                     observation,
+                    account_ref: state.account_ref.clone(),
                 };
             }
         }
@@ -951,12 +954,16 @@ fn captured_telemetry_value<T>(
     }
 }
 
-fn initial_telemetry(profile: &AdapterTelemetryReportingProfile) -> RuntimeTelemetryReport {
+fn initial_telemetry(
+    profile: &AdapterTelemetryReportingProfile,
+    account_ref: Option<String>,
+) -> RuntimeTelemetryReport {
     RuntimeTelemetryReport {
         usage: TokenUsageSlot {
             status: TelemetryAvailability::Unknown,
             capability: profile.usage().capability(),
             observation: None,
+            account_ref: account_ref.clone(),
         },
         context: ContextSlot {
             status: TelemetryAvailability::Unknown,
@@ -967,6 +974,7 @@ fn initial_telemetry(profile: &AdapterTelemetryReportingProfile) -> RuntimeTelem
             status: TelemetryAvailability::Unknown,
             capability: profile.quota().capability(),
             observation: None,
+            account_ref,
         },
     }
 }
@@ -1344,7 +1352,7 @@ impl ModelReporting {
             response_reported: unknown(capabilities.response_reported),
             telemetry: telemetry
                 .as_ref()
-                .map(|profile| Box::new(initial_telemetry(profile))),
+                .map(|profile| Box::new(initial_telemetry(profile, None))),
         };
         let state = CellState {
             closed: false,
@@ -1352,6 +1360,7 @@ impl ModelReporting {
             committed: false,
             activated: false,
             native_root: None,
+            account_ref: None,
             sequence: 0,
             report: initial.clone(),
         };
@@ -2671,6 +2680,25 @@ impl Inner {
             }
             if updates.changed().await.is_err() {
                 return Ok(false);
+            }
+        }
+        if let Ok(Some(runtime_row)) = AgentRuntimes::new(&self.store)
+            .find_by_runtime_id(&cell.key.runtime_id.0)
+            .await
+        {
+            if let Some(acc_ref) = crate::daemon::account_launch::lookup_account_ref(
+                &self.store,
+                &cell.key.agent_id.0,
+                &runtime_row.harness,
+            )
+            .await
+            {
+                let mut state = cell.state.lock().unwrap();
+                state.account_ref = Some(acc_ref.clone());
+                if let Some(ref mut telemetry) = state.report.telemetry {
+                    telemetry.usage.account_ref = Some(acc_ref.clone());
+                    telemetry.quota.account_ref = Some(acc_ref);
+                }
             }
         }
         let admitted = {

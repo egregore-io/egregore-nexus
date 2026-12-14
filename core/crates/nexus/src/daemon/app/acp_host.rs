@@ -1,21 +1,24 @@
 //! Enrol registered headless ACP runtimes in the daemon-owned hook record and permission decision
 //! ports (`T-341` / `T-65` / `T-663` / `T-771` seam).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nexus_agent::acp_host::{AcpHostFactory, CapturedAcpHost};
+use nexus_agent::acp_host::{AcpHostFactory, CapturedAcpAccount, CapturedAcpHost};
 use nexus_agent::adapter::engine::AcpHookContext;
 use nexus_common::NexusError;
 use nexus_contracts::{AgentId, ContractError, SessionId};
 use nexus_store::repos::{AgentRuntimes, Agents, Sessions};
 use nexus_store::Store;
 
+use crate::daemon::account_launch::resolve_launch_account_binding;
 use crate::daemon::hook_decisions::{HeadlessAcpDecisionPort, HookDecisionBroker};
 
 pub(super) struct DaemonAcpHost {
     pub store: Arc<Store>,
     pub broker: Arc<HookDecisionBroker>,
+    pub nexus_home: PathBuf,
 }
 
 #[async_trait]
@@ -60,6 +63,14 @@ impl AcpHostFactory for DaemonAcpHost {
                     .to_contract_error(),
             );
         }
+        let resolved_account = resolve_launch_account_binding(
+            &self.store,
+            &self.nexus_home,
+            aid,
+            row.agent.as_deref().unwrap_or(""),
+        )
+        .await
+        .map_err(|e| e.to_contract_error())?;
         Ok(CapturedAcpHost {
             hooks: AcpHookContext {
                 agent_id: AgentId(aid.to_string()),
@@ -69,6 +80,12 @@ impl AcpHostFactory for DaemonAcpHost {
                     self.broker.clone(),
                     aid,
                 ))),
+            },
+            account: CapturedAcpAccount {
+                account_ref: resolved_account.account_ref,
+                expected_account: resolved_account.expected_handle,
+                env_overrides: resolved_account.env_overrides,
+                env_unset: resolved_account.env_unset,
             },
         })
     }

@@ -15,7 +15,9 @@
 import type { ApiRequest, ApiResponse, ApiDeps, Handler, HandlerCtx } from "./http";
 import { extractPreconditionDetails, fail, GatewayError, ok, ValidationError } from "./http";
 import * as h from "./handlers";
+import * as accountsH from "./accountsHandlers";
 import * as im from "./imHandlers";
+import { createPluginAccountsProvider } from "@server/accounts/provider";
 import { ACP_CONFIG_METHODS, ACP_READ_METHODS } from "../acp/session";
 import { COMMAND_KINDS } from "@server/command/ingress";
 import { HOOK_EVENTS } from "@server/hooks/events";
@@ -85,6 +87,15 @@ const ROUTES: Route[] = [
     method: "POST", pattern: "/bus/" + operation,
     projection: { command: "bus." + operation }, handler: h.consumerOperation(operation),
   })),
+  // T-1310 §9.3: neutral provider-agnostic accounts & identity attachment surface
+  { method: "GET", pattern: "/accounts", projection: { read: "accounts.list" }, handler: accountsH.listAccounts },
+  { method: "GET", pattern: "/accounts/:id", projection: { read: "accounts.get" }, handler: accountsH.getAccount },
+  { method: "PATCH", pattern: "/accounts/:id/label", projection: { command: "accounts.rename" }, handler: accountsH.renameAccountLabel },
+  { method: "POST", pattern: "/accounts/:id/pause", projection: { command: "accounts.pause" }, handler: accountsH.pauseAccount },
+  { method: "POST", pattern: "/accounts/:id/resume", projection: { command: "accounts.resume" }, handler: accountsH.resumeAccount },
+  { method: "POST", pattern: "/accounts/:id/refresh-usage", projection: { command: "accounts.refreshUsage" }, handler: accountsH.refreshAccountUsage },
+  { method: "POST", pattern: "/identities/:agentId/accounts/attach", projection: { command: "identities.accounts.attach" }, handler: accountsH.attachIdentityAccount },
+  { method: "DELETE", pattern: "/identities/:agentId/accounts/:harness", projection: { command: "identities.accounts.detach" }, handler: accountsH.detachIdentityAccount },
   { method: "GET", pattern: "/health/live", auth: false, projection: { read: "health.live" },
     handler: async () => ok({ status: "ok" }) },
   // health (unauthenticated probe)
@@ -401,6 +412,7 @@ async function getCapabilities({ deps }: HandlerCtx) {
           authorize: true,
           minNexusVersion: "8.3.4",
         },
+        accountsProvider: (deps.accountsProvider ?? createPluginAccountsProvider()).capability(),
       },
     },
     routes: restCapabilityRoutes(),

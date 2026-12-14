@@ -5,6 +5,7 @@
 //! `agents`, `agent_credentials`, and `agent_runtimes` are the generic identity/runtime repos.
 //! Harness-specific runtime state belongs in the harness crates, not in this store layer.
 
+pub mod account_bindings;
 pub mod agent_access_grants;
 pub mod agent_credentials;
 pub mod agent_groups;
@@ -41,6 +42,13 @@ pub mod threads;
 pub mod topics;
 pub mod transcript_archive;
 
+pub use account_bindings::{
+    canonical_account_attachments_message, canonical_harness_name, validate_account_env_rules,
+    validate_account_ref, validate_provider_id, verify_signed_account_attachments,
+    AccountBindingRow, AccountBindingStatus, AccountBindings, AccountProfileMode,
+    ResolvedHarnessAccountInput, SignedAccountAttachmentsPayload, ALLOWED_ISOLATED_ENV_KEYS,
+    SIGNED_ACCOUNTS_DOMAIN, SUPPORTED_HARNESSES,
+};
 pub use agent_access_grants::{AgentAccessGrants, NewAgentAccessGrant, ROLE_CO_OWNER, ROLE_VIEWER};
 pub use agent_credentials::{AgentCredentials, NewAgentCredential};
 pub use agent_groups::AgentGroups;

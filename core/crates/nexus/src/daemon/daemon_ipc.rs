@@ -25,6 +25,7 @@ use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+mod account_bindings;
 mod peer_visibility_group;
 mod session_bindings;
 
@@ -1147,6 +1148,9 @@ async fn handle_query(
     }
     if session_bindings::is_session_binding_method(&method) {
         return session_bindings::handle_query(state, request_id, caller, &method, params).await;
+    }
+    if account_bindings::is_account_binding_method(&method) {
+        return account_bindings::handle_query(state, request_id, caller, &method, params).await;
     }
     if method == "local.daemon.shutdown" {
         if !caller.as_ref().is_some_and(is_local_operator) {

@@ -316,6 +316,9 @@ pub async fn prepare_agy_proxy_route(
     let route_token = new_route_token_hex();
     let native_digest = sha256_hex(session_id.as_bytes());
     let now_ms = system_clock_ms();
+    let account_ref =
+        crate::daemon::account_launch::lookup_account_ref(&state.store, agent_id, "antigravity")
+            .await;
 
     client
         .launch(
@@ -329,6 +332,7 @@ pub async fn prepare_agy_proxy_route(
                     "incarnation": 1,
                     "launchGeneration": 1,
                     "harness": "agy",
+                    "accountRef": account_ref,
                 },
                 "routeToken": route_token,
                 "protocol": "google.cloudcode",

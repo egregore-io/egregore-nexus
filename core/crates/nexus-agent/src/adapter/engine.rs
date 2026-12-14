@@ -1094,6 +1094,12 @@ pub struct LaunchCtx {
     /// Optional resolved per-agent launch configuration (`T-1103`) supplied by the Lens Nexus
     /// plugin or CLI (settings, custom non-Hub MCP servers, Hub grants, and launch-local skills).
     pub launch_config: Option<nexus_contracts::LaunchConfig>,
+    /// Optional opaque account reference (`acc_<ulid>`) resolved from the daemon's neutral
+    /// `account_bindings` projection at launch/revive/restart (T-1310).
+    pub account_ref: Option<String>,
+    /// Optional per-agent expected account handle/email verified via bounded vendor CLI probe
+    /// prior to opening or resuming a harness session (T-1310, replaces global env policy).
+    pub expected_account: Option<String>,
 }
 
 /// Per-turn streaming state, shared between the SDK notification handler and [`AcpEngine::inject`].

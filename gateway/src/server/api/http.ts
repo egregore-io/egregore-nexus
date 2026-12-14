@@ -19,6 +19,7 @@ import type { ResolvedDaemonReplyTarget } from "@server/daemon/ipc";
 import type { McpHubClient } from "@server/mcp/hubClient";
 import type { McpAclStore, McpRoleResolver } from "@server/mcp/acl";
 import type { GatewayNowStore } from "@server/now/nowStore.mjs";
+import type { AccountsProviderPort } from "@server/accounts/provider";
 
 /** Credential facet that produced the gateway caller Principal. */
 export type CredentialFacet =
@@ -287,6 +288,8 @@ export interface ApiDeps {
       lastPruneError: string | null;
     };
   } | undefined;
+  /** Optional neutral accounts provider port (T-1310 §9.3; defaults to plugin registry). */
+  accountsProvider?: AccountsProviderPort;
   /** Live process-local transport host registry; absent means no configured host. */
   transportStates?: () => readonly TransportCapabilityProvider[];
   /** Live process-local peer link manager for two-node Gateway links. */

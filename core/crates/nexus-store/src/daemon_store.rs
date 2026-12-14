@@ -13,6 +13,8 @@ use crate::migrate::{IDENTITY_MODEL_REPORT_SCHEMA_NAME, TRANSPORT_SCHEMA_NAME};
 use crate::Store;
 
 pub const PERSISTENT_CONTINUITY_TABLES: &[&str] = &[
+    "account_attachment_versions",
+    "account_bindings",
     "agent_acl_grants",
     "agent_credentials",
     "agent_runtimes",

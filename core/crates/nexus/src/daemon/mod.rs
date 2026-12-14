@@ -8,6 +8,7 @@ pub mod acp_channel_socket;
 mod adopted_idle;
 pub mod agent_session_materializer;
 pub mod antigravity_native_forwarder;
+pub mod account_launch;
 pub mod app;
 pub mod approval_mode;
 pub mod auto_reply;
