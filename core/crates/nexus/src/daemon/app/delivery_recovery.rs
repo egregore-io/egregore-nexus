@@ -217,15 +217,37 @@ impl AppState {
         let mut restored = 0;
 
         for obligation in obligations {
+            // T-1333 Seam 2: consult neutral session_bindings first.
+            let binding = nexus_store::repos::SessionBindings::new(&self.store)
+                .get(&obligation.recipient_agent_id)
+                .await?;
+            if let Some(ref b) = binding {
+                if b.status == nexus_store::repos::SessionBindingStatus::Archived {
+                    let _ = DeliveryObligations::new(&self.store)
+                        .dead_letter_for_archived_agent(&obligation.recipient_agent_id, now())
+                        .await?;
+                    continue;
+                }
+            }
             // A durable recipient edge does not require a live runtime. External agents have
             // no runtime capsule to reconstruct, but their accepted obligations must still age
             // into the normal timeout state machine without fabricating registration/presence.
-            let stable_agent = nexus_store::repos::Agents::new(&self.store)
-                .find_by_id(&obligation.recipient_agent_id)
-                .await?
-                .is_some();
+            let stable_agent = binding.is_some()
+                || nexus_store::repos::Agents::new(&self.store)
+                    .find_by_id(&obligation.recipient_agent_id)
+                    .await?
+                    .is_some();
             let mut verified_runtime = None;
-            if let Some(runtime_id) = obligation.recipient_runtime_id.as_deref() {
+            if let Some(ref b) = binding {
+                if b.status == nexus_store::repos::SessionBindingStatus::Active {
+                    if let Some(ref active_sid) = b.active_session_id {
+                        let runtime = SessionId(active_sid.clone());
+                        if sessions.find_by_session_id(&runtime).await?.is_some() {
+                            verified_runtime = Some(runtime);
+                        }
+                    }
+                }
+            } else if let Some(runtime_id) = obligation.recipient_runtime_id.as_deref() {
                 let runtime = SessionId(runtime_id.to_string());
                 if let Some(row) = sessions.find_by_session_id(&runtime).await? {
                     if (stable_agent
@@ -329,6 +351,50 @@ impl AppState {
             restored += 1;
         }
         Ok(restored)
+    }
+
+    /// Immediately wake and rebind pending deliveries for `agent_id` onto a newly attached session
+    /// (called by `session_binding.set`).
+    pub(crate) async fn wake_pending_obligations_for_agent(
+        &self,
+        agent_id: &str,
+        session_id: &SessionId,
+    ) -> Result<usize, NexusError> {
+        let mut woken = 0usize;
+        if self.store.has_split_authority() {
+            let obligations = DeliveryObligations::new(&self.store)
+                .pending_for_agent(agent_id)
+                .await?;
+            for obligation in obligations {
+                if obligation.state != "pending" {
+                    continue;
+                }
+                let Ok(payload) = decode_delivery_obligation(&obligation.payload_json) else {
+                    continue;
+                };
+                if payload.message.id.0 != obligation.message_id {
+                    continue;
+                }
+                self.restore_agent_input(
+                    payload,
+                    agent_id,
+                    true,
+                    Some(session_id.clone()),
+                    obligation.created_at,
+                    false,
+                )
+                .await?;
+                woken += 1;
+            }
+        }
+        let rebound = Inbox::new(&self.store)
+            .rebind_pending_for_agent(agent_id, session_id)
+            .await?;
+        woken = woken.max(rebound as usize);
+        if let Some(wiring) = &self.loop_wiring {
+            wiring.ring(session_id);
+        }
+        Ok(woken)
     }
 
     /// Materialize just the requeued consumer's fresh position, never a second copy

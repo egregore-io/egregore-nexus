@@ -17,6 +17,7 @@ export interface GatewayDiscovery {
   pid: number;
   boundAt: number;
   localBusToken: string;
+  permissionsVersion?: number;
 }
 
 export interface GatewayPortEnv {
@@ -83,6 +84,7 @@ export async function writeGatewayDiscovery(
     pid: deps.pid ?? process.pid,
     boundAt: deps.now?.() ?? Date.now(),
     localBusToken: deps.randomToken?.() ?? randomBytes(32).toString("base64url"),
+    permissionsVersion: 1,
   };
   await atomicJsonWrite(gatewayDiscoveryPath(home), record);
   return record;

@@ -752,6 +752,19 @@ impl<'a> Inbox<'a> {
             .store
             .identity_conn()
             .query(
+                "SELECT agent_id FROM session_bindings WHERE active_session_id = ?1 LIMIT 1",
+                params![recipient.0.clone()],
+            )
+            .await
+            .map_err(store_err)?;
+        if let Some(row) = rows.next().await.map_err(store_err)? {
+            return Ok(Some(row.get(0).map_err(store_err)?));
+        }
+        drop(rows);
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
                 "SELECT agent_id FROM agent_runtimes WHERE runtime_id = ?1 LIMIT 1",
                 params![recipient.0.clone()],
             )
@@ -771,10 +784,60 @@ impl<'a> Inbox<'a> {
         let Some(agent_id) = agent_id else {
             return Ok(false);
         };
+        if let Some(binding) = crate::repos::SessionBindings::new(self.store)
+            .get(agent_id)
+            .await?
+        {
+            return Ok(binding.status == crate::repos::SessionBindingStatus::Archived
+                || binding
+                    .active_session_id
+                    .as_deref()
+                    .is_some_and(|sid| sid != recipient.0));
+        }
         Ok(AgentRuntimes::new(self.store)
             .active_for_agent(agent_id)
             .await?
             .is_some_and(|runtime| runtime.runtime_id != recipient.0))
+    }
+
+    /// Rebind pending/notified volatile `in_flight` rows for `agent_id` onto a newly attached session.
+    pub async fn rebind_pending_for_agent(
+        &self,
+        agent_id: &str,
+        session: &SessionId,
+    ) -> Result<u64, NexusError> {
+        self.store
+            .conn
+            .execute(
+                "UPDATE in_flight SET recipient_session = ?2
+                 WHERE recipient_agent_id = ?1
+                   AND state IN ('pending', 'notified')",
+                params![agent_id, session.0.clone()],
+            )
+            .await
+            .map_err(store_err)
+    }
+
+    /// Dead-letter volatile `in_flight` rows for an archived agent identity.
+    pub async fn mark_archived_for_agent(
+        &self,
+        agent_id: &str,
+        now_ms: i64,
+    ) -> Result<u64, NexusError> {
+        self.store
+            .conn
+            .execute(
+                "UPDATE in_flight
+                 SET state = 'error',
+                     failed_at = ?2,
+                     error_code = 'recipient_archived',
+                     error_reason = 'recipient identity is archived'
+                 WHERE recipient_agent_id = ?1
+                   AND state IN ('pending', 'notified', 'injecting')",
+                params![agent_id, now_ms],
+            )
+            .await
+            .map_err(store_err)
     }
 
     /// Build the terminal Gateway delivery fact for one already-settled recipient row.

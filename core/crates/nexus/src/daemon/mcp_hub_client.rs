@@ -169,6 +169,8 @@ struct RevokeTokensRequest<'a> {
     agent_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     incarnation_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key_id: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -582,6 +584,7 @@ pub async fn revoke_tokens_best_effort(nexus_home: &Path, params: &HubTokenRevok
         session_id: params.session_id.as_deref(),
         agent_id: params.agent_id.as_deref(),
         incarnation_id: params.incarnation_id.as_deref(),
+        key_id: None,
     }) else {
         return 0;
     };
@@ -616,6 +619,71 @@ pub async fn revoke_tokens_best_effort(nexus_home: &Path, params: &HubTokenRevok
     serde_json::from_slice::<RevokeTokensResponse>(&bytes)
         .map(|r| r.revoked_count)
         .unwrap_or(0)
+}
+
+/// Best-effort live auth sync (key revocation + tier downgrade) into the local MCP Hub.
+pub async fn sync_agent_auth_best_effort(
+    nexus_home: &Path,
+    agent_id: &str,
+    tier: &str,
+    tier_version: u64,
+    newly_revoked_keys: &[String],
+    tier_downgraded: bool,
+) {
+    let Ok(Some(discovery)) = read_and_validate_discovery(nexus_home) else {
+        return;
+    };
+    let Ok(admin_token) = read_admin_token(&discovery.admin_token_path) else {
+        return;
+    };
+    let client: HttpClient = Client::builder(TokioExecutor::new()).build_http();
+    for kid in newly_revoked_keys {
+        let endpoint = format!(
+            "{}/tokens/revoke",
+            discovery.admin_base_url.trim_end_matches('/')
+        );
+        if let Ok(body) = serde_json::to_vec(&RevokeTokensRequest {
+            token: None,
+            session_id: None,
+            agent_id: Some(agent_id),
+            incarnation_id: None,
+            key_id: Some(kid.as_str()),
+        }) {
+            if let Ok(request) = Request::builder()
+                .method(Method::POST)
+                .uri(&endpoint)
+                .header(CONTENT_TYPE, "application/json")
+                .header(ACCEPT, "application/json")
+                .header(AUTHORIZATION, format!("Bearer {admin_token}"))
+                .body(Full::new(Bytes::from(body)))
+            {
+                let _ = tokio::time::timeout(REVOKE_TIMEOUT, client.request(request)).await;
+            }
+        }
+    }
+    let endpoint = format!(
+        "{}/tokens/update-tier",
+        discovery.admin_base_url.trim_end_matches('/')
+    );
+    let Ok(body) = serde_json::to_vec(&serde_json::json!({
+        "agentId": agent_id,
+        "tier": tier,
+        "tierVersion": tier_version,
+        "revokeExcessGrants": tier_downgraded,
+    })) else {
+        return;
+    };
+    let Ok(request) = Request::builder()
+        .method(Method::POST)
+        .uri(&endpoint)
+        .header(CONTENT_TYPE, "application/json")
+        .header(ACCEPT, "application/json")
+        .header(AUTHORIZATION, format!("Bearer {admin_token}"))
+        .body(Full::new(Bytes::from(body)))
+    else {
+        return;
+    };
+    let _ = tokio::time::timeout(REVOKE_TIMEOUT, client.request(request)).await;
 }
 
 fn read_and_validate_discovery(nexus_home: &Path) -> Result<Option<HubDiscoveryFile>, NexusError> {

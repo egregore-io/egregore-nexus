@@ -586,6 +586,9 @@ impl McpHub {
                 continue;
             };
             for tool in tools {
+                if caller.tier == "restricted" && tool.effect != crate::types::ToolEffect::Read {
+                    continue;
+                }
                 let decision = self.grants.evaluate(caller, &tool.provider_id, &tool.id);
                 if !decision.allowed {
                     continue;

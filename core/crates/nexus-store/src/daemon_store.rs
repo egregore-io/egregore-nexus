@@ -39,6 +39,7 @@ pub const PERSISTENT_CONTINUITY_TABLES: &[&str] = &[
     "retired_model_runtime_ids",
     "routing_thread_members",
     "routing_threads",
+    "session_bindings",
     "sources",
 ];
 

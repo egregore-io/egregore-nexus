@@ -106,6 +106,10 @@ fn main() -> ExitCode {
         });
     }
 
+    if let Some(code) = cli::external_subcommand::try_run_external_subcommand(&args) {
+        return code;
+    }
+
     let runtime = match nexus::daemon::memory::build_tokio_runtime(
         nexus::daemon::memory::ProcessRuntimeMode::Cli,
     ) {

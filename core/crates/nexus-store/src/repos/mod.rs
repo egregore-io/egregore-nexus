@@ -32,6 +32,7 @@ pub mod producer_identities;
 pub mod proxy_state;
 pub mod remote_devices;
 pub mod routing_threads;
+pub mod session_bindings;
 pub mod sessions;
 pub mod sources;
 pub mod stream_events;
@@ -101,6 +102,12 @@ pub use producer_identities::{
 };
 pub use remote_devices::{RemoteDevicePolicyRow, RemoteDeviceResources, RemoteDeviceRow};
 pub use routing_threads::{RoutingThreadMemberRow, RoutingThreadRow, RoutingThreads};
+pub use session_bindings::{
+    canonical_tier_message, decode_ed25519_public_key_b64url, load_pinned_operator_public_key,
+    operator_key_fingerprint, validate_binding_agent_id, verify_signed_tier, IdentityTierLevel,
+    SessionBindingRow, SessionBindingStatus, SessionBindings, SignedTierPayload,
+    UpdateAuthOutcome, UpdateSessionBindingAuth, SIGNED_TIER_DOMAIN,
+};
 pub use sessions::{NewSession, Sessions};
 pub use sources::{SourceRow, Sources};
 pub use stream_events::{

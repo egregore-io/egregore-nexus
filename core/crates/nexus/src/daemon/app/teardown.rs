@@ -614,6 +614,18 @@ impl AppState {
             .mark_transport_offline(&row.session_id)
             .await
             .map_err(|e| e.to_contract_error())?;
+        // T-1333 Seam 2: auto-detach neutral session binding on session stop/exit.
+        if let Err(error) = nexus_store::repos::SessionBindings::new(&self.store)
+            .detach_by_session(&row.session_id.0, now())
+            .await
+        {
+            tracing::warn!(
+                target: "nexus::lifecycle",
+                session = %row.session_id,
+                %error,
+                "failed to auto-detach session_binding on teardown"
+            );
+        }
         if !stop_only {
             AgentAccessGrants::new(&self.store)
                 .purge_actor(&row.project, row.name.as_deref(), purge_agent_id.as_deref())
