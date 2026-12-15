@@ -471,7 +471,14 @@ fn spawn_route_background_task(
                             {
                                 witness_acked = true;
                                 record.first_request_witness_id = Some(witness_id.to_owned());
-                                let _ = save_route_record(&record_path, &record);
+                                if let Err(error) = save_route_record(&record_path, &record) {
+                                    tracing::warn!(
+                                        event = "daemon.ipc.error",
+                                        path = %record_path.display(),
+                                        %error,
+                                        "failed to persist proxy route witness record"
+                                    );
+                                }
                             }
                         }
                     }
@@ -483,7 +490,7 @@ fn spawn_route_background_task(
                 tokio::time::sleep_until(next_renew).await;
             }
             if tokio::time::Instant::now() >= next_renew {
-                let _ = bg_client
+                if let Err(error) = bg_client
                     .renew(
                         &record.instance_id,
                         &json!({
@@ -493,7 +500,15 @@ fn spawn_route_background_task(
                             "leaseExpiresAtMs": system_clock_ms().saturating_add(ROUTE_LEASE_MS),
                         }),
                     )
-                    .await;
+                    .await
+                {
+                    tracing::warn!(
+                        event = "daemon.ipc.error",
+                        instance_id = %record.instance_id,
+                        %error,
+                        "proxy route lease renewal failed"
+                    );
+                }
                 next_renew =
                     tokio::time::Instant::now() + Duration::from_secs(ROUTE_RENEW_INTERVAL_SECS);
             }

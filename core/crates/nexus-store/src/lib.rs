@@ -15,6 +15,7 @@ pub mod command_kinds;
 pub mod daemon_store;
 mod error;
 pub mod events;
+pub mod logs_db;
 pub mod migrate;
 pub mod peer_caller;
 pub mod repos;
@@ -23,6 +24,10 @@ pub mod state;
 pub mod types;
 
 pub use daemon_store::DaemonStore;
+pub use logs_db::{
+    append_emergency_spool, nexus_logs_db_path, nexus_logs_dir, spawn_logs_db_writer, ArchiveStats,
+    LogQuery, LogsDb, LogsDbWriterHandle,
+};
 #[doc(hidden)]
 pub use migrate::{migrate_identity_with_fault, MigrationFault};
 pub use repos::{RemoteDevicePolicyRow, RemoteDeviceResources, RemoteDeviceRow};

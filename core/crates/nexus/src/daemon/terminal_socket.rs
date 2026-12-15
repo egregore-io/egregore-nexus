@@ -296,7 +296,14 @@ pub fn read_terminal_endpoint_manifest(session: &SessionId) -> Option<TerminalSo
 
 fn write_terminal_endpoint_manifest(session: &SessionId, endpoint: &TerminalSocketEndpoint) {
     let dir = terminal_endpoint_manifest_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        tracing::warn!(
+            event = "daemon.ipc.error",
+            session_id = %session.0,
+            path = %dir.display(),
+            %error,
+            "failed to create terminal endpoint manifest directory"
+        );
         return;
     }
     let manifest = serde_json::json!({
@@ -305,11 +312,27 @@ fn write_terminal_endpoint_manifest(session: &SessionId, endpoint: &TerminalSock
         "token": endpoint.token,
     });
     let path = terminal_endpoint_manifest_path(session);
-    let _ = std::fs::write(&path, manifest.to_string());
+    if let Err(error) = std::fs::write(&path, manifest.to_string()) {
+        tracing::warn!(
+            event = "daemon.ipc.error",
+            session_id = %session.0,
+            path = %path.display(),
+            %error,
+            "failed to write terminal endpoint manifest"
+        );
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        if let Err(error) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!(
+                event = "daemon.ipc.error",
+                session_id = %session.0,
+                path = %path.display(),
+                %error,
+                "failed to set 0600 permissions on terminal endpoint manifest"
+            );
+        }
     }
 }
 

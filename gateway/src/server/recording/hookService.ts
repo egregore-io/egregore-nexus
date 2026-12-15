@@ -10,6 +10,7 @@ import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
 import { AgentEventHook, agentHookRequest } from "../hooks/agentEventHook";
 import { ProcessingAdapterError } from "../hooks/processingAdapter";
 import { acquireRecordingRoot, recordingConfig, RecordingError, type RecordingConfig } from "./config";
+import { emitGatewayLog } from "../logging/nexusLogsDb";
 import { createDirectRecordingReader, type DirectRecordingHealth } from "./directReader";
 import { recordingRegistry, type RecordingBinding, type RecordingReader } from "./registry";
 import {
@@ -364,6 +365,25 @@ export class HookRecordingHealth {
     process.stderr.write(
       `[gateway:recording] reason=${reason} disposition=${disposition} kind=${meta.eventKind} session=${meta.sessionId} agent=${meta.agentId}${invocation}\n`,
     );
+    emitGatewayLog({
+      level: "error",
+      event: "recording.write.fail",
+      summary: `recording hook failure: ${reason} (${disposition})`,
+      outcome: "fail",
+      agent: meta.agentId !== "unknown" ? meta.agentId : undefined,
+      session_id: meta.sessionId !== "unknown" ? meta.sessionId : undefined,
+      error: {
+        kind: "recording_hook_failure",
+        code: `recording_hook_${reason}`,
+        message: `${reason} (${disposition})`,
+      },
+      data: {
+        reason,
+        disposition,
+        event_kind: meta.eventKind,
+        invocation_id: meta.invocationId !== "unknown" ? meta.invocationId : undefined,
+      },
+    });
   }
 
   private setLane(key: string, lane: RecordingLane): void {

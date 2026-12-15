@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { RecordingError } from "./config";
+import { emitGatewayLog, MAX_STDERR_TAIL_BYTES, truncateStderrTail } from "../logging/nexusLogsDb";
 
 export interface RecordingRootOwner {
   (): Promise<void>;
@@ -111,13 +112,39 @@ export async function acquireKernelFence(root: string, python: string, signal?: 
   delete env.PYTHONPATH; delete env.PYTHONHOME;
   const child = spawn(python, ["-I", "-u", "-c", helper, root], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"], shell: false });
   let alive = true; let releasing = false;
+  let stderrRing: Buffer = Buffer.alloc(0);
   let lose!: () => void;
   const lost = new Promise<void>(resolve => { lose = resolve; });
-  const closed = new Promise<void>(resolve => child.once("close", () => {
-    alive = false; if (!releasing) lose(); resolve();
+  const closed = new Promise<void>(resolve => child.once("close", (code, signal) => {
+    alive = false;
+    if (!releasing) {
+      emitGatewayLog({
+        level: "error",
+        event: "recording.fence.exit",
+        summary: `recording root kernel fence exited unexpectedly (code=${code ?? "null"} signal=${signal ?? "none"})`,
+        outcome: "fail",
+        error: {
+          kind: "fence_exit",
+          code: "recording_root_owner_lost",
+          message: `kernel fence exited with code=${code ?? "null"} signal=${signal ?? "none"}`,
+          exit_code: code,
+          signal,
+          stderr_tail: truncateStderrTail(stderrRing.toString("utf8")),
+        },
+        data: { pid: child.pid ?? null },
+      });
+      lose();
+    }
+    resolve();
   }));
-  // Never forward interpreter diagnostics, environment details or arbitrary text.
-  child.stderr.on("data", () => undefined);
+  // Never forward interpreter diagnostics to HTTP callers; retain bounded scrubbed tail for logs.db only.
+  child.stderr.on("data", (chunk: Buffer) => {
+    if (chunk.length > 0) {
+      const combined = stderrRing.length > 0 ? Buffer.concat([stderrRing, chunk]) : chunk;
+      const maxKeep = MAX_STDERR_TAIL_BYTES * 2;
+      stderrRing = combined.length > maxKeep ? combined.subarray(combined.length - maxKeep) : combined;
+    }
+  });
   child.stdin.on("error", () => child.kill("SIGKILL"));
   let rejectReady!: (error: Error) => void;
   const cancel = () => { rejectReady?.(new RecordingError("recording_root_lock_cancelled")); child.kill("SIGKILL"); };

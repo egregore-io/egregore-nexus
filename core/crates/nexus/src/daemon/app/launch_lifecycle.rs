@@ -17,8 +17,47 @@ impl AppState {
         caller_project: &str,
         owner: Option<&Caller>,
     ) -> Result<SpawnResponse, ContractError> {
+        let started = std::time::Instant::now();
+        let req_agent = req.name.clone().unwrap_or_default();
+        let req_harness = format!("{:?}", req.kind);
+        tracing::info!(
+            target: "nexus::launch",
+            event = "agent.launch.start",
+            agent = %req_agent,
+            harness = %req_harness,
+            project = %caller_project,
+            "starting agent launch"
+        );
         let auto_reply = req.auto_reply;
-        let response = Box::pin(self.launch_agent_inner(req, caller_project, owner)).await?;
+        let response = match Box::pin(self.launch_agent_inner(req, caller_project, owner)).await {
+            Ok(resp) => {
+                tracing::info!(
+                    target: "nexus::launch",
+                    event = "agent.launch.ok",
+                    outcome = "ok",
+                    agent = %req_agent,
+                    session_id = %resp.session_id,
+                    harness = %req_harness,
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    "agent launch succeeded"
+                );
+                resp
+            }
+            Err(err) => {
+                tracing::error!(
+                    target: "nexus::launch",
+                    event = "agent.launch.fail",
+                    outcome = "error",
+                    agent = %req_agent,
+                    harness = %req_harness,
+                    duration_ms = started.elapsed().as_millis() as u64,
+                    error = %err.message,
+                    error_code = %err.code,
+                    "agent launch failed"
+                );
+                return Err(err);
+            }
+        };
         if let Some(mode) = auto_reply {
             if let Ok(Some(row)) = Sessions::new(&self.store)
                 .find_by_session_id(&response.session_id)

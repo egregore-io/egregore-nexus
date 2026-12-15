@@ -9,6 +9,7 @@ import {
   parseProcessingRequest, prepareProcessing, ProcessingAdapterError, PROCESSING_MAX_FRAME_BYTES,
   type ProcessingFailureReason,
 } from "./processingAdapter";
+import { emitGatewayLog, MAX_STDERR_TAIL_BYTES, truncateStderrTail } from "../logging/nexusLogsDb";
 
 export const PROCESSING_BATCH_PROTOCOL = "nexus.processing.batch/v1" as const;
 
@@ -130,6 +131,12 @@ export class PersistentProcessRunner {
   private frame?: Buffer;
   private frameBytes = 0;
   private diagnosticBytes = 0;
+  private stderrRing: Buffer = Buffer.alloc(0);
+  private readonly commandName: string;
+  private exitCode: number | null = null;
+  private exitSignal: NodeJS.Signals | null = null;
+  private spawnError?: string;
+  private exitLogged = false;
   private fenced = false;
   private joined = false;
   private finalization?: Promise<void>;
@@ -147,28 +154,85 @@ export class PersistentProcessRunner {
         || typeof value !== "string" || value.includes("\0")))) throw new ProcessingAdapterError("invalid_request", "invalid_request");
     this.generation = options.generation;
     this.timeoutMs = timeout;
+    this.commandName = options.command[0]!;
     this.closed = new Promise(resolve => { this.join = resolve; });
     this.child = spawn(options.command[0]!, options.command.slice(1), {
       shell: false, detached: true, env: { ...options.env }, stdio: ["pipe", "pipe", "pipe"],
     });
+    emitGatewayLog({
+      level: "info",
+      event: "recording.child.start",
+      summary: `spawned persistent hook runner ${this.commandName}`,
+      outcome: "ok",
+      data: {
+        pid: this.child.pid ?? null,
+        command: this.commandName,
+        generation: this.generation,
+      },
+    });
     this.child.stdout.on("data", (chunk: Buffer) => this.read(chunk));
     this.child.stderr.on("data", (chunk: Buffer) => {
       this.diagnosticBytes += chunk.length;
+      if (chunk.length > 0) {
+        const combined = this.stderrRing.length > 0 ? Buffer.concat([this.stderrRing, chunk]) : chunk;
+        const maxKeep = MAX_STDERR_TAIL_BYTES * 2;
+        this.stderrRing = combined.length > maxKeep ? combined.subarray(combined.length - maxKeep) : combined;
+      }
       if (this.diagnosticBytes > MAX_DIAGNOSTICS) this.fence("invalid_result", "invalid_result");
     });
-    this.child.on("error", () => this.fence("unavailable", this.child.pid ? "child_exit" : "spawn_failed"));
+    this.child.on("error", (err) => {
+      this.spawnError = err instanceof Error ? err.message : String(err);
+      this.fence("unavailable", this.child.pid ? "child_exit" : "spawn_failed");
+    });
     this.child.stdin.on("error", () => this.fence("unavailable", "child_exit"));
     this.child.stdout.on("error", () => this.fence("unavailable", "child_exit"));
     this.child.stderr.on("error", () => this.fence("unavailable", "child_exit"));
-    this.child.on("exit", code => {
+    this.child.on("exit", (code, signal) => {
+      this.exitCode = code;
+      this.exitSignal = signal;
       if (this.finalization && code === 0) return;
       this.fence(this.frameBytes ? "invalid_result" : "unavailable", this.frameBytes ? "invalid_result" : "child_exit");
     });
-    this.child.on("close", () => {
+    this.child.on("close", (code, signal) => {
+      if (this.exitCode === null && code !== null) this.exitCode = code;
+      if (this.exitSignal === null && signal !== null) this.exitSignal = signal;
+      if (!this.exitLogged && !(this.finalization && this.exitCode === 0 && !this.exitSignal)) {
+        this.exitLogged = true;
+        const stderrTail = truncateStderrTail(this.stderrRing.toString("utf8"));
+        emitGatewayLog({
+          level: "error",
+          event: "recording.child.exit",
+          summary: `persistent hook runner exited (code=${this.exitCode ?? "null"} signal=${this.exitSignal ?? "none"})`,
+          outcome: "fail",
+          error: {
+            kind: this.spawnError ? "spawn_failed" : "child_exit",
+            code: this.spawnError ? "recording_hook_spawn_failed" : "recording_hook_child_exit",
+            message: this.spawnError ?? `child exited with code=${this.exitCode ?? "null"} signal=${this.exitSignal ?? "none"}`,
+            exit_code: this.exitCode,
+            signal: this.exitSignal,
+            stderr_tail: stderrTail,
+          },
+          data: {
+            pid: this.child.pid ?? null,
+            command: this.commandName,
+            generation: this.generation,
+            diagnostic_bytes: this.diagnosticBytes,
+            partial_frame_bytes: this.frameBytes,
+          },
+        });
+      }
       this.joined = true;
       this.join();
       for (const { call, code, reason } of this.failures.splice(0)) call.reject(new ProcessingAdapterError(code, reason));
     });
+  }
+
+  get lastExitInfo(): { exitCode: number | null; exitSignal: NodeJS.Signals | null; stderrTail?: string } {
+    return {
+      exitCode: this.exitCode,
+      exitSignal: this.exitSignal,
+      stderrTail: truncateStderrTail(this.stderrRing.toString("utf8")),
+    };
   }
 
   get pid(): number | undefined { return this.child.pid; }

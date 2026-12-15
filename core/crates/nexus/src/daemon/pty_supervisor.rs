@@ -12242,7 +12242,7 @@ pub(crate) fn nexus_runtime_env_with_home(
     // Launchers first scrub every inherited `NEXUS_*` variable so stale operator identity
     // cannot leak into a harness. Restore only daemon IPC discovery and the operator's explicit
     // Tokio runtime bound; child processes never receive direct durable-store coordinates.
-    for key in ["NEXUS_NO_AUTOSTART", "TOKIO_WORKER_THREADS"] {
+    for key in ["NEXUS_NO_AUTOSTART", "TOKIO_WORKER_THREADS", "NEXUS_TRACE_ID", "NEXUS_BOOT_ID"] {
         if let Ok(value) = std::env::var(key) {
             if !value.is_empty() {
                 env.push((key.to_string(), value));

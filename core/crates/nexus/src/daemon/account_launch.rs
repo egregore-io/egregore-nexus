@@ -65,6 +65,14 @@ pub async fn resolve_launch_account_binding(
         if !provider_enabled {
             return Ok(ResolvedLaunchAccount::default());
         }
+        tracing::warn!(
+            target: nexus_common::STRUCTURED_EVENT_TARGET,
+            event = "agent.launch.account_selected",
+            outcome = "fail",
+            agent_id = agent_id,
+            harness = canonical_harness,
+            "agent has no attached account while accounts provider is enabled"
+        );
         return Err(NexusError::Invalid(format!(
             "agent '{agent_id}' has no attached {canonical_harness} account; run 'nexus identities attach-account {agent_id} <account>' or 'nexus accounts onboard'"
         )));
@@ -161,6 +169,20 @@ pub async fn resolve_launch_account_binding(
     {
         preserve_host_git_and_ssh_env(&mut env_overrides);
     }
+
+    let env_keys: Vec<&str> = env_overrides.iter().map(|(k, _)| k.as_str()).collect();
+    tracing::info!(
+        target: nexus_common::STRUCTURED_EVENT_TARGET,
+        event = "agent.launch.account_selected",
+        outcome = "ok",
+        agent_id = agent_id,
+        harness = canonical_harness,
+        account_ref = %row.account_id,
+        provider_id = %row.provider_id,
+        expected_handle = row.expected_handle.as_deref().unwrap_or(""),
+        env_override_keys = ?env_keys,
+        "resolved launch account binding for harness"
+    );
 
     Ok(ResolvedLaunchAccount {
         account_ref: Some(row.account_id),

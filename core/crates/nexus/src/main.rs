@@ -166,6 +166,17 @@ fn main() -> ExitCode {
     })
 }
 
+fn find_executable_in_path(name: &str) -> Option<std::path::PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 fn daemon_error_message(e: &(dyn std::error::Error + 'static)) -> String {
     if e.downcast_ref::<std::io::Error>()
         .is_some_and(|io| io.kind() == std::io::ErrorKind::AlreadyExists)
@@ -183,6 +194,72 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     init_tracing();
 
     let lifecycle_paths = nexus::daemon::lifecycle::DaemonPaths::resolve();
+    let logs_dir = nexus_store::nexus_logs_dir(&lifecycle_paths.home);
+    let boot_node_id = nexus_common::derive_node_id().unwrap_or_else(|_| "local".into());
+    let _logs_db_writer =
+        nexus_store::spawn_logs_db_writer(logs_dir.clone(), "daemon", boot_node_id.clone());
+    nexus_common::register_structured_log_sink("daemon", boot_node_id.clone(), _logs_db_writer.sink());
+    tracing::info!(
+        target: nexus_common::STRUCTURED_EVENT_TARGET,
+        event = "daemon.boot.start",
+        outcome = "ok",
+        nexus_home = %lifecycle_paths.home.display(),
+        logs_db = %nexus_store::nexus_logs_db_path(&lifecycle_paths.home).display(),
+        "Nexus daemon starting with unified logs.db sink"
+    );
+    if let Ok(exe_path) = std::env::current_exe() {
+        let (snap, changed_prev) =
+            nexus_common::check_and_record_binary_snapshot(&logs_dir, "nexus", &exe_path);
+        if let Some(prev) = changed_prev {
+            tracing::warn!(
+                target: nexus_common::STRUCTURED_EVENT_TARGET,
+                event = "daemon.binary.changed",
+                resolved_path = %snap.resolved_path,
+                prev_resolved_path = %prev.resolved_path,
+                sha256 = snap.sha256.as_deref().unwrap_or(""),
+                prev_sha256 = prev.sha256.as_deref().unwrap_or(""),
+                "Nexus binary changed on disk since previous boot"
+            );
+        } else {
+            tracing::info!(
+                target: nexus_common::STRUCTURED_EVENT_TARGET,
+                event = "daemon.binary.snapshot",
+                resolved_path = %snap.resolved_path,
+                is_symlink = snap.is_symlink,
+                sha256 = snap.sha256.as_deref().unwrap_or(""),
+                "Nexus binary snapshot recorded"
+            );
+        }
+    }
+    // Snapshot well-known harness binaries (including `agy`) at boot to detect unexpected self-replacements.
+    for harness_bin in ["agy", "claude", "codex", "opencode", "hermes"] {
+        if let Some(found) = find_executable_in_path(harness_bin) {
+            let (snap, changed_prev) =
+                nexus_common::check_and_record_binary_snapshot(&logs_dir, harness_bin, &found);
+            if let Some(prev) = changed_prev {
+                tracing::warn!(
+                    target: nexus_common::STRUCTURED_EVENT_TARGET,
+                    event = "agent.launch.binary_changed",
+                    harness = harness_bin,
+                    resolved_path = %snap.resolved_path,
+                    prev_resolved_path = %prev.resolved_path,
+                    sha256 = snap.sha256.as_deref().unwrap_or(""),
+                    prev_sha256 = prev.sha256.as_deref().unwrap_or(""),
+                    "Harness binary changed on disk since previous boot"
+                );
+            } else {
+                tracing::info!(
+                    target: nexus_common::STRUCTURED_EVENT_TARGET,
+                    event = "agent.launch.binary_snapshot",
+                    harness = harness_bin,
+                    resolved_path = %snap.resolved_path,
+                    is_symlink = snap.is_symlink,
+                    sha256 = snap.sha256.as_deref().unwrap_or(""),
+                    "Harness binary snapshot recorded at boot"
+                );
+            }
+        }
+    }
     // Claim the local daemon state before binding public surfaces so a second daemon cannot start
     // against the same store and process-owned harness state.
     let state_dir = lifecycle_paths.home.to_string_lossy().to_string();

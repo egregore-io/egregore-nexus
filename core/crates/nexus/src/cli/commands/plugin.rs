@@ -69,6 +69,58 @@ fn resolve_nexus_bin() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("nexus"))
 }
 
+fn log_plugin_cli_event(
+    nexus_home: &std::path::Path,
+    event: &str,
+    target: &str,
+    started: std::time::Instant,
+    result: &Result<PluginRecord, ContractError>,
+) {
+    let mut rec = match result {
+        Ok(record) => {
+            let mut r = nexus_common::StructuredLogRecord::new(
+                nexus_common::LogLevel::Info,
+                "cli",
+                event,
+                format!("plugin {} {} (v{})", record.id, record.state.as_str(), record.manifest.version),
+                std::env::var("HOSTNAME").unwrap_or_else(|_| "local".into()),
+            );
+            r.outcome = Some(nexus_common::LogOutcome::Ok);
+            r.data = Some(serde_json::json!({
+                "plugin_id": record.id,
+                "state": record.state.as_str(),
+                "version": record.manifest.version,
+                "target": target,
+            }));
+            r
+        }
+        Err(err) => {
+            let mut r = nexus_common::StructuredLogRecord::new(
+                nexus_common::LogLevel::Error,
+                "cli",
+                event,
+                format!("plugin action failed for {target}: {}", err.message),
+                std::env::var("HOSTNAME").unwrap_or_else(|_| "local".into()),
+            );
+            r.outcome = Some(nexus_common::LogOutcome::Fail);
+            r.error = Some(nexus_common::LogErrorDetail {
+                kind: "plugin_error".into(),
+                code: Some(err.code.to_string()),
+                message: err.message.clone(),
+                exit_code: Some(1),
+                signal: None,
+                http_status: None,
+                stderr_tail: None,
+                cause: None,
+            });
+            r.data = Some(serde_json::json!({ "target": target }));
+            r
+        }
+    };
+    rec.duration_ms = Some(started.elapsed().as_millis() as i64);
+    let _ = nexus_store::logs_db::append_emergency_spool(nexus_home, "cli", &[rec]);
+}
+
 pub async fn run(command: PluginCmd, json: bool) -> ExitCode {
     let nexus_home = nexus_common::resolve_nexus_home();
     let nexus_bin = resolve_nexus_bin();
@@ -79,6 +131,7 @@ pub async fn run(command: PluginCmd, json: bool) -> ExitCode {
             no_enable,
             yes,
         } => {
+            let started = std::time::Instant::now();
             let result = plugin_registry::add_plugin(
                 &nexus_home,
                 &source,
@@ -88,16 +141,21 @@ pub async fn run(command: PluginCmd, json: bool) -> ExitCode {
                 &nexus_bin,
             )
             .await;
+            log_plugin_cli_event(&nexus_home, "plugin.add", &source, started, &result);
             return finish_record(result, json);
         }
         PluginCmd::Enable { plugin_id, yes } => {
+            let started = std::time::Instant::now();
             let result =
                 plugin_registry::enable_plugin(&nexus_home, &plugin_id, yes, &nexus_bin).await;
+            log_plugin_cli_event(&nexus_home, "plugin.enable", &plugin_id, started, &result);
             return finish_record(result, json);
         }
         PluginCmd::Disable { plugin_id } => {
+            let started = std::time::Instant::now();
             let result =
                 plugin_registry::disable_plugin(&nexus_home, &plugin_id, &nexus_bin).await;
+            log_plugin_cli_event(&nexus_home, "plugin.disable", &plugin_id, started, &result);
             return finish_record(result, json);
         }
         PluginCmd::Remove {
@@ -105,9 +163,11 @@ pub async fn run(command: PluginCmd, json: bool) -> ExitCode {
             purge_data,
             yes: _,
         } => {
+            let started = std::time::Instant::now();
             let result =
                 plugin_registry::remove_plugin(&nexus_home, &plugin_id, purge_data, &nexus_bin)
                     .await;
+            log_plugin_cli_event(&nexus_home, "plugin.remove", &plugin_id, started, &result);
             return finish_record(result, json);
         }
         PluginCmd::List => {
