@@ -898,6 +898,10 @@ impl<'a> ClaudeChildStreamsRepo<'a> {
 
     /// Create the cursor table if this store predates Claude child streams.
     pub async fn ensure_schema(&self) -> Result<(), NexusError> {
+        const SCHEMA_KEY: &str = "claude_child_streams";
+        if self.store.is_schema_initialized(SCHEMA_KEY) {
+            return Ok(());
+        }
         self.store
             .conn
             .execute(
@@ -937,6 +941,7 @@ impl<'a> ClaudeChildStreamsRepo<'a> {
             )
             .await
             .map_err(store_err)?;
+        self.store.mark_schema_initialized(SCHEMA_KEY);
         Ok(())
     }
 

@@ -1255,3 +1255,62 @@ fn a_registered_file_replaced_by_a_fifo_never_blocks_the_pass() {
         None => panic!("the pass blocked on a FIFO at a registered path"),
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn settled_unchanged_child_files_skip_file_reads_until_modified_or_truncated() {
+    use nexus_harness_claude::native::forwarder::child_read_metrics;
+
+    let fx = fixture("settled-idle-skip").await;
+    let paths: Vec<std::path::PathBuf> = (0..40)
+        .map(|i| {
+            let id = format!("idle{i:02}");
+            let p = child_file(&fx, &id);
+            append(&p, &user_row(&id, &format!("u{i}"), "settled"));
+            p
+        })
+        .collect();
+
+    // Two initial passes cover all 40 files (MAX_CHILD_FILES_PER_PASS = 32).
+    assert_eq!(pass(&fx).await.child_events, 32);
+    assert_eq!(pass(&fx).await.child_events, 8);
+
+    // Backdate mtime by 10 seconds so the files cross CHILD_IDLE_SETTLE_AGE (2s),
+    // then run two passes so the settled stat cache records each file's backdated metadata.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+    for p in &paths {
+        let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_modified(old).unwrap();
+    }
+    assert_eq!(pass(&fx).await.child_events, 0);
+    assert_eq!(pass(&fx).await.child_events, 0);
+
+    // Subsequent idle passes over all 40 settled files must perform zero file opens and zero reads.
+    let before_idle = child_read_metrics(&fx.session);
+    for _ in 0..8 {
+        let stats = pass(&fx).await;
+        assert_eq!(stats.child_events, 0);
+        assert_eq!(stats.child_errors, 0);
+    }
+    let after_idle = child_read_metrics(&fx.session).saturating_sub(before_idle);
+    assert_eq!(
+        after_idle.file_opens, 0,
+        "settled unchanged child files must not be re-opened on idle passes: {after_idle:?}"
+    );
+    assert_eq!(
+        after_idle.bytes_read, 0,
+        "settled unchanged child files must not be re-read on idle passes: {after_idle:?}"
+    );
+
+    // Appending to one settled file and truncating another must still be observed immediately.
+    append(&paths[0], &user_row("idle00", "u0-new", "fresh work"));
+    std::fs::write(&paths[1], "").unwrap();
+    let mut forwarded = 0;
+    for _ in 0..3 {
+        forwarded += pass(&fx).await.child_events;
+    }
+    assert_eq!(forwarded, 1, "appended record on settled child must forward");
+    let truncated = cursor_of(&fx, "idle01").await;
+    assert!(truncated.halted, "truncated settled child must halt");
+    assert_eq!(truncated.halt_reason, "source_truncated");
+}

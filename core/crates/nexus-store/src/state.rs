@@ -295,6 +295,9 @@ pub struct Store {
     /// Serializes volatile `mem.stream_events` mutations and tracks row/byte retention bounds
     /// plus per-session eviction watermarks.
     stream_events_tracker: Arc<Mutex<crate::repos::stream_events::StreamEventsTracker>>,
+    /// One-shot schema initialization guards for lazy extension tables (avoids repeating
+    /// `CREATE TABLE IF NOT EXISTS` DDL on every hot-path query).
+    schema_guards: Arc<std::sync::Mutex<std::collections::HashSet<&'static str>>>,
     // Keep the database handle alive for the lifetime of the connection (in-memory dbs are
     // dropped with their `Database`).
     _db: Arc<libsql::Database>,
@@ -400,6 +403,7 @@ impl Store {
             stream_events_tracker: Arc::new(Mutex::new(
                 crate::repos::stream_events::StreamEventsTracker::default(),
             )),
+            schema_guards: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             _db: db,
         })
     }
@@ -427,8 +431,25 @@ impl Store {
             child_lane_gate: transport.child_lane_gate.clone(),
             child_stream_bounds: transport.child_stream_bounds.clone(),
             stream_events_tracker: transport.stream_events_tracker.clone(),
+            schema_guards: transport.schema_guards.clone(),
             _db: transport._db.clone(),
         }
+    }
+
+    /// Return whether lazy schema key `key` has already been initialized on this store.
+    pub fn is_schema_initialized(&self, key: &'static str) -> bool {
+        self.schema_guards
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(key)
+    }
+
+    /// Record lazy schema key `key` as initialized on this store.
+    pub fn mark_schema_initialized(&self, key: &'static str) {
+        self.schema_guards
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key);
     }
 
     /// Connection for stable identity, resurrection and unsettled-delivery continuity.

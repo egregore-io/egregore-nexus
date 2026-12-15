@@ -609,6 +609,15 @@ impl Store {
             .map_err(store_err)?;
         self.conn
             .execute(
+                "CREATE INDEX IF NOT EXISTS idx_command_intents_kind_active
+                 ON command_intents(kind, created_at)
+                 WHERE status IN ('pending', 'claimed')",
+                (),
+            )
+            .await
+            .map_err(store_err)?;
+        self.conn
+            .execute(
                 "CREATE INDEX IF NOT EXISTS idx_command_intents_kind_completed_terminal
                  ON command_intents(kind, completed_at)
                  WHERE status IN ('done', 'error', 'cancelled') AND completed_at IS NOT NULL",
