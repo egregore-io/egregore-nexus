@@ -750,7 +750,7 @@ impl<'a> AccountBindings<'a> {
         let provider_id = validate_provider_id(raw_provider_id)?;
         let affected = self
             .store
-            .conn
+            .identity_conn()
             .execute(
                 "UPDATE account_bindings SET status = ?1, updated_at = ?2 WHERE provider_id = ?3",
                 params![status.as_str(), now_ms, provider_id],
@@ -765,7 +765,7 @@ impl<'a> AccountBindings<'a> {
         let provider_id = validate_provider_id(raw_provider_id)?;
         let affected = self
             .store
-            .conn
+            .identity_conn()
             .execute(
                 "DELETE FROM account_bindings WHERE provider_id = ?1",
                 params![provider_id],
@@ -785,7 +785,7 @@ impl<'a> AccountBindings<'a> {
         let mut rows = if let Some(raw_h) = harness {
             let h = canonical_harness_name(raw_h)?;
             self.store
-                .conn
+                .identity_conn()
                 .query(
                     "SELECT agent_id, harness, account_id, provider_id, profile_mode, \
                             env_overrides_json, env_unset_json, expected_handle, status, \
@@ -798,7 +798,7 @@ impl<'a> AccountBindings<'a> {
                 .map_err(store_err)?
         } else {
             self.store
-                .conn
+                .identity_conn()
                 .query(
                     "SELECT agent_id, harness, account_id, provider_id, profile_mode, \
                             env_overrides_json, env_unset_json, expected_handle, status, \
@@ -829,7 +829,7 @@ impl<'a> AccountBindings<'a> {
         let mut rows = if let Some(raw_acc) = account_id {
             let acc = validate_account_ref(raw_acc)?;
             self.store
-                .conn
+                .identity_conn()
                 .query(
                     "SELECT agent_id, harness, account_id, provider_id, profile_mode, \
                             env_overrides_json, env_unset_json, expected_handle, status, \
@@ -842,7 +842,7 @@ impl<'a> AccountBindings<'a> {
                 .map_err(store_err)?
         } else {
             self.store
-                .conn
+                .identity_conn()
                 .query(
                     "SELECT agent_id, harness, account_id, provider_id, profile_mode, \
                             env_overrides_json, env_unset_json, expected_handle, status, \
