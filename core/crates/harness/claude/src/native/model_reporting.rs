@@ -1096,7 +1096,6 @@ impl ClaudeTranscriptCheckpoint {
         pause: std::time::Duration,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Option<bool> {
-        use sha2::Digest;
         use std::sync::atomic::Ordering;
         let Ok(meta) = file.metadata() else {
             return Some(false);
@@ -1108,10 +1107,12 @@ impl ClaudeTranscriptCheckpoint {
             return Some(true);
         }
         let step_limit = max_bytes_per_step.max(CONTINUITY_BLOCK_SIZE);
-        let mut full_hasher = sha2::Sha256::new();
         let mut buf = vec![0u8; CONTINUITY_BLOCK_SIZE];
         let mut step_bytes = 0usize;
 
+        // Every full 64 KiB block hash is chained (`SHA256(prev || block)`) and the trailing
+        // partial block is chained off `last_block_digest`, covering every byte of `0..self.len`
+        // in one SHA-256 pass instead of hashing the entire prefix twice.
         for idx in 0..self.blocks.total_blocks {
             if cancel.load(Ordering::Relaxed) {
                 return None;
@@ -1119,7 +1120,6 @@ impl ClaudeTranscriptCheckpoint {
             if !self.blocks.verify_full_block(file, idx, &mut buf) {
                 return Some(false);
             }
-            full_hasher.update(&buf[..CONTINUITY_BLOCK_SIZE]);
             step_bytes = step_bytes.saturating_add(CONTINUITY_BLOCK_SIZE);
             if !pause.is_zero() && step_bytes >= step_limit {
                 step_bytes = 0;
@@ -1133,10 +1133,24 @@ impl ClaudeTranscriptCheckpoint {
             if !self.blocks.verify_partial_block(file, &mut buf) {
                 return Some(false);
             }
-            full_hasher.update(&buf[..self.blocks.partial_len]);
         }
-        let actual_digest: [u8; 32] = full_hasher.finalize().into();
-        Some(actual_digest == self.digest)
+        Some(true)
+    }
+
+    /// Cheap metadata fingerprint of the retained open transcript file handle
+    /// `(len, modified, unix_ctime_ns)` so background full-prefix scrubbing can back off when the
+    /// underlying file has not been modified since the last passing full scrub.
+    pub fn file_stat_fingerprint(&self) -> Option<(u64, Option<std::time::SystemTime>, Option<i128>)> {
+        let meta = self.handle.as_ref()?.as_file().metadata().ok()?;
+        let modified = meta.modified().ok();
+        #[cfg(unix)]
+        let ctime_ns = {
+            use std::os::unix::fs::MetadataExt;
+            Some((meta.ctime() as i128) * 1_000_000_000 + (meta.ctime_nsec() as i128))
+        };
+        #[cfg(not(unix))]
+        let ctime_ns: Option<i128> = None;
+        Some((meta.len(), modified, ctime_ns))
     }
     pub fn matches_path(&self, path: &std::path::Path) -> bool {
         self.path == path

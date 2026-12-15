@@ -65,12 +65,42 @@ pub const DEFAULT_CLAUDE_NATIVE_FORWARDER_POLL_MS: u64 = 250;
 /// Fast polling cadence while an active prompt delivery awaits its receipt confirmation.
 const FAST_RECEIPT_POLL: Duration = Duration::from_millis(25);
 const FAST_STOP_OBSERVATION_WINDOW: Duration = Duration::from_secs(2);
-/// Bounded cadence for off-hot-path full-prefix transcript verification.
+/// Minimum cooldown between off-hot-path full-prefix transcript scrubs when the transcript changed.
 const DEFAULT_FULL_PREFIX_VERIFY_INTERVAL: Duration = Duration::from_secs(30);
+/// Cooldown between full-prefix scrubs when the transcript file's metadata `(len, mtime, ctime)`
+/// has not changed since the last passing full scrub.
+const FULL_PREFIX_VERIFY_UNCHANGED_INTERVAL: Duration = Duration::from_secs(600);
+/// Duty-cycle multiplier applied to the previous scrub's wall time so huge transcripts never keep
+/// background verification running nearly back-to-back (caps steady-state duty cycle at <= 10%).
+const FULL_PREFIX_VERIFY_DUTY_FACTOR: u32 = 10;
 /// Per-step read chunk size for rate-limited background full-prefix verification.
 const FULL_PREFIX_VERIFY_STEP_BYTES: usize = 256 * 1024;
 /// Pause between background verification chunks to keep I/O and CPU bounded.
 const FULL_PREFIX_VERIFY_STEP_PAUSE: Duration = Duration::from_millis(10);
+
+type FullPrefixVerifyFingerprint = (u64, Option<std::time::SystemTime>, Option<i128>);
+
+#[derive(Debug, Clone)]
+struct FullPrefixVerifySchedule {
+    last_completed_at: std::time::Instant,
+    last_scrub_duration: Duration,
+    last_verified_fingerprint: Option<FullPrefixVerifyFingerprint>,
+    last_verified_generation: Option<u64>,
+}
+
+/// Compute the cooldown after a completed full-prefix scrub so large or idle transcripts never
+/// spin continuously in background SHA-256 verification.
+pub(crate) fn next_full_prefix_verify_cooldown(
+    last_scrub_duration: Duration,
+    file_unchanged: bool,
+) -> Duration {
+    let base = if file_unchanged {
+        FULL_PREFIX_VERIFY_UNCHANGED_INTERVAL
+    } else {
+        DEFAULT_FULL_PREFIX_VERIFY_INTERVAL
+    };
+    base.max(last_scrub_duration.saturating_mul(FULL_PREFIX_VERIFY_DUTY_FACTOR))
+}
 
 /// Operator prompts Claude has queued natively and whose hook is still owed, per binding.
 /// Beyond this a new queued admission is refused before any write; admitted ones are never
@@ -3490,43 +3520,86 @@ pub fn spawn_claude_native_forwarder_with_tool_events(
         let _model_lifetime = model_lifetime;
         let delay = Duration::from_millis(poll_ms.max(1));
         let scrub_in_flight = Arc::new(AtomicBool::new(false));
-        let mut last_full_verify = std::time::Instant::now();
+        let scrub_schedule = Arc::new(std::sync::Mutex::new(FullPrefixVerifySchedule {
+            last_completed_at: std::time::Instant::now(),
+            last_scrub_duration: Duration::ZERO,
+            last_verified_fingerprint: None,
+            last_verified_generation: None,
+        }));
         let mut watcher = TranscriptFileWatcher::from_bridge_paths(&paths);
         loop {
             if completion.as_ref().is_some_and(|c| !c.is_current()) {
                 break;
             }
             // Bounded-rate off-hot-path full-prefix verification: runs at most one non-overlapping
-            // chunked scrub per `DEFAULT_FULL_PREFIX_VERIFY_INTERVAL` and fails closed if any
-            // byte in `0..checkpoint.byte_floor()` disagrees with the retained checkpoint.
+            // chunked scrub after a duty-cycle-bounded cooldown (longer when the file has not
+            // changed since the last passing full scrub) and fails closed if any byte in
+            // `0..checkpoint.byte_floor()` disagrees with the retained checkpoint.
             if let Some(owner) = &completion {
-                if last_full_verify.elapsed() >= DEFAULT_FULL_PREFIX_VERIFY_INTERVAL
-                    && !scrub_in_flight.swap(true, Ordering::SeqCst)
-                {
+                let maybe_due = {
+                    let guard = scrub_schedule
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let min_cooldown = next_full_prefix_verify_cooldown(
+                        guard.last_scrub_duration,
+                        false,
+                    );
+                    guard.last_completed_at.elapsed() >= min_cooldown
+                };
+                if maybe_due && !scrub_in_flight.swap(true, Ordering::SeqCst) {
                     if let Some((generation, checkpoint)) = owner.snapshot_model_checkpoint() {
-                        last_full_verify = std::time::Instant::now();
-                        let (owner, session_for_log, cancel, in_flight) = (
-                            owner.clone(),
-                            session.clone(),
-                            scrub_cancel.clone(),
-                            scrub_in_flight.clone(),
-                        );
-                        tokio::task::spawn_blocking(move || {
-                            let _guard = ScrubInFlightGuard(in_flight);
-                            if checkpoint.verify_full_prefix_rate_limited(
-                                FULL_PREFIX_VERIFY_STEP_BYTES,
-                                FULL_PREFIX_VERIFY_STEP_PAUSE,
-                                &cancel,
-                            ) == Some(false)
-                            {
-                                tracing::warn!(
-                                    target: "nexus::claude_native_forwarder",
-                                    session = %session_for_log,
-                                    "native transcript full-prefix continuity mismatch detected off hot path; revoking model reporting fail-closed"
+                        let current_fp = checkpoint.file_stat_fingerprint();
+                        let should_run = {
+                            let guard = scrub_schedule
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let unchanged = current_fp.is_some()
+                                && guard.last_verified_generation == Some(generation)
+                                && guard.last_verified_fingerprint == current_fp;
+                            let cooldown = next_full_prefix_verify_cooldown(
+                                guard.last_scrub_duration,
+                                unchanged,
+                            );
+                            guard.last_completed_at.elapsed() >= cooldown
+                        };
+                        if should_run {
+                            let (owner, session_for_log, cancel, in_flight, schedule) = (
+                                owner.clone(),
+                                session.clone(),
+                                scrub_cancel.clone(),
+                                scrub_in_flight.clone(),
+                                scrub_schedule.clone(),
+                            );
+                            tokio::task::spawn_blocking(move || {
+                                let _guard = ScrubInFlightGuard(in_flight);
+                                let started = std::time::Instant::now();
+                                let outcome = checkpoint.verify_full_prefix_rate_limited(
+                                    FULL_PREFIX_VERIFY_STEP_BYTES,
+                                    FULL_PREFIX_VERIFY_STEP_PAUSE,
+                                    &cancel,
                                 );
-                                owner.revoke_model_reporting_if_generation(generation);
-                            }
-                        });
+                                let elapsed = started.elapsed();
+                                if outcome == Some(false) {
+                                    tracing::warn!(
+                                        target: "nexus::claude_native_forwarder",
+                                        session = %session_for_log,
+                                        "native transcript full-prefix continuity mismatch detected off hot path; revoking model reporting fail-closed"
+                                    );
+                                    owner.revoke_model_reporting_if_generation(generation);
+                                }
+                                let mut guard = schedule
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                guard.last_completed_at = std::time::Instant::now();
+                                guard.last_scrub_duration = elapsed;
+                                if outcome == Some(true) {
+                                    guard.last_verified_generation = Some(generation);
+                                    guard.last_verified_fingerprint = current_fp;
+                                }
+                            });
+                        } else {
+                            scrub_in_flight.store(false, Ordering::SeqCst);
+                        }
                     } else {
                         scrub_in_flight.store(false, Ordering::SeqCst);
                     }
@@ -4603,5 +4676,28 @@ impl Drop for PromptWriteGuard<'_> {
             state.model_switch.hook_len = None;
             self.owner.notify.notify_waiters();
         }
+    }
+}
+
+#[cfg(test)]
+mod full_prefix_verify_schedule_tests {
+    use super::*;
+
+    #[test]
+    fn cooldown_bounds_duty_cycle_for_large_transcripts_and_backs_off_when_unchanged() {
+        assert_eq!(
+            next_full_prefix_verify_cooldown(Duration::from_millis(50), false),
+            DEFAULT_FULL_PREFIX_VERIFY_INTERVAL
+        );
+        // A 23-second scrub on a ~600 MB transcript must wait >= 230s (<=10% duty cycle).
+        assert_eq!(
+            next_full_prefix_verify_cooldown(Duration::from_secs(23), false),
+            Duration::from_secs(230)
+        );
+        // An unchanged transcript backs off to at least 10 minutes.
+        assert_eq!(
+            next_full_prefix_verify_cooldown(Duration::from_secs(23), true),
+            FULL_PREFIX_VERIFY_UNCHANGED_INTERVAL
+        );
     }
 }

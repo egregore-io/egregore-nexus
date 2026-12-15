@@ -1222,8 +1222,9 @@ impl<'a> CommandIntents<'a> {
             .identity_conn()
             .query(
                 &format!(
-                    "SELECT {COLUMNS} FROM command_intents WHERE kind = ?1 AND \
-                     (status = 'pending' OR (status = 'claimed' AND lease_until <= ?2)) \
+                    "SELECT {COLUMNS} FROM command_intents WHERE kind = ?1 \
+                     AND status IN ('pending', 'claimed') \
+                     AND (status = 'pending' OR lease_until <= ?2) \
                      AND {PROMPT_RECLAIM_SAFE} \
                      ORDER BY created_at ASC"
                 ),
@@ -2080,8 +2081,9 @@ impl<'a> CommandIntents<'a> {
         Ok(reaped)
     }
 
-    /// Delete terminal `inbox.subscription_next` rows older than `cutoff_timestamp`, bounded to at
-    /// most `limit` rows per sweep so maintenance never stalls the identity write lane.
+    /// Delete terminal high-volume inbox subscription rows (`inbox.subscription_next`,
+    /// `inbox.subscribe`, `inbox.unsubscribe`) older than `cutoff_timestamp`, bounded to at most
+    /// `limit` rows per sweep so maintenance never stalls the identity write lane.
     pub async fn reap_terminal_subscription_next_older_than(
         &self,
         cutoff_timestamp: i64,
@@ -2094,27 +2096,19 @@ impl<'a> CommandIntents<'a> {
             .store
             .begin_identity_write_txn("command_intents_reap_subscription_next")
             .await?;
-        tx.execute(
-            "DELETE FROM command_intent_events WHERE command_id IN ( \
-               SELECT command_id FROM command_intents \
-               WHERE kind = ?1 \
-                 AND status IN ('done', 'error', 'cancelled') \
-                 AND completed_at IS NOT NULL \
-                 AND completed_at <= ?2 \
-               ORDER BY completed_at ASC \
-               LIMIT ?3 \
-             )",
-            params![
-                crate::command_kinds::inbox::SUBSCRIPTION_NEXT,
-                cutoff_timestamp,
-                limit
-            ],
-        )
-        .await?;
-        let reaped = tx
-            .execute(
-                "DELETE FROM command_intents \
-                 WHERE command_id IN ( \
+        let kinds = [
+            crate::command_kinds::inbox::SUBSCRIPTION_NEXT,
+            crate::command_kinds::inbox::SUBSCRIBE,
+            crate::command_kinds::inbox::UNSUBSCRIBE,
+        ];
+        let mut remaining = limit;
+        let mut total_reaped = 0u64;
+        for kind in kinds {
+            if remaining <= 0 {
+                break;
+            }
+            tx.execute(
+                "DELETE FROM command_intent_events WHERE command_id IN ( \
                    SELECT command_id FROM command_intents \
                    WHERE kind = ?1 \
                      AND status IN ('done', 'error', 'cancelled') \
@@ -2123,15 +2117,29 @@ impl<'a> CommandIntents<'a> {
                    ORDER BY completed_at ASC \
                    LIMIT ?3 \
                  )",
-                params![
-                    crate::command_kinds::inbox::SUBSCRIPTION_NEXT,
-                    cutoff_timestamp,
-                    limit
-                ],
+                params![kind, cutoff_timestamp, remaining],
             )
             .await?;
+            let reaped = tx
+                .execute(
+                    "DELETE FROM command_intents \
+                     WHERE command_id IN ( \
+                       SELECT command_id FROM command_intents \
+                       WHERE kind = ?1 \
+                         AND status IN ('done', 'error', 'cancelled') \
+                         AND completed_at IS NOT NULL \
+                         AND completed_at <= ?2 \
+                       ORDER BY completed_at ASC \
+                       LIMIT ?3 \
+                     )",
+                    params![kind, cutoff_timestamp, remaining],
+                )
+                .await?;
+            total_reaped = total_reaped.saturating_add(reaped);
+            remaining = remaining.saturating_sub(i64::try_from(reaped).unwrap_or(i64::MAX));
+        }
         tx.commit().await?;
-        Ok(reaped)
+        Ok(total_reaped)
     }
 }
 
