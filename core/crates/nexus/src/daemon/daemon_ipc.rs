@@ -3008,7 +3008,7 @@ async fn resolve_registered_client_key(
                     }
                 }
                 if binding.tier_version > 0 {
-                    resolved_tier = binding.t1234_tier();
+                    resolved_tier = binding.effective_tier();
                 }
             }
             Caller {

@@ -410,7 +410,7 @@ async function getCapabilities({ deps }: HandlerCtx) {
         transports: { version: 1, providers: [...(deps.transportStates?.() ?? [])] },
         permissions: {
           version: 1,
-          module: "t1234",
+          module: "permissions",
           authorize: true,
           minNexusVersion: "8.3.4",
         },

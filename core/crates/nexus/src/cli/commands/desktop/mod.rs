@@ -1435,12 +1435,12 @@ pub fn install_desktop_config(args: &InstallArgs) -> Result<InstallSummary, Stri
                 dry_run: args.dry_run,
                 written_files: vec![cfg_path.display().to_string()],
                 next_steps: vec![
-                    "Claude Desktop Code mode does not pass --dangerously-load-development-channels for custom local MCP channels (T-1122). Use the watcher fallback for Claude Desktop:".into(),
+                    "Claude Desktop Code mode does not pass --dangerously-load-development-channels for custom local MCP channels. Use the watcher fallback for Claude Desktop:".into(),
                     format!(
                         "{} desktop bridge --mode watch --as {} --project {} --client-key {}",
                         nexus_bin, args.name, args.project, client_key
                     ),
-                    "For native channel push without a watcher, run hand-started Claude Code CLI with `--dangerously-load-development-channels server:nexus-bus` (T-1122).".into(),
+                    "For native channel push without a watcher, run hand-started Claude Code CLI with `--dangerously-load-development-channels server:nexus-bus`.".into(),
                 ],
             })
         }

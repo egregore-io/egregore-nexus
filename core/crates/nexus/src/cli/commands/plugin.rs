@@ -19,7 +19,7 @@ use crate::cli::{
 
 #[derive(Subcommand, Debug)]
 pub enum PluginCmd {
-    /// Install a plugin from a local directory or local .tar.gz/.zip archive (verifying T-1234 gate and SHA-256).
+    /// Install a plugin from a local directory or local .tar.gz/.zip archive (verifying Gateway permissions gate and SHA-256).
     Add {
         /// Local package directory or local .tar.gz/.zip archive path (remote URLs refused in v1).
         source: String,

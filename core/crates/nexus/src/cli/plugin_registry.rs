@@ -550,7 +550,7 @@ pub fn resolve_loopback_gateway_addr(nexus_home: &Path) -> Result<(String, u16),
     let gw_file = nexus_home.join("gateway.json");
     let bytes = read_regular_file_bounded(&gw_file, 64 * 1024).map_err(|_| {
         err_invalid(format!(
-            "missing compatible Nexus Gateway T-1234 permission module: {} not found (start Nexus Gateway >= 8.3.4 first)",
+            "missing compatible Nexus Gateway permissions module: {} not found (start Nexus Gateway >= 8.3.4 first)",
             gw_file.display()
         ))
     })?;
@@ -595,7 +595,7 @@ fn parse_loopback_url(raw: &str) -> Result<(String, u16), ContractError> {
     let is_loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
     if !is_loopback {
         return Err(err_invalid(format!(
-            "refusing non-loopback Gateway host '{host}' for T-1234 compatibility check"
+            "refusing non-loopback Gateway host '{host}' for Gateway permissions compatibility check"
         )));
     }
     let port: u16 = port_str
@@ -624,7 +624,7 @@ async fn http_get_json_loopback(
         .map_err(|_| err_invalid(format!("timed out connecting to Nexus Gateway at {addr}")))?
         .map_err(|e| {
             err_invalid(format!(
-                "Nexus Gateway is unreachable at {addr} (T-1234 permission module check failed): {e}"
+                "Nexus Gateway is unreachable at {addr} (Gateway permissions module check failed): {e}"
             ))
         })?;
     let req = format!(
@@ -697,7 +697,7 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, ContractError> {
     Ok(out)
 }
 
-/// Verify loopback Gateway exposes a compatible T-1234 `authorize()` permission module.
+/// Verify loopback Gateway exposes a compatible `authorize()` permissions module.
 pub async fn verify_gateway_permissions(
     nexus_home: &Path,
     req: &GatewayPermissionsRequirement,
@@ -715,7 +715,10 @@ pub async fn verify_gateway_permissions(
                 .get("authorize")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if module == req.module && version >= req.min_version && authorize {
+            let module_compatible = module == req.module
+                || ((module == "permissions" || module == "t1234")
+                    && (req.module == "permissions" || req.module == "t1234"));
+            if module_compatible && version >= req.min_version && authorize {
                 return Ok(());
             }
             return Err(err_invalid(format!(
@@ -732,13 +735,13 @@ pub async fn verify_gateway_permissions(
             .or_else(|| health.pointer("/data/permissionsVersion"))
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
-        if req.module == "t1234" && version >= req.min_version {
+        if (req.module == "permissions" || req.module == "t1234") && version >= req.min_version {
             return Ok(());
         }
     }
 
     Err(err_invalid(format!(
-        "refusing plugin operation: Nexus Gateway at http://{host}:{port} does not advertise compatible T-1234 permission module '{}' >= v{} (upgrade/start Nexus Gateway >= 8.3.4)",
+        "refusing plugin operation: Nexus Gateway at http://{host}:{port} does not advertise compatible Gateway permissions module '{}' >= v{} (upgrade/start Nexus Gateway >= 8.3.4)",
         req.module, req.min_version
     )))
 }
@@ -1345,7 +1348,7 @@ mod tests {
                     let mut buf = [0u8; 4096];
                     let _ = sock.read(&mut buf).await;
                     let body = if t1234_ok {
-                        r#"{"protocol":{"surfaces":{"permissions":{"version":1,"module":"t1234","authorize":true}}}}"#
+                        r#"{"protocol":{"surfaces":{"permissions":{"version":1,"module":"permissions","authorize":true}}}}"#
                     } else {
                         r#"{"protocol":{"surfaces":{}}}"#
                     };
@@ -1393,7 +1396,7 @@ mod tests {
             state_dir: Some(id.into()),
             requires: PluginRequires {
                 gateway_permissions: Some(GatewayPermissionsRequirement {
-                    module: "t1234".into(),
+                    module: "permissions".into(),
                     min_version: 1,
                 }),
                 min_nexus_version: Some("8.3.28".into()),
@@ -1441,7 +1444,7 @@ mod tests {
         let err = add_plugin(&nexus_home, pkg.to_str().unwrap(), None, false, true, &nexus_bin)
             .await
             .unwrap_err();
-        assert!(err.message.contains("T-1234"), "{err:?}");
+        assert!(err.message.contains("permissions module"), "{err:?}");
         assert!(!nexus_home.join("plugins").join("mock-provider").exists());
         bad_handle.abort();
 

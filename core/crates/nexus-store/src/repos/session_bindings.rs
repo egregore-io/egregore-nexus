@@ -88,18 +88,18 @@ impl IdentityTierLevel {
         }
     }
 
-    /// Map onto the shared T-1234 `Tier` enum (`nexus-identity/src/permissions.rs`).
-    pub fn to_t1234_tier(self) -> Tier {
+    /// Map onto the shared `Tier` enum (`nexus-identity/src/permissions.rs`).
+    pub fn to_effective_tier(self) -> Tier {
         match self {
             Self::Privileged => Tier::Admin,
             Self::Agent | Self::Restricted => Tier::Agent,
         }
     }
 
-    /// Canonical T-1234 principal scopes enforced by Gateway `authorize()` (`principalHasScope`).
+    /// Canonical principal scopes enforced by Gateway `authorize()` (`principalHasScope`).
     /// Aligned 1:1 with `agent-identities` (`PRIVILEGED_AGENT_SCOPES`, `STANDARD_AGENT_SCOPES`,
     /// `RESTRICTED_AGENT_SCOPES`). Note: `admin:*` is human-only and never granted to agents.
-    pub fn t1234_scopes(self) -> Vec<String> {
+    pub fn effective_scopes(self) -> Vec<String> {
         match self {
             Self::Privileged => vec![
                 "agent:read",
@@ -192,8 +192,8 @@ impl SessionBindingRow {
         self.revoked_key_ids.iter().any(|rev| rev == key_id)
     }
 
-    pub fn t1234_tier(&self) -> Tier {
-        self.tier.to_t1234_tier()
+    pub fn effective_tier(&self) -> Tier {
+        self.tier.to_effective_tier()
     }
 }
 
@@ -477,7 +477,7 @@ impl<'a> SessionBindings<'a> {
                 }
             }
             let default_scopes =
-                serde_json::to_string(&IdentityTierLevel::Agent.t1234_scopes())
+                serde_json::to_string(&IdentityTierLevel::Agent.effective_scopes())
                     .map_err(|e| NexusError::Store(e.to_string()))?;
             tx.execute(
                 "INSERT INTO session_bindings \
@@ -598,7 +598,7 @@ impl<'a> SessionBindings<'a> {
             .await?;
         let result: Result<SessionBindingRow, NexusError> = async {
             let default_scopes =
-                serde_json::to_string(&IdentityTierLevel::Restricted.t1234_scopes())
+                serde_json::to_string(&IdentityTierLevel::Restricted.effective_scopes())
                     .map_err(|e| NexusError::Store(e.to_string()))?;
             tx.execute(
                 "INSERT INTO session_bindings \
@@ -731,7 +731,7 @@ impl<'a> SessionBindings<'a> {
             let revoked_vec: Vec<String> = merged_revoked.into_iter().collect();
             let revoked_json = serde_json::to_string(&revoked_vec)
                 .map_err(|e| NexusError::Store(e.to_string()))?;
-            let scopes = verified_level.t1234_scopes();
+            let scopes = verified_level.effective_scopes();
             let scopes_json =
                 serde_json::to_string(&scopes).map_err(|e| NexusError::Store(e.to_string()))?;
 
@@ -914,7 +914,7 @@ mod tests {
         };
         let out1 = repo.update_auth(&req1, &op_pk, 1003).await.unwrap();
         assert_eq!(out1.binding.tier, IdentityTierLevel::Privileged);
-        assert_eq!(out1.binding.t1234_tier(), Tier::Admin);
+        assert_eq!(out1.binding.effective_tier(), Tier::Admin);
         assert_eq!(out1.binding.tier_version, 1);
 
         // 5. Tampered signature or wrong operator key fails closed
@@ -939,7 +939,7 @@ mod tests {
         let out2 = repo.update_auth(&req2, &op_pk, 1005).await.unwrap();
         assert!(out2.tier_downgraded);
         assert_eq!(out2.binding.tier, IdentityTierLevel::Restricted);
-        assert_eq!(out2.binding.t1234_tier(), Tier::Agent);
+        assert_eq!(out2.binding.effective_tier(), Tier::Agent);
         assert_eq!(
             out2.binding.scopes,
             vec!["agent:read", "message:read", "search:read"]

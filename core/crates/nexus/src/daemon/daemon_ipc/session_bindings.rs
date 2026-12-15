@@ -267,9 +267,9 @@ pub(super) async fn handle_query(
                 Ok(outcome) => outcome,
                 Err(error) => return store_failure(request_id, error.to_contract_error()),
             };
-            // Synchronize live session row tier to the T-1234 mapped tier so next-request
+            // Synchronize live session row tier to the mapped effective tier so next-request
             // daemon authorization sees the updated tier immediately.
-            let t1234_tier = match outcome.binding.t1234_tier() {
+            let effective_tier = match outcome.binding.effective_tier() {
                 Tier::Admin => "admin",
                 Tier::System => "system",
                 Tier::Agent => "agent",
@@ -279,7 +279,7 @@ pub(super) async fn handle_query(
                 .conn
                 .execute(
                     "UPDATE sessions SET tier = ?1 WHERE agent_id = ?2",
-                    libsql::params![t1234_tier, outcome.binding.agent_id.clone()],
+                    libsql::params![effective_tier, outcome.binding.agent_id.clone()],
                 )
                 .await;
             // Sync live MCP Hub tokens on any tier change (upgrade or downgrade) or key revocation.
