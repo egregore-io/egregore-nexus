@@ -84,6 +84,11 @@ import { makeAcpContextOwnerResolver } from "@server/acp/contextOwner";
 export { identityFromBearer, bearerFromAuthorization } from "@server/auth/requestIdentity";
 import { handleSessionEvents, type SessionEventsDeps } from "@server/stream/sessionEvents";
 import { handleMemberEvents } from "@server/stream/memberEvents";
+import {
+  handleLogsCatalogHttp,
+  handleLogsHttpQuery,
+  handleLogsSseStream,
+} from "@server/logging/nexusLogsDb";
 import type { GatewayChangeBus } from "@server/store/changeBus";
 import { createDaemonSourceRegistry } from "@server/source/daemonRegistry";
 import {
@@ -2225,6 +2230,41 @@ export function makeDispatch(deps: DispatchDeps) {
       });
     }
 
+    if (
+      apiReq.method.toUpperCase() === "GET"
+      && (
+        apiReq.path === "/api/v1/logs"
+        || apiReq.path === "/api/v1/logs/stream"
+        || apiReq.path === "/api/v1/logs/catalog"
+      )
+    ) {
+      if (!apiReq.caller) {
+        return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
+      }
+      if (!isOperatorControlCaller(apiReq.caller) && !isOwnerPasskeyCaller(apiReq.caller)) {
+        return json({ error: { code: "forbidden", message: "operator access required for logs" } }, 403);
+      }
+      if (apiReq.path === "/api/v1/logs/catalog") {
+        return handleLogsCatalogHttp();
+      }
+      if (apiReq.path === "/api/v1/logs/stream") {
+        const logDb = deps.canonicalDb
+          ? await Promise.resolve().then(() => deps.canonicalDb!())
+          : await deps.db();
+        const boundRequest = await bindDeviceSseStream(
+          request,
+          apiReq.caller,
+          deps.deviceSessionHub ?? sharedDeviceSessionHub,
+          { db: logDb, now: deps.now },
+        );
+        if (boundRequest.signal.aborted && !request.signal.aborted) {
+          return json({ error: { code: "device_revoked", message: "device session is no longer active" } }, 403);
+        }
+        return handleLogsSseStream(boundRequest);
+      }
+      return handleLogsHttpQuery(request);
+    }
+
     const res = await handle(apiReq, {
       db: deps.readDb ?? dbGetter,
       canonicalDb: deps.canonicalDb,
@@ -2538,6 +2578,12 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
     return {};
   }
   if (method === "GET" && path === "/api/v1/members/events") {
+    return { action: "message.read" };
+  }
+  if (
+    method === "GET"
+    && (path === "/api/v1/logs" || path === "/api/v1/logs/stream" || path === "/api/v1/logs/catalog")
+  ) {
     return { action: "message.read" };
   }
   if (

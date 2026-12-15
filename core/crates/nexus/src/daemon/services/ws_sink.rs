@@ -363,7 +363,16 @@ impl WsSink {
             } => {
                 let session = match Sessions::new(store).find_by_session_id(session_id).await {
                     Ok(Some(row)) if row.is_agent() && row.agent_id.is_some() => row,
-                    Ok(Some(_)) | Ok(None) | Err(_) => return Vec::new(),
+                    Ok(Some(_)) | Ok(None) => return Vec::new(),
+                    Err(error) => {
+                        tracing::warn!(
+                            event = "store.error",
+                            session_id = %session_id.0,
+                            %error,
+                            "ws_sink failed to load session for AgentStatus projection"
+                        );
+                        return Vec::new();
+                    }
                 };
                 let runtime = match AgentRuntimes::new(store)
                     .find_by_runtime_id(&session_id.0)
@@ -372,7 +381,16 @@ impl WsSink {
                     Ok(Some(row)) if Some(row.agent_id.as_str()) == session.agent_id.as_deref() => {
                         row
                     }
-                    Ok(Some(_)) | Ok(None) | Err(_) => return Vec::new(),
+                    Ok(Some(_)) | Ok(None) => return Vec::new(),
+                    Err(error) => {
+                        tracing::warn!(
+                            event = "store.error",
+                            session_id = %session_id.0,
+                            %error,
+                            "ws_sink failed to load runtime for AgentStatus projection"
+                        );
+                        return Vec::new();
+                    }
                 };
                 vec![lifecycle_effect(
                     "presence",

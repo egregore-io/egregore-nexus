@@ -159,6 +159,8 @@ pub enum Command {
     /// Connect external desktop-app agents (OpenCode, Codex, Claude Desktop) to Nexus.
     #[command(subcommand)]
     Desktop(commands::desktop::DesktopCmd),
+    /// Read, filter, tail, and archive unified Nexus structured logs (`$NEXUS_HOME/logs/logs.db`).
+    Logs(commands::logs::LogsArgs),
 }
 
 /// `nexus msg <command>`: every messaging command. Flags and output match the hidden pre-1.0 flat
@@ -343,6 +345,7 @@ pub async fn run(cli: Cli) -> ExitCode {
         Command::McpHub(a) => commands::mcp_hub::run(a, json).await,
         Command::McpProxy(a) => commands::mcp_proxy::run_mcp_proxy(a).await,
         Command::Desktop(c) => commands::desktop::run(c, json).await,
+        Command::Logs(a) => commands::logs::run(a, json).await,
     }
 }
 

@@ -885,6 +885,9 @@ impl HoldWarnTracker {
             self.last_warned_at = Some(now);
             tracing::warn!(
                 target: "nexus_dispatch::loop",
+                event = "delivery.queue.held",
+                outcome = "held",
+                session_id = %session,
                 session = %session,
                 agent_state = ?state,
                 reason,
@@ -896,6 +899,9 @@ impl HoldWarnTracker {
             self.suppressed_wakes = self.suppressed_wakes.saturating_add(1);
             tracing::debug!(
                 target: "nexus_dispatch::loop",
+                event = "delivery.queue.held",
+                outcome = "held",
+                session_id = %session,
                 session = %session,
                 agent_state = ?state,
                 reason,
@@ -945,6 +951,9 @@ impl DeferredLoopTracker {
             self.last_warned_at = Some(now);
             tracing::warn!(
                 target: "nexus_dispatch::loop",
+                event = "delivery.queue.deferred",
+                outcome = "held",
+                session_id = %session,
                 session = %session,
                 ?agent_state,
                 %reason,

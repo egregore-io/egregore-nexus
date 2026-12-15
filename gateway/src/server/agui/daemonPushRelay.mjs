@@ -623,7 +623,13 @@ class DaemonPushConnection {
       const reportError = (error) => {
         if (this.#agentHook !== hook || this.#socket !== socket) return;
         // Consumer diagnostics must not interrupt framing or reject dispatch cleanup.
-        try { hook.onError(error); } catch {}
+        try {
+          hook.onError(error);
+        } catch (diagErr) {
+          process.stderr.write(
+            `[gateway:relay] agent.hook onError threw: ${diagErr instanceof Error ? diagErr.message : String(diagErr)}\n`,
+          );
+        }
       };
       const bytes = Buffer.byteLength(JSON.stringify(frame), "utf8");
       if (bytes > 8 * 1024 * 1024 || hook.pending >= 16 || hook.bytes + bytes > 16 * 1024 * 1024) {

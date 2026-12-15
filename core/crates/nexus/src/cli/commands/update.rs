@@ -36,7 +36,69 @@ pub async fn run(args: UpdateArgs, json: bool) -> ExitCode {
         );
     }
 
+    let started = std::time::Instant::now();
+    let nexus_home = nexus_common::resolve_nexus_home();
+    let node = std::env::var("HOSTNAME").unwrap_or_else(|_| "local".into());
+    let trace_id = nexus_common::new_trace_id();
+    let mut start_rec = nexus_common::StructuredLogRecord::new(
+        nexus_common::LogLevel::Info,
+        "installer",
+        "install.step.start",
+        format!("starting nexus update (check={})", args.check),
+        &node,
+    );
+    start_rec.trace_id = Some(trace_id.clone());
+    start_rec.data = Some(serde_json::json!({
+        "check_only": args.check,
+        "method": format!("{:?}", context.method),
+    }));
+    let _ = nexus_store::logs_db::append_emergency_spool(&nexus_home, "installer", &[start_rec]);
+
     let result = execute_system_update(&context, args.check).await;
+    let is_ok = matches!(
+        result.report.status,
+        UpdateStatus::Current | UpdateStatus::Available | UpdateStatus::Updated
+    );
+    let mut done_rec = nexus_common::StructuredLogRecord::new(
+        if is_ok {
+            nexus_common::LogLevel::Info
+        } else {
+            nexus_common::LogLevel::Error
+        },
+        "installer",
+        if is_ok {
+            "install.step.ok"
+        } else {
+            "install.step.fail"
+        },
+        format!(
+            "nexus update finished with status {:?} (current={} target={})",
+            result.report.status,
+            result.report.current_version,
+            result.report.target_version.as_deref().unwrap_or("none")
+        ),
+        &node,
+    );
+    done_rec.trace_id = Some(trace_id);
+    done_rec.duration_ms = Some(started.elapsed().as_millis() as i64);
+    done_rec.outcome = Some(if is_ok {
+        nexus_common::LogOutcome::Ok
+    } else {
+        nexus_common::LogOutcome::Fail
+    });
+    if let Some(err) = result.report.error.as_ref() {
+        done_rec.error = Some(nexus_common::LogErrorDetail {
+            kind: "update_error".into(),
+            code: Some(err.code.clone()),
+            message: err.message.clone(),
+            exit_code: Some(i32::from(result.exit_code)),
+            signal: None,
+            http_status: None,
+            stderr_tail: None,
+            cause: err.cause.as_ref().map(|c| format!("{c:?}")),
+        });
+    }
+    let _ = nexus_store::logs_db::append_emergency_spool(&nexus_home, "installer", &[done_rec]);
     render_report(&result.report, result.exit_code, json)
 }
 

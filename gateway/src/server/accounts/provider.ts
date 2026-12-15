@@ -15,6 +15,7 @@ import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
 import { GatewayError } from "@server/api/http";
+import { emitGatewayLog, truncateStderrTail } from "../logging/nexusLogsDb";
 
 export const ACCOUNTS_PROVIDER_CAPABILITY = "accounts.provider";
 const MAX_OUTPUT_BYTES = 256 * 1024;
@@ -156,7 +157,19 @@ function readRegistry(nexusHome: string): StoredPluginRegistry | null {
     const parsed = JSON.parse(raw) as StoredPluginRegistry;
     if (!parsed || typeof parsed !== "object" || parsed.schemaVersion !== 1) return null;
     return parsed;
-  } catch {
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      emitGatewayLog({
+        level: "warn",
+        event: "plugin.http.error",
+        summary: `failed to read plugin registry at ${regPath}`,
+        outcome: "fail",
+        error: {
+          kind: "registry_read_error",
+          message: err instanceof Error ? err.message : String(err),
+        },
+      });
+    }
     return null;
   }
 }
@@ -340,11 +353,27 @@ async function execBoundedJsonRpc(
       finish(new GatewayError(503, `failed to spawn plugin binary: ${err.message}`));
     });
 
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
       if (settled) return;
       const stdoutText = Buffer.concat(stdoutChunks).toString("utf8").trim();
       const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
       if (code !== 0) {
+        emitGatewayLog({
+          level: "warn",
+          event: "plugin.http.error",
+          summary: `plugin subprocess exited with code=${code ?? "null"} signal=${signal ?? "none"}`,
+          outcome: "fail",
+          error: {
+            kind: "plugin_subprocess_exit",
+            message: stderrText.split("\n")[0]?.slice(0, 200) || `exit status ${code}`,
+            exit_code: code,
+            signal,
+            stderr_tail: truncateStderrTail(stderrText),
+          },
+          data: {
+            command: args[0] ?? "plugin",
+          },
+        });
         // Try parsing structured error from stdout/stderr without leaking raw secrets.
         const rawErr = stdoutText || stderrText;
         if (rawErr.includes("operator_key_unavailable")) {

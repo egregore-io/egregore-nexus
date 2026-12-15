@@ -119,6 +119,12 @@ import {
   stopGatewayHotCache,
 } from "../recording/hotCacheRuntime";
 import { sessionFanout } from "../stream/sessionFanout";
+import {
+  emitGatewayLog,
+  extractOrMintTraceId,
+  NEXUS_TRACE_HEADER,
+  withTraceContext,
+} from "../logging/nexusLogsDb";
 
 let activeCommandQueueHub:
   | {
@@ -937,18 +943,39 @@ async function handleNodeRequest(
         return;
       }
     }
-    const response = await runWithSocketLocality(
-      {
-        remoteAddress: req.socket?.remoteAddress ?? null,
-        forwarded: hasForwardedProxyHeaders(req.headers),
-      },
-      async () => {
-        const request = await nodeRequestToFetch(req, abort.signal);
-        return handleHeadlessGatewayRequest(request, dispatchers);
-      },
+    const traceId = extractOrMintTraceId(req.headers);
+    const response = await withTraceContext(traceId, () =>
+      runWithSocketLocality(
+        {
+          remoteAddress: req.socket?.remoteAddress ?? null,
+          forwarded: hasForwardedProxyHeaders(req.headers),
+        },
+        async () => {
+          const request = await nodeRequestToFetch(req, abort.signal);
+          return handleHeadlessGatewayRequest(request, dispatchers);
+        },
+      ),
     );
+    if (!res.headersSent) {
+      res.setHeader(NEXUS_TRACE_HEADER, traceId);
+    }
     await writeFetchResponse(res, response);
   } catch (err) {
+    emitGatewayLog({
+      level: "error",
+      event: "gateway.http.error",
+      summary: `unhandled gateway HTTP error on ${req.method ?? "GET"} ${req.url ?? "/"}`,
+      outcome: "fail",
+      error: {
+        kind: err instanceof Error ? err.name : "Error",
+        message: err instanceof Error ? err.message : String(err),
+        http_status: 500,
+      },
+      data: {
+        method: req.method ?? "GET",
+        path: (req.url ?? "/").split("?")[0],
+      },
+    });
     if (res.destroyed) return;
     const message = err instanceof Error ? err.message : "gateway request failed";
     await writeFetchResponse(res, json({ error: { code: "internal_error", message } }, 500));

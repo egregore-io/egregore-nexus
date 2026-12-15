@@ -663,9 +663,18 @@ where
     }
     let shutdown = matches!(&request.call, DaemonIpcCall::Query { method, .. }
         if method == "local.daemon.shutdown");
-    let response = tokio::select! {
-        response=handle_request_inner(&state,&expected_token,request,&provenance,probe.as_ref(),boot_secrets.as_deref())=>response,
-        _=state.acp_channel_shutdown.cancelled()=>return Ok(()),
+    let trace_id = extract_ipc_trace_id(&request);
+    let ipc_span = tracing::info_span!(
+        "daemon_ipc",
+        trace_id = trace_id.as_deref().unwrap_or(""),
+        request_id = %request.request_id
+    );
+    let response = {
+        use tracing::Instrument as _;
+        tokio::select! {
+            response=handle_request_inner(&state,&expected_token,request,&provenance,probe.as_ref(),boot_secrets.as_deref()).instrument(ipc_span)=>response,
+            _=state.acp_channel_shutdown.cancelled()=>return Ok(()),
+        }
     };
     let written = tokio::select! {
         result=write_response_frame(&mut stream,&response)=>result,
@@ -677,6 +686,26 @@ where
         state.request_shutdown();
     }
     written
+}
+
+fn extract_ipc_trace_id(request: &DaemonIpcRequest) -> Option<String> {
+    if let DaemonIpcCall::Query { params, .. } = &request.call {
+        for key in ["traceId", "trace_id"] {
+            if let Some(val) = params.get(key).and_then(|v| v.as_str()).map(str::trim) {
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    let req_id = request.request_id.trim();
+    if req_id.starts_with("tr_") {
+        let base = req_id.split(':').next().unwrap_or(req_id).trim();
+        if !base.is_empty() {
+            return Some(base.to_string());
+        }
+    }
+    None
 }
 
 /// Error ACKs own the same shutdown boundary as successful ordinary exchanges. A peer which

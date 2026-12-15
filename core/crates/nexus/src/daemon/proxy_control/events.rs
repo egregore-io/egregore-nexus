@@ -48,6 +48,9 @@ pub struct ProxyDeliveryEvent {
     /// Optional concise human-readable reason.
     #[serde(default)]
     pub reason: Option<String>,
+    /// Optional end-to-end correlation ID propagated from Lens/Gateway (`x-nexus-trace-id`).
+    #[serde(default)]
+    pub trace_id: Option<String>,
     /// Event timestamp (epoch ms); defaults to daemon `now()`.
     #[serde(default)]
     pub ts: Option<i64>,
@@ -171,24 +174,31 @@ pub async fn ingest_proxy_event(
     if kind == "proxy_error" {
         tracing::warn!(
             target: "nexus::delivery",
+            event = "delivery.proxy.error",
+            outcome = "fail",
             event_kind = kind,
             delivery_tier = %tier,
             delivery_state = delivery_state,
+            trace_id = event.trace_id.as_deref().unwrap_or(""),
             session_id = %resolved_session_id,
             agent_id = agent_id.as_deref().unwrap_or(""),
             client_message_id = event.client_message_id.as_deref().unwrap_or(""),
             provider = event.provider.as_deref().unwrap_or(""),
             status = ?event.status,
             error_kind = event.error_kind.as_deref().unwrap_or(""),
+            error = reason.as_deref().unwrap_or("upstream proxy error"),
             retry_after_ms = ?event.retry_after_ms,
             "proxy upstream error reported to daemon"
         );
     } else {
         tracing::info!(
             target: "nexus::delivery",
+            event = "delivery.proxy.input_seen",
+            outcome = "ok",
             event_kind = kind,
             delivery_tier = %tier,
             delivery_state = delivery_state,
+            trace_id = event.trace_id.as_deref().unwrap_or(""),
             session_id = %resolved_session_id,
             agent_id = agent_id.as_deref().unwrap_or(""),
             client_message_id = event.client_message_id.as_deref().unwrap_or(""),

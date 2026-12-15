@@ -217,6 +217,15 @@ impl AppState {
                 break;
             }
             if supervisor.bound_harness_alive(&sid) == Some(false) {
+                tracing::warn!(
+                    target: "nexus::presence",
+                    event = "session.dead_probe",
+                    outcome = "error",
+                    session_id = %sid,
+                    agent = %row.name.as_deref().unwrap_or(""),
+                    prior_presence = %row.presence.as_deref().unwrap_or("unknown"),
+                    "bound harness process is no longer alive"
+                );
                 if row.presence.as_deref() == Some("not_responding") {
                     // Preserve `not_responding` set by periodic health / startup-revive; only
                     // reap the exited backend handle without overwriting presence to `offline`.
