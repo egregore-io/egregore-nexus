@@ -1011,6 +1011,13 @@ pub trait AgentTurnExecutionPort: Send + Sync {
         }
     }
 
+    /// True when the bound adapter has no locally active turn and no unresolved wire prompt
+    /// requests (e.g. a freshly opened or resumed headless ACP session). Prevents stale
+    /// `agent_session_turns` streaming rows from making an idle session appear busy (T-1422).
+    fn is_idle_for_queue(&self, _recipient: &SessionId) -> bool {
+        false
+    }
+
     /// Observe live TUI native queue tray and send-now state for headed harnesses (T-1095/T-1120).
     /// Returns `None` for harnesses without a TUI queue tray.
     fn observe_native_queue(&self, _recipient: &SessionId) -> Option<crate::NativeQueueState> {

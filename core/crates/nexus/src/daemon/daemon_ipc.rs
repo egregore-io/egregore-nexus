@@ -2066,6 +2066,19 @@ async fn handle_local_session_queue_read(
                                 snapshot.turn_active = false
                             }
                             nexus_contracts::TurnState::NativeOpen => snapshot.turn_active = true,
+                            nexus_contracts::TurnState::Unknown
+                                if state.agent.is_idle_for_queue(&sid) =>
+                            {
+                                if snapshot.turn_active {
+                                    tracing::info!(
+                                        target: "nexus::queue",
+                                        session_id = %sid,
+                                        reason = "cleared_stale_turn_active_for_idle_acp_session",
+                                        "cleared stale turn_active on queue snapshot for idle ACP session (T-1422)"
+                                    );
+                                }
+                                snapshot.turn_active = false;
+                            }
                             _ => {}
                         }
                         snapshot.observation = Some(

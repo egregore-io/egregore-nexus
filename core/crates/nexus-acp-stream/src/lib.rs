@@ -140,7 +140,9 @@ impl AcpBlockIdTracker {
                 }
             }
             // Metadata/status updates can interleave mid-turn without splitting the assistant block.
-            AgentUpdateKind::Commands | AgentUpdateKind::Compaction => {}
+            AgentUpdateKind::Commands
+            | AgentUpdateKind::Compaction
+            | AgentUpdateKind::DeliveryStatus => {}
             // Only a new, unseen tool call closes the active text/thinking block; subsequent
             // progress/output/completion updates for an already-seen tool call ID leave the
             // active assistant block intact so interleaved tool updates do not split one reply.

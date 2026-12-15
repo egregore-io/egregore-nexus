@@ -52,7 +52,7 @@ const DEFAULT_MAX_COOLDOWN_MS = 30_000;
 const defaultMonotonicNow = (): number => performance.now();
 
 const ALLOWED_EVENT_KINDS = new Set([
-  "text", "thinking", "user_input", "tool_call", "plan", "commands", "turn_end", "compaction",
+  "text", "thinking", "user_input", "tool_call", "plan", "commands", "turn_end", "compaction", "delivery_status",
 ]);
 const SAFE_TOKEN_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 

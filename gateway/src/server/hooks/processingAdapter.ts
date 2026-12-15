@@ -123,6 +123,7 @@ function validateDocument(value: unknown, event: unknown, code: Failure): assert
       if (typeof data.operationId !== "string" || !data.operationId
         || !["started", "ended", "cleared"].includes(data.phase as string)) fail(code);
       break;
+    case "delivery_status": break; // T-1422 tiered delivery/error status, read-only like turn_end.
     default: fail(code);
   }
 }

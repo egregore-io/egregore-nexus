@@ -333,6 +333,7 @@ impl ProcessingDocument {
                         Some("started" | "ended" | "cleared")
                     )
             }
+            AgentUpdateKind::DeliveryStatus => true,
         };
         if valid_purpose && valid_data {
             Ok(())
@@ -441,7 +442,8 @@ pub fn resolve_processing_result(
                 // observation-only.
                 AgentUpdateKind::Commands
                 | AgentUpdateKind::TurnEnd
-                | AgentUpdateKind::Compaction => &[],
+                | AgentUpdateKind::Compaction
+                | AgentUpdateKind::DeliveryStatus => &[],
             };
             let mut before = request.document.data.clone();
             let mut after = document.data.clone();

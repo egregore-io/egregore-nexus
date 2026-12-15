@@ -1578,6 +1578,7 @@ async fn settle_bus_at_first_model_event<G: Send + 'static>(
     let has_bus_batch = bus_batch.is_some();
     let (receipt_tx, receipt_rx) = tokio::sync::oneshot::channel();
     let session = recipient.clone();
+    let post_settle_events = events.clone();
     let mut turn = tokio::spawn(async move {
         let (result, outcome, final_text) = relay_turn(
             adapter,
@@ -1676,12 +1677,38 @@ async fn settle_bus_at_first_model_event<G: Send + 'static>(
                     }
                     Ok((Ok(()), None)) => {}
                     Ok((Err(error), completed)) => {
+                        let error_message = error.to_string();
                         tracing::warn!(
-                            target: "nexus_agent::inject",
-                            session = %session,
-                            error = %error,
+                            target: "nexus::delivery",
+                            session_id = %session,
+                            delivery_tier = "acp",
+                            error = %error_message,
                             "ACP turn ended with an error after its bus input was delivered"
                         );
+                        post_settle_events
+                            .emit(WsEvent::AgentUpdate {
+                                session_id: session.clone(),
+                                kind: AgentUpdateKind::DeliveryStatus,
+                                data: serde_json::json!({
+                                    "kind": "turn_error",
+                                    "tier": "acp",
+                                    "state": "failed",
+                                    "sessionId": session.0,
+                                    "reason": error_message,
+                                    "ts": nexus_common::now(),
+                                }),
+                            })
+                            .await;
+                        post_settle_events
+                            .emit(WsEvent::AgentUpdate {
+                                session_id: session.clone(),
+                                kind: AgentUpdateKind::TurnEnd,
+                                data: serde_json::json!({
+                                    "outcome": "error",
+                                    "message": error_message,
+                                }),
+                            })
+                            .await;
                         if let (Some(completed), Some(observer)) =
                             (completed, bus_turn_observer.get())
                         {
@@ -2304,6 +2331,15 @@ impl AgentTurnExecutionPort for Agent {
                 state: nexus_contracts::TurnState::Unavailable,
                 ..Default::default()
             })
+    }
+
+    fn is_idle_for_queue(&self, recipient: &SessionId) -> bool {
+        if self.active_turns.sessions().iter().any(|s| s == recipient) {
+            return false;
+        }
+        self.adapter_for(recipient)
+            .map(|adapter| !adapter.is_turn_busy() && adapter.is_idle_for_teardown())
+            .unwrap_or(false)
     }
 
     async fn wait_for_turn_completion(&self, recipient: &SessionId) -> Result<(), ContractError> {

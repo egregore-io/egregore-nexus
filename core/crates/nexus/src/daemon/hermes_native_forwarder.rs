@@ -621,7 +621,8 @@ fn record_stats(stats: &mut HermesForwarderStats, kind: nexus_contracts::AgentUp
         nexus_contracts::AgentUpdateKind::TurnEnd => stats.turn_end_events += 1,
         nexus_contracts::AgentUpdateKind::Plan
         | nexus_contracts::AgentUpdateKind::Commands
-        | nexus_contracts::AgentUpdateKind::Compaction => {}
+        | nexus_contracts::AgentUpdateKind::Compaction
+        | nexus_contracts::AgentUpdateKind::DeliveryStatus => {}
     }
 }
 

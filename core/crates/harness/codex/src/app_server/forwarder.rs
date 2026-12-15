@@ -2111,7 +2111,9 @@ fn ensure_codex_event_id(
                 }
             }
         }
-        AgentUpdateKind::Commands | AgentUpdateKind::Compaction => {}
+        AgentUpdateKind::Commands
+        | AgentUpdateKind::Compaction
+        | AgentUpdateKind::DeliveryStatus => {}
         AgentUpdateKind::ToolCall | AgentUpdateKind::Plan | AgentUpdateKind::TurnEnd => {
             *fallback_block = None;
         }

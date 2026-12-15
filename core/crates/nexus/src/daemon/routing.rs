@@ -2447,6 +2447,14 @@ async fn route_request_inner(
                 .map_err(|error| contract_to_rpc(&error))?;
             Ok(serde_json::to_value(result).unwrap())
         }
+        "proxy.event" => {
+            let _caller = require(caller)?;
+            let event: super::proxy_control::events::ProxyDeliveryEvent = parse(p)?;
+            let ack = super::proxy_control::events::ingest_proxy_event(state, event)
+                .await
+                .map_err(|error| contract_to_rpc(&error))?;
+            Ok(serde_json::to_value(ack).unwrap())
+        }
         "mcp_hub.grant" => {
             let c = require(caller)?;
             state

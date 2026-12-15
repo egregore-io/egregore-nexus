@@ -8,6 +8,7 @@ pub mod hermes_route;
 pub mod opencode_route;
 pub mod pi_route;
 pub mod discovery;
+pub mod events;
 pub mod hmac_v1;
 pub mod registration;
 pub use client::{ControlClient, ControlClientConfig, ControlClientError, ControlClientErrorKind};
