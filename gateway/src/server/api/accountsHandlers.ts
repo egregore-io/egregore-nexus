@@ -20,6 +20,7 @@ import { authorize, isHumanOperator, isPrivilegedAgent } from "@server/permissio
 import { principalHasScope } from "@server/auth/principal";
 import { isOwnerPasskeyCaller } from "@server/devices/auth";
 import { createPluginAccountsProvider, type AccountsProviderPort } from "@server/accounts/provider";
+import { enrichAccountsWithObservedQuota } from "@server/accounts/quotaMerge";
 
 const SafeIdSchema = z
   .string()
@@ -107,14 +108,30 @@ function parseParam(raw: string | undefined, schema: z.ZodType<string>, name: st
 
 export const listAccounts: Handler = async (ctx) => {
   requireAccountsRead(ctx);
-  const result = await getProvider(ctx).listAccounts();
+  const provider = getProvider(ctx);
+  const result = await provider.listAccounts();
+  if (result.accounts.length > 0 && ctx.deps.canonicalDb) {
+    const accounts = await enrichAccountsWithObservedQuota(result.accounts, {
+      canonicalDb: ctx.deps.canonicalDb,
+      provider,
+    });
+    return ok({ ...result, accounts });
+  }
   return ok(result);
 };
 
 export const getAccount: Handler = async (ctx) => {
   requireAccountsRead(ctx);
   const id = parseParam(ctx.params.id, SafeIdSchema, "account id");
-  const account = await getProvider(ctx).getAccount(id);
+  const provider = getProvider(ctx);
+  const account = await provider.getAccount(id);
+  if (ctx.deps.canonicalDb) {
+    const [enriched] = await enrichAccountsWithObservedQuota([account], {
+      canonicalDb: ctx.deps.canonicalDb,
+      provider,
+    });
+    return ok({ account: enriched ?? account });
+  }
   return ok({ account });
 };
 

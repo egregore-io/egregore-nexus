@@ -28,12 +28,14 @@ export interface AccountsProviderCapabilitySurface {
   version: 1;
 }
 
-const AllowanceWindowSchema = z.object({
+export const AllowanceWindowSchema = z.object({
   label: z.string().min(1).max(64),
   weekly: z.boolean().optional().default(false),
   percentLeft: z.number().min(0).max(100).nullable(),
   resetsAt: z.string().nullable().optional(),
 });
+
+export type AllowanceWindow = z.infer<typeof AllowanceWindowSchema>;
 
 const AttachedIdentityViewSchema = z.object({
   agentId: z.string().min(1).max(128),
@@ -132,6 +134,11 @@ export interface AccountsProviderPort {
   pauseAccount(id: string): Promise<AccountView>;
   resumeAccount(id: string): Promise<AccountView>;
   refreshUsage(id: string): Promise<AccountView>;
+  recordObservedUsage?(
+    id: string,
+    windows: AllowanceWindow[],
+    observedAt: string,
+  ): Promise<AccountView>;
   attachIdentityAccount(
     agentId: string,
     accountId: string,
@@ -528,6 +535,15 @@ export function createPluginAccountsProvider(nexusHomeOverride?: string): Accoun
         { id },
         AccountViewSchema,
         REFRESH_USAGE_TIMEOUT_MS,
+      );
+    },
+
+    async recordObservedUsage(id: string, windows: AllowanceWindow[], observedAt: string) {
+      return callAccountsV1(
+        "accounts.recordObservedUsage",
+        { id, windows, observedAt },
+        AccountViewSchema,
+        DEFAULT_RPC_TIMEOUT_MS,
       );
     },
 
