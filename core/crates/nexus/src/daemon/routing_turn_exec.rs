@@ -519,6 +519,11 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
         self.observation_backend(recipient).observe_turn(recipient)
     }
 
+    fn is_idle_for_queue(&self, recipient: &SessionId) -> bool {
+        self.observation_backend(recipient)
+            .is_idle_for_queue(recipient)
+    }
+
     fn observe_native_queue(
         &self,
         recipient: &SessionId,
@@ -783,6 +788,7 @@ mod tests {
         inject_sessions: Vec<SessionId>,
         prompt_sessions: Vec<SessionId>,
         interrupt_sessions: Vec<SessionId>,
+        idle_sessions: Vec<SessionId>,
         liveness: Option<bool>,
     }
 
@@ -791,6 +797,9 @@ mod tests {
             let fake = FakeAcp::default();
             fake.inner.lock().unwrap().liveness = alive;
             fake
+        }
+        fn mark_idle(&self, sid: SessionId) {
+            self.inner.lock().unwrap().idle_sessions.push(sid);
         }
         fn inject_sessions(&self) -> Vec<SessionId> {
             self.inner.lock().unwrap().inject_sessions.clone()
@@ -812,6 +821,10 @@ mod tests {
                 .inject_sessions
                 .push(recipient.clone());
             Ok(())
+        }
+
+        fn is_idle_for_queue(&self, recipient: &SessionId) -> bool {
+            self.inner.lock().unwrap().idle_sessions.contains(recipient)
         }
         async fn launch(&self, _req: SpawnRequest) -> PortResult<SpawnResponse> {
             unimplemented!("not called in routing tests")
@@ -1307,6 +1320,27 @@ mod tests {
             router.is_harness_alive(&session_a),
             Some(true),
             "is_harness_alive(A) must return Some(true) via the codex path (not PTY)"
+        );
+    }
+
+    #[test]
+    fn is_idle_for_queue_delegates_to_acp_backend() {
+        let idle_sid = SessionId("s_agy_idle".into());
+        let busy_sid = SessionId("s_agy_busy".into());
+        let fake_acp = FakeAcp::default();
+        fake_acp.mark_idle(idle_sid.clone());
+        let router = RoutingTurnExec::new(
+            CodexAppServerTransport::new(),
+            PtyTransport::default(),
+            Arc::new(fake_acp),
+        );
+        assert!(
+            router.is_idle_for_queue(&idle_sid),
+            "RoutingTurnExec must delegate is_idle_for_queue to ACP backend"
+        );
+        assert!(
+            !router.is_idle_for_queue(&busy_sid),
+            "non-idle ACP session must remain false"
         );
     }
 }

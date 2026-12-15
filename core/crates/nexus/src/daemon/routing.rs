@@ -2448,9 +2448,9 @@ async fn route_request_inner(
             Ok(serde_json::to_value(result).unwrap())
         }
         "proxy.event" => {
-            let _caller = require(caller)?;
+            let caller = require(caller)?;
             let event: super::proxy_control::events::ProxyDeliveryEvent = parse(p)?;
-            let ack = super::proxy_control::events::ingest_proxy_event(state, event)
+            let ack = super::proxy_control::events::ingest_proxy_event(state, caller, event)
                 .await
                 .map_err(|error| contract_to_rpc(&error))?;
             Ok(serde_json::to_value(ack).unwrap())

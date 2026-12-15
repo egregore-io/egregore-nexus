@@ -7,7 +7,7 @@
 //! single authoritative `WsEvent::AgentUpdate` (`delivery_status`) stream.
 
 use nexus_contracts::ports::EventSink;
-use nexus_contracts::{AgentUpdateKind, ContractError, SessionId, WsEvent};
+use nexus_contracts::{AgentUpdateKind, Caller, ContractError, SessionId, WsEvent};
 use nexus_store::repos::Sessions;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -102,10 +102,14 @@ fn human_reason(event: &ProxyDeliveryEvent) -> Option<String> {
 /// Ingest a structured proxy delivery/error event in the daemon, correlate session/agent metadata,
 /// log centrally for T-1414, and fan out `WsEvent::AgentUpdate { kind: DeliveryStatus }` to
 /// Gateway and Lens.
+///
+/// Restricted to local human operator / trusted proxy-control callers (`FORBIDDEN` otherwise).
 pub async fn ingest_proxy_event(
     state: &AppState,
+    caller: &Caller,
     event: ProxyDeliveryEvent,
 ) -> Result<ProxyDeliveryEventAck, ContractError> {
+    crate::daemon::app::mcp_grants::require_local_human_operator(caller)?;
     let kind = event.kind.trim();
     if kind != "input_seen" && kind != "proxy_error" {
         return Err(ContractError {
@@ -244,22 +248,35 @@ pub async fn ingest_proxy_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nexus_contracts::{AgentId, Locality, Tier};
 
-    #[test]
-    fn human_reason_formats_rate_limit_with_retry_after() {
-        let ev = ProxyDeliveryEvent {
-            kind: "proxy_error".into(),
+    fn sample_event(kind: &str) -> ProxyDeliveryEvent {
+        ProxyDeliveryEvent {
+            kind: kind.into(),
             tier: Some("proxy".into()),
             agent_id: Some("a_1".into()),
             session_id: Some("s_1".into()),
             client_message_id: Some("cmsg_1".into()),
             provider: Some("anthropic".into()),
-            status: Some(429),
-            error_kind: Some("rate_limit".into()),
-            retry_after_ms: Some(15_000),
+            status: if kind == "proxy_error" { Some(429) } else { None },
+            error_kind: if kind == "proxy_error" {
+                Some("rate_limit".into())
+            } else {
+                None
+            },
+            retry_after_ms: if kind == "proxy_error" {
+                Some(15_000)
+            } else {
+                None
+            },
             reason: None,
             ts: Some(1000),
-        };
+        }
+    }
+
+    #[test]
+    fn human_reason_formats_rate_limit_with_retry_after() {
+        let ev = sample_event("proxy_error");
         assert_eq!(
             human_reason(&ev).as_deref(),
             Some("anthropic rate limited (429); retry in 15s")
@@ -268,19 +285,70 @@ mod tests {
 
     #[test]
     fn human_reason_returns_none_for_input_seen() {
-        let ev = ProxyDeliveryEvent {
-            kind: "input_seen".into(),
-            tier: Some("proxy".into()),
-            agent_id: None,
-            session_id: Some("s_1".into()),
-            client_message_id: Some("cmsg_1".into()),
-            provider: Some("openai".into()),
-            status: None,
-            error_kind: None,
-            retry_after_ms: None,
-            reason: None,
-            ts: None,
-        };
+        let ev = sample_event("input_seen");
         assert_eq!(human_reason(&ev), None);
+    }
+
+    #[tokio::test]
+    async fn ingest_proxy_event_rejects_non_operator_agent_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let state = AppState::wire(
+            std::sync::Arc::new(store),
+            &nexus_common::Config::default(),
+        );
+        let agent_caller = Caller {
+            agent_id: Some(AgentId("a_rogue".into())),
+            session: SessionId("s_agent".into()),
+            name: "rogue-agent".into(),
+            project: "default".into(),
+            tier: Tier::Agent,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        };
+        let err = ingest_proxy_event(&state, &agent_caller, sample_event("proxy_error"))
+            .await
+            .expect_err("agent caller must be rejected");
+        assert_eq!(err.code, nexus_contracts::codes::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn ingest_proxy_event_emits_delivery_status_on_ws_bus_for_operator() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let state = AppState::wire(
+            std::sync::Arc::new(store),
+            &nexus_common::Config::default(),
+        );
+        let mut rx = state.ws.subscribe();
+        let operator_caller = Caller {
+            agent_id: None,
+            session: SessionId("s_op".into()),
+            name: "operator".into(),
+            project: "default".into(),
+            tier: Tier::Admin,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        };
+        let ack = ingest_proxy_event(&state, &operator_caller, sample_event("proxy_error"))
+            .await
+            .expect("local human operator should succeed");
+        assert!(ack.accepted);
+        assert_eq!(ack.session_id, "s_1");
+        assert_eq!(ack.state, "failed");
+        let emitted = rx.recv().await.expect("expected Notification on daemon bus");
+        assert_eq!(emitted.method, "agent.update");
+        let params = emitted.params.expect("notification params");
+        assert_eq!(params["sessionId"], "s_1");
+        assert_eq!(params["kind"], "delivery_status");
+        assert_eq!(params["data"]["kind"], "proxy_error");
+        assert_eq!(params["data"]["status"], 429);
+        assert_eq!(params["data"]["retryAfterMs"], 15_000);
     }
 }
