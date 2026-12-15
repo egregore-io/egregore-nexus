@@ -22,6 +22,10 @@ import time
 from typing import Any
 
 # Absolute imports also support the SDK's runpy-loaded packaged callback script.
+from nexus_pact_recorder.delivery_notify import (
+    PactDeliveryNotifier,
+    extract_user_input_notifications,
+)
 from nexus_pact_recorder.gap_codec import validate_gap
 from nexus_pact_recorder.hook_codec import (
     PROTOCOL, agent_recording_identity, validate_event,
@@ -342,6 +346,7 @@ class HookLaneRecorder:
         maintenance_timeout_secs: float = DEFAULT_MAINTENANCE_TIMEOUT_SECS,
         maintenance_clock: Callable[[], float] = time.monotonic,
         maintenance_spawn: Callable[[list[str]], Any] = _default_spawn_maintenance,
+        delivery_notifier: PactDeliveryNotifier | None = None,
     ):
         require(root.is_absolute() and ".." not in root.parts, "unsafe_path")
         validate_binding({"gateway": gateway, "agentId": "configuration", "sessionId": "configuration"})
@@ -364,6 +369,9 @@ class HookLaneRecorder:
             timeout_secs=maintenance_timeout_secs,
             clock=maintenance_clock,
             spawn=maintenance_spawn,
+        )
+        self._delivery_notifier = (
+            delivery_notifier if delivery_notifier is not None else PactDeliveryNotifier()
         )
         self.closed = False
 
@@ -469,6 +477,15 @@ class HookLaneRecorder:
         observed = validate_event(observed, binding)
         return binding, observed
 
+    def _notify_committed_user_inputs(self, binding: dict, observed_events: list[dict]) -> None:
+        try:
+            notifications = extract_user_input_notifications(binding, observed_events)
+            for payload in notifications:
+                self._delivery_notifier.notify(payload)
+        except BaseException:
+            # Delivery confirmation notification is best-effort and must never affect recording.
+            pass
+
     def observe(self, hook):
         require(not self.closed, "closed")
         binding, observed = self._observed_from_hook(hook)
@@ -481,6 +498,7 @@ class HookLaneRecorder:
         except BaseException:
             self._release_lane(key)
             raise  # SDK returns a bounded failure, never an implicit continue.
+        self._notify_committed_user_inputs(binding, [observed])
         if result["status"] == "committed":
             self._maintenance.note_commit(key)
         else:
@@ -510,6 +528,7 @@ class HookLaneRecorder:
         except BaseException:
             self._release_lane(key)
             raise
+        self._notify_committed_user_inputs(binding, observed_events)
         if result["status"] == "committed":
             self._maintenance.note_commit(key)
         else:
@@ -607,6 +626,10 @@ class HookLaneRecorder:
     def close(self):
         self.closed = True
         maint_error: BaseException | None = None
+        try:
+            self._delivery_notifier.close()
+        except BaseException:
+            pass
         try:
             self._maintenance.close()
         except BaseException as error:

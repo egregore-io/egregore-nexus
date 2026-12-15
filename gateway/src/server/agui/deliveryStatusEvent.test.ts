@@ -55,4 +55,39 @@ describe("T-1422 delivery_status agent.update", () => {
     });
     expect(mapped.bracket.openChannel).toBe("text");
   });
+
+  it("T-1456: maps pact_recorded to CUSTOM nexus.delivery_status with in_context state", () => {
+    const start = acpToAguiEvents(
+      update("text", { text: "working..." }),
+      newBracket(),
+    );
+    const mapped = acpToAguiEvents(
+      update("delivery_status", {
+        kind: "pact_recorded",
+        tier: "pact",
+        state: "in_context",
+        agentId: "a_agy",
+        clientMessageId: "cmsg_pact_1",
+        ts: 23456,
+      }),
+      start.bracket,
+    );
+    const custom = mapped.events.filter((e) => e.type === EventType.CUSTOM);
+    expect(custom).toHaveLength(1);
+    const ev = custom[0] as unknown as {
+      name: string;
+      value: Record<string, unknown>;
+    };
+    expect(ev.name).toBe(NEXUS_DELIVERY_STATUS_EVENT);
+    expect(ev.value).toEqual({
+      sessionId: "s_agy",
+      kind: "pact_recorded",
+      tier: "pact",
+      state: "in_context",
+      agentId: "a_agy",
+      clientMessageId: "cmsg_pact_1",
+      ts: 23456,
+    });
+    expect(mapped.bracket.openChannel).toBe("text");
+  });
 });

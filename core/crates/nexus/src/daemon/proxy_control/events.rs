@@ -19,9 +19,9 @@ use crate::daemon::AppState;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyDeliveryEvent {
-    /// `"input_seen"` or `"proxy_error"`.
+    /// `"input_seen"`, `"proxy_error"`, or `"pact_recorded"`.
     pub kind: String,
-    /// Optional tier override; defaults to `"proxy"`.
+    /// Optional tier override; defaults to `"pact"` for `"pact_recorded"`, otherwise `"proxy"`.
     #[serde(default)]
     pub tier: Option<String>,
     /// Durable agent ID if known by the proxy binding.
@@ -111,10 +111,10 @@ pub async fn ingest_proxy_event(
 ) -> Result<ProxyDeliveryEventAck, ContractError> {
     crate::daemon::app::mcp_grants::require_local_human_operator(caller)?;
     let kind = event.kind.trim();
-    if kind != "input_seen" && kind != "proxy_error" {
+    if kind != "input_seen" && kind != "proxy_error" && kind != "pact_recorded" {
         return Err(ContractError {
             code: nexus_contracts::codes::INVALID_PARAMS,
-            message: "proxy.event kind must be 'input_seen' or 'proxy_error'".into(),
+            message: "proxy.event kind must be 'input_seen', 'proxy_error', or 'pact_recorded'".into(),
         });
     }
 
@@ -153,17 +153,18 @@ pub async fn ingest_proxy_event(
         });
     };
 
+    let default_tier = if kind == "pact_recorded" { "pact" } else { "proxy" };
     let tier = event
         .tier
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("proxy")
+        .unwrap_or(default_tier)
         .to_string();
-    let delivery_state = if kind == "input_seen" {
-        "sent"
-    } else {
-        "failed"
+    let delivery_state = match kind {
+        "input_seen" => "sent",
+        "pact_recorded" => "in_context",
+        _ => "failed",
     };
     let ts = event.ts.unwrap_or_else(nexus_common::now);
     let reason = human_reason(&event);
@@ -182,6 +183,17 @@ pub async fn ingest_proxy_event(
             error_kind = event.error_kind.as_deref().unwrap_or(""),
             retry_after_ms = ?event.retry_after_ms,
             "proxy upstream error reported to daemon"
+        );
+    } else if kind == "pact_recorded" {
+        tracing::info!(
+            target: "nexus::delivery",
+            event_kind = kind,
+            delivery_tier = %tier,
+            delivery_state = delivery_state,
+            session_id = %resolved_session_id,
+            agent_id = agent_id.as_deref().unwrap_or(""),
+            client_message_id = event.client_message_id.as_deref().unwrap_or(""),
+            "pact_recorded reported to daemon"
         );
     } else {
         tracing::info!(
@@ -350,5 +362,58 @@ mod tests {
         assert_eq!(params["data"]["kind"], "proxy_error");
         assert_eq!(params["data"]["status"], 429);
         assert_eq!(params["data"]["retryAfterMs"], 15_000);
+    }
+
+    #[tokio::test]
+    async fn ingest_proxy_event_emits_in_context_for_pact_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let state = AppState::wire(
+            std::sync::Arc::new(store),
+            &nexus_common::Config::default(),
+        );
+        let mut rx = state.ws.subscribe();
+        let operator_caller = Caller {
+            agent_id: None,
+            session: SessionId("s_op".into()),
+            name: "pact-recorder".into(),
+            project: "default".into(),
+            tier: Tier::Admin,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        };
+        let ev = ProxyDeliveryEvent {
+            kind: "pact_recorded".into(),
+            tier: None,
+            agent_id: Some("a_1".into()),
+            session_id: Some("s_1".into()),
+            client_message_id: Some("cmsg_pact_1".into()),
+            provider: None,
+            status: None,
+            error_kind: None,
+            retry_after_ms: None,
+            reason: None,
+            ts: Some(2000),
+        };
+        let ack = ingest_proxy_event(&state, &operator_caller, ev)
+            .await
+            .expect("pact_recorded should succeed for local operator");
+        assert!(ack.accepted);
+        assert_eq!(ack.session_id, "s_1");
+        assert_eq!(ack.state, "in_context");
+        assert_eq!(ack.confirmed_by, "pact");
+        let emitted = rx.recv().await.expect("expected Notification on daemon bus");
+        assert_eq!(emitted.method, "agent.update");
+        let params = emitted.params.expect("notification params");
+        assert_eq!(params["sessionId"], "s_1");
+        assert_eq!(params["kind"], "delivery_status");
+        assert_eq!(params["data"]["kind"], "pact_recorded");
+        assert_eq!(params["data"]["tier"], "pact");
+        assert_eq!(params["data"]["state"], "in_context");
+        assert_eq!(params["data"]["clientMessageId"], "cmsg_pact_1");
+        assert_eq!(params["data"]["ts"], 2000);
     }
 }
