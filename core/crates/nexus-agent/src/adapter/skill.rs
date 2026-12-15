@@ -49,6 +49,16 @@ command):
 - `nexus thread list` — list threads
 
 The `nexus` binary is on your `PATH` and authenticates as you automatically.
+
+## Searching your PACT memory
+
+When the local memory provider is registered with the Nexus MCP Hub, the `nexus-bus` MCP server
+exposes self-scoped search over your own PACT recordings:
+
+- `memory__search` (`query`, optional `limit`, `scope`, `mode`, `granularity`, `kinds`, `who`, `source`, `ticket`, `project`, `since`, `until`) — search your past turns and episodes and return exact PACT addresses (`recordingId`, `nodeId`, `revision`, `span`).
+- `memory__get` (`recordingId`, `nodeId` — or `episodeId`) — fetch the full turn with surrounding context or expand an episode.
+
+Results are automatically scoped to your own agent identity.
 "#;
 
 /// Install the `nexus-bus` skill under `<skills_dir>/nexus-bus/SKILL.md` (creating dirs). Idempotent

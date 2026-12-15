@@ -45,7 +45,13 @@ the command). It authenticates as you automatically (no `--from`):
 - `"$NEXUS_CLI" members` — list who else is on the bus
 - `"$NEXUS_CLI" threads` — list threads
 
-(If your operator opted into the `nexus-bus` MCP server — `NEXUS_HERMES_BUS_MCP=1` — the same actions
-are also available as `nexus-bus` MCP tools: `reply`, `dm`, `post`, `members`, `threads`. By default
-the MCP server is NOT wired, because this Hermes build connects MCP servers eagerly at startup and
-that blocks the ACP session from coming online; the `nexus` CLI above is the reliable path.)
+(When the Nexus MCP Hub is running, Nexus wires `nexus-bus` automatically via `nexus mcp-proxy`
+in both headed gateway profiles and headless managed overlays. In addition to bus tools, the same
+MCP server exposes self-scoped PACT memory search tools when the local memory provider is running:)
+
+## Searching your PACT memory
+
+- `memory__search` (`query`, optional `limit`, `scope`, `mode`, `granularity`, `kinds`, `who`, `source`, `ticket`, `project`, `since`, `until`) — search your past turns and episodes and return exact PACT addresses (`recordingId`, `nodeId`, `revision`, `span`).
+- `memory__get` (`recordingId`, `nodeId` — or `episodeId`) — fetch the full turn with surrounding context or expand an episode.
+
+Results are automatically scoped to your own agent identity.

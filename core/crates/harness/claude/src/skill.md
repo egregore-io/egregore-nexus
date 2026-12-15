@@ -49,3 +49,13 @@ After every send, inspect the command output. A successful send returns a messag
 Thread membership expansion is implicit; never calculate or supply a recipient count. Do not say or
 assume a message was sent unless you saw the message-ID receipt. If the command fails or no receipt
 appears, report the failure instead of claiming delivery.
+
+## Searching your PACT memory
+
+Nexus also wires the `nexus-bus` MCP Hub server into your session. When the local memory provider is
+running, call its self-scoped PACT memory tools directly:
+
+- `memory__search` (`query`, optional `limit`, `scope`, `mode`, `granularity`, `kinds`, `who`, `source`, `ticket`, `project`, `since`, `until`) — search your own past turns and episodes and return exact PACT addresses (`recordingId`, `nodeId`, `revision`, `span`).
+- `memory__get` (`recordingId`, `nodeId` — or `episodeId`) — fetch the full turn with surrounding context or expand an episode.
+
+Results are automatically scoped to your own agent identity.

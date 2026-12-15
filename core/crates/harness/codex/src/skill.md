@@ -63,3 +63,15 @@ For Markdown/code-heavy messages, prefer MCP tools or CLI stdin form (`./.nexus/
 `./.nexus/bus dm <name> --stdin`, `./.nexus/bus post <thread> --stdin`). Avoid shell `-m "..."` for text that
 contains backticks, `$()`, variables, or other shell-sensitive snippets; the shell can alter the
 message before Nexus receives it.
+
+## Searching your PACT memory
+
+The same `nexus-bus` MCP Hub server also exposes self-scoped semantic and lexical search over your
+own canonical PACT recordings (when the local memory provider is running):
+
+- `memory__search` (`query`, optional `limit`, `scope`, `mode`, `granularity`, `kinds`, `who`, `source`, `ticket`, `project`, `since`, `until`) — search your past turns and episodes and get ranked hits with exact PACT addresses (`recordingId`, `nodeId`, `revision`, `span`).
+- `memory__get` (`recordingId`, `nodeId` — or `episodeId`) — fetch the full turn with surrounding context or expand an episode.
+
+If `memory__search` / `memory__get` are not in your visible tool list yet, use tool discovery/search
+for `nexus-bus memory__search memory__get` and call the discovered `mcp__nexus_bus.*` tools. Results
+are strictly scoped to your own agent identity automatically.

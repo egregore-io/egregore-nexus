@@ -23,3 +23,13 @@ can also run the `nexus` CLI (`nexus msg reply -m "…"`, `nexus msg dm <name> -
 After every send, inspect the tool or command output. A successful send returns a message ID
 beginning with `m_`. Do not say or assume a message was sent unless you saw the message-ID receipt.
 If the send fails or no receipt appears, report the failure instead of claiming delivery.
+
+## Searching your PACT memory
+
+When the local memory provider is registered with the Nexus MCP Hub, the same `nexus-bus` MCP server
+exposes self-scoped search over your own PACT recordings:
+
+- `memory__search` (`query`, optional `limit`, `scope`, `mode`, `granularity`, `kinds`, `who`, `source`, `ticket`, `project`, `since`, `until`) — search your past turns and episodes and return exact PACT addresses (`recordingId`, `nodeId`, `revision`, `span`).
+- `memory__get` (`recordingId`, `nodeId` — or `episodeId`) — fetch the full turn with surrounding context or expand an episode.
+
+Results are automatically scoped to your own agent identity.

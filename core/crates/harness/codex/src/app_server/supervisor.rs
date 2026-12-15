@@ -2751,8 +2751,8 @@ pub fn select_codex_hub_entry_name(
     unreachable!("unbounded candidate sequence always yields a free name")
 }
 
-/// Built-in `nexus-bus` MCP tools that Nexus auto-approves on its OWN bus server for Codex
-/// (`tools.<tool>.approval_mode = "approve"`). Mirrors the built-in tool list in
+/// Built-in `nexus-bus` MCP tools that Nexus auto-approves on its OWN legacy stdio bus server for
+/// Codex (`tools.<tool>.approval_mode = "approve"`). Mirrors the built-in tool list in
 /// `nexus-mcp-hub/src/builtin_bus.rs` and `antigravity/src/native/bridge.rs`.
 /// NEVER applied to any non-Nexus MCP server.
 pub const NEXUS_BUS_AUTO_APPROVE_TOOLS: &[&str] = &[
@@ -2760,11 +2760,33 @@ pub const NEXUS_BUS_AUTO_APPROVE_TOOLS: &[&str] = &[
     "inbox",
 ];
 
-/// JSON `tools` table for Codex `CODEX_CONFIG` / `thread/start` config that auto-approves ONLY
-/// Nexus's 11 built-in `nexus-bus` MCP tools.
-pub fn nexus_bus_tools_approval_json() -> serde_json::Value {
-    let mut map = serde_json::Map::with_capacity(NEXUS_BUS_AUTO_APPROVE_TOOLS.len());
-    for tool in NEXUS_BUS_AUTO_APPROVE_TOOLS {
+/// Read-only, caller-scoped PACT memory tools served by the `memory` dynamic provider on the Nexus
+/// MCP Hub (T-1076 / T-1332). Auto-approved ONLY on Nexus's own MCP Hub entry so Codex agents can
+/// search their own PACT history without stalling on approval gates.
+pub const NEXUS_MEMORY_AUTO_APPROVE_TOOLS: &[&str] = &["memory__search", "memory__get"];
+
+/// Nexus-owned MCP Hub tools auto-approved on Nexus's own Hub server entry for Codex: the 11
+/// built-in bus tools plus the 2 read-only self-scoped PACT memory tools. NEVER applied to
+/// Playwright, Chrome DevTools, or any non-Nexus MCP server.
+pub const NEXUS_HUB_AUTO_APPROVE_TOOLS: &[&str] = &[
+    "dm",
+    "post",
+    "reply",
+    "publish",
+    "members",
+    "rename",
+    "threads",
+    "history",
+    "read",
+    "search",
+    "inbox",
+    "memory__search",
+    "memory__get",
+];
+
+fn tools_approval_json(tools: &[&str]) -> serde_json::Value {
+    let mut map = serde_json::Map::with_capacity(tools.len());
+    for tool in tools {
         map.insert(
             (*tool).to_string(),
             serde_json::json!({ "approval_mode": "approve" }),
@@ -2773,15 +2795,37 @@ pub fn nexus_bus_tools_approval_json() -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
-/// Inline TOML `tools` table for Codex `-c` overrides that auto-approves ONLY Nexus's 11 built-in
-/// `nexus-bus` MCP tools.
-pub fn nexus_bus_tools_approval_toml() -> String {
-    let entries = NEXUS_BUS_AUTO_APPROVE_TOOLS
+fn tools_approval_toml(tools: &[&str]) -> String {
+    let entries = tools
         .iter()
         .map(|tool| format!("{tool} = {{ approval_mode = \"approve\" }}"))
         .collect::<Vec<_>>()
         .join(", ");
     format!("{{ {entries} }}")
+}
+
+/// JSON `tools` table for Codex `CODEX_CONFIG` / `thread/start` config that auto-approves ONLY
+/// Nexus's 11 built-in `nexus-bus` MCP tools (legacy stdio `nexus mcp`).
+pub fn nexus_bus_tools_approval_json() -> serde_json::Value {
+    tools_approval_json(NEXUS_BUS_AUTO_APPROVE_TOOLS)
+}
+
+/// Inline TOML `tools` table for Codex `-c` overrides that auto-approves ONLY Nexus's 11 built-in
+/// `nexus-bus` MCP tools (legacy stdio `nexus mcp`).
+pub fn nexus_bus_tools_approval_toml() -> String {
+    tools_approval_toml(NEXUS_BUS_AUTO_APPROVE_TOOLS)
+}
+
+/// JSON `tools` table for Codex `CODEX_CONFIG` MCP Hub entries auto-approving Nexus's 11 built-in
+/// bus tools plus the 2 read-only self-scoped PACT memory tools (`memory__search`, `memory__get`).
+pub fn nexus_hub_tools_approval_json() -> serde_json::Value {
+    tools_approval_json(NEXUS_HUB_AUTO_APPROVE_TOOLS)
+}
+
+/// Inline TOML `tools` table for Codex `-c` MCP Hub overrides auto-approving Nexus's 11 built-in
+/// bus tools plus the 2 read-only self-scoped PACT memory tools (`memory__search`, `memory__get`).
+pub fn nexus_hub_tools_approval_toml() -> String {
+    tools_approval_toml(NEXUS_HUB_AUTO_APPROVE_TOOLS)
 }
 
 /// Build Codex `-c` TOML overrides for the MCP Hub entry and launch-local suppression against an
@@ -2812,7 +2856,7 @@ pub fn codex_mcp_hub_config_overrides_for_config(
         codex_toml_key_segment(&hub_entry_name),
         toml_string(&hub.hub_url),
         toml_string(nexus_common::NEXUS_MCP_TOKEN_ENV),
-        nexus_bus_tools_approval_toml(),
+        nexus_hub_tools_approval_toml(),
     ));
     let mut playwright_plugin_suppressed = false;
     for server in suppressed {
