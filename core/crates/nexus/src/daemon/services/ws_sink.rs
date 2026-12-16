@@ -90,6 +90,9 @@ pub struct WsSink {
     /// Serializes `project_runtime_binding` reads and cache-diff publication so concurrent calls
     /// cannot observe stale SQLite snapshots and overwrite newer cached projections.
     projection_serial: Arc<tokio::sync::Mutex<()>>,
+    /// Edge-triggered per-session presence cache so turn-activity `AgentUpdate`s only write
+    /// `Online <-> Busy` transitions once per turn boundary (T-1545).
+    turn_presence_cache: Arc<Mutex<HashMap<String, nexus_contracts::Presence>>>,
 }
 
 impl WsSink {
@@ -104,6 +107,7 @@ impl WsSink {
             boot_epoch: Arc::new(std::sync::OnceLock::new()),
             projection_cache: Arc::new(Mutex::new(ProjectionDiffCache::default())),
             projection_serial: Arc::new(tokio::sync::Mutex::new(())),
+            turn_presence_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -145,6 +149,81 @@ impl WsSink {
     ) -> Self {
         self.gateway_stream = Some(gateway_stream);
         self
+    }
+
+    /// Edge-triggered `Online <-> Busy` presence synchronization driven by authoritative
+    /// `WsEvent::AgentUpdate` turn boundaries (T-1545). Never resurrects `Offline`,
+    /// `NeedsSetup`, or `NotResponding` sessions.
+    async fn sync_turn_presence(
+        &self,
+        store: &Store,
+        session_id: &nexus_contracts::SessionId,
+        target: nexus_contracts::Presence,
+    ) -> Option<WsEvent> {
+        use nexus_contracts::Presence;
+
+        {
+            if let Ok(cache) = self.turn_presence_cache.lock() {
+                if cache.get(&session_id.0).copied() == Some(target) {
+                    return None;
+                }
+            }
+        }
+        let session = match Sessions::new(store).find_by_session_id(session_id).await {
+            Ok(Some(row)) => row,
+            _ => return None,
+        };
+        if !session.is_agent() {
+            return None;
+        }
+        let current_presence = session.presence.as_deref();
+        let should_transition = matches!(
+            (current_presence, target),
+            (Some("online"), Presence::Busy) | (Some("busy"), Presence::Online)
+        );
+        if !should_transition {
+            if let Ok(mut cache) = self.turn_presence_cache.lock() {
+                if cache.len() >= 1024 {
+                    cache.clear();
+                }
+                let parsed = match current_presence {
+                    Some("online") => Some(Presence::Online),
+                    Some("busy") => Some(Presence::Busy),
+                    Some("offline") => Some(Presence::Offline),
+                    Some("needs_setup") => Some(Presence::NeedsSetup),
+                    Some("not_responding") => Some(Presence::NotResponding),
+                    _ => None,
+                };
+                if let Some(parsed) = parsed {
+                    cache.insert(session_id.0.clone(), parsed);
+                }
+            }
+            return None;
+        }
+        if let Err(err) = Sessions::new(store).set_presence(session_id, target).await {
+            tracing::warn!(
+                target: "nexus::presence",
+                session = %session_id,
+                ?target,
+                error = %err,
+                "failed to persist turn-driven presence transition"
+            );
+            return None;
+        }
+        let _ = AgentRuntimes::new(store)
+            .set_presence(&session_id.0, target)
+            .await;
+        if let Ok(mut cache) = self.turn_presence_cache.lock() {
+            if cache.len() >= 1024 {
+                cache.clear();
+            }
+            cache.insert(session_id.0.clone(), target);
+        }
+        Some(WsEvent::AgentStatus {
+            session_id: session_id.clone(),
+            presence: target,
+            paused: session.paused,
+        })
     }
 
     /// Return the optional daemon-to-gateway publisher used for side-channel developer events.
@@ -631,6 +710,20 @@ impl EventSink for WsSink {
                 },
             }
         }
+        if let WsEvent::AgentStatus {
+            session_id,
+            presence,
+            ..
+        } = &event
+        {
+            if let Ok(mut cache) = self.turn_presence_cache.lock() {
+                if cache.len() >= 1024 {
+                    cache.clear();
+                }
+                cache.insert(session_id.0.clone(), *presence);
+            }
+        }
+        let mut derived_status_event: Option<WsEvent> = None;
         // STREAM → STORE: append every `agent.update` to the volatile stream lane, then fold a
         // finalized turn into `/agent` history at `turn_end`. Failures are logged but do not block
         // live delivery.
@@ -643,6 +736,11 @@ impl EventSink for WsSink {
             },
         ) = (&self.store, &event)
         {
+            if let Some(target_presence) = turn_presence_for_agent_update(*kind, data) {
+                derived_status_event = self
+                    .sync_turn_presence(store, session_id, target_presence)
+                    .await;
+            }
             if let Some(gateway_stream) = &self.gateway_stream {
                 gateway_stream
                     .observe_agent_output(store, session_id, *kind, data)
@@ -718,6 +816,34 @@ impl EventSink for WsSink {
         }
         // Broadcast is best-effort: a send with zero live receivers is not an error.
         let _ = self.tx.send(WsSink::to_notification(&event));
+        if let Some(status_event) = derived_status_event {
+            let status_effects = self.lifecycle_projection_effects(&status_event).await;
+            for effect in status_effects {
+                self.project(effect).await;
+            }
+            let _ = self.tx.send(WsSink::to_notification(&status_event));
+        }
+    }
+}
+
+fn turn_presence_for_agent_update(
+    kind: nexus_contracts::AgentUpdateKind,
+    data: &serde_json::Value,
+) -> Option<nexus_contracts::Presence> {
+    use nexus_contracts::{AgentUpdateKind, Presence};
+    match kind {
+        AgentUpdateKind::UserInput
+        | AgentUpdateKind::Text
+        | AgentUpdateKind::Thinking
+        | AgentUpdateKind::ToolCall
+        | AgentUpdateKind::Plan => Some(Presence::Busy),
+        AgentUpdateKind::TurnEnd => Some(Presence::Online),
+        AgentUpdateKind::DeliveryStatus
+            if data.get("kind").and_then(serde_json::Value::as_str) == Some("turn_error") =>
+        {
+            Some(Presence::Online)
+        }
+        _ => None,
     }
 }
 
