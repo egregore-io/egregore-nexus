@@ -226,7 +226,9 @@ export async function resolveGatewayCaller(
     return { caller: human };
   }
   if (bearer) {
-    const caller = await identityFromBearer(bearer, deps);
+    const method = request.method.toUpperCase();
+    const allowRotatedGrace = method === "GET" || method === "HEAD";
+    const caller = await identityFromBearer(bearer, deps, { allowRotatedGrace });
     return caller ? { caller } : unauthorized("invalid bearer token");
   }
   if (policy.rejectInvalidExplicit && hasExplicitCredential(request)) return unauthorized("invalid explicit credential");
@@ -445,7 +447,11 @@ async function identityFromToken(token: string, deps: GatewayIdentityDeps): Prom
   try { return await currentHuman(token, { db: await deps.db(), now: deps.now }); } catch { return null; }
 }
 
-export async function identityFromBearer(token: string, deps: GatewayIdentityDeps): Promise<GatewayCallerIdentity | null> {
+export async function identityFromBearer(
+  token: string,
+  deps: GatewayIdentityDeps,
+  options?: { allowRotatedGrace?: boolean },
+): Promise<GatewayCallerIdentity | null> {
   if (token.startsWith("nx_dev_")) {
     try {
       const db = deps.canonicalDb
@@ -460,7 +466,15 @@ export async function identityFromBearer(token: string, deps: GatewayIdentityDep
   if (token.startsWith("nx_script_")) {
     try { return await currentScript(token, { db: await deps.db(), now: deps.now ?? Date.now }); } catch { return null; }
   }
-  try { return await currentBearer(token, { db: await deps.db(), now: deps.now ?? Date.now }); } catch { return null; }
+  try {
+    return await currentBearer(
+      token,
+      { db: await deps.db(), now: deps.now ?? Date.now },
+      options,
+    );
+  } catch {
+    return null;
+  }
 }
 
 export function hasExplicitCredential(request: Request): boolean {
