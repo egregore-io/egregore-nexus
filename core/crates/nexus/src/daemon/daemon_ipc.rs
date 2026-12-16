@@ -1241,6 +1241,9 @@ async fn handle_query(
     if method == "local.runtime.subagents" {
         return handle_local_runtime_subagents_query(state, request_id, caller).await;
     }
+    if method == "local.runtime.subagentsRecent" {
+        return handle_local_runtime_subagents_recent_query(state, request_id, caller, params).await;
+    }
     if method == "local.daemon.storeStatus" {
         return handle_local_daemon_status_query(state, request_id, caller).await;
     }
@@ -3443,6 +3446,46 @@ async fn handle_local_runtime_subagents_query(
         .await
         .unwrap_or_default();
     DaemonIpcResponse::success(request_id, json!({ "byRuntimeId": by_runtime_id }))
+}
+
+async fn handle_local_runtime_subagents_recent_query(
+    state: &AppState,
+    request_id: String,
+    caller: Option<DaemonIpcCaller>,
+    params: Value,
+) -> DaemonIpcResponse {
+    if !has_ipc_operator_authority(state, caller.as_ref(), is_local_operator_or_gateway_service)
+        .await
+    {
+        return failure(
+            request_id,
+            codes::UNAUTHORIZED,
+            "runtime subagents recent query requires local operator authority",
+        );
+    }
+    let agent_id = params
+        .get("agentId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let runtime_id = params
+        .get("runtimeId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| usize::try_from(n).unwrap_or(50))
+        .unwrap_or(50);
+    let subagents = state.subagents.recent_snapshot(
+        agent_id.as_deref(),
+        runtime_id.as_deref(),
+        limit,
+    );
+    DaemonIpcResponse::success(request_id, json!({ "subagents": subagents }))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -135,6 +135,8 @@ pub use agents::{
     AgentCredentialRevokeResponse, AgentListRequest, AgentListResponse, AgentOwnerTransferRequest,
     AgentOwnerTransferResponse, AgentRuntimeListRequest, AgentRuntimeListResponse,
     AgentRuntimeSummary, AgentShowRequest, AgentShowResponse, AgentSummary, RuntimeSubagentKind,
+    RecentSubagentStatus,
+    RecentSubagentSummary,
     RuntimeSubagentSummary,
 };
 pub use batch::{

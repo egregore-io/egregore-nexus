@@ -1668,6 +1668,192 @@ export const getRuntimes: Handler = async ({ deps, req }) => {
   return row ? ok(row) : fail(404, `agent not found: ${id}`);
 };
 
+export const getRecentSubagents: Handler = async ({ deps, req }) => {
+  await waitIfBootstrapping(deps);
+  const dp = req.caller?.devicePrincipal;
+  const rawAgent = (req.query.agentId ?? req.query.agent ?? req.query.name)?.trim() || undefined;
+  const runtimeId = req.query.runtimeId?.trim() || undefined;
+  const rawLimit = intParam(req.query.limit);
+  const limit = rawLimit !== undefined ? Math.max(1, Math.min(200, rawLimit)) : 50;
+
+  let resolvedAgentId = rawAgent;
+  if (rawAgent && !rawAgent.startsWith("a_")) {
+    const resolved = await resolveDeviceAgentId(deps, rawAgent);
+    if (resolved) resolvedAgentId = resolved;
+  }
+
+  if (dp && resolvedAgentId && !isDeviceResourceAllowed(dp, "agent", resolvedAgentId)) {
+    return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
+  }
+
+  let items: import("./http").RecentSubagentSummary[] = [];
+  if (deps.fetchRecentSubagents) {
+    try {
+      items = await deps.fetchRecentSubagents({
+        agentId: resolvedAgentId,
+        runtimeId,
+        limit,
+      });
+    } catch {
+      items = [];
+    }
+  }
+
+  // Enrich with durable agent display name when known in nowStore or canonical identities.
+  const nameByAgentId = new Map<string, string>();
+  if (deps.nowStore) {
+    for (const m of deps.nowStore.getMembers({ includeOffline: true })) {
+      if (m.agentId && m.name) nameByAgentId.set(m.agentId, m.name);
+    }
+  } else if (deps.canonicalDb) {
+    try {
+      const store = await deps.canonicalDb();
+      const res = await store.execute("SELECT agent_id, name FROM identities WHERE agent_id IS NOT NULL");
+      for (const r of res.rows) {
+        const aid = typeof r.agent_id === "string" ? r.agent_id : "";
+        const nm = typeof r.name === "string" ? r.name : "";
+        if (aid && nm) nameByAgentId.set(aid, nm);
+      }
+    } catch {
+      // Best-effort name enrichment only.
+    }
+  }
+
+  let enriched = items.map((item) => {
+    const agentName = item.agentName ?? (item.agentId ? nameByAgentId.get(item.agentId) : undefined);
+    return agentName ? { ...item, agentName } : item;
+  });
+
+  if (dp) {
+    enriched = enriched.filter(
+      (item) => Boolean(item.agentId) && isDeviceResourceAllowed(dp, "agent", item.agentId!),
+    );
+  }
+
+  return ok({
+    subagents: enriched.slice(0, limit),
+    count: Math.min(enriched.length, limit),
+  });
+};
+
+export const getSessionSubagents: Handler = async ({ deps, req, params }) => {
+  await waitIfBootstrapping(deps);
+  const sessionId = params.id?.trim() || "";
+  if (!sessionId) {
+    return fail(400, "sessionId is required");
+  }
+  const rawState = (req.query.state ?? "finished").trim().toLowerCase();
+  if (rawState !== "finished" && rawState !== "running" && rawState !== "all") {
+    return fail(400, `invalid state filter: ${req.query.state} (expected finished, running, or all)`);
+  }
+  const rawLimit = intParam(req.query.limit);
+  const limit = rawLimit !== undefined ? Math.max(1, Math.min(200, rawLimit)) : 20;
+
+  let runtimeId: string | undefined;
+  let agentId: string | undefined;
+  let harness: string | undefined;
+
+  if (deps.nowStore) {
+    const rt = deps.nowStore
+      .getRuntimes({ includeStopped: true })
+      .find((r) => r.sessionId === sessionId);
+    if (rt) {
+      runtimeId = rt.runtimeId;
+      agentId = rt.agentId;
+      harness = rt.harness ?? undefined;
+    }
+  }
+  if (!runtimeId && deps.canonicalDb) {
+    try {
+      const store = await deps.canonicalDb();
+      const res = await store.execute({
+        sql: `SELECT runtime_id, agent_id, harness FROM runtime_descriptors
+              WHERE session_id = ? ORDER BY updated_at DESC LIMIT 1`,
+        args: [sessionId],
+      });
+      const row = res.rows[0];
+      if (row) {
+        runtimeId = typeof row.runtime_id === "string" ? row.runtime_id : undefined;
+        agentId = typeof row.agent_id === "string" ? row.agent_id : undefined;
+        harness = typeof row.harness === "string" ? row.harness : undefined;
+      }
+    } catch {
+      // Fall through to 404 if session cannot be resolved.
+    }
+  }
+
+  if (!runtimeId) {
+    return fail(404, `session not found: ${sessionId}`);
+  }
+
+  const dp = req.caller?.devicePrincipal;
+  if (dp && (!agentId || !isDeviceResourceAllowed(dp, "agent", agentId))) {
+    return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
+  }
+
+  const items: Array<Record<string, unknown>> = [];
+
+  if (rawState === "running" || rawState === "all") {
+    const liveMap = await loadSubagentsByRuntimeId(deps);
+    const liveList = liveMap?.[runtimeId] ?? [];
+    for (const s of liveList) {
+      items.push({
+        id: s.id,
+        parentSessionId: sessionId,
+        title: s.task ?? s.who,
+        ...(s.task && s.who && s.who !== s.task ? { summary: s.who } : {}),
+        state: "running",
+        ...(harness ? { harness } : {}),
+        startedAt: s.startedAt > 0 ? new Date(s.startedAt).toISOString() : null,
+        finishedAt: null,
+        who: s.who,
+        kind: s.kind,
+        ...(s.model ? { model: s.model } : {}),
+        runtimeId,
+        ...(agentId ? { agentId } : {}),
+        live: true,
+      });
+    }
+  }
+
+  if (rawState === "finished" || rawState === "all") {
+    let finished: import("./http").RecentSubagentSummary[] = [];
+    if (deps.fetchRecentSubagents) {
+      try {
+        finished = await deps.fetchRecentSubagents({ runtimeId, limit });
+      } catch {
+        finished = [];
+      }
+    }
+    for (const f of finished) {
+      items.push({
+        id: f.id,
+        parentSessionId: sessionId,
+        title: f.task ?? f.who,
+        ...(f.task && f.who && f.who !== f.task ? { summary: f.who } : {}),
+        state: f.status === "completed" ? "done" : "cancelled",
+        ...(harness ? { harness } : {}),
+        startedAt: f.startedAt > 0 ? new Date(f.startedAt).toISOString() : null,
+        finishedAt: f.finishedAt > 0 ? new Date(f.finishedAt).toISOString() : null,
+        who: f.who,
+        kind: f.kind,
+        ...(f.model ? { model: f.model } : {}),
+        runtimeId: f.runtimeId,
+        ...(f.agentId ?? agentId ? { agentId: f.agentId ?? agentId } : {}),
+        durationMs: f.durationMs,
+        live: false,
+      });
+    }
+  }
+
+  const bounded = items.slice(0, limit);
+  return ok({
+    sessionId,
+    subagents: bounded,
+    count: bounded.length,
+  });
+};
+
 export const postAgent: Handler = async ({ deps, ...rest }) => {
   const body = parseBody({ deps, ...rest }, spawnSchema);
   if (body.launchConfig !== undefined && rest.req.caller?.devicePrincipal) {

@@ -63,6 +63,7 @@ const DEVICE_ALLOWED_V1_GET_PATHS = new Set([
   "/api/v1/members",
   "/api/v1/members/events",
   "/api/v1/runtimes",
+  "/api/v1/subagents/recent",
   "/api/v1/threads",
   "/api/v1/topics",
   "/api/v1/notifications",
@@ -78,7 +79,7 @@ const DEVICE_ALLOWED_V1_GET_PATTERNS: readonly RegExp[] = [
   /^\/api\/v1\/agents\/[^/]+\/runtimes$/,
   /^\/api\/v1\/agents\/[^/]+\/permissions\/auto-approve$/,
   /^\/api\/v1\/agent-sessions\/[^/]+\/(events|presence)$/,
-  /^\/api\/v1\/sessions\/[^/]+\/(config|models|hitl-status|presence)$/,
+  /^\/api\/v1\/sessions\/[^/]+\/(config|models|hitl-status|presence|subagents)$/,
 ];
 
 export type TunnelHttpRouteClass = "static" | "public" | "device_auth" | "owner_auth" | "lens_entry" | "denied";

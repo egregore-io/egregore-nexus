@@ -207,10 +207,32 @@ export interface TransportCapabilityProvider {
  * a getter over `createReadDb()`. This keeps the router pure and the translation
  * targets swappable.
  */
+export interface RecentSubagentSummary {
+  id: string;
+  who: string;
+  kind: string;
+  task?: string;
+  model?: string;
+  runtimeId: string;
+  agentId?: string;
+  agentName?: string;
+  startedAt: number;
+  finishedAt: number;
+  durationMs: number;
+  status: "completed" | "stopped";
+  live: false;
+}
+
 export interface ApiDeps {
   sendNowAvailable?: () => Promise<boolean>;
   /** Best-effort daemon query returning live subagents keyed by runtimeId. */
   fetchRuntimeSubagents?: () => Promise<Record<string, RuntimeSubagentSummary[]>>;
+  /** Best-effort daemon query returning recently finished subagents (T-1523). */
+  fetchRecentSubagents?: (opts?: {
+    agentId?: string;
+    runtimeId?: string;
+    limit?: number;
+  }) => Promise<RecentSubagentSummary[]>;
   /** Typed daemon query seam for settings and authenticated canonical metadata backfill.
    * T-1234 (2c): the caller is required. The daemon always learns which principal asked. */
   daemonQuery?: <T = unknown>(
