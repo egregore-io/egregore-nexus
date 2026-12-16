@@ -225,6 +225,7 @@ export interface RecentSubagentSummary {
 
 export interface ApiDeps {
   sendNowAvailable?: () => Promise<boolean>;
+  agentAvatarAvailable?: () => Promise<boolean>;
   /** Best-effort daemon query returning live subagents keyed by runtimeId. */
   fetchRuntimeSubagents?: () => Promise<Record<string, RuntimeSubagentSummary[]>>;
   /** Best-effort daemon query returning recently finished subagents (T-1523). */

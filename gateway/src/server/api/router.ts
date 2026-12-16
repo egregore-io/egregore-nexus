@@ -392,10 +392,13 @@ function restPath(pattern: string): string {
 }
 
 async function getCapabilities({ deps }: HandlerCtx) {
-  const sendNow = await deps.sendNowAvailable?.().catch(() => false) === true;
+  const [sendNow, agentAvatar] = await Promise.all([
+    deps.sendNowAvailable?.().catch(() => false).then((v) => v === true) ?? Promise.resolve(false),
+    deps.agentAvatarAvailable?.().catch(() => false).then((v) => v === true) ?? Promise.resolve(false),
+  ]);
   return ok({
     version: 1,
-    features: { sendNow },
+    features: { sendNow, agentAvatar },
     principle: "REST is a projection of the daemon command/read spine",
     protocol: {
       gateway: "0.1.6",

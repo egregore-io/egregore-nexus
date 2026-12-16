@@ -1238,6 +1238,9 @@ async fn handle_query(
     if method == "local.daemon.sendNowCapability" {
         return DaemonIpcResponse::success(request_id, json!({"available": true}));
     }
+    if method == "local.daemon.agentAvatarCapability" {
+        return DaemonIpcResponse::success(request_id, json!({"available": true}));
+    }
     if method == "local.runtime.subagents" {
         return handle_local_runtime_subagents_query(state, request_id, caller).await;
     }

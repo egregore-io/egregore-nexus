@@ -73,6 +73,7 @@ async fn t1234_gateway_service_reaches_gateway_internal_methods() {
     let state = state().await;
     for (method, params) in [
         ("local.runtime.subagents", json!({})),
+        ("local.daemon.agentAvatarCapability", json!({})),
         ("local.daemon.storeStatus", json!({})),
         (
             "local.store.export",

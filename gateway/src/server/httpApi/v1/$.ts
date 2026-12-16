@@ -297,6 +297,7 @@ const dbGetter: ReadDbGetter = () => getReadDbLazy();
 
 export interface DispatchDeps {
   sendNowAvailable?: () => Promise<boolean>;
+  agentAvatarAvailable?: () => Promise<boolean>;
   /** Best-effort daemon query returning live subagents keyed by runtimeId. */
   fetchRuntimeSubagents?: () => Promise<Record<string, RuntimeSubagentSummary[]>>;
   /** Best-effort daemon query returning recently finished subagents (T-1523). */
@@ -432,6 +433,10 @@ const realDispatchDeps: DispatchDeps = {
   sendNowAvailable: async () =>
     (await callDaemonQuery<{ available?: unknown }>(
       "local.daemon.sendNowCapability", {}, { timeoutMs: 500, caller: GATEWAY_SERVICE_IPC_CALLER },
+    ))?.available === true,
+  agentAvatarAvailable: async () =>
+    (await callDaemonQuery<{ available?: unknown }>(
+      "local.daemon.agentAvatarCapability", {}, { timeoutMs: 500, caller: GATEWAY_SERVICE_IPC_CALLER },
     ))?.available === true,
   fetchRuntimeSubagents: async () => {
     try {
@@ -2315,6 +2320,7 @@ export function makeDispatch(deps: DispatchDeps) {
       projectionStatus: deps.projectionStatus,
       storageStatus: deps.storageStatus,
       sendNowAvailable: isLocalOperatorWebAuthMode(mode) ? deps.sendNowAvailable : undefined,
+      agentAvatarAvailable: deps.agentAvatarAvailable,
       fetchRuntimeSubagents: deps.fetchRuntimeSubagents,
       fetchRecentSubagents: deps.fetchRecentSubagents,
       transportStates: deps.transportStates,

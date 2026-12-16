@@ -2507,6 +2507,20 @@ describe("public API — EXTENDED surface dispatches to command ingress", () => 
     }
   });
 
+  it("reports Agent avatar metadata support only after a positive live daemon capability (T-1645)", async () => {
+    const request = req({ method: "GET", path: "/api/v1/capabilities" });
+    const unavailable = async () => { throw new Error("method not found"); };
+    for (const [agentAvatarAvailable, agentAvatar] of [
+      [undefined, false],
+      [unavailable, false],
+      [async () => false, false],
+      [async () => true, true],
+    ] as const) {
+      const capabilities = await handle(request, { ...deps(), agentAvatarAvailable });
+      expect(capabilities.body).toMatchObject({ features: { agentAvatar } });
+    }
+  });
+
   it("GET /api/v1/capabilities + /api/v1/openapi disclose the REST command spine", async () => {
     const registeredRoutes = restCapabilityRoutes();
     const capabilities = await handle(
