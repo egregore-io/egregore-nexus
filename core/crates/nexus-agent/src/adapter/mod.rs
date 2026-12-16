@@ -710,6 +710,16 @@ pub trait Adapter: Send + Sync {
         )))
     }
 
+    /// Like [`Adapter::compact`], installing an exact-owned realtime relay channel after acquiring
+    /// the native turn lock so keyed compaction lifecycle updates stream live. Default delegates
+    /// to [`Adapter::compact`].
+    async fn compact_with_owned_live_relay(
+        &self,
+        _on_turn_owned: Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
+    ) -> Result<(), AdapterInjectError> {
+        self.compact().await
+    }
+
     /// Inject one rendered prompt and, when the adapter can identify the prompt-accepted boundary,
     /// place `accepted_event` at the front of the turn's stream before assistant output.
     ///

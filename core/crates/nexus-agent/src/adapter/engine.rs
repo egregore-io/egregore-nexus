@@ -1152,6 +1152,76 @@ struct TurnActivity {
     /// Native commands such as `/compact` are sent only when advertised, so they never reach a
     /// harness that would read them as ordinary model text.
     advertised_commands: Mutex<Option<std::collections::BTreeSet<String>>>,
+    /// Harness identity for adapter-specific ACP compatibility normalization (e.g. codex-acp
+    /// compaction sentinels).
+    harness: Option<HarnessId>,
+    /// Keyed compaction episode tracking for ACP bridges that emit synthetic compaction notices
+    /// instead of a native compaction notification.
+    compaction: Mutex<AcpCompactionState>,
+}
+
+const CODEX_ACP_COMPACTION_SOURCE: &str = "codex-acp";
+const CODEX_ACP_COMPACTION_SENTINEL: &str =
+    "*Context compacted to fit the model's context window.*";
+const CODEX_ACP_COMPACTION_DEDUP_WINDOW: Duration = Duration::from_secs(5);
+
+struct ManualCompactionEpisode {
+    operation_id: String,
+    source: &'static str,
+    started_at_ms: u64,
+    started_emitted: bool,
+}
+
+#[derive(Default)]
+struct AcpCompactionState {
+    manual: Option<ManualCompactionEpisode>,
+    last_ended_at: Option<std::time::Instant>,
+}
+
+struct ManualCompactionGuard<'a> {
+    updates: &'a TurnActivity,
+    armed: bool,
+    detail: Option<String>,
+}
+
+impl<'a> ManualCompactionGuard<'a> {
+    fn arm(updates: &'a TurnActivity, source: &'static str) -> Self {
+        updates.arm_manual_compaction(source);
+        Self {
+            updates,
+            armed: true,
+            detail: None,
+        }
+    }
+
+    fn emit_started(&self) {
+        self.updates.emit_armed_manual_compaction_started();
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.updates.disarm_manual_compaction();
+    }
+
+    fn set_detail(&mut self, detail: impl Into<String>) {
+        self.detail = Some(detail.into());
+    }
+}
+
+impl Drop for ManualCompactionGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.updates
+                .clear_unfinished_manual_compaction(self.detail.as_deref());
+        }
+    }
+}
+
+fn unix_timestamp_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1214,6 +1284,10 @@ impl Drop for StrictBufferGuard<'_> {
 
 impl TurnActivity {
     fn new() -> Self {
+        Self::for_harness(None)
+    }
+
+    fn for_harness(harness: Option<HarnessId>) -> Self {
         Self {
             buffer: Mutex::new(Vec::new()),
             activity: std::sync::atomic::AtomicU64::new(0),
@@ -1223,6 +1297,136 @@ impl TurnActivity {
             live: Mutex::new(LiveRelay::default()),
             block_ids: Mutex::new(nexus_acp_stream::AcpBlockIdTracker::new()),
             advertised_commands: Mutex::new(None),
+            harness,
+            compaction: Mutex::new(AcpCompactionState::default()),
+        }
+    }
+
+    fn is_codex_acp(&self) -> bool {
+        self.harness.as_ref().is_some_and(|h| h.as_str() == "codex")
+    }
+
+    fn arm_manual_compaction(&self, source: &'static str) {
+        let mut state = self.compaction.lock().unwrap();
+        state.last_ended_at = None;
+        state.manual = Some(ManualCompactionEpisode {
+            operation_id: format!("codex-acp-{}", uuid::Uuid::new_v4().simple()),
+            source,
+            started_at_ms: unix_timestamp_ms(),
+            started_emitted: false,
+        });
+    }
+
+    fn emit_armed_manual_compaction_started(&self) {
+        let event = {
+            let mut state = self.compaction.lock().unwrap();
+            let Some(ep) = state.manual.as_mut() else {
+                return;
+            };
+            if ep.started_emitted {
+                return;
+            }
+            ep.started_emitted = true;
+            StreamEvent {
+                kind: nexus_contracts::AgentUpdateKind::Compaction,
+                data: serde_json::json!({
+                    "operationId": ep.operation_id,
+                    "phase": "started",
+                    "source": ep.source,
+                    "trigger": "manual",
+                    "startedAt": ep.started_at_ms,
+                }),
+            }
+        };
+        self.reset_block_ids();
+        self.push_event(event);
+    }
+
+    fn disarm_manual_compaction(&self) {
+        let mut state = self.compaction.lock().unwrap();
+        state.manual = None;
+    }
+
+    fn clear_unfinished_manual_compaction(&self, detail: Option<&str>) {
+        let pending = {
+            let mut state = self.compaction.lock().unwrap();
+            state.manual.take()
+        };
+        let Some(ep) = pending else {
+            return;
+        };
+        if !ep.started_emitted {
+            return;
+        }
+        let mut data = serde_json::json!({
+            "operationId": ep.operation_id,
+            "phase": "cleared",
+            "source": ep.source,
+            "trigger": "manual",
+            "startedAt": ep.started_at_ms,
+            "endedAt": unix_timestamp_ms(),
+        });
+        if let Some(detail) = detail.map(str::trim).filter(|s| !s.is_empty()) {
+            data["detail"] = serde_json::Value::String(detail.chars().take(500).collect());
+        }
+        self.reset_block_ids();
+        self.push_event(StreamEvent {
+            kind: nexus_contracts::AgentUpdateKind::Compaction,
+            data,
+        });
+    }
+
+    fn record_codex_acp_compaction(&self) {
+        self.reset_block_ids();
+        let ended_at_ms = unix_timestamp_ms();
+        let event = {
+            let mut state = self.compaction.lock().unwrap();
+            if let Some(ep) = state.manual.take() {
+                state.last_ended_at = Some(std::time::Instant::now());
+                Some(StreamEvent {
+                    kind: nexus_contracts::AgentUpdateKind::Compaction,
+                    data: serde_json::json!({
+                        "operationId": ep.operation_id,
+                        "phase": "ended",
+                        "source": ep.source,
+                        "trigger": "manual",
+                        "startedAt": ep.started_at_ms,
+                        "endedAt": ended_at_ms,
+                        "durationMs": ended_at_ms.saturating_sub(ep.started_at_ms),
+                    }),
+                })
+            } else if state
+                .last_ended_at
+                .is_some_and(|at| at.elapsed() < CODEX_ACP_COMPACTION_DEDUP_WINDOW)
+            {
+                None
+            } else {
+                state.last_ended_at = Some(std::time::Instant::now());
+                Some(StreamEvent {
+                    kind: nexus_contracts::AgentUpdateKind::Compaction,
+                    data: serde_json::json!({
+                        "operationId": format!("codex-acp-{}", uuid::Uuid::new_v4().simple()),
+                        "phase": "ended",
+                        "source": CODEX_ACP_COMPACTION_SOURCE,
+                        "trigger": "auto",
+                        "endedAt": ended_at_ms,
+                    }),
+                })
+            }
+        };
+        if let Some(event) = event {
+            let idx = self.push_event(event);
+            debug!(
+                target: "nexus_agent::acp",
+                event_index = idx,
+                "translated codex-acp compaction sentinel to keyed compaction update"
+            );
+        } else {
+            self.touch();
+            debug!(
+                target: "nexus_agent::acp",
+                "deduplicated back-to-back codex-acp compaction sentinel"
+            );
         }
     }
 
@@ -1304,6 +1508,19 @@ impl TurnActivity {
                 "captured non-rendered user-message echo for prompt correlation"
             );
             return;
+        }
+
+        if self.is_codex_acp() {
+            if let SessionUpdate::AgentMessageChunk(chunk) = update {
+                if chunk.meta.is_none() {
+                    if let ContentBlock::Text(text) = &chunk.content {
+                        if is_codex_acp_compaction_sentinel(&text.text) {
+                            self.record_codex_acp_compaction();
+                            return;
+                        }
+                    }
+                }
+            }
         }
 
         let mut events = translate_for_relay(update);
@@ -1490,6 +1707,10 @@ fn is_hermes_busy_queue_ack(event: &StreamEvent) -> bool {
 fn is_private_queue_ack_text(text: &str) -> bool {
     let text = text.trim();
     text.starts_with("Queued for the next turn. (") && text.ends_with(" queued)")
+}
+
+fn is_codex_acp_compaction_sentinel(text: &str) -> bool {
+    text.trim() == CODEX_ACP_COMPACTION_SENTINEL
 }
 
 fn is_queue_backed_harness(harness: Option<&HarnessId>) -> bool {
@@ -2356,10 +2577,10 @@ impl AcpEngine {
 
     /// A fresh engine that can classify structured ACP prompt failures for `harness`.
     pub fn for_harness(harness: HarnessId) -> Self {
-        Self {
-            harness: Some(harness),
-            ..Self::new()
-        }
+        let mut engine = Self::new();
+        engine.updates = Arc::new(TurnActivity::for_harness(Some(harness.clone())));
+        engine.harness = Some(harness);
+        engine
     }
 
     /// Read protocol evidence only; absence of a locally active call never proves native idle.
@@ -3928,7 +4149,7 @@ impl AcpEngine {
         prompt: String,
         accepted_event: Option<StreamEvent>,
     ) -> Result<(), AdapterInjectError> {
-        self.inject_turn(prompt, accepted_event, false, None)
+        self.inject_turn(prompt, accepted_event, false, None, false)
             .await
             .map(|_| ())
     }
@@ -3945,9 +4166,33 @@ impl AcpEngine {
             dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>) + Send,
         >,
     ) -> Result<nexus_contracts::BusTurnOutcome, AdapterInjectError> {
-        self.inject_turn(prompt, accepted_event, false, Some(on_turn_owned))
+        self.inject_turn(prompt, accepted_event, false, Some(on_turn_owned), false)
             .await
             .map(|(_, outcome)| outcome)
+    }
+
+    /// Run a native ACP `/compact` slash command with keyed `manual` compaction lifecycle tracking.
+    pub async fn compact_with_slash_command(
+        &self,
+        owned_live_relay: Option<
+            Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
+        >,
+    ) -> Result<(), AdapterInjectError> {
+        let adapted: Option<
+            Box<dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>) + Send>,
+        > = owned_live_relay.map(|cb| {
+            Box::new(move |rx: Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>| {
+                if let Some(rx) = rx {
+                    cb(rx);
+                }
+            })
+                as Box<
+                    dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>) + Send,
+                >
+        });
+        self.inject_turn("/compact".to_string(), None, false, adapted, true)
+            .await
+            .map(|_| ())
     }
 
     /// Strict direct-observed response, with this turn's existing buffer moved out before unlock.
@@ -3956,7 +4201,7 @@ impl AcpEngine {
         &self,
         prompt: String,
     ) -> Result<Vec<StreamEvent>, AdapterInjectError> {
-        self.inject_turn(prompt, None, true, None)
+        self.inject_turn(prompt, None, true, None, false)
             .await
             .map(|(events, _)| events)
     }
@@ -3969,6 +4214,7 @@ impl AcpEngine {
         owned_live_relay: Option<
             Box<dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>) + Send>,
         >,
+        manual_compaction: bool,
     ) -> Result<(Vec<StreamEvent>, nexus_contracts::BusTurnOutcome), AdapterInjectError> {
         // Prompt turns are serialized independently of the connection handle. Cancellation must
         // be able to acquire/clone `conn` while this turn is awaiting its response. Strict
@@ -4029,7 +4275,15 @@ impl AcpEngine {
             "sending ACP session/prompt; awaiting permitted turn-completion evidence"
         );
         let expected_prompt = prompt.clone();
-        let (prompt_turn, _pending_metadata) = {
+        let mut manual_compaction_guard = if manual_compaction && self.updates.is_codex_acp() {
+            Some(ManualCompactionGuard::arm(
+                &self.updates,
+                CODEX_ACP_COMPACTION_SOURCE,
+            ))
+        } else {
+            None
+        };
+        let send_result = {
             // SDK submission and actual request-id registration share this short lock. The
             // receive handler cannot race a response ahead of its evidence registration.
             // Match raw dispatch lock order: metadata before prompt evidence; no await here.
@@ -4037,49 +4291,67 @@ impl AcpEngine {
             let mut evidence = self.evidence.lock().unwrap();
             if evidence.native_stop.is_some() {
                 if !strict {
-                    return Err(AdapterInjectError::Deferred {
+                    Err(AdapterInjectError::Deferred {
                         reason:
                             "ACP native Stop settlement is pending; prompt was not submitted"
                                 .into(),
                         retry_after_ms: Some(1_000),
-                    });
+                    })
+                } else {
+                    Err(AdapterInjectError::Contract(NexusError::Adapter(
+                        "ACP native Stop settlement is pending; prompt was not submitted".into(),
+                    )))
                 }
-                return Err(NexusError::Adapter(
-                    "ACP native Stop settlement is pending; prompt was not submitted".into(),
-                )
-                .into());
-            }
-            let sent = protocol
-                .send_legacy_request(
-                    &connection,
-                    PromptRequest::new(
-                        session_id,
-                        vec![ContentBlock::Text(TextContent::new(prompt))],
-                    ),
-                )
-                .map_err(|err| {
-                    if !strict && is_transient_acp_admission_refusal(&err) {
-                        AdapterInjectError::Deferred {
-                            reason: format!(
-                                "native ACP prompt admission deferred: {}",
+            } else {
+                protocol
+                    .send_legacy_request(
+                        &connection,
+                        PromptRequest::new(
+                            session_id,
+                            vec![ContentBlock::Text(TextContent::new(prompt))],
+                        ),
+                    )
+                    .map_err(|err| {
+                        if !strict && is_transient_acp_admission_refusal(&err) {
+                            AdapterInjectError::Deferred {
+                                reason: format!(
+                                    "native ACP prompt admission deferred: {}",
+                                    err.message
+                                ),
+                                retry_after_ms: Some(1_000),
+                            }
+                        } else {
+                            AdapterInjectError::Contract(NexusError::Adapter(format!(
+                                "native ACP prompt admission refused: {}",
                                 err.message
-                            ),
-                            retry_after_ms: Some(1_000),
+                            )))
                         }
-                    } else {
-                        AdapterInjectError::Contract(NexusError::Adapter(format!(
-                            "native ACP prompt admission refused: {}",
-                            err.message
-                        )))
-                    }
-                })?;
-            if evidence.owner == owner && evidence.state != TurnState::Unavailable {
-                evidence.submitted(sent.id());
+                    })
+                    .map(|sent| {
+                        if evidence.owner == owner && evidence.state != TurnState::Unavailable {
+                            evidence.submitted(sent.id());
+                        }
+                        let id = serde_json::to_value(sent.id()).expect("SDK request id serializes");
+                        metadata.register_prompt(&model_owner, id.clone(), &acp_session);
+                        let pending =
+                            PendingMetadataRequest::new(self.model_metadata.clone(), model_owner, id);
+                        (sent, pending)
+                    })
             }
-            let id = serde_json::to_value(sent.id()).expect("SDK request id serializes");
-            metadata.register_prompt(&model_owner, id.clone(), &acp_session);
-            let pending = PendingMetadataRequest::new(self.model_metadata.clone(), model_owner, id);
-            (sent, pending)
+        };
+        let (prompt_turn, _pending_metadata) = match send_result {
+            Ok(pair) => {
+                if let Some(guard) = manual_compaction_guard.as_ref() {
+                    guard.emit_started();
+                }
+                pair
+            }
+            Err(err) => {
+                if let Some(guard) = manual_compaction_guard.as_mut() {
+                    guard.disarm();
+                }
+                return Err(err);
+            }
         };
         let steers_guard = ActiveTurnSteersGuard::arm(Arc::clone(&self.active_turn_steers));
         if let Some(event) = accepted_event {
@@ -4233,6 +4505,9 @@ impl AcpEngine {
                     require_terminal_response,
                     "ACP session/prompt timed out without permitted turn-completion evidence"
                 );
+                if let Some(guard) = manual_compaction_guard.as_mut() {
+                    guard.set_detail("Compaction timed out.");
+                }
                 (
                     Err(AdapterInjectError::CompletionTimeout {
                         origin: acp_completion_source(self.harness.as_ref()),
@@ -4340,6 +4615,9 @@ impl AcpEngine {
             }
             Ok(TurnEnd::Response(Err(e))) => {
                 warn!(target: "nexus_agent::acp", acp_session = %acp_session, error = %e, "ACP session/prompt failed");
+                if let Some(guard) = manual_compaction_guard.as_mut() {
+                    guard.set_detail(e.to_string());
+                }
                 let classified = self.harness.clone().and_then(|harness| {
                     let source = format!("{harness}.acp.prompt_error");
                     classify_acp_prompt_error(harness, &e, &source)
@@ -6651,3 +6929,7 @@ async fn resolve_acp_spawn_command(
 #[cfg(all(test))]
 #[path = "../../tests/unit/adapter_engine.rs"]
 mod tests;
+
+#[cfg(all(test))]
+#[path = "../../tests/unit/codex_acp_compaction.rs"]
+mod codex_acp_compaction_tests;

@@ -845,7 +845,16 @@ impl Adapter for CodexAdapter {
     async fn compact(&self) -> Result<(), AdapterInjectError> {
         // The pinned codex-acp bridge recognizes this ACP session/prompt as a built-in command
         // and invokes Codex `thread/compact/start`; it never reaches the model as chat text.
-        self.engine.inject("/compact".to_string()).await
+        self.engine.compact_with_slash_command(None).await
+    }
+
+    async fn compact_with_owned_live_relay(
+        &self,
+        on_turn_owned: Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
+    ) -> Result<(), AdapterInjectError> {
+        self.engine
+            .compact_with_slash_command(Some(on_turn_owned))
+            .await
     }
 
     async fn inject_with_accepted_event(

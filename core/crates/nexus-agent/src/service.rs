@@ -2816,11 +2816,56 @@ impl AgentTurnExecutionPort for Agent {
     }
 
     async fn compact(&self, recipient: &SessionId) -> Result<(), ContractError> {
-        self.adapter_for(recipient)
-            .map_err(to_contract)?
-            .compact()
+        let adapter = self.adapter_for(recipient).map_err(to_contract)?;
+        struct AbortDrainOnDrop(Arc<Mutex<Option<tokio::task::AbortHandle>>>);
+        impl Drop for AbortDrainOnDrop {
+            fn drop(&mut self) {
+                if let Some(handle) = self.0.lock().unwrap().take() {
+                    handle.abort();
+                }
+            }
+        }
+        let drain_slot: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(None));
+        let drain_abort = Arc::new(Mutex::new(None));
+        let _abort_drain = AbortDrainOnDrop(Arc::clone(&drain_abort));
+        let on_turn_owned = {
+            let drain_slot = Arc::clone(&drain_slot);
+            let drain_abort = Arc::clone(&drain_abort);
+            let events = Arc::clone(&self.events);
+            let session_id = recipient.clone();
+            Box::new(
+                move |mut rx: tokio::sync::mpsc::UnboundedReceiver<StreamEvent>| {
+                    let handle = tokio::spawn(async move {
+                        while let Some(ev) = rx.recv().await {
+                            if ev.kind == AgentUpdateKind::Compaction {
+                                events
+                                    .emit(WsEvent::AgentUpdate {
+                                        session_id: session_id.clone(),
+                                        kind: ev.kind,
+                                        data: ev.data,
+                                    })
+                                    .await;
+                            }
+                        }
+                    });
+                    *drain_abort.lock().unwrap() = Some(handle.abort_handle());
+                    *drain_slot.lock().unwrap() = Some(handle);
+                },
+            )
+        };
+
+        let result = adapter
+            .compact_with_owned_live_relay(on_turn_owned)
             .await
-            .map_err(|error| error.into_contract_error(recipient))
+            .map_err(|error| error.into_contract_error(recipient));
+
+        let drain = drain_slot.lock().unwrap().take();
+        if let Some(handle) = drain {
+            let _ = handle.await;
+            *drain_abort.lock().unwrap() = None;
+        }
+        result
     }
 
     async fn queue_prompt_observed(
