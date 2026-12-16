@@ -33,6 +33,20 @@ export async function removeTransportSecret(
   return { key: cleanKey, removed: result.rowsAffected > 0 };
 }
 
+/**
+ * List stored transport secret keys only (T-1530). Never selects or returns
+ * secret values, lengths, hashes, or previews.
+ */
+export async function listTransportSecretKeys(db: Client): Promise<string[]> {
+  const result = await db.execute("SELECT key FROM transport_secrets ORDER BY key ASC");
+  const keys: string[] = [];
+  for (const row of result.rows) {
+    const k = typeof row.key === "string" ? row.key.trim() : "";
+    if (k) keys.push(k);
+  }
+  return keys;
+}
+
 export async function resolveTransportSecret(
   db: Client,
   key: string,

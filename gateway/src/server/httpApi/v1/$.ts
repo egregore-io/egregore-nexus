@@ -2637,13 +2637,13 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
   if (path === "/api/v1/relay" || path.startsWith("/api/v1/relay/")) {
     return { action: "peer.link" };
   }
-  if (path.startsWith("/api/v1/admin/settings/")) {
+  if (path.startsWith("/api/v1/admin/")) {
     return { action: "admin" };
   }
   if (method === "GET") {
     return { action: "message.read" };
   }
-  if (path.startsWith("/api/v1/admin/") || path.startsWith("/api/v1/agents")) {
+  if (path.startsWith("/api/v1/agents")) {
     return { action: "admin" };
   }
   if (path.startsWith("/api/v1/sources") && !path.endsWith("/push")) {
