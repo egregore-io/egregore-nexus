@@ -244,6 +244,8 @@ const ROUTES: Route[] = [
   { method: "POST", pattern: "/admin/route", projection: { command: COMMAND_KINDS.adminRoute }, handler: h.postAdminRoute },
   { method: "POST", pattern: "/admin/monitor", projection: { command: COMMAND_KINDS.adminMonitor }, handler: h.postAdminMonitor },
   { method: "GET", pattern: "/admin/secrets", projection: { read: "gateway.admin.secrets.list" }, handler: h.getAdminSecrets },
+  { method: "GET", pattern: "/admin/proxy/activity", projection: { read: "gateway.admin.proxy.activity" }, handler: h.getAdminProxyActivity },
+  { method: "GET", pattern: "/admin/proxy/policy", projection: { read: "gateway.admin.proxy.policy" }, handler: h.getAdminProxyPolicy },
   { method: "POST", pattern: "/admin/transport/secrets", projection: { command: "gateway.transport.secret.set" }, handler: h.postTransportSecret },
   { method: "DELETE", pattern: "/admin/transport/secrets/:key", projection: { command: "gateway.transport.secret.rm" }, handler: h.deleteTransportSecret },
   // ── IM messaging core (local human operator only; tokens from user env/config, no SecretStore in 1.0) ──

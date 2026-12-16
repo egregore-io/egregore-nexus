@@ -32,6 +32,11 @@ import {
   resolveCanonicalAgentId,
 } from "./agentActivityHistory";
 import {
+  parseProxyActivityBucket,
+  queryAdminProxyActivity,
+  resolveEffectiveProxyPolicy,
+} from "./adminProxy";
+import {
   extractPeerStamp,
   type PeerDmRouteWitness,
   type PeerMessageStamp,
@@ -2941,6 +2946,76 @@ export const getAdminSecrets: Handler = async ({ deps, req }) => {
     agents: [] as Array<{ agentId: string; name: string; project: string | null }>,
   }));
   return ok({ secrets });
+};
+
+/**
+ * T-1529: Observed proxy activity (bucketed request/error counts + active
+ * session routes, strictly body-free and credential-free).
+ */
+export const getAdminProxyActivity: Handler = async ({ deps, req }) => {
+  await waitIfBootstrapping(deps);
+  if (req.caller?.devicePrincipal || req.caller?.access === "peer") {
+    return fail(403, "admin authority required");
+  }
+  const bucket = parseProxyActivityBucket(req.query.bucket);
+  if (!bucket) {
+    return fail(400, "bucket must be 5m, 30m, or 1h");
+  }
+  const windowHours = intParam(req.query.windowHours);
+  const rawAgent = (req.query.agentId ?? req.query.agent ?? req.query.name)?.trim() || undefined;
+  let filterAgentId = rawAgent;
+  if (rawAgent && !rawAgent.startsWith("a_")) {
+    const resolved = await resolveDeviceAgentId(deps, rawAgent);
+    if (resolved) filterAgentId = resolved;
+  }
+
+  const members = deps.nowStore
+    ? deps.nowStore.getMembers({ includeOffline: true }).map((m) => ({
+        agentId: m.agentId ?? null,
+        sessionId: m.sessionId ?? null,
+        name: m.name ?? null,
+        remote: Boolean(m.remote),
+      }))
+    : [];
+  const runtimes = deps.nowStore
+    ? deps.nowStore.getRuntimes({ includeStopped: true }).map((rt) => ({
+        sessionId: rt.sessionId ?? null,
+        agentId: rt.agentId ?? null,
+        name: rt.name ?? null,
+        harness: rt.harness ?? null,
+        active: rt.active,
+        stoppedAt: rt.stoppedAt ?? null,
+        startedAt: rt.startedAt ?? null,
+        remote: Boolean(rt.remote),
+      }))
+    : [];
+
+  return ok(
+    queryAdminProxyActivity({
+      nexusHome: deps.proxyNexusHome,
+      windowHours,
+      bucket,
+      agentId: filterAgentId,
+      nowMs: deps.now ? deps.now() : Date.now(),
+      runtimes,
+      members,
+    }),
+  );
+};
+
+/**
+ * T-1529: Read-only effective model-traffic proxy routing and interception policy.
+ */
+export const getAdminProxyPolicy: Handler = async ({ deps, req }) => {
+  if (req.caller?.devicePrincipal || req.caller?.access === "peer") {
+    return fail(403, "admin authority required");
+  }
+  return ok(
+    resolveEffectiveProxyPolicy({
+      nexusHome: deps.proxyNexusHome,
+      env: deps.proxyEnv,
+    }),
+  );
 };
 
 /** HTTP and socket subscriptions share this handler. Only the destination resolves a name. */

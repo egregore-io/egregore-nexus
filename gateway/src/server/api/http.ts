@@ -253,6 +253,10 @@ export interface ApiDeps {
   memoryTracker?: import("./adminMemoryUsage").AdminMemoryTracker;
   /** Optional provider of live per-agent RSS bytes for T-1526 (injectable for tests). */
   fetchAgentMemoryBytes?: () => Promise<Record<string, number>>;
+  /** Optional NEXUS_HOME override for T-1529 `/api/v1/admin/proxy/*` (injectable for tests). */
+  proxyNexusHome?: string;
+  /** Optional env map override for T-1529 `/api/v1/admin/proxy/policy` (injectable for tests). */
+  proxyEnv?: NodeJS.ProcessEnv;
   /** The writable Gateway store that holds the one `credentials` table (script credentials). */
   credentialDb?: () => Promise<Pick<Client, "execute">>;
   /** Typed daemon identity seam for source metadata and HMAC credentials. */

@@ -414,6 +414,8 @@ export interface DispatchDeps {
   /** Gateway-primary RAM NowStore for synchronous Class A reads. */
   nowStore?: GatewayNowStore;
   fetchAgentMemoryBytes?: () => Promise<Record<string, number>>;
+  proxyNexusHome?: string;
+  proxyEnv?: NodeJS.ProcessEnv;
 }
 
 // ── lazy real webconsole DB (mirrors the lazy read-DB pattern) ────────────────
@@ -2329,6 +2331,8 @@ export function makeDispatch(deps: DispatchDeps) {
       mcpRoles,
       nowStore: deps.nowStore,
       fetchAgentMemoryBytes: deps.fetchAgentMemoryBytes,
+      proxyNexusHome: deps.proxyNexusHome,
+      proxyEnv: deps.proxyEnv,
     });
     // Null-body statuses (204 from the MCP provider proxy) must not carry a body.
     if (res.status === 204) return new Response(null, { status: 204, headers: res.headers ?? {} });
