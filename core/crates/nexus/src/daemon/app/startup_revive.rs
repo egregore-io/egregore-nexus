@@ -680,11 +680,45 @@ impl AppState {
     ) -> Result<(), ContractError> {
         lease.cancel_active();
         self.startup_revive.cancel_runtime(rid);
+        let ts = now();
         self.ds()
-            .clear_startup_revive_operator_stop(rid, aid, now())
+            .clear_startup_revive_operator_stop(rid, aid, ts)
             .await
             .map(|_| ())
-            .map_err(|e| e.to_contract_error())
+            .map_err(|e| e.to_contract_error())?;
+        // T-1651: Project the cleared supervision report to Gateway so runtime_descriptors
+        // does not retain a stale `reason: "operator_stop"` after the agent resumes.
+        if let Ok(reports) = self
+            .ds()
+            .mutate_startup_revive_checked_tx(
+                "clear_operator_stop_supervision",
+                ts,
+                |plan, stopped| {
+                    let mut changed = Vec::new();
+                    if let Some(plan) = plan.as_mut() {
+                        for c in &mut plan.candidates {
+                            let matches_target = c.runtime_id == rid
+                                || aid.is_some_and(|a| !a.is_empty() && c.agent_id == a);
+                            if !matches_target || stopped.contains(&c.runtime_id, &c.agent_id) {
+                                continue;
+                            }
+                            if let Some(report) =
+                                c.clear_supervision_operator_stop(c.runtime_id == rid, ts)?
+                            {
+                                changed.push((c.runtime_id.clone(), c.agent_id.clone(), report));
+                            }
+                        }
+                    }
+                    Ok(changed)
+                },
+            )
+            .await
+        {
+            for (c_rid, c_aid, report) in reports {
+                self.project_supervision(&c_rid, &c_aid, report).await;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn clear_operator_stop_for_row(
@@ -5537,5 +5571,174 @@ mod t1096_tests {
         drop(store);
         drop(daemon);
         cleanup_db(&path);
+    }
+
+    #[tokio::test]
+    async fn t1651_clear_operator_stop_projects_cleared_supervision_to_gateway() {
+        use crate::daemon::gateway_stream_socket::{GatewayStreamFrame, GatewayStreamPublisher};
+        use nexus_contracts::agents::{
+            RuntimeSupervisionReason as Reason, RuntimeSupervisionReport,
+            RuntimeSupervisionState as Health,
+        };
+        use nexus_contracts::GatewayProjectionKind;
+        use nexus_store::repos::{
+            DaemonState, HarnessDesiredState, HarnessSupervision, StartupReviveCandidate,
+            StartupReviveCandidateState as CState, StartupReviveNoticeStatus, StartupReviveState,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = DaemonStore::open(dir.path().join("t1651_clear_sup.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let store = Arc::new(db.compatibility_store());
+        let publisher = GatewayStreamPublisher::new(128);
+        let mut frames = publisher.subscribe();
+        let cfg = Config {
+            revive_on_startup: false,
+            ..Config::default()
+        };
+        let state = AppState::wire_pty_with_gateway_stream(store.clone(), &cfg, Some(publisher));
+        state.wait_for_runtime_identity_ready().await.unwrap();
+
+        let aid = "a_s_theo_t1651";
+        let live_rid = "s_live_acp_t1651";
+        let old_rid = "s_old_legacy_t1651";
+        let ts = now();
+        DaemonState::new(&store)
+            .update_startup_revive_state("seed_t1651", ts, |plan| {
+                *plan = Some(StartupReviveState {
+                    boot_epoch: "boot_t1651".into(),
+                    candidates: vec![
+                        StartupReviveCandidate {
+                            runtime_id: live_rid.into(),
+                            agent_id: aid.into(),
+                            session_id: live_rid.into(),
+                            harness: "codex".into(),
+                            transport: "acp".into(),
+                            state: CState::Adopted,
+                            attempts: 2,
+                            notice_status: StartupReviveNoticeStatus::None,
+                            reason_code: None,
+                            supervision: Some(HarnessSupervision {
+                                desired: HarnessDesiredState::Running,
+                                generation: 1,
+                                report: RuntimeSupervisionReport {
+                                    revision: 66,
+                                    state: Health::Watching,
+                                    restart_attempts: 2,
+                                    attempt_limit: 3,
+                                    reason: None,
+                                    next_retry_at_ms: None,
+                                    updated_at_ms: ts,
+                                },
+                            }),
+                        },
+                        StartupReviveCandidate {
+                            runtime_id: old_rid.into(),
+                            agent_id: aid.into(),
+                            session_id: old_rid.into(),
+                            harness: "codex".into(),
+                            transport: "codex-appserver".into(),
+                            state: CState::Skipped,
+                            attempts: 0,
+                            notice_status: StartupReviveNoticeStatus::None,
+                            reason_code: Some("replaced".into()),
+                            supervision: Some(HarnessSupervision {
+                                desired: HarnessDesiredState::Running,
+                                generation: 1,
+                                report: RuntimeSupervisionReport {
+                                    revision: 10,
+                                    state: Health::Watching,
+                                    restart_attempts: 0,
+                                    attempt_limit: 3,
+                                    reason: None,
+                                    next_retry_at_ms: None,
+                                    updated_at_ms: ts,
+                                },
+                            }),
+                        },
+                    ],
+                });
+            })
+            .await
+            .unwrap();
+
+        let lease = state
+            .runtime_revive_gate
+            .acquire_for_runtime(Some(aid), &SessionId(live_rid.into()))
+            .await;
+        state
+            .record_operator_stop_under_lease(Some(&lease), live_rid, Some(aid))
+            .await
+            .unwrap();
+
+        // Drain the operator_stop projection frames.
+        let mut saw_operator_stop = false;
+        while let Ok(frame) = frames.try_recv() {
+            if let GatewayStreamFrame::Projection { event } = frame {
+                if event.kind == GatewayProjectionKind::RuntimeSupervisionChanged
+                    && event.payload.get("runtimeId").and_then(|v| v.as_str()) == Some(live_rid)
+                {
+                    let report: RuntimeSupervisionReport = serde_json::from_value(
+                        event.payload.get("supervisionReport").cloned().unwrap(),
+                    )
+                    .unwrap();
+                    assert_eq!(report.revision, 67);
+                    assert_eq!(report.state, Health::Disabled);
+                    assert_eq!(report.reason, Some(Reason::OperatorStop));
+                    saw_operator_stop = true;
+                }
+            }
+        }
+        assert!(saw_operator_stop, "expected operator_stop projection frame");
+
+        // Now clear operator stop under lease -> must advance revision, clear OperatorStop
+        // without resetting attempts, and project the cleared supervision report to Gateway.
+        state
+            .clear_operator_stop_under_lease(&lease, live_rid, Some(aid))
+            .await
+            .unwrap();
+
+        let mut cleared_live: Option<RuntimeSupervisionReport> = None;
+        let mut cleared_old: Option<RuntimeSupervisionReport> = None;
+        while let Ok(frame) = frames.try_recv() {
+            if let GatewayStreamFrame::Projection { event } = frame {
+                if event.kind == GatewayProjectionKind::RuntimeSupervisionChanged {
+                    let rid = event
+                        .payload
+                        .get("runtimeId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    let report: RuntimeSupervisionReport = serde_json::from_value(
+                        event.payload.get("supervisionReport").cloned().unwrap(),
+                    )
+                    .unwrap();
+                    if rid == live_rid {
+                        cleared_live = Some(report);
+                    } else if rid == old_rid {
+                        cleared_old = Some(report);
+                    }
+                }
+            }
+        }
+
+        let live_report = cleared_live.expect("expected cleared live supervision projection frame");
+        assert_eq!(live_report.revision, 68);
+        assert_eq!(live_report.state, Health::Watching);
+        assert_eq!(live_report.reason, None);
+        assert_eq!(
+            live_report.restart_attempts, 2,
+            "clearing operator_stop must preserve prior attempt count"
+        );
+
+        let old_report = cleared_old.expect("expected cleared sibling supervision projection frame");
+        assert_eq!(old_report.revision, 12);
+        assert_eq!(old_report.state, Health::Disabled);
+        assert_eq!(old_report.reason, Some(Reason::Replaced));
+
+        drop(lease);
+        drop(state);
+        drop(store);
+        drop(db);
     }
 }
