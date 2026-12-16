@@ -130,11 +130,19 @@ describe("T-1523 GET /api/v1/subagents/recent", () => {
         bootstrapping: false,
         hydrated: true,
         waitUntilHydrated: vi.fn(),
+        getMembers: () => [
+          {
+            agentId: "a_theo",
+            name: "Theo",
+            sessionId: "s_theo",
+            runtimeId: "rt_theo",
+            harness: "codex",
+          },
+        ],
         getRuntimes: () => [
           {
             runtimeId: "rt_theo",
             agentId: "a_theo",
-            sessionId: "s_theo",
             harness: "codex",
           },
         ],

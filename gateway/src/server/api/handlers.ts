@@ -1692,7 +1692,7 @@ export const getRecentSubagents: Handler = async ({ deps, req }) => {
       items = await deps.fetchRecentSubagents({
         agentId: resolvedAgentId,
         runtimeId,
-        limit,
+        limit: dp && !resolvedAgentId ? 200 : limit,
       });
     } catch {
       items = [];
@@ -1754,13 +1754,22 @@ export const getSessionSubagents: Handler = async ({ deps, req, params }) => {
   let harness: string | undefined;
 
   if (deps.nowStore) {
-    const rt = deps.nowStore
-      .getRuntimes({ includeStopped: true })
-      .find((r) => r.sessionId === sessionId);
+    const member = deps.nowStore
+      .getMembers({ includeOffline: true })
+      .find((m) => m.sessionId === sessionId);
+    const runtimes = deps.nowStore.getRuntimes({ includeStopped: true });
+    const rt =
+      runtimes.find((r) => r.runtimeId === sessionId) ??
+      (member?.runtimeId ? runtimes.find((r) => r.runtimeId === member.runtimeId) : undefined) ??
+      (member?.agentId ? runtimes.find((r) => r.agentId === member.agentId) : undefined);
     if (rt) {
       runtimeId = rt.runtimeId;
       agentId = rt.agentId;
       harness = rt.harness ?? undefined;
+    } else if (member?.runtimeId) {
+      runtimeId = member.runtimeId;
+      agentId = member.agentId ?? undefined;
+      harness = member.harness ?? undefined;
     }
   }
   if (!runtimeId && deps.canonicalDb) {
@@ -1768,8 +1777,8 @@ export const getSessionSubagents: Handler = async ({ deps, req, params }) => {
       const store = await deps.canonicalDb();
       const res = await store.execute({
         sql: `SELECT runtime_id, agent_id, harness FROM runtime_descriptors
-              WHERE session_id = ? ORDER BY updated_at DESC LIMIT 1`,
-        args: [sessionId],
+              WHERE (session_id = ? OR runtime_id = ?) ORDER BY updated_at DESC LIMIT 1`,
+        args: [sessionId, sessionId],
       });
       const row = res.rows[0];
       if (row) {
