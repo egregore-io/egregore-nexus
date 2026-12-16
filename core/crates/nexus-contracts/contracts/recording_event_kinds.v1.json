@@ -1,0 +1,119 @@
+{
+  "schema": "nexus.recording.event-kinds/v1",
+  "version": 1,
+  "kinds": {
+    "text": {
+      "shape": "text",
+      "editableFields": ["text"],
+      "allowedInInput": true,
+      "readonly": false
+    },
+    "thinking": {
+      "shape": "text",
+      "editableFields": ["text"],
+      "allowedInInput": false,
+      "readonly": false
+    },
+    "user_input": {
+      "shape": "text",
+      "editableFields": ["text"],
+      "allowedInInput": false,
+      "readonly": false
+    },
+    "tool_call": {
+      "shape": "tool_call",
+      "editableFields": ["title", "input", "output"],
+      "allowedInInput": false,
+      "readonly": false
+    },
+    "plan": {
+      "shape": "plan",
+      "editableFields": ["text", "entries"],
+      "allowedInInput": false,
+      "readonly": false
+    },
+    "commands": {
+      "shape": "commands",
+      "editableFields": [],
+      "allowedInInput": false,
+      "readonly": false
+    },
+    "turn_end": {
+      "shape": "readonly_freeform",
+      "editableFields": [],
+      "allowedInInput": false,
+      "readonly": true
+    },
+    "compaction": {
+      "shape": "compaction",
+      "editableFields": [],
+      "allowedInInput": false,
+      "readonly": true
+    },
+    "delivery_status": {
+      "shape": "readonly_freeform",
+      "editableFields": [],
+      "allowedInInput": false,
+      "readonly": true
+    }
+  },
+  "samples": {
+    "text": {
+      "kind": "text",
+      "data": {
+        "text": "hello"
+      }
+    },
+    "thinking": {
+      "kind": "thinking",
+      "data": {
+        "text": "reasoning"
+      }
+    },
+    "user_input": {
+      "kind": "user_input",
+      "data": {
+        "text": "prompt"
+      }
+    },
+    "tool_call": {
+      "kind": "tool_call",
+      "data": {
+        "id": "call_1",
+        "tool": "read"
+      }
+    },
+    "plan": {
+      "kind": "plan",
+      "data": {
+        "text": "step 1"
+      }
+    },
+    "commands": {
+      "kind": "commands",
+      "data": {
+        "commands": []
+      }
+    },
+    "turn_end": {
+      "kind": "turn_end",
+      "data": {
+        "status": "completed"
+      }
+    },
+    "compaction": {
+      "kind": "compaction",
+      "data": {
+        "operationId": "cmp_1",
+        "phase": "started"
+      }
+    },
+    "delivery_status": {
+      "kind": "delivery_status",
+      "data": {
+        "state": "in_context",
+        "reason": "pact_recorded"
+      }
+    }
+  }
+}

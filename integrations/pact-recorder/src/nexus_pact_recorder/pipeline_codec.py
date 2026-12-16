@@ -9,12 +9,24 @@ authenticates the deterministic JSON-text representation below.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
+from pathlib import Path
 import re
 from typing import Any
 from urllib.parse import urlsplit
 
 from .protocol import MAX_FRAME_BYTES, RecorderError, decode_json, encode_response, fields, require
+
+_EVENT_KINDS_CONTRACT = json.loads(
+    Path(__file__).with_name("recording_event_kinds.v1.json").read_text(encoding="utf-8")
+)
+_KIND_SPECS = _EVENT_KINDS_CONTRACT["kinds"]
+RECORDING_EVENT_KINDS = frozenset(_KIND_SPECS.keys())
+_EDITABLE_FIELDS = {
+    kind: frozenset(spec["editableFields"])
+    for kind, spec in _KIND_SPECS.items()
+}
 
 KIND = "nexus.recording.processing.v1"
 CHUNK_KIND = "nexus.recording.processing.chunk.v1"
@@ -94,27 +106,30 @@ def _document(document: Any, event: str) -> None:
     fields(document, {"kind", "data", "purpose"} if event == "agent.input" else {"kind", "data"})
     data, kind = document["data"], document["kind"]
     require(type(data) is dict and type(kind) is str)
+    spec = _KIND_SPECS.get(kind)
+    require(spec is not None)
     if event == "agent.input":
-        require(kind == "text" and type(document["purpose"]) is str
+        require(bool(spec["allowedInInput"]) and type(document["purpose"]) is str
                 and document["purpose"] in ("prompt", "bus_delivery", "initial_prompt"))
-    if kind in ("text", "thinking", "user_input"):
+    shape = spec["shape"]
+    if shape == "text":
         require(type(data.get("text")) is str)
-    elif kind == "tool_call":
+    elif shape == "tool_call":
         # Provider strings are source content, not Nexus authority tokens.
         require(type(data.get("id")) is str)
         require("tool" not in data or type(data["tool"]) is str)
-    elif kind == "plan":
+    elif shape == "plan":
         require("text" in data or "entries" in data)
         require("text" not in data or type(data["text"]) is str)
         require("entries" not in data or type(data["entries"]) is list)
-    elif kind == "commands":
+    elif shape == "commands":
         require(type(data.get("commands")) is list)
-    elif kind == "compaction":
+    elif shape == "compaction":
         # T-395 keyed compaction lifecycle, read-only like turn_end.
         require(type(data.get("operationId")) is str and bool(data["operationId"]))
         require(type(data.get("phase")) is str and data["phase"] in ("started", "ended", "cleared"))
-    elif kind not in ("turn_end", "delivery_status"):
-        # Turn-end and delivery-status data are already portable-validated, entirely readonly evidence.
+    elif shape != "readonly_freeform":
+        # Read-only freeform kinds (turn_end, delivery_status) are portable-validated evidence.
         require(False)
 
 
@@ -164,10 +179,7 @@ def validate_handoff(value: Any, binding: dict, destination: dict) -> dict:
         replacement = resolved["document"]
         require(original["kind"] == replacement["kind"]
                 and original.get("purpose") == replacement.get("purpose"))
-        editable = {"text", "thinking", "user_input"}
-        editable = {"text"} if original["kind"] in editable else (
-            {"text", "entries"} if original["kind"] == "plan" else
-            {"title", "input", "output"} if original["kind"] == "tool_call" else set())
+        editable = _EDITABLE_FIELDS.get(original["kind"], frozenset())
         before, after = dict(original["data"]), dict(replacement["data"])
         for key in editable:
             require((key in before) == (key in after))

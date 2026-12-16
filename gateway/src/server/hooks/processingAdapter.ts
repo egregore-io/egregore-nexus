@@ -4,6 +4,7 @@ import type {
   PreparedProcessing, ProcessingDocument, ProcessingFailureCode, ProcessingFinishRequest,
   ProcessingRequest, ProcessingResolution,
 } from "@shared/types";
+import { getRecordingEventKindSpec } from "../recording/eventKinds";
 
 export const PROCESSING_PROTOCOL = "nexus.processing/v1" as const;
 export const PROCESSING_MAX_FRAME_BYTES = 8 * 1024 * 1024;
@@ -101,11 +102,13 @@ function validateDocument(value: unknown, event: unknown, code: Failure): assert
   const document = object(value, ["kind", "data"], ["purpose"], code);
   if (document.data === null || typeof document.data !== "object" || Array.isArray(document.data)) fail(code);
   const data = document.data as JsonObject;
+  const spec = getRecordingEventKindSpec(document.kind);
+  if (!spec) fail(code);
   if (event === "agent.input") {
-    if (document.kind !== "text" || !["prompt", "bus_delivery", "initial_prompt"].includes(document.purpose as string)) fail(code);
+    if (!spec.allowedInInput || !["prompt", "bus_delivery", "initial_prompt"].includes(document.purpose as string)) fail(code);
   } else if (event !== "agent.output" || Object.hasOwn(document, "purpose")) fail(code);
-  switch (document.kind) {
-    case "text": case "thinking": case "user_input":
+  switch (spec.shape) {
+    case "text":
       if (typeof data.text !== "string") fail(code);
       break;
     // Provider metadata is not a Nexus identity token; keep partial source updates intact.
@@ -118,12 +121,11 @@ function validateDocument(value: unknown, event: unknown, code: Failure): assert
         || (Object.hasOwn(data, "entries") && !Array.isArray(data.entries))) fail(code);
       break;
     case "commands": if (!Array.isArray(data.commands)) fail(code); break;
-    case "turn_end": break; // Portable lifecycle metadata remains entirely read-only.
     case "compaction": // T-395 keyed compaction lifecycle, read-only like turn_end.
       if (typeof data.operationId !== "string" || !data.operationId
         || !["started", "ended", "cleared"].includes(data.phase as string)) fail(code);
       break;
-    case "delivery_status": break; // T-1422 tiered delivery/error status, read-only like turn_end.
+    case "readonly_freeform": break; // Portable lifecycle/status metadata remains entirely read-only.
     default: fail(code);
   }
 }
@@ -164,8 +166,7 @@ function resolution(request: ProcessingRequest, raw: unknown): ProcessingResolut
   validateDocument(replaced.document, request.event, "invalid_result");
   const document = replaced.document;
   if (document.kind !== request.document.kind || document.purpose !== request.document.purpose) fail("invalid_result");
-  const editable: string[] = ["text", "thinking", "user_input"].includes(document.kind) ? ["text"]
-    : document.kind === "plan" ? ["text", "entries"] : document.kind === "tool_call" ? ["title", "input", "output"] : [];
+  const editable = getRecordingEventKindSpec(document.kind)?.editableFields ?? [];
   const before = structuredClone(request.document.data);
   const after = structuredClone(document.data);
   for (const field of editable) {
