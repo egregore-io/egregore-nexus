@@ -12,6 +12,7 @@ import { ProcessingAdapterError } from "../hooks/processingAdapter";
 import { acquireRecordingRoot, recordingConfig, RecordingError, type RecordingConfig } from "./config";
 import { emitGatewayLog } from "../logging/nexusLogsDb";
 import { createDirectRecordingReader, type DirectRecordingHealth } from "./directReader";
+import { ALLOWED_EVENT_KINDS } from "./eventKinds";
 import { recordingRegistry, type RecordingBinding, type RecordingReader } from "./registry";
 import {
   DEFAULT_BATCH_BYTES, DEFAULT_BATCH_SIZE, DEFAULT_FLUSH_INTERVAL_MS,
@@ -53,9 +54,6 @@ const DEFAULT_MAX_COOLDOWN_MS = 30_000;
 const DEFAULT_MAX_INVALID_EVENT_ATTEMPTS = 5;
 const defaultMonotonicNow = (): number => performance.now();
 
-const ALLOWED_EVENT_KINDS = new Set([
-  "text", "thinking", "user_input", "tool_call", "plan", "commands", "turn_end", "compaction", "delivery_status",
-]);
 const SAFE_TOKEN_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 export type RecordingFailureReason =

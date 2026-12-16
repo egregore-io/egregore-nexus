@@ -5,13 +5,19 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
 from .protocol import decode_json, encode_response, fields, identifier, require, validate_receipt
 
+_EVENT_KINDS_CONTRACT = json.loads(
+    Path(__file__).with_name("recording_event_kinds.v1.json").read_text(encoding="utf-8")
+)
+
 KIND = "nexus.recording.evidence.v1"
-KINDS = {"text", "thinking", "tool_call", "plan", "commands", "user_input", "turn_end", "compaction", "delivery_status"}
+KINDS = frozenset(_EVENT_KINDS_CONTRACT["kinds"].keys())
 
 
 def validate_binding(binding: dict) -> None:
