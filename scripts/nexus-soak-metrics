@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+"""T-586 / T-1658 continuous soak & daily health metrics collector.
+
+Read-only against live Nexus/Lens state (`~/.nexus`, systemd user units). Never
+mutates live databases, never prints credentials or tokens, and writes daily
+JSONL metric snapshots under `~/.local/state/nexus/soak-metrics/YYYY-MM-DD.jsonl`
+(mode 0600) or `--out`.
+
+Usage:
+  ./scripts/nexus-soak-metrics --sample [--json] [--write] [--out DIR]
+  ./scripts/nexus-soak-metrics --daily-summary [--days 14] [--dir DIR] [--json]
+  ./scripts/nexus-soak-metrics --soak --interval 300 --iterations 12 [--binary PATH] [--out DIR]
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_NEXUS_HOME = Path(os.environ.get("NEXUS_HOME", str(Path.home() / ".nexus")))
+DEFAULT_OUT_DIR = Path.home() / ".local" / "state" / "nexus" / "soak-metrics"
+
+# T-586 launch-bar thresholds
+PACT_LAG_AMBER = 50
+PACT_LAG_RED = 500
+PROXY_ERRORS_RED_24H = 3
+PROXY_RENEW_FAILS_RED_24H = 2
+STUCK_INTENTS_AGE_MS = 10 * 60 * 1000  # 10 minutes
+MEMORY_RSS_AMBER_MB = 896.0
+MEMORY_RSS_RED_MB = 1000.0
+LAUNCH_BAR_DAYS = 14
+
+
+def _open_ro(path: Path) -> sqlite3.Connection | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+    except sqlite3.Error:
+        return None
+
+
+def _percentile(values: list[float], pct: float) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    idx = max(0, min(len(ordered) - 1, math.ceil((pct / 100.0) * len(ordered)) - 1))
+    return round(float(ordered[idx]), 2)
+
+
+def _systemd_service_stats(unit: str) -> dict[str, Any]:
+    out: dict[str, Any] = {"unit": unit, "active": False, "pid": 0, "rss_mb": None}
+    try:
+        proc = subprocess.run(
+            [
+                "systemctl",
+                "--user",
+                "show",
+                "--property=ActiveState,MainPID,MemoryCurrent",
+                unit,
+            ],
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        if proc.returncode != 0:
+            return out
+        kv: dict[str, str] = {}
+        for line in proc.stdout.splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                kv[k.strip()] = v.strip()
+        out["active"] = kv.get("ActiveState") == "active"
+        try:
+            out["pid"] = int(kv.get("MainPID", "0"))
+        except ValueError:
+            out["pid"] = 0
+        mem_raw = kv.get("MemoryCurrent", "")
+        if mem_raw.isdigit():
+            out["rss_mb"] = round(int(mem_raw) / (1024.0 * 1024.0), 1)
+    except Exception:
+        pass
+    return out
+
+
+def collect_pact_metrics(nexus_home: Path) -> dict[str, Any]:
+    res: dict[str, Any] = {
+        "db_available": False,
+        "epoch": None,
+        "pact_recorder_seq": None,
+        "head_seq": None,
+        "lag_events": None,
+        "updated_ms": None,
+    }
+    conn = _open_ro(nexus_home / "gateway.db")
+    if conn is None:
+        return res
+    try:
+        res["db_available"] = True
+        rows = conn.execute(
+            "SELECT consumer_id, epoch, last_seq, updated_ms FROM hotcache_cursors"
+        ).fetchall()
+        if not rows:
+            return res
+        pact_row = next((r for r in rows if r["consumer_id"] == "pact-recorder"), None)
+        if pact_row is None:
+            return res
+        epoch = pact_row["epoch"]
+        same_epoch = [int(r["last_seq"]) for r in rows if r["epoch"] == epoch]
+        head_seq = max(same_epoch) if same_epoch else int(pact_row["last_seq"])
+        pact_seq = int(pact_row["last_seq"])
+        res["epoch"] = epoch
+        res["pact_recorder_seq"] = pact_seq
+        res["head_seq"] = head_seq
+        res["lag_events"] = max(0, head_seq - pact_seq)
+        res["updated_ms"] = int(pact_row["updated_ms"])
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+    return res
+
+
+def collect_logs_metrics(nexus_home: Path, now_ms: int, window_ms: int = 86_400_000) -> dict[str, Any]:
+    since_ms = now_ms - window_ms
+    res: dict[str, Any] = {
+        "db_available": False,
+        "window_hours": round(window_ms / 3_600_000.0, 2),
+        "input_seen_24h": 0,
+        "proxy_errors_24h": 0,
+        "usage_observed_24h": 0,
+        "quota_observed_24h": 0,
+        "route_renew_failed_24h": 0,
+        "route_rebound_24h": 0,
+        "poison_quarantined_24h": 0,
+        "recording_worker_exits_24h": 0,
+        "usage_latency_p50_ms": None,
+        "usage_latency_p95_ms": None,
+    }
+    conn = _open_ro(nexus_home / "logs" / "logs.db")
+    if conn is None:
+        return res
+    try:
+        res["db_available"] = True
+        counts = dict(
+            conn.execute(
+                """
+                SELECT event, COUNT(*)
+                  FROM log_events
+                 WHERE ts_ms >= ?
+                   AND event IN (
+                     'delivery.proxy.input_seen',
+                     'delivery.proxy.error',
+                     'proxy.usage.observed',
+                     'proxy.quota.observed',
+                     'proxy.route.renew_failed',
+                     'proxy.route.rebound',
+                     'recording.poison.quarantined',
+                     'recording.worker.exit',
+                     'recording.child.exit'
+                   )
+                 GROUP BY event
+                """,
+                (since_ms,),
+            ).fetchall()
+        )
+        res["input_seen_24h"] = int(counts.get("delivery.proxy.input_seen", 0))
+        res["proxy_errors_24h"] = int(counts.get("delivery.proxy.error", 0))
+        res["usage_observed_24h"] = int(counts.get("proxy.usage.observed", 0))
+        res["quota_observed_24h"] = int(counts.get("proxy.quota.observed", 0))
+        res["route_renew_failed_24h"] = int(counts.get("proxy.route.renew_failed", 0))
+        res["route_rebound_24h"] = int(counts.get("proxy.route.rebound", 0))
+        res["poison_quarantined_24h"] = int(counts.get("recording.poison.quarantined", 0))
+        res["recording_worker_exits_24h"] = int(
+            counts.get("recording.worker.exit", 0) + counts.get("recording.child.exit", 0)
+        )
+        lat_rows = conn.execute(
+            """
+            SELECT duration_ms
+              FROM log_events
+             WHERE ts_ms >= ?
+               AND event = 'proxy.usage.observed'
+               AND duration_ms IS NOT NULL
+               AND duration_ms >= 0
+             ORDER BY ts_ms DESC
+             LIMIT 2000
+            """,
+            (since_ms,),
+        ).fetchall()
+        latencies = [float(r[0]) for r in lat_rows]
+        res["usage_latency_p50_ms"] = _percentile(latencies, 50)
+        res["usage_latency_p95_ms"] = _percentile(latencies, 95)
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+    return res
+
+
+def collect_bus_metrics(nexus_home: Path, now_ms: int) -> dict[str, Any]:
+    res: dict[str, Any] = {
+        "db_available": False,
+        "dlq_count": 0,
+        "pending_intents": 0,
+        "stuck_intents_gt_10m": 0,
+        "active_agents": 0,
+    }
+    conn = _open_ro(nexus_home / "nexus.db")
+    if conn is None:
+        return res
+    try:
+        res["db_available"] = True
+        row = conn.execute("SELECT COUNT(*) FROM bus_dead").fetchone()
+        res["dlq_count"] = int(row[0]) if row else 0
+        row = conn.execute(
+            "SELECT COUNT(*) FROM command_intents WHERE status IN ('pending', 'queued', 'running', 'claimed')"
+        ).fetchone()
+        res["pending_intents"] = int(row[0]) if row else 0
+        cutoff_ms = now_ms - STUCK_INTENTS_AGE_MS
+        row = conn.execute(
+            """
+            SELECT COUNT(*) FROM command_intents
+             WHERE status IN ('pending', 'queued', 'claimed')
+               AND typeof(created_at) = 'integer'
+               AND created_at < ?
+            """,
+            (cutoff_ms,),
+        ).fetchone()
+        res["stuck_intents_gt_10m"] = int(row[0]) if row else 0
+        row = conn.execute(
+            "SELECT COUNT(*) FROM agents WHERE disabled_at IS NULL AND COALESCE(lifecycle_state, 'active') = 'active'"
+        ).fetchone()
+        res["active_agents"] = int(row[0]) if row else 0
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+    return res
+
+
+def collect_accounts_metrics(nexus_home: Path) -> dict[str, Any]:
+    """Read strictly non-secret account status counts from registry.sqlite3."""
+    res: dict[str, Any] = {
+        "db_available": False,
+        "total": 0,
+        "active": 0,
+        "error": 0,
+    }
+    conn = _open_ro(nexus_home / "accounts" / "registry.sqlite3")
+    if conn is None:
+        return res
+    try:
+        res["db_available"] = True
+        for status, cnt in conn.execute(
+            "SELECT COALESCE(status, 'unknown'), COUNT(*) FROM accounts GROUP BY status"
+        ).fetchall():
+            res["total"] += int(cnt)
+            if status == "active":
+                res["active"] += int(cnt)
+            elif status in ("error", "invalid", "expired", "revoked"):
+                res["error"] += int(cnt)
+    except sqlite3.Error:
+        pass
+    finally:
+        conn.close()
+    return res
+
+
+def evaluate_health(sample: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
+    """Evaluate T-586 green/amber/red traffic-light status from a collected sample."""
+    breaches: list[dict[str, Any]] = []
+
+    pact = sample.get("pact", {})
+    lag = pact.get("lag_events")
+    if lag is not None:
+        if lag > PACT_LAG_RED:
+            breaches.append({"severity": "red", "subsystem": "pact", "metric": "lag_events", "value": lag, "threshold": PACT_LAG_RED})
+        elif lag >= PACT_LAG_AMBER:
+            breaches.append({"severity": "amber", "subsystem": "pact", "metric": "lag_events", "value": lag, "threshold": PACT_LAG_AMBER})
+
+    logs = sample.get("logs", {})
+    if logs.get("poison_quarantined_24h", 0) > 0:
+        breaches.append({"severity": "red", "subsystem": "pact", "metric": "poison_quarantined_24h", "value": logs["poison_quarantined_24h"], "threshold": 0})
+    if logs.get("recording_worker_exits_24h", 0) > 0:
+        breaches.append({"severity": "amber", "subsystem": "pact", "metric": "recording_worker_exits_24h", "value": logs["recording_worker_exits_24h"], "threshold": 0})
+    if logs.get("proxy_errors_24h", 0) > PROXY_ERRORS_RED_24H:
+        breaches.append({"severity": "red", "subsystem": "proxy", "metric": "proxy_errors_24h", "value": logs["proxy_errors_24h"], "threshold": PROXY_ERRORS_RED_24H})
+    elif logs.get("proxy_errors_24h", 0) > 0:
+        breaches.append({"severity": "amber", "subsystem": "proxy", "metric": "proxy_errors_24h", "value": logs["proxy_errors_24h"], "threshold": 0})
+    if logs.get("route_renew_failed_24h", 0) > PROXY_RENEW_FAILS_RED_24H:
+        breaches.append({"severity": "red", "subsystem": "proxy", "metric": "route_renew_failed_24h", "value": logs["route_renew_failed_24h"], "threshold": PROXY_RENEW_FAILS_RED_24H})
+
+    bus = sample.get("bus", {})
+    if bus.get("stuck_intents_gt_10m", 0) > 0:
+        breaches.append({"severity": "red", "subsystem": "bus", "metric": "stuck_intents_gt_10m", "value": bus["stuck_intents_gt_10m"], "threshold": 0})
+
+    services = sample.get("services", {})
+    for key in ("daemon", "gateway", "memory"):
+        svc = services.get(key)
+        if isinstance(svc, dict) and svc.get("checked", True) and not svc.get("active", False):
+            breaches.append({"severity": "red", "subsystem": key, "metric": "service_active", "value": False, "threshold": True})
+    mem_svc = services.get("memory")
+    if isinstance(mem_svc, dict) and mem_svc.get("rss_mb") is not None:
+        rss = float(mem_svc["rss_mb"])
+        if rss >= MEMORY_RSS_RED_MB:
+            breaches.append({"severity": "red", "subsystem": "memory", "metric": "rss_mb", "value": rss, "threshold": MEMORY_RSS_RED_MB})
+        elif rss >= MEMORY_RSS_AMBER_MB:
+            breaches.append({"severity": "amber", "subsystem": "memory", "metric": "rss_mb", "value": rss, "threshold": MEMORY_RSS_AMBER_MB})
+
+    soak = sample.get("soak_probe")
+    if isinstance(soak, dict) and not soak.get("ok", True):
+        breaches.append({"severity": "red", "subsystem": "bus", "metric": "soak_probe_ok", "value": False, "threshold": True})
+
+    if any(b["severity"] == "red" for b in breaches):
+        return "red", breaches
+    if any(b["severity"] == "amber" for b in breaches):
+        return "amber", breaches
+    return "green", breaches
+
+
+def run_bus_soak_probe(binary: str | None) -> dict[str, Any]:
+    """Run the T-1658 isolated-home live E2E bus smoke probe without touching live state."""
+    smoke = ROOT / "scripts" / "nexus-bus-release-smoke"
+    if not smoke.is_file():
+        return {"ok": False, "error": f"missing {smoke}"}
+    cmd = [sys.executable, str(smoke), "--skip-contracts", "--json"]
+    if binary:
+        cmd.extend(["--binary", binary])
+    started = time.monotonic()
+    proc = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+    dur_ms = int((time.monotonic() - started) * 1000)
+    try:
+        payload = json.loads(proc.stdout)
+        return {
+            "ok": bool(payload.get("ok")) and proc.returncode == 0,
+            "duration_ms": dur_ms,
+            "passed": payload.get("passed", 0),
+            "failed": payload.get("failed", 0),
+        }
+    except Exception:
+        return {"ok": False, "duration_ms": dur_ms, "returncode": proc.returncode}
+
+
+def collect_sample(
+    nexus_home: Path,
+    *,
+    check_services: bool = True,
+    probe_bus: bool = False,
+    binary: str | None = None,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    ts_ms = now_ms if now_ms is not None else int(time.time() * 1000)
+    ts_iso = dt.datetime.fromtimestamp(ts_ms / 1000.0, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    services: dict[str, Any] = {}
+    if check_services:
+        services["daemon"] = _systemd_service_stats("nexus-daemon.service")
+        services["gateway"] = _systemd_service_stats("nexus-gateway.service")
+        services["memory"] = _systemd_service_stats("nexus-pact-memory-mcp.service")
+
+    sample: dict[str, Any] = {
+        "schemaVersion": 1,
+        "ts_ms": ts_ms,
+        "ts": ts_iso,
+        "pact": collect_pact_metrics(nexus_home),
+        "logs": collect_logs_metrics(nexus_home, ts_ms),
+        "bus": collect_bus_metrics(nexus_home, ts_ms),
+        "accounts": collect_accounts_metrics(nexus_home),
+        "services": services,
+    }
+    if probe_bus:
+        sample["soak_probe"] = run_bus_soak_probe(binary)
+    status, breaches = evaluate_health(sample)
+    sample["status"] = status
+    sample["breaches"] = breaches
+    return sample
+
+
+def append_sample(out_dir: Path, sample: dict[str, Any]) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(out_dir, 0o700)
+    day = str(sample["ts"])[:10]
+    path = out_dir / f"{day}.jsonl"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(sample, separators=(",", ":")) + "\n")
+    return path
+
+
+def build_daily_summary(out_dir: Path, days: int = LAUNCH_BAR_DAYS) -> dict[str, Any]:
+    files = sorted(out_dir.glob("????-??-??.jsonl"))[-days:] if out_dir.is_dir() else []
+    daily: list[dict[str, Any]] = []
+    for path in files:
+        samples: list[dict[str, Any]] = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                samples.append(json.loads(line))
+            except json.JSONDecodeError:
+                continue
+        if not samples:
+            continue
+        statuses = [s.get("status", "red") for s in samples]
+        day_status = "red" if "red" in statuses else ("amber" if "amber" in statuses else "green")
+        lags = [s["pact"]["lag_events"] for s in samples if isinstance(s.get("pact"), dict) and s["pact"].get("lag_events") is not None]
+        p95s = [s["logs"]["usage_latency_p95_ms"] for s in samples if isinstance(s.get("logs"), dict) and s["logs"].get("usage_latency_p95_ms") is not None]
+        daily.append(
+            {
+                "date": path.stem,
+                "status": day_status,
+                "samples": len(samples),
+                "red_samples": statuses.count("red"),
+                "amber_samples": statuses.count("amber"),
+                "max_pact_lag": max(lags) if lags else None,
+                "max_usage_p95_ms": max(p95s) if p95s else None,
+                "max_proxy_errors_24h": max((s.get("logs", {}).get("proxy_errors_24h", 0) for s in samples), default=0),
+                "max_poison_quarantined_24h": max((s.get("logs", {}).get("poison_quarantined_24h", 0) for s in samples), default=0),
+            }
+        )
+
+    consecutive_green = 0
+    for row in reversed(daily):
+        if row["status"] == "green":
+            consecutive_green += 1
+        else:
+            break
+
+    return {
+        "schemaVersion": 1,
+        "launch_bar_days": LAUNCH_BAR_DAYS,
+        "consecutive_green_days": consecutive_green,
+        "launch_ready": consecutive_green >= LAUNCH_BAR_DAYS,
+        "days": daily,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="T-586 / T-1658 continuous soak & daily health metrics collector")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--sample", action="store_true", help="Collect one health snapshot")
+    mode.add_argument("--daily-summary", action="store_true", help="Summarize recorded daily JSONL metrics and 14-day launch bar")
+    mode.add_argument("--soak", action="store_true", help="Run continuous soak + health sampling loop")
+    parser.add_argument("--nexus-home", type=Path, default=DEFAULT_NEXUS_HOME)
+    parser.add_argument("--out", "--dir", dest="out_dir", type=Path, default=DEFAULT_OUT_DIR)
+    parser.add_argument("--write", action="store_true", help="Append --sample result to daily JSONL")
+    parser.add_argument("--probe-bus", action="store_true", help="Include isolated-home T-1658 bus live E2E probe")
+    parser.add_argument("--binary", default=None, help="Optional nexus binary path for --probe-bus")
+    parser.add_argument("--no-services", action="store_true", help="Skip systemd --user service checks (for isolated tests)")
+    parser.add_argument("--interval", type=int, default=300, help="Seconds between --soak iterations")
+    parser.add_argument("--iterations", type=int, default=1, help="Number of --soak iterations (0 = run forever)")
+    parser.add_argument("--days", type=int, default=LAUNCH_BAR_DAYS, help="Days to include in --daily-summary")
+    parser.add_argument("--json", action="store_true", help="Emit JSON output")
+    args = parser.parse_args(argv)
+
+    if args.daily_summary:
+        summary = build_daily_summary(args.out_dir, days=args.days)
+        if args.json:
+            print(json.dumps(summary, indent=2))
+        else:
+            print(
+                f"T-586 Launch Bar: {summary['consecutive_green_days']}/{summary['launch_bar_days']} consecutive green days "
+                f"(ready={summary['launch_ready']})"
+            )
+            for row in summary["days"]:
+                print(
+                    f"  {row['date']}  {row['status'].upper():5s}  samples={row['samples']} "
+                    f"max_pact_lag={row['max_pact_lag']} proxy_err={row['max_proxy_errors_24h']} "
+                    f"poison={row['max_poison_quarantined_24h']}"
+                )
+        return 0
+
+    if args.sample:
+        sample = collect_sample(
+            args.nexus_home,
+            check_services=not args.no_services,
+            probe_bus=args.probe_bus,
+            binary=args.binary,
+        )
+        if args.write:
+            append_sample(args.out_dir, sample)
+        if args.json:
+            print(json.dumps(sample, indent=2))
+        else:
+            print(
+                f"[{sample['ts']}] status={sample['status'].upper()} "
+                f"pact_lag={sample['pact']['lag_events']} "
+                f"input_seen_24h={sample['logs']['input_seen_24h']} "
+                f"usage_24h={sample['logs']['usage_observed_24h']} "
+                f"proxy_err_24h={sample['logs']['proxy_errors_24h']} "
+                f"breaches={len(sample['breaches'])}"
+            )
+        return 0 if sample["status"] != "red" else 1
+
+    # Continuous soak mode
+    count = 0
+    had_red = False
+    while args.iterations == 0 or count < args.iterations:
+        count += 1
+        sample = collect_sample(
+            args.nexus_home,
+            check_services=not args.no_services,
+            probe_bus=args.probe_bus,
+            binary=args.binary,
+        )
+        path = append_sample(args.out_dir, sample)
+        if sample["status"] == "red":
+            had_red = True
+        if args.json:
+            print(json.dumps({"iteration": count, "file": str(path), "sample": sample}), flush=True)
+        else:
+            print(
+                f"[soak #{count} {sample['ts']}] status={sample['status'].upper()} "
+                f"pact_lag={sample['pact']['lag_events']} breaches={len(sample['breaches'])} -> {path}",
+                flush=True,
+            )
+        if args.iterations == 0 or count < args.iterations:
+            time.sleep(max(1, args.interval))
+    return 1 if had_red else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
