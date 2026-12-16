@@ -113,8 +113,8 @@ def _document(document: Any, event: str) -> None:
         # T-395 keyed compaction lifecycle, read-only like turn_end.
         require(type(data.get("operationId")) is str and bool(data["operationId"]))
         require(type(data.get("phase")) is str and data["phase"] in ("started", "ended", "cleared"))
-    elif kind != "turn_end":
-        # Turn-end data is already portable-validated, entirely readonly evidence.
+    elif kind not in ("turn_end", "delivery_status"):
+        # Turn-end and delivery-status data are already portable-validated, entirely readonly evidence.
         require(False)
 
 
