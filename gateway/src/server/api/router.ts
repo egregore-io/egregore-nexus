@@ -264,6 +264,7 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: "/admin/im/policy", projection: { read: "gateway.im.policy" }, handler: im.getImPolicy },
   { method: "POST", pattern: "/admin/im/policy", projection: { command: "gateway.im.policy.add", status: 201 }, handler: im.postImPolicy },
   { method: "DELETE", pattern: "/admin/im/policy/:id", projection: { command: "gateway.im.policy.rm" }, handler: im.deleteImPolicy },
+  { method: "GET", pattern: "/admin/memory", projection: { read: "gateway.admin.memory.usage" }, handler: h.getAdminMemoryUsage },
   { method: "GET", pattern: "/admin/settings/agent-memory", projection: { read: "local.settings.agentMemory.get" }, handler: h.getAdminAgentMemory },
   { method: "PUT", pattern: "/admin/settings/agent-memory", projection: { command: "local.settings.agentMemory.set" }, handler: h.putAdminAgentMemory },
   { method: "GET", pattern: "/admin/settings/agent-memory/agents/:agentId", projection: { read: "local.settings.agentMemory.getAgent" }, handler: h.getAdminAgentMemoryAgent },

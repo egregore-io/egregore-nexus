@@ -11,6 +11,7 @@
 // behavior (no caller) for routes that require one.
 
 import { randomUUID } from "node:crypto";
+import { readLiveCgroupAgentMemoryBytes } from "@server/api/adminMemoryUsage";
 import { handle } from "@server/api/router";
 import { canonicalApiPath } from "@server/api/canonicalPath";
 import type { ApiRequest, ReadDbGetter } from "@server/api/router";
@@ -412,6 +413,7 @@ export interface DispatchDeps {
   tunnelClient?: () => TunnelClient | undefined;
   /** Gateway-primary RAM NowStore for synchronous Class A reads. */
   nowStore?: GatewayNowStore;
+  fetchAgentMemoryBytes?: () => Promise<Record<string, number>>;
 }
 
 // ── lazy real webconsole DB (mirrors the lazy read-DB pattern) ────────────────
@@ -486,6 +488,14 @@ const realDispatchDeps: DispatchDeps = {
   recording: gatewayRecordingReader,
   tunnelClient: gatewayTunnelClient,
   nowStore: gatewayNowStore,
+  fetchAgentMemoryBytes: async () => {
+    const sessionToAgentId = new Map<string, string>();
+    for (const m of gatewayNowStore.getMembers({ includeOffline: true })) {
+      if (m.remote || !m.agentId) continue;
+      if (m.sessionId) sessionToAgentId.set(m.sessionId, m.agentId);
+    }
+    return readLiveCgroupAgentMemoryBytes({ sessionToAgentId });
+  },
   requireLocalSocket: true,
 };
 
@@ -2318,6 +2328,7 @@ export function makeDispatch(deps: DispatchDeps) {
       mcpAcl,
       mcpRoles,
       nowStore: deps.nowStore,
+      fetchAgentMemoryBytes: deps.fetchAgentMemoryBytes,
     });
     // Null-body statuses (204 from the MCP provider proxy) must not carry a body.
     if (res.status === 204) return new Response(null, { status: 204, headers: res.headers ?? {} });

@@ -249,6 +249,10 @@ export interface ApiDeps {
   messagePost?: MessagePostSender;
   /** Optional generic command sender for migrated writes. */
   commands?: CommandIntentSender;
+  /** Optional in-memory tracker for T-1526 `/api/v1/admin/memory` usage & restart history. */
+  memoryTracker?: import("./adminMemoryUsage").AdminMemoryTracker;
+  /** Optional provider of live per-agent RSS bytes for T-1526 (injectable for tests). */
+  fetchAgentMemoryBytes?: () => Promise<Record<string, number>>;
   /** The writable Gateway store that holds the one `credentials` table (script credentials). */
   credentialDb?: () => Promise<Pick<Client, "execute">>;
   /** Typed daemon identity seam for source metadata and HMAC credentials. */

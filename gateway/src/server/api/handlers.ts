@@ -21,6 +21,12 @@ import { isLocalOperatorCaller } from "@server/auth/webAuthMode";
 import { isPrivilegedAgent } from "@server/permissions/authorize";
 import { isDeviceResourceAllowed, isOwnerPasskeyCaller } from "@server/devices/auth";
 import {
+  defaultAdminMemoryTracker,
+  type AgentMemorySettingsLike,
+  type MemoryAgentState,
+  type MemoryRosterEntry,
+} from "./adminMemoryUsage";
+import {
   parseActivityBucketSize,
   querySingleAgentActivityHistory,
   resolveCanonicalAgentId,
@@ -2011,6 +2017,16 @@ export const postAgentLifecycle: Handler = async (ctx) => {
     ctx.req.caller,
     idempotencyKey === undefined ? {} : { idempotencyKey },
   );
+  if (body.action === "restart" || body.action === "resume" || body.action === "recover") {
+    const tracker = ctx.deps.memoryTracker ?? defaultAdminMemoryTracker;
+    tracker.recordRestart({
+      agentId,
+      atMs: ctx.deps.now ? ctx.deps.now() : Date.now(),
+      trigger: "manual",
+      reason: "user",
+      actor: ctx.req.caller?.name ?? null,
+    });
+  }
   watchLifecycleSettlement(ctx.deps, ctx.req.caller, receipt.commandId, agentId, body.sessionId, body.action);
   return ok({ ...receipt, sessionId: body.sessionId }, 202);
 };
@@ -3019,6 +3035,104 @@ function parseAgentMemoryId(raw: string | undefined): string {
   }
   return raw;
 }
+
+export const getAdminMemoryUsage: Handler = async ({ deps, req }) => {
+  await waitIfBootstrapping(deps);
+  if (req.caller?.devicePrincipal || req.caller?.access === "peer") {
+    return fail(403, "admin authority required");
+  }
+  const nowMs = deps.now ? deps.now() : Date.now();
+  const windowHours = intParam(req.query.windowHours);
+  const rawAgent = (req.query.agentId ?? req.query.agent ?? req.query.name)?.trim() || undefined;
+  let filterAgentId = rawAgent;
+  if (rawAgent && !rawAgent.startsWith("a_")) {
+    const resolved = await resolveDeviceAgentId(deps, rawAgent);
+    if (resolved) filterAgentId = resolved;
+  }
+
+  let settings: AgentMemorySettingsLike | null = null;
+  if (deps.daemonQuery) {
+    try {
+      settings = (await deps.daemonQuery(
+        "local.settings.agentMemory.get",
+        {},
+        req.caller,
+      )) as AgentMemorySettingsLike;
+    } catch {
+      settings = null;
+    }
+  }
+
+  let liveBytesByAgent: Record<string, number> = {};
+  if (deps.fetchAgentMemoryBytes) {
+    try {
+      liveBytesByAgent = (await deps.fetchAgentMemoryBytes()) ?? {};
+    } catch {
+      liveBytesByAgent = {};
+    }
+  }
+
+  const roster: MemoryRosterEntry[] = [];
+  const seen = new Set<string>();
+  if (deps.nowStore) {
+    for (const m of deps.nowStore.getMembers({ includeOffline: true })) {
+      if (m.remote || !m.agentId || m.kind !== "agent") continue;
+      seen.add(m.agentId);
+      const presence = (m.presence ?? "").toLowerCase();
+      const state: MemoryAgentState =
+        presence === "busy" ? "running" : presence === "online" ? "idle" : "stopped";
+      const bytes = liveBytesByAgent[m.agentId];
+      roster.push({
+        agentId: m.agentId,
+        name: m.name || m.agentId,
+        harness: m.agent ?? null,
+        state,
+        currentBytes: typeof bytes === "number" ? bytes : null,
+      });
+    }
+  } else if (deps.canonicalDb) {
+    try {
+      const store = await deps.canonicalDb();
+      const res = await store.execute(
+        `SELECT i.agent_id, i.name, i.role, r.harness, r.status
+         FROM identities i
+         LEFT JOIN runtime_descriptors r ON r.agent_id = i.agent_id
+         WHERE i.agent_id IS NOT NULL`,
+      );
+      for (const row of res.rows) {
+        const role = typeof row.role === "string" ? row.role.trim().toLowerCase() : "";
+        if (role === "human") continue;
+        const aid = typeof row.agent_id === "string" ? row.agent_id.trim() : "";
+        if (!aid || seen.has(aid)) continue;
+        seen.add(aid);
+        const st = typeof row.status === "string" ? row.status.trim().toLowerCase() : "";
+        const state: MemoryAgentState =
+          st === "busy" ? "running" : st === "online" ? "idle" : "stopped";
+        const bytes = liveBytesByAgent[aid];
+        roster.push({
+          agentId: aid,
+          name: (typeof row.name === "string" && row.name.trim()) || aid,
+          harness: typeof row.harness === "string" ? row.harness : null,
+          state,
+          currentBytes: typeof bytes === "number" ? bytes : null,
+        });
+      }
+    } catch {
+      // Best-effort roster fallback.
+    }
+  }
+
+  const tracker = deps.memoryTracker ?? defaultAdminMemoryTracker;
+  return ok(
+    tracker.snapshot({
+      nowMs,
+      windowHours,
+      agentId: filterAgentId,
+      roster,
+      settings,
+    }),
+  );
+};
 
 export const getAdminAgentMemory: Handler = async ({ deps, req }) => {
   if (!deps.daemonQuery) {
