@@ -25,6 +25,10 @@ pub const DELIVERY_TIMELINE_TARGET: &str = "nexus::delivery_timeline";
 /// Dedicated target for T-1422 proxy delivery events (`input_seen`, `proxy_error`).
 pub const DELIVERY_TARGET: &str = "nexus::delivery";
 
+/// Dedicated target for proxy telemetry and lifecycle events (`proxy.usage.observed`,
+/// `proxy.quota.observed`, supervisor and route-renewal events).
+pub const PROXY_TARGET: &str = "nexus::proxy";
+
 /// Dedicated target for explicit T-1414 structured catalog events.
 pub const STRUCTURED_EVENT_TARGET: &str = "nexus::event";
 
@@ -186,7 +190,7 @@ pub const DEFAULT_NEXUS_RUST_LOG: &str =
 /// Build the `EnvFilter` directive string used by [`init_tracing`].
 pub fn default_tracing_filter_spec(rust_log: Option<&str>) -> String {
     let required = format!(
-        "{ACP_PERMISSION_AUDIT_TARGET}=info,{DELIVERY_TIMELINE_TARGET}=info,{DELIVERY_TARGET}=info,{STRUCTURED_EVENT_TARGET}=info"
+        "{ACP_PERMISSION_AUDIT_TARGET}=info,{DELIVERY_TIMELINE_TARGET}=info,{DELIVERY_TARGET}=info,{PROXY_TARGET}=info,{STRUCTURED_EVENT_TARGET}=info"
     );
     match rust_log.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => format!("{required},{raw}"),

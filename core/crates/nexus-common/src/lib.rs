@@ -71,7 +71,7 @@ pub use launch_config::{
 pub use log::{
     clear_structured_log_sink, emit_structured_log, init_tracing, register_structured_log_sink,
     structured_log_identity, take_stderr_dropped_count, StructuredLogSink, DEFAULT_NEXUS_RUST_LOG,
-    DELIVERY_TARGET, STRUCTURED_EVENT_TARGET,
+    DELIVERY_TARGET, PROXY_TARGET, STRUCTURED_EVENT_TARGET,
 };
 pub use mcp_hub::{
     is_loopback_http_url, mcp_hub_allow_stub_from_env, mcp_hub_discovery_path,

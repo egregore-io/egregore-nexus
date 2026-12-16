@@ -51,8 +51,12 @@ fn sanitize_model_id_accepts_model_ids_and_rejects_prompt_text() {
     assert_eq!(sanitize_model_id(Some(&too_long)), None);
 }
 
+static SINK_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 #[tokio::test]
 async fn usage_observed_records_numeric_tokens_and_sanitized_model_in_structured_logs() {
+    let _sink_lock = SINK_TEST_LOCK.lock().await;
     let captured: Arc<Mutex<Vec<StructuredLogRecord>>> = Arc::new(Mutex::new(Vec::new()));
     let sink_buf = Arc::clone(&captured);
     register_structured_log_sink(
@@ -160,4 +164,84 @@ async fn usage_observed_records_numeric_tokens_and_sanitized_model_in_structured
     assert!(data2.get("model").is_none(), "invalid model text must not be stored");
     let serialized = serde_json::to_string(second).unwrap();
     assert!(!serialized.contains("secret prompt text"));
+}
+
+#[tokio::test]
+async fn usage_observed_survives_restrictive_daemon_rust_log_filter() {
+    let _sink_lock = SINK_TEST_LOCK.lock().await;
+    let captured: Arc<Mutex<Vec<StructuredLogRecord>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_buf = Arc::clone(&captured);
+    register_structured_log_sink(
+        "daemon",
+        "test-node",
+        Arc::new(move |rec: StructuredLogRecord| {
+            if let Ok(mut guard) = sink_buf.lock() {
+                guard.push(rec);
+            }
+        }),
+    );
+
+    // Mirrors production nexus-daemon.service RUST_LOG where global level is `error`.
+    let subscriber = build_non_blocking_subscriber(
+        Some("error,nexus_dispatch::loop=warn,nexus::codex_bridge=warn,nexus::revive=warn"),
+        std::io::sink(),
+    );
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("nexus.db").to_str().unwrap())
+        .await
+        .unwrap();
+    let state = AppState::wire(Arc::new(store), &Config::default());
+    let op = operator_caller();
+
+    let ack = ingest_proxy_event(
+        &state,
+        &op,
+        ProxyDeliveryEvent {
+            kind: "usage_observed".into(),
+            lane: Some("analytics".into()),
+            agent_id: Some("agt_t1677".into()),
+            session_id: Some("s_t1677_1".into()),
+            provider: Some("google.cloudcode".into()),
+            harness: Some("agy".into()),
+            account_ref: Some("acc_t1677".into()),
+            model: Some("gemini-2.5-pro".into()),
+            status: Some(200),
+            latency_ms: Some(412),
+            input_tokens: Some(900),
+            output_tokens: Some(210),
+            cache_read_tokens: Some(300),
+            cache_creation_tokens: Some(0),
+            ts: Some(1700000001000),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("usage_observed should be accepted under restrictive RUST_LOG");
+    assert!(ack.accepted);
+
+    clear_structured_log_sink();
+
+    let records = captured.lock().unwrap().clone();
+    let usage_records: Vec<&StructuredLogRecord> = records
+        .iter()
+        .filter(|r| r.event == "proxy.usage.observed")
+        .collect();
+    assert_eq!(
+        usage_records.len(),
+        1,
+        "proxy.usage.observed must reach structured logs even when RUST_LOG defaults to error"
+    );
+    let rec = usage_records[0];
+    assert_eq!(rec.session_id.as_deref(), Some("s_t1677_1"));
+    assert_eq!(rec.agent.as_deref(), Some("agt_t1677"));
+    assert_eq!(rec.duration_ms, Some(412));
+    let data = rec.data.as_ref().expect("data map expected");
+    assert_eq!(
+        data.get("model").and_then(|v| v.as_str()),
+        Some("gemini-2.5-pro")
+    );
+    assert_eq!(data.get("input_tokens").and_then(|v| v.as_u64()), Some(900));
+    assert_eq!(data.get("output_tokens").and_then(|v| v.as_u64()), Some(210));
 }
