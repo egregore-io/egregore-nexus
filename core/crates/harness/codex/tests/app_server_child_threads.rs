@@ -927,6 +927,8 @@ impl CodexChildObserver for RecordingChildObserver {
             CodexChildEvent::Ended { thread_id } => {
                 self.live.lock().unwrap().remove(thread_id);
             }
+            CodexChildEvent::BackgroundTaskStarted { .. }
+            | CodexChildEvent::BackgroundTaskEnded { .. } => {}
         }
         self.events.lock().unwrap().push(event);
     }

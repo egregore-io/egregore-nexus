@@ -2209,6 +2209,8 @@ impl IdentityPort for Identity {
                     lifecycle_state,
                     dead_reason,
                     subagents: Vec::new(),
+                    turn_active: None,
+                    background_tasks: None,
                 });
             }
             Ok(MemberListResponse { members })

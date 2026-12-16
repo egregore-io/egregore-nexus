@@ -128,6 +128,13 @@ pub struct MemberSummary {
     /// Live subagents and worker processes attributed to this member's active runtime.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<RuntimeSubagentSummary>,
+    /// Whether a foreground turn is currently running on this member's active runtime (T-1184).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_active: Option<bool>,
+    /// Number of live non-subagent background processes/tasks on this member's active runtime (T-1184).
+    #[typeshare(serialized_as = "Option<number>")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_tasks: Option<u32>,
 }
 
 /// `nexus members` request.

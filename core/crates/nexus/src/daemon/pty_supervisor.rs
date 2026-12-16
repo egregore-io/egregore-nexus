@@ -6770,7 +6770,19 @@ impl HarnessInput for HermesMuxHarness {
     }
 }
 
-struct RegistryCodexChildObserver(HarnessSubagentSink);
+struct RegistryCodexChildObserver {
+    threads: HarnessSubagentSink,
+    background: HarnessSubagentSink,
+}
+
+impl RegistryCodexChildObserver {
+    fn new(subagents: Arc<RuntimeSubagentRegistry>) -> Self {
+        Self {
+            threads: HarnessSubagentSink::codex(subagents.clone()),
+            background: HarnessSubagentSink::background_process(subagents, "codex_bg"),
+        }
+    }
+}
 
 impl CodexChildObserver for RegistryCodexChildObserver {
     fn observe_child(&self, session: &SessionId, event: CodexChildEvent) {
@@ -6782,7 +6794,7 @@ impl CodexChildObserver for RegistryCodexChildObserver {
                 model,
                 started_at_ms,
             } => {
-                self.0.upsert_live(
+                self.threads.upsert_live(
                     &session.0,
                     None,
                     RuntimeSubagentSummary {
@@ -6797,14 +6809,38 @@ impl CodexChildObserver for RegistryCodexChildObserver {
                 );
             }
             CodexChildEvent::Ended { thread_id } => {
-                self.0
+                self.threads
                     .remove_live(&session.0, &format!("codex-thread-{thread_id}"));
+            }
+            CodexChildEvent::BackgroundTaskStarted {
+                item_id,
+                title,
+                started_at_ms,
+            } => {
+                self.background.upsert_live(
+                    &session.0,
+                    None,
+                    RuntimeSubagentSummary {
+                        id: format!("codex-bg-{item_id}"),
+                        who: "codex command".to_string(),
+                        kind: RuntimeSubagentKind::BackgroundProcess,
+                        task: title,
+                        started_at: started_at_ms.unwrap_or_else(nexus_common::now),
+                        model: None,
+                        live: true,
+                    },
+                );
+            }
+            CodexChildEvent::BackgroundTaskEnded { item_id } => {
+                self.background
+                    .remove_live(&session.0, &format!("codex-bg-{item_id}"));
             }
         }
     }
 
     fn clear_children(&self, session: &SessionId) {
-        self.0.clear_all(&session.0);
+        self.threads.clear_all(&session.0);
+        self.background.clear_all(&session.0);
     }
 }
 
@@ -6813,8 +6849,8 @@ impl Default for PtySupervisor {
         let transport = PtyTransport::default();
         let codex_bridge = CodexBridge::new();
         let subagents = Arc::new(RuntimeSubagentRegistry::new());
-        codex_bridge.set_child_observer(Arc::new(RegistryCodexChildObserver(
-            HarnessSubagentSink::codex(subagents.clone()),
+        codex_bridge.set_child_observer(Arc::new(RegistryCodexChildObserver::new(
+            subagents.clone(),
         )));
         let ctrl_c_guard = Arc::new(PtySupervisorCtrlCGuard::new(
             transport.clone(),
@@ -7390,8 +7426,8 @@ impl PtySupervisor {
     /// Attach a shared [`RuntimeSubagentRegistry`] owned by [`crate::daemon::AppState`].
     pub fn with_subagents(mut self, subagents: Arc<RuntimeSubagentRegistry>) -> Self {
         self.codex_bridge
-            .set_child_observer(Arc::new(RegistryCodexChildObserver(
-                HarnessSubagentSink::codex(subagents.clone()),
+            .set_child_observer(Arc::new(RegistryCodexChildObserver::new(
+                subagents.clone(),
             )));
         self.subagents = subagents;
         self

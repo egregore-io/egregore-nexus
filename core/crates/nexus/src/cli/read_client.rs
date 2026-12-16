@@ -421,6 +421,8 @@ impl ReadClient {
                 lifecycle_state,
                 dead_reason,
                 subagents: Vec::new(),
+                turn_active: None,
+                background_tasks: None,
             });
         }
         Ok(MemberListResponse { members })
@@ -1520,6 +1522,8 @@ fn runtime_summary_from_row(row: AgentRuntimeRow) -> AgentRuntimeSummary {
         model_report: row.model_report,
         supervision_report: None,
         subagents: Vec::new(),
+        turn_active: None,
+        background_tasks: None,
     }
 }
 

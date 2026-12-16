@@ -536,6 +536,7 @@ export enum RuntimeSubagentKind {
 	CodexExec = "codex_exec",
 	AgySubagent = "agy_subagent",
 	OpenCodeSubagent = "opencode_subagent",
+	BackgroundProcess = "background_process",
 }
 
 /** Live subagent or spawned worker currently attached to a runtime. */
@@ -568,6 +569,10 @@ export interface AgentRuntimeSummary {
 	supervisionReport?: RuntimeSupervisionReport;
 	/** Live subagents and worker processes attributed to this active runtime. */
 	subagents?: RuntimeSubagentSummary[];
+	/** Whether a foreground turn is currently running on this runtime (T-1184). */
+	turnActive?: boolean;
+	/** Number of live non-subagent background processes/tasks running on this runtime (T-1184). */
+	backgroundTasks?: number;
 }
 
 /** One durable agent identity with its current runtime snapshot when available. */
@@ -2067,6 +2072,10 @@ export interface MemberSummary {
 	deadReason?: string;
 	/** Live subagents and worker processes attributed to this member's active runtime. */
 	subagents?: RuntimeSubagentSummary[];
+	/** Whether a foreground turn is currently running on this member's active runtime (T-1184). */
+	turnActive?: boolean;
+	/** Number of live non-subagent background processes/tasks on this member's active runtime (T-1184). */
+	backgroundTasks?: number;
 }
 
 /** `GET /members` / `nexus members` response. */

@@ -57,7 +57,7 @@ use super::translate::{tool_call_observations, translate_codex, user_message_tex
 use super::turn_completion::{CodexTurnTracker, RolloutUserMessageRow};
 
 /// Observation-only event emitted for lineage-verified `NotificationRoute::Child(thread_id)`
-/// lifecycle changes.
+/// lifecycle changes and main-thread background command/tool items (T-1184).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodexChildEvent {
     Started {
@@ -69,6 +69,14 @@ pub enum CodexChildEvent {
     },
     Ended {
         thread_id: String,
+    },
+    BackgroundTaskStarted {
+        item_id: String,
+        title: Option<String>,
+        started_at_ms: Option<i64>,
+    },
+    BackgroundTaskEnded {
+        item_id: String,
     },
 }
 
@@ -936,6 +944,8 @@ pub fn spawn_codex_forwarder_with_hooks(
         // Codex command-output deltas repeat while a process streams. Publish the pre phase once
         // per native item id; terminal item/completed rows still publish their post phase.
         let mut started_tool_items = BoundedStringSet::new(MAX_TRACKED_CODEX_STREAM_ITEMS);
+        // Active main-thread command/tool items tracked for shared background-work idleness (T-1184).
+        let mut live_bg_items = BoundedStringSet::new(MAX_TRACKED_CODEX_STREAM_ITEMS);
         // Remember sanitized command titles from `item/started` (`commandExecution`) so subsequent
         // `item/commandExecution/outputDelta` updates carry the actual command title while running.
         let mut started_command_titles = BoundedStringMap::new(MAX_TRACKED_CODEX_STREAM_ITEMS);
@@ -1139,6 +1149,13 @@ pub fn spawn_codex_forwarder_with_hooks(
 
             record_started_or_completed_command_title(
                 &mut started_command_titles,
+                &n.method,
+                &n.params,
+            );
+            observe_main_background_item(
+                &session,
+                child_observer.as_deref(),
+                &mut live_bg_items,
                 &n.method,
                 &n.params,
             );
@@ -1508,6 +1525,67 @@ fn record_started_or_completed_command_title(
         }
     } else if method == method::ITEM_COMPLETED {
         titles.remove(id);
+    }
+}
+
+fn observe_main_background_item(
+    session: &SessionId,
+    observer: Option<&dyn CodexChildObserver>,
+    live_bg_items: &mut BoundedStringSet,
+    method_name: &str,
+    params: &Value,
+) {
+    let Some(observer) = observer else {
+        return;
+    };
+    let Some(item) = params.get("item") else {
+        return;
+    };
+    let Some(item_id) = item
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return;
+    };
+    if method_name == method::ITEM_STARTED {
+        let item_type = item.get("type").and_then(Value::as_str);
+        if matches!(
+            item_type,
+            Some(
+                "commandExecution"
+                    | "CommandExecution"
+                    | "mcpToolCall"
+                    | "McpToolCall"
+                    | "dynamicToolCall"
+                    | "DynamicToolCall"
+            )
+        ) {
+            let title = item
+                .get("command")
+                .or_else(|| item.get("tool"))
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .map(sanitize_tool_str)
+                .and_then(|raw| bound_child_task(&raw));
+            live_bg_items.insert(item_id.to_string());
+            observer.observe_child(
+                session,
+                CodexChildEvent::BackgroundTaskStarted {
+                    item_id: item_id.to_string(),
+                    title,
+                    started_at_ms: i64::try_from(now_ms()).ok(),
+                },
+            );
+        }
+    } else if method_name == method::ITEM_COMPLETED && live_bg_items.remove(item_id) {
+        observer.observe_child(
+            session,
+            CodexChildEvent::BackgroundTaskEnded {
+                item_id: item_id.to_string(),
+            },
+        );
     }
 }
 

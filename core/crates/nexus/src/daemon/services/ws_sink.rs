@@ -93,6 +93,13 @@ pub struct WsSink {
     /// Edge-triggered per-session presence cache so turn-activity `AgentUpdate`s only write
     /// `Online <-> Busy` transitions once per turn boundary (T-1545).
     turn_presence_cache: Arc<Mutex<HashMap<String, nexus_contracts::Presence>>>,
+    /// Shared per-runtime foreground-turn activity state (T-1184). Separate from background
+    /// work so `TurnEnd` keeps `Presence::Busy` while background work is live and Lens can
+    /// distinguish active foreground turns from background-only work.
+    foreground_turn_active: Arc<Mutex<HashMap<String, bool>>>,
+    /// Optional shared runtime subagent / background-work registry consulted on turn boundaries
+    /// and background-work transitions (T-1184).
+    subagents: Arc<Mutex<Option<Arc<crate::daemon::subagents::RuntimeSubagentRegistry>>>>,
 }
 
 impl WsSink {
@@ -108,6 +115,69 @@ impl WsSink {
             projection_cache: Arc::new(Mutex::new(ProjectionDiffCache::default())),
             projection_serial: Arc::new(tokio::sync::Mutex::new(())),
             turn_presence_cache: Arc::new(Mutex::new(HashMap::new())),
+            foreground_turn_active: Arc::new(Mutex::new(HashMap::new())),
+            subagents: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Attach the shared runtime subagent / background-work registry across all clones of this
+    /// sink so presence transitions obey the shared idleness rule (T-1184).
+    pub fn attach_subagents(
+        &self,
+        registry: Arc<crate::daemon::subagents::RuntimeSubagentRegistry>,
+    ) {
+        if let Ok(mut slot) = self.subagents.lock() {
+            *slot = Some(registry);
+        }
+    }
+
+    /// Current foreground-turn activity state observed by this sink for `runtime_id` (T-1184).
+    pub fn is_foreground_turn_active(&self, runtime_id: &str) -> Option<bool> {
+        self.foreground_turn_active
+            .lock()
+            .ok()
+            .and_then(|map| map.get(runtime_id).copied())
+    }
+
+    /// Build a lightweight read-only probe for `IdentityAdminService` to project `turnActive`.
+    pub fn turn_active_probe(&self) -> Arc<dyn Fn(&str) -> Option<bool> + Send + Sync> {
+        let map = self.foreground_turn_active.clone();
+        Arc::new(move |runtime_id: &str| map.lock().ok().and_then(|m| m.get(runtime_id).copied()))
+    }
+
+    fn has_live_background_work(&self, runtime_id: &str) -> bool {
+        self.subagents
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .is_some_and(|reg| reg.has_live_for_runtime(runtime_id))
+    }
+
+    /// Reconcile presence for `runtime_id` after background work starts or finishes (T-1184).
+    pub async fn sync_background_work_presence(&self, runtime_id: &str, has_live_bg: bool) {
+        let Some(store) = self.store.as_ref() else {
+            return;
+        };
+        let session_id = nexus_contracts::SessionId(runtime_id.to_string());
+        let turn_active = self.is_foreground_turn_active(runtime_id).unwrap_or(false);
+        let target = crate::daemon::idle::effective_presence_for_activity(turn_active, has_live_bg);
+        if let Some(status_event) = self.sync_turn_presence(store, &session_id, target).await {
+            let status_effects = self.lifecycle_projection_effects(&status_event).await;
+            for effect in status_effects {
+                self.project(effect).await;
+            }
+            let _ = self.tx.send(WsSink::to_notification(&status_event));
+        }
+    }
+
+    /// Non-blocking wrapper invoked from synchronous registry mutation hooks (T-1184).
+    pub fn spawn_sync_background_work_presence(&self, runtime_id: String, has_live_bg: bool) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let sink = self.clone();
+            handle.spawn(async move {
+                sink.sync_background_work_presence(&runtime_id, has_live_bg)
+                    .await;
+            });
         }
     }
 
@@ -422,6 +492,9 @@ impl WsSink {
                 if let Some(report) = runtime.model_report {
                     runtime_payload["modelReport"] = serde_json::json!(report);
                 }
+                if let Some(turn_active) = self.is_foreground_turn_active(&session_id.0) {
+                    runtime_payload["turnActive"] = serde_json::json!(turn_active);
+                }
                 vec![
                     lifecycle_effect(
                         "identity",
@@ -471,14 +544,18 @@ impl WsSink {
                         return Vec::new();
                     }
                 };
+                let mut payload = serde_json::json!({
+                    "runtimeId": runtime.runtime_id,
+                    "presence": presence,
+                    "paused": paused,
+                });
+                if let Some(turn_active) = self.is_foreground_turn_active(&session_id.0) {
+                    payload["turnActive"] = serde_json::json!(turn_active);
+                }
                 vec![lifecycle_effect(
                     "presence",
                     nexus_contracts::GatewayProjectionKind::PresenceChanged,
-                    serde_json::json!({
-                        "runtimeId": runtime.runtime_id,
-                        "presence": presence,
-                        "paused": paused,
-                    }),
+                    payload,
                 )]
             }
             WsEvent::AgentRemoved { session_id, name } => vec![lifecycle_effect(
@@ -736,9 +813,19 @@ impl EventSink for WsSink {
             },
         ) = (&self.store, &event)
         {
-            if let Some(target_presence) = turn_presence_for_agent_update(*kind, data) {
+            if let Some(turn_target) = turn_presence_for_agent_update(*kind, data) {
+                let turn_active = matches!(turn_target, nexus_contracts::Presence::Busy);
+                if let Ok(mut active_map) = self.foreground_turn_active.lock() {
+                    if active_map.len() >= 1024 {
+                        active_map.clear();
+                    }
+                    active_map.insert(session_id.0.clone(), turn_active);
+                }
+                let has_bg = self.has_live_background_work(&session_id.0);
+                let effective_target =
+                    crate::daemon::idle::effective_presence_for_activity(turn_active, has_bg);
                 derived_status_event = self
-                    .sync_turn_presence(store, session_id, target_presence)
+                    .sync_turn_presence(store, session_id, effective_target)
                     .await;
             }
             if let Some(gateway_stream) = &self.gateway_stream {

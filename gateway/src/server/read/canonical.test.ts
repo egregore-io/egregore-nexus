@@ -551,7 +551,30 @@ describe("canonical Gateway REST reads", () => {
 
     const members = await canonicalMembers(db, { includeOffline: true, subagentsByRuntimeId });
     expect(members.find((m) => m.name === "ada")?.subagents).toEqual([subagent]);
+    expect(members.find((m) => m.name === "ada")?.presence).toBe("busy");
     expect(members.find((m) => m.name === "grace")?.subagents).toBeUndefined();
+
+    // T-1184: background_process entries keep presence=busy and expose backgroundTasks count.
+    const bgProcess = {
+      id: "claude-bg-shell-1",
+      who: "shell",
+      kind: RuntimeSubagentKind.BackgroundProcess,
+      task: "cargo test",
+      startedAt: 1795947817000,
+      live: true,
+    };
+    const bgMembers = await canonicalMembers(db, {
+      includeOffline: true,
+      subagentsByRuntimeId: { r_ada_live: [bgProcess] },
+    });
+    expect(bgMembers.find((m) => m.name === "ada")?.presence).toBe("busy");
+    expect(bgMembers.find((m) => m.name === "ada")?.backgroundTasks).toBe(1);
+    const bgRuntimes = await canonicalRuntimes(db, {
+      includeStopped: true,
+      subagentsByRuntimeId: { r_ada_live: [bgProcess] },
+    });
+    expect(bgRuntimes.find((r) => r.runtimeId === "r_ada_live")?.presence).toBe("busy");
+    expect(bgRuntimes.find((r) => r.runtimeId === "r_ada_live")?.backgroundTasks).toBe(1);
 
     db.close();
   });

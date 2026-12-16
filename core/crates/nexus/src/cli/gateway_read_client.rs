@@ -470,6 +470,8 @@ impl GatewayReadClient {
                 lifecycle_state: None,
                 dead_reason: None,
                 subagents: Vec::new(),
+                turn_active: None,
+                background_tasks: None,
             })
             .collect())
     }

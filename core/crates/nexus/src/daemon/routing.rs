@@ -192,6 +192,28 @@ fn extract_expected_thread_id(params: Option<&Value>) -> Result<Option<String>, 
 }
 
 /// Exact selectors authorize dispatch against existing identity, never resurrection.
+/// Enforce the shared T-1184 idleness guard for background-work-gated actions (such as native
+/// compaction): refuse when live subagents or background processes are still running.
+async fn ensure_no_live_background_work_for_idle_action(
+    state: &AppState,
+    session: &nexus_contracts::SessionId,
+) -> Result<(), RpcError> {
+    let os_pid = nexus_store::repos::AgentRuntimes::new(&state.store)
+        .find_by_runtime_id(&session.0)
+        .await
+        .map_err(|error| contract_to_rpc(&error.to_contract_error()))?
+        .and_then(|rt| rt.os_pid)
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid > 0);
+    if crate::daemon::idle::has_live_background_work(&state.subagents, &session.0, os_pid) {
+        return Err(contract_to_rpc(&nexus_contracts::ContractError {
+            code: nexus_contracts::codes::CONFLICT,
+            message: crate::daemon::idle::BACKGROUND_WORK_BUSY_CONFLICT.into(),
+        }));
+    }
+    Ok(())
+}
+
 /// This is a routing check, not proof of native admission or lifecycle exclusivity.
 async fn resolve_session_dispatch_target(
     state: &AppState,
@@ -1066,6 +1088,7 @@ async fn route_prompt(
                 .await;
         }
         Some(PromptSlashAction::NativeCompact) => {
+            ensure_no_live_background_work_for_idle_action(state, &session).await?;
             state
                 .prompt_entry_before_shutdown(attempt, state.agent.compact(&session))
                 .await
@@ -1920,6 +1943,7 @@ async fn route_request_inner(
                 None,
             )
             .await?;
+            ensure_no_live_background_work_for_idle_action(state, &session).await?;
             state
                 .agent
                 .compact(&session)

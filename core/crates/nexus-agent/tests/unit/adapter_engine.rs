@@ -168,3 +168,45 @@ fn turn_activity_stamps_consistent_item_ids_across_chunks_splits_and_resets_on_c
     let next_turn_id = next_turn[0].data["itemId"].as_str().expect("next turn id");
     assert_ne!(next_turn_id, after_tool_id);
 }
+
+#[test]
+fn t1184_acp_pending_tool_calls_block_idle_for_teardown_until_completed() {
+    use agent_client_protocol::schema::v1::{
+        ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    };
+
+    let engine = AcpEngine::new();
+    let connection = {
+        let mut ev = engine.evidence.lock().unwrap();
+        ev.state = TurnState::VerifiedIdle;
+        ev.connection.clone()
+    };
+    assert!(engine.is_idle_for_teardown());
+    assert_eq!(engine.pending_tool_call_count(), 0);
+
+    // Pending / in-progress tool call makes the headless ACP runtime non-idle even after VerifiedIdle.
+    let mut tc = ToolCall::new("tc_bg_1", "run_tests");
+    tc.status = ToolCallStatus::InProgress;
+    engine
+        .evidence
+        .lock()
+        .unwrap()
+        .observe_session_update(&connection, &SessionUpdate::ToolCall(tc));
+    assert_eq!(engine.pending_tool_call_count(), 1);
+    assert!(
+        !engine.is_idle_for_teardown(),
+        "in-progress ACP tool call must keep is_idle_for_teardown() false (T-1184)"
+    );
+
+    // Completing the tool call restores idle-for-teardown.
+    let mut fields = ToolCallUpdateFields::new();
+    fields.status = Some(ToolCallStatus::Completed);
+    let tcu = ToolCallUpdate::new("tc_bg_1", fields);
+    engine
+        .evidence
+        .lock()
+        .unwrap()
+        .observe_session_update(&connection, &SessionUpdate::ToolCallUpdate(tcu));
+    assert_eq!(engine.pending_tool_call_count(), 0);
+    assert!(engine.is_idle_for_teardown());
+}

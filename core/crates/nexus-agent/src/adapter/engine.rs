@@ -1742,7 +1742,12 @@ struct PromptEvidence {
     native_stop: Option<NativeStopFence>,
     engine_turn_owned: bool,
     native_stop_released: Arc<tokio::sync::Notify>,
+    /// In-flight ACP tool calls observed via `session/update` (`Pending` / `InProgress`),
+    /// removed on `Completed` / `Failed` or binding reset (T-1184).
+    pending_tool_calls: HashSet<String>,
 }
+
+const MAX_TRACKED_ACP_PENDING_TOOL_CALLS: usize = 256;
 
 impl PromptEvidence {
     fn new() -> Self {
@@ -1758,6 +1763,7 @@ impl PromptEvidence {
             native_stop: None,
             engine_turn_owned: false,
             native_stop_released: Arc::default(),
+            pending_tool_calls: HashSet::new(),
         }
     }
 
@@ -1771,6 +1777,35 @@ impl PromptEvidence {
         self.current_release_notify = None;
         self.older_unresolved = false;
         self.queue_ack = false;
+        self.pending_tool_calls.clear();
+    }
+
+    fn observe_session_update(&mut self, connection_owner: &str, update: &SessionUpdate) {
+        if self.connection != connection_owner || self.state == TurnState::Unavailable {
+            return;
+        }
+        let (raw_id, status) = match update {
+            SessionUpdate::ToolCall(tc) => (tc.tool_call_id.0.as_ref(), Some(tc.status)),
+            SessionUpdate::ToolCallUpdate(tcu) => {
+                (tcu.tool_call_id.0.as_ref(), tcu.fields.status)
+            }
+            _ => return,
+        };
+        let id = raw_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        match status {
+            Some(ToolCallStatus::Pending | ToolCallStatus::InProgress) => {
+                if self.pending_tool_calls.len() < MAX_TRACKED_ACP_PENDING_TOOL_CALLS {
+                    self.pending_tool_calls.insert(id.to_string());
+                }
+            }
+            Some(ToolCallStatus::Completed | ToolCallStatus::Failed) => {
+                self.pending_tool_calls.remove(id);
+            }
+            _ => {}
+        }
     }
 
     fn submitted(&mut self, id: serde_json::Value) {
@@ -2597,14 +2632,22 @@ impl AcpEngine {
 
     /// Positive idle check for mode-switch teardown (invoked while `turn_lock` is already held).
     /// Returns `true` for `VerifiedIdle`, OR for a freshly opened/resumed ACP session (`Unknown`)
-    /// with zero active or unresolved wire prompt requests.
+    /// with zero active/unresolved wire prompt requests AND zero pending tool calls (T-1184).
     pub fn is_idle_for_teardown(&self) -> bool {
         let evidence = self.evidence.lock().unwrap();
+        if !evidence.pending_tool_calls.is_empty() {
+            return false;
+        }
         match evidence.state {
             TurnState::VerifiedIdle => true,
             TurnState::Unknown => evidence.current_request.is_none() && !evidence.older_unresolved,
             TurnState::NativeOpen | TurnState::Unavailable => false,
         }
+    }
+
+    /// Number of in-flight ACP tool calls currently tracked on this binding (T-1184).
+    pub fn pending_tool_call_count(&self) -> usize {
+        self.evidence.lock().unwrap().pending_tool_calls.len()
     }
 
     /// Apply a desired ACP session mode (e.g. `"auto"`, `"plan"`, `"accept-edits"`) immediately
@@ -6140,6 +6183,10 @@ async fn run_connection(
                 let lifecycle_recorder = lifecycle_recorder.clone();
                 async move |notification: SessionNotification, _cx: ConnectionTo<Agent>| {
                     if !protocol.allows_primary_projection(&notification.session_id.to_string()) { return Ok(()); }
+                    {
+                        let mut facts = evidence.lock().unwrap();
+                        facts.observe_session_update(&connection_owner, &notification.update);
+                    }
                     if queue_backed {
                         if let SessionUpdate::AgentMessageChunk(chunk) = &notification.update {
                             if let ContentBlock::Text(text) = &chunk.content {

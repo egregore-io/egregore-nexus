@@ -61,6 +61,10 @@ export interface MemberRow {
   presence: string;
   currentWork?: string;
   subagents?: import("@shared/types").RuntimeSubagentSummary[];
+  /** Shared foreground-turn activity flag (T-1184). */
+  turnActive?: boolean;
+  /** Count of live non-subagent background processes/tasks (T-1184). */
+  backgroundTasks?: number;
   /** True when projected from a linked peer Gateway rather than owned locally. */
   remote?: boolean;
   /** Home peer node name when `remote` is true. */
@@ -180,6 +184,10 @@ export interface AgentRuntimeRow {
   modelReport?: import("@shared/types").RuntimeModelReport;
   supervisionReport?: import("@shared/types").RuntimeSupervisionReport;
   subagents?: import("@shared/types").RuntimeSubagentSummary[];
+  /** Shared foreground-turn activity flag (T-1184). */
+  turnActive?: boolean;
+  /** Count of live non-subagent background processes/tasks (T-1184). */
+  backgroundTasks?: number;
   runtimeId: string;
   agentId: string;
   harness: string;
