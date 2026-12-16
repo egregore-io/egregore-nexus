@@ -2119,6 +2119,35 @@ impl AppState {
                             return Err(SpawnRuntimeError::Other(error));
                         }
                     }
+                } else if crate::daemon::proxy_control::codex_route::has_persisted_codex_proxy_route(
+                    self.nexus_home(),
+                    &m.row.session_id.0,
+                ) {
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "codex",
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::codex_route::restore_codex_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
+                    )
+                    .await
+                    {
+                        Ok(Some(route)) => {
+                            supervisor.attach_codex_proxy_route(m.row.session_id.clone(), route);
+                            codex_proxy_attached = true;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            m.revoke_mcp_hub_now().await;
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
                 }
                 match supervisor
                     .spawn_unpublished_codex_appserver_with_mcp_hub(

@@ -485,9 +485,34 @@ pub async fn prepare_codex_proxy_route(
     })
 }
 
+/// Return whether a persisted Codex proxy route record exists for `session_id`.
+pub fn has_persisted_codex_proxy_route(nexus_home: &str, session_id: &str) -> bool {
+    route_record_path(nexus_home, session_id).is_ok_and(|path| path.is_file())
+}
+
+/// Restore and renew a persisted headed-Codex proxy route after a daemon restart when adopting a
+/// surviving mux/app-server child. Allows a new supervised proxy `instanceId` while enforcing exact
+/// session and owner (`agent_id`, `runtime_id`) matching.
+pub async fn restore_codex_proxy_route(
+    state: &AppState,
+    agent_id: &str,
+    session_id: &str,
+    runtime_id: &str,
+) -> Result<CodexProxyRoute, ContractError> {
+    rebind_codex_route_inner(state, Some((agent_id, runtime_id)), session_id).await
+}
+
 /// Rebind an active Codex proxy route after a supervised `nexus-proxy` child restart.
 pub async fn rebind_codex_proxy_route_on_restart(
     state: &AppState,
+    session_id: &str,
+) -> Result<CodexProxyRoute, ContractError> {
+    rebind_codex_route_inner(state, None, session_id).await
+}
+
+async fn rebind_codex_route_inner(
+    state: &AppState,
+    expected_owner: Option<(&str, &str)>,
     session_id: &str,
 ) -> Result<CodexProxyRoute, ContractError> {
     let record_path = route_record_path(state.nexus_home(), session_id)?;
@@ -502,7 +527,10 @@ pub async fn rebind_codex_proxy_route_on_restart(
     }
 
     let mut record = load_route_record(&record_path)?;
-    if record.session_id != session_id {
+    let owner_mismatch = expected_owner.is_some_and(|(agent_id, runtime_id)| {
+        record.agent_id != agent_id || record.runtime_id != runtime_id
+    });
+    if record.session_id != session_id || owner_mismatch {
         return Err(refusal(
             "proxy_unavailable",
             "Persisted Codex proxy route ownership does not match session.",

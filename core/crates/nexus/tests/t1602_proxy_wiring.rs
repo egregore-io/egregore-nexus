@@ -459,6 +459,196 @@ async fn supervisor_auto_provisions_starts_rebinds_after_crash_and_stops_cleanly
         "proxy must not answer health after supervisor shutdown"
     );
 
+    // Simulate daemon restart: a fresh ProxySupervisor opens the same state_dir with a NEW
+    // instanceId. Surviving headed Claude and Codex mux sessions (AdoptMux) must restore/rebind
+    // their persisted routes cleanly while still rejecting owner mismatches.
+    use nexus::daemon::proxy_control::{claude_route, codex_route};
+    let home_str = home.to_string_lossy().into_owned();
+    assert!(
+        codex_route::has_persisted_codex_proxy_route(&home_str, &codex_sid.0),
+        "persisted Codex route record must exist before AdoptMux restore"
+    );
+    assert!(
+        !codex_route::has_persisted_codex_proxy_route(&home_str, "s_absent_codex"),
+        "absent Codex session must not report a persisted route record"
+    );
+    let mut restarted_handle = spawn_proxy_supervisor(state.clone())
+        .await
+        .expect("spawn_proxy_supervisor after simulated daemon restart")
+        .expect("supervisor handle after restart");
+    restarted_handle
+        .wait_initial_ready(Duration::from_secs(10))
+        .await
+        .expect("restarted proxy must report healthy");
+    let third_instance_id = resolve_ready_control(&state)
+        .await
+        .expect("resolve ready after restart")
+        .instance_id;
+    assert_ne!(third_instance_id, second_instance_id);
+
+    // Wrong owner must fail closed on both Claude and Codex restore.
+    assert!(
+        claude_route::restore_proxy_route(&state, "a_wrong", &claude_sid.0, &claude_sid.0)
+            .await
+            .is_err(),
+        "Claude restore must reject mismatched agent owner"
+    );
+    assert!(
+        codex_route::restore_codex_proxy_route(&state, "a_wrong", &codex_sid.0, &codex_sid.0)
+            .await
+            .is_err(),
+        "Codex restore must reject mismatched agent owner"
+    );
+
+    let restored_claude = claude_route::restore_proxy_route(
+        &state,
+        "agt_c1",
+        &claude_sid.0,
+        &claude_sid.0,
+    )
+    .await
+    .expect("AdoptMux Claude restore must succeed across new proxy instanceId");
+    assert_eq!(restored_claude.base_url, original_claude_url);
+
+    let restored_codex = codex_route::restore_codex_proxy_route(
+        &state,
+        "agt_x1",
+        &codex_sid.0,
+        &codex_sid.0,
+    )
+    .await
+    .expect("AdoptMux Codex restore must succeed across new proxy instanceId");
+    assert_eq!(restored_codex.base_url, original_codex_url);
+
+    let c_rec_path = home
+        .join("runtime/claude-proxy-routes")
+        .join(format!("{}.json", nexus_common::sha256_hex(claude_sid.0.as_bytes())));
+    let x_rec_path = home
+        .join("runtime/codex-proxy-routes")
+        .join(format!("{}.json", nexus_common::sha256_hex(codex_sid.0.as_bytes())));
+    let c_after: Value = serde_json::from_slice(&std::fs::read(&c_rec_path).unwrap()).unwrap();
+    let x_after: Value = serde_json::from_slice(&std::fs::read(&x_rec_path).unwrap()).unwrap();
+    assert_eq!(c_after["instanceId"], third_instance_id);
+    assert!(c_after["ownershipRevision"].as_u64().unwrap_or(0) >= 3);
+    assert_eq!(x_after["instanceId"], third_instance_id);
+    assert!(x_after["ownershipRevision"].as_u64().unwrap_or(0) >= 3);
+
+    drop(restored_claude);
+    drop(restored_codex);
+    restarted_handle.shutdown_with_budget(Duration::from_secs(3)).await;
+
+    clear_proxy_env();
+    match prev_nexus_home {
+        Some(v) => std::env::set_var("NEXUS_HOME", v),
+        None => std::env::remove_var("NEXUS_HOME"),
+    }
+}
+
+#[tokio::test]
+async fn operator_revocation_of_managed_grant_prevents_reprovisioning() {
+    use nexus::daemon::proxy_control::supervisor::ensure_managed_proxy_provisioned;
+    use nexus_store::repos::proxy_state::{ProxyGrantStatus, ProxyState, PROXY_GRANTS_STATE_KEY};
+
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    clear_proxy_env();
+    let Some(pkg_dir) = locate_nexus_proxy_package() else {
+        eprintln!("skipping revocation test: nexus-proxy checkout not found");
+        return;
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let home = dir.path().join("nexus-home");
+    std::fs::create_dir_all(&home).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let prev_nexus_home = std::env::var_os("NEXUS_HOME");
+    std::env::set_var("NEXUS_HOME", &home);
+    std::env::set_var("NEXUS_PROXY_PACKAGE_DIR", &pkg_dir);
+
+    let store = Arc::new(
+        Store::open(home.join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap(),
+    );
+    store.migrate().await.unwrap();
+    let mut cfg = Config::default();
+    cfg.db_path = home.join("nexus.db").to_string_lossy().into_owned();
+    let state = AppState::wire(store.clone(), &cfg);
+
+    // 1. Initial zero-config auto-provisioning creates a managed Active grant + managed.json.
+    let first = ensure_managed_proxy_provisioned(&state)
+        .await
+        .expect("initial managed provisioning")
+        .expect("expected provisioned proxy");
+    assert!(home.join("runtime/proxy-supervisor/managed.json").is_file());
+
+    // 2. Simulate an operator explicitly revoking the daemon-managed grant.
+    let tx = state
+        .store
+        .begin_identity_write_txn("test_revoke_managed_proxy_grant")
+        .await
+        .unwrap();
+    let mut rows = tx
+        .query(
+            "SELECT value FROM daemon_state WHERE key = ?1",
+            libsql::params![PROXY_GRANTS_STATE_KEY],
+        )
+        .await
+        .unwrap();
+    let raw_state: String = rows
+        .next()
+        .await
+        .unwrap()
+        .expect("proxy_grants_state row exists")
+        .get(0)
+        .unwrap();
+    let mut registry: Value = serde_json::from_str(&raw_state).unwrap();
+    let grants = registry["grants"].as_array_mut().unwrap();
+    let mut revoked_one = false;
+    for g in grants.iter_mut() {
+        if g["grantId"].as_str() == Some(first.grant_id.as_str()) {
+            g["status"] = json!({
+                "state": "revoked",
+                "reason": "operator_disabled",
+                "revoked_at_ms": nexus_common::now(),
+            });
+            revoked_one = true;
+        }
+    }
+    assert!(revoked_one, "expected to revoke managed grant");
+    let encoded = serde_json::to_string(&registry).unwrap();
+    tx.execute(
+        "UPDATE daemon_state SET value = ?1, updated_at = ?2 WHERE key = ?3",
+        libsql::params![encoded, nexus_common::now(), PROXY_GRANTS_STATE_KEY],
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    // 3. Subsequent restart must honor the operator revocation and NOT re-provision.
+    let after_revoke = ensure_managed_proxy_provisioned(&state)
+        .await
+        .expect("post-revoke provisioning check must not error");
+    assert!(
+        after_revoke.is_none(),
+        "supervisor must not re-provision over an operator-revoked managed grant"
+    );
+    let grants_after = ProxyState::new(&state.store).list_grants().await.unwrap();
+    assert!(
+        grants_after
+            .iter()
+            .all(|g| !matches!(g.status, ProxyGrantStatus::Active {})),
+        "no active grant may be re-inserted after operator revocation"
+    );
+
     clear_proxy_env();
     match prev_nexus_home {
         Some(v) => std::env::set_var("NEXUS_HOME", v),

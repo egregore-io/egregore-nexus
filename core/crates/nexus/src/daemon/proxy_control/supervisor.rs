@@ -552,12 +552,21 @@ pub async fn ensure_managed_proxy_provisioned(
                 model_port: marker.model_port,
             }));
         }
-    } else if !proxy_grants.is_empty() && existing_marker.is_none() {
-        tracing::info!(
-            target: "nexus::proxy",
-            "egregore.proxy registration was revoked by operator; skipping auto-provisioning"
-        );
-        return Ok(None);
+    } else if !proxy_grants.is_empty() {
+        let operator_revoked = proxy_grants.iter().any(|g| {
+            matches!(
+                &g.status,
+                ProxyGrantStatus::Revoked { reason, .. }
+                    if reason != "managed_proxy_refresh"
+            )
+        });
+        if existing_marker.is_none() || operator_revoked {
+            tracing::info!(
+                target: "nexus::proxy",
+                "egregore.proxy registration was revoked by operator; skipping auto-provisioning"
+            );
+            return Ok(None);
+        }
     }
 
     ensure_dir_mode(&runtime_dir, 0o700)?;

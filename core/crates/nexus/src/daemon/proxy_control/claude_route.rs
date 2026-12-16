@@ -444,7 +444,7 @@ pub async fn restore_proxy_route(
     session_id: &str,
     runtime_id: &str,
 ) -> Result<ClaudeProxyRoute, ContractError> {
-    rebind_claude_route_inner(state, Some((agent_id, runtime_id)), session_id, true).await
+    rebind_claude_route_inner(state, Some((agent_id, runtime_id)), session_id, false).await
 }
 
 /// Rebind an active Claude proxy route after a supervised `nexus-proxy` child restart (new
