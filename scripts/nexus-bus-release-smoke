@@ -47,6 +47,7 @@ GATEWAY_SUITES: tuple[str, ...] = (
     "src/server/messagePost/longPoll.test.ts",
     "src/server/identity/credentials.test.ts",
     "src/server/acp/contextOwner.test.ts",
+    "src/server/recording/eventKindsContract.test.ts",
 )
 
 SCENARIOS: tuple[dict[str, str], ...] = (
@@ -173,6 +174,7 @@ PACT_PURE_PYTHON_MODULES: tuple[str, ...] = (
     "test_evidence",
     "test_protocol",
     "test_hook_codec",
+    "test_recording_event_kinds_contract",
 )
 
 
