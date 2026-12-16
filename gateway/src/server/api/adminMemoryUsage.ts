@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 
 export type MemoryAgentState = "running" | "idle" | "stopped";
 export type RestartTrigger = "automatic" | "manual";
@@ -138,6 +139,54 @@ export function readPidRssBytes(pid: number): number | null {
   } catch {
     return null;
   }
+}
+
+const NEXUS_AGENT_SCOPE_RE = /^nexus-(?:acp|mux|pty|codex)-([A-Za-z0-9_]+)-\d+-\d+\.scope$/;
+
+/**
+ * Best-effort Linux cgroup v2 `memory.current` reader for live managed Nexus agent scopes
+ * (`nexus-acp-*`, `nexus-mux-*`, `nexus-pty-*`, `nexus-codex-*`).
+ * Returns a map of `agentId -> bytes`. Degrades to `{}` on non-Linux or when cgroupfs is absent.
+ */
+export function readLiveCgroupAgentMemoryBytes(options?: {
+  cgroupDir?: string | null;
+  sessionToAgentId?: ReadonlyMap<string, string>;
+}): Record<string, number> {
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const dir =
+    options?.cgroupDir !== undefined
+      ? options.cgroupDir
+      : uid !== null
+        ? `/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service/app.slice`
+        : null;
+  if (!dir) return {};
+
+  let entries: string[];
+  try {
+    entries = readdirSync(dir);
+  } catch {
+    return {};
+  }
+
+  const totals: Record<string, number> = {};
+  for (const entry of entries) {
+    const match = NEXUS_AGENT_SCOPE_RE.exec(entry);
+    if (!match) continue;
+    const rawId = match[1];
+    if (!rawId) continue;
+    try {
+      const raw = readFileSync(join(dir, entry, "memory.current"), "utf8").trim();
+      const bytes = Number(raw);
+      if (!Number.isFinite(bytes) || bytes < 0) continue;
+      const agentId =
+        options?.sessionToAgentId?.get(rawId) ??
+        (rawId.startsWith("a_") ? rawId : rawId.startsWith("s_") ? `a_${rawId}` : rawId);
+      totals[agentId] = (totals[agentId] ?? 0) + Math.round(bytes);
+    } catch {
+      // Scope exited between readdir and readFile, or memory.current unreadable.
+    }
+  }
+  return totals;
 }
 
 function localMidnightMs(nowMs: number): number {

@@ -1,9 +1,17 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createClient } from "@libsql/client";
 import { describe, expect, it, vi } from "vitest";
+import { Kind, Locality, Tier } from "@shared/types";
+import { initSchema } from "../conversation/store";
+import { issueBearerToken } from "../identity/bearer";
+import { makeDispatch } from "../httpApi/v1/$";
 import { migrateGatewayStore } from "../store/migrations";
 import {
   AdminMemoryTracker,
   parseMemorySpecToBytes,
+  readLiveCgroupAgentMemoryBytes,
   type AdminMemoryUsageResponse,
 } from "./adminMemoryUsage";
 import type { ApiDeps, ApiRequest } from "./http";
@@ -148,5 +156,156 @@ describe("T-1526 GET /api/v1/admin/memory", () => {
       deps,
     );
     expect(denied.status).toBe(403);
+  });
+
+  it("uses nowStore m.agent for harness limit overrides and excludes remote peer agents", async () => {
+    const tracker = new AdminMemoryTracker();
+    const nowMs = Date.UTC(2026, 11, 16, 11, 0, 0);
+    const deps: ApiDeps = {
+      db: vi.fn(),
+      now: () => nowMs,
+      memoryTracker: tracker,
+      nowStore: {
+        getMembers: () => [
+          {
+            agentId: "a_local_codex",
+            sessionId: "s_local_codex",
+            name: "LocalCodex",
+            kind: "agent",
+            agent: "codex",
+            presence: "busy",
+            remote: false,
+          },
+          {
+            agentId: "a_remote_peer",
+            sessionId: "s_remote_peer",
+            name: "RemotePeer",
+            kind: "agent",
+            agent: "codex",
+            presence: "online",
+            remote: true,
+          },
+        ],
+      } as unknown as ApiDeps["nowStore"],
+      fetchAgentMemoryBytes: async () => ({
+        a_local_codex: 1_500_000_000,
+        a_remote_peer: 9_000_000_000,
+      }),
+      daemonQuery: async () => ({
+        defaults: { memoryMax: "3G" },
+        global: { enabled: true, memoryMax: "4G" },
+        harnesses: { codex: { memoryMax: "6G" } },
+        agents: {},
+      }),
+    };
+
+    const res = await handle(
+      {
+        method: "GET",
+        path: "/api/v1/admin/memory",
+        query: {},
+        headers: {},
+        caller: ADMIN_CALLER,
+      },
+      deps,
+    );
+    expect(res.status).toBe(200);
+    const body = res.body as AdminMemoryUsageResponse;
+    expect(body.agents.map((a) => a.agentId)).toEqual(["a_local_codex"]);
+    expect(body.agents[0]!.limitBytes).toBe(6 * 1024 ** 3);
+    expect(body.machine.limitBytes).toBe(6 * 1024 ** 3);
+    expect(body.machine.currentBytes).toBe(1_500_000_000);
+  });
+
+  it("reads Linux cgroup v2 memory.current for ACP and MUX agent scopes", () => {
+    const dir = mkdtempSync(join(tmpdir(), "t1526-cgroup-"));
+    try {
+      const acpScope = join(dir, "nexus-acp-a_s_1111-1234-1.scope");
+      const muxScope = join(dir, "nexus-mux-s_2222-5678-2.scope");
+      const otherSvc = join(dir, "nexus-daemon.service");
+      mkdirSync(acpScope);
+      mkdirSync(muxScope);
+      mkdirSync(otherSvc);
+      writeFileSync(join(acpScope, "memory.current"), "383401984\n");
+      writeFileSync(join(muxScope, "memory.current"), "923398144\n");
+      writeFileSync(join(otherSvc, "memory.current"), "111111111\n");
+
+      const reading = readLiveCgroupAgentMemoryBytes({
+        cgroupDir: dir,
+        sessionToAgentId: new Map([["s_2222", "a_s_2222"]]),
+      });
+      expect(reading).toEqual({
+        a_s_1111: 383401984,
+        a_s_2222: 923398144,
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("requires admin:* at the /api/v1/$ chokepoint (403 for message:read agent token, 200 for admin token)", async () => {
+    const db = createClient({ url: ":memory:" });
+    await initSchema(db);
+    const canonicalDb = createClient({ url: ":memory:" });
+    await migrateGatewayStore(canonicalDb);
+
+    let id = 0;
+    const tokenDeps = {
+      db,
+      now: () => Date.now(),
+      genId: () => `t1526_${++id}`,
+      randomSecret: (prefix: string) => `${prefix}_secret_${++id}`,
+    };
+    const agentToken = await issueBearerToken(
+      {
+        actor: {
+          name: "worker-agent",
+          project: "default",
+          kind: Kind.Agent,
+          locality: Locality.Local,
+          tier: Tier.Default,
+          scopes: ["message:read"],
+        },
+        scopes: ["message:read"],
+      },
+      tokenDeps,
+    );
+    const adminToken = await issueBearerToken(
+      {
+        actor: {
+          name: "operator-admin",
+          project: "default",
+          kind: Kind.Human,
+          locality: Locality.Local,
+          tier: Tier.Admin,
+          scopes: ["admin:*"],
+        },
+        scopes: ["admin:*"],
+      },
+      tokenDeps,
+    );
+
+    const dispatch = makeDispatch({
+      db: async () => db,
+      canonicalDb: () => canonicalDb,
+      authMode: "remote",
+      fetchAgentMemoryBytes: async () => ({}),
+    });
+
+    const denied = await dispatch(
+      new Request("http://localhost/api/v1/admin/memory", {
+        method: "GET",
+        headers: { authorization: `Bearer ${agentToken.accessToken}` },
+      }),
+    );
+    expect(denied.status).toBe(403);
+
+    const allowed = await dispatch(
+      new Request("http://localhost/api/v1/admin/memory", {
+        method: "GET",
+        headers: { authorization: `Bearer ${adminToken.accessToken}` },
+      }),
+    );
+    expect(allowed.status).toBe(200);
   });
 });

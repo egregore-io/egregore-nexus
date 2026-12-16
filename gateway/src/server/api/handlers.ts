@@ -2854,7 +2854,7 @@ export const getAdminMemoryUsage: Handler = async ({ deps, req }) => {
   const seen = new Set<string>();
   if (deps.nowStore) {
     for (const m of deps.nowStore.getMembers({ includeOffline: true })) {
-      if (!m.agentId || m.kind !== "agent") continue;
+      if (m.remote || !m.agentId || m.kind !== "agent") continue;
       seen.add(m.agentId);
       const presence = (m.presence ?? "").toLowerCase();
       const state: MemoryAgentState =
@@ -2863,7 +2863,7 @@ export const getAdminMemoryUsage: Handler = async ({ deps, req }) => {
       roster.push({
         agentId: m.agentId,
         name: m.name || m.agentId,
-        harness: m.harness ?? null,
+        harness: m.agent ?? null,
         state,
         currentBytes: typeof bytes === "number" ? bytes : null,
       });
