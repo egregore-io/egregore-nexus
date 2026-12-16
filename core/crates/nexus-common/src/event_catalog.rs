@@ -599,6 +599,8 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
     EventCatalogEntry { event: "delivery.submit_pressed", component: "daemon", default_level: "info", description: "Headed terminal submit key sent" },
     EventCatalogEntry { event: "delivery.proxy.input_seen", component: "proxy", default_level: "info", description: "Proxy confirmed upstream model request received input (T-1422)" },
     EventCatalogEntry { event: "delivery.proxy.error", component: "proxy", default_level: "warn", description: "Proxy reported upstream error or rate limit (T-1422)" },
+    EventCatalogEntry { event: "proxy.usage.observed", component: "proxy", default_level: "info", description: "Proxy passively observed model token usage and latency" },
+    EventCatalogEntry { event: "proxy.quota.observed", component: "proxy", default_level: "info", description: "Proxy passively observed provider quota window status" },
     EventCatalogEntry { event: "delivery.pact.recorded", component: "recorder", default_level: "info", description: "PACT recorder committed user input to transcript" },
     EventCatalogEntry { event: "delivery.retry", component: "daemon", default_level: "warn", description: "Delivery scheduled for retry" },
     EventCatalogEntry { event: "delivery.dead_letter", component: "daemon", default_level: "error", description: "Message moved to dead-letter queue" },
