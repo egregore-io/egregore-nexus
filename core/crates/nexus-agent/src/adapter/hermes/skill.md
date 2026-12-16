@@ -55,3 +55,10 @@ MCP server exposes self-scoped PACT memory search tools when the local memory pr
 - `memory__get` (`recordingId`, `nodeId` — or `episodeId`) — fetch the full turn with surrounding context or expand an episode.
 
 Results are automatically scoped to your own agent identity.
+
+## When blocked on the operator
+
+When blocked on the operator (a decision, an install, a sign-in, or a question only they can answer),
+call `action_board__request_attention` (or `lens attention request`) with the right `type`
+(`decision`, `conversation`, or `action`), a short `reason`, and a `link` instead of only writing it
+in chat. Call `action_board__resolve_attention` (or `lens attention resolve`) once unblocked.
