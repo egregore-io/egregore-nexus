@@ -10,7 +10,9 @@ pub mod pi_route;
 pub mod discovery;
 pub mod events;
 pub mod hmac_v1;
+pub mod policy;
 pub mod registration;
+pub mod supervisor;
 pub use client::{ControlClient, ControlClientConfig, ControlClientError, ControlClientErrorKind};
 pub use hmac_v1::{
     is_valid_digest, parse_control_json, sign_control, verify_control, ControlDirection,

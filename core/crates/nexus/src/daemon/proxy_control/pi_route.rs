@@ -248,6 +248,8 @@ struct PersistedPiProxyRoute {
     runtime_id: String,
     incarnation: u64,
     launch_generation: u64,
+    #[serde(default)]
+    account_ref: Option<String>,
     route_token: String,
     native_instance_digest: String,
     core_epoch: u64,
@@ -551,6 +553,8 @@ pub async fn prepare_pi_proxy_route(
     );
     let source_dir = resolve_source_pi_agent_dir();
     write_pi_proxy_agent_dir(source_dir.as_deref(), &agent_dir, &base_url)?;
+    let account_ref =
+        crate::daemon::account_launch::lookup_account_ref(&state.store, agent_id, "pi").await;
 
     let mut launch_payload = json!({
         "binding": {
@@ -561,6 +565,7 @@ pub async fn prepare_pi_proxy_route(
             "incarnation": 1,
             "launchGeneration": 1,
             "harness": "pi",
+            "accountRef": account_ref,
         },
         "routeToken": route_token,
         "protocol": "openai.chat",
@@ -606,6 +611,7 @@ pub async fn prepare_pi_proxy_route(
         runtime_id: runtime_id.to_owned(),
         incarnation: 1,
         launch_generation: 1,
+        account_ref,
         route_token,
         native_instance_digest: native_digest,
         core_epoch: client.core_epoch(),
@@ -638,12 +644,28 @@ pub async fn restore_pi_proxy_route(
     session_id: &str,
     runtime_id: &str,
 ) -> Result<PiProxyRoute, ContractError> {
+    rebind_pi_route_inner(state, Some((agent_id, runtime_id)), session_id).await
+}
+
+/// Rebind an active Pi proxy route after a supervised `nexus-proxy` child restart.
+pub async fn rebind_pi_proxy_route_on_restart(
+    state: &AppState,
+    session_id: &str,
+) -> Result<PiProxyRoute, ContractError> {
+    rebind_pi_route_inner(state, None, session_id).await
+}
+
+async fn rebind_pi_route_inner(
+    state: &AppState,
+    expected_owner: Option<(&str, &str)>,
+    session_id: &str,
+) -> Result<PiProxyRoute, ContractError> {
     let record_path = route_record_path(state.nexus_home(), session_id)?;
     let mut record = load_route_record(&record_path)?;
-    if record.agent_id != agent_id
-        || record.session_id != session_id
-        || record.runtime_id != runtime_id
-    {
+    let owner_mismatch = expected_owner.is_some_and(|(agent_id, runtime_id)| {
+        record.agent_id != agent_id || record.runtime_id != runtime_id
+    });
+    if record.session_id != session_id || owner_mismatch {
         return Err(refusal(
             "proxy_binding_conflict",
             "persisted Pi proxy route ownership does not match the adopted session.",
@@ -673,14 +695,14 @@ pub async fn restore_pi_proxy_route(
             "incarnation": record.incarnation,
             "launchGeneration": record.launch_generation,
             "harness": "pi",
+            "accountRef": record.account_ref,
         },
         "routeToken": record.route_token,
-        "protocol": "openai.chat",
-        "routeSuffix": "pi",
-        "ownershipRevision": next_revision,
-        "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
         "nativeInstanceDigest": record.native_instance_digest,
+        "priorCoreEpoch": record.core_epoch,
+        "ownershipRevision": next_revision,
         "firstRequestWitnessId": record.first_request_witness_id,
+        "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
     });
     super::insert_standing_instructions(
         &mut rebind_payload,
@@ -688,7 +710,7 @@ pub async fn restore_pi_proxy_route(
         session_id,
     );
 
-    client
+    let reply = client
         .rebind(&ready.instance_id, &rebind_payload)
         .await
         .map_err(|err| refusal("proxy_unavailable", &format!("proxy rebind failed: {err}")))?;
@@ -696,6 +718,12 @@ pub async fn restore_pi_proxy_route(
     record.instance_id = ready.instance_id.clone();
     record.core_epoch = client.core_epoch();
     record.ownership_revision = next_revision;
+    if let Some(witness_id) = reply
+        .get("firstRequestWitnessId")
+        .and_then(|v| v.as_str())
+    {
+        record.first_request_witness_id = Some(witness_id.to_owned());
+    }
     save_route_record(&record_path, &record)?;
 
     let base_url = record.base_url.clone();

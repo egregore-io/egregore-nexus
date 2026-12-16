@@ -381,6 +381,31 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         endpoint = %daemon_ipc.endpoint().path.display(),
         "nexus daemon local IPC running"
     );
+    let proxy_supervisor =
+        match nexus::daemon::proxy_control::supervisor::spawn_proxy_supervisor(state.clone()).await
+        {
+            Ok(Some(mut handle)) => {
+                let ready = handle.wait_initial_ready(Duration::from_secs(5)).await;
+                tracing::info!(
+                    target: "nexus::proxy",
+                    ready = ready.is_ok(),
+                    error = ready.as_ref().err().map(String::as_str).unwrap_or(""),
+                    control_port = handle.provisioned().control_port,
+                    model_port = handle.provisioned().model_port,
+                    "nexus daemon proxy supervisor started"
+                );
+                Some(handle)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(
+                    target: "nexus::proxy",
+                    %error,
+                    "nexus daemon proxy supervisor unavailable; agents will launch directly"
+                );
+                None
+            }
+        };
 
     // A daemon restart must preserve headed harness terminals. Existing tmux/app-server processes
     // are durable runtime attachments; boot revive/rebind reconciles liveness instead of treating
@@ -467,6 +492,12 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         transports,
         "nexus daemon transport teardown attempts complete"
     );
+    if let Some(proxy_supervisor) = proxy_supervisor {
+        let proxy_budget = remaining_until(shutdown_deadline)
+            .saturating_sub(Duration::from_millis(450))
+            .min(Duration::from_millis(500));
+        proxy_supervisor.shutdown_with_budget(proxy_budget).await;
+    }
     // Managed offline still needs model admission during transport teardown; stay strictly within
     // the shared 5s deadline while reserving 400ms for `finalize_shutdown`.
     let model_budget = remaining_until(shutdown_deadline)

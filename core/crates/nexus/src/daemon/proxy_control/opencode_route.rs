@@ -45,6 +45,8 @@ struct PersistedOpenCodeProxyRoute {
     runtime_id: String,
     incarnation: u64,
     launch_generation: u64,
+    #[serde(default)]
+    account_ref: Option<String>,
     route_token: String,
     native_instance_digest: String,
     core_epoch: u64,
@@ -149,6 +151,33 @@ fn save_route_record(
         )
     })?;
     Ok(())
+}
+
+fn load_route_record(path: &Path) -> Result<PersistedOpenCodeProxyRoute, ContractError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| {
+        refusal(
+            "proxy_unavailable",
+            "No persisted OpenCode proxy route record exists for this session; cannot restore its lease.",
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(refusal(
+            "proxy_unavailable",
+            "Persisted OpenCode proxy route record is not a regular file.",
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|err| {
+        refusal(
+            "proxy_unavailable",
+            &format!("could not read persisted OpenCode proxy route record: {err}"),
+        )
+    })?;
+    serde_json::from_slice(&bytes).map_err(|err| {
+        refusal(
+            "proxy_unavailable",
+            &format!("persisted OpenCode proxy route record is corrupt: {err}"),
+        )
+    })
 }
 
 fn remove_route_record(path: &Path) {
@@ -360,6 +389,7 @@ pub async fn prepare_opencode_proxy_route(
         runtime_id: runtime_id.to_owned(),
         incarnation: 1,
         launch_generation: 1,
+        account_ref,
         route_token,
         native_instance_digest: native_digest,
         core_epoch: client.core_epoch(),
@@ -377,6 +407,83 @@ pub async fn prepare_opencode_proxy_route(
         instance_id,
         binding_id,
         ownership_revision: 1,
+        record_path,
+        bg_task,
+    })
+}
+
+/// Rebind an active OpenCode proxy route after a supervised `nexus-proxy` child restart.
+pub async fn rebind_opencode_proxy_route_on_restart(
+    state: &AppState,
+    session_id: &str,
+) -> Result<OpenCodeProxyRoute, ContractError> {
+    let record_path = route_record_path(state.nexus_home(), session_id)?;
+    let ready = resolve_ready_control(state)
+        .await
+        .map_err(|err| refusal(err.code.as_str(), &err.message))?;
+    if !ready.protocols.contains(&ProxyProtocol::OpenaiChat) {
+        return Err(refusal(
+            "proxy_unavailable",
+            "Nexus Proxy grant does not authorize openai.chat for OpenCode.",
+        ));
+    }
+    let mut record = load_route_record(&record_path)?;
+    if record.session_id != session_id {
+        return Err(refusal(
+            "proxy_unavailable",
+            "Persisted OpenCode proxy route ownership does not match session.",
+        ));
+    }
+    let client = Arc::new(ready.client);
+    let next_revision = record.ownership_revision.saturating_add(1);
+    let now_ms = system_clock_ms();
+    let mut rebind_payload = json!({
+        "binding": {
+            "bindingId": record.binding_id,
+            "agentId": record.agent_id,
+            "sessionId": record.session_id,
+            "runtimeId": record.runtime_id,
+            "incarnation": record.incarnation,
+            "launchGeneration": record.launch_generation,
+            "harness": "opencode",
+            "accountRef": record.account_ref,
+        },
+        "routeToken": record.route_token,
+        "nativeInstanceDigest": record.native_instance_digest,
+        "priorCoreEpoch": record.core_epoch,
+        "ownershipRevision": next_revision,
+        "firstRequestWitnessId": record.first_request_witness_id,
+        "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
+    });
+    super::insert_standing_instructions(
+        &mut rebind_payload,
+        Path::new(state.nexus_home()),
+        session_id,
+    );
+    let reply = client
+        .rebind(&ready.instance_id, &rebind_payload)
+        .await
+        .map_err(|err| refusal("proxy_unavailable", &format!("proxy rebind failed: {err}")))?;
+    record.instance_id = ready.instance_id.clone();
+    record.core_epoch = client.core_epoch();
+    record.ownership_revision = next_revision;
+    if let Some(witness_id) = reply
+        .get("firstRequestWitnessId")
+        .and_then(|v| v.as_str())
+    {
+        record.first_request_witness_id = Some(witness_id.to_owned());
+    }
+    save_route_record(&record_path, &record)?;
+    let base_url = record.base_url.clone();
+    let instance_id = record.instance_id.clone();
+    let binding_id = record.binding_id.clone();
+    let bg_task = spawn_route_background_task(Arc::clone(&client), record_path.clone(), record);
+    Ok(OpenCodeProxyRoute {
+        base_url,
+        client,
+        instance_id,
+        binding_id,
+        ownership_revision: next_revision,
         record_path,
         bg_task,
     })

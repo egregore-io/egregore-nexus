@@ -34,7 +34,7 @@ impl AppState {
     }
 
     /// Prepare a `nexus-proxy` route and append the harness-specific proxy env overrides for a
-    /// headless ACP session when proxy routing is enabled for `kind` (`D-114a`).
+    /// headless ACP session according to the unified routing policy (`D-114a` / `T-1602`).
     pub(super) async fn prepare_headless_proxy_env(
         &self,
         kind: &HarnessId,
@@ -46,60 +46,120 @@ impl AppState {
             return Ok(false);
         };
         match kind.as_str() {
-            "agy" if crate::daemon::proxy_control::agy_route::proxy_agy_enabled() => {
-                let route = crate::daemon::proxy_control::agy_route::prepare_agy_proxy_route(
-                    self, agent_id, &session.0, &session.0,
+            "agy" => {
+                let Some(route) = crate::daemon::proxy_control::policy::try_prepare_route(
+                    "agy",
+                    agent_id,
+                    &session.0,
+                    || {
+                        crate::daemon::proxy_control::agy_route::prepare_agy_proxy_route(
+                            self, agent_id, &session.0, &session.0,
+                        )
+                    },
                 )
-                .await?;
+                .await?
+                else {
+                    return Ok(false);
+                };
                 let base_url = route.base_url.clone();
                 supervisor.attach_agy_proxy_route(session.clone(), route);
                 env.retain(|(k, _)| k != "CLOUD_CODE_URL");
                 env.push(("CLOUD_CODE_URL".into(), base_url));
                 Ok(true)
             }
-            "claude" if crate::daemon::proxy_control::claude_route::proxy_claude_enabled() => {
-                let route =
-                    crate::daemon::proxy_control::claude_route::prepare_claude_proxy_route(
-                        self, agent_id, &session.0, &session.0,
-                    )
-                    .await?;
+            "claude" => {
+                let Some(route) = crate::daemon::proxy_control::policy::try_prepare_route(
+                    "claude",
+                    agent_id,
+                    &session.0,
+                    || {
+                        crate::daemon::proxy_control::claude_route::prepare_claude_proxy_route(
+                            self, agent_id, &session.0, &session.0,
+                        )
+                    },
+                )
+                .await?
+                else {
+                    return Ok(false);
+                };
                 let base_url = route.base_url.clone();
                 supervisor.attach_claude_proxy_route(session.clone(), route);
                 env.retain(|(k, _)| k != "ANTHROPIC_BASE_URL");
                 env.push(("ANTHROPIC_BASE_URL".into(), base_url));
                 Ok(true)
             }
-            "codex" if crate::daemon::proxy_control::codex_route::proxy_codex_enabled() => {
-                let route = crate::daemon::proxy_control::codex_route::prepare_codex_proxy_route(
-                    self, agent_id, &session.0, &session.0,
+            "codex" => {
+                let Some(route) = crate::daemon::proxy_control::policy::try_prepare_route(
+                    "codex",
+                    agent_id,
+                    &session.0,
+                    || {
+                        crate::daemon::proxy_control::codex_route::prepare_codex_proxy_route(
+                            self, agent_id, &session.0, &session.0,
+                        )
+                    },
                 )
-                .await?;
+                .await?
+                else {
+                    return Ok(false);
+                };
                 let base_url = route.base_url.clone();
+                if let Err(err) =
+                    crate::daemon::proxy_control::codex_route::merge_codex_proxy_config_env(
+                        env, &base_url,
+                    )
+                {
+                    let _ = route.retire().await;
+                    if crate::daemon::proxy_control::policy::is_strict_proxy_route("codex") {
+                        return Err(nexus_contracts::ContractError {
+                            code: -32004,
+                            message: format!("proxy_unavailable: {err}"),
+                        });
+                    }
+                    crate::daemon::proxy_control::policy::emit_fallback_direct_warning(
+                        "codex", agent_id, &session.0, &err,
+                    );
+                    return Ok(false);
+                }
                 supervisor.attach_codex_proxy_route(session.clone(), route);
-                env.retain(|(k, _)| k != "OPENAI_BASE_URL");
-                env.push(("OPENAI_BASE_URL".into(), base_url));
                 Ok(true)
             }
-            "opencode"
-                if crate::daemon::proxy_control::opencode_route::proxy_opencode_enabled() =>
-            {
-                let route =
-                    crate::daemon::proxy_control::opencode_route::prepare_opencode_proxy_route(
-                        self, agent_id, &session.0, &session.0,
-                    )
-                    .await?;
+            "opencode" => {
+                let Some(route) = crate::daemon::proxy_control::policy::try_prepare_route(
+                    "opencode",
+                    agent_id,
+                    &session.0,
+                    || {
+                        crate::daemon::proxy_control::opencode_route::prepare_opencode_proxy_route(
+                            self, agent_id, &session.0, &session.0,
+                        )
+                    },
+                )
+                .await?
+                else {
+                    return Ok(false);
+                };
                 let base_url = route.base_url.clone();
                 supervisor.attach_opencode_proxy_route(session.clone(), route);
                 env.retain(|(k, _)| k != "NEXUS_PROXY_OPENCODE_BASE_URL");
                 env.push(("NEXUS_PROXY_OPENCODE_BASE_URL".into(), base_url));
                 Ok(true)
             }
-            "hermes" if crate::daemon::proxy_control::hermes_route::proxy_hermes_enabled() => {
-                let route =
-                    crate::daemon::proxy_control::hermes_route::prepare_hermes_proxy_route(
-                        self, agent_id, &session.0, &session.0,
-                    )
-                    .await?;
+            "hermes" => {
+                let Some(route) = crate::daemon::proxy_control::policy::try_prepare_route(
+                    "hermes",
+                    agent_id,
+                    &session.0,
+                    || {
+                        crate::daemon::proxy_control::hermes_route::prepare_hermes_proxy_route(
+                            self, agent_id, &session.0, &session.0,
+                        )
+                    },
+                )
+                .await?
+                else {
+                    return Ok(false);
+                };
                 let overrides =
                     crate::daemon::proxy_control::hermes_route::build_hermes_proxy_env_overrides(
                         &route.base_url,
@@ -944,28 +1004,34 @@ impl AppState {
                 .await?;
             let mut hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
             let mut codex_proxy_attached = false;
-            if crate::daemon::proxy_control::codex_route::proxy_codex_enabled() {
-                match crate::daemon::proxy_control::codex_route::prepare_codex_proxy_route(
-                    self,
-                    &identity.agent_id,
-                    &session.0,
-                    &session.0,
-                )
-                .await
-                {
-                    Ok(route) => {
-                        supervisor.attach_codex_proxy_route(session.clone(), route);
-                        codex_proxy_attached = true;
+            match crate::daemon::proxy_control::policy::try_prepare_route(
+                "codex",
+                &identity.agent_id,
+                &session.0,
+                || {
+                    crate::daemon::proxy_control::codex_route::prepare_codex_proxy_route(
+                        self,
+                        &identity.agent_id,
+                        &session.0,
+                        &session.0,
+                    )
+                },
+            )
+            .await
+            {
+                Ok(Some(route)) => {
+                    supervisor.attach_codex_proxy_route(session.clone(), route);
+                    codex_proxy_attached = true;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    hub_guard.revoke_now().await;
+                    if initial_prompt.is_some() {
+                        self.mark_initial_prompt_failed(&registered, &error.message)
+                            .await;
                     }
-                    Err(error) => {
-                        hub_guard.revoke_now().await;
-                        if initial_prompt.is_some() {
-                            self.mark_initial_prompt_failed(&registered, &error.message)
-                                .await;
-                        }
-                        self.fail_initial_prompt_runtime(&registered).await;
-                        return Err(error);
-                    }
+                    self.fail_initial_prompt_runtime(&registered).await;
+                    return Err(error);
                 }
             }
             let launch_result = supervisor
@@ -1133,28 +1199,34 @@ impl AppState {
                 .await?;
             let mut hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
             let mut opencode_proxy_attached = false;
-            if crate::daemon::proxy_control::opencode_route::proxy_opencode_enabled() {
-                match crate::daemon::proxy_control::opencode_route::prepare_opencode_proxy_route(
-                    self,
-                    &identity.agent_id,
-                    &session.0,
-                    &session.0,
-                )
-                .await
-                {
-                    Ok(route) => {
-                        supervisor.attach_opencode_proxy_route(session.clone(), route);
-                        opencode_proxy_attached = true;
+            match crate::daemon::proxy_control::policy::try_prepare_route(
+                "opencode",
+                &identity.agent_id,
+                &session.0,
+                || {
+                    crate::daemon::proxy_control::opencode_route::prepare_opencode_proxy_route(
+                        self,
+                        &identity.agent_id,
+                        &session.0,
+                        &session.0,
+                    )
+                },
+            )
+            .await
+            {
+                Ok(Some(route)) => {
+                    supervisor.attach_opencode_proxy_route(session.clone(), route);
+                    opencode_proxy_attached = true;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    hub_guard.revoke_now().await;
+                    if req.initial_prompt.is_some() {
+                        self.mark_initial_prompt_failed(&registered, &error.message)
+                            .await;
                     }
-                    Err(error) => {
-                        hub_guard.revoke_now().await;
-                        if req.initial_prompt.is_some() {
-                            self.mark_initial_prompt_failed(&registered, &error.message)
-                                .await;
-                        }
-                        self.fail_initial_prompt_runtime(&registered).await;
-                        return Err(error);
-                    }
+                    self.fail_initial_prompt_runtime(&registered).await;
+                    return Err(error);
                 }
             }
             let launch_result = supervisor
@@ -1357,21 +1429,27 @@ impl AppState {
             let mut agy_proxy_attached = false;
             let mut hermes_proxy_attached = false;
             let mut pi_proxy_attached = false;
-            if req.kind.as_str() == "claude"
-                && crate::daemon::proxy_control::claude_route::proxy_claude_enabled()
-            {
-                match crate::daemon::proxy_control::claude_route::prepare_claude_proxy_route(
-                    self,
+            if req.kind.as_str() == "claude" {
+                match crate::daemon::proxy_control::policy::try_prepare_route(
+                    "claude",
                     &identity.agent_id,
                     &session.0,
-                    &session.0,
+                    || {
+                        crate::daemon::proxy_control::claude_route::prepare_claude_proxy_route(
+                            self,
+                            &identity.agent_id,
+                            &session.0,
+                            &session.0,
+                        )
+                    },
                 )
                 .await
                 {
-                    Ok(route) => {
+                    Ok(Some(route)) => {
                         supervisor.attach_claude_proxy_route(session.clone(), route);
                         claude_proxy_attached = true;
                     }
+                    Ok(None) => {}
                     Err(error) => {
                         hub_guard.revoke_now().await;
                         if let Some((registered, _)) = &registered {
@@ -1383,21 +1461,27 @@ impl AppState {
                     }
                 }
             }
-            if req.kind.as_str() == "agy"
-                && crate::daemon::proxy_control::agy_route::proxy_agy_enabled()
-            {
-                match crate::daemon::proxy_control::agy_route::prepare_agy_proxy_route(
-                    self,
+            if req.kind.as_str() == "agy" {
+                match crate::daemon::proxy_control::policy::try_prepare_route(
+                    "agy",
                     &identity.agent_id,
                     &session.0,
-                    &session.0,
+                    || {
+                        crate::daemon::proxy_control::agy_route::prepare_agy_proxy_route(
+                            self,
+                            &identity.agent_id,
+                            &session.0,
+                            &session.0,
+                        )
+                    },
                 )
                 .await
                 {
-                    Ok(route) => {
+                    Ok(Some(route)) => {
                         supervisor.attach_agy_proxy_route(session.clone(), route);
                         agy_proxy_attached = true;
                     }
+                    Ok(None) => {}
                     Err(error) => {
                         hub_guard.revoke_now().await;
                         if let Some((registered, _)) = &registered {
@@ -1409,21 +1493,27 @@ impl AppState {
                     }
                 }
             }
-            if req.kind.as_str() == "hermes"
-                && crate::daemon::proxy_control::hermes_route::proxy_hermes_enabled()
-            {
-                match crate::daemon::proxy_control::hermes_route::prepare_hermes_proxy_route(
-                    self,
+            if req.kind.as_str() == "hermes" {
+                match crate::daemon::proxy_control::policy::try_prepare_route(
+                    "hermes",
                     &identity.agent_id,
                     &session.0,
-                    &session.0,
+                    || {
+                        crate::daemon::proxy_control::hermes_route::prepare_hermes_proxy_route(
+                            self,
+                            &identity.agent_id,
+                            &session.0,
+                            &session.0,
+                        )
+                    },
                 )
                 .await
                 {
-                    Ok(route) => {
+                    Ok(Some(route)) => {
                         supervisor.attach_hermes_proxy_route(session.clone(), route);
                         hermes_proxy_attached = true;
                     }
+                    Ok(None) => {}
                     Err(error) => {
                         hub_guard.revoke_now().await;
                         if let Some((registered, _)) = &registered {
@@ -1435,21 +1525,27 @@ impl AppState {
                     }
                 }
             }
-            if req.kind.as_str() == "pi"
-                && crate::daemon::proxy_control::pi_route::proxy_pi_enabled()
-            {
-                match crate::daemon::proxy_control::pi_route::prepare_pi_proxy_route(
-                    self,
+            if req.kind.as_str() == "pi" {
+                match crate::daemon::proxy_control::policy::try_prepare_route(
+                    "pi",
                     &identity.agent_id,
                     &session.0,
-                    &session.0,
+                    || {
+                        crate::daemon::proxy_control::pi_route::prepare_pi_proxy_route(
+                            self,
+                            &identity.agent_id,
+                            &session.0,
+                            &session.0,
+                        )
+                    },
                 )
                 .await
                 {
-                    Ok(route) => {
+                    Ok(Some(route)) => {
                         supervisor.attach_pi_proxy_route(session.clone(), route);
                         pi_proxy_attached = true;
                     }
+                    Ok(None) => {}
                     Err(error) => {
                         hub_guard.revoke_now().await;
                         if let Some((registered, _)) = &registered {

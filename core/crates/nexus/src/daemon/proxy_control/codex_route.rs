@@ -35,6 +35,63 @@ pub fn proxy_codex_enabled() -> bool {
         == Some("1")
 }
 
+/// Merge `model_provider = "nexus_proxy"` and `model_providers.nexus_proxy` into `CODEX_CONFIG`
+/// JSON (and set `OPENAI_BASE_URL`) for headless Codex (`codex-acp`) launches (`T-1602`).
+///
+/// Under ChatGPT OAuth login, Codex ignores `OPENAI_BASE_URL` alone unless `model_provider` points
+/// to a custom provider with `wire_api = "responses"`, `requires_openai_auth = true`, and
+/// `supports_websockets = false`. Preserves all existing `CODEX_CONFIG` keys (such as
+/// `developer_instructions`, `mcp_servers`, `hooks`, and `model`).
+pub fn merge_codex_proxy_config_env(
+    env: &mut Vec<(String, String)>,
+    base_url: &str,
+) -> Result<(), String> {
+    let trimmed = base_url.trim();
+    if !trimmed.starts_with("http://127.0.0.1:")
+        || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || !trimmed.contains("/codex/v1")
+    {
+        return Err(
+            "invalid Codex proxy base_url: expected loopback http://127.0.0.1:<port>/.../codex/v1"
+                .into(),
+        );
+    }
+    let original = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "CODEX_CONFIG")
+        .map(|(_, v)| v.clone());
+    let mut config = match original {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str::<serde_json::Value>(&raw)
+            .map_err(|_| "invalid CODEX_CONFIG JSON".to_string())?,
+        _ => json!({}),
+    };
+    let obj = config
+        .as_object_mut()
+        .ok_or_else(|| "CODEX_CONFIG must be a JSON object".to_string())?;
+    obj.insert("model_provider".into(), json!("nexus_proxy"));
+    let providers = obj
+        .entry("model_providers".to_string())
+        .or_insert_with(|| json!({}));
+    if !providers.is_object() {
+        *providers = json!({});
+    }
+    providers.as_object_mut().unwrap().insert(
+        "nexus_proxy".into(),
+        json!({
+            "name": "Nexus Proxy",
+            "base_url": trimmed,
+            "wire_api": "responses",
+            "requires_openai_auth": true,
+            "supports_websockets": false,
+        }),
+    );
+    env.retain(|(k, _)| k != "CODEX_CONFIG" && k != "OPENAI_BASE_URL");
+    env.push(("CODEX_CONFIG".into(), config.to_string()));
+    env.push(("OPENAI_BASE_URL".into(), trimmed.to_string()));
+    Ok(())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct PersistedCodexProxyRoute {
@@ -45,6 +102,8 @@ struct PersistedCodexProxyRoute {
     runtime_id: String,
     incarnation: u64,
     launch_generation: u64,
+    #[serde(default)]
+    account_ref: Option<String>,
     route_token: String,
     native_instance_digest: String,
     core_epoch: u64,
@@ -140,6 +199,33 @@ fn save_route_record(path: &Path, record: &PersistedCodexProxyRoute) -> Result<(
         )
     })?;
     Ok(())
+}
+
+fn load_route_record(path: &Path) -> Result<PersistedCodexProxyRoute, ContractError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| {
+        refusal(
+            "proxy_unavailable",
+            "No persisted Codex proxy route record exists for this session; cannot restore its lease.",
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(refusal(
+            "proxy_unavailable",
+            "Persisted Codex proxy route record is not a regular file.",
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|err| {
+        refusal(
+            "proxy_unavailable",
+            &format!("could not read persisted Codex proxy route record: {err}"),
+        )
+    })?;
+    serde_json::from_slice(&bytes).map_err(|err| {
+        refusal(
+            "proxy_unavailable",
+            &format!("persisted Codex proxy route record is corrupt: {err}"),
+        )
+    })
 }
 
 fn remove_route_record(path: &Path) {
@@ -376,6 +462,7 @@ pub async fn prepare_codex_proxy_route(
         runtime_id: runtime_id.to_owned(),
         incarnation: 1,
         launch_generation: 1,
+        account_ref,
         route_token,
         native_instance_digest: native_digest,
         core_epoch: client.core_epoch(),
@@ -392,6 +479,95 @@ pub async fn prepare_codex_proxy_route(
         binding_id,
         instance_id,
         ownership_revision: 1,
+        record_path,
+        client,
+        bg_task,
+    })
+}
+
+/// Rebind an active Codex proxy route after a supervised `nexus-proxy` child restart.
+pub async fn rebind_codex_proxy_route_on_restart(
+    state: &AppState,
+    session_id: &str,
+) -> Result<CodexProxyRoute, ContractError> {
+    let record_path = route_record_path(state.nexus_home(), session_id)?;
+    let ready = resolve_ready_control(state)
+        .await
+        .map_err(|err| refusal(err.code.as_str(), &err.message))?;
+    if !ready.protocols.contains(&ProxyProtocol::OpenaiResponses) {
+        return Err(refusal(
+            "proxy_unavailable",
+            "Nexus Proxy grant does not authorize openai.responses for Codex.",
+        ));
+    }
+
+    let mut record = load_route_record(&record_path)?;
+    if record.session_id != session_id {
+        return Err(refusal(
+            "proxy_unavailable",
+            "Persisted Codex proxy route ownership does not match session.",
+        ));
+    }
+
+    let client = Arc::new(ready.client);
+    let next_revision = record.ownership_revision.saturating_add(1);
+    let now_ms = system_clock_ms();
+
+    let mut rebind_payload = json!({
+        "binding": {
+            "bindingId": record.binding_id,
+            "agentId": record.agent_id,
+            "sessionId": record.session_id,
+            "runtimeId": record.runtime_id,
+            "incarnation": record.incarnation,
+            "launchGeneration": record.launch_generation,
+            "harness": "codex",
+            "accountRef": record.account_ref,
+        },
+        "routeToken": record.route_token,
+        "nativeInstanceDigest": record.native_instance_digest,
+        "priorCoreEpoch": record.core_epoch,
+        "ownershipRevision": next_revision,
+        "firstRequestWitnessId": record.first_request_witness_id,
+        "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
+    });
+    super::insert_standing_instructions(
+        &mut rebind_payload,
+        Path::new(state.nexus_home()),
+        session_id,
+    );
+
+    let reply = client
+        .rebind(&ready.instance_id, &rebind_payload)
+        .await
+        .map_err(|err| {
+            refusal(
+                "proxy_unavailable",
+                &format!("proxy rebind failed for Codex session: {err}"),
+            )
+        })?;
+
+    record.instance_id = ready.instance_id.clone();
+    record.core_epoch = client.core_epoch();
+    record.ownership_revision = next_revision;
+    if let Some(witness_id) = reply
+        .get("firstRequestWitnessId")
+        .and_then(|v| v.as_str())
+    {
+        record.first_request_witness_id = Some(witness_id.to_owned());
+    }
+    save_route_record(&record_path, &record)?;
+
+    let base_url = record.base_url.clone();
+    let binding_id = record.binding_id.clone();
+    let instance_id = record.instance_id.clone();
+    let bg_task = spawn_route_background_task(Arc::clone(&client), record_path.clone(), record);
+
+    Ok(CodexProxyRoute {
+        base_url,
+        binding_id,
+        instance_id,
+        ownership_revision: next_revision,
         record_path,
         client,
         bg_task,
