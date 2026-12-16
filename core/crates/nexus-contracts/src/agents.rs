@@ -302,6 +302,40 @@ pub struct RuntimeSubagentSummary {
     pub live: bool,
 }
 
+/// Terminal disposition of a recently finished delegated task / subagent (T-1523).
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecentSubagentStatus {
+    Completed,
+    Stopped,
+}
+
+/// Recently finished subagent or spawned worker retained in the daemon's bounded ring buffer.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentSubagentSummary {
+    pub id: String,
+    pub who: String,
+    pub kind: RuntimeSubagentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub runtime_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[typeshare(serialized_as = "number")]
+    pub started_at: i64,
+    #[typeshare(serialized_as = "number")]
+    pub finished_at: i64,
+    #[typeshare(serialized_as = "number")]
+    pub duration_ms: i64,
+    pub status: RecentSubagentStatus,
+    pub live: bool,
+}
+
 /// Highest supervision revision that round-trips exactly through JavaScript clients.
 pub const MAX_RUNTIME_SUPERVISION_REVISION: u64 = (1_u64 << 53) - 1;
 

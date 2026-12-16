@@ -192,6 +192,8 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: "/agents/:id/recovery", projection: { read: "recoverySnapshot" }, handler: h.getAgentRecoverySnapshot },
   { method: "GET", pattern: "/agents/:id/runtimes", projection: { read: "agent.runtimes" }, handler: h.getAgentRuntimes },
   { method: "GET", pattern: "/runtimes", projection: { read: "agent.runtimes" }, handler: h.getRuntimes },
+  { method: "GET", pattern: "/subagents/recent", projection: { read: "subagents.recent" }, handler: h.getRecentSubagents },
+  { method: "GET", pattern: "/sessions/:id/subagents", projection: { read: "subagents.recent" }, handler: h.getSessionSubagents },
   { method: "GET", pattern: "/hooks", projection: { read: "hooks.list" }, handler: h.getHooks },
   { method: "GET", pattern: "/hooks/public-key", projection: { read: "hooks.publicKey" }, handler: h.getHookPublicKey },
   { method: "GET", pattern: "/hooks/audit", projection: { read: "hooks.audit" }, handler: h.getHookAudit },

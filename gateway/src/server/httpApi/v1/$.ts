@@ -298,6 +298,12 @@ export interface DispatchDeps {
   sendNowAvailable?: () => Promise<boolean>;
   /** Best-effort daemon query returning live subagents keyed by runtimeId. */
   fetchRuntimeSubagents?: () => Promise<Record<string, RuntimeSubagentSummary[]>>;
+  /** Best-effort daemon query returning recently finished subagents (T-1523). */
+  fetchRecentSubagents?: (opts?: {
+    agentId?: string;
+    runtimeId?: string;
+    limit?: number;
+  }) => Promise<import("../api/http").RecentSubagentSummary[]>;
   /** Typed daemon query seam for settings and authenticated canonical metadata backfill. */
   daemonQuery?: <T = unknown>(
     method: string,
@@ -433,6 +439,24 @@ const realDispatchDeps: DispatchDeps = {
         : {};
     } catch {
       return {};
+    }
+  },
+  fetchRecentSubagents: async (opts) => {
+    try {
+      const result = await callDaemonQuery<{
+        subagents?: import("../api/http").RecentSubagentSummary[];
+      }>(
+        "local.runtime.subagentsRecent",
+        {
+          ...(opts?.agentId ? { agentId: opts.agentId } : {}),
+          ...(opts?.runtimeId ? { runtimeId: opts.runtimeId } : {}),
+          ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
+        },
+        { timeoutMs: 250, caller: GATEWAY_SERVICE_IPC_CALLER },
+      );
+      return Array.isArray(result?.subagents) ? result.subagents : [];
+    } catch {
+      return [];
     }
   },
   daemonQuery: async <T = unknown>(
@@ -2280,6 +2304,7 @@ export function makeDispatch(deps: DispatchDeps) {
       storageStatus: deps.storageStatus,
       sendNowAvailable: isLocalOperatorWebAuthMode(mode) ? deps.sendNowAvailable : undefined,
       fetchRuntimeSubagents: deps.fetchRuntimeSubagents,
+      fetchRecentSubagents: deps.fetchRecentSubagents,
       transportStates: deps.transportStates,
       peerLinks: deps.peerLinks,
       peerBus: deps.peerBus,
@@ -2524,7 +2549,9 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
     /^\/api\/v1\/agents\/[^/]+\/activity$/.test(path) ||
     /^\/api\/v1\/agents\/[^/]+$/.test(path) ||
     /^\/api\/v1\/agents\/[^/]+\/runtimes$/.test(path) ||
-    path === "/api/v1/runtimes"
+    /^\/api\/v1\/sessions\/[^/]+\/subagents$/.test(path) ||
+    path === "/api/v1/runtimes" ||
+    path === "/api/v1/subagents/recent"
   )) {
     return { action: "agent.read" };
   }
