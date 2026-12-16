@@ -159,7 +159,14 @@ impl WsSink {
             return;
         };
         let session_id = nexus_contracts::SessionId(runtime_id.to_string());
-        let turn_active = self.is_foreground_turn_active(runtime_id).unwrap_or(false);
+        let turn_active = if let Ok(mut active_map) = self.foreground_turn_active.lock() {
+            if active_map.len() >= 1024 {
+                active_map.clear();
+            }
+            *active_map.entry(runtime_id.to_string()).or_insert(false)
+        } else {
+            false
+        };
         let target = crate::daemon::idle::effective_presence_for_activity(turn_active, has_live_bg);
         if let Some(status_event) = self.sync_turn_presence(store, &session_id, target).await {
             let status_effects = self.lifecycle_projection_effects(&status_event).await;
@@ -815,18 +822,38 @@ impl EventSink for WsSink {
         {
             if let Some(turn_target) = turn_presence_for_agent_update(*kind, data) {
                 let turn_active = matches!(turn_target, nexus_contracts::Presence::Busy);
-                if let Ok(mut active_map) = self.foreground_turn_active.lock() {
+                let prev_turn_active = if let Ok(mut active_map) = self.foreground_turn_active.lock()
+                {
                     if active_map.len() >= 1024 {
                         active_map.clear();
                     }
-                    active_map.insert(session_id.0.clone(), turn_active);
-                }
+                    active_map.insert(session_id.0.clone(), turn_active)
+                } else {
+                    None
+                };
+                let turn_active_changed = prev_turn_active != Some(turn_active);
                 let has_bg = self.has_live_background_work(&session_id.0);
                 let effective_target =
                     crate::daemon::idle::effective_presence_for_activity(turn_active, has_bg);
                 derived_status_event = self
                     .sync_turn_presence(store, session_id, effective_target)
                     .await;
+                if derived_status_event.is_none()
+                    && turn_active_changed
+                    && effective_target == nexus_contracts::Presence::Busy
+                {
+                    if let Ok(Some(session)) =
+                        Sessions::new(store).find_by_session_id(session_id).await
+                    {
+                        if session.is_agent() && session.presence.as_deref() == Some("busy") {
+                            derived_status_event = Some(WsEvent::AgentStatus {
+                                session_id: session_id.clone(),
+                                presence: nexus_contracts::Presence::Busy,
+                                paused: session.paused,
+                            });
+                        }
+                    }
+                }
             }
             if let Some(gateway_stream) = &self.gateway_stream {
                 gateway_stream

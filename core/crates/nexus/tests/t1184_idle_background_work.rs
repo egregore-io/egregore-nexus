@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use nexus::daemon::antigravity_native_forwarder::AntigravityTurnCompletion;
 use nexus::daemon::claude_native_forwarder::ClaudeTurnCompletion;
+use nexus::daemon::gateway_stream_socket::{GatewayStreamFrame, GatewayStreamPublisher};
 use nexus::daemon::idle::{
     background_tasks_wire_count, effective_presence_for_activity, has_live_background_work,
     is_fully_idle, split_live_background_work,
@@ -18,7 +19,7 @@ use nexus_contracts::events::WsEvent;
 use nexus_contracts::ids::SessionId;
 use nexus_contracts::ports::EventSink;
 use nexus_contracts::{
-    AgentUpdateKind, Presence, RuntimeSubagentKind, RuntimeSubagentSummary,
+    AgentUpdateKind, GatewayProjectionKind, Presence, RuntimeSubagentKind, RuntimeSubagentSummary,
 };
 use nexus_harness_antigravity::native::forwarder::AntigravityHookObservationSink;
 use nexus_harness_antigravity::native::transcript::parse_hook_record as parse_agy_hook;
@@ -392,15 +393,29 @@ async fn t1184_ws_sink_keeps_busy_after_turn_end_while_background_work_runs_then
         .await
         .expect("create runtime");
 
+    let publisher = GatewayStreamPublisher::new(64);
+    let mut rx = publisher.subscribe();
     let registry = Arc::new(RuntimeSubagentRegistry::new());
-    let ws = WsSink::new(64, Some(store.clone()));
+    let ws = WsSink::new(64, Some(store.clone())).with_gateway_stream(publisher);
     ws.attach_subagents(registry.clone());
     let ws_for_hook = ws.clone();
     registry.set_live_change_hook(move |runtime_id, has_live| {
         ws_for_hook.spawn_sync_background_work_presence(runtime_id, has_live);
     });
 
-    // 1. Foreground turn starts -> Busy, turn_active == Some(true).
+    let next_presence_projection = |rx: &mut tokio::sync::broadcast::Receiver<GatewayStreamFrame>| {
+        let mut collected = Vec::new();
+        while let Ok(frame) = rx.try_recv() {
+            if let GatewayStreamFrame::Projection { event } = frame {
+                if event.kind == GatewayProjectionKind::PresenceChanged {
+                    collected.push(event.payload);
+                }
+            }
+        }
+        collected
+    };
+
+    // 1. Foreground turn starts -> Busy, turn_active == Some(true), projects PresenceChanged(busy, turnActive=true).
     ws.emit(WsEvent::AgentUpdate {
         session_id: sid.clone(),
         kind: AgentUpdateKind::Text,
@@ -418,6 +433,10 @@ async fn t1184_ws_sink_keeps_busy_after_turn_end_while_background_work_runs_then
             .as_deref(),
         Some("busy")
     );
+    let p1 = next_presence_projection(&mut rx);
+    assert_eq!(p1.len(), 1, "turn start must project PresenceChanged");
+    assert_eq!(p1[0]["presence"], "busy");
+    assert_eq!(p1[0]["turnActive"], true);
 
     // 2. Background process starts while foreground turn is active.
     let bg_sink = HarnessSubagentSink::background_process(registry.clone(), "claude_bg");
@@ -434,8 +453,11 @@ async fn t1184_ws_sink_keeps_busy_after_turn_end_while_background_work_runs_then
             live: true,
         },
     );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let _ = next_presence_projection(&mut rx);
 
-    // 3. Foreground turn ends -> turn_active becomes Some(false), BUT presence MUST remain Busy!
+    // 3. Foreground turn ends -> turn_active becomes Some(false), presence stays Busy,
+    //    AND PresenceChanged(busy, turnActive=false) MUST be projected so Gateway/Lens transition live!
     ws.emit(WsEvent::AgentUpdate {
         session_id: sid.clone(),
         kind: AgentUpdateKind::TurnEnd,
@@ -454,6 +476,51 @@ async fn t1184_ws_sink_keeps_busy_after_turn_end_while_background_work_runs_then
         Some("busy"),
         "TurnEnd must keep Presence::Busy while background work is still running (T-1184)"
     );
+    let p2 = next_presence_projection(&mut rx);
+    assert_eq!(
+        p2.len(),
+        1,
+        "TurnEnd while Busy with background work must still project PresenceChanged with turnActive=false"
+    );
+    assert_eq!(p2[0]["presence"], "busy");
+    assert_eq!(p2[0]["turnActive"], false);
+
+    // 3b. Starting a new foreground turn while background work is still Busy must project turnActive=true,
+    //     and ending it again must project turnActive=false without duplicate spam on repeated TurnEnd.
+    ws.emit(WsEvent::AgentUpdate {
+        session_id: sid.clone(),
+        kind: AgentUpdateKind::Text,
+        data: json!({ "text": "checking status while bg runs" }),
+    })
+    .await;
+    let p3 = next_presence_projection(&mut rx);
+    assert_eq!(
+        p3.len(),
+        1,
+        "new foreground turn while Busy must project PresenceChanged with turnActive=true"
+    );
+    assert_eq!(p3[0]["presence"], "busy");
+    assert_eq!(p3[0]["turnActive"], true);
+
+    ws.emit(WsEvent::AgentUpdate {
+        session_id: sid.clone(),
+        kind: AgentUpdateKind::TurnEnd,
+        data: json!({}),
+    })
+    .await;
+    let p4 = next_presence_projection(&mut rx);
+    assert_eq!(p4.len(), 1);
+    assert_eq!(p4[0]["presence"], "busy");
+    assert_eq!(p4[0]["turnActive"], false);
+
+    // Repeated TurnEnd when turnActive is already false must not emit duplicate PresenceChanged frames.
+    ws.emit(WsEvent::AgentUpdate {
+        session_id: sid.clone(),
+        kind: AgentUpdateKind::TurnEnd,
+        data: json!({}),
+    })
+    .await;
+    assert!(next_presence_projection(&mut rx).is_empty());
 
     // 4. Background process finishes -> hook transitions Presence::Busy -> Presence::Online!
     bg_sink.remove_live(&sid.0, "claude-bg-1");
@@ -469,4 +536,8 @@ async fn t1184_ws_sink_keeps_busy_after_turn_end_while_background_work_runs_then
         Some("online"),
         "clearing the last background process with no foreground turn must restore Presence::Online"
     );
+    let p5 = next_presence_projection(&mut rx);
+    assert_eq!(p5.len(), 1, "finishing background work must project PresenceChanged(online)");
+    assert_eq!(p5[0]["presence"], "online");
+    assert_eq!(p5[0]["turnActive"], false);
 }

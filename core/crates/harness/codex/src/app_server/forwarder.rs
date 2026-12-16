@@ -945,7 +945,7 @@ pub fn spawn_codex_forwarder_with_hooks(
         // per native item id; terminal item/completed rows still publish their post phase.
         let mut started_tool_items = BoundedStringSet::new(MAX_TRACKED_CODEX_STREAM_ITEMS);
         // Active main-thread command/tool items tracked for shared background-work idleness (T-1184).
-        let mut live_bg_items = BoundedStringSet::new(MAX_TRACKED_CODEX_STREAM_ITEMS);
+        let mut live_bg_items = TrackedMainBackgroundItems::new(MAX_TRACKED_CODEX_STREAM_ITEMS);
         // Remember sanitized command titles from `item/started` (`commandExecution`) so subsequent
         // `item/commandExecution/outputDelta` updates carry the actual command title while running.
         let mut started_command_titles = BoundedStringMap::new(MAX_TRACKED_CODEX_STREAM_ITEMS);
@@ -1528,16 +1528,128 @@ fn record_started_or_completed_command_title(
     }
 }
 
+struct TrackedMainBackgroundItems {
+    entries: HashMap<String, Option<String>>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl TrackedMainBackgroundItems {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    fn insert(&mut self, item_id: String, turn_id: Option<String>) -> Vec<String> {
+        let mut evicted = Vec::new();
+        if self.entries.insert(item_id.clone(), turn_id).is_none() {
+            self.order.push_back(item_id);
+        }
+        while self.entries.len() > self.cap {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.remove(&oldest).is_some() {
+                evicted.push(oldest);
+            }
+        }
+        evicted
+    }
+
+    fn remove(&mut self, item_id: &str) -> bool {
+        if self.entries.remove(item_id).is_none() {
+            return false;
+        }
+        if self.order.len() > self.cap.saturating_mul(2) {
+            self.order.retain(|item| self.entries.contains_key(item));
+        }
+        true
+    }
+
+    fn drain_for_turn(&mut self, turn_id: Option<&str>) -> Vec<String> {
+        let Some(target) = turn_id else {
+            return self.drain_all();
+        };
+        let mut drained = Vec::new();
+        let mut kept = VecDeque::new();
+        while let Some(id) = self.order.pop_front() {
+            match self.entries.get(&id) {
+                Some(Some(recorded)) if recorded == target => {
+                    self.entries.remove(&id);
+                    drained.push(id);
+                }
+                Some(None) => {
+                    self.entries.remove(&id);
+                    drained.push(id);
+                }
+                Some(Some(_)) => {
+                    kept.push_back(id);
+                }
+                None => {}
+            }
+        }
+        self.order = kept;
+        drained
+    }
+
+    fn drain_all(&mut self) -> Vec<String> {
+        let mut drained = Vec::new();
+        while let Some(id) = self.order.pop_front() {
+            if self.entries.remove(&id).is_some() {
+                drained.push(id);
+            }
+        }
+        for (id, _) in self.entries.drain() {
+            drained.push(id);
+        }
+        drained
+    }
+}
+
 fn observe_main_background_item(
     session: &SessionId,
     observer: Option<&dyn CodexChildObserver>,
-    live_bg_items: &mut BoundedStringSet,
+    live_bg_items: &mut TrackedMainBackgroundItems,
     method_name: &str,
     params: &Value,
 ) {
     let Some(observer) = observer else {
         return;
     };
+    let end_items = |items: Vec<String>| {
+        for id in items {
+            observer.observe_child(session, CodexChildEvent::BackgroundTaskEnded { item_id: id });
+        }
+    };
+    match method_name {
+        method::THREAD_ARCHIVED | method::THREAD_CLOSED | method::LEGACY_TURN_ABORTED => {
+            end_items(live_bg_items.drain_all());
+            return;
+        }
+        method::THREAD_STATUS_CHANGED => {
+            if matches!(
+                params.pointer("/status/type").and_then(Value::as_str),
+                Some("idle" | "systemError" | "notLoaded")
+            ) {
+                end_items(live_bg_items.drain_all());
+            }
+            return;
+        }
+        m if (m == method::TURN_FAILED || m == "turn/failed") => {
+            if !turn_error_will_retry(params) {
+                end_items(live_bg_items.drain_all());
+            }
+            return;
+        }
+        method::TURN_COMPLETED | method::LEGACY_TASK_COMPLETE => {
+            end_items(live_bg_items.drain_for_turn(notification_turn_id(params)));
+            return;
+        }
+        _ => {}
+    }
     let Some(item) = params.get("item") else {
         return;
     };
@@ -1569,7 +1681,9 @@ fn observe_main_background_item(
                 .and_then(Value::as_str)
                 .map(sanitize_tool_str)
                 .and_then(|raw| bound_child_task(&raw));
-            live_bg_items.insert(item_id.to_string());
+            let turn_id = notification_turn_id(params).map(str::to_string);
+            let evicted = live_bg_items.insert(item_id.to_string(), turn_id);
+            end_items(evicted);
             observer.observe_child(
                 session,
                 CodexChildEvent::BackgroundTaskStarted {
