@@ -214,6 +214,14 @@ function isAcpRequestRespondPath(path: string, method: string): boolean {
   );
 }
 
+/** Operator auto-approve toggle; reads bounded body via readBoundedUtf8Body after auth checks. */
+function isAgentAutoApprovePutPath(path: string, method: string): boolean {
+  return (
+    method.toUpperCase() === "PUT" &&
+    /^\/api\/v1\/agents\/[^/]+\/permissions\/auto-approve$/.test(path.replace(/\/+$/, ""))
+  );
+}
+
 /** Adapt the framework `Request` → the router's plain `ApiRequest`. */
 async function toApiRequest(
   request: Request,
@@ -600,7 +608,8 @@ export function makeDispatch(deps: DispatchDeps) {
       if (csrfFailure) return csrfFailure;
     }
     const skipBody = isAcpRequestRespondPath(canonicalPath, request.method)
-      || isAgentLifecyclePath(canonicalPath);
+      || isAgentLifecyclePath(canonicalPath)
+      || isAgentAutoApprovePutPath(canonicalPath, request.method);
     const apiReq = await toApiRequest(request, { skipBody });
     apiReq.path = canonicalPath;
 
