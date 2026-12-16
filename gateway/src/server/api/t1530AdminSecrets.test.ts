@@ -1,5 +1,9 @@
 import { createClient } from "@libsql/client";
 import { describe, expect, it, vi } from "vitest";
+import { Kind, Locality, Tier } from "@shared/types";
+import { initSchema } from "../conversation/store";
+import { issueBearerToken } from "../identity/bearer";
+import { makeDispatch } from "../httpApi/v1/$";
 import { migrateGatewayStore } from "../store/migrations";
 import { setTransportSecret } from "../transport/secrets";
 import type { ApiDeps, ApiRequest } from "./http";
@@ -86,5 +90,73 @@ describe("T-1530 GET /api/v1/admin/secrets", () => {
       deps,
     );
     expect(res.status).toBe(403);
+  });
+
+  it("requires admin:* at the /api/v1/$ chokepoint (403 for message:read agent token, 200 for admin token)", async () => {
+    const db = createClient({ url: ":memory:" });
+    await initSchema(db);
+    const canonicalDb = createClient({ url: ":memory:" });
+    await migrateGatewayStore(canonicalDb);
+    await setTransportSecret(canonicalDb, "workspace-tools", "super-secret-value", 1700000000000);
+
+    let id = 0;
+    const tokenDeps = {
+      db,
+      now: () => Date.now(),
+      genId: () => `t1530_${++id}`,
+      randomSecret: (prefix: string) => `${prefix}_secret_${++id}`,
+    };
+    const agentToken = await issueBearerToken(
+      {
+        actor: {
+          name: "worker-agent",
+          project: "default",
+          kind: Kind.Agent,
+          locality: Locality.Local,
+          tier: Tier.Default,
+          scopes: ["message:read"],
+        },
+        scopes: ["message:read"],
+      },
+      tokenDeps,
+    );
+    const adminToken = await issueBearerToken(
+      {
+        actor: {
+          name: "operator-admin",
+          project: "default",
+          kind: Kind.Human,
+          locality: Locality.Local,
+          tier: Tier.Admin,
+          scopes: ["admin:*"],
+        },
+        scopes: ["admin:*"],
+      },
+      tokenDeps,
+    );
+
+    const dispatch = makeDispatch({
+      db: async () => db,
+      canonicalDb: () => canonicalDb,
+      authMode: "remote",
+    });
+
+    const denied = await dispatch(
+      new Request("http://localhost/api/v1/admin/secrets", {
+        method: "GET",
+        headers: { authorization: `Bearer ${agentToken.accessToken}` },
+      }),
+    );
+    expect(denied.status).toBe(403);
+
+    const allowed = await dispatch(
+      new Request("http://localhost/api/v1/admin/secrets", {
+        method: "GET",
+        headers: { authorization: `Bearer ${adminToken.accessToken}` },
+      }),
+    );
+    expect(allowed.status).toBe(200);
+    const body = (await allowed.json()) as { secrets: Array<{ ref: string }> };
+    expect(body.secrets.map((s) => s.ref)).toEqual(["secret://workspace-tools"]);
   });
 });
