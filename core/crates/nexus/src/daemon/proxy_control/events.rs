@@ -45,6 +45,9 @@ pub struct ProxyDeliveryEvent {
     /// Bound immutable account reference (`acc_<ulid>`) when known at launch time.
     #[serde(default)]
     pub account_ref: Option<String>,
+    /// Bounded model identifier (e.g. `"claude-opus-4-6"`, `"gpt-5.4"`) for `usage_observed`.
+    #[serde(default)]
+    pub model: Option<String>,
     /// Upstream HTTP status code when an HTTP response was received.
     #[serde(default)]
     pub status: Option<u16>,
@@ -94,6 +97,28 @@ pub struct ProxyDeliveryEventAck {
     pub session_id: String,
     pub state: String,
     pub confirmed_by: String,
+}
+
+const MAX_MODEL_ID_LEN: usize = 128;
+
+/// Validate a bounded model identifier (`1..=128` ASCII chars, no whitespace or control bytes)
+/// so prompt/body text can never enter structured usage analytics logs.
+pub fn sanitize_model_id(raw: Option<&str>) -> Option<&str> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_MODEL_ID_LEN {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return None;
+    }
+    if bytes.iter().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'/' | b'+' | b'-')
+    }) {
+        Some(trimmed)
+    } else {
+        None
+    }
 }
 
 fn human_reason(event: &ProxyDeliveryEvent) -> Option<String> {
@@ -201,6 +226,7 @@ pub async fn ingest_proxy_event(
         .to_string();
 
     if kind == "usage_observed" {
+        let model = sanitize_model_id(event.model.as_deref());
         tracing::info!(
             target: "nexus::proxy",
             event = "proxy.usage.observed",
@@ -210,12 +236,14 @@ pub async fn ingest_proxy_event(
             harness = event.harness.as_deref().unwrap_or(""),
             provider = event.provider.as_deref().unwrap_or(""),
             account_ref = event.account_ref.as_deref().unwrap_or(""),
-            status = ?event.status,
-            latency_ms = ?event.latency_ms,
-            input_tokens = ?event.input_tokens,
-            output_tokens = ?event.output_tokens,
-            cache_read_tokens = ?event.cache_read_tokens,
-            cache_creation_tokens = ?event.cache_creation_tokens,
+            model = model,
+            status = event.status,
+            duration_ms = event.latency_ms,
+            latency_ms = event.latency_ms,
+            input_tokens = event.input_tokens,
+            output_tokens = event.output_tokens,
+            cache_read_tokens = event.cache_read_tokens,
+            cache_creation_tokens = event.cache_creation_tokens,
             "proxy passive token usage observed"
         );
         return Ok(ProxyDeliveryEventAck {
