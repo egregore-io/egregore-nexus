@@ -120,6 +120,48 @@ class TestNexusSoakMetrics(unittest.TestCase):
             self.assertFalse(summary["launch_ready"])
             self.assertEqual(len(summary["days"]), 4)
 
+    def test_calendar_gap_resets_consecutive_green_days(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            # Missing 2026-12-14 between green days must break the consecutive streak.
+            for day in ("2026-12-12", "2026-12-13", "2026-12-15", "2026-12-16"):
+                self.mod.append_sample(
+                    out_dir,
+                    {
+                        "ts": f"{day}T12:00:00Z",
+                        "status": "green",
+                        "pact": {"lag_events": 0},
+                        "logs": {"proxy_errors_24h": 0, "poison_quarantined_24h": 0, "usage_latency_p95_ms": 100.0},
+                    },
+                )
+            summary = self.mod.build_daily_summary(out_dir, days=14)
+            self.assertEqual(summary["consecutive_green_days"], 2)
+            self.assertFalse(summary["launch_ready"])
+
+    def test_missing_or_corrupt_core_dbs_fail_closed_to_red(self) -> None:
+        now_ms = 1_797_435_000_000
+        with tempfile.TemporaryDirectory() as td:
+            empty_home = Path(td) / "empty"
+            empty_home.mkdir()
+            sample = self.mod.collect_sample(empty_home, check_services=False, now_ms=now_ms)
+            self.assertEqual(sample["status"], "red")
+            breached = {(b["subsystem"], b["metric"]) for b in sample["breaches"]}
+            self.assertIn(("pact", "db_available"), breached)
+            self.assertIn(("logs", "db_available"), breached)
+            self.assertIn(("bus", "db_available"), breached)
+
+            corrupt_home = Path(td) / "corrupt"
+            _seed_isolated_nexus_home(corrupt_home, now_ms=now_ms)
+            # Drop log_events table to simulate schema drift / corrupt DB.
+            conn = sqlite3.connect(corrupt_home / "logs" / "logs.db")
+            conn.execute("DROP TABLE log_events")
+            conn.commit()
+            conn.close()
+            sample2 = self.mod.collect_sample(corrupt_home, check_services=False, now_ms=now_ms)
+            self.assertEqual(sample2["status"], "red")
+            breached2 = {(b["subsystem"], b["metric"]) for b in sample2["breaches"]}
+            self.assertIn(("logs", "query_error"), breached2)
+
 
 if __name__ == "__main__":
     unittest.main()

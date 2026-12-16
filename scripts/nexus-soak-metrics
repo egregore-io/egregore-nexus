@@ -99,6 +99,7 @@ def _systemd_service_stats(unit: str) -> dict[str, Any]:
 def collect_pact_metrics(nexus_home: Path) -> dict[str, Any]:
     res: dict[str, Any] = {
         "db_available": False,
+        "query_error": None,
         "epoch": None,
         "pact_recorder_seq": None,
         "head_seq": None,
@@ -127,8 +128,8 @@ def collect_pact_metrics(nexus_home: Path) -> dict[str, Any]:
         res["head_seq"] = head_seq
         res["lag_events"] = max(0, head_seq - pact_seq)
         res["updated_ms"] = int(pact_row["updated_ms"])
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as exc:
+        res["query_error"] = str(exc)
     finally:
         conn.close()
     return res
@@ -138,6 +139,7 @@ def collect_logs_metrics(nexus_home: Path, now_ms: int, window_ms: int = 86_400_
     since_ms = now_ms - window_ms
     res: dict[str, Any] = {
         "db_available": False,
+        "query_error": None,
         "window_hours": round(window_ms / 3_600_000.0, 2),
         "input_seen_24h": 0,
         "proxy_errors_24h": 0,
@@ -203,8 +205,8 @@ def collect_logs_metrics(nexus_home: Path, now_ms: int, window_ms: int = 86_400_
         latencies = [float(r[0]) for r in lat_rows]
         res["usage_latency_p50_ms"] = _percentile(latencies, 50)
         res["usage_latency_p95_ms"] = _percentile(latencies, 95)
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as exc:
+        res["query_error"] = str(exc)
     finally:
         conn.close()
     return res
@@ -213,6 +215,7 @@ def collect_logs_metrics(nexus_home: Path, now_ms: int, window_ms: int = 86_400_
 def collect_bus_metrics(nexus_home: Path, now_ms: int) -> dict[str, Any]:
     res: dict[str, Any] = {
         "db_available": False,
+        "query_error": None,
         "dlq_count": 0,
         "pending_intents": 0,
         "stuck_intents_gt_10m": 0,
@@ -244,8 +247,8 @@ def collect_bus_metrics(nexus_home: Path, now_ms: int) -> dict[str, Any]:
             "SELECT COUNT(*) FROM agents WHERE disabled_at IS NULL AND COALESCE(lifecycle_state, 'active') = 'active'"
         ).fetchone()
         res["active_agents"] = int(row[0]) if row else 0
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as exc:
+        res["query_error"] = str(exc)
     finally:
         conn.close()
     return res
@@ -255,6 +258,7 @@ def collect_accounts_metrics(nexus_home: Path) -> dict[str, Any]:
     """Read strictly non-secret account status counts from registry.sqlite3."""
     res: dict[str, Any] = {
         "db_available": False,
+        "query_error": None,
         "total": 0,
         "active": 0,
         "error": 0,
@@ -272,8 +276,8 @@ def collect_accounts_metrics(nexus_home: Path) -> dict[str, Any]:
                 res["active"] += int(cnt)
             elif status in ("error", "invalid", "expired", "revoked"):
                 res["error"] += int(cnt)
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as exc:
+        res["query_error"] = str(exc)
     finally:
         conn.close()
     return res
@@ -282,6 +286,35 @@ def collect_accounts_metrics(nexus_home: Path) -> dict[str, Any]:
 def evaluate_health(sample: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
     """Evaluate T-586 green/amber/red traffic-light status from a collected sample."""
     breaches: list[dict[str, Any]] = []
+
+    # Fail closed if any required core DB is missing, unreadable, or hit a SQL error.
+    for subsystem in ("pact", "logs", "bus"):
+        block = sample.get(subsystem)
+        if not isinstance(block, dict) or not block.get("db_available", False):
+            breaches.append(
+                {"severity": "red", "subsystem": subsystem, "metric": "db_available", "value": False, "threshold": True}
+            )
+        elif block.get("query_error"):
+            breaches.append(
+                {
+                    "severity": "red",
+                    "subsystem": subsystem,
+                    "metric": "query_error",
+                    "value": block["query_error"],
+                    "threshold": None,
+                }
+            )
+    accounts = sample.get("accounts")
+    if isinstance(accounts, dict) and accounts.get("query_error"):
+        breaches.append(
+            {
+                "severity": "red",
+                "subsystem": "accounts",
+                "metric": "query_error",
+                "value": accounts["query_error"],
+                "threshold": None,
+            }
+        )
 
     pact = sample.get("pact", {})
     lag = pact.get("lag_events")
@@ -393,7 +426,8 @@ def append_sample(out_dir: Path, sample: dict[str, Any]) -> Path:
     os.chmod(out_dir, 0o700)
     day = str(sample["ts"])[:10]
     path = out_dir / f"{day}.jsonl"
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
     with os.fdopen(fd, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(sample, separators=(",", ":")) + "\n")
     return path
@@ -433,11 +467,18 @@ def build_daily_summary(out_dir: Path, days: int = LAUNCH_BAR_DAYS) -> dict[str,
         )
 
     consecutive_green = 0
+    prev_date: dt.date | None = None
     for row in reversed(daily):
-        if row["status"] == "green":
-            consecutive_green += 1
-        else:
+        if row["status"] != "green":
             break
+        try:
+            cur_date = dt.date.fromisoformat(row["date"])
+        except ValueError:
+            break
+        if prev_date is not None and (prev_date - cur_date) != dt.timedelta(days=1):
+            break
+        consecutive_green += 1
+        prev_date = cur_date
 
     return {
         "schemaVersion": 1,
