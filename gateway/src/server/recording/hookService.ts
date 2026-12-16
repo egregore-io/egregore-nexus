@@ -50,6 +50,7 @@ export function isPactRecordingLaneKey(key: string): boolean {
 const DEFAULT_OUTAGE_THRESHOLD = 3;
 const DEFAULT_COOLDOWN_MS = 5_000;
 const DEFAULT_MAX_COOLDOWN_MS = 30_000;
+const DEFAULT_MAX_INVALID_EVENT_ATTEMPTS = 5;
 const defaultMonotonicNow = (): number => performance.now();
 
 const ALLOWED_EVENT_KINDS = new Set([
@@ -92,6 +93,8 @@ export interface HookRecordingOptions extends HotCacheDispatcherLimits {
   durableMode?: boolean;
   /** Minimum per-lane retry cooldown in ms after durable write failure. Default: 25. */
   minRetryDelayMs?: number;
+  /** Maximum consecutive deterministic invalid_request rejections before quarantining a poison event. Default: 5. */
+  maxInvalidEventAttempts?: number;
   /** Optional post-commit transcript notification hook. Defaults to gatewayPushEvents.publishTranscriptUpdated. */
   onCommitted?: (event: { agentId: string; sessionId: string; seq: number }) => void;
 }
@@ -273,11 +276,13 @@ export class HookRecordingHealth {
   private readonly outageThreshold: number;
   private readonly cooldownMs: number;
   private readonly maxCooldownMs: number;
+  private readonly maxInvalidEventAttempts: number;
   private readonly rawNow: () => number;
   private lastRawNow: number | undefined;
   private monotonicElapsed = 0;
   private readonly lanes = new Map<string, RecordingLane>();
   private readonly laneBackoff = new Map<string, LaneBackoff>();
+  private readonly invalidEventAttempts = new Map<string, number>();
   private readonly reportedErrors = new WeakSet<object>();
   private readonly recordBatch?: (events: unknown[], checkpoint?: string) => Promise<void>;
   private readonly onCommitted: (event: { agentId: string; sessionId: string; seq: number }) => void;
@@ -291,12 +296,14 @@ export class HookRecordingHealth {
     this.outageThreshold = options.outageThreshold ?? DEFAULT_OUTAGE_THRESHOLD;
     this.cooldownMs = options.cooldownMs ?? DEFAULT_COOLDOWN_MS;
     this.maxCooldownMs = options.maxCooldownMs ?? Math.max(this.cooldownMs, DEFAULT_MAX_COOLDOWN_MS);
+    this.maxInvalidEventAttempts = options.maxInvalidEventAttempts ?? DEFAULT_MAX_INVALID_EVENT_ATTEMPTS;
     this.rawNow = options.now ?? defaultMonotonicNow;
     this.recordBatch = options.recordBatch;
     this.onCommitted = options.onCommitted ?? ((committed) => gatewayPushEvents.publishTranscriptUpdated(committed));
     if (!Number.isSafeInteger(this.outageThreshold) || this.outageThreshold < 1 || this.outageThreshold > 100
       || !Number.isSafeInteger(this.cooldownMs) || this.cooldownMs < 1 || this.cooldownMs > 300_000
-      || !Number.isSafeInteger(this.maxCooldownMs) || this.maxCooldownMs < this.cooldownMs || this.maxCooldownMs > 300_000) {
+      || !Number.isSafeInteger(this.maxCooldownMs) || this.maxCooldownMs < this.cooldownMs || this.maxCooldownMs > 300_000
+      || !Number.isSafeInteger(this.maxInvalidEventAttempts) || this.maxInvalidEventAttempts < 1 || this.maxInvalidEventAttempts > 100) {
       throw new RecordingError("recording_hotcache_configuration_invalid");
     }
     this.cache = new HotCacheLaneDispatcher(
@@ -404,6 +411,7 @@ export class HookRecordingHealth {
     this.fault = undefined;
     this.lanes.clear();
     this.laneBackoff.clear();
+    this.invalidEventAttempts.clear();
   }
 
   report(error: unknown): void {
@@ -564,6 +572,51 @@ export class HookRecordingHealth {
     await this.commit(raw, admission);
   }
 
+  private isInvalidRequestError(error: unknown): boolean {
+    return error instanceof ProcessingAdapterError
+      && (error.code === "invalid_request" || error.reason === "invalid_request");
+  }
+
+  private maybeQuarantinePoisonEvent(admission: RecordingAdmission): boolean {
+    const invKey = `${admission.key}|${admission.meta.invocationId}`;
+    const attempts = (this.invalidEventAttempts.get(invKey) ?? 0) + 1;
+    if (attempts < this.maxInvalidEventAttempts) {
+      if (!this.invalidEventAttempts.has(invKey) && this.invalidEventAttempts.size >= 512) {
+        this.invalidEventAttempts.delete(this.invalidEventAttempts.keys().next().value!);
+      }
+      this.invalidEventAttempts.set(invKey, attempts);
+      return false;
+    }
+    this.invalidEventAttempts.delete(invKey);
+    this.laneBackoff.delete(admission.key);
+    const meta = admission.meta;
+    const invocation = meta.invocationId !== "unknown" ? ` invocation=${meta.invocationId}` : "";
+    process.stderr.write(
+      `[gateway:recording] reason=poison_quarantined disposition=rejected_before_commit kind=${meta.eventKind} session=${meta.sessionId} agent=${meta.agentId}${invocation} attempts=${attempts}\n`,
+    );
+    emitGatewayLog({
+      level: "error",
+      event: "recording.poison.quarantined",
+      summary: `quarantined permanently invalid recording event after ${attempts} rejected_before_commit attempts`,
+      outcome: "fail",
+      agent: meta.agentId !== "unknown" ? meta.agentId : undefined,
+      session_id: meta.sessionId !== "unknown" ? meta.sessionId : undefined,
+      error: {
+        kind: "recording_hook_failure",
+        code: "recording_hook_poison_quarantined",
+        message: `invalid_event quarantined after ${attempts} attempts`,
+      },
+      data: {
+        reason: "invalid_event",
+        disposition: "rejected_before_commit",
+        event_kind: meta.eventKind,
+        invocation_id: meta.invocationId !== "unknown" ? meta.invocationId : undefined,
+        attempts,
+      },
+    });
+    return true;
+  }
+
   private async commitBatch(raws: unknown[], admissions: RecordingAdmission[], checkpoint?: string): Promise<void> {
     const last = admissions[admissions.length - 1]!;
     let batchSeq = last.seq;
@@ -582,11 +635,43 @@ export class HookRecordingHealth {
     }
     const effectiveCheckpoint = checkpoint ?? JSON.stringify({ hotcache_epoch: this.serviceEpoch, seq: batchSeq });
     const committedAdmission = batchSeq === last.seq ? last : { ...last, seq: batchSeq };
-    return this.commitWith(() => this.recordBatch!(raws, effectiveCheckpoint), committedAdmission);
+    try {
+      await this.commitWith(() => this.recordBatch!(raws, effectiveCheckpoint), committedAdmission);
+      for (const admission of admissions) {
+        this.invalidEventAttempts.delete(`${admission.key}|${admission.meta.invocationId}`);
+      }
+    } catch (error) {
+      if (!this.isInvalidRequestError(error)) throw error;
+      if (raws.length > 1) {
+        // Isolate deterministic invalid_request failures in multi-event batches so valid sibling
+        // events commit cleanly instead of being head-of-line blocked by one poison event.
+        let firstFailure: unknown;
+        for (let i = 0; i < raws.length; i++) {
+          try {
+            await this.commit(raws[i]!, admissions[i]!);
+          } catch (itemError) {
+            if (firstFailure === undefined) firstFailure = itemError;
+            if (!this.isInvalidRequestError(itemError)) throw itemError;
+          }
+        }
+        if (firstFailure !== undefined) throw firstFailure;
+        return;
+      }
+      if (this.maybeQuarantinePoisonEvent(admissions[0]!)) return;
+      throw error;
+    }
   }
 
   private async commit(raw: unknown, admission: RecordingAdmission): Promise<void> {
-    return this.commitWith(() => this.record(raw), admission);
+    try {
+      await this.commitWith(() => this.record(raw), admission);
+      this.invalidEventAttempts.delete(`${admission.key}|${admission.meta.invocationId}`);
+    } catch (error) {
+      if (this.isInvalidRequestError(error) && this.maybeQuarantinePoisonEvent(admission)) {
+        return;
+      }
+      throw error;
+    }
   }
 
   private async commitWith(

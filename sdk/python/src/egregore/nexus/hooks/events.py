@@ -99,7 +99,7 @@ def parse_request(request):
                 or type(data.get('phase')) is not str
                 or data['phase'] not in ('started', 'ended', 'cleared')):
             raise ValueError('invalid content')
-    elif kind != 'turn_end':
+    elif kind not in ('turn_end', 'delivery_status'):
         raise ValueError('invalid kind')
     return request
 

@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from .protocol import decode_json, encode_response, fields, identifier, require, validate_receipt
 
 KIND = "nexus.recording.evidence.v1"
-KINDS = {"text", "thinking", "tool_call", "plan", "commands", "user_input", "turn_end", "compaction"}
+KINDS = {"text", "thinking", "tool_call", "plan", "commands", "user_input", "turn_end", "compaction", "delivery_status"}
 
 
 def validate_binding(binding: dict) -> None:
