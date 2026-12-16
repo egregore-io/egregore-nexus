@@ -59,23 +59,34 @@ impl AppState {
             if agent.disabled_at.is_some() {
                 continue;
             }
-            let transport = match (descriptor.mode.as_str(), descriptor.harness.as_str()) {
-                ("headless", _) => "acp",
-                ("headed", "codex") => "codex-appserver",
-                ("headed", "opencode") => "opencode-plugin",
-                ("headed", _) => "pty",
-                (mode, _) => {
-                    tracing::warn!(
-                        target: "nexus::revive",
-                        runtime_id = %descriptor.runtime_id,
-                        mode,
-                        "skipping resurrection capsule with unsupported launch mode"
-                    );
-                    continue;
-                }
-            };
+            let transport: Option<String> =
+                match (descriptor.mode.as_str(), descriptor.harness.as_str()) {
+                    ("headless", _) => Some("acp".to_string()),
+                    ("headed", "codex") => Some("codex-appserver".to_string()),
+                    ("headed", "opencode") => Some("opencode-plugin".to_string()),
+                    ("headed", _) => Some("pty".to_string()),
+                    // T-1656: Externally drained service agents (`--agent other`) have no daemon
+                    // harness transport; restoring them with `transport: None` preserves their
+                    // `client_key` across daemon restarts while keeping them excluded from
+                    // automatic harness spawn/revive (`is_externally_drained_session`).
+                    ("external", "other") => None,
+                    (mode, _) => {
+                        tracing::warn!(
+                            target: "nexus::revive",
+                            runtime_id = %descriptor.runtime_id,
+                            mode,
+                            "skipping resurrection capsule with unsupported launch mode"
+                        );
+                        continue;
+                    }
+                };
             let client_key = match descriptor.client_key.clone() {
                 Some(client_key) => client_key,
+                None if descriptor.mode == "external" => {
+                    // Never fabricate a random client_key for an external service agent whose
+                    // key was explicitly cleared; it must re-register with its own credential.
+                    continue;
+                }
                 None => {
                     let client_key = Self::new_client_key();
                     IdentitySessions::new(&self.store)
@@ -94,12 +105,13 @@ impl AppState {
                     tier: agent.tier.clone(),
                     harness_session_id: descriptor.native_resume_key.clone(),
                     // The client key is part of the runtime continuity capsule. Native headed
-                    // bridges can outlive the daemon, so rotating this credential at boot would
-                    // strand a live process even though its Nexus runtime identity was restored.
+                    // bridges and external service agents can outlive the daemon, so rotating this
+                    // credential at boot would strand a live process even though its Nexus runtime
+                    // identity was restored.
                     client_key: Some(client_key),
                     cwd: descriptor.cwd.clone(),
                     project: descriptor.project.clone(),
-                    transport: Some(transport.to_string()),
+                    transport,
                 })
                 .await?;
             sessions
