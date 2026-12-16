@@ -308,13 +308,13 @@ export class PeerBusBridge {
   }
 
   private async flushQueuedDmsForPeerOnce(normalized: string): Promise<void> {
-    if (this.stopped || !this.manager.isPeerConnected(normalized)) return;
+    if (this.stopped) return;
     const db = await this.getDb();
     const queued = await listQueuedPeerDmOutbox(db, normalized, 200);
     if (queued.length === 0) return;
 
     for (const row of queued) {
-      if (this.stopped || !this.manager.isPeerConnected(normalized)) break;
+      if (this.stopped) break;
       const peerLink = await getPeerLink(db, normalized);
       const linkMatches =
         Boolean(peerLink) &&
@@ -330,6 +330,11 @@ export class PeerBusBridge {
           localMessageId: row.localMessageId,
           error: "corrupt queued DM payload",
           metadata: { deliveryStatus: "not_delivered", deliveryError: "corrupt queued DM payload" },
+          provenance: {
+            deliveryStatus: "not_delivered",
+            deliveryError: "corrupt queued DM payload",
+            peerQueued: false,
+          },
           now: this.now(),
         });
         this.changeBus.publish("peer-links");
@@ -341,6 +346,8 @@ export class PeerBusBridge {
         await this.failQueuedOutboxMessage(db, row, parsedPayload, failReason);
         continue;
       }
+
+      if (!this.manager.isPeerConnected(normalized)) break;
 
       const existingDelivery = await getPeerDmDelivery(db, row.originNode, row.deliveryId);
       if (existingDelivery?.remoteMessageId) {
@@ -458,6 +465,35 @@ export class PeerBusBridge {
     reason: string,
   ): Promise<void> {
     const origin = payload.originMessage;
+    const baseMessage = this.buildOriginDmMessage({
+      localMessageId: origin.localMessageId,
+      deliveryId: origin.deliveryId,
+      remoteMessageId: "",
+      peerNode: row.peerNode,
+      peerLinkId: origin.peerLinkId,
+      peerNodeId: origin.peerNodeId,
+      peerLinkGeneration: origin.peerLinkGeneration,
+      targetName: origin.targetName,
+      targetAgentId: origin.targetAgentId,
+      caller: {
+        name: origin.fromName,
+        agentId: origin.fromAgentId,
+        kind: origin.senderKind,
+        locality: origin.senderLocality,
+      } as GatewayCallerIdentity,
+      senderAgentId: origin.fromAgentId,
+      senderAccess: origin.senderAccess,
+      summary: origin.summary,
+      body: origin.body,
+      createdAt: origin.createdAt,
+      autoReply: origin.autoReply,
+    });
+    const provenance: Record<string, unknown> = {
+      ...baseMessage.provenance,
+      deliveryStatus: "not_delivered",
+      deliveryError: reason,
+      peerQueued: false,
+    };
     const metadata: Record<string, unknown> = {
       ...(origin.autoReply ? { auto_reply: true } : {}),
       deliveryStatus: "not_delivered",
@@ -468,20 +504,13 @@ export class PeerBusBridge {
       localMessageId: row.localMessageId,
       error: reason,
       metadata,
+      provenance,
       now: this.now(),
     });
     publishCanonicalMessageKeys(this.changeBus, {
-      messageId: origin.localMessageId,
-      kind: "dm",
-      fromName: origin.fromName,
-      fromAgentId: origin.fromAgentId,
-      toName: formatQualifiedRemoteName(origin.targetName, row.peerNode),
-      toAgentId: isOperatorBindingMarker(origin.targetAgentId) ? undefined : origin.targetAgentId,
-      summary: origin.summary,
-      body: origin.body,
-      provenance: {},
+      ...baseMessage,
+      provenance,
       metadata,
-      createdAt: origin.createdAt,
     });
     this.changeBus.publish("peer-links");
   }

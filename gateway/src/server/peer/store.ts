@@ -2388,6 +2388,7 @@ export async function markPeerDmOutboxFailed(
     localMessageId: string;
     error: string;
     metadata: Record<string, unknown>;
+    provenance?: Record<string, unknown>;
     now?: number;
   },
 ): Promise<boolean> {
@@ -2400,12 +2401,21 @@ export async function markPeerDmOutboxFailed(
             WHERE delivery_id = ? AND status = 'queued'`,
       args: [redactPeerText(input.error), ts, input.deliveryId],
     });
-    await tx.execute({
-      sql: `UPDATE bus_messages
-            SET metadata_json = ?
-            WHERE message_id = ?`,
-      args: [JSON.stringify(input.metadata), input.localMessageId],
-    });
+    if (input.provenance) {
+      await tx.execute({
+        sql: `UPDATE bus_messages
+              SET provenance_json = ?, metadata_json = ?
+              WHERE message_id = ?`,
+        args: [JSON.stringify(input.provenance), JSON.stringify(input.metadata), input.localMessageId],
+      });
+    } else {
+      await tx.execute({
+        sql: `UPDATE bus_messages
+              SET metadata_json = ?
+              WHERE message_id = ?`,
+        args: [JSON.stringify(input.metadata), input.localMessageId],
+      });
+    }
     await tx.commit();
     return Number(outboxRes.rowsAffected ?? 0) > 0;
   } catch (error) {

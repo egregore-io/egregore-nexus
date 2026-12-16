@@ -12,7 +12,7 @@ import { handle, type ApiDeps } from "@server/api/router";
 import type { GatewayCallerIdentity } from "@server/api/http";
 import { GatewayChangeBus } from "@server/store/changeBus";
 import { createGatewayStore } from "@server/store/client";
-import { Kind, Locality } from "@shared/types";
+import { Kind, Locality, Tier } from "@shared/types";
 import { PeerBusBridge } from "./busBridge";
 import { PeerLinkManager } from "./manager";
 import { PEER_WS_PATH } from "./protocol";
@@ -41,10 +41,11 @@ function humanCaller(name: string): GatewayCallerIdentity {
   return {
     id: `human:${name}`,
     name,
+    project: "default",
     kind: Kind.Human,
     locality: Locality.Local,
     sessionId: `human_${name}`,
-    tier: "admin",
+    tier: Tier.Admin,
   };
 }
 
@@ -108,7 +109,7 @@ async function createPeerNode(
     changeBus: bus,
     localOperatorName: () => ownerName,
     commands: {
-      submit: async (_kind, payload) => {
+      submit: async <T = unknown>(_kind: string, payload: unknown): Promise<T> => {
         const rec = payload as Record<string, unknown>;
         const to = (rec.to ?? {}) as Record<string, unknown>;
         const id = `m_remote_${receivedDms.length + 1}`;
@@ -117,7 +118,7 @@ async function createPeerNode(
           from: String(rec.from ?? ""),
           body: String(rec.body ?? ""),
         });
-        return { messageId: id };
+        return { messageId: id } as T;
       },
     },
   });
@@ -183,6 +184,7 @@ async function createPeerNode(
 
 function routerDepsFor(node: TestPeerNode): ApiDeps {
   return {
+    db: (() => node.db) as unknown as ApiDeps["db"],
     canonicalDb: () => node.db,
     peerLinks: () => node.manager,
     peerBus: () => node.bridge,
@@ -491,7 +493,7 @@ describe("T-1680 peer link resilience, heartbeat tuning, store-and-forward DMs, 
       changeBus: milan.bus,
       localOperatorName: () => "Milan",
       commands: {
-        submit: async (_kind, payload) => {
+        submit: async <T = unknown>(_kind: string, payload: unknown): Promise<T> => {
           const rec = payload as Record<string, unknown>;
           const to = (rec.to ?? {}) as Record<string, unknown>;
           const id = `m_revived_${milan.receivedDms.length + 1}`;
@@ -500,7 +502,7 @@ describe("T-1680 peer link resilience, heartbeat tuning, store-and-forward DMs, 
             from: String(rec.from ?? ""),
             body: String(rec.body ?? ""),
           });
-          return { messageId: id };
+          return { messageId: id } as T;
         },
       },
     });
@@ -522,6 +524,40 @@ describe("T-1680 peer link resilience, heartbeat tuning, store-and-forward DMs, 
       const link = await getPeerLink(earl.db, "milan-q");
       return link?.queuedDmCount === 0;
     });
+
+    // DM history and single-message reads surface delivered status after flush.
+    const firstMessageId = (dm1.body as { messageId: string }).messageId;
+    const historyAfter = await handle(
+      {
+        method: "GET",
+        path: "/api/v1/dms/milan-agent@milan-q/history",
+        query: { limit: "10" },
+        headers: {},
+        caller: humanCaller("Earl"),
+      },
+      routerDepsFor(earl),
+    );
+    expect(historyAfter.status).toBe(200);
+    const rowsAfter = historyAfter.body as Array<Record<string, unknown>>;
+    const firstHistoryRow = rowsAfter.find((r) => r.messageId === firstMessageId);
+    expect(firstHistoryRow?.deliveryStatus).toBe("delivered");
+    expect(firstHistoryRow?.waitingReason).toBeUndefined();
+    expect(firstHistoryRow?.deliveryError).toBeUndefined();
+
+    const singleAfter = await handle(
+      {
+        method: "GET",
+        path: `/api/v1/messages/${firstMessageId}`,
+        query: {},
+        headers: {},
+        caller: humanCaller("Earl"),
+      },
+      routerDepsFor(earl),
+    );
+    expect(singleAfter.status).toBe(200);
+    expect((singleAfter.body as Record<string, unknown>).deliveryStatus).toBe("delivered");
+    expect((singleAfter.body as Record<string, unknown>).waitingReason).toBeUndefined();
+    expect((singleAfter.body as Record<string, unknown>).deliveryError).toBeUndefined();
 
     const msg1After = await earl.db.execute({
       sql: "SELECT metadata_json FROM bus_messages WHERE message_id = ?",
@@ -561,6 +597,131 @@ describe("T-1680 peer link resilience, heartbeat tuning, store-and-forward DMs, 
     );
     expect(res.status).toBe(503);
     expect((await getPeerLink(earl.db, "bob-refuse"))?.queuedDmCount).toBe(0);
+  });
+
+  it("exposes waiting_for_peer and not_delivered delivery state on DM history, single-message reads, and provenance", async () => {
+    const earl = await createPeerNode("earl-deliv", "Earl", {
+      localNexusVersion: "0.2.5",
+      reconnectInitialMs: 60,
+      reconnectMaxMs: 120,
+    });
+    const milan = await createPeerNode("milan-deliv", "Milan", {
+      localNexusVersion: "0.2.5",
+      reconnectInitialMs: 60,
+      reconnectMaxMs: 120,
+    });
+    await seedLocalAgent(milan.db, { agentId: "a_milan_d", name: "milan-bot" });
+
+    const { token } = await earl.manager.createInboundLink("milan-deliv", undefined, "talk");
+    await earl.manager.approveLink("milan-deliv");
+    await milan.manager.addOutboundLink("earl-deliv", earl.url, token, "talk");
+    await waitFor(async () => {
+      const rows = await earl.db.execute("SELECT 1 FROM peer_remote_agents WHERE agent_id = 'a_milan_d'");
+      return rows.rows.length === 1;
+    });
+
+    // Disconnect Milan and queue one DM while offline.
+    milan.bridge.stop();
+    await milan.manager.stop();
+    await waitFor(() => !earl.manager.isPeerConnected("milan-deliv"));
+
+    const queuedRes = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: { "idempotency-key": "t1680-deliv-1" },
+        caller: humanCaller("Earl"),
+        body: { to: { verb: "dm", name: "milan-bot@milan-deliv" }, body: "queued then failed" },
+      },
+      routerDepsFor(earl),
+    );
+    expect(queuedRes.status).toBe(201);
+    const queuedId = (queuedRes.body as { messageId: string }).messageId;
+
+    // While queued, both GET DM history and GET /messages/:id expose waiting_for_peer + waitingReason.
+    const historyQueued = await handle(
+      {
+        method: "GET",
+        path: "/api/v1/dms/milan-bot@milan-deliv/history",
+        query: { limit: "10" },
+        headers: {},
+        caller: humanCaller("Earl"),
+      },
+      routerDepsFor(earl),
+    );
+    expect(historyQueued.status).toBe(200);
+    const queuedHistRow = (historyQueued.body as Array<Record<string, unknown>>).find(
+      (r) => r.messageId === queuedId,
+    );
+    expect(queuedHistRow?.deliveryStatus).toBe("waiting_for_peer");
+    expect(String(queuedHistRow?.waitingReason ?? "")).toContain("Milan's machine");
+
+    const singleQueued = await handle(
+      {
+        method: "GET",
+        path: `/api/v1/messages/${queuedId}`,
+        query: {},
+        headers: {},
+        caller: humanCaller("Earl"),
+      },
+      routerDepsFor(earl),
+    );
+    expect(singleQueued.status).toBe(200);
+    expect((singleQueued.body as Record<string, unknown>).deliveryStatus).toBe("waiting_for_peer");
+    expect(String((singleQueued.body as Record<string, unknown>).waitingReason ?? "")).toContain(
+      "Milan's machine",
+    );
+
+    // Refuse the link and trigger outbox flush -> permanently fails queued DM and updates both metadata + provenance.
+    await earl.manager.refuseLink("milan-deliv");
+    await earl.bridge.flushQueuedDmsForPeer("milan-deliv");
+
+    const historyFailed = await handle(
+      {
+        method: "GET",
+        path: "/api/v1/dms/milan-bot@milan-deliv/history",
+        query: { limit: "10" },
+        headers: {},
+        caller: humanCaller("Earl"),
+      },
+      routerDepsFor(earl),
+    );
+    expect(historyFailed.status).toBe(200);
+    const failedHistRow = (historyFailed.body as Array<Record<string, unknown>>).find(
+      (r) => r.messageId === queuedId,
+    );
+    expect(failedHistRow?.deliveryStatus).toBe("not_delivered");
+    expect(failedHistRow?.waitingReason).toBeUndefined();
+    expect(String(failedHistRow?.deliveryError ?? "")).toContain("peer link changed or was refused");
+
+    const singleFailed = await handle(
+      {
+        method: "GET",
+        path: `/api/v1/messages/${queuedId}`,
+        query: {},
+        headers: {},
+        caller: humanCaller("Earl"),
+      },
+      routerDepsFor(earl),
+    );
+    expect(singleFailed.status).toBe(200);
+    expect((singleFailed.body as Record<string, unknown>).deliveryStatus).toBe("not_delivered");
+    expect((singleFailed.body as Record<string, unknown>).waitingReason).toBeUndefined();
+    expect(String((singleFailed.body as Record<string, unknown>).deliveryError ?? "")).toContain(
+      "peer link changed or was refused",
+    );
+
+    // Provenance on bus_messages must no longer claim waiting_for_peer / peerQueued: true.
+    const rawRow = await earl.db.execute({
+      sql: "SELECT provenance_json, metadata_json FROM bus_messages WHERE message_id = ?",
+      args: [queuedId],
+    });
+    const prov = JSON.parse(String(rawRow.rows[0]?.provenance_json ?? "{}")) as Record<string, unknown>;
+    expect(prov.deliveryStatus).toBe("not_delivered");
+    expect(prov.peerQueued).toBe(false);
+    expect(prov.waitingReason).toBeUndefined();
+    expect(String(prov.deliveryError ?? "")).toContain("peer link changed or was refused");
   });
 
   it("tolerates stalls above direct heartbeat timeout on relay-backed peer links", async () => {
