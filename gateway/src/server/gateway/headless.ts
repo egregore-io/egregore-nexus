@@ -961,6 +961,9 @@ async function handleNodeRequest(
     }
     await writeFetchResponse(res, response);
   } catch (err) {
+    if (isClientDisconnectError(err, req, res, abort.signal)) {
+      return;
+    }
     emitGatewayLog({
       level: "error",
       event: "gateway.http.error",
@@ -983,6 +986,28 @@ async function handleNodeRequest(
     req.removeListener("aborted", abortRequest);
     res.removeListener("close", abortResponse);
   }
+}
+
+export function isClientDisconnectError(
+  err: unknown,
+  req: Pick<IncomingMessage, "destroyed">,
+  res: Pick<ServerResponse, "destroyed" | "writableEnded">,
+  signal: AbortSignal,
+): boolean {
+  if (!(signal.aborted || req.destroyed || res.destroyed || res.writableEnded)) {
+    return false;
+  }
+  const code = (err as { code?: unknown } | null)?.code;
+  const name = err instanceof Error ? err.name : "";
+  const message = err instanceof Error ? err.message : "";
+  return (
+    code === "ERR_STREAM_PREMATURE_CLOSE" ||
+    code === "ECONNRESET" ||
+    code === "EPIPE" ||
+    code === "ABORT_ERR" ||
+    name === "AbortError" ||
+    message === "Premature close"
+  );
 }
 
 async function nodeRequestToFetch(req: IncomingMessage, signal: AbortSignal): Promise<Request> {
