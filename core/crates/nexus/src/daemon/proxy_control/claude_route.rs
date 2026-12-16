@@ -468,27 +468,31 @@ pub async fn restore_proxy_route(
     let next_revision = record.ownership_revision.saturating_add(1);
     let now_ms = system_clock_ms();
 
+    let mut rebind_payload = json!({
+        "binding": {
+            "bindingId": record.binding_id,
+            "agentId": record.agent_id,
+            "sessionId": record.session_id,
+            "runtimeId": record.runtime_id,
+            "incarnation": record.incarnation,
+            "launchGeneration": record.launch_generation,
+            "harness": "claude",
+        },
+        "routeToken": record.route_token,
+        "nativeInstanceDigest": record.native_instance_digest,
+        "priorCoreEpoch": record.core_epoch,
+        "ownershipRevision": next_revision,
+        "firstRequestWitnessId": record.first_request_witness_id,
+        "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
+    });
+    super::insert_standing_instructions(
+        &mut rebind_payload,
+        Path::new(state.nexus_home()),
+        session_id,
+    );
+
     let reply = client
-        .rebind(
-            &ready.instance_id,
-            &json!({
-                "binding": {
-                    "bindingId": record.binding_id,
-                    "agentId": record.agent_id,
-                    "sessionId": record.session_id,
-                    "runtimeId": record.runtime_id,
-                    "incarnation": record.incarnation,
-                    "launchGeneration": record.launch_generation,
-                    "harness": "claude",
-                },
-                "routeToken": record.route_token,
-                "nativeInstanceDigest": record.native_instance_digest,
-                "priorCoreEpoch": record.core_epoch,
-                "ownershipRevision": next_revision,
-                "firstRequestWitnessId": record.first_request_witness_id,
-                "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
-            }),
-        )
+        .rebind(&ready.instance_id, &rebind_payload)
         .await
         .map_err(|err| {
             refusal(

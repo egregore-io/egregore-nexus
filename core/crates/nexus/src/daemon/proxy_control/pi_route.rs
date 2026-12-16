@@ -664,28 +664,32 @@ pub async fn restore_pi_proxy_route(
     let next_revision = record.ownership_revision.saturating_add(1);
     let now_ms = system_clock_ms();
 
+    let mut rebind_payload = json!({
+        "binding": {
+            "bindingId": record.binding_id,
+            "agentId": record.agent_id,
+            "sessionId": record.session_id,
+            "runtimeId": record.runtime_id,
+            "incarnation": record.incarnation,
+            "launchGeneration": record.launch_generation,
+            "harness": "pi",
+        },
+        "routeToken": record.route_token,
+        "protocol": "openai.chat",
+        "routeSuffix": "pi",
+        "ownershipRevision": next_revision,
+        "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
+        "nativeInstanceDigest": record.native_instance_digest,
+        "firstRequestWitnessId": record.first_request_witness_id,
+    });
+    super::insert_standing_instructions(
+        &mut rebind_payload,
+        Path::new(state.nexus_home()),
+        session_id,
+    );
+
     client
-        .rebind(
-            &ready.instance_id,
-            &json!({
-                "binding": {
-                    "bindingId": record.binding_id,
-                    "agentId": record.agent_id,
-                    "sessionId": record.session_id,
-                    "runtimeId": record.runtime_id,
-                    "incarnation": record.incarnation,
-                    "launchGeneration": record.launch_generation,
-                    "harness": "pi",
-                },
-                "routeToken": record.route_token,
-                "protocol": "openai.chat",
-                "routeSuffix": "pi",
-                "ownershipRevision": next_revision,
-                "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
-                "nativeInstanceDigest": record.native_instance_digest,
-                "firstRequestWitnessId": record.first_request_witness_id,
-            }),
-        )
+        .rebind(&ready.instance_id, &rebind_payload)
         .await
         .map_err(|err| refusal("proxy_unavailable", &format!("proxy rebind failed: {err}")))?;
 

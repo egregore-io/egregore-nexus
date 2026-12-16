@@ -444,4 +444,20 @@ fn proxy_control_attaches_boot_loaded_standing_instructions_from_snapshot() {
         .as_str()
         .unwrap()
         .contains("Always run RCA before modifying code."));
+
+    // Warm-restart `rebind` payloads carry the exact same persisted standingInstructions snapshot.
+    let mut rebind_payload = serde_json::json!({
+        "binding": { "bindingId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "harness": "agy" },
+        "routeToken": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "ownershipRevision": 2,
+    });
+    nexus::daemon::proxy_control::insert_standing_instructions(
+        &mut rebind_payload,
+        dir.path(),
+        &sid.0,
+    );
+    assert_eq!(
+        rebind_payload["standingInstructions"],
+        payload["standingInstructions"]
+    );
 }

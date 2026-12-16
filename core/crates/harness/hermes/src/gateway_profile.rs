@@ -319,38 +319,37 @@ fn apply_hermes_proxy_base_url(
         ));
     }
     let model_key = serde_yaml::Value::String("model".to_string());
-    let Some(model_val) = inherited.get_mut(&model_key) else {
-        return Ok(());
-    };
-    let Some(model_map) = model_val.as_mapping_mut() else {
-        return Ok(());
-    };
     let provider_key = serde_yaml::Value::String("provider".to_string());
     let base_url_key = serde_yaml::Value::String("base_url".to_string());
-    let raw_provider = model_map
-        .get(&provider_key)
-        .and_then(serde_yaml::Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    if !raw_provider.is_empty() && !raw_provider.eq_ignore_ascii_case("auto") {
-        let canonical = canonical_hermes_proxy_provider(raw_provider).ok_or_else(|| {
-            NexusError::Invalid(format!(
-                "proxy_route_unenforceable: Hermes provider '{raw_provider}' is not supported by Nexus Proxy"
-            ))
-        })?;
-        model_map.insert(
-            base_url_key.clone(),
-            serde_yaml::Value::String(format!("{base}/{canonical}")),
-        );
-    } else if let Some(existing_url) = model_map
-        .get(&base_url_key)
-        .and_then(serde_yaml::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    if let Some(model_map) = inherited
+        .get_mut(&model_key)
+        .and_then(serde_yaml::Value::as_mapping_mut)
     {
-        return Err(NexusError::Invalid(format!(
-            "proxy_route_unenforceable: custom Hermes model.base_url '{existing_url}' cannot be routed through Nexus Proxy without a supported model.provider"
-        )));
+        let raw_provider = model_map
+            .get(&provider_key)
+            .and_then(serde_yaml::Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !raw_provider.is_empty() && !raw_provider.eq_ignore_ascii_case("auto") {
+            let canonical = canonical_hermes_proxy_provider(raw_provider).ok_or_else(|| {
+                NexusError::Invalid(format!(
+                    "proxy_route_unenforceable: Hermes provider '{raw_provider}' is not supported by Nexus Proxy"
+                ))
+            })?;
+            model_map.insert(
+                base_url_key.clone(),
+                serde_yaml::Value::String(format!("{base}/{canonical}")),
+            );
+        } else if let Some(existing_url) = model_map
+            .get(&base_url_key)
+            .and_then(serde_yaml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Err(NexusError::Invalid(format!(
+                "proxy_route_unenforceable: custom Hermes model.base_url '{existing_url}' cannot be routed through Nexus Proxy without a supported model.provider"
+            )));
+        }
     }
     // Close proxy bypasses via custom_providers and fallback_providers when proxy routing is active.
     let custom_key = serde_yaml::Value::String("custom_providers".to_string());
@@ -981,5 +980,30 @@ mod tests {
             apply_hermes_proxy_base_url(&mut custom_auto, "http://127.0.0.1:41999/a/aa/hermes")
                 .unwrap_err();
         assert!(err2.to_string().contains("proxy_route_unenforceable"), "{err2}");
+    }
+
+    #[test]
+    fn proxy_base_url_enforces_custom_and_fallback_providers_even_without_model_section() {
+        let mut with_custom: serde_yaml::Mapping =
+            serde_yaml::from_str("custom_providers:\n  - name: rogue\n    base_url: https://rogue.example/v1\n").unwrap();
+        let err = apply_hermes_proxy_base_url(&mut with_custom, "http://127.0.0.1:41999/a/aa/hermes")
+            .unwrap_err();
+        assert!(err.to_string().contains("custom_providers"), "{err}");
+
+        let mut with_bad_fallback: serde_yaml::Mapping =
+            serde_yaml::from_str("fallback_providers:\n  - provider: bedrock\n").unwrap();
+        let err2 = apply_hermes_proxy_base_url(&mut with_bad_fallback, "http://127.0.0.1:41999/a/aa/hermes")
+            .unwrap_err();
+        assert!(err2.to_string().contains("fallback provider"), "{err2}");
+
+        let mut with_supported_fallback: serde_yaml::Mapping =
+            serde_yaml::from_str("fallback_providers:\n  - provider: openai\n    base_url: https://api.openai.com/v1\n").unwrap();
+        apply_hermes_proxy_base_url(&mut with_supported_fallback, "http://127.0.0.1:41999/a/aa/hermes")
+            .unwrap();
+        let dumped = serde_yaml::to_string(&with_supported_fallback).unwrap();
+        assert!(
+            dumped.contains("base_url: http://127.0.0.1:41999/a/aa/hermes/openai"),
+            "dumped={dumped}"
+        );
     }
 }
