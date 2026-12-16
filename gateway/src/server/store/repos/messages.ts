@@ -356,6 +356,7 @@ function mapMessage(row: Row): CanonicalGatewayMessage {
     createdAt: Number(row.created_at),
     ...(autoReply ? { autoReply: true } : {}),
     ...(isClientMessageId(clientMessageId) ? { clientMessageId } : {}),
+    ...(metadata && Object.keys(metadata).length > 0 ? { metadata } : {}),
   };
 }
 

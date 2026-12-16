@@ -47,7 +47,15 @@ export interface CanonicalSearchRow {
   score: number;
 }
 
-export interface CanonicalHistoryRow {
+export type MessageDeliveryStatus = "delivered" | "waiting_for_peer" | "not_delivered";
+
+export interface MessageDeliveryState {
+  deliveryStatus?: MessageDeliveryStatus;
+  waitingReason?: string;
+  deliveryError?: string;
+}
+
+export interface CanonicalHistoryRow extends MessageDeliveryState {
   messageId: string;
   clientMessageId?: string;
   from: string;
@@ -1143,6 +1151,7 @@ export async function canonicalHistory(
   return result.rows.reverse().map((row) => {
     const metadata = parseObject(row.metadata_json);
     const autoReply = metadata.auto_reply === true || metadata.autoReply === true;
+    const delivery = extractMessageDeliveryState(metadata);
     return {
       messageId: String(row.message_id),
       from: optionalString(row.from_name) ?? optionalString(row.from_agent_id) ?? "unknown",
@@ -1150,6 +1159,7 @@ export async function canonicalHistory(
       summary: optionalString(row.summary),
       body: String(row.body),
       ...(autoReply ? { autoReply: true } : {}),
+      ...delivery,
       cursor: { createdAt: Number(row.created_at), rowid: 0, opaque: "" },
     };
   });
@@ -1248,7 +1258,7 @@ export async function canonicalMessageById(
   id: string,
   caller?: string,
   callerAgentId?: string,
-): Promise<Message | null> {
+): Promise<(Message & MessageDeliveryState) | null> {
   const result = await db.execute({
     sql: "SELECT * FROM bus_messages WHERE message_id = ? LIMIT 1",
     args: [id],
@@ -1279,6 +1289,7 @@ export async function canonicalMessageById(
     topic: typeof raw.topic === "string" ? raw.topic : undefined,
     stamp: isStamp(raw.stamp) ? raw.stamp : undefined,
   };
+  const delivery = extractMessageDeliveryState(metadata);
   return {
     id: String(row.message_id),
     project: typeof raw.project === "string" ? raw.project : "default",
@@ -1291,6 +1302,7 @@ export async function canonicalMessageById(
     provenance,
     createdAt: Number(row.created_at),
     ...(autoReply ? { autoReply: true } : {}),
+    ...delivery,
   };
 }
 
@@ -1347,6 +1359,30 @@ function resolveRowFromSelf(
   return undefined;
 }
 
+function extractMessageDeliveryState(
+  metadata: Record<string, unknown> | undefined,
+): MessageDeliveryState {
+  if (!metadata) return {};
+  const rawStatus = metadata.deliveryStatus;
+  const deliveryStatus: MessageDeliveryStatus | undefined =
+    rawStatus === "delivered" || rawStatus === "waiting_for_peer" || rawStatus === "not_delivered"
+      ? rawStatus
+      : undefined;
+  const waitingReason =
+    typeof metadata.waitingReason === "string" && metadata.waitingReason.trim().length > 0
+      ? metadata.waitingReason
+      : undefined;
+  const deliveryError =
+    typeof metadata.deliveryError === "string" && metadata.deliveryError.trim().length > 0
+      ? metadata.deliveryError
+      : undefined;
+  return {
+    ...(deliveryStatus ? { deliveryStatus } : {}),
+    ...(waitingReason ? { waitingReason } : {}),
+    ...(deliveryError ? { deliveryError } : {}),
+  };
+}
+
 function mapHistory(
   page: {
     messages: CanonicalGatewayMessage[];
@@ -1359,6 +1395,7 @@ function mapHistory(
   return {
     rows: page.messages.map((message) => {
       const fromSelf = resolveRowFromSelf(message, callerAgentId);
+      const delivery = extractMessageDeliveryState(message.metadata);
       return {
         messageId: message.messageId,
         ...(fromSelf === true && message.clientMessageId ? { clientMessageId: message.clientMessageId } : {}),
@@ -1370,6 +1407,7 @@ function mapHistory(
         summary: message.summary,
         body: message.body,
         ...(message.autoReply ? { autoReply: true } : {}),
+        ...delivery,
         cursor: {
           createdAt: message.createdAt,
           rowid: 0,
