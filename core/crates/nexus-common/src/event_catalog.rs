@@ -382,7 +382,16 @@ fn is_sensitive_key(key: &str) -> bool {
     // Safe non-secret identifier fields that happen to contain "token" or "key" in harmless contexts:
     if matches!(
         lower.as_str(),
-        "token_count" | "input_tokens" | "output_tokens" | "cache_tokens" | "idempotency_key"
+        "token_count"
+            | "input_tokens"
+            | "output_tokens"
+            | "cache_tokens"
+            | "cache_read_tokens"
+            | "cache_creation_tokens"
+            | "cache_write_tokens"
+            | "reasoning_tokens"
+            | "total_tokens"
+            | "idempotency_key"
     ) {
         return false;
     }
