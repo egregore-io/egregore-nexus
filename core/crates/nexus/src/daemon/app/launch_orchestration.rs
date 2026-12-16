@@ -33,6 +33,123 @@ impl AppState {
         Ok(Some(guard))
     }
 
+    /// Prepare a `nexus-proxy` route and append the harness-specific proxy env overrides for a
+    /// headless ACP session when proxy routing is enabled for `kind` (`D-114a`).
+    pub(super) async fn prepare_headless_proxy_env(
+        &self,
+        kind: &HarnessId,
+        agent_id: &str,
+        session: &SessionId,
+        env: &mut Vec<(String, String)>,
+    ) -> Result<bool, nexus_contracts::ContractError> {
+        let Some(supervisor) = self.pty.as_ref() else {
+            return Ok(false);
+        };
+        match kind.as_str() {
+            "agy" if crate::daemon::proxy_control::agy_route::proxy_agy_enabled() => {
+                let route = crate::daemon::proxy_control::agy_route::prepare_agy_proxy_route(
+                    self, agent_id, &session.0, &session.0,
+                )
+                .await?;
+                let base_url = route.base_url.clone();
+                supervisor.attach_agy_proxy_route(session.clone(), route);
+                env.retain(|(k, _)| k != "CLOUD_CODE_URL");
+                env.push(("CLOUD_CODE_URL".into(), base_url));
+                Ok(true)
+            }
+            "claude" if crate::daemon::proxy_control::claude_route::proxy_claude_enabled() => {
+                let route =
+                    crate::daemon::proxy_control::claude_route::prepare_claude_proxy_route(
+                        self, agent_id, &session.0, &session.0,
+                    )
+                    .await?;
+                let base_url = route.base_url.clone();
+                supervisor.attach_claude_proxy_route(session.clone(), route);
+                env.retain(|(k, _)| k != "ANTHROPIC_BASE_URL");
+                env.push(("ANTHROPIC_BASE_URL".into(), base_url));
+                Ok(true)
+            }
+            "codex" if crate::daemon::proxy_control::codex_route::proxy_codex_enabled() => {
+                let route = crate::daemon::proxy_control::codex_route::prepare_codex_proxy_route(
+                    self, agent_id, &session.0, &session.0,
+                )
+                .await?;
+                let base_url = route.base_url.clone();
+                supervisor.attach_codex_proxy_route(session.clone(), route);
+                env.retain(|(k, _)| k != "OPENAI_BASE_URL");
+                env.push(("OPENAI_BASE_URL".into(), base_url));
+                Ok(true)
+            }
+            "opencode"
+                if crate::daemon::proxy_control::opencode_route::proxy_opencode_enabled() =>
+            {
+                let route =
+                    crate::daemon::proxy_control::opencode_route::prepare_opencode_proxy_route(
+                        self, agent_id, &session.0, &session.0,
+                    )
+                    .await?;
+                let base_url = route.base_url.clone();
+                supervisor.attach_opencode_proxy_route(session.clone(), route);
+                env.retain(|(k, _)| k != "NEXUS_PROXY_OPENCODE_BASE_URL");
+                env.push(("NEXUS_PROXY_OPENCODE_BASE_URL".into(), base_url));
+                Ok(true)
+            }
+            "hermes" if crate::daemon::proxy_control::hermes_route::proxy_hermes_enabled() => {
+                let route =
+                    crate::daemon::proxy_control::hermes_route::prepare_hermes_proxy_route(
+                        self, agent_id, &session.0, &session.0,
+                    )
+                    .await?;
+                let overrides =
+                    crate::daemon::proxy_control::hermes_route::build_hermes_proxy_env_overrides(
+                        &route.base_url,
+                    );
+                supervisor.attach_hermes_proxy_route(session.clone(), route);
+                for (k, v) in overrides {
+                    env.retain(|(existing, _)| existing != &k);
+                    env.push((k, v));
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Detach and retire any `nexus-proxy` route attached for a headless ACP session.
+    pub(super) async fn detach_headless_proxy_route(&self, kind: &str, session: &SessionId) {
+        let Some(supervisor) = self.pty.as_ref() else {
+            return;
+        };
+        match kind {
+            "agy" => {
+                if let Some(route) = supervisor.detach_agy_proxy_route(session) {
+                    let _ = route.retire().await;
+                }
+            }
+            "claude" => {
+                if let Some(route) = supervisor.detach_claude_proxy_route(session) {
+                    let _ = route.retire().await;
+                }
+            }
+            "codex" => {
+                if let Some(route) = supervisor.detach_codex_proxy_route(session) {
+                    let _ = route.retire().await;
+                }
+            }
+            "opencode" => {
+                if let Some(route) = supervisor.detach_opencode_proxy_route(session) {
+                    let _ = route.retire().await;
+                }
+            }
+            "hermes" => {
+                if let Some(route) = supervisor.detach_hermes_proxy_route(session) {
+                    let _ = route.retire().await;
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Enforce [`nexus_contracts::SpawnIdentityPolicy::FreshName`]: the requested name must not belong to any
     /// existing agent (matched case-insensitively, in any project, online or not) or session.
     /// Other policies pass through untouched. Performs reads only.
@@ -314,7 +431,7 @@ impl AppState {
 
         // Build the per-agent launch context before registration so the persisted runtime cwd
         // matches the actual adapter cwd, including the daemon default when `req.cwd` is omitted.
-        let (cwd, env) = self.agent_launch_ctx(
+        let (cwd, mut env) = self.agent_launch_ctx(
             &session,
             &identity.agent_id,
             identity.name.as_deref(),
@@ -413,6 +530,21 @@ impl AppState {
         let initial_session_mode = self
             .acp_initial_mode(Some(identity.agent_id.as_str()), req.kind.as_str(), None)
             .await;
+        let headless_proxy_attached = match self
+            .prepare_headless_proxy_env(&req.kind, &identity.agent_id, &session, &mut env)
+            .await
+        {
+            Ok(attached) => attached,
+            Err(error) => {
+                hub_guard.revoke_now().await;
+                if req.initial_prompt.is_some() {
+                    self.mark_initial_prompt_failed(&registered, &error.message)
+                        .await;
+                    self.fail_initial_prompt_runtime(&registered).await;
+                }
+                return Err(error);
+            }
+        };
         let opened = match committed {
             Ok(()) => {
                 agent
@@ -436,6 +568,9 @@ impl AppState {
         let process_ledger = match opened {
             Ok(nexus_agent::service::InitialLaunchOpen::AwaitingAuthentication(pending)) => {
                 if let Err(error) = lifecycle.persist_pending(agent, &pending).await {
+                    if headless_proxy_attached {
+                        self.detach_headless_proxy_route(req.kind.as_str(), &session).await;
+                    }
                     hub_guard.revoke_now().await;
                     return Err(error);
                 }
@@ -458,6 +593,9 @@ impl AppState {
                 }
             }
             Err(error) => {
+                if headless_proxy_attached {
+                    self.detach_headless_proxy_route(req.kind.as_str(), &session).await;
+                }
                 hub_guard.revoke_now().await;
                 if req.initial_prompt.is_some() {
                     self.mark_initial_prompt_failed(&registered, &error.message)
@@ -476,6 +614,9 @@ impl AppState {
             // Registration already materialized this fresh runtime. Revalidate its exact active
             // binding under presence before accepting native observations or delivering a prompt.
             if let Err(error) = observation.activate(self, agent).await {
+                if headless_proxy_attached {
+                    self.detach_headless_proxy_route(req.kind.as_str(), &session).await;
+                }
                 hub_guard.revoke_now().await;
                 if req.initial_prompt.is_some() {
                     self.mark_initial_prompt_failed(&registered, &error.message)

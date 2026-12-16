@@ -222,6 +222,20 @@ fn auth_admin(hub: &McpHub, headers: &HeaderMap) -> Result<(), Response> {
     Ok(())
 }
 
+fn build_initialize_instructions(caller: &VerifiedCaller) -> String {
+    let mut parts = vec![format!("agent={}", caller.name)];
+    if !caller.role.trim().is_empty() {
+        parts.push(format!("role={}", caller.role.trim()));
+    }
+    if !caller.project.trim().is_empty() {
+        parts.push(format!("project={}", caller.project.trim()));
+    }
+    format!(
+        "Nexus MCP Hub ({}). Follow your boot-loaded standing instructions and use nexus-bus tools for bus messaging.",
+        parts.join(", ")
+    )
+}
+
 fn json_rpc_result(id: Value, result: Value) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -279,6 +293,7 @@ async fn handle_mcp_post(
 
     if method == "initialize" {
         let session_id = hub.sessions().create(&caller);
+        let instructions_pointer = build_initialize_instructions(&caller);
         let payload = json_rpc_result(
             id,
             json!({
@@ -289,7 +304,8 @@ async fn handle_mcp_post(
                 "serverInfo": {
                     "name": "nexus-mcp-hub",
                     "version": env!("CARGO_PKG_VERSION"),
-                }
+                },
+                "instructions": instructions_pointer,
             }),
         );
         let mut resp = (StatusCode::OK, Json(payload)).into_response();

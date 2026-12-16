@@ -1726,6 +1726,13 @@ export const postAgentLifecycle: Handler = async (ctx) => {
   const agentId = ctx.params.id!;
   const idempotencyKey = lifecycleIdempotencyKey(ctx.req.headers["idempotency-key"]);
   const body = parseBody(ctx, agentLifecycleSchema);
+  if (
+    (body.action === "resume" || body.action === "restart") &&
+    body.launchConfig !== undefined &&
+    ctx.req.caller?.devicePrincipal
+  ) {
+    return fail(403, "launchConfig is restricted to owner operator launches");
+  }
   if (!(await lifecycleTargetOwned(ctx.deps, agentId, body.sessionId))) {
     return fail(404, `session ${body.sessionId} is not a runtime of agent ${agentId}`, "not_found");
   }
@@ -1733,7 +1740,9 @@ export const postAgentLifecycle: Handler = async (ctx) => {
   if (!commands.enqueue) return fail(503, "durable lifecycle command ingress unavailable");
   const request: StopRequest | RestartRequest | ReviveRequest | RecoverRequest = body.action === "recover"
     ? { sessionId: body.sessionId, expectedRevision: body.expectedRevision }
-    : { sessionId: body.sessionId };
+    : (body.action === "resume" || body.action === "restart") && body.launchConfig !== undefined
+      ? { sessionId: body.sessionId, launchConfig: body.launchConfig }
+      : { sessionId: body.sessionId };
   const receipt = await commands.enqueue(
     LIFECYCLE_KIND_BY_ACTION[body.action],
     request,

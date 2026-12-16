@@ -2575,6 +2575,15 @@ pub fn filtered_shared_server_env(env: &[(String, String)]) -> Vec<(String, Stri
 /// shared `codex app-server` runs with its own model, developer instructions, `nexus-bus` MCP
 /// server, shell identity environment, and trusted project entry.
 pub fn thread_launch_config_from_opts(opts: &SupervisorOpts) -> ThreadLaunchConfig {
+    thread_launch_config_from_opts_with_launch_config(opts, None)
+}
+
+/// Same as [`thread_launch_config_from_opts`], concatenating any `launch_config.instructions`
+/// onto the Nexus identity `developerInstructions` without overwriting it.
+pub fn thread_launch_config_from_opts_with_launch_config(
+    opts: &SupervisorOpts,
+    launch_config: Option<&nexus_contracts::LaunchConfig>,
+) -> ThreadLaunchConfig {
     let mut config = serde_json::Map::new();
 
     if let Some(bus) = opts.bus_mcp.as_ref() {
@@ -2653,9 +2662,14 @@ pub fn thread_launch_config_from_opts(opts: &SupervisorOpts) -> ThreadLaunchConf
         config.insert("projects".into(), serde_json::Value::Object(projects));
     }
 
+    let identity_instructions = nexus_identity_developer_instructions(&opts.env);
+    let developer_instructions = nexus_common::merge_standing_instructions_text(
+        identity_instructions.as_deref(),
+        launch_config.and_then(|c| c.instructions.as_ref()),
+    );
     ThreadLaunchConfig {
         model: opts.model.clone(),
-        developer_instructions: nexus_identity_developer_instructions(&opts.env),
+        developer_instructions,
         config: (!config.is_empty()).then_some(config),
     }
 }

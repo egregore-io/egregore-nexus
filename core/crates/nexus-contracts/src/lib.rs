@@ -174,9 +174,10 @@ pub use hooks::{
 pub use ids::{AgentId, CredentialId, MessageId, ProjectId, SessionId, ThreadId, TopicId};
 pub use launch_config::{
     deep_merge_json_overlay, LaunchConfig, LaunchGrantEffect, LaunchHubGrant, LaunchMcpServerSpec,
-    LaunchSkillSpec, LAUNCH_CONFIG_VERSION, MAX_LAUNCH_HUB_GRANTS, MAX_LAUNCH_MCP_ARGS,
-    MAX_LAUNCH_MCP_SERVERS, MAX_LAUNCH_SETTINGS_BYTES, MAX_LAUNCH_SETTINGS_DEPTH,
-    MAX_LAUNCH_SKILLS, MAX_LAUNCH_SKILL_BYTES,
+    LaunchSkillSpec, LaunchStandingInstructions, LAUNCH_CONFIG_VERSION, MAX_LAUNCH_HUB_GRANTS,
+    MAX_LAUNCH_INSTRUCTIONS_BYTES, MAX_LAUNCH_MCP_ARGS, MAX_LAUNCH_MCP_SERVERS,
+    MAX_LAUNCH_SETTINGS_BYTES, MAX_LAUNCH_SETTINGS_DEPTH, MAX_LAUNCH_SKILLS,
+    MAX_LAUNCH_SKILL_BYTES,
 };
 pub use message::{Message, Provenance, ProvenanceStamp, ReadRequest};
 pub use metadata::{

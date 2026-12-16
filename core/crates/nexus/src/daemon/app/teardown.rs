@@ -133,7 +133,7 @@ impl AppState {
         use HarnessTeardownOutcome::{Confirmed, NotTracked, Unconfirmed};
         let outcome = match teardown_route(row.transport.as_deref()) {
             TeardownRoute::Acp => {
-                if let Some(a) = &self.agent_concrete {
+                let detached = if let Some(a) = &self.agent_concrete {
                     if a.detach_session(&row.session_id, true).await {
                         Confirmed
                     } else {
@@ -142,7 +142,13 @@ impl AppState {
                     }
                 } else {
                     NotTracked
-                }
+                };
+                self.detach_headless_proxy_route(
+                    row.agent.as_deref().unwrap_or(""),
+                    &row.session_id,
+                )
+                .await;
+                detached
             }
             TeardownRoute::Pty => {
                 if let Some(pty) = &self.pty {

@@ -63,29 +63,63 @@ pub fn write_hermes_gateway_profile_with_approval_mode(
     proxy_base_url: Option<&str>,
     approval_mode: Option<nexus_contracts::ApprovalMode>,
 ) -> Result<(), NexusError> {
+    write_hermes_gateway_profile_with_launch_config(
+        profile,
+        mcp_hub,
+        nexus_exe,
+        proxy_base_url,
+        approval_mode,
+        None,
+    )
+}
+
+/// Write an isolated Hermes profile honoring optional MCP hub, proxy route, operator
+/// [`nexus_contracts::ApprovalMode`], and per-agent [`nexus_contracts::LaunchConfig`]
+/// (standing instructions in `platform_hint`, launch-local skills, and non-Hub MCP servers).
+pub fn write_hermes_gateway_profile_with_launch_config(
+    profile: &HermesGatewayProfile,
+    mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
+    nexus_exe: Option<&str>,
+    proxy_base_url: Option<&str>,
+    approval_mode: Option<nexus_contracts::ApprovalMode>,
+    launch_config: Option<&nexus_contracts::LaunchConfig>,
+) -> Result<(), NexusError> {
     if let Some(hub) = mcp_hub {
         hub.validate().map_err(NexusError::Invalid)?;
+    }
+    let suppressed = mcp_hub
+        .map(|h| h.suppressed_servers.as_slice())
+        .unwrap_or(&[]);
+    if let Some(cfg) = launch_config {
+        cfg.validate(suppressed).map_err(NexusError::Invalid)?;
     }
     let plugin_dir = profile.home.join("plugins/nexus");
     fs::create_dir_all(&plugin_dir)
         .map_err(|e| NexusError::Store(format!("create Hermes plugin dir: {e}")))?;
     fs::write(
         profile.home.join("config.yaml"),
-        hermes_config_yaml_with_approval_mode(
+        hermes_config_yaml_with_launch_config(
             &profile.source_home,
             mcp_hub,
             nexus_exe,
             proxy_base_url,
             approval_mode,
+            launch_config,
         )?,
     )
     .map_err(|e| NexusError::Store(format!("write Hermes config.yaml: {e}")))?;
     install_bus_skill_in_home(&profile.home)
         .map_err(|e| NexusError::Store(format!("install Hermes nexus-bus skill: {e}")))?;
+    let desired_skills = launch_config.map(|c| c.skills.as_slice()).unwrap_or(&[]);
+    nexus_common::materialize_managed_launch_skills(&profile.home.join("skills"), desired_skills)
+        .map_err(|e| NexusError::Store(format!("materialize Hermes launch skills: {e}")))?;
     fs::write(plugin_dir.join("plugin.yaml"), PLUGIN_YAML)
         .map_err(|e| NexusError::Store(format!("write Hermes plugin.yaml: {e}")))?;
-    fs::write(plugin_dir.join("__init__.py"), plugin_init(profile))
-        .map_err(|e| NexusError::Store(format!("write Hermes __init__.py: {e}")))?;
+    fs::write(
+        plugin_dir.join("__init__.py"),
+        plugin_init(profile, launch_config.and_then(|c| c.instructions.as_ref())),
+    )
+    .map_err(|e| NexusError::Store(format!("write Hermes __init__.py: {e}")))?;
     fs::write(plugin_dir.join("adapter.py"), PLUGIN_ADAPTER)
         .map_err(|e| NexusError::Store(format!("write Hermes adapter.py: {e}")))?;
     fs::write(plugin_dir.join("bridge_client.py"), PLUGIN_BRIDGE_CLIENT)
@@ -161,14 +195,44 @@ fn hermes_config_yaml_with_options(
     hermes_config_yaml_with_approval_mode(source_home, mcp_hub, nexus_exe, proxy_base_url, None)
 }
 
-fn hermes_config_yaml_with_approval_mode(
+fn hermes_custom_mcp_server_yaml(
+    spec: &nexus_contracts::LaunchMcpServerSpec,
+) -> Result<serde_yaml::Value, NexusError> {
+    let val = match spec {
+        nexus_contracts::LaunchMcpServerSpec::Stdio { command, args, env } => serde_json::json!({
+            "command": command,
+            "args": args,
+            "env": env,
+            "url": serde_json::Value::Null,
+            "enabled": true,
+        }),
+        nexus_contracts::LaunchMcpServerSpec::Http { url, headers } => serde_json::json!({
+            "url": url,
+            "headers": headers,
+            "enabled": true,
+        }),
+    };
+    serde_yaml::to_value(val)
+        .map_err(|e| NexusError::Store(format!("render Hermes custom mcp_servers YAML: {e}")))
+}
+
+fn hermes_config_yaml_with_launch_config(
     source_home: &Path,
     mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
     nexus_exe: Option<&str>,
     proxy_base_url: Option<&str>,
     approval_mode: Option<nexus_contracts::ApprovalMode>,
+    launch_config: Option<&nexus_contracts::LaunchConfig>,
 ) -> Result<String, NexusError> {
     let (inherited, mut mcp_servers) = load_source_hermes_config(source_home, proxy_base_url)?;
+    if let Some(cfg) = launch_config {
+        for (name, spec) in &cfg.mcp_servers {
+            mcp_servers.insert(
+                serde_yaml::Value::String(name.clone()),
+                hermes_custom_mcp_server_yaml(spec)?,
+            );
+        }
+    }
     let mut hub_entry_opt = None;
     if let Some(hub) = mcp_hub {
         let exe = nexus_exe
@@ -206,6 +270,24 @@ fn hermes_config_yaml_with_approval_mode(
         mcp_servers,
         hub_entry_opt,
         approval_mode,
+    )
+}
+
+#[allow(dead_code)]
+fn hermes_config_yaml_with_approval_mode(
+    source_home: &Path,
+    mcp_hub: Option<&nexus_common::McpHubLaunchConfig>,
+    nexus_exe: Option<&str>,
+    proxy_base_url: Option<&str>,
+    approval_mode: Option<nexus_contracts::ApprovalMode>,
+) -> Result<String, NexusError> {
+    hermes_config_yaml_with_launch_config(
+        source_home,
+        mcp_hub,
+        nexus_exe,
+        proxy_base_url,
+        approval_mode,
+        None,
     )
 }
 
@@ -257,7 +339,7 @@ fn apply_hermes_proxy_base_url(
             ))
         })?;
         model_map.insert(
-            base_url_key,
+            base_url_key.clone(),
             serde_yaml::Value::String(format!("{base}/{canonical}")),
         );
     } else if let Some(existing_url) = model_map
@@ -269,6 +351,56 @@ fn apply_hermes_proxy_base_url(
         return Err(NexusError::Invalid(format!(
             "proxy_route_unenforceable: custom Hermes model.base_url '{existing_url}' cannot be routed through Nexus Proxy without a supported model.provider"
         )));
+    }
+    // Close proxy bypasses via custom_providers and fallback_providers when proxy routing is active.
+    let custom_key = serde_yaml::Value::String("custom_providers".to_string());
+    if let Some(custom_val) = inherited.get(&custom_key) {
+        let non_empty = custom_val
+            .as_sequence()
+            .is_some_and(|seq| !seq.is_empty())
+            || custom_val.as_mapping().is_some_and(|map| !map.is_empty());
+        if non_empty {
+            return Err(NexusError::Invalid(
+                "proxy_route_unenforceable: Hermes custom_providers cannot bypass Nexus Proxy"
+                    .into(),
+            ));
+        }
+    }
+    let fallback_key = serde_yaml::Value::String("fallback_providers".to_string());
+    if let Some(fallbacks) = inherited
+        .get_mut(&fallback_key)
+        .and_then(serde_yaml::Value::as_sequence_mut)
+    {
+        for entry in fallbacks.iter_mut() {
+            let Some(fmap) = entry.as_mapping_mut() else {
+                continue;
+            };
+            let fprov = fmap
+                .get(&provider_key)
+                .and_then(serde_yaml::Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !fprov.is_empty() && !fprov.eq_ignore_ascii_case("auto") {
+                let canonical = canonical_hermes_proxy_provider(fprov).ok_or_else(|| {
+                    NexusError::Invalid(format!(
+                        "proxy_route_unenforceable: Hermes fallback provider '{fprov}' is not supported by Nexus Proxy"
+                    ))
+                })?;
+                fmap.insert(
+                    base_url_key.clone(),
+                    serde_yaml::Value::String(format!("{base}/{canonical}")),
+                );
+            } else if fmap
+                .get(&base_url_key)
+                .and_then(serde_yaml::Value::as_str)
+                .is_some_and(|u| !u.trim().is_empty())
+            {
+                return Err(NexusError::Invalid(
+                    "proxy_route_unenforceable: custom Hermes fallback_providers base_url cannot bypass Nexus Proxy"
+                        .into(),
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -290,6 +422,7 @@ fn load_source_hermes_config(
     };
     let mut inherited = serde_yaml::Mapping::new();
     for key in [
+        "agent",
         "model",
         "providers",
         "custom_providers",
@@ -320,11 +453,16 @@ fn load_source_hermes_config(
     Ok((inherited_yaml, mcp_servers))
 }
 
-fn plugin_init(profile: &HermesGatewayProfile) -> String {
-    let hint = format!(
+fn plugin_init(
+    profile: &HermesGatewayProfile,
+    instructions: Option<&nexus_contracts::LaunchStandingInstructions>,
+) -> String {
+    let base_hint = format!(
         "You are {} (session {}). Never sign messages as anyone else. If unsure, use the launch-pinned Nexus CLI to run `nexus whoami`. You are connected to the local Nexus bus. Plain final responses are observation-only and are never delivered to the sender. When an inbound <nexus-batch> explicitly requests a reply, use the Nexus bus skill exactly once to reply, DM, or post to the supplied destination, then finish locally. Do not send anything for traffic that does not request a response.",
         profile.nexus_name, profile.session_id.0
     );
+    let hint = nexus_common::merge_standing_instructions_text(Some(&base_hint), instructions)
+        .unwrap_or(base_hint);
     let hint_literal =
         serde_json::to_string(&hint).expect("platform hint string should serialize to JSON");
     format!(

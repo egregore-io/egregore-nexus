@@ -48,7 +48,8 @@ use super::protocol::{thread_launch_config_digest, ThreadLaunchConfig};
 use super::questions::QuestionPort;
 use super::supervisor::{
     canonicalize_codex_home_path, codex_homes_match, is_shared_app_server_dir,
-    resolve_machine_codex_home_from_env, thread_launch_config_from_opts, CodexAppServer,
+    resolve_machine_codex_home_from_env, thread_launch_config_from_opts_with_launch_config,
+    CodexAppServer,
     SupervisorOpts,
 };
 use super::transport::{CodexAppServerTransport, ConfigReconcileGate, PreStartError};
@@ -1369,7 +1370,10 @@ impl CodexBridge {
                 "refusing shared codex revive without explicit per-session cwd".into(),
             ));
         }
-        let thread_config = thread_launch_config_from_opts(&opts);
+        let thread_config = thread_launch_config_from_opts_with_launch_config(
+            &opts,
+            options.launch_config.as_ref(),
+        );
         let (home, policy, mut server) = if shared_mode {
             let home = resolve_opts_codex_home(&opts, Some(&tid), &options.resume_codex_homes)?;
             let policy = refuse_unsupported(resolve_home_policy(&home, &options.launch_args))?;
@@ -1709,7 +1713,8 @@ impl CodexBridge {
         let policy = refuse_unsupported(self.record_policy(&session, &home, &launch_args))?;
         let rollout_root = home.join("sessions");
         let resume_cwd = opts.cwd.clone();
-        let thread_config = thread_launch_config_from_opts(&opts);
+        let thread_config =
+            thread_launch_config_from_opts_with_launch_config(&opts, launch_config.as_ref());
 
         let existing_handle = {
             let mut handles = self.handles.lock().unwrap();

@@ -56,6 +56,7 @@ fn sample_launch_config() -> LaunchConfig {
             name: "review-helper".to_string(),
             content: "---\nname: review-helper\ndescription: Helper\n---\n# Review\n".to_string(),
         }],
+        instructions: None,
     }
 }
 

@@ -178,6 +178,32 @@ impl ClaudeAdapter {
                     nexus_contracts::deep_merge_json_overlay(&mut merged, existing_nexus);
                     options.insert("settings".into(), serde_json::Value::Object(merged));
                 }
+                if let Some(instr) = cfg.instructions.as_ref() {
+                    let block = nexus_common::format_standing_instructions_block(instr);
+                    let options = ensure_claude_options(&mut ctx)?;
+                    let merged_sp = match options.get("systemPrompt") {
+                        Some(serde_json::Value::Object(obj)) => {
+                            let mut next = obj.clone();
+                            let combined = match next.get("append").and_then(|v| v.as_str()) {
+                                Some(existing) if !existing.trim().is_empty() => {
+                                    format!("{}\n\n{}", existing.trim(), block)
+                                }
+                                _ => block,
+                            };
+                            next.insert("append".into(), serde_json::Value::String(combined));
+                            serde_json::Value::Object(next)
+                        }
+                        Some(serde_json::Value::String(existing)) if !existing.trim().is_empty() => {
+                            serde_json::Value::String(format!("{}\n\n{}", existing.trim(), block))
+                        }
+                        _ => serde_json::json!({
+                            "type": "preset",
+                            "preset": "claude_code",
+                            "append": block,
+                        }),
+                    };
+                    options.insert("systemPrompt".into(), merged_sp);
+                }
                 let bridge_paths = ctx
                     .env
                     .iter()

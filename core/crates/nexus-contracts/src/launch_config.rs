@@ -37,6 +37,9 @@ pub const MAX_LAUNCH_SKILLS: usize = 32;
 /// Maximum byte size of one skill's `SKILL.md` content.
 pub const MAX_LAUNCH_SKILL_BYTES: usize = 64 * 1024;
 
+/// Maximum UTF-8 byte size of [`LaunchStandingInstructions::text`].
+pub const MAX_LAUNCH_INSTRUCTIONS_BYTES: usize = 64 * 1024;
+
 fn default_launch_config_version() -> u32 {
     LAUNCH_CONFIG_VERSION
 }
@@ -87,6 +90,23 @@ pub struct LaunchSkillSpec {
     pub content: String,
 }
 
+/// Resolved standing instructions (Global Team Rules + Project + Role + Agent layers)
+/// delivered at agent boot/revive via native harness channels and proxy overlay.
+#[typeshare]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LaunchStandingInstructions {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_tag: Option<String>,
+}
+
 /// Bounded per-agent launch configuration handed from the Lens Nexus plugin (or CLI) to Nexus.
 #[typeshare]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -108,6 +128,9 @@ pub struct LaunchConfig {
     /// Resolved skills materialized launch-locally without polluting global config or shared repos.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skills: Vec<LaunchSkillSpec>,
+    /// Resolved standing instructions compiled from Global Team Rules + Project + Role + Agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<LaunchStandingInstructions>,
 }
 
 impl Default for LaunchConfig {
@@ -118,6 +141,7 @@ impl Default for LaunchConfig {
             mcp_servers: BTreeMap::new(),
             hub_grants: Vec::new(),
             skills: Vec::new(),
+            instructions: None,
         }
     }
 }
@@ -345,15 +369,62 @@ impl LaunchConfig {
             }
         }
 
+        if let Some(instr) = &self.instructions {
+            if instr.text.trim().is_empty() {
+                return Err("launchConfig.instructions.text must not be empty".to_string());
+            }
+            if instr.text.contains('\0') {
+                return Err(
+                    "launchConfig.instructions.text must not contain NUL bytes".to_string(),
+                );
+            }
+            if instr.text.len() > MAX_LAUNCH_INSTRUCTIONS_BYTES {
+                return Err(format!(
+                    "launchConfig.instructions.text exceeds {} byte limit ({} bytes)",
+                    MAX_LAUNCH_INSTRUCTIONS_BYTES,
+                    instr.text.len()
+                ));
+            }
+            if let Some(sha) = &instr.sha256 {
+                if sha.is_empty()
+                    || sha.len() > 64
+                    || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(
+                        "launchConfig.instructions.sha256 must be 1..=64 ASCII hex characters"
+                            .to_string(),
+                    );
+                }
+            }
+            for (field, val, max_len) in [
+                ("roleId", &instr.role_id, 128usize),
+                ("projectId", &instr.project_id, 128usize),
+                ("versionTag", &instr.version_tag, 160usize),
+            ] {
+                if let Some(v) = val {
+                    if v.trim().is_empty()
+                        || v.len() > max_len
+                        || v.chars().any(char::is_control)
+                    {
+                        return Err(format!(
+                            "launchConfig.instructions.{field} must be 1..={max_len} non-control characters"
+                        ));
+                    }
+                }
+            }
+        }
+
         Ok(())
     }
 
-    /// True when the config has no settings, custom MCP servers, Hub grants, or skills.
+    /// True when the config has no settings, custom MCP servers, Hub grants, skills, or
+    /// standing instructions.
     pub fn is_empty(&self) -> bool {
         self.settings.as_ref().is_none_or(Map::is_empty)
             && self.mcp_servers.is_empty()
             && self.hub_grants.is_empty()
             && self.skills.is_empty()
+            && self.instructions.is_none()
     }
 }
 

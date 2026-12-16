@@ -197,6 +197,9 @@ pub struct SwitchModeRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RestartRequest {
     pub session_id: SessionId,
+    /// Optional freshly resolved per-agent launch config handed over on explicit operator restart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_config: Option<crate::LaunchConfig>,
 }
 
 /// Stop one registered canonical Nexus agent runtime by exact session (`harness.stop`): records

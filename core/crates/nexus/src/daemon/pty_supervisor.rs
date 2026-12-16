@@ -55,7 +55,7 @@ use nexus_harness_core::{
     resolve_opencode_executable_in_context, Harness as HarnessContract,
     HarnessIdentity as ContractHarnessIdentity, HeadedRuntimeKind, NativeProcessPlatform,
 };
-use nexus_harness_hermes::gateway_profile::write_hermes_gateway_profile_with_approval_mode;
+use nexus_harness_hermes::gateway_profile::write_hermes_gateway_profile_with_launch_config;
 use nexus_pty::command::{harness_command_with_identity, HarnessIdentity};
 use nexus_pty::{
     bracketed_paste, HarnessInput, MuxHarness, PtyError, RepaintWitness, ScreenModelBackend,
@@ -7728,6 +7728,18 @@ impl PtySupervisor {
                 args.push("--plugin-dir".into());
                 args.push(plugin_dir.to_string_lossy().into_owned());
             }
+            if let Some(instr_path) =
+                nexus_harness_claude::native::bridge::materialize_standing_instructions(
+                    &paths,
+                    launch_cfg.as_ref().and_then(|c| c.instructions.as_ref()),
+                )
+                .map_err(|e| {
+                    PtyError::Io(format!("materialize claude standing instructions: {e}"))
+                })?
+            {
+                args.push("--append-system-prompt-file".into());
+                args.push(instr_path.to_string_lossy().into_owned());
+            }
             if let Some(store) = &self.runtime_store {
                 let model = nexus_harness_claude::headed::model_flag_from_tail(harness_args);
                 let effort = nexus_harness_claude::headed::effort_flag_from_tail(harness_args);
@@ -7879,12 +7891,18 @@ impl PtySupervisor {
                 Some(broker) => broker.approval_mode_for_agent(t.agent_id).await,
                 None => None,
             };
-            write_hermes_gateway_profile_with_approval_mode(
+            let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(
+                &default_nexus_state_dir(),
+                t.session,
+            )
+            .map_err(|e| PtyError::Spawn(format!("load Hermes launch config snapshot: {e}")))?;
+            write_hermes_gateway_profile_with_launch_config(
                 &profile,
                 mcp_hub.as_ref(),
                 Some(nexus_exe),
                 hermes_proxy.as_ref().map(|(base, _)| base.as_str()),
                 approval_mode,
+                launch_cfg.as_ref(),
             )
             .map_err(|e| PtyError::Spawn(format!("write Hermes gateway profile: {e}")))?;
             if let Some((_, proxy_env)) = hermes_proxy {
@@ -11776,6 +11794,7 @@ impl PtySupervisor {
             cfg.validate(suppressed_servers)
                 .map_err(|msg| PtyError::Spawn(format!("invalid OpenCode launchConfig: {msg}")))?;
         }
+        nexus_agent::adapter::opencode::skill::install(t.cwd);
         let opencode_skills_root = Path::new(t.cwd).join(".opencode").join("skills");
         let desired_skills = launch_config
             .as_ref()
@@ -11783,6 +11802,12 @@ impl PtySupervisor {
             .unwrap_or(&[]);
         nexus_common::materialize_managed_launch_skills(&opencode_skills_root, desired_skills)
             .map_err(|e| PtyError::Io(format!("materialize OpenCode launch skills: {e}")))?;
+        let opencode_instr_path = nexus_common::materialize_standing_instructions_file(
+            &files.data_dir,
+            "standing-instructions.md",
+            launch_config.as_ref().and_then(|c| c.instructions.as_ref()),
+        )
+        .map_err(|e| PtyError::Io(format!("materialize OpenCode standing instructions: {e}")))?;
         let resolved_memory = self.resolved_agent_memory("opencode", Some(t.agent_id));
         let mut env = merge_agent_memory_env(
             &resolved_memory,
@@ -11801,12 +11826,29 @@ impl PtySupervisor {
             ),
         );
         if let Some(cfg) = launch_config.as_ref() {
-            let content = nexus_agent::adapter::opencode::harness::merge_launch_config_into_opencode_json(
+            let mut content = nexus_agent::adapter::opencode::harness::merge_launch_config_into_opencode_json(
                 serde_json::json!({}),
                 cfg,
                 suppressed_servers,
             )
             .map_err(|msg| PtyError::Spawn(format!("merge OpenCode launchConfig: {msg}")))?;
+            if let Some(instr_path) = opencode_instr_path.as_ref() {
+                let path_str = instr_path.to_string_lossy().into_owned();
+                if let Some(obj) = content.as_object_mut() {
+                    let list = obj
+                        .entry("instructions")
+                        .or_insert_with(|| serde_json::json!([]))
+                        .as_array_mut()
+                        .ok_or_else(|| {
+                            PtyError::Spawn(
+                                "OPENCODE_CONFIG_CONTENT instructions must be an array".into(),
+                            )
+                        })?;
+                    if !list.iter().any(|v| v.as_str() == Some(path_str.as_str())) {
+                        list.push(serde_json::Value::String(path_str));
+                    }
+                }
+            }
             env.retain(|(k, _)| k != "OPENCODE_CONFIG_CONTENT");
             env.push(("OPENCODE_CONFIG_CONTENT".into(), content.to_string()));
         }

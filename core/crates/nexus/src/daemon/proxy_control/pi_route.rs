@@ -552,27 +552,30 @@ pub async fn prepare_pi_proxy_route(
     let source_dir = resolve_source_pi_agent_dir();
     write_pi_proxy_agent_dir(source_dir.as_deref(), &agent_dir, &base_url)?;
 
+    let mut launch_payload = json!({
+        "binding": {
+            "bindingId": binding_id,
+            "agentId": agent_id,
+            "sessionId": session_id,
+            "runtimeId": runtime_id,
+            "incarnation": 1,
+            "launchGeneration": 1,
+            "harness": "pi",
+        },
+        "routeToken": route_token,
+        "protocol": "openai.chat",
+        "routeSuffix": "pi",
+        "ownershipRevision": 1,
+        "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
+        "nativeInstanceDigest": null,
+    });
+    super::insert_standing_instructions(
+        &mut launch_payload,
+        std::path::Path::new(&state.nexus_home()),
+        session_id,
+    );
     client
-        .launch(
-            &instance_id,
-            &json!({
-                "binding": {
-                    "bindingId": binding_id,
-                    "agentId": agent_id,
-                    "sessionId": session_id,
-                    "runtimeId": runtime_id,
-                    "incarnation": 1,
-                    "launchGeneration": 1,
-                    "harness": "pi",
-                },
-                "routeToken": route_token,
-                "protocol": "openai.chat",
-                "routeSuffix": "pi",
-                "ownershipRevision": 1,
-                "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
-                "nativeInstanceDigest": null,
-            }),
-        )
+        .launch(&instance_id, &launch_payload)
         .await
         .map_err(|err| {
             let _ = std::fs::remove_dir_all(&agent_dir);

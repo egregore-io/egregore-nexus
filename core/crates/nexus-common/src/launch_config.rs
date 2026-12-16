@@ -273,3 +273,117 @@ pub fn materialize_managed_launch_skills(
     crate::write_private_file_atomic(&manifest_path, &manifest_body)?;
     Ok(())
 }
+
+/// Render a bounded, self-delimited Markdown block for standing instructions so every harness
+/// channel and proxy overlay carries identical metadata (`roleId`, `projectId`, `versionTag`,
+/// `sha256`) and body text without clobbering user instructions.
+pub fn format_standing_instructions_block(
+    instr: &nexus_contracts::LaunchStandingInstructions,
+) -> String {
+    let mut attrs = Vec::new();
+    if let Some(role) = instr.role_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        attrs.push(format!("role={role}"));
+    }
+    if let Some(project) = instr
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        attrs.push(format!("project={project}"));
+    }
+    if let Some(ver) = instr
+        .version_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        attrs.push(format!("version={ver}"));
+    }
+    if let Some(sha) = instr.sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let short = &sha[..sha.len().min(12)];
+        attrs.push(format!("sha256={short}"));
+    }
+    let header = if attrs.is_empty() {
+        "<!-- nexus:standing-instructions -->".to_string()
+    } else {
+        format!("<!-- nexus:standing-instructions {} -->", attrs.join(" "))
+    };
+    format!(
+        "{header}\n{}\n<!-- /nexus:standing-instructions -->\n",
+        instr.text.trim()
+    )
+}
+
+/// Concatenate optional standing instructions onto an existing instruction string (e.g. Nexus
+/// identity instructions or user prompt) without overwriting it.
+pub fn merge_standing_instructions_text(
+    existing: Option<&str>,
+    instr: Option<&nexus_contracts::LaunchStandingInstructions>,
+) -> Option<String> {
+    let existing = existing.map(str::trim).filter(|s| !s.is_empty());
+    let rendered = instr.map(format_standing_instructions_block);
+    match (existing, rendered) {
+        (Some(base), Some(extra)) => Some(format!("{base}\n\n{extra}")),
+        (Some(base), None) => Some(base.to_string()),
+        (None, Some(extra)) => Some(extra),
+        (None, None) => None,
+    }
+}
+
+/// Materialize (or remove when `None`) a `0600` standing-instructions file inside a private
+/// symlink-safe directory (`0700`). Rejects symlinks on both directory and target file.
+pub fn materialize_standing_instructions_file(
+    dir: &Path,
+    filename: &str,
+    instr: Option<&nexus_contracts::LaunchStandingInstructions>,
+) -> std::io::Result<Option<PathBuf>> {
+    if filename.is_empty()
+        || filename == "."
+        || filename == ".."
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains('\0')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid standing instructions filename {filename:?}"),
+        ));
+    }
+    let target = dir.join(filename);
+    if let Some(instr) = instr {
+        let probe = LaunchConfig {
+            instructions: Some(instr.clone()),
+            ..Default::default()
+        };
+        probe
+            .validate(&[])
+            .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidInput, msg))?;
+        ensure_private_dir_no_symlink(dir)?;
+        if let Ok(meta) = std::fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("refusing symlink or non-file {}", target.display()),
+                ));
+            }
+        }
+        let body = format_standing_instructions_block(instr);
+        crate::write_private_file_atomic(&target, &body)?;
+        Ok(Some(target))
+    } else {
+        match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_symlink() => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing symlink standing instructions file {}", target.display()),
+            )),
+            Ok(meta) if meta.file_type().is_file() => {
+                std::fs::remove_file(&target)?;
+                Ok(None)
+            }
+            Ok(_) => Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+}

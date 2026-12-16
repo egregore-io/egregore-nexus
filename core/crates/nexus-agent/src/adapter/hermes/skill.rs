@@ -622,7 +622,34 @@ pub fn write_hermes_acp_managed_overlay(
     hub: &nexus_common::McpHubLaunchConfig,
     nexus_exe: &str,
 ) -> Result<(), String> {
-    hub.validate()?;
+    write_hermes_acp_managed_overlay_with_launch_config(
+        existing_managed_dir,
+        overlay_dir,
+        Some(hub),
+        nexus_exe,
+        None,
+    )
+}
+
+/// Write a launch-local `HERMES_MANAGED_DIR/config.yaml` leaf overlay combining optional
+/// `mcp_hub` overrides and validated [`nexus_contracts::LaunchConfig`] (`mcp_servers` and
+/// standing `instructions` concatenated into `agent.system_prompt`), never mutating `~/.hermes`.
+pub fn write_hermes_acp_managed_overlay_with_launch_config(
+    existing_managed_dir: Option<&Path>,
+    overlay_dir: &Path,
+    hub: Option<&nexus_common::McpHubLaunchConfig>,
+    nexus_exe: &str,
+    launch_config: Option<&nexus_contracts::LaunchConfig>,
+) -> Result<(), String> {
+    if let Some(hub) = hub {
+        hub.validate()?;
+    }
+    let suppressed = hub
+        .map(|h| h.suppressed_servers.as_slice())
+        .unwrap_or(&[]);
+    if let Some(cfg) = launch_config {
+        cfg.validate(suppressed)?;
+    }
     if let Some(existing) = existing_managed_dir {
         if homes_refer_to_same_dir(existing, overlay_dir) {
             return Err(format!(
@@ -702,35 +729,86 @@ pub fn write_hermes_acp_managed_overlay(
     }
 
     let mut mcp_overlay = serde_yaml::Mapping::new();
-    // Pass NEXUS_MCP_URL and NEXUS_MCP_TOKEN via `${VAR}` placeholders expanded at runtime by
-    // Hermes (`hermes_cli/config.py::_expand_env_vars`) so `tools/mcp_tool.py::_build_safe_env`
-    // forwards them to `nexus mcp-proxy` while writing zero raw tokens to disk.
-    let nexus_entry = serde_yaml::to_value(serde_json::json!({
-        "command": nexus_exe,
-        "args": ["mcp-proxy"],
-        "env": {
-            nexus_common::NEXUS_MCP_URL_ENV: format!("${{{}}}", nexus_common::NEXUS_MCP_URL_ENV),
-            nexus_common::NEXUS_MCP_TOKEN_ENV: format!("${{{}}}", nexus_common::NEXUS_MCP_TOKEN_ENV),
-        },
-        "url": serde_json::Value::Null,
-        "enabled": true,
-    }))
-    .map_err(|e| format!("build Hermes managed mcp_servers.nexus YAML: {e}"))?;
-    mcp_overlay.insert(
-        serde_yaml::Value::String(nexus_common::MCP_HUB_ENTRY_NAME.to_string()),
-        nexus_entry,
-    );
-    for suppressed in hub.suppressed_servers_for_launch() {
-        let disabled = serde_yaml::to_value(serde_json::json!({ "enabled": false }))
-            .map_err(|e| format!("build Hermes managed suppression YAML for {suppressed}: {e}"))?;
-        mcp_overlay.insert(serde_yaml::Value::String(suppressed), disabled);
+    if let Some(cfg) = launch_config {
+        for (name, spec) in &cfg.mcp_servers {
+            let entry = match spec {
+                nexus_contracts::LaunchMcpServerSpec::Stdio { command, args, env } => {
+                    serde_json::json!({
+                        "command": command,
+                        "args": args,
+                        "env": env,
+                        "url": serde_json::Value::Null,
+                        "enabled": true,
+                    })
+                }
+                nexus_contracts::LaunchMcpServerSpec::Http { url, headers } => {
+                    serde_json::json!({
+                        "url": url,
+                        "headers": headers,
+                        "enabled": true,
+                    })
+                }
+            };
+            let yaml_entry = serde_yaml::to_value(entry)
+                .map_err(|e| format!("build Hermes managed custom mcp_servers.{name} YAML: {e}"))?;
+            mcp_overlay.insert(serde_yaml::Value::String(name.clone()), yaml_entry);
+        }
+    }
+    if let Some(hub) = hub {
+        // Pass NEXUS_MCP_URL and NEXUS_MCP_TOKEN via `${VAR}` placeholders expanded at runtime by
+        // Hermes (`hermes_cli/config.py::_expand_env_vars`) so `tools/mcp_tool.py::_build_safe_env`
+        // forwards them to `nexus mcp-proxy` while writing zero raw tokens to disk.
+        let nexus_entry = serde_yaml::to_value(serde_json::json!({
+            "command": nexus_exe,
+            "args": ["mcp-proxy"],
+            "env": {
+                nexus_common::NEXUS_MCP_URL_ENV: format!("${{{}}}", nexus_common::NEXUS_MCP_URL_ENV),
+                nexus_common::NEXUS_MCP_TOKEN_ENV: format!("${{{}}}", nexus_common::NEXUS_MCP_TOKEN_ENV),
+            },
+            "url": serde_json::Value::Null,
+            "enabled": true,
+        }))
+        .map_err(|e| format!("build Hermes managed mcp_servers.nexus YAML: {e}"))?;
+        mcp_overlay.insert(
+            serde_yaml::Value::String(nexus_common::MCP_HUB_ENTRY_NAME.to_string()),
+            nexus_entry,
+        );
+        for suppressed in hub.suppressed_servers_for_launch() {
+            let disabled = serde_yaml::to_value(serde_json::json!({ "enabled": false }))
+                .map_err(|e| {
+                    format!("build Hermes managed suppression YAML for {suppressed}: {e}")
+                })?;
+            mcp_overlay.insert(serde_yaml::Value::String(suppressed), disabled);
+        }
     }
 
     let mut overlay_root = serde_yaml::Mapping::new();
-    overlay_root.insert(
-        serde_yaml::Value::String("mcp_servers".to_string()),
-        serde_yaml::Value::Mapping(mcp_overlay),
-    );
+    if !mcp_overlay.is_empty() {
+        overlay_root.insert(
+            serde_yaml::Value::String("mcp_servers".to_string()),
+            serde_yaml::Value::Mapping(mcp_overlay),
+        );
+    }
+    if let Some(instr) = launch_config.and_then(|c| c.instructions.as_ref()) {
+        let existing_prompt = root
+            .get(&serde_yaml::Value::String("agent".to_string()))
+            .and_then(serde_yaml::Value::as_mapping)
+            .and_then(|agent| agent.get(&serde_yaml::Value::String("system_prompt".to_string())))
+            .and_then(serde_yaml::Value::as_str);
+        if let Some(merged) =
+            nexus_common::merge_standing_instructions_text(existing_prompt, Some(instr))
+        {
+            let mut agent_overlay = serde_yaml::Mapping::new();
+            agent_overlay.insert(
+                serde_yaml::Value::String("system_prompt".to_string()),
+                serde_yaml::Value::String(merged),
+            );
+            overlay_root.insert(
+                serde_yaml::Value::String("agent".to_string()),
+                serde_yaml::Value::Mapping(agent_overlay),
+            );
+        }
+    }
     yaml_deep_merge(&mut root, overlay_root);
 
     let rendered = serde_yaml::to_string(&serde_yaml::Value::Mapping(root))
@@ -753,7 +831,20 @@ pub fn prepare_hermes_acp_managed_overlay(
     hub: &nexus_common::McpHubLaunchConfig,
     nexus_exe: &str,
 ) -> Result<PathBuf, String> {
-    hub.validate()?;
+    prepare_hermes_acp_managed_overlay_with_launch_config(ctx, Some(hub), nexus_exe)
+}
+
+/// Prepare a launch-local `HERMES_MANAGED_DIR` overlay for headless Hermes ACP combining optional
+/// `mcp_hub` overrides and `ctx.launch_config` (`instructions`, `mcp_servers`, `skills`), while
+/// keeping `nexus-bus` skill installed in `<cwd>/.hermes/skills` and never mutating `~/.hermes`.
+pub fn prepare_hermes_acp_managed_overlay_with_launch_config(
+    ctx: &LaunchCtx,
+    hub: Option<&nexus_common::McpHubLaunchConfig>,
+    nexus_exe: &str,
+) -> Result<PathBuf, String> {
+    if let Some(hub) = hub {
+        hub.validate()?;
+    }
     let source_home = resolve_source_hermes_home(ctx);
     let existing_managed = resolve_existing_hermes_managed_dir(ctx);
     let id_hint = ctx_env_value(ctx, "NEXUS_SESSION_ID")
@@ -774,12 +865,26 @@ pub fn prepare_hermes_acp_managed_overlay(
         overlay_dir = overlay_dir.join("nexus-acp-managed");
     }
 
-    write_hermes_acp_managed_overlay(existing_managed.as_deref(), &overlay_dir, hub, nexus_exe)?;
+    write_hermes_acp_managed_overlay_with_launch_config(
+        existing_managed.as_deref(),
+        &overlay_dir,
+        hub,
+        nexus_exe,
+        ctx.launch_config.as_ref(),
+    )?;
     if let Some(cwd) = &ctx.cwd {
-        if !env_flag("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL")
-            && !env_flag("NEXUS_SKIP_AGENT_HOOK_INSTALL")
-        {
-            write_script(cwd);
+        if !env_flag("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL") {
+            if !env_flag("NEXUS_SKIP_AGENT_SKILL_INSTALL") {
+                let _ = install_bus_skill_in_home(&Path::new(cwd).join(".hermes"));
+            }
+            if !env_flag("NEXUS_SKIP_AGENT_HOOK_INSTALL") {
+                write_script(cwd);
+            }
+        }
+        if let Some(cfg) = ctx.launch_config.as_ref() {
+            let skills_root = Path::new(cwd).join(".hermes").join("skills");
+            nexus_common::materialize_managed_launch_skills(&skills_root, &cfg.skills)
+                .map_err(|e| format!("materialize Hermes ACP launch skills: {e}"))?;
         }
     }
     Ok(overlay_dir)

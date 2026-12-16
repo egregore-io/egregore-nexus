@@ -129,7 +129,8 @@ impl HermesAdapter {
         };
         let command = &mut launch.command;
         command.env = ctx.env.clone();
-        let hub_error = if let Some(hub) = ctx.mcp_hub.clone() {
+        let hub_error = if ctx.mcp_hub.is_some() || ctx.launch_config.is_some() {
+            let hub = ctx.mcp_hub.clone();
             let nexus_exe = ctx
                 .env
                 .iter()
@@ -143,26 +144,36 @@ impl HermesAdapter {
                         .and_then(|p| p.to_str().map(str::to_string))
                 })
                 .unwrap_or_else(|| "nexus".to_string());
-            match super::skill::prepare_hermes_acp_managed_overlay(&ctx, &hub, &nexus_exe) {
+            match super::skill::prepare_hermes_acp_managed_overlay_with_launch_config(
+                &ctx,
+                hub.as_ref(),
+                &nexus_exe,
+            ) {
                 Ok(managed_dir) => {
                     // Leave HERMES_HOME untouched so native .env, auth.json, auth.lock, and
-                    // state.db keep full native ownership; apply MCP Hub overrides strictly via
-                    // Hermes's native HERMES_MANAGED_DIR leaf overlay.
+                    // state.db keep full native ownership; apply MCP Hub and LaunchConfig
+                    // overrides strictly via Hermes's native HERMES_MANAGED_DIR leaf overlay.
                     command.env.retain(|(k, _)| {
                         k != "HERMES_MANAGED_DIR"
-                            && k != nexus_common::NEXUS_MCP_URL_ENV
-                            && k != nexus_common::NEXUS_MCP_TOKEN_ENV
+                            && (hub.is_none()
+                                || (k != nexus_common::NEXUS_MCP_URL_ENV
+                                    && k != nexus_common::NEXUS_MCP_TOKEN_ENV))
                     });
                     command.env.push((
                         "HERMES_MANAGED_DIR".to_string(),
                         managed_dir.to_string_lossy().into_owned(),
                     ));
-                    command
-                        .env
-                        .push((nexus_common::NEXUS_MCP_URL_ENV.to_string(), hub.hub_url));
-                    command
-                        .env
-                        .push((nexus_common::NEXUS_MCP_TOKEN_ENV.to_string(), hub.token));
+                    if let Some(hub) = hub {
+                        command
+                            .env
+                            .push((nexus_common::NEXUS_MCP_URL_ENV.to_string(), hub.hub_url));
+                        command
+                            .env
+                            .push((nexus_common::NEXUS_MCP_TOKEN_ENV.to_string(), hub.token));
+                    } else if let Some(cwd) = &ctx.cwd {
+                        // Without MCP Hub, still install legacy project config/bootstrap if opted in.
+                        super::skill::install(cwd, &ctx);
+                    }
                     None
                 }
                 Err(err) => Some(err),

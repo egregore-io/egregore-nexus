@@ -422,6 +422,19 @@ pub fn materialize_launch_skills_plugin(
     Ok(Some(plugin_dir))
 }
 
+/// Materialize (or remove when `None`) `<bridge_dir>/standing-instructions.md` (`0600`) for
+/// headed Claude `--append-system-prompt-file`.
+pub fn materialize_standing_instructions(
+    paths: &ClaudeNativeBridgePaths,
+    instructions: Option<&nexus_contracts::LaunchStandingInstructions>,
+) -> std::io::Result<Option<PathBuf>> {
+    nexus_common::materialize_standing_instructions_file(
+        &paths.bridge_dir,
+        "standing-instructions.md",
+        instructions,
+    )
+}
+
 /// Prepare the bridge directory and write its launch-local Claude settings.
 pub fn write_launch_settings(
     paths: &ClaudeNativeBridgePaths,
