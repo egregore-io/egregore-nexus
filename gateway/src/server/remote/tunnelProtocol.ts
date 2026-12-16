@@ -75,6 +75,7 @@ const DEVICE_ALLOWED_V1_GET_PATTERNS: readonly RegExp[] = [
   /^\/api\/v1\/dms\/[^/]+\/history$/,
   /^\/api\/v1\/messages\/[^/]+$/,
   /^\/api\/v1\/agents\/[^/]+$/,
+  /^\/api\/v1\/agents\/[^/]+\/activity$/,
   /^\/api\/v1\/agents\/[^/]+\/runtimes$/,
   /^\/api\/v1\/agents\/[^/]+\/permissions\/auto-approve$/,
   /^\/api\/v1\/agent-sessions\/[^/]+\/(events|presence)$/,

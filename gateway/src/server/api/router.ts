@@ -180,6 +180,7 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: "/messages/:id", projection: { read: "message.get" }, handler: h.getMessage },
   { method: "GET", pattern: "/sessions/:id/metadata", projection: { read: "metadata.get" }, handler: h.getSessionMetadata },
   { method: "GET", pattern: "/threads/:name/metadata", projection: { read: "metadata.get" }, handler: h.getThreadMetadata },
+  { method: "GET", pattern: "/agents/:id/activity", projection: { read: "agent.activity_history" }, handler: h.getAgentActivityHistory },
   { method: "GET", pattern: "/agents/:id/metadata", projection: { read: "metadata.get" }, handler: h.getAgentMetadata },
   { method: "GET", pattern: "/agents/:id", projection: { read: "agent.show" }, handler: h.getAgent },
   { method: "GET", pattern: "/agents/:id/lifecycle/:commandId", projection: { read: "agent.lifecycle.status" }, handler: h.getAgentLifecycleStatus },

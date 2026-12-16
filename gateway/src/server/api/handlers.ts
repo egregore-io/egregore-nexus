@@ -21,6 +21,11 @@ import { isLocalOperatorCaller } from "@server/auth/webAuthMode";
 import { isPrivilegedAgent } from "@server/permissions/authorize";
 import { isDeviceResourceAllowed, isOwnerPasskeyCaller } from "@server/devices/auth";
 import {
+  parseActivityBucketSize,
+  querySingleAgentActivityHistory,
+  resolveCanonicalAgentId,
+} from "./agentActivityHistory";
+import {
   extractPeerStamp,
   type PeerDmRouteWitness,
   type PeerMessageStamp,
@@ -1666,6 +1671,67 @@ export const getRuntimes: Handler = async ({ deps, req }) => {
     includeStopped: boolParam(req.query.includeStopped) ?? false,
   });
   return row ? ok(row) : fail(404, `agent not found: ${id}`);
+};
+
+export const getAgentActivityHistory: Handler = async ({ deps, req, params }) => {
+  await waitIfBootstrapping(deps);
+  const rawTarget = (params.id ?? req.query.agentId ?? req.query.agent ?? req.query.name)?.trim() || "";
+  if (!rawTarget) {
+    return fail(400, "agentId is required");
+  }
+
+  const bucket = parseActivityBucketSize(req.query.bucket);
+  if (!bucket) {
+    return fail(400, `invalid bucket size: ${req.query.bucket} (expected 5m, 1h, or 4h)`);
+  }
+  const buckets = intParam(req.query.buckets);
+
+  // Resolve target agent from nowStore or canonical identities; unknown agent -> 404.
+  let resolvedAgentId: string | null = null;
+  if (deps.nowStore) {
+    const member = deps.nowStore.getMembers({ includeOffline: true }).find(
+      (m) =>
+        m.kind === "agent" &&
+        (m.agentId === rawTarget || m.name.toLowerCase() === rawTarget.toLowerCase()),
+    );
+    if (member?.agentId) resolvedAgentId = member.agentId;
+  }
+  if (!resolvedAgentId && deps.canonicalDb) {
+    resolvedAgentId = await resolveCanonicalAgentId(await deps.canonicalDb(), rawTarget);
+  }
+  if (!resolvedAgentId) {
+    return fail(404, `agent not found: ${rawTarget}`);
+  }
+
+  const dp = req.caller?.devicePrincipal;
+  if (dp && !isDeviceResourceAllowed(dp, "agent", resolvedAgentId)) {
+    return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
+  }
+
+  if (!deps.canonicalDb) {
+    const nowMs = deps.now ? deps.now() : Date.now();
+    const b = Math.max(1, Math.min(168, buckets ?? 42));
+    const bucketMs = bucket === "5m" ? 300_000 : bucket === "4h" ? 14_400_000 : 3_600_000;
+    const fromMs = nowMs - bucketMs * b;
+    return ok({
+      agentId: resolvedAgentId,
+      bucket,
+      end: new Date(nowMs).toISOString(),
+      points: Array.from({ length: b }, (_, i) => ({
+        start: new Date(fromMs + i * bucketMs).toISOString(),
+        count: 0,
+      })),
+    });
+  }
+
+  const store = await deps.canonicalDb();
+  const result = await querySingleAgentActivityHistory(store, {
+    agentId: resolvedAgentId,
+    bucket,
+    buckets,
+    nowMs: deps.now ? deps.now() : Date.now(),
+  });
+  return ok(result);
 };
 
 export const postAgent: Handler = async ({ deps, ...rest }) => {

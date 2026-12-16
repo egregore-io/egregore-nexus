@@ -2521,6 +2521,7 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
     return {};
   }
   if (method === "GET" && (
+    /^\/api\/v1\/agents\/[^/]+\/activity$/.test(path) ||
     /^\/api\/v1\/agents\/[^/]+$/.test(path) ||
     /^\/api\/v1\/agents\/[^/]+\/runtimes$/.test(path) ||
     path === "/api/v1/runtimes"
