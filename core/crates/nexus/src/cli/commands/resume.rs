@@ -26,6 +26,9 @@ pub struct ResumeArgs {
     /// Switch to and resume in headed interactive PTY mode on the same native conversation.
     #[arg(long, conflicts_with = "headless")]
     pub headed: bool,
+    /// Optional path to a JSON file containing a freshly resolved LaunchConfig v1 payload.
+    #[arg(long = "launch-config-file", value_name = "path")]
+    pub launch_config_file: Option<std::path::PathBuf>,
 }
 
 /// Result printed after a successful detached revive.
@@ -52,8 +55,18 @@ pub async fn resume(store: &StoreClient, read: &ReadClient, a: ResumeArgs, json:
             super::switch::render_switch,
         );
     }
+    let launch_config = match a.launch_config_file.as_ref() {
+        Some(path) => match super::lifecycle::read_launch_config_file(path) {
+            Ok(cfg) => Some(cfg),
+            Err(message) => {
+                eprintln!("error: {message}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
     render::finish_with(
-        resume_target(store, read, &a.target).await,
+        resume_target(store, read, &a.target, launch_config).await,
         json,
         render_resume,
     )
@@ -63,6 +76,7 @@ async fn resume_target(
     store: &StoreClient,
     read: &ReadClient,
     target: &str,
+    launch_config: Option<nexus_contracts::LaunchConfig>,
 ) -> Result<ResumeResponse, ContractError> {
     let plan = read.resume_revive_plan(target).await?;
     let headless = plan.spawn.headless;
@@ -72,7 +86,7 @@ async fn resume_target(
             command_kinds::harness::REVIVE,
             &ReviveRequest {
                 session_id: plan.session_id.clone(),
-                launch_config: None,
+                launch_config,
             },
         )
         .await?;

@@ -224,6 +224,24 @@ impl CodexAdapter {
                         Ok(())
                     })?;
                 }
+                if let Some(instr) = cfg.instructions.as_ref() {
+                    update_codex_config_env(&mut command, |object| {
+                        let existing = object
+                            .get("developer_instructions")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned);
+                        if let Some(merged) = nexus_common::merge_standing_instructions_text(
+                            existing.as_deref(),
+                            Some(instr),
+                        ) {
+                            object.insert(
+                                "developer_instructions".to_string(),
+                                serde_json::Value::String(merged),
+                            );
+                        }
+                        Ok(())
+                    })?;
+                }
                 if let Some(cwd) = ctx.cwd.as_deref() {
                     let skills_root = Path::new(cwd).join(".codex").join("skills");
                     nexus_common::materialize_managed_launch_skills(&skills_root, &cfg.skills)

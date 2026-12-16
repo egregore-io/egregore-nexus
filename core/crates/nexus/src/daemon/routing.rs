@@ -980,8 +980,17 @@ async fn route_restart(
 ) -> Result<Value, RpcError> {
     require_operator_authority(state, caller, "restart").await?;
     let request: nexus_contracts::RestartRequest = parse(&req.params)?;
+    if request.launch_config.is_some()
+        && caller
+            .as_ref()
+            .is_some_and(super::device_authority::is_verified_device_caller)
+    {
+        return Err(unauthorized(
+            "launchConfig is restricted to owner operator restarts",
+        ));
+    }
     let response = state
-        .restart_runtime(&request.session_id)
+        .restart_runtime(&request.session_id, request.launch_config.as_ref())
         .await
         .map_err(|error| contract_to_rpc(&error))?;
     Ok(serde_json::to_value(response).unwrap())

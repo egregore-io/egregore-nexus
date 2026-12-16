@@ -92,6 +92,7 @@ impl AppState {
     pub(crate) async fn restart_runtime(
         &self,
         session: &SessionId,
+        launch_config: Option<&nexus_contracts::LaunchConfig>,
     ) -> Result<nexus_contracts::SwitchModeResponse, ContractError> {
         let row = Sessions::new(&self.store)
             .find_by_session_id(session)
@@ -100,11 +101,34 @@ impl AppState {
             .ok_or_else(|| {
                 NexusError::NotFound(format!("switch target session {session}")).to_contract_error()
             })?;
+        let mut launch_cfg_guard = if let Some(cfg) = launch_config {
+            let agent_id = row.agent_id.as_deref().ok_or_else(|| {
+                NexusError::Invalid(format!(
+                    "cannot apply launchConfig on restart of {session}: target has no durable agent identity"
+                ))
+                .to_contract_error()
+            })?;
+            Some(
+                crate::daemon::launch_config::apply_launch_config_before_spawn(
+                    std::path::Path::new(&self.nexus_home),
+                    session,
+                    agent_id,
+                    cfg,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         let req = nexus_contracts::SwitchModeRequest {
             session_id: session.clone(),
             headless: row.transport.as_deref() == Some("acp"),
         };
-        self.switch_runtime_mode_inner(req, true).await
+        let resp = self.switch_runtime_mode_inner(req, true).await?;
+        if let Some(ref mut guard) = launch_cfg_guard {
+            guard.commit();
+        }
+        Ok(resp)
     }
 
     async fn switch_runtime_mode_inner(

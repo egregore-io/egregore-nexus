@@ -44,6 +44,7 @@ fn codex_acp_auto_approves_only_nexus_bus_tools_in_codex_config() {
             hub_grants: Vec::new(),
             skills: Vec::new(),
             settings: None,
+            instructions: None,
         }),
         ..LaunchCtx::default()
     };

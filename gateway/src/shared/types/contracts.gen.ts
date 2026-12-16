@@ -1833,6 +1833,18 @@ export interface LaunchSkillSpec {
 	content: string;
 }
 
+/**
+ * Resolved standing instructions (Global Team Rules + Project + Role + Agent layers)
+ * delivered at agent boot/revive via native harness channels and proxy overlay.
+ */
+export interface LaunchStandingInstructions {
+	text: string;
+	sha256?: string;
+	roleId?: string;
+	projectId?: string;
+	versionTag?: string;
+}
+
 /** Bounded per-agent launch configuration handed from the Lens Nexus plugin (or CLI) to Nexus. */
 export interface LaunchConfig {
 	version: number;
@@ -1844,6 +1856,8 @@ export interface LaunchConfig {
 	hubGrants?: LaunchHubGrant[];
 	/** Resolved skills materialized launch-locally without polluting global config or shared repos. */
 	skills?: LaunchSkillSpec[];
+	/** Resolved standing instructions compiled from Global Team Rules + Project + Role + Agent. */
+	instructions?: LaunchStandingInstructions;
 }
 
 /** `nexus thread leave <name>` (caller leaves). */
@@ -2313,6 +2327,13 @@ export enum AgentUpdateKind {
 	 * `nexus.compaction`.
 	 */
 	Compaction = "compaction",
+	/**
+	 * Tiered delivery confirmation or upstream proxy/turn error (T-1422). `data`:
+	 * `{"kind": "input_seen" | "proxy_error" | "hook_seen" | "turn_error", "tier": "proxy" | "hook" | "pact" | "acp",
+	 * "state": "sent" | "in_context" | "failed", "agentId"?, "sessionId", "clientMessageId"?,
+	 * "provider"?, "status"?, "errorKind"?, "retryAfterMs"?, "reason"?, "ts"}`.
+	 * Carried to clients as AG-UI CUSTOM `nexus.delivery_status`.
+	 */
 	DeliveryStatus = "delivery_status",
 }
 
@@ -2762,6 +2783,8 @@ export interface Response {
  */
 export interface RestartRequest {
 	sessionId: SessionId;
+	/** Optional freshly resolved per-agent launch config handed over on explicit operator restart. */
+	launchConfig?: LaunchConfig;
 }
 
 /**

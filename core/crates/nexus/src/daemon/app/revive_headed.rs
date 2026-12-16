@@ -2005,7 +2005,7 @@ impl AppState {
                 prep,
                 obs,
                 cwd,
-                env,
+                mut env,
                 resume_model,
                 fallback,
                 extra_workspace_dirs,
@@ -2016,6 +2016,16 @@ impl AppState {
                     .as_ref()
                     .ok_or_else(|| SpawnRuntimeError::Other(pty_err("missing concrete agent")))?;
                 let mcp_hub = m.mcp_hub.clone();
+                let headless_proxy_attached = match self
+                    .prepare_headless_proxy_env(&m.kind, m.agent_id(), &m.row.session_id, &mut env)
+                    .await
+                {
+                    Ok(attached) => attached,
+                    Err(error) => {
+                        m.revoke_mcp_hub_now().await;
+                        return Err(SpawnRuntimeError::Other(error));
+                    }
+                };
                 let res = agent
                     .spawn_unpublished_session_with_cleanup_evidence(
                         m.row.session_id.clone(),
@@ -2037,6 +2047,10 @@ impl AppState {
                 match res {
                     Ok(u) => Ok(Some(UnpublishedRuntime::Acp(m, u, obs))),
                     Err(failure) => {
+                        if headless_proxy_attached {
+                            self.detach_headless_proxy_route(m.kind.as_str(), &m.row.session_id)
+                                .await;
+                        }
                         m.revoke_mcp_hub_now().await;
                         if failure.native_owner_absent {
                             Err(SpawnRuntimeError::NativeAbsent(failure.error))
@@ -2078,6 +2092,28 @@ impl AppState {
                 } else {
                     m.mcp_hub.clone()
                 };
+                let mut codex_proxy_attached = false;
+                if !adopt_existing_mux
+                    && crate::daemon::proxy_control::codex_route::proxy_codex_enabled()
+                {
+                    match crate::daemon::proxy_control::codex_route::prepare_codex_proxy_route(
+                        self,
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        &m.row.session_id.0,
+                    )
+                    .await
+                    {
+                        Ok(route) => {
+                            supervisor.attach_codex_proxy_route(m.row.session_id.clone(), route);
+                            codex_proxy_attached = true;
+                        }
+                        Err(error) => {
+                            m.revoke_mcp_hub_now().await;
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
+                }
                 match supervisor
                     .spawn_unpublished_codex_appserver_with_mcp_hub(
                         m.target(&rep, size),
@@ -2097,6 +2133,13 @@ impl AppState {
                 {
                     Ok(u) => Ok(Some(UnpublishedRuntime::CodexAppServer(m, u, obs))),
                     Err(err) => {
+                        if codex_proxy_attached {
+                            if let Some(route) =
+                                supervisor.detach_codex_proxy_route(&m.row.session_id)
+                            {
+                                let _ = route.retire().await;
+                            }
+                        }
                         m.revoke_mcp_hub_now().await;
                         Err(map_pty_spawn_error(err))
                     }

@@ -320,28 +320,31 @@ pub async fn prepare_agy_proxy_route(
         crate::daemon::account_launch::lookup_account_ref(&state.store, agent_id, "antigravity")
             .await;
 
+    let mut launch_payload = json!({
+        "binding": {
+            "bindingId": binding_id,
+            "agentId": agent_id,
+            "sessionId": session_id,
+            "runtimeId": runtime_id,
+            "incarnation": 1,
+            "launchGeneration": 1,
+            "harness": "agy",
+            "accountRef": account_ref,
+        },
+        "routeToken": route_token,
+        "protocol": "google.cloudcode",
+        "routeSuffix": "antigravity",
+        "ownershipRevision": 1,
+        "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
+        "nativeInstanceDigest": null,
+    });
+    super::insert_standing_instructions(
+        &mut launch_payload,
+        std::path::Path::new(&state.nexus_home()),
+        session_id,
+    );
     client
-        .launch(
-            &instance_id,
-            &json!({
-                "binding": {
-                    "bindingId": binding_id,
-                    "agentId": agent_id,
-                    "sessionId": session_id,
-                    "runtimeId": runtime_id,
-                    "incarnation": 1,
-                    "launchGeneration": 1,
-                    "harness": "agy",
-                    "accountRef": account_ref,
-                },
-                "routeToken": route_token,
-                "protocol": "google.cloudcode",
-                "routeSuffix": "antigravity",
-                "ownershipRevision": 1,
-                "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
-                "nativeInstanceDigest": null,
-            }),
-        )
+        .launch(&instance_id, &launch_payload)
         .await
         .map_err(|err| refusal("proxy_unavailable", &format!("proxy launch failed: {err}")))?;
 
@@ -426,28 +429,32 @@ pub async fn restore_agy_proxy_route(
     let next_revision = record.ownership_revision.saturating_add(1);
     let now_ms = system_clock_ms();
 
+    let mut rebind_payload = json!({
+        "binding": {
+            "bindingId": record.binding_id,
+            "agentId": record.agent_id,
+            "sessionId": record.session_id,
+            "runtimeId": record.runtime_id,
+            "incarnation": record.incarnation,
+            "launchGeneration": record.launch_generation,
+            "harness": "agy",
+        },
+        "routeToken": record.route_token,
+        "protocol": "google.cloudcode",
+        "routeSuffix": "antigravity",
+        "ownershipRevision": next_revision,
+        "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
+        "nativeInstanceDigest": record.native_instance_digest,
+        "firstRequestWitnessId": record.first_request_witness_id,
+    });
+    super::insert_standing_instructions(
+        &mut rebind_payload,
+        Path::new(state.nexus_home()),
+        session_id,
+    );
+
     client
-        .rebind(
-            &ready.instance_id,
-            &json!({
-                "binding": {
-                    "bindingId": record.binding_id,
-                    "agentId": record.agent_id,
-                    "sessionId": record.session_id,
-                    "runtimeId": record.runtime_id,
-                    "incarnation": record.incarnation,
-                    "launchGeneration": record.launch_generation,
-                    "harness": "agy",
-                },
-                "routeToken": record.route_token,
-                "protocol": "google.cloudcode",
-                "routeSuffix": "antigravity",
-                "ownershipRevision": next_revision,
-                "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
-                "nativeInstanceDigest": record.native_instance_digest,
-                "firstRequestWitnessId": record.first_request_witness_id,
-            }),
-        )
+        .rebind(&ready.instance_id, &rebind_payload)
         .await
         .map_err(|err| refusal("proxy_unavailable", &format!("proxy rebind failed: {err}")))?;
 

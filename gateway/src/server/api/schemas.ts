@@ -15,6 +15,7 @@ import {
   Kind,
   AgentAccessRole,
   AutoReplyMode,
+  LaunchGrantEffect,
   RecoveryDesired,
   RecoveryStatus,
 } from "@shared/types";
@@ -103,6 +104,9 @@ const LAUNCH_HUB_GRANT_TARGET_RE = /^(\*|[A-Za-z0-9_-]{1,64}(\/[A-Za-z0-9_-]{1,6
 const MAX_LAUNCH_SETTINGS_BYTES = 64 * 1024;
 const MAX_LAUNCH_SETTINGS_DEPTH = 64;
 const MAX_LAUNCH_SKILL_BYTES = 64 * 1024;
+const MAX_LAUNCH_INSTRUCTIONS_BYTES = 64 * 1024;
+const LAUNCH_INSTRUCTIONS_SHA_RE = /^[0-9a-fA-F]{1,64}$/;
+const NO_CONTROL_CHARS_RE = /^[^\u0000-\u001f\u007f-\u009f]+$/;
 
 function hasNoNulAndBoundedDepth(val: unknown, depth: number): boolean {
   if (depth > MAX_LAUNCH_SETTINGS_DEPTH) return false;
@@ -152,7 +156,7 @@ export const launchMcpServerSpecSchema = z.discriminatedUnion("type", [
 
 export const launchHubGrantSchema = z.object({
   target: z.string().trim().regex(LAUNCH_HUB_GRANT_TARGET_RE, "invalid hub grant target"),
-  effect: z.enum(["allow", "deny"]),
+  effect: z.nativeEnum(LaunchGrantEffect),
 }).strict();
 
 export const launchSkillSpecSchema = z.object({
@@ -164,6 +168,42 @@ export const launchSkillSpecSchema = z.object({
     (content) => Buffer.byteLength(content, "utf8") <= MAX_LAUNCH_SKILL_BYTES,
     "skill content exceeds 64 KiB limit",
   ),
+}).strict();
+
+export const launchStandingInstructionsSchema = z.object({
+  text: z
+    .string()
+    .refine((v) => v.trim().length > 0, "launchConfig.instructions.text must not be empty")
+    .refine((v) => !v.includes("\0"), "launchConfig.instructions.text must not contain NUL")
+    .refine(
+      (v) => Buffer.byteLength(v, "utf8") <= MAX_LAUNCH_INSTRUCTIONS_BYTES,
+      "launchConfig.instructions.text exceeds 64 KiB limit",
+    ),
+  sha256: z
+    .string()
+    .regex(LAUNCH_INSTRUCTIONS_SHA_RE, "launchConfig.instructions.sha256 must be 1..=64 hex chars")
+    .optional(),
+  roleId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .regex(NO_CONTROL_CHARS_RE, "invalid roleId")
+    .optional(),
+  projectId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .regex(NO_CONTROL_CHARS_RE, "invalid projectId")
+    .optional(),
+  versionTag: z
+    .string()
+    .trim()
+    .min(1)
+    .max(160)
+    .regex(NO_CONTROL_CHARS_RE, "invalid versionTag")
+    .optional(),
 }).strict();
 
 export const launchConfigSchema = z.object({
@@ -205,6 +245,7 @@ export const launchConfigSchema = z.object({
       "duplicate skill names are not allowed",
     )
     .optional(),
+  instructions: launchStandingInstructionsSchema.optional(),
 }).strict();
 
 /** POST /agents → launch (admin.spawn) */
@@ -227,7 +268,12 @@ export const lifecycleExactIdSchema = z.string().min(1).max(256)
 export const agentLifecycleSchema = z.discriminatedUnion("action", [
   z.object({
     sessionId: lifecycleExactIdSchema,
-    action: z.enum(["restart", "stop", "resume"]),
+    action: z.literal("stop"),
+  }).strict(),
+  z.object({
+    sessionId: lifecycleExactIdSchema,
+    action: z.enum(["restart", "resume"]),
+    launchConfig: launchConfigSchema.optional(),
   }).strict(),
   z.object({
     sessionId: lifecycleExactIdSchema,

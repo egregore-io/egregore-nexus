@@ -1786,6 +1786,35 @@ describe("public API — EXTENDED surface dispatches to command ingress", () => 
     ]);
   });
 
+  it("POST /api/v1/agents forwards launchConfig.instructions for owner operator", async () => {
+    const commands = makeCommandSpy();
+    const launchConfig = {
+      version: 1,
+      instructions: {
+        text: "# Team Rules\nRCA before edits.",
+        sha256: "0123456789abcdef",
+        roleId: "builder",
+        projectId: "proj_nexus",
+      },
+    };
+    const res = await handle(
+      req({
+        method: "POST",
+        path: "/api/v1/agents",
+        body: { kind: "claude", name: "worker-1", launchConfig },
+      }),
+      deps(undefined, commands),
+    );
+    expect([200, 201]).toContain(res.status);
+    expect(commands.calls).toEqual([
+      {
+        kind: COMMAND_KINDS.adminSpawn,
+        req: { kind: "claude", name: "worker-1", launchConfig },
+        caller: API_CALLER,
+      },
+    ]);
+  });
+
   it.each(
     ["claude", "codex", "opencode", "hermes"].flatMap((kind) =>
       [false, true].map((headless) => ({ kind, headless })),

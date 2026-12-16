@@ -3172,6 +3172,21 @@ pub fn write_launch_bridge_with_launch_config(
     let desired_skills = launch_config.map(|c| c.skills.as_slice()).unwrap_or(&[]);
     let skills_root = ensure_chain_no_symlink(&pdir, &["skills"], 0o700)?;
     nexus_common::materialize_managed_launch_skills(&skills_root, desired_skills)?;
+    let desired_instructions = launch_config.and_then(|c| c.instructions.as_ref());
+    if desired_instructions.is_some() {
+        let rules_dir = ensure_chain_no_symlink(&pdir, &["rules"], 0o700)?;
+        nexus_common::materialize_standing_instructions_file(
+            &rules_dir,
+            "AGENTS.md",
+            desired_instructions,
+        )?;
+    } else if pdir.join("rules").exists() {
+        nexus_common::materialize_standing_instructions_file(
+            &pdir.join("rules"),
+            "AGENTS.md",
+            None,
+        )?;
+    }
 
     let Some(cfg) = launch_config else {
         return Ok(nexus_settings);
