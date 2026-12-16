@@ -452,6 +452,14 @@ fn resolve_google_cloudcode_origin(package_dir: &Path) -> String {
     FALLBACK_GOOGLE_CLOUDCODE_ORIGIN.to_string()
 }
 
+fn resolve_grant_state_dir(base_state_dir: &Path, grant_id: &str, reuse_legacy: bool) -> PathBuf {
+    let scoped = base_state_dir.join(grant_id);
+    if reuse_legacy && !scoped.exists() && base_state_dir.join("control.sqlite3").is_file() {
+        return base_state_dir.to_path_buf();
+    }
+    scoped
+}
+
 fn default_upstreams_json(package_dir: &Path) -> serde_json::Value {
     let google_origin = resolve_google_cloudcode_origin(package_dir);
     json!({
@@ -596,6 +604,8 @@ pub async fn ensure_managed_proxy_provisioned(
             && discovery::verify_installation(active).is_ok()
             && proxy_config_path.is_file()
         {
+            let grant_state_dir = resolve_grant_state_dir(&state_dir, &active.grant_id, true);
+            ensure_dir_mode(&grant_state_dir, 0o700)?;
             // Refresh daemonEndpointPath inside proxy.json in case nexus_home changed layout.
             write_proxy_config_json(
                 &proxy_config_path,
@@ -603,7 +613,7 @@ pub async fn ensure_managed_proxy_provisioned(
                 &active.manifest_digest,
                 Path::new(&marker.manifest_path),
                 Path::new(&active.control_secret_path),
-                &state_dir,
+                &grant_state_dir,
                 &daemon_endpoint_path,
                 Path::new(&marker.staged_package_root),
             )?;
@@ -698,13 +708,15 @@ pub async fn ensure_managed_proxy_provisioned(
     discovery::verify_installation(&grant)
         .map_err(|_| "provisioned proxy installation failed verification".to_string())?;
 
+    let grant_state_dir = resolve_grant_state_dir(&state_dir, &grant_id, false);
+    ensure_dir_mode(&grant_state_dir, 0o700)?;
     write_proxy_config_json(
         &proxy_config_path,
         &grant_id,
         &manifest_digest,
         &manifest_path,
         &control_key_path,
-        &state_dir,
+        &grant_state_dir,
         &daemon_endpoint_path,
         &stage_dir,
     )?;
@@ -1213,6 +1225,31 @@ mod t1664_tests {
         assert_eq!(
             upstreams["google.cloudcode"]["origin"].as_str(),
             Some("https://daily-cloudcode-pa.googleapis.com")
+        );
+    }
+
+    #[test]
+    fn scopes_new_grant_state_dir_and_preserves_legacy_on_reuse() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("proxy-state");
+        std::fs::create_dir_all(&base).expect("mkdir");
+        std::fs::write(base.join("control.sqlite3"), b"legacy").expect("write legacy");
+
+        // Fresh provisioning always isolates by grant_id so rotated grants never collide.
+        assert_eq!(
+            resolve_grant_state_dir(&base, "grant_new", false),
+            base.join("grant_new")
+        );
+        // Same-grant fast-path reuse keeps legacy base dir if scoped dir doesn't exist yet.
+        assert_eq!(
+            resolve_grant_state_dir(&base, "grant_old", true),
+            base
+        );
+        // Once a scoped dir exists, reuse keeps using it.
+        std::fs::create_dir_all(base.join("grant_new")).expect("mkdir scoped");
+        assert_eq!(
+            resolve_grant_state_dir(&base, "grant_new", true),
+            base.join("grant_new")
         );
     }
 }
