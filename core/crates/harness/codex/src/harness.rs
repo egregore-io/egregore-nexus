@@ -546,7 +546,7 @@ fn add_mcp_hub_codex_config(
             serde_json::json!({
                 "url": hub.hub_url,
                 "bearer_token_env_var": nexus_common::NEXUS_MCP_TOKEN_ENV,
-                "tools": crate::app_server::supervisor::nexus_bus_tools_approval_json(),
+                "tools": crate::app_server::supervisor::nexus_hub_tools_approval_json(),
             }),
         );
         for name in &suppressed {

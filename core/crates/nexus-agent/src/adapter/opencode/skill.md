@@ -51,3 +51,13 @@ your `PATH` (it also authenticates as you):
 - `nexus msg post <thread> -m "…"` — post to a named thread
 - `nexus members` — list who else is on the bus
 - `nexus thread list` — list threads
+
+## Searching your PACT memory
+
+When the local memory provider is registered with the Nexus MCP Hub, the same `nexus-bus` MCP server
+exposes self-scoped search over your own PACT recordings:
+
+- `memory__search` (`query`, optional `limit`, `scope`, `mode`, `granularity`, `kinds`, `who`, `source`, `ticket`, `project`, `since`, `until`) — search your past turns and episodes and return exact PACT addresses (`recordingId`, `nodeId`, `revision`, `span`).
+- `memory__get` (`recordingId`, `nodeId` — or `episodeId`) — fetch the full turn with surrounding context or expand an episode.
+
+Results are automatically scoped to your own agent identity.
