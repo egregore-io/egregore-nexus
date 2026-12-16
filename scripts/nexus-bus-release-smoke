@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -173,9 +174,11 @@ PACT_PURE_PYTHON_MODULES: tuple[str, ...] = (
     "test_protocol",
     "test_hook_codec",
 )
-PACT_OPTIONAL_MODULES: tuple[str, ...] = (
-    "test_t1653_delivery_status",
-)
+
+
+def _unittest_ran_count(output: str) -> int:
+    matches = re.findall(r"^Ran (\d+) tests? in ", output, flags=re.M)
+    return sum(int(m) for m in matches)
 
 
 def run_pact_recorder_contracts(root: Path, pact_python: str | None = None) -> ScenarioResult:
@@ -200,25 +203,22 @@ def run_pact_recorder_contracts(root: Path, pact_python: str | None = None) -> S
         py_paths.append(env["PYTHONPATH"])
     env["PYTHONPATH"] = os.pathsep.join(py_paths)
 
-    has_pactree = (
+    # Probe the actual native pact.append.v1 capability (not bare `import pactree`).
+    has_native = (
         subprocess.run(
-            [py_exe, "-c", "import pactree"],
+            [py_exe, "-c", "from nexus_pact_recorder.native import load_native; load_native()"],
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         ).returncode
         == 0
     )
-    if has_pactree:
+    if has_native:
         cmd = [py_exe, "-m", "unittest", "discover", "-s", str(tests_dir), "-p", "test_*.py"]
-        mode_desc = "full pact-recorder unittest discovery (native pactree available)"
+        mode_desc = "full pact-recorder unittest discovery (native pact.append.v1 available)"
     else:
-        modules = list(PACT_PURE_PYTHON_MODULES)
-        for opt in PACT_OPTIONAL_MODULES:
-            if (tests_dir / f"{opt}.py").is_file():
-                modules.append(opt)
-        cmd = [py_exe, "-m", "unittest", *modules]
-        mode_desc = f"{len(modules)} pure-Python pact-recorder contract modules"
+        cmd = [py_exe, "-m", "unittest", *PACT_PURE_PYTHON_MODULES]
+        mode_desc = f"{len(PACT_PURE_PYTHON_MODULES)} pure-Python pact-recorder contract modules"
 
     proc = subprocess.run(
         cmd,
@@ -228,22 +228,23 @@ def run_pact_recorder_contracts(root: Path, pact_python: str | None = None) -> S
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
+    ran = _unittest_ran_count(proc.stdout)
     dur = int((time.monotonic() - started) * 1000)
-    if proc.returncode != 0:
+    if proc.returncode != 0 or ran <= 0:
         tail = "\n".join(proc.stdout.splitlines()[-25:])
         return ScenarioResult(
             id="pact-recorder-contracts",
             layer="contracts",
             status="fail",
             duration_ms=dur,
-            detail=f"unittest exit {proc.returncode}:\n{tail}",
+            detail=f"unittest exit {proc.returncode} (ran={ran}):\n{tail}",
         )
     return ScenarioResult(
         id="pact-recorder-contracts",
         layer="contracts",
         status="pass",
         duration_ms=dur,
-        detail=f"{mode_desc} passed",
+        detail=f"{mode_desc} passed ({ran} tests)",
     )
 
 
@@ -259,6 +260,11 @@ def _clean_nexus_env(home: Path) -> dict[str, str]:
         "NEXUS_RUNTIME_ID",
         "NEXUS_GATEWAY_URL",
         "NEXUS_SOCKET",
+        "NEXUS_REST_TOKEN",
+        "NEXUS_RUNTIME_CREDENTIAL",
+        "NEXUS_KIND",
+        "NEXUS_TIER",
+        "NEXUS_MCP_HUB_ADMIN_TOKEN",
     ):
         env.pop(key, None)
     env["NEXUS_HOME"] = str(home)
@@ -401,14 +407,14 @@ def run_live_e2e(binary: Path) -> list[ScenarioResult]:
     daemon_log = tmp_root / "daemon.log"
 
     def start_daemon() -> subprocess.Popen[str]:
-        log_fh = daemon_log.open("a", encoding="utf-8")
-        return subprocess.Popen(
-            [str(binary), "daemon", "run"],
-            env=_clean_nexus_env(tmp_root),
-            stdout=log_fh,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
+        with daemon_log.open("a", encoding="utf-8") as log_fh:
+            return subprocess.Popen(
+                [str(binary), "daemon", "run"],
+                env=_clean_nexus_env(tmp_root),
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
 
     try:
         # 1. Boot isolated daemon
@@ -451,19 +457,23 @@ def run_live_e2e(binary: Path) -> list[ScenarioResult]:
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            time.sleep(0.5)
-            send_proc = _run_nexus(
-                binary,
-                ["send", "--to", recipient, "-m", canary_live, "--json"],
-                env=_identity_env(tmp_root, name=sender, key=sender_key, project=project),
-                timeout=10.0,
-            )
-            if send_proc.returncode != 0:
-                listener.kill()
-                raise RuntimeError(f"send failed: {send_proc.stderr.strip() or send_proc.stdout.strip()}")
-            out, err = listener.communicate(timeout=12.0)
-            if listener.returncode != 0:
-                raise RuntimeError(f"listener exit {listener.returncode}: {err.strip() or out.strip()}")
+            try:
+                time.sleep(0.5)
+                send_proc = _run_nexus(
+                    binary,
+                    ["send", "--to", recipient, "-m", canary_live, "--json"],
+                    env=_identity_env(tmp_root, name=sender, key=sender_key, project=project),
+                    timeout=10.0,
+                )
+                if send_proc.returncode != 0:
+                    raise RuntimeError(f"send failed: {send_proc.stderr.strip() or send_proc.stdout.strip()}")
+                out, err = listener.communicate(timeout=12.0)
+                if listener.returncode != 0:
+                    raise RuntimeError(f"listener exit {listener.returncode}: {err.strip() or out.strip()}")
+            finally:
+                if listener.poll() is None:
+                    listener.kill()
+                    listener.wait(timeout=5.0)
             hits = out.count(canary_live)
             if hits != 1:
                 raise RuntimeError(f"expected canary once in listener output, saw {hits}")
