@@ -207,6 +207,7 @@ import {
 } from "@shared/types";
 import { dottedEntityKind } from "@server/identity/entityKind";
 import {
+  listTransportSecretKeys,
   removeTransportSecret,
   setTransportSecret,
 } from "@server/transport/secrets";
@@ -2703,6 +2704,32 @@ export const postTransportSecret: Handler = async ({ deps, ...rest }) => {
 export const deleteTransportSecret: Handler = async ({ deps, params }) => {
   if (!deps.canonicalDb) throw new GatewayError(503, "canonical Gateway store is unavailable");
   return ok(await removeTransportSecret(await deps.canonicalDb(), params.key ?? ""));
+};
+
+function secretReferenceLabel(key: string): string {
+  const raw = key.replace(/^secret:\/\//, "").replace(/[_-]+/g, " ").trim();
+  if (!raw) return key;
+  return raw.charAt(0).toUpperCase() + raw.slice(1);
+}
+
+/**
+ * T-1530: Secrets vault inventory (names/refs only — NEVER values, lengths,
+ * hashes, or previews).
+ */
+export const getAdminSecrets: Handler = async ({ deps, req }) => {
+  if (!deps.canonicalDb) throw new GatewayError(503, "canonical Gateway store is unavailable");
+  if (req.caller?.devicePrincipal || req.caller?.access === "peer") {
+    return fail(403, "admin authority required");
+  }
+  const keys = await listTransportSecretKeys(await deps.canonicalDb());
+  const secrets = keys.map((key) => ({
+    ref: key.startsWith("secret://") ? key : `secret://${key}`,
+    label: secretReferenceLabel(key),
+    linked: true,
+    usedBy: [{ kind: "transport" as const, label: "Transport" }],
+    agents: [] as Array<{ agentId: string; name: string; project: string | null }>,
+  }));
+  return ok({ secrets });
 };
 
 /** HTTP and socket subscriptions share this handler. Only the destination resolves a name. */
