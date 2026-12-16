@@ -2979,7 +2979,7 @@ export const getAdminProxyActivity: Handler = async ({ deps, req }) => {
     : [];
   const runtimes = deps.nowStore
     ? deps.nowStore.getRuntimes({ includeStopped: true }).map((rt) => ({
-        sessionId: rt.sessionId ?? null,
+        runtimeId: rt.runtimeId ?? null,
         agentId: rt.agentId ?? null,
         name: rt.name ?? null,
         harness: rt.harness ?? null,

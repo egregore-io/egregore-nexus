@@ -29,8 +29,12 @@ afterEach(() => {
   }
 });
 
-function writeProxyConfig(home: string, extra: Record<string, unknown> = {}): void {
-  const dir = path.join(home, "runtime", "proxy");
+function writeProxyConfig(
+  home: string,
+  extra: Record<string, unknown> = {},
+  relDir = path.join("runtime", "proxy-supervisor"),
+): void {
+  const dir = path.join(home, relDir);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   fs.writeFileSync(
     path.join(dir, "proxy.json"),
@@ -104,6 +108,21 @@ describe("T-1529 GET /api/v1/admin/proxy/activity & /api/v1/admin/proxy/policy",
     expect(body.points).toHaveLength(48);
     expect(body.routes).toEqual([]);
     expect(fs.existsSync(nexusLogsDbPath(home))).toBe(false);
+
+    // Idle zero-config supervised proxy (`runtime/proxy-supervisor/proxy.json`) reports configured.
+    writeProxyConfig(home);
+    const configuredRes = await handle(
+      {
+        method: "GET",
+        path: "/api/v1/admin/proxy/activity",
+        query: {},
+        headers: {},
+        caller: ADMIN_CALLER,
+      },
+      deps,
+    );
+    expect(configuredRes.status).toBe(200);
+    expect((configuredRes.body as { proxyStatus: string }).proxyStatus).toBe("configured");
   });
 
   it("aggregates bucketed proxy traffic, active routes, spool drain, and enforces strict secret/symlink hygiene", async () => {
@@ -197,7 +216,7 @@ describe("T-1529 GET /api/v1/admin/proxy/activity & /api/v1/admin/proxy/policy",
         ],
         getRuntimes: () => [
           {
-            sessionId: "s_claude",
+            runtimeId: "rt_claude",
             agentId: "a_claude",
             name: "trisha",
             harness: "claude",
@@ -207,7 +226,7 @@ describe("T-1529 GET /api/v1/admin/proxy/activity & /api/v1/admin/proxy/policy",
             remote: false,
           },
           {
-            sessionId: "s_codex",
+            runtimeId: "rt_codex_other",
             agentId: "a_codex",
             name: "theo",
             harness: "codex",

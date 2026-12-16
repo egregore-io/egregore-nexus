@@ -108,6 +108,7 @@ export interface AdminProxyPolicyResponse {
 }
 
 export interface ProxyLiveRuntimeLike {
+  runtimeId?: string | null;
   sessionId?: string | null;
   agentId?: string | null;
   name?: string | null;
@@ -182,6 +183,7 @@ interface ProxyConfigInspection {
 
 function inspectProxyConfig(nexusHome: string): ProxyConfigInspection {
   const candidates = [
+    path.join(nexusHome, "runtime", "proxy-supervisor", "proxy.json"),
     path.join(nexusHome, "runtime", "proxy", "proxy.json"),
     path.join(nexusHome, "plugins", "egregore.proxy", "proxy.json"),
   ];
@@ -205,6 +207,7 @@ function inspectProxyConfig(nexusHome: string): ProxyConfigInspection {
 
 interface PersistedRouteMeta {
   sessionId: string;
+  runtimeId: string;
   agentId: string | null;
   harness: string;
   accountRef: string | null;
@@ -235,6 +238,10 @@ function readPersistedProxyRoutes(nexusHome: string): PersistedRouteMeta[] {
       if (!parsed) continue;
       const sessionId = typeof parsed.sessionId === "string" ? parsed.sessionId.trim() : "";
       if (!sessionId) continue;
+      const runtimeId =
+        typeof parsed.runtimeId === "string" && parsed.runtimeId.trim()
+          ? parsed.runtimeId.trim()
+          : sessionId;
       const agentId =
         typeof parsed.agentId === "string" && parsed.agentId.trim()
           ? parsed.agentId.trim()
@@ -254,6 +261,7 @@ function readPersistedProxyRoutes(nexusHome: string): PersistedRouteMeta[] {
       }
       out.push({
         sessionId,
+        runtimeId,
         agentId,
         harness: spec.harness,
         accountRef,
@@ -493,21 +501,49 @@ export function queryAdminProxyActivity(
 
   // Index live runtimes and member names so route rows carry current status & labels.
   const nameByAgentId = new Map<string, string>();
+  const agentIdByMemberSession = new Map<string, string>();
   for (const member of opts.members ?? []) {
     if (member.remote) continue;
     const aid = member.agentId?.trim();
     const nm = member.name?.trim();
+    const sid = member.sessionId?.trim();
     if (aid && nm) nameByAgentId.set(aid, nm);
+    if (sid && aid) agentIdByMemberSession.set(sid, aid);
   }
-  const runtimeBySession = new Map<string, ProxyLiveRuntimeLike>();
+  const runtimeById = new Map<string, ProxyLiveRuntimeLike>();
+  const runtimeByAgentId = new Map<string, ProxyLiveRuntimeLike>();
+  const isRuntimeActive = (rt: ProxyLiveRuntimeLike): boolean =>
+    rt.active !== false && !rt.stoppedAt;
   for (const rt of opts.runtimes ?? []) {
     if (rt.remote) continue;
+    const rid = rt.runtimeId?.trim();
     const sid = rt.sessionId?.trim();
-    if (sid) runtimeBySession.set(sid, rt);
+    if (rid) runtimeById.set(rid, rt);
+    if (sid) runtimeById.set(sid, rt);
     const aid = rt.agentId?.trim();
     const nm = rt.name?.trim();
     if (aid && nm && !nameByAgentId.has(aid)) nameByAgentId.set(aid, nm);
+    if (aid) {
+      const existing = runtimeByAgentId.get(aid);
+      if (!existing || (!isRuntimeActive(existing) && isRuntimeActive(rt))) {
+        runtimeByAgentId.set(aid, rt);
+      }
+    }
   }
+  const matchLiveRuntime = (
+    runtimeId: string | null,
+    sessionId: string,
+    agentId: string | null,
+  ): ProxyLiveRuntimeLike | undefined => {
+    if (runtimeId) {
+      const byRid = runtimeById.get(runtimeId);
+      if (byRid) return byRid;
+    }
+    const bySid = runtimeById.get(sessionId);
+    if (bySid) return bySid;
+    const resolvedAgentId = agentId ?? agentIdByMemberSession.get(sessionId) ?? null;
+    return resolvedAgentId ? runtimeByAgentId.get(resolvedAgentId) : undefined;
+  };
 
   const persistedRoutes = readPersistedProxyRoutes(nexusHome);
   const routeSummaries: ProxySessionRouteSummary[] = [];
@@ -516,12 +552,17 @@ export function queryAdminProxyActivity(
   for (const route of persistedRoutes) {
     if (filterAgentId && route.agentId !== filterAgentId) continue;
     seenSessions.add(route.sessionId);
-    const rt = runtimeBySession.get(route.sessionId);
+    const rt = matchLiveRuntime(route.runtimeId, route.sessionId, route.agentId);
     const stats = perSession.get(route.sessionId);
-    const agentId = route.agentId ?? rt?.agentId?.trim() ?? stats?.agentId ?? null;
+    const agentId =
+      route.agentId ??
+      rt?.agentId?.trim() ??
+      stats?.agentId ??
+      agentIdByMemberSession.get(route.sessionId) ??
+      null;
     const agentName =
       (agentId ? nameByAgentId.get(agentId) : undefined) ?? rt?.name?.trim() ?? null;
-    const active = rt ? rt.active !== false && !rt.stoppedAt : false;
+    const active = rt ? isRuntimeActive(rt) : false;
     const startedAt =
       normalizeIsoTimestamp(rt?.startedAt) ??
       (route.mtimeMs > 0 ? new Date(route.mtimeMs).toISOString() : null);
@@ -544,12 +585,16 @@ export function queryAdminProxyActivity(
   // file was later retired/cleaned up on stop.
   for (const [sessionId, stats] of perSession.entries()) {
     if (seenSessions.has(sessionId)) continue;
-    const rt = runtimeBySession.get(sessionId);
-    const agentId = stats.agentId ?? rt?.agentId?.trim() ?? null;
+    const rt = matchLiveRuntime(null, sessionId, stats.agentId);
+    const agentId =
+      stats.agentId ??
+      rt?.agentId?.trim() ??
+      agentIdByMemberSession.get(sessionId) ??
+      null;
     if (filterAgentId && agentId !== filterAgentId) continue;
     const agentName =
       (agentId ? nameByAgentId.get(agentId) : undefined) ?? rt?.name?.trim() ?? null;
-    const active = rt ? rt.active !== false && !rt.stoppedAt : false;
+    const active = rt ? isRuntimeActive(rt) : false;
     routeSummaries.push({
       sessionId,
       agentId,
