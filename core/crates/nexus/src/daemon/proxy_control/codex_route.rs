@@ -361,7 +361,7 @@ fn spawn_route_background_task(
                 tokio::time::sleep_until(next_renew).await;
             }
             if tokio::time::Instant::now() >= next_renew {
-                let _ = bg_client
+                match bg_client
                     .renew(
                         &record.instance_id,
                         &json!({
@@ -371,9 +371,78 @@ fn spawn_route_background_task(
                             "leaseExpiresAtMs": system_clock_ms().saturating_add(ROUTE_LEASE_MS),
                         }),
                     )
-                    .await;
-                next_renew =
-                    tokio::time::Instant::now() + Duration::from_secs(ROUTE_RENEW_INTERVAL_SECS);
+                    .await
+                {
+                    Ok(_) => {
+                        next_renew = tokio::time::Instant::now()
+                            + Duration::from_secs(ROUTE_RENEW_INTERVAL_SECS);
+                    }
+                    Err(err) => {
+                        let err_str = err.to_string();
+                        tracing::warn!(
+                            target: "nexus::proxy",
+                            event = "proxy.route.renew_failed",
+                            harness = "codex",
+                            session_id = %record.session_id,
+                            binding_id = %record.binding_id,
+                            error = %err_str,
+                            "Codex proxy route lease renewal failed"
+                        );
+                        if err_str.contains("proxy_route_expired")
+                            || err_str.contains("proxy_route_unknown")
+                        {
+                            let next_revision = record.ownership_revision.saturating_add(1);
+                            let rebind_payload = json!({
+                                "binding": {
+                                    "bindingId": record.binding_id,
+                                    "agentId": record.agent_id,
+                                    "sessionId": record.session_id,
+                                    "runtimeId": record.runtime_id,
+                                    "incarnation": record.incarnation,
+                                    "launchGeneration": record.launch_generation,
+                                    "harness": "codex",
+                                    "accountRef": record.account_ref,
+                                },
+                                "routeToken": record.route_token,
+                                "nativeInstanceDigest": record.native_instance_digest,
+                                "priorCoreEpoch": record.core_epoch,
+                                "ownershipRevision": next_revision,
+                                "firstRequestWitnessId": record.first_request_witness_id,
+                                "leaseExpiresAtMs": system_clock_ms().saturating_add(ROUTE_LEASE_MS),
+                            });
+                            match bg_client.rebind(&record.instance_id, &rebind_payload).await {
+                                Ok(_) => {
+                                    record.ownership_revision = next_revision;
+                                    let _ = save_route_record(&record_path, &record);
+                                    tracing::info!(
+                                        target: "nexus::proxy",
+                                        event = "proxy.route.rebound",
+                                        harness = "codex",
+                                        session_id = %record.session_id,
+                                        binding_id = %record.binding_id,
+                                        ownership_revision = next_revision,
+                                        "rebound expired Codex proxy route"
+                                    );
+                                    next_renew = tokio::time::Instant::now()
+                                        + Duration::from_secs(ROUTE_RENEW_INTERVAL_SECS);
+                                    continue;
+                                }
+                                Err(rebind_err) => {
+                                    tracing::warn!(
+                                        target: "nexus::proxy",
+                                        event = "proxy.route.rebind_failed",
+                                        harness = "codex",
+                                        session_id = %record.session_id,
+                                        binding_id = %record.binding_id,
+                                        error = %rebind_err,
+                                        "Codex proxy route rebind recovery failed; retrying"
+                                    );
+                                }
+                            }
+                        }
+                        next_renew = tokio::time::Instant::now() + Duration::from_secs(2);
+                    }
+                }
             }
         }
     })

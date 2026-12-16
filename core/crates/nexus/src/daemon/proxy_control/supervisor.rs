@@ -390,7 +390,70 @@ fn allocate_distinct_loopback_ports() -> Result<(u16, u16), String> {
     Ok((c_port, m_port))
 }
 
-fn default_upstreams_json() -> serde_json::Value {
+const FALLBACK_GOOGLE_CLOUDCODE_ORIGIN: &str = "https://daily-cloudcode-pa.googleapis.com";
+
+fn is_valid_non_loopback_https_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let rest = trimmed.strip_prefix("https://")?;
+    let host_port = rest.split('/').next()?;
+    let host = host_port.split(':').next()?.to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host == "127.0.0.1"
+        || host == "::1"
+        || host == "[::1]"
+    {
+        return None;
+    }
+    Some(format!("https://{host_port}"))
+}
+
+fn parse_antigravity_origin_from_package(package_dir: &Path) -> Option<String> {
+    let candidate = package_dir.join("src").join("antigravity-executor.mjs");
+    let content = std::fs::read_to_string(candidate).ok()?;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(after) = trimmed.strip_prefix("export const DEFAULT_ANTIGRAVITY_ORIGIN") {
+            let value = after.split('=').nth(1)?.trim().trim_end_matches(';').trim();
+            let unquoted = value
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| value.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))?;
+            if let Some(origin) = is_valid_non_loopback_https_origin(unquoted) {
+                return Some(origin);
+            }
+        }
+    }
+    None
+}
+
+/// Derive the upstream Google Cloud Code origin for `agy` without hardcoding the wrong
+/// production endpoint (`cloudcode-pa.googleapis.com`).
+///
+/// Precedence:
+/// 1. Explicit `NEXUS_PROXY_GOOGLE_CLOUDCODE_ORIGIN` override (HTTPS, non-loopback).
+/// 2. Ambient `CLOUD_CODE_URL` if it points to a real non-loopback HTTPS endpoint.
+/// 3. `DEFAULT_ANTIGRAVITY_ORIGIN` declared by the staged `@egregore/nexus-proxy` package.
+/// 4. Fallback `https://daily-cloudcode-pa.googleapis.com`.
+fn resolve_google_cloudcode_origin(package_dir: &Path) -> String {
+    if let Ok(raw) = std::env::var("NEXUS_PROXY_GOOGLE_CLOUDCODE_ORIGIN") {
+        if let Some(origin) = is_valid_non_loopback_https_origin(&raw) {
+            return origin;
+        }
+    }
+    if let Ok(raw) = std::env::var("CLOUD_CODE_URL") {
+        if let Some(origin) = is_valid_non_loopback_https_origin(&raw) {
+            return origin;
+        }
+    }
+    if let Some(origin) = parse_antigravity_origin_from_package(package_dir) {
+        return origin;
+    }
+    FALLBACK_GOOGLE_CLOUDCODE_ORIGIN.to_string()
+}
+
+fn default_upstreams_json(package_dir: &Path) -> serde_json::Value {
+    let google_origin = resolve_google_cloudcode_origin(package_dir);
     json!({
         "anthropic.messages": {
             "origin": "https://api.anthropic.com",
@@ -401,7 +464,7 @@ fn default_upstreams_json() -> serde_json::Value {
             "basePath": "/v1"
         },
         "google.cloudcode": {
-            "origin": "https://cloudcode-pa.googleapis.com",
+            "origin": google_origin,
             "basePath": ""
         },
         "openai.chat": {
@@ -428,6 +491,7 @@ fn write_proxy_config_json(
     control_key_path: &Path,
     state_dir: &Path,
     daemon_endpoint_path: &Path,
+    package_dir: &Path,
 ) -> Result<(), String> {
     let payload = json!({
         "pluginInterface": 1,
@@ -437,7 +501,7 @@ fn write_proxy_config_json(
         "controlKeyPath": control_key_path.to_string_lossy(),
         "stateDirectory": state_dir.to_string_lossy(),
         "daemonEndpointPath": daemon_endpoint_path.to_string_lossy(),
-        "upstreams": default_upstreams_json(),
+        "upstreams": default_upstreams_json(package_dir),
     });
     let bytes = serde_json::to_vec_pretty(&payload)
         .map_err(|e| format!("serialize proxy.json: {e}"))?;
@@ -541,6 +605,7 @@ pub async fn ensure_managed_proxy_provisioned(
                 Path::new(&active.control_secret_path),
                 &state_dir,
                 &daemon_endpoint_path,
+                Path::new(&marker.staged_package_root),
             )?;
             let bin_entry = PathBuf::from(&marker.staged_package_root).join(&bin_rel);
             return Ok(Some(ProvisionedProxy {
@@ -641,6 +706,7 @@ pub async fn ensure_managed_proxy_provisioned(
         &control_key_path,
         &state_dir,
         &daemon_endpoint_path,
+        &stage_dir,
     )?;
 
     let replace_id = active_grant.as_ref().map(|g| g.grant_id.as_str());
@@ -1099,3 +1165,54 @@ pub async fn rebind_active_routes_after_proxy_restart(state: &AppState) -> usize
 /// Keep unused import lint clean if `SessionId` is only referenced indirectly via supervisor methods.
 #[allow(dead_code)]
 fn _session_id_type_check(_: &SessionId) {}
+
+#[cfg(test)]
+mod t1664_tests {
+    use super::*;
+
+    #[test]
+    fn parses_default_antigravity_origin_from_proxy_package() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).expect("mkdir src");
+        std::fs::write(
+            src.join("antigravity-executor.mjs"),
+            "export const DEFAULT_ANTIGRAVITY_ORIGIN = \"https://daily-cloudcode-pa.googleapis.com\";\n",
+        )
+        .expect("write executor");
+        assert_eq!(
+            parse_antigravity_origin_from_package(dir.path()).as_deref(),
+            Some("https://daily-cloudcode-pa.googleapis.com")
+        );
+    }
+
+    #[test]
+    fn rejects_loopback_and_cleartext_origins() {
+        assert_eq!(
+            is_valid_non_loopback_https_origin("http://127.0.0.1:4321/a/tok/antigravity"),
+            None
+        );
+        assert_eq!(
+            is_valid_non_loopback_https_origin("https://127.0.0.1:4321"),
+            None
+        );
+        assert_eq!(
+            is_valid_non_loopback_https_origin("https://localhost:4321"),
+            None
+        );
+        assert_eq!(
+            is_valid_non_loopback_https_origin("https://daily-cloudcode-pa.googleapis.com/v1internal"),
+            Some("https://daily-cloudcode-pa.googleapis.com".to_string())
+        );
+    }
+
+    #[test]
+    fn default_upstreams_uses_daily_cloudcode_origin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let upstreams = default_upstreams_json(dir.path());
+        assert_eq!(
+            upstreams["google.cloudcode"]["origin"].as_str(),
+            Some("https://daily-cloudcode-pa.googleapis.com")
+        );
+    }
+}
