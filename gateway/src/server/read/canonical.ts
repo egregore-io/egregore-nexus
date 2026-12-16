@@ -96,6 +96,27 @@ function liveSubagentsFor(
   return Array.isArray(rows) && rows.length > 0 ? rows : undefined;
 }
 
+function backgroundTasksCountFor(subagents: RuntimeSubagentSummary[] | undefined): number | undefined {
+  if (!subagents || subagents.length === 0) return undefined;
+  let count = 0;
+  for (const entry of subagents) {
+    if (entry.live && (entry.kind === "background_process" || entry.kind === "codex_exec")) {
+      count += 1;
+    }
+  }
+  return count > 0 ? count : undefined;
+}
+
+function effectivePresenceWithBackgroundWork(
+  presence: string,
+  subagents: RuntimeSubagentSummary[] | undefined,
+): string {
+  if (presence === "online" && subagents?.some((entry) => entry.live)) {
+    return "busy";
+  }
+  return presence;
+}
+
 function buildMemberRowFromDb(
   row: Row,
   subagentsByRuntimeId: Record<string, RuntimeSubagentSummary[]> | undefined,
@@ -107,6 +128,8 @@ function buildMemberRowFromDb(
   const harness = optionalString(row.harness) ?? optionalString(metadata.defaultHarness);
   const runtimeId = optionalString(row.runtime_id) ?? optionalString(row.session_id);
   const subagents = liveSubagentsFor(subagentsByRuntimeId, runtimeId, status !== "offline");
+  const backgroundTasks = backgroundTasksCountFor(subagents);
+  const presence = effectivePresenceWithBackgroundWork(status, subagents);
   return {
     name: optionalString(row.name) ?? agentId,
     sessionId: optionalString(row.session_id) ?? optionalString(row.runtime_id) ?? "",
@@ -114,9 +137,10 @@ function buildMemberRowFromDb(
     ...(isAgentMemberKind(kind) && harness ? { agent: harness } : {}),
     kind,
     tier: optionalString(row.tier),
-    presence: status,
+    presence,
     currentWork: optionalString(metadata.currentWork),
     ...(subagents ? { subagents } : {}),
+    ...(backgroundTasks !== undefined ? { backgroundTasks } : {}),
   };
 }
 
@@ -337,17 +361,20 @@ export async function canonicalRuntimes(
         : 0;
     const runtimeId = String(row.runtime_id);
     const subagents = liveSubagentsFor(options.subagentsByRuntimeId, runtimeId, active);
+    const backgroundTasks = backgroundTasksCountFor(subagents);
+    const presence = effectivePresenceWithBackgroundWork(canonicalPresence(row.status), subagents);
     return [{
       runtimeId,
       agentId: String(row.agent_id),
       modelReport: readStoredModelReport(row.model_report_revision, row.model_report_json),
       supervisionReport: readStoredSupervisionReport(row.supervision_revision, row.supervision_report_json),
       ...(subagents ? { subagents } : {}),
+      ...(backgroundTasks !== undefined ? { backgroundTasks } : {}),
       name: optionalString(row.name),
       harness: String(row.harness),
       cwd: optionalString(row.cwd),
       transport: canonicalRuntimeTransport(row.mode, row.backend),
-      presence: canonicalPresence(row.status),
+      presence,
       active,
       startedAt,
       stoppedAt: active ? undefined : updatedAt,

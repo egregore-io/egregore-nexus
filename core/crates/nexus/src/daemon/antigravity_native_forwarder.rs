@@ -2756,9 +2756,31 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
                 Some("Stop") => {
                     if record.is_terminal_stop() {
                         // `fullyIdle == true` on the parent conversation certifies that both the
-                        // parent turn and all background subagents are idle, retiring any stale
-                        // subagent whose own `Stop` hook was omitted.
+                        // parent turn and all background subagents/tasks are idle, retiring any
+                        // stale subagent or background work entry whose own stop was omitted.
                         subagent_actions.push(AgySubagentHookAction::ClearAll);
+                    } else if record.fully_idle == Some(false) {
+                        // `fullyIdle == false` on the parent conversation means background tasks
+                        // (e.g. background commands, workflows, timers, or subagents) are still
+                        // running after the foreground turn ended (T-1184).
+                        let conv_key = record
+                            .conversation_id
+                            .as_deref()
+                            .unwrap_or("root");
+                        subagent_actions.push(AgySubagentHookAction::UpsertBackground(
+                            RuntimeSubagentSummary {
+                                id: format!("agy-background-{conv_key}"),
+                                who: "background".to_string(),
+                                kind: RuntimeSubagentKind::BackgroundProcess,
+                                task: Some("running background task".to_string()),
+                                started_at: record
+                                    .hook_at_ms
+                                    .and_then(|ms| i64::try_from(ms).ok())
+                                    .unwrap_or_else(nexus_common::now),
+                                model: record.model_name.clone(),
+                                live: true,
+                            },
+                        ));
                     }
                     if record.is_turn_stop() {
                         let singleton = (!state.ambiguous)
@@ -3135,6 +3157,7 @@ fn default_nexus_state_dir() -> PathBuf {
 
 enum AgySubagentHookAction {
     Upsert(RuntimeSubagentSummary),
+    UpsertBackground(RuntimeSubagentSummary),
     Remove(String),
     ClearAll,
 }
@@ -3197,11 +3220,32 @@ fn apply_agy_subagent_actions(
                     summary,
                 );
             }
+            AgySubagentHookAction::UpsertBackground(summary) => {
+                // Only synthesize a generic background-work placeholder when no explicit live
+                // AgySubagent is already tracked, avoiding double-counting when
+                // Stop(fullyIdle=false) reflects an already-observed subagent (T-666 + T-1184).
+                if !tracker
+                    .sink
+                    .registry()
+                    .has_live_for_runtime(&tracker.runtime_id)
+                {
+                    tracker.sink.registry().upsert_with_source(
+                        &tracker.runtime_id,
+                        tracker.agent_id.as_deref(),
+                        "agy_background",
+                        summary,
+                    );
+                }
+            }
             AgySubagentHookAction::Remove(id) => {
                 tracker.sink.remove_live(&tracker.runtime_id, &id);
             }
             AgySubagentHookAction::ClearAll => {
                 tracker.sink.clear_all(&tracker.runtime_id);
+                tracker
+                    .sink
+                    .registry()
+                    .clear_source(&tracker.runtime_id, "agy_background");
             }
         }
     }

@@ -519,9 +519,15 @@ impl AppState {
                 ws.gateway_stream_publisher(),
             ))
         });
+        ws.attach_subagents(subagents.clone());
+        let ws_bg_presence = ws.clone();
+        subagents.set_live_change_hook(move |runtime_id, has_live| {
+            ws_bg_presence.spawn_sync_background_work_presence(runtime_id, has_live);
+        });
         let identity_admin =
             IdentityAdminService::new(store.clone(), Arc::new(ws.clone()), admin.clone())
-                .with_subagents(subagents.clone());
+                .with_subagents(subagents.clone())
+                .with_turn_active_probe(ws.turn_active_probe());
         let transport_registry = TransportRegistry::new();
         let presence = PresenceWriter::new(
             store.clone(),

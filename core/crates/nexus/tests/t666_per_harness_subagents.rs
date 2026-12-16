@@ -178,14 +178,28 @@ fn t666_claude_stop_background_tasks_reconciles_unstopped_subagents_and_excludes
     );
     completion.observe_hooks(&[stop_three_plus_shell], Some(600), true);
     let snap = registry.snapshot_for_runtime("rt-orin", &[]);
+    let subagents: Vec<_> = snap
+        .iter()
+        .filter(|entry| entry.kind == RuntimeSubagentKind::ClaudeSubagent)
+        .collect();
+    let bg_tasks: Vec<_> = snap
+        .iter()
+        .filter(|entry| entry.kind == RuntimeSubagentKind::BackgroundProcess)
+        .collect();
     assert_eq!(
-        snap.len(),
+        subagents.len(),
         3,
-        "only running type=subagent entries may be counted (got {snap:?})"
+        "only running type=subagent entries may be counted as subagents (got {snap:?})"
     );
-    assert_eq!(snap[0].id, "claude-subagent-a38653dbff8fa1369");
-    assert_eq!(snap[0].started_at, 1_796_785_073_355);
-    assert_eq!(snap[0].task.as_deref(), Some("Windowing system deep read"));
+    assert_eq!(
+        bg_tasks.len(),
+        1,
+        "running type=shell background tasks must be tracked as BackgroundProcess under T-1184 (got {snap:?})"
+    );
+    assert_eq!(bg_tasks[0].id, "claude-bg-b3iqwa5bu");
+    assert_eq!(subagents[0].id, "claude-subagent-a38653dbff8fa1369");
+    assert_eq!(subagents[0].started_at, 1_796_785_073_355);
+    assert_eq!(subagents[0].task.as_deref(), Some("Windowing system deep read"));
 
     // 3. The 3 old subagents are killed/replaced without SubagentStop, and 2 new ones start.
     // Stop lists only the 2 new ones -> count MUST drop to 2 (not 5!).

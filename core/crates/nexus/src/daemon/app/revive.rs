@@ -460,24 +460,19 @@ impl AppState {
             })();
             let pre_check = match pre_check {
                 Ok(()) => {
-                    let pre_roots: Vec<(String, u32)> = AgentRuntimes::new(&self.store)
+                    let pre_os_pid = AgentRuntimes::new(&self.store)
                         .find_by_runtime_id(&session.0)
                         .await
                         .map_err(|error| error.to_contract_error())?
                         .and_then(|rt| rt.os_pid)
                         .and_then(|pid| u32::try_from(pid).ok())
-                        .filter(|pid| *pid > 0)
-                        .map(|pid| vec![(session.0.clone(), pid)])
-                        .unwrap_or_default();
-                    if self
-                        .subagents
-                        .snapshot_for_runtime(&session.0, &pre_roots)
-                        .iter()
-                        .any(|sub| sub.live)
-                    {
-                        Err(conflict(
-                            "live subagents are running; wait until the agent and its subagents are idle",
-                        ))
+                        .filter(|pid| *pid > 0);
+                    if crate::daemon::idle::has_live_background_work(
+                        &self.subagents,
+                        &session.0,
+                        pre_os_pid,
+                    ) {
+                        Err(conflict(crate::daemon::idle::BACKGROUND_WORK_BUSY_CONFLICT))
                     } else {
                         Ok(())
                     }
@@ -595,15 +590,13 @@ impl AppState {
                 "invalid Antigravity conversation id {native_key:?}"
             )));
         }
-        let runtime_roots: Vec<(String, u32)> = AgentRuntimes::new(&self.store)
+        let runtime_os_pid = AgentRuntimes::new(&self.store)
             .find_by_runtime_id(&session.0)
             .await
             .map_err(|error| error.to_contract_error())?
             .and_then(|rt| rt.os_pid)
             .and_then(|pid| u32::try_from(pid).ok())
-            .filter(|pid| *pid > 0)
-            .map(|pid| vec![(session.0.clone(), pid)])
-            .unwrap_or_default();
+            .filter(|pid| *pid > 0);
 
         let same_mode_stopped = currently_headless == req.headless && !currently_live;
         if currently_headless == req.headless && currently_live && !force_cycle {
@@ -625,15 +618,12 @@ impl AppState {
                     "a bus delivery or operator prompt is held; wait until the agent is idle",
                 ));
             }
-            if self
-                .subagents
-                .snapshot_for_runtime(&session.0, &runtime_roots)
-                .iter()
-                .any(|sub| sub.live)
-            {
-                return Err(conflict(
-                    "live subagents are running; wait until the agent and its subagents are idle",
-                ));
+            if crate::daemon::idle::has_live_background_work(
+                &self.subagents,
+                &session.0,
+                runtime_os_pid,
+            ) {
+                return Err(conflict(crate::daemon::idle::BACKGROUND_WORK_BUSY_CONFLICT));
             }
             let revocation_epoch = lease.revocation_epoch();
             drop(lease);
@@ -705,15 +695,12 @@ impl AppState {
                 "a bus delivery or operator prompt is held; wait until the agent is idle",
             ));
         }
-        if self
-            .subagents
-            .snapshot_for_runtime(&session.0, &runtime_roots)
-            .iter()
-            .any(|sub| sub.live)
-        {
-            return Err(conflict(
-                "live subagents are running; wait until the agent and its subagents are idle",
-            ));
+        if crate::daemon::idle::has_live_background_work(
+            &self.subagents,
+            &session.0,
+            runtime_os_pid,
+        ) {
+            return Err(conflict(crate::daemon::idle::BACKGROUND_WORK_BUSY_CONFLICT));
         }
         if self.startup_revive.shutdown.is_cancelled()
             || lease.revocation_epoch() != initial_revocation_epoch

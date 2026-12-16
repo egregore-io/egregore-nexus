@@ -283,6 +283,15 @@ pub enum RuntimeSubagentKind {
     AgySubagent,
     #[serde(rename = "opencode_subagent")]
     OpenCodeSubagent,
+    BackgroundProcess,
+}
+
+impl RuntimeSubagentKind {
+    /// True when this entry represents a non-subagent background process/task
+    /// (background shell, monitor, pending tool, or detached exec worker) (T-1184).
+    pub const fn is_background_process(self) -> bool {
+        matches!(self, Self::BackgroundProcess | Self::CodexExec)
+    }
 }
 
 /// Live subagent or spawned worker currently attached to a runtime.
@@ -495,6 +504,13 @@ pub struct AgentRuntimeSummary {
     /// Live subagents and worker processes attributed to this active runtime.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<RuntimeSubagentSummary>,
+    /// Whether a foreground turn is currently running on this runtime (T-1184).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_active: Option<bool>,
+    /// Number of live non-subagent background processes/tasks running on this runtime (T-1184).
+    #[typeshare(serialized_as = "Option<number>")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_tasks: Option<u32>,
 }
 
 /// List runtimes for one durable agent.

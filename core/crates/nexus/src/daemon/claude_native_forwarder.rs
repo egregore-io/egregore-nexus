@@ -3043,31 +3043,48 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                         );
                     }
                     // Claude Code includes the authoritative `background_tasks` array on every
-                    // `Stop` hook. Because no foreground subagent can still be running once the
-                    // parent turn stops, reconciling against running `type == "subagent"` entries
-                    // prunes any cancelled/killed subagents that never emitted `SubagentStop`
-                    // while excluding background `type == "shell"` tasks.
-                    if let Some(bg_subagents) = record.background_tasks.as_ref() {
+                    // `Stop` hook. Reconcile running subagents into `claude_hook` AND running
+                    // non-subagent background tasks (background Bash shells, Monitors, etc.) into
+                    // `claude_bg` so background processes keep the runtime non-idle (T-1184).
+                    if let Some(bg_tasks) = record.background_tasks.as_ref() {
                         let fallback_started = record
                             .hook_at_ms
                             .and_then(|ms| i64::try_from(ms).ok())
                             .unwrap_or_else(nexus_common::now);
-                        let summaries = bg_subagents
-                            .iter()
-                            .map(|bg| RuntimeSubagentSummary {
-                                id: format!("claude-subagent-{}", bg.id),
-                                who: bg
-                                    .agent_type
-                                    .clone()
-                                    .unwrap_or_else(|| "subagent".to_string()),
-                                kind: RuntimeSubagentKind::ClaudeSubagent,
-                                task: bg.description.clone(),
-                                started_at: fallback_started,
-                                model: None,
-                                live: true,
-                            })
-                            .collect();
-                        subagent_actions.push(SubagentHookAction::Reconcile(summaries));
+                        let mut subagent_summaries = Vec::new();
+                        let mut background_summaries = Vec::new();
+                        for bg in bg_tasks {
+                            if bg.is_subagent() {
+                                subagent_summaries.push(RuntimeSubagentSummary {
+                                    id: format!("claude-subagent-{}", bg.id),
+                                    who: bg
+                                        .agent_type
+                                        .clone()
+                                        .unwrap_or_else(|| "subagent".to_string()),
+                                    kind: RuntimeSubagentKind::ClaudeSubagent,
+                                    task: bg.description.clone(),
+                                    started_at: fallback_started,
+                                    model: None,
+                                    live: true,
+                                });
+                            } else {
+                                background_summaries.push(RuntimeSubagentSummary {
+                                    id: format!("claude-bg-{}", bg.id),
+                                    who: bg
+                                        .agent_type
+                                        .clone()
+                                        .unwrap_or_else(|| bg.task_type.clone()),
+                                    kind: RuntimeSubagentKind::BackgroundProcess,
+                                    task: bg.description.clone(),
+                                    started_at: fallback_started,
+                                    model: None,
+                                    live: true,
+                                });
+                            }
+                        }
+                        subagent_actions.push(SubagentHookAction::Reconcile(subagent_summaries));
+                        subagent_actions
+                            .push(SubagentHookAction::ReconcileBackground(background_summaries));
                     }
                 }
                 Some("SessionStart") if record.source.as_deref() == Some("compact") => {
@@ -3768,6 +3785,7 @@ enum SubagentHookAction {
     },
     Remove(String),
     Reconcile(Vec<RuntimeSubagentSummary>),
+    ReconcileBackground(Vec<RuntimeSubagentSummary>),
     Enrich {
         id: String,
         task: Option<String>,
@@ -3780,6 +3798,10 @@ fn apply_subagent_hook_actions(tracker: &ClaudeSubagentTracker, actions: Vec<Sub
         match action {
             SubagentHookAction::ClearAll => {
                 tracker.sink.clear_all(&tracker.runtime_id);
+                tracker
+                    .sink
+                    .registry()
+                    .clear_source(&tracker.runtime_id, "claude_bg");
             }
             SubagentHookAction::Upsert {
                 summary,
@@ -3812,6 +3834,14 @@ fn apply_subagent_hook_actions(tracker: &ClaudeSubagentTracker, actions: Vec<Sub
                 tracker.sink.reconcile_live(
                     &tracker.runtime_id,
                     tracker.agent_id.as_deref(),
+                    summaries,
+                );
+            }
+            SubagentHookAction::ReconcileBackground(summaries) => {
+                tracker.sink.registry().replace_source(
+                    &tracker.runtime_id,
+                    tracker.agent_id.as_deref(),
+                    "claude_bg",
                     summaries,
                 );
             }

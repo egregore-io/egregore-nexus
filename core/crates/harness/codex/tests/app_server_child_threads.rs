@@ -888,6 +888,7 @@ fn routing_is_positive_only() {
 struct RecordingChildObserver {
     events: std::sync::Mutex<Vec<CodexChildEvent>>,
     live: std::sync::Mutex<std::collections::HashSet<String>>,
+    bg_live: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl RecordingChildObserver {
@@ -897,6 +898,28 @@ impl RecordingChildObserver {
 
     fn live_count(&self) -> usize {
         self.live.lock().unwrap().len()
+    }
+
+    fn bg_live_count(&self) -> usize {
+        self.bg_live.lock().unwrap().len()
+    }
+
+    fn bg_started_count(&self, item_id: &str) -> usize {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, CodexChildEvent::BackgroundTaskStarted { item_id: id, .. } if id == item_id))
+            .count()
+    }
+
+    fn bg_ended_count(&self, item_id: &str) -> usize {
+        self.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, CodexChildEvent::BackgroundTaskEnded { item_id: id } if id == item_id))
+            .count()
     }
 
     fn started_count(&self, thread_id: &str) -> usize {
@@ -927,12 +950,19 @@ impl CodexChildObserver for RecordingChildObserver {
             CodexChildEvent::Ended { thread_id } => {
                 self.live.lock().unwrap().remove(thread_id);
             }
+            CodexChildEvent::BackgroundTaskStarted { item_id, .. } => {
+                self.bg_live.lock().unwrap().insert(item_id.clone());
+            }
+            CodexChildEvent::BackgroundTaskEnded { item_id } => {
+                self.bg_live.lock().unwrap().remove(item_id);
+            }
         }
         self.events.lock().unwrap().push(event);
     }
 
     fn clear_children(&self, _session: &SessionId) {
         self.live.lock().unwrap().clear();
+        self.bg_live.lock().unwrap().clear();
     }
 }
 
@@ -1133,4 +1163,97 @@ async fn child_observer_held_lineage_lookup_never_blocks_parent_or_speculatively
     );
 
     held.release();
+}
+
+#[tokio::test]
+async fn t1184_codex_main_bg_items_clear_on_aborted_failed_and_completed_turns() {
+    let scripts = json!({
+        MAIN: [
+            // Turn 1: in-flight commandExecution aborted via codex/event/turn_aborted (no item/completed)
+            [
+                { "method": "item/started", "params": { "threadId": "THREAD_ID", "turnId": "t-abort", "item": { "id": "cmd-abort", "type": "commandExecution", "command": "sleep 60" } } },
+                { "method": "codex/event/turn_aborted", "params": { "threadId": "THREAD_ID", "turnId": "t-abort" } },
+                { "method": "turn/completed", "params": { "threadId": "THREAD_ID", "turnId": "t-abort" } }
+            ],
+            // Turn 2: in-flight mcpToolCall sees retryable error (stays live) then non-retryable error (clears)
+            [
+                { "method": "item/started", "params": { "threadId": "THREAD_ID", "turnId": "t-fail", "item": { "id": "mcp-fail", "type": "mcpToolCall", "tool": "run_build" } } },
+                { "method": "error", "params": { "threadId": "THREAD_ID", "turnId": "t-fail", "willRetry": true, "error": { "message": "transient" } } },
+                { "method": "error", "params": { "threadId": "THREAD_ID", "turnId": "t-fail", "willRetry": false, "error": { "message": "fatal" } } }
+            ],
+            // Turn 3: in-flight dynamicToolCall never gets item/completed, only turn/completed
+            [
+                { "method": "item/started", "params": { "threadId": "THREAD_ID", "turnId": "t-done", "item": { "id": "dyn-done", "type": "dynamicToolCall", "name": "analyze" } } },
+                { "method": "turn/completed", "params": { "threadId": "THREAD_ID", "turnId": "t-done" } }
+            ]
+        ]
+    })
+    .to_string();
+
+    let observer = Arc::new(RecordingChildObserver::default());
+    let h = harness_with_child_observer(
+        HarnessOpts {
+            tag: "bg-abort-cleanup",
+            child_threads: &[],
+            rollout_root: None,
+            env: vec![("FAKE_CODEX_THREAD_SCRIPTS".into(), scripts)],
+            lineage: None,
+        },
+        observer.clone(),
+    )
+    .await;
+
+    // Turn 1: aborted
+    h.driver.turn_start(MAIN, "abort me").await.expect("turn 1");
+    wait_for(&h.sink, |e| {
+        parent_kinds(e)
+            .iter()
+            .filter(|k| **k == AgentUpdateKind::TurnEnd)
+            .count()
+            >= 1
+    })
+    .await;
+    assert_eq!(observer.bg_started_count("cmd-abort"), 1);
+    assert_eq!(
+        observer.bg_ended_count("cmd-abort"),
+        1,
+        "turn_aborted must clear in-flight main background items"
+    );
+    assert_eq!(observer.bg_live_count(), 0);
+
+    // Turn 2: retryable error followed by fatal error
+    h.driver.turn_start(MAIN, "fail me").await.expect("turn 2");
+    wait_for(&h.sink, |e| {
+        parent_kinds(e)
+            .iter()
+            .filter(|k| **k == AgentUpdateKind::TurnEnd)
+            .count()
+            >= 2
+    })
+    .await;
+    assert_eq!(observer.bg_started_count("mcp-fail"), 1);
+    assert_eq!(
+        observer.bg_ended_count("mcp-fail"),
+        1,
+        "terminal TURN_FAILED must clear in-flight main background items"
+    );
+    assert_eq!(observer.bg_live_count(), 0);
+
+    // Turn 3: turn/completed without item/completed
+    h.driver.turn_start(MAIN, "finish me").await.expect("turn 3");
+    wait_for(&h.sink, |e| {
+        parent_kinds(e)
+            .iter()
+            .filter(|k| **k == AgentUpdateKind::TurnEnd)
+            .count()
+            >= 3
+    })
+    .await;
+    assert_eq!(observer.bg_started_count("dyn-done"), 1);
+    assert_eq!(
+        observer.bg_ended_count("dyn-done"),
+        1,
+        "turn/completed must clear uncompleted items for that turn"
+    );
+    assert_eq!(observer.bg_live_count(), 0);
 }

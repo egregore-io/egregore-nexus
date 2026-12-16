@@ -412,6 +412,8 @@ mod agents {
             model_report: None,
             supervision_report: None,
             subagents: Vec::new(),
+            turn_active: None,
+            background_tasks: None,
         }
     }
 
@@ -1299,6 +1301,8 @@ mod register {
                 lifecycle_state: None,
                 dead_reason: None,
                 subagents: Vec::new(),
+                turn_active: None,
+                background_tasks: None,
             }],
         };
         let json = serde_json::to_value(&list).unwrap();

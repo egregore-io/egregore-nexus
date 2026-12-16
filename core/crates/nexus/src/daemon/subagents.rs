@@ -109,6 +109,14 @@ impl HarnessSubagentSink {
         }
     }
 
+    pub fn background_process(registry: Arc<RuntimeSubagentRegistry>, source: &'static str) -> Self {
+        Self {
+            registry,
+            source,
+            kind: RuntimeSubagentKind::BackgroundProcess,
+        }
+    }
+
     pub fn registry(&self) -> &Arc<RuntimeSubagentRegistry> {
         &self.registry
     }
@@ -164,6 +172,10 @@ pub struct RuntimeSubagentRegistry {
     /// Bounded newest-first ring buffer of recently finished subagents (T-1523).
     recent: Mutex<VecDeque<RecentSubagentSummary>>,
     gateway_stream: Mutex<Option<GatewayStreamPublisher>>,
+    /// Optional callback fired whenever tracked or scanned live entries change for a runtime,
+    /// carrying `(runtime_id, has_live_work)` so daemon presence stays aligned with background
+    /// work transitions (T-1184).
+    live_change_hook: Mutex<Option<Arc<dyn Fn(String, bool) + Send + Sync>>>,
 }
 
 impl RuntimeSubagentRegistry {
@@ -177,6 +189,41 @@ impl RuntimeSubagentRegistry {
             last_scanned: Mutex::new(HashMap::new()),
             recent: Mutex::new(VecDeque::new()),
             gateway_stream: Mutex::new(gateway_stream),
+            live_change_hook: Mutex::new(None),
+        }
+    }
+
+    /// Register a callback invoked whenever a runtime's live background-work set changes (T-1184).
+    pub fn set_live_change_hook<F>(&self, hook: F)
+    where
+        F: Fn(String, bool) + Send + Sync + 'static,
+    {
+        *self.live_change_hook.lock().unwrap() = Some(Arc::new(hook));
+    }
+
+    /// True if `runtime_id` currently has any live tracked subagent, background process/task,
+    /// or last-scanned `/proc` worker (non-blocking in-memory check) (T-1184).
+    pub fn has_live_for_runtime(&self, runtime_id: &str) -> bool {
+        let has_tracked = self
+            .buckets
+            .lock()
+            .unwrap()
+            .get(runtime_id)
+            .is_some_and(|bucket| bucket.items.values().any(|e| e.summary.live));
+        if has_tracked {
+            return true;
+        }
+        self.last_scanned
+            .lock()
+            .unwrap()
+            .get(runtime_id)
+            .is_some_and(|(_, workers)| workers.iter().any(|w| w.live))
+    }
+
+    fn notify_live_change(&self, runtime_id: &str) {
+        let hook = self.live_change_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(runtime_id.to_string(), self.has_live_for_runtime(runtime_id));
         }
     }
 
@@ -230,7 +277,7 @@ impl RuntimeSubagentRegistry {
         source: Option<&str>,
         mut entry: RuntimeSubagentSummary,
     ) {
-        let notify_agent = {
+        let changed = {
             let mut buckets = self.buckets.lock().unwrap();
             let bucket = buckets.entry(runtime_id.to_string()).or_default();
             if let Some(aid) = agent_id.filter(|id| !id.trim().is_empty()) {
@@ -266,10 +313,13 @@ impl RuntimeSubagentRegistry {
                 },
             );
             let after = bucket.sorted_summaries();
-            (before != after).then(|| bucket.agent_id.clone()).flatten()
+            (before != after, (before != after).then(|| bucket.agent_id.clone()).flatten())
         };
 
-        if let Some(aid) = notify_agent {
+        if changed.0 {
+            self.notify_live_change(runtime_id);
+        }
+        if let Some(aid) = changed.1 {
             self.publish_changed(runtime_id, &aid);
         }
     }
@@ -296,6 +346,7 @@ impl RuntimeSubagentRegistry {
                 entry.summary,
                 RecentSubagentStatus::Completed,
             );
+            self.notify_live_change(runtime_id);
             if let Some(aid) = notify_agent {
                 self.publish_changed(runtime_id, &aid);
             }
@@ -348,7 +399,7 @@ impl RuntimeSubagentRegistry {
         source: &str,
         entries: Vec<RuntimeSubagentSummary>,
     ) {
-        let (notify_agent, finished_entries, bucket_agent_id) = {
+        let (did_change, notify_agent, finished_entries, bucket_agent_id) = {
             let mut buckets = self.buckets.lock().unwrap();
             let bucket = buckets.entry(runtime_id.to_string()).or_default();
             if let Some(aid) = agent_id.filter(|id| !id.trim().is_empty()) {
@@ -400,8 +451,10 @@ impl RuntimeSubagentRegistry {
                 .map(|(_, summary)| summary)
                 .collect();
             let after = bucket.sorted_summaries();
+            let changed = before != after;
             (
-                (before != after).then(|| bucket.agent_id.clone()).flatten(),
+                changed,
+                changed.then(|| bucket.agent_id.clone()).flatten(),
                 finished,
                 bucket.agent_id.clone(),
             )
@@ -414,6 +467,9 @@ impl RuntimeSubagentRegistry {
                 summary,
                 RecentSubagentStatus::Completed,
             );
+        }
+        if did_change {
+            self.notify_live_change(runtime_id);
         }
         if let Some(aid) = notify_agent {
             self.publish_changed(runtime_id, &aid);
@@ -444,6 +500,7 @@ impl RuntimeSubagentRegistry {
             }
         };
         let agent_for_recent = tracked_notify.as_deref().or(scanned_notify.as_deref());
+        let had_any = !tracked_finished.is_empty() || !scanned_finished.is_empty();
         for summary in tracked_finished.into_iter().chain(scanned_finished) {
             self.record_finished(
                 runtime_id,
@@ -451,6 +508,9 @@ impl RuntimeSubagentRegistry {
                 summary,
                 RecentSubagentStatus::Stopped,
             );
+        }
+        if had_any {
+            self.notify_live_change(runtime_id);
         }
         if let Some(aid) = tracked_notify.or(scanned_notify) {
             self.publish_changed(runtime_id, &aid);
@@ -480,6 +540,7 @@ impl RuntimeSubagentRegistry {
             };
             (aid, removed)
         };
+        let had_removed = !finished.is_empty();
         for summary in finished {
             self.record_finished(
                 runtime_id,
@@ -487,6 +548,9 @@ impl RuntimeSubagentRegistry {
                 summary,
                 RecentSubagentStatus::Completed,
             );
+        }
+        if had_removed {
+            self.notify_live_change(runtime_id);
         }
         if let Some(aid) = notify_agent {
             self.publish_changed(runtime_id, &aid);
@@ -516,6 +580,7 @@ impl RuntimeSubagentRegistry {
             };
             (aid, removed)
         };
+        let had_removed = !finished.is_empty();
         for summary in finished {
             self.record_finished(
                 runtime_id,
@@ -523,6 +588,9 @@ impl RuntimeSubagentRegistry {
                 summary,
                 RecentSubagentStatus::Completed,
             );
+        }
+        if had_removed {
+            self.notify_live_change(runtime_id);
         }
         if let Some(aid) = notify_agent {
             self.publish_changed(runtime_id, &aid);
@@ -688,6 +756,7 @@ impl RuntimeSubagentRegistry {
         changed.sort();
         changed.dedup();
         for (runtime_id, agent_id) in &changed {
+            self.notify_live_change(runtime_id);
             self.publish_changed(runtime_id, agent_id);
         }
         changed

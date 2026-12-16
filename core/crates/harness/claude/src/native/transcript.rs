@@ -13,12 +13,23 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-/// One live background subagent reported by Claude Code's `background_tasks` hook array.
+/// One live background task or subagent reported by Claude Code's `background_tasks` hook array.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudeBackgroundSubagent {
     pub id: String,
+    pub task_type: String,
     pub agent_type: Option<String>,
     pub description: Option<String>,
+}
+
+impl ClaudeBackgroundSubagent {
+    /// True when this entry represents a Claude subagent rather than a background shell/monitor.
+    pub fn is_subagent(&self) -> bool {
+        matches!(
+            self.task_type.as_str(),
+            "subagent" | "agent" | "local_agent"
+        )
+    }
 }
 
 /// Exact hook provenance, separate from transcript-derived display boundaries.
@@ -108,12 +119,16 @@ pub fn parse_hook_record(value: &Value, end_offset: u64) -> ClaudeHookRecord {
                 .iter()
                 .filter_map(|item| {
                     let obj = item.as_object()?;
-                    if obj.get("type").and_then(Value::as_str) != Some("subagent") {
-                        return None;
-                    }
                     if obj.get("status").and_then(Value::as_str) != Some("running") {
                         return None;
                     }
+                    let task_type = obj
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("background")
+                        .to_ascii_lowercase();
                     let id = obj
                         .get("id")
                         .and_then(Value::as_str)
@@ -129,12 +144,14 @@ pub fn parse_hook_record(value: &Value, end_offset: u64) -> ClaudeHookRecord {
                         .map(str::to_string);
                     let description = obj
                         .get("description")
+                        .or_else(|| obj.get("command"))
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
                     Some(ClaudeBackgroundSubagent {
                         id,
+                        task_type,
                         agent_type,
                         description,
                     })
