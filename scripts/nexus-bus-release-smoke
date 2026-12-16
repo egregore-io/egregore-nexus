@@ -396,6 +396,52 @@ def _assert_zero_dlq(home: Path, target: str) -> None:
         conn.close()
 
 
+def _assert_no_proxy_boot_race(home: Path) -> None:
+    """Verify no agent hit proxy.route.fallback_direct due to proxy readiness racing boot (T-1683)."""
+    logs_db = home / "logs" / "logs.db"
+    if not logs_db.is_file():
+        return
+    conn = sqlite3.connect(f"file:{logs_db}?mode=ro", uri=True)
+    try:
+        tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "log_events" not in tables:
+            return
+        rows = conn.execute(
+            "SELECT ts_ms, event, data_json FROM log_events "
+            "WHERE event IN ('proxy.supervisor.ready', 'proxy.route.fallback_direct') "
+            "ORDER BY ts_ms ASC"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    ready_timestamps = [int(ts) for ts, ev, _ in rows if ev == "proxy.supervisor.ready" and ts is not None]
+    if not ready_timestamps:
+        return
+    for ts, ev, data_json in rows:
+        if ev != "proxy.route.fallback_direct" or ts is None:
+            continue
+        ts_val = int(ts)
+        reason = ""
+        if data_json:
+            try:
+                reason = str(json.loads(data_json).get("reason", ""))
+            except Exception:
+                reason = str(data_json)
+        if "authenticated health is unavailable" not in reason.lower():
+            continue
+        for ready_ts in ready_timestamps:
+            if 0 <= ready_ts - ts_val <= 10_000:
+                raise RuntimeError(
+                    f"proxy boot race detected (T-1683): proxy.route.fallback_direct at {ts_val} "
+                    f"preceded proxy.supervisor.ready at {ready_ts} ({reason})"
+                )
+
+
 def run_live_e2e(binary: Path) -> list[ScenarioResult]:
     results: list[ScenarioResult] = []
     project = "bus-smoke"
@@ -436,6 +482,7 @@ def run_live_e2e(binary: Path) -> list[ScenarioResult]:
             for skipped_id in ("live-dm-send-and-receipt", "live-queued-offline-drain", "live-daemon-restart-recovery"):
                 results.append(ScenarioResult(id=skipped_id, layer="live-e2e", status="skip", duration_ms=0, detail="skipped after daemon boot failure"))
             return results
+        _assert_no_proxy_boot_race(tmp_root)
         results.append(
             ScenarioResult(
                 id="live-daemon-boot",
@@ -575,6 +622,7 @@ def run_live_e2e(binary: Path) -> list[ScenarioResult]:
             hits = drain_proc.stdout.count(canary_restart)
             if hits != 1:
                 raise RuntimeError(f"expected post-restart canary once, saw {hits}")
+            _assert_no_proxy_boot_race(tmp_root)
             results.append(
                 ScenarioResult(
                     id="live-daemon-restart-recovery",
