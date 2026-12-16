@@ -13,8 +13,10 @@ import { resolveGatewayCaller, type GatewayIdentityDeps } from "../auth/requestI
 import { initSchema } from "../conversation/store";
 import { readRemoteAccessPolicy, resolveActiveDeviceSession } from "../devices/store";
 import { migrateGatewayStore } from "../store/migrations";
+import { Kind, Locality, Tier } from "@shared/types";
 import {
   currentBearer,
+  issueBearerToken,
   issueOperatorBearerToken,
   refreshBearerToken,
   revokeBearerToken,
@@ -191,6 +193,77 @@ describe("bearer on credentials", () => {
     expect(await revokeBearerToken(other.tokenId, deps)).toBe(true);
     expect(await currentBearer(other.accessToken, deps)).toBeNull();
     await expect(refreshBearerToken(other.refreshToken, deps)).rejects.toMatchObject({ status: 401 });
+  });
+
+  it("T-1635: grants rotated local-operator bearer a bounded grace window while keeping reuse/revoke/non-operator strict", async () => {
+    const db = await freshDb();
+    let clock = 100_000;
+    const deps = { db, now: () => clock, localOperatorRotationGraceMs: 60_000 };
+
+    // 1. Local operator proactive rotation keeps old access token valid for 60s for read-only
+    //    grace callers (allowRotatedGrace: true), while strict/mutation callers reject immediately.
+    const issued = await issueOperatorBearerToken({ name: "lens", scopes: ["agent:read"], ttlMs: 15 * 60_000 }, deps);
+    clock = 100_000 + 12 * 60_000;
+    const rotated = await refreshBearerToken(issued.refreshToken, deps);
+    expect(await currentBearer(rotated.accessToken, deps)).toMatchObject({ name: "lens", tokenId: rotated.tokenId });
+    expect(await currentBearer(issued.accessToken, deps)).toBeNull();
+    expect(await currentBearer(issued.accessToken, deps, { allowRotatedGrace: true })).toMatchObject({
+      name: "lens",
+      tokenId: issued.tokenId,
+    });
+
+    // Still valid 59.999s after rotation for read-only grace, rejected at 60s
+    clock += 59_999;
+    expect(await currentBearer(issued.accessToken, deps, { allowRotatedGrace: true })).toMatchObject({
+      name: "lens",
+      tokenId: issued.tokenId,
+    });
+    clock += 1;
+    expect(await currentBearer(issued.accessToken, deps, { allowRotatedGrace: true })).toBeNull();
+    expect(await currentBearer(rotated.accessToken, deps)).toMatchObject({ name: "lens", tokenId: rotated.tokenId });
+
+    // 2. Grace window never extends past original expiresAt
+    const shortLived = await issueOperatorBearerToken({ name: "short", scopes: ["agent:read"], ttlMs: 10_000 }, deps);
+    const shortRotated = await refreshBearerToken(shortLived.refreshToken, deps);
+    expect(await currentBearer(shortLived.accessToken, deps, { allowRotatedGrace: true })).toMatchObject({ name: "short" });
+    clock += 10_000;
+    expect(await currentBearer(shortLived.accessToken, deps, { allowRotatedGrace: true })).toBeNull();
+    expect(await currentBearer(shortRotated.accessToken, deps)).toMatchObject({ name: "short" });
+
+    // 3. Replaying spent refresh token immediately burns both old grace-window access token and new access token
+    const replayCase = await issueOperatorBearerToken({ name: "rep", scopes: ["agent:read"], ttlMs: 15 * 60_000 }, deps);
+    const replayNext = await refreshBearerToken(replayCase.refreshToken, deps);
+    expect(await currentBearer(replayCase.accessToken, deps, { allowRotatedGrace: true })).toMatchObject({ name: "rep" });
+    await expect(refreshBearerToken(replayCase.refreshToken, deps)).rejects.toMatchObject({ status: 401 });
+    expect(await currentBearer(replayCase.accessToken, deps, { allowRotatedGrace: true })).toBeNull();
+    expect(await currentBearer(replayNext.accessToken, deps)).toBeNull();
+
+    // 4. Explicit revokeBearerToken revokes immediately during grace window
+    const revCase = await issueOperatorBearerToken({ name: "rev", scopes: ["agent:read"], ttlMs: 15 * 60_000 }, deps);
+    await refreshBearerToken(revCase.refreshToken, deps);
+    expect(await currentBearer(revCase.accessToken, deps, { allowRotatedGrace: true })).toMatchObject({ name: "rev" });
+    await revokeBearerToken(revCase.tokenId, deps);
+    expect(await currentBearer(revCase.accessToken, deps, { allowRotatedGrace: true })).toBeNull();
+
+    // 5. External/non-local-operator bearer still revokes immediately on refresh (zero grace window)
+    const ext = await issueBearerToken(
+      {
+        actor: {
+          name: "outside",
+          project: "default",
+          kind: Kind.Human,
+          locality: Locality.External,
+          tier: Tier.Admin,
+          scopes: ["agent:read"],
+        },
+        scopes: ["agent:read"],
+        ttlMs: 15 * 60_000,
+      },
+      deps,
+    );
+    const extNext = await refreshBearerToken(ext.refreshToken, deps);
+    expect(await currentBearer(ext.accessToken, deps, { allowRotatedGrace: true })).toBeNull();
+    expect(await currentBearer(extNext.accessToken, deps)).toMatchObject({ name: "outside" });
   });
 });
 

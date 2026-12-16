@@ -76,7 +76,8 @@ export function makeAcpContextOwnerResolver(deps: AcpContextOwnerDeps) {
         const rows = await db.execute({ sql: `SELECT json_extract(metadata_json,'$.family_id') AS family_id,
                  json_extract(metadata_json,'$.actor_project') AS actor_project
           FROM credentials
-          WHERE credential_id=? AND kind='bearer' AND revoked_at IS NULL AND expires_at>?`, args: [caller.tokenId, (deps.now ?? Date.now)()] });
+          WHERE credential_id=? AND kind='bearer' AND revoked_at IS NULL AND expires_at>?
+            AND json_extract(metadata_json, '$.rotated_at') IS NULL`, args: [caller.tokenId, (deps.now ?? Date.now)()] });
         const row = rows.rows[0];
         if (rows.rows.length !== 1 || !row || row.actor_project !== caller.project || typeof row.family_id !== "string") throw new AcpContextAuthorityError();
         owner = { namespace: "bearer-family", id: row.family_id, project: caller.project };

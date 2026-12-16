@@ -23,6 +23,8 @@ const ACCESS_PREFIX = "nx_at";
 const REFRESH_PREFIX = "nx_rt";
 const DEFAULT_ACCESS_TTL_MS = 15 * 60_000;
 const DEFAULT_REFRESH_TTL_MS = 30 * 24 * 60 * 60_000;
+/** T-1635: overlap grace window for proactively rotated local-operator bearers so active observe WSs do not drop. */
+export const DEFAULT_LOCAL_OPERATOR_ROTATION_GRACE_MS = 60_000;
 
 export class BearerTokenError extends Error {
   constructor(
@@ -39,6 +41,8 @@ export interface BearerDeps {
   now: () => number;
   genId?: () => string;
   randomSecret?: (prefix: string) => string;
+  /** Override overlap grace window (ms) for rotated local-operator bearers (default 60s). */
+  localOperatorRotationGraceMs?: number;
 }
 
 export interface IssueBearerInput {
@@ -211,10 +215,14 @@ export async function issueOperatorBearerToken(
 export async function currentBearer(
   accessToken: string,
   deps: BearerDeps,
+  options?: { allowRotatedGrace?: boolean },
 ): Promise<GatewayCallerIdentity | null> {
   const now = deps.now();
   const row = await verifyCredential(deps.db, accessToken, { now, kind: "bearer" });
   if (!row) return null;
+  if (row.metadata.rotated_at != null && !options?.allowRotatedGrace) {
+    return null;
+  }
   await touchCredential(deps.db, row.credentialId, now);
   return rowToPrincipal(row);
 }
@@ -238,16 +246,36 @@ export async function refreshBearerToken(
     throw new BearerTokenError(401, "refresh token expired");
   }
 
-  // Single use: the presented pair is spent before the next one exists.
+  // Single use: the presented refresh token is spent before the next pair exists.
   await revokeCredential(deps.db, row.credentialId, now);
-  await revokeCredential(deps.db, tokenId, now);
 
   const access = await deps.db.execute({
-    sql: "SELECT metadata_json FROM credentials WHERE credential_id = ? AND kind = 'bearer'",
+    sql: "SELECT metadata_json, expires_at FROM credentials WHERE credential_id = ? AND kind = 'bearer'",
     args: [tokenId],
   });
-  const meta = parseMeta(access.rows[0]?.metadata_json);
+  const accessRow = access.rows[0];
+  const meta = parseMeta(accessRow?.metadata_json);
+  const existingExpiresAt = accessRow?.expires_at != null ? Number(accessRow.expires_at) : null;
   const actorEntityKind = parseEntityKind(String(meta.actor_kind ?? ""));
+  const actorTier = String(meta.actor_tier ?? Tier.Agent);
+  const isLocalOperator =
+    actorEntityKind.locality === Locality.Local &&
+    actorEntityKind.kind === Kind.Human &&
+    actorTier === Tier.Admin;
+  const graceMs = deps.localOperatorRotationGraceMs ?? DEFAULT_LOCAL_OPERATOR_ROTATION_GRACE_MS;
+
+  if (isLocalOperator && graceMs > 0 && existingExpiresAt != null && existingExpiresAt > now) {
+    // T-1635: shorten the superseded local-operator access token to a bounded overlap grace
+    // window (never extending past its original expiry) instead of immediately revoking it.
+    // Explicit revokeBearerToken() and refresh-token reuse still revoke the family immediately.
+    const graceExpiresAt = Math.min(existingExpiresAt, now + graceMs);
+    await deps.db.execute({
+      sql: "UPDATE credentials SET expires_at = ?, metadata_json = ? WHERE credential_id = ? AND kind = 'bearer' AND revoked_at IS NULL",
+      args: [graceExpiresAt, JSON.stringify({ ...meta, rotated_at: now }), tokenId],
+    });
+  } else {
+    await revokeCredential(deps.db, tokenId, now);
+  }
   return mintPair(
     deps,
     {
@@ -256,7 +284,7 @@ export async function refreshBearerToken(
       actorName: String(meta.actor_name ?? ""),
       actorProject: String(meta.actor_project ?? ""),
       actorKind: dottedEntityKind(actorEntityKind.locality, actorEntityKind.kind),
-      actorTier: String(meta.actor_tier ?? Tier.Agent),
+      actorTier,
       actorSessionId: strOrNull(meta.actor_session_id),
       actorAgentId: strOrNull(meta.actor_agent_id),
       actorRuntimeId: strOrNull(meta.actor_runtime_id),
