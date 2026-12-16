@@ -14,13 +14,16 @@ use serde_json::json;
 
 use crate::daemon::AppState;
 
-/// Structured body-free event emitted by `nexus-proxy` for delivery confirmation and error
-/// reporting.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Structured body-free event emitted by `nexus-proxy` for delivery confirmation, error
+/// reporting, and passive usage/quota telemetry.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyDeliveryEvent {
-    /// `"input_seen"`, `"proxy_error"`, or `"pact_recorded"`.
+    /// `"input_seen"`, `"proxy_error"`, `"pact_recorded"`, `"usage_observed"`, or `"quota_observed"`.
     pub kind: String,
+    /// Optional priority lane tag (`"recording"`, `"delivery"`, `"analytics"`).
+    #[serde(default)]
+    pub lane: Option<String>,
     /// Optional tier override; defaults to `"pact"` for `"pact_recorded"`, otherwise `"proxy"`.
     #[serde(default)]
     pub tier: Option<String>,
@@ -36,6 +39,12 @@ pub struct ProxyDeliveryEvent {
     /// Model provider (`"anthropic"`, `"openai"`, `"google"`, etc.).
     #[serde(default)]
     pub provider: Option<String>,
+    /// Harness identifier (`"claude"`, `"codex"`, `"agy"`, `"opencode"`, `"hermes"`, `"pi"`).
+    #[serde(default)]
+    pub harness: Option<String>,
+    /// Bound immutable account reference (`acc_<ulid>`) when known at launch time.
+    #[serde(default)]
+    pub account_ref: Option<String>,
     /// Upstream HTTP status code when an HTTP response was received.
     #[serde(default)]
     pub status: Option<u16>,
@@ -45,6 +54,27 @@ pub struct ProxyDeliveryEvent {
     /// Parsed `Retry-After` delay in milliseconds when provided by upstream.
     #[serde(default)]
     pub retry_after_ms: Option<u64>,
+    /// Parsed `Retry-After` delay in seconds for passive quota observations.
+    #[serde(default)]
+    pub retry_after_sec: Option<f64>,
+    /// Request latency in milliseconds for passive usage observations.
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+    /// Observed input tokens for `usage_observed`.
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    /// Observed output tokens for `usage_observed`.
+    #[serde(default)]
+    pub output_tokens: Option<u64>,
+    /// Observed cache-read tokens for `usage_observed`.
+    #[serde(default)]
+    pub cache_read_tokens: Option<u64>,
+    /// Observed cache-creation tokens for `usage_observed`.
+    #[serde(default)]
+    pub cache_creation_tokens: Option<u64>,
+    /// Normalized passive rate-limit windows for `quota_observed`.
+    #[serde(default)]
+    pub windows: Option<Vec<serde_json::Value>>,
     /// Optional concise human-readable reason.
     #[serde(default)]
     pub reason: Option<String>,
@@ -114,10 +144,15 @@ pub async fn ingest_proxy_event(
 ) -> Result<ProxyDeliveryEventAck, ContractError> {
     crate::daemon::app::mcp_grants::require_local_human_operator(caller)?;
     let kind = event.kind.trim();
-    if kind != "input_seen" && kind != "proxy_error" && kind != "pact_recorded" {
+    if kind != "input_seen"
+        && kind != "proxy_error"
+        && kind != "pact_recorded"
+        && kind != "usage_observed"
+        && kind != "quota_observed"
+    {
         return Err(ContractError {
             code: nexus_contracts::codes::INVALID_PARAMS,
-            message: "proxy.event kind must be 'input_seen', 'proxy_error', or 'pact_recorded'".into(),
+            message: "proxy.event kind must be 'input_seen', 'proxy_error', 'pact_recorded', 'usage_observed', or 'quota_observed'".into(),
         });
     }
 
@@ -164,6 +199,56 @@ pub async fn ingest_proxy_event(
         .filter(|s| !s.is_empty())
         .unwrap_or(default_tier)
         .to_string();
+
+    if kind == "usage_observed" {
+        tracing::info!(
+            target: "nexus::proxy",
+            event = "proxy.usage.observed",
+            outcome = "ok",
+            session_id = %resolved_session_id,
+            agent_id = agent_id.as_deref().unwrap_or(""),
+            harness = event.harness.as_deref().unwrap_or(""),
+            provider = event.provider.as_deref().unwrap_or(""),
+            account_ref = event.account_ref.as_deref().unwrap_or(""),
+            status = ?event.status,
+            latency_ms = ?event.latency_ms,
+            input_tokens = ?event.input_tokens,
+            output_tokens = ?event.output_tokens,
+            cache_read_tokens = ?event.cache_read_tokens,
+            cache_creation_tokens = ?event.cache_creation_tokens,
+            "proxy passive token usage observed"
+        );
+        return Ok(ProxyDeliveryEventAck {
+            accepted: true,
+            session_id: resolved_session_id,
+            state: "observed".to_string(),
+            confirmed_by: tier,
+        });
+    }
+
+    if kind == "quota_observed" {
+        let window_count = event.windows.as_ref().map_or(0, Vec::len);
+        tracing::info!(
+            target: "nexus::proxy",
+            event = "proxy.quota.observed",
+            outcome = "ok",
+            session_id = %resolved_session_id,
+            agent_id = agent_id.as_deref().unwrap_or(""),
+            harness = event.harness.as_deref().unwrap_or(""),
+            provider = event.provider.as_deref().unwrap_or(""),
+            account_ref = event.account_ref.as_deref().unwrap_or(""),
+            window_count,
+            retry_after_sec = ?event.retry_after_sec,
+            "proxy passive quota headers observed"
+        );
+        return Ok(ProxyDeliveryEventAck {
+            accepted: true,
+            session_id: resolved_session_id,
+            state: "observed".to_string(),
+            confirmed_by: tier,
+        });
+    }
+
     let delivery_state = match kind {
         "input_seen" => "sent",
         "pact_recorded" => "in_context",
@@ -293,6 +378,7 @@ mod tests {
             },
             reason: None,
             ts: Some(1000),
+            ..Default::default()
         }
     }
 
@@ -407,6 +493,7 @@ mod tests {
             retry_after_ms: None,
             reason: None,
             ts: Some(2000),
+            ..Default::default()
         };
         let ack = ingest_proxy_event(&state, &operator_caller, ev)
             .await

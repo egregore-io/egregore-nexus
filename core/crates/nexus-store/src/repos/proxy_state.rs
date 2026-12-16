@@ -198,6 +198,71 @@ impl<'a> ProxyState<'a> {
         tx.execute("INSERT INTO daemon_state(key,value,updated_at) VALUES(?1,?2,?3) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at", params![PROXY_GRANTS_STATE_KEY, encoded, nexus_common::now()]).await?;
         Ok(registry.revision)
     }
+
+    /// Daemon-managed auto-provisioning helper: register a fresh active grant when no active
+    /// `egregore.proxy` grant exists, or replace a previously daemon-managed active grant (matching
+    /// `replace_grant_id`) while retaining the revoked audit entry.
+    pub async fn upsert_managed_grant_in_txn(
+        &self,
+        tx: &WriteTxn,
+        replace_grant_id: Option<&str>,
+        grant: ProxyGrantRecord,
+    ) -> Result<u64, NexusError> {
+        let mut registry = self.registry_in_txn(tx).await?;
+        if registry.revision >= 9_007_199_254_740_990 {
+            return Err(NexusError::Invalid("proxy registry exhausted".into()));
+        }
+        if grant.plugin_id != "egregore.proxy"
+            || grant.installation.is_none()
+            || !matches!(grant.status, ProxyGrantStatus::Active {})
+            || registry
+                .grants
+                .iter()
+                .any(|old| old.grant_id == grant.grant_id)
+        {
+            return Err(NexusError::Conflict(
+                "proxy grant identity cannot be replaced".into(),
+            ));
+        }
+        let now_ms = nexus_common::now();
+        for existing in &mut registry.grants {
+            if existing.plugin_id == "egregore.proxy"
+                && matches!(existing.status, ProxyGrantStatus::Active {})
+            {
+                if replace_grant_id == Some(existing.grant_id.as_str()) {
+                    existing.status = ProxyGrantStatus::Revoked {
+                        reason: "managed_proxy_refresh".into(),
+                        revoked_at_ms: now_ms,
+                    };
+                    existing.updated_at_ms = now_ms;
+                } else {
+                    return Err(NexusError::Conflict(
+                        "an active proxy registration already exists".into(),
+                    ));
+                }
+            }
+        }
+        // Keep bounded registry size by pruning oldest revoked managed grants if near capacity.
+        while registry.grants.len() >= MAX_PROXY_GRANTS {
+            if let Some(pos) = registry.grants.iter().position(|g| {
+                matches!(
+                    &g.status,
+                    ProxyGrantStatus::Revoked { reason, .. } if reason == "managed_proxy_refresh"
+                )
+            }) {
+                registry.grants.remove(pos);
+            } else {
+                return Err(NexusError::Invalid("proxy registry exhausted".into()));
+            }
+        }
+        registry.revision += 1;
+        registry.grants.push(grant);
+        let encoded = serde_json::to_string(&registry)
+            .map_err(|_| NexusError::Invalid("invalid proxy registration".into()))?;
+        decode_registry(&encoded)?;
+        tx.execute("INSERT INTO daemon_state(key,value,updated_at) VALUES(?1,?2,?3) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at", params![PROXY_GRANTS_STATE_KEY, encoded, now_ms]).await?;
+        Ok(registry.revision)
+    }
 }
 
 fn decode_registry(raw: &str) -> Result<ProxyGrantRegistry, NexusError> {

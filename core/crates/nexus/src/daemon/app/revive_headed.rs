@@ -2093,21 +2093,56 @@ impl AppState {
                     m.mcp_hub.clone()
                 };
                 let mut codex_proxy_attached = false;
-                if !adopt_existing_mux
-                    && crate::daemon::proxy_control::codex_route::proxy_codex_enabled()
-                {
-                    match crate::daemon::proxy_control::codex_route::prepare_codex_proxy_route(
-                        self,
+                if !adopt_existing_mux {
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "codex",
                         m.agent_id(),
                         &m.row.session_id.0,
-                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::codex_route::prepare_codex_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
                     )
                     .await
                     {
-                        Ok(route) => {
+                        Ok(Some(route)) => {
                             supervisor.attach_codex_proxy_route(m.row.session_id.clone(), route);
                             codex_proxy_attached = true;
                         }
+                        Ok(None) => {}
+                        Err(error) => {
+                            m.revoke_mcp_hub_now().await;
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
+                } else if crate::daemon::proxy_control::codex_route::has_persisted_codex_proxy_route(
+                    self.nexus_home(),
+                    &m.row.session_id.0,
+                ) {
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "codex",
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::codex_route::restore_codex_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
+                    )
+                    .await
+                    {
+                        Ok(Some(route)) => {
+                            supervisor.attach_codex_proxy_route(m.row.session_id.clone(), route);
+                            codex_proxy_attached = true;
+                        }
+                        Ok(None) => {}
                         Err(error) => {
                             m.revoke_mcp_hub_now().await;
                             return Err(SpawnRuntimeError::Other(error));
@@ -2149,23 +2184,29 @@ impl AppState {
                 let mcp_hub = m.mcp_hub.clone();
                 let supervisor = sup()?;
                 let mut opencode_proxy_attached = false;
-                if crate::daemon::proxy_control::opencode_route::proxy_opencode_enabled() {
-                    match crate::daemon::proxy_control::opencode_route::prepare_opencode_proxy_route(
-                        self,
-                        m.agent_id(),
-                        &m.row.session_id.0,
-                        &m.row.session_id.0,
-                    )
-                    .await
-                    {
-                        Ok(route) => {
-                            supervisor.attach_opencode_proxy_route(m.row.session_id.clone(), route);
-                            opencode_proxy_attached = true;
-                        }
-                        Err(error) => {
-                            m.revoke_mcp_hub_now().await;
-                            return Err(SpawnRuntimeError::Other(error));
-                        }
+                match crate::daemon::proxy_control::policy::try_prepare_route(
+                    "opencode",
+                    m.agent_id(),
+                    &m.row.session_id.0,
+                    || {
+                        crate::daemon::proxy_control::opencode_route::prepare_opencode_proxy_route(
+                            self,
+                            m.agent_id(),
+                            &m.row.session_id.0,
+                            &m.row.session_id.0,
+                        )
+                    },
+                )
+                .await
+                {
+                    Ok(Some(route)) => {
+                        supervisor.attach_opencode_proxy_route(m.row.session_id.clone(), route);
+                        opencode_proxy_attached = true;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        m.revoke_mcp_hub_now().await;
+                        return Err(SpawnRuntimeError::Other(error));
                     }
                 }
                 match supervisor
@@ -2207,84 +2248,108 @@ impl AppState {
                 let mut agy_proxy_attached = false;
                 let mut hermes_proxy_attached = false;
                 let mut pi_proxy_attached = false;
-                if m.kind.as_str() == "claude"
-                    && crate::daemon::proxy_control::claude_route::proxy_claude_enabled()
-                {
-                    match crate::daemon::proxy_control::claude_route::prepare_claude_proxy_route(
-                        self,
+                if m.kind.as_str() == "claude" {
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "claude",
                         m.agent_id(),
                         &m.row.session_id.0,
-                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::claude_route::prepare_claude_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
                     )
                     .await
                     {
-                        Ok(route) => {
+                        Ok(Some(route)) => {
                             supervisor.attach_claude_proxy_route(m.row.session_id.clone(), route);
                             claude_proxy_attached = true;
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             m.revoke_mcp_hub_now().await;
                             return Err(SpawnRuntimeError::Other(error));
                         }
                     }
                 }
-                if m.kind.as_str() == "agy"
-                    && crate::daemon::proxy_control::agy_route::proxy_agy_enabled()
-                {
-                    match crate::daemon::proxy_control::agy_route::prepare_agy_proxy_route(
-                        self,
+                if m.kind.as_str() == "agy" {
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "agy",
                         m.agent_id(),
                         &m.row.session_id.0,
-                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::agy_route::prepare_agy_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
                     )
                     .await
                     {
-                        Ok(route) => {
+                        Ok(Some(route)) => {
                             supervisor.attach_agy_proxy_route(m.row.session_id.clone(), route);
                             agy_proxy_attached = true;
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             m.revoke_mcp_hub_now().await;
                             return Err(SpawnRuntimeError::Other(error));
                         }
                     }
                 }
-                if m.kind.as_str() == "hermes"
-                    && crate::daemon::proxy_control::hermes_route::proxy_hermes_enabled()
-                {
-                    match crate::daemon::proxy_control::hermes_route::prepare_hermes_proxy_route(
-                        self,
+                if m.kind.as_str() == "hermes" {
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "hermes",
                         m.agent_id(),
                         &m.row.session_id.0,
-                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::hermes_route::prepare_hermes_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
                     )
                     .await
                     {
-                        Ok(route) => {
+                        Ok(Some(route)) => {
                             supervisor.attach_hermes_proxy_route(m.row.session_id.clone(), route);
                             hermes_proxy_attached = true;
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             m.revoke_mcp_hub_now().await;
                             return Err(SpawnRuntimeError::Other(error));
                         }
                     }
                 }
-                if m.kind.as_str() == "pi"
-                    && crate::daemon::proxy_control::pi_route::proxy_pi_enabled()
-                {
-                    match crate::daemon::proxy_control::pi_route::prepare_pi_proxy_route(
-                        self,
+                if m.kind.as_str() == "pi" {
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "pi",
                         m.agent_id(),
                         &m.row.session_id.0,
-                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::pi_route::prepare_pi_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
                     )
                     .await
                     {
-                        Ok(route) => {
+                        Ok(Some(route)) => {
                             supervisor.attach_pi_proxy_route(m.row.session_id.clone(), route);
                             pi_proxy_attached = true;
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             m.revoke_mcp_hub_now().await;
                             return Err(SpawnRuntimeError::Other(error));
@@ -2345,81 +2410,105 @@ impl AppState {
                 let mut agy_proxy_attached = false;
                 let mut hermes_proxy_attached = false;
                 let mut pi_proxy_attached = false;
-                if m.kind.as_str() == "claude"
-                    && crate::daemon::proxy_control::claude_route::proxy_claude_enabled()
-                {
-                    match crate::daemon::proxy_control::claude_route::restore_proxy_route(
-                        self,
+                if m.kind.as_str() == "claude" {
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "claude",
                         m.agent_id(),
                         &m.row.session_id.0,
-                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::claude_route::restore_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
                     )
                     .await
                     {
-                        Ok(route) => {
+                        Ok(Some(route)) => {
                             supervisor.attach_claude_proxy_route(m.row.session_id.clone(), route);
                             claude_proxy_attached = true;
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             return Err(SpawnRuntimeError::Other(error));
                         }
                     }
                 }
-                if m.kind.as_str() == "agy"
-                    && crate::daemon::proxy_control::agy_route::proxy_agy_enabled()
-                {
-                    match crate::daemon::proxy_control::agy_route::restore_agy_proxy_route(
-                        self,
+                if m.kind.as_str() == "agy" {
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "agy",
                         m.agent_id(),
                         &m.row.session_id.0,
-                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::agy_route::restore_agy_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
                     )
                     .await
                     {
-                        Ok(route) => {
+                        Ok(Some(route)) => {
                             supervisor.attach_agy_proxy_route(m.row.session_id.clone(), route);
                             agy_proxy_attached = true;
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             return Err(SpawnRuntimeError::Other(error));
                         }
                     }
                 }
-                if m.kind.as_str() == "hermes"
-                    && crate::daemon::proxy_control::hermes_route::proxy_hermes_enabled()
-                {
-                    match crate::daemon::proxy_control::hermes_route::restore_hermes_proxy_route(
-                        self,
+                if m.kind.as_str() == "hermes" {
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "hermes",
                         m.agent_id(),
                         &m.row.session_id.0,
-                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::hermes_route::restore_hermes_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
                     )
                     .await
                     {
-                        Ok(route) => {
+                        Ok(Some(route)) => {
                             supervisor.attach_hermes_proxy_route(m.row.session_id.clone(), route);
                             hermes_proxy_attached = true;
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             return Err(SpawnRuntimeError::Other(error));
                         }
                     }
                 }
-                if m.kind.as_str() == "pi"
-                    && crate::daemon::proxy_control::pi_route::proxy_pi_enabled()
-                {
-                    match crate::daemon::proxy_control::pi_route::restore_pi_proxy_route(
-                        self,
+                if m.kind.as_str() == "pi" {
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "pi",
                         m.agent_id(),
                         &m.row.session_id.0,
-                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::pi_route::restore_pi_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
                     )
                     .await
                     {
-                        Ok(route) => {
+                        Ok(Some(route)) => {
                             supervisor.attach_pi_proxy_route(m.row.session_id.clone(), route);
                             pi_proxy_attached = true;
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             return Err(SpawnRuntimeError::Other(error));
                         }

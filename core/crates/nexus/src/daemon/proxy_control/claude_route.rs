@@ -47,6 +47,8 @@ struct PersistedClaudeProxyRoute {
     runtime_id: String,
     incarnation: u64,
     launch_generation: u64,
+    #[serde(default)]
+    account_ref: Option<String>,
     route_token: String,
     native_instance_digest: String,
     core_epoch: u64,
@@ -409,6 +411,7 @@ pub async fn prepare_claude_proxy_route(
         runtime_id: runtime_id.to_owned(),
         incarnation: 1,
         launch_generation: 1,
+        account_ref,
         route_token,
         native_instance_digest: native_digest,
         core_epoch: client.core_epoch(),
@@ -441,6 +444,25 @@ pub async fn restore_proxy_route(
     session_id: &str,
     runtime_id: &str,
 ) -> Result<ClaudeProxyRoute, ContractError> {
+    rebind_claude_route_inner(state, Some((agent_id, runtime_id)), session_id, false).await
+}
+
+/// Rebind an active Claude proxy route after a supervised `nexus-proxy` child restart (new
+/// `instanceId` opening the same durable state store). Preserves the exact route token and
+/// re-applies boot-loaded `standingInstructions`.
+pub async fn rebind_claude_proxy_route_on_restart(
+    state: &AppState,
+    session_id: &str,
+) -> Result<ClaudeProxyRoute, ContractError> {
+    rebind_claude_route_inner(state, None, session_id, false).await
+}
+
+async fn rebind_claude_route_inner(
+    state: &AppState,
+    expected_owner: Option<(&str, &str)>,
+    session_id: &str,
+    require_same_instance: bool,
+) -> Result<ClaudeProxyRoute, ContractError> {
     let record_path = route_record_path(state.nexus_home(), session_id)?;
     let ready = resolve_ready_control(state)
         .await
@@ -453,10 +475,12 @@ pub async fn restore_proxy_route(
     }
 
     let mut record = load_route_record(&record_path)?;
-    if record.instance_id != ready.instance_id
+    let owner_mismatch = expected_owner.is_some_and(|(agent_id, runtime_id)| {
+        record.agent_id != agent_id || record.runtime_id != runtime_id
+    });
+    if (require_same_instance && record.instance_id != ready.instance_id)
         || record.session_id != session_id
-        || record.agent_id != agent_id
-        || record.runtime_id != runtime_id
+        || owner_mismatch
     {
         return Err(refusal(
             "proxy_unavailable",
@@ -477,6 +501,7 @@ pub async fn restore_proxy_route(
             "incarnation": record.incarnation,
             "launchGeneration": record.launch_generation,
             "harness": "claude",
+            "accountRef": record.account_ref,
         },
         "routeToken": record.route_token,
         "nativeInstanceDigest": record.native_instance_digest,
@@ -501,6 +526,7 @@ pub async fn restore_proxy_route(
             )
         })?;
 
+    record.instance_id = ready.instance_id.clone();
     record.core_epoch = client.core_epoch();
     record.ownership_revision = next_revision;
     if let Some(witness_id) = reply

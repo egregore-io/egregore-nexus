@@ -7306,6 +7306,60 @@ impl PtySupervisor {
         self.pi_proxy_routes.lock().unwrap().remove(session)
     }
 
+    pub fn active_claude_proxy_sessions(&self) -> Vec<SessionId> {
+        self.claude_proxy_routes
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn active_codex_proxy_sessions(&self) -> Vec<SessionId> {
+        self.codex_proxy_routes
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn active_agy_proxy_sessions(&self) -> Vec<SessionId> {
+        self.agy_proxy_routes
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn active_opencode_proxy_sessions(&self) -> Vec<SessionId> {
+        self.opencode_proxy_routes
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn active_hermes_proxy_sessions(&self) -> Vec<SessionId> {
+        self.hermes_proxy_routes
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn active_pi_proxy_sessions(&self) -> Vec<SessionId> {
+        self.pi_proxy_routes
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -7815,7 +7869,7 @@ impl PtySupervisor {
             if let Some(base_url) = self.codex_proxy_base_url(t.session) {
                 nexus_harness_codex::headed::append_codex_proxy_args(&mut args, &base_url)
                     .map_err(PtyError::Spawn)?;
-            } else if crate::daemon::proxy_control::codex_route::proxy_codex_enabled() {
+            } else if crate::daemon::proxy_control::policy::is_strict_proxy_route("codex") {
                 return Err(PtyError::Spawn(
                     "proxy_unavailable: headed Codex requires an active proxy route when NEXUS_PROXY_CODEX_ENABLED=1".into(),
                 ));
@@ -7850,7 +7904,7 @@ impl PtySupervisor {
             }
             if let Some(base_url) = self.agy_proxy_base_url(t.session) {
                 env.push(("CLOUD_CODE_URL".into(), base_url));
-            } else if crate::daemon::proxy_control::agy_route::proxy_agy_enabled() {
+            } else if crate::daemon::proxy_control::policy::is_strict_proxy_route("agy") {
                 return Err(PtyError::Spawn(
                     "proxy_unavailable: headed Antigravity requires an active proxy route when NEXUS_PROXY_AGY_ENABLED=1".into(),
                 ));
@@ -7859,7 +7913,7 @@ impl PtySupervisor {
         if agent == "claude" {
             if let Some(base_url) = self.claude_proxy_base_url(t.session) {
                 env.push(("ANTHROPIC_BASE_URL".into(), base_url));
-            } else if crate::daemon::proxy_control::claude_route::proxy_claude_enabled() {
+            } else if crate::daemon::proxy_control::policy::is_strict_proxy_route("claude") {
                 return Err(PtyError::Spawn(
                     "proxy_unavailable: headed Claude requires an active proxy route when NEXUS_PROXY_CLAUDE_ENABLED=1".into(),
                 ));
@@ -7873,7 +7927,7 @@ impl PtySupervisor {
         if agent == "pi" {
             if let Some(proxy_env) = self.pi_proxy_env_overrides(t.session) {
                 env.extend(proxy_env);
-            } else if crate::daemon::proxy_control::pi_route::proxy_pi_enabled() {
+            } else if crate::daemon::proxy_control::policy::is_strict_proxy_route("pi") {
                 return Err(PtyError::Spawn(
                     "proxy_unavailable: headed Pi requires an active proxy route when NEXUS_PROXY_PI_ENABLED=1".into(),
                 ));
@@ -10731,7 +10785,7 @@ impl PtySupervisor {
         bridge_options.launch_config = launch_config;
         let codex_proxy_url = self.codex_proxy_base_url(session);
         if codex_proxy_url.is_none()
-            && crate::daemon::proxy_control::codex_route::proxy_codex_enabled()
+            && crate::daemon::proxy_control::policy::is_strict_proxy_route("codex")
         {
             return Err(PtyError::Spawn(
                 "proxy_unavailable: headed Codex requires an active proxy route when NEXUS_PROXY_CODEX_ENABLED=1".into(),
@@ -11881,7 +11935,7 @@ impl PtySupervisor {
         ]);
         if let Some(base_url) = self.opencode_proxy_base_url(t.session) {
             env.push(("NEXUS_PROXY_OPENCODE_BASE_URL".into(), base_url));
-        } else if crate::daemon::proxy_control::opencode_route::proxy_opencode_enabled() {
+        } else if crate::daemon::proxy_control::policy::is_strict_proxy_route("opencode") {
             return Err(PtyError::Spawn(
                 "proxy_unavailable: headed OpenCode requires an active proxy route when NEXUS_PROXY_OPENCODE_ENABLED=1".into(),
             ));
