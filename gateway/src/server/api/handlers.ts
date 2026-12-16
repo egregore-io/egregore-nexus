@@ -1059,7 +1059,19 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
         replyPeerWitness ? { peerWitness: replyPeerWitness } : undefined,
       );
       if (remoteAck) {
-        return ok({ messageId: remoteAck.messageId }, 201);
+        return ok(
+          {
+            messageId: remoteAck.messageId,
+            ...(remoteAck.queued
+              ? {
+                  queued: true,
+                  deliveryStatus: remoteAck.deliveryStatus,
+                  waitingReason: remoteAck.waitingReason,
+                }
+              : {}),
+          },
+          201,
+        );
       }
     } catch (error) {
       if (error instanceof PeerLinkError) {
@@ -3462,6 +3474,7 @@ export const getLinks: Handler = async ({ deps }) => {
       ...(nodeIdError !== undefined ? { nodeIdError } : {}),
       ownerName: manager.localOwnerName,
       fingerprint: manager.localFingerprint,
+      ...(manager.localNexusVersion ? { localNexusVersion: manager.localNexusVersion } : {}),
       links: links.map((link) => ({
         ...link,
         inUse: manager.getActiveSessionPresence({ node: link.node }),
@@ -3494,6 +3507,7 @@ export const getLinkDetail: Handler = async ({ deps, params }) => {
   ]);
   return ok({
     link,
+    ...(manager.localNexusVersion ? { localNexusVersion: manager.localNexusVersion } : {}),
     sharedThreads,
     remoteAgents,
     inUse: manager.getActiveSessionPresence({ node }),

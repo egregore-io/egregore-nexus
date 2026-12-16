@@ -1,8 +1,11 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { hostname } from "node:os";
+import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
 import type { Client } from "@libsql/client";
 import WebSocket, { WebSocketServer, type RawData } from "ws";
 
@@ -193,6 +196,7 @@ export interface PeerLinkManagerOptions {
   db: () => Promise<Client> | Client;
   localNodeName?: string;
   localNodeId?: string;
+  localNexusVersion?: string;
   /** @internal Test hook for deterministic OS machine-ID injection without mutating host files. */
   machineIdReader?: () => string;
   nexusHome?: string;
@@ -217,8 +221,11 @@ export interface PeerLinkManagerOptions {
   changeBus?: GatewayChangeBus;
   reconnectInitialMs?: number;
   reconnectMaxMs?: number;
+  dialTimeoutMs?: number;
   pingIntervalMs?: number;
   heartbeatIdleTimeoutMs?: number;
+  relayHeartbeatIdleTimeoutMs?: number;
+  sleepWakeCheckIntervalMs?: number;
   rosterDebounceMs?: number;
   now?: () => number;
 }
@@ -310,6 +317,36 @@ export class PeerLinkError extends Error {
   }
 }
 
+let cachedPackageNexusVersion: string | null | undefined;
+
+export function resolveLocalNexusVersion(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const fromEnv = env.NEXUS_VERSION?.trim();
+  if (fromEnv && fromEnv.length <= 64) return fromEnv;
+  if (cachedPackageNexusVersion !== undefined) {
+    return cachedPackageNexusVersion ?? undefined;
+  }
+  try {
+    let dir = dirname(fileURLToPath(import.meta.url));
+    for (let i = 0; i < 6; i += 1) {
+      const candidate = join(dir, "package.json");
+      if (existsSync(candidate)) {
+        const parsed = JSON.parse(readFileSync(candidate, "utf8")) as { version?: unknown };
+        if (typeof parsed.version === "string" && parsed.version.trim().length > 0) {
+          cachedPackageNexusVersion = parsed.version.trim().slice(0, 64);
+          return cachedPackageNexusVersion;
+        }
+      }
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  } catch {
+    // Best effort only; version reporting is optional.
+  }
+  cachedPackageNexusVersion = null;
+  return undefined;
+}
+
 export function resolveLocalNodeName(env: NodeJS.ProcessEnv = process.env): string {
   const explicit = env.NEXUS_NODE_NAME?.trim();
   if (explicit) return sanitizeNodeName(explicit);
@@ -324,6 +361,7 @@ export function resolveLocalNodeName(env: NodeJS.ProcessEnv = process.env): stri
 export class PeerLinkManager {
   readonly localNodeName: string;
   readonly localFingerprint: string;
+  readonly localNexusVersion?: string;
   readonly allowTalkMode: boolean;
   readonly nexusHome?: string;
   private cachedLocalNodeId?: string;
@@ -354,8 +392,11 @@ export class PeerLinkManager {
   private readonly changeBus: GatewayChangeBus;
   private readonly reconnectInitialMs: number;
   private readonly reconnectMaxMs: number;
+  readonly dialTimeoutMs: number;
   readonly pingIntervalMs: number;
   readonly heartbeatIdleTimeoutMs: number;
+  readonly relayHeartbeatIdleTimeoutMs: number;
+  private readonly sleepWakeCheckIntervalMs: number;
   private readonly rosterDebounceMs: number;
   private readonly now: () => number;
   private readonly tracePeerLifecycle = process.env.NEXUS_PEER_LIFECYCLE_TRACE === "1";
@@ -371,6 +412,9 @@ export class PeerLinkManager {
   private readonly outboundTargets = new Map<string, PeerLinkSecretRecord>();
   private readonly pendingDialSockets = new Set<PeerSocket>();
   private readonly dialOwners = new Map<string, { generation: number; ws: PeerSocket }>();
+  private readonly dialTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private sleepWakeTimer?: ReturnType<typeof setInterval>;
+  private lastSleepWakeTickAt = 0;
   private readonly pendingRelayAccepts = new Set<PeerSocket>();
   private readonly pendingRelaySessions = new Set<string>();
   private readonly pendingRelayAbortFns = new Set<() => void>();
@@ -427,6 +471,8 @@ export class PeerLinkManager {
     }
     this.localOwnerNameFn = options.localOwnerName ?? resolveLocalOperatorName;
     this.localFingerprint = computePeerFingerprint(this.localNodeName);
+    this.localNexusVersion =
+      options.localNexusVersion?.trim().slice(0, 64) || resolveLocalNexusVersion();
     this.allowTalkMode = options.allowTalkMode ?? (process.env.NEXUS_ALLOW_TALK_LINKS === "1");
     this.publicUrl = options.publicUrl?.trim() || undefined;
     this.relayCatalogPath = options.relayCatalogPath;
@@ -470,17 +516,26 @@ export class PeerLinkManager {
     this.relayListenPingIntervalMs = Math.max(50, options.relayListenPingIntervalMs ?? 7_500);
     this.relayListenIdleTimeoutMs = Math.max(
       this.relayListenPingIntervalMs * 2 + 50,
-      options.relayListenIdleTimeoutMs ?? 20_000,
+      options.relayListenIdleTimeoutMs ?? 60_000,
     );
     this.changeBus = options.changeBus ?? gatewayChangeBus;
     this.reconnectInitialMs = Math.max(50, options.reconnectInitialMs ?? 500);
     this.reconnectMaxMs = Math.max(this.reconnectInitialMs, options.reconnectMaxMs ?? 10_000);
+    this.dialTimeoutMs = Math.max(50, options.dialTimeoutMs ?? 15_000);
     this.pingIntervalMs = Math.max(250, options.pingIntervalMs ?? 10_000);
     this.heartbeatIdleTimeoutMs = Math.max(
       this.pingIntervalMs + 250,
       options.heartbeatIdleTimeoutMs ??
         this.pingIntervalMs * 3 + Math.min(5_000, Math.floor(this.pingIntervalMs / 2)),
     );
+    this.relayHeartbeatIdleTimeoutMs = Math.max(
+      this.heartbeatIdleTimeoutMs,
+      options.relayHeartbeatIdleTimeoutMs ??
+        (options.pingIntervalMs === undefined && options.heartbeatIdleTimeoutMs === undefined
+          ? 90_000
+          : this.heartbeatIdleTimeoutMs),
+    );
+    this.sleepWakeCheckIntervalMs = Math.max(1_000, options.sleepWakeCheckIntervalMs ?? 5_000);
     this.rosterDebounceMs = Math.max(10, options.rosterDebounceMs ?? 50);
     this.now = options.now ?? Date.now;
   }
@@ -1000,11 +1055,90 @@ export class PeerLinkManager {
         this.dialOutbound(link);
       }
     }
+
+    // Watch for OS sleep/wake clock jumps so laptops resume outbound peer links and
+    // relay listeners immediately rather than waiting behind stale sockets or backoff.
+    this.lastSleepWakeTickAt = this.now();
+    this.sleepWakeTimer = setInterval(() => {
+      if (this.stopped) return;
+      const now = this.now();
+      const elapsed = now - this.lastSleepWakeTickAt;
+      this.lastSleepWakeTickAt = now;
+      if (elapsed > Math.max(20_000, this.sleepWakeCheckIntervalMs * 4)) {
+        this.handleSystemWake();
+      }
+    }, this.sleepWakeCheckIntervalMs);
+    this.sleepWakeTimer.unref?.();
+  }
+
+  /**
+   * Recover outbound links and relay listener promptly after OS sleep/wake or network pause:
+   * clears stale connecting sockets and backoff timers so dials retry immediately, and pings
+   * open sockets to flush dead half-open TCP sessions quickly.
+   */
+  handleSystemWake(): void {
+    if (this.stopped) return;
+    for (const conn of this.active.values()) {
+      if (conn.ws.readyState === WebSocket.OPEN) {
+        this.sendFrame(conn.ws, { t: "peer.ping", ts: this.now() });
+      }
+    }
+    for (const [node, target] of this.outboundTargets.entries()) {
+      if (!this.allowTalkMode && target.mode === "talk") continue;
+      if (!this.isCurrentGeneration(node, target.generation)) continue;
+      const current = this.active.get(node);
+      if (current?.generation === target.generation && current.ws.readyState === WebSocket.OPEN) {
+        continue;
+      }
+      const wedgedDial = this.dialOwners.get(node);
+      if (wedgedDial && wedgedDial.ws.readyState !== WebSocket.OPEN) {
+        this.clearDialTimer(node);
+        this.dialOwners.delete(node);
+        this.pendingDialSockets.delete(wedgedDial.ws);
+        try {
+          wedgedDial.ws.terminate();
+        } catch {
+          /* ignore */
+        }
+      }
+      this.clearReconnectTimer(node);
+      this.reconnectAttempts.delete(node);
+      this.dialOutbound(target);
+    }
+    if (this.isRelayListeningConfigured() && this.relaySlot) {
+      if (!this.relayListenWs || this.relayListenWs.readyState !== WebSocket.OPEN) {
+        if (this.relayListenWs && this.relayListenWs.readyState === WebSocket.CONNECTING) {
+          const wedged = this.relayListenWs;
+          this.relayListenWs = undefined;
+          try {
+            wedged.terminate();
+          } catch {
+            /* ignore */
+          }
+        }
+        if (this.relayListenReconnectTimer) {
+          clearTimeout(this.relayListenReconnectTimer);
+          this.relayListenReconnectTimer = undefined;
+        }
+        this.relayListenAttempt = 0;
+        this.connectRelayListener();
+      } else {
+        try {
+          this.relayListenWs.ping();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
   }
 
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    if (this.sleepWakeTimer) {
+      clearInterval(this.sleepWakeTimer);
+      this.sleepWakeTimer = undefined;
+    }
     if (this.rosterDebounceTimer) {
       clearTimeout(this.rosterDebounceTimer);
       this.rosterDebounceTimer = undefined;
@@ -1016,6 +1150,10 @@ export class PeerLinkManager {
       clearTimeout(timer);
     }
     this.reconnectTimers.clear();
+    for (const timer of this.dialTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.dialTimers.clear();
     this.reconnectAttempts.clear();
     this.outboundTargets.clear();
     this.dialOwners.clear();
@@ -2123,6 +2261,7 @@ export class PeerLinkManager {
       // late completion replace the renamed, already-owned live connection.
       const pendingDial = this.dialOwners.get(cleanFrom);
       if (pendingDial) {
+        this.clearDialTimer(cleanFrom);
         this.dialOwners.delete(cleanFrom);
         void closeWebSocketQuietly(pendingDial.ws, 1000, "link renamed");
       }
@@ -2874,6 +3013,7 @@ export class PeerLinkManager {
         [RELAY_SLOT_HEADER]: this.relaySlot,
         ...authHeaders,
       },
+      handshakeTimeout: this.dialTimeoutMs,
       maxPayload: MAX_PEER_FRAME_BYTES,
     });
     attachSocketErrorGuard(ws);
@@ -2885,6 +3025,28 @@ export class PeerLinkManager {
     let socketErrorMessage: string | undefined;
     let lastActivityAt = this.now();
     let pingTimer: ReturnType<typeof setInterval> | undefined;
+    let listenDialTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const clearListenDialTimer = () => {
+      if (listenDialTimer) {
+        clearTimeout(listenDialTimer);
+        listenDialTimer = undefined;
+      }
+    };
+
+    listenDialTimer = setTimeout(() => {
+      listenDialTimer = undefined;
+      if (this.stopped || this.relayListenWs !== ws || ws.readyState === WebSocket.OPEN) {
+        return;
+      }
+      socketErrorMessage = `relay listener timed out after ${Math.ceil(this.dialTimeoutMs / 1000)}s`;
+      try {
+        ws.terminate();
+      } catch {
+        /* ignore */
+      }
+    }, this.dialTimeoutMs);
+    listenDialTimer.unref?.();
 
     const clearPingTimer = () => {
       if (pingTimer) {
@@ -2897,6 +3059,7 @@ export class PeerLinkManager {
     };
 
     ws.once("open", () => {
+      clearListenDialTimer();
       if (this.stopped || this.relayListenWs !== ws) {
         void closeWebSocketQuietly(ws, 1001, "gateway shutdown");
         return;
@@ -2988,6 +3151,7 @@ export class PeerLinkManager {
     });
 
     ws.once("close", (code, reason) => {
+      clearListenDialTimer();
       clearPingTimer();
       if (this.relayListenPingTimer && this.relayListenWs === ws) {
         clearInterval(this.relayListenPingTimer);
@@ -3432,11 +3596,13 @@ export class PeerLinkManager {
     const existingDial = this.dialOwners.get(link.node);
     if (existingDial) {
       if (existingDial.generation === gen) return;
+      this.clearDialTimer(link.node);
       this.dialOwners.delete(link.node);
       this.notifyConnectAttemptSettled(link.node);
       void closeWebSocketQuietly(existingDial.ws, 1000, "dial superseded");
     }
     this.clearReconnectTimer(link.node);
+    this.clearDialTimer(link.node);
 
     let localNodeId: string;
     try {
@@ -3476,6 +3642,7 @@ export class PeerLinkManager {
               "x-nexus-peer-node-id": localNodeId,
               "x-nexus-link-protocol": String(LINK_PROTOCOL_VERSION),
             },
+      handshakeTimeout: this.dialTimeoutMs,
       maxPayload: MAX_PEER_FRAME_BYTES,
     });
     attachSocketErrorGuard(ws);
@@ -3487,6 +3654,48 @@ export class PeerLinkManager {
     const ownsDial = () => this.dialOwners.get(link.node) === owner &&
       !this.stopped && this.isCurrentGeneration(link.node, gen);
     let attached = false;
+
+    const releaseWedgedDialAndReconnect = (errorMessage: string) => {
+      if (attached || !ownsDial()) return;
+      this.clearDialTimer(link.node);
+      this.pendingDialSockets.delete(ws);
+      this.dialOwners.delete(link.node);
+      this.notifyConnectAttemptSettled(link.node);
+      void this.markStatusBestEffort(link.node, gen, "disconnected", {
+        lastError: redactPeerText(errorMessage),
+        resetRosterSync: true,
+      }).then((updated) => {
+        if (updated) this.notifyRosterChanged();
+      });
+      this.scheduleReconnect(link.node, gen);
+    };
+
+    // Guard against sockets that stay wedged in CONNECTING across sleep/wake or NAT blackholes.
+    const dialTimer = setTimeout(() => {
+      if (this.dialTimers.get(link.node) === dialTimer) {
+        this.dialTimers.delete(link.node);
+      }
+      if (attached || !ownsDial() || ws.readyState === WebSocket.OPEN) return;
+      const timeoutMsg = `peer connection timed out after ${Math.ceil(this.dialTimeoutMs / 1000)}s`;
+      void this.markStatusBestEffort(link.node, gen, "disconnected", {
+        lastError: timeoutMsg,
+        resetRosterSync: true,
+      }).then((updated) => {
+        if (updated) this.changeBus.publish("peer-links");
+      });
+      try {
+        ws.terminate();
+      } catch {
+        /* ignore */
+      }
+      // Safety net in case a half-open socket never emits `close` after `terminate()`.
+      const fallback = setTimeout(() => {
+        releaseWedgedDialAndReconnect(timeoutMsg);
+      }, 50);
+      fallback.unref?.();
+    }, this.dialTimeoutMs + 50);
+    dialTimer.unref?.();
+    this.dialTimers.set(link.node, dialTimer);
 
     const earlyFrames: BufferedRawFrame[] = [];
     let earlyOverflow = false;
@@ -3519,6 +3728,7 @@ export class PeerLinkManager {
     };
 
     const completeAttach = (peerWs: PeerSocket) => {
+      this.clearDialTimer(link.node);
       if (!ownsDial()) {
         void closeWebSocketQuietly(peerWs, 1000, "dial superseded");
         return;
@@ -3550,6 +3760,7 @@ export class PeerLinkManager {
     };
 
     ws.once("open", () => {
+      this.clearDialTimer(link.node);
       const currentTarget = this.outboundTargets.get(link.node);
       if (
         earlyOverflow ||
@@ -3617,12 +3828,23 @@ export class PeerLinkManager {
           consumeEarlyFrames();
           this.pendingDialSockets.delete(ws);
           if (attached || !ownsDial()) return;
+          const errMsg = error instanceof Error ? error.message : "e2e handshake failed";
           this.markDialStatus(link.node, gen, "error", {
-            lastError: redactPeerText(
-              error instanceof Error ? error.message : "e2e handshake failed",
-            ),
+            lastError: redactPeerText(errMsg),
             resetRosterSync: true,
           });
+          if (ws.readyState !== WebSocket.CLOSED) {
+            try {
+              ws.terminate();
+            } catch {
+              /* ignore */
+            }
+          }
+          // If `close` already fired before `.catch` ran (or never fires), release dial owner and reconnect.
+          const fallback = setTimeout(() => {
+            releaseWedgedDialAndReconnect(errMsg);
+          }, 50);
+          fallback.unref?.();
         });
     });
 
@@ -3635,6 +3857,7 @@ export class PeerLinkManager {
     });
 
     ws.once("close", (code, reason) => {
+      this.clearDialTimer(link.node);
       consumeEarlyFrames();
       this.pendingDialSockets.delete(ws);
       if (!attached) this.logPeerLifecycle(lifecycleTrace, "dial_close", { code });
@@ -3744,6 +3967,11 @@ export class PeerLinkManager {
     this.active.set(node, conn);
     this.logPeerLifecycle(lifecycleTrace, "attached");
 
+    const isRelayTransport = ws instanceof EncryptedPeerSocket;
+    const effectiveHeartbeatIdleTimeoutMs = isRelayTransport
+      ? this.relayHeartbeatIdleTimeoutMs
+      : this.heartbeatIdleTimeoutMs;
+
     conn.pingTimer = setInterval(() => {
       const currentLabel = conn.node;
       if (
@@ -3755,7 +3983,7 @@ export class PeerLinkManager {
         return;
       }
       const activityAgeMs = Math.max(0, this.now() - conn.lastActivityAt);
-      if (activityAgeMs > this.heartbeatIdleTimeoutMs) {
+      if (activityAgeMs > effectiveHeartbeatIdleTimeoutMs) {
         if (lifecycleTrace) lifecycleTrace.localCloseCause ??= "heartbeat_timeout";
         this.logAbnormalTeardown({
           peer: currentLabel,
@@ -3861,6 +4089,7 @@ export class PeerLinkManager {
         nodeId: this.localNodeId,
         ownerName: this.localOwnerName,
         fingerprint: this.localFingerprint,
+        ...(this.localNexusVersion ? { nexusVersion: this.localNexusVersion } : {}),
         capabilities: [...DEFAULT_PEER_CAPABILITIES],
       });
     }
@@ -3914,10 +4143,11 @@ export class PeerLinkManager {
         const repeated = conn.handshakeComplete;
         conn.handshakeComplete = true;
         this.logPeerHandshake(conn, repeated);
-        if (frame.ownerName || frame.fingerprint) {
+        if (frame.ownerName || frame.fingerprint || frame.nexusVersion) {
           await setPeerLinkMetadata(db, conn.node, {
             ...(frame.ownerName ? { ownerName: frame.ownerName } : {}),
             ...(frame.fingerprint ? { fingerprint: frame.fingerprint } : {}),
+            ...(frame.nexusVersion ? { remoteNexusVersion: frame.nexusVersion } : {}),
             expectedGeneration: conn.generation,
             now: this.now(),
           });
@@ -3930,6 +4160,7 @@ export class PeerLinkManager {
           nodeId: this.localNodeId,
           ownerName: this.localOwnerName,
           fingerprint: this.localFingerprint,
+          ...(this.localNexusVersion ? { nexusVersion: this.localNexusVersion } : {}),
           approvalState: conn.approvalState,
           capabilities: [...DEFAULT_PEER_CAPABILITIES],
         });
@@ -3978,6 +4209,7 @@ export class PeerLinkManager {
         await setPeerLinkMetadata(db, conn.node, {
           ...(frame.ownerName ? { ownerName: frame.ownerName } : {}),
           ...(frame.fingerprint ? { fingerprint: frame.fingerprint } : {}),
+          ...(frame.nexusVersion ? { remoteNexusVersion: frame.nexusVersion } : {}),
           approvalState: nextApproval,
           expectedGeneration: conn.generation,
           now: this.now(),
@@ -4446,6 +4678,14 @@ export class PeerLinkManager {
     return filterVisiblePeerAgents(await getPeerVisibility(await this.getDb(), node), agents);
   }
 
+  private clearDialTimer(node: string): void {
+    const timer = this.dialTimers.get(node);
+    if (timer) {
+      clearTimeout(timer);
+      this.dialTimers.delete(node);
+    }
+  }
+
   private clearReconnectTimer(node: string): void {
     const timer = this.reconnectTimers.get(node);
     if (timer) {
@@ -4456,6 +4696,7 @@ export class PeerLinkManager {
 
   private cancelReconnect(node: string): void {
     this.clearReconnectTimer(node);
+    this.clearDialTimer(node);
     this.reconnectAttempts.delete(node);
     const pending = this.dialOwners.get(node);
     if (pending) {

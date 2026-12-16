@@ -1290,6 +1290,27 @@ fn format_link_detail(res: &Value) -> String {
         format!("Connected:  {connected}"),
         format!("URL:        {url}"),
     ]);
+    let peer_version = link
+        .and_then(|l| l.get("remoteNexusVersion"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    let our_version = res
+        .get("localNexusVersion")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    lines.push(format!("Peer version: {peer_version}"));
+    lines.push(format!("Our version:  {our_version}"));
+    let queued_dms = link
+        .and_then(|l| l.get("queuedDmCount"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if queued_dms > 0 {
+        lines.push(format!("Queued DMs:   {queued_dms} (waiting for peer)"));
+    }
     if let Some(owner) = link
         .and_then(|l| l.get("ownerName"))
         .and_then(Value::as_str)

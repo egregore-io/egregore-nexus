@@ -94,7 +94,9 @@ export interface PeerLinkRow {
   rosterSynced: boolean;
   rosterRevision: number;
   remoteNodeId?: string;
+  remoteNexusVersion?: string;
   remoteAgentCount: number;
+  queuedDmCount: number;
   lastConnectedAt?: number;
   lastDisconnectedAt?: number;
   lastError?: string;
@@ -428,9 +430,11 @@ function isRemoteNodeIdUniqueConstraintError(error: unknown): boolean {
 
 const PEER_LINK_SELECT_SQL = `SELECT l.node_name, l.link_id, l.wire_node_name, l.url, l.direction, l.mode, l.approval_state, l.owner_name, l.fingerprint,
        l.generation, l.protocol_version, l.visibility_json, l.status, l.roster_synced, l.roster_revision, l.remote_node_id,
+       l.remote_nexus_version,
        l.last_connected_at, l.last_disconnected_at, l.last_error,
        l.created_at, l.updated_at,
-       (SELECT COUNT(*) FROM peer_remote_agents r WHERE r.node_name = l.node_name) AS remote_agent_count
+       (SELECT COUNT(*) FROM peer_remote_agents r WHERE r.node_name = l.node_name) AS remote_agent_count,
+       (SELECT COUNT(*) FROM peer_dm_outbox q WHERE q.peer_node = l.node_name AND q.status = 'queued') AS queued_dm_count
 FROM peer_links l`;
 
 async function readPeerLinkRow(
@@ -1112,6 +1116,12 @@ export async function renamePeerLink(
       sql: "UPDATE peer_dm_deliveries SET peer_node = ? WHERE peer_node = ?",
       args: [toLabel, fromLabel],
     });
+    if (await peerDmOutboxTableExists(tx)) {
+      await tx.execute({
+        sql: "UPDATE peer_dm_outbox SET peer_node = ? WHERE peer_node = ?",
+        args: [toLabel, fromLabel],
+      });
+    }
 
     const updated = await readPeerLinkRow(tx, toLabel);
     if (!updated) {
@@ -1192,6 +1202,7 @@ export async function setPeerLinkMetadata(
   input: {
     ownerName?: string;
     fingerprint?: string;
+    remoteNexusVersion?: string;
     approvalState?: PeerLinkApprovalState;
     expectedGeneration?: number;
     now?: number;
@@ -1208,6 +1219,10 @@ export async function setPeerLinkMetadata(
   if (input.fingerprint !== undefined) {
     sets.push("fingerprint = ?");
     args.push(input.fingerprint.trim() || null);
+  }
+  if (input.remoteNexusVersion !== undefined) {
+    sets.push("remote_nexus_version = ?");
+    args.push(input.remoteNexusVersion.trim() || null);
   }
   if (input.approvalState !== undefined) {
     sets.push("approval_state = ?");
@@ -1415,6 +1430,12 @@ export async function deletePeerLink(db: Client, node: string): Promise<boolean>
       sql: "DELETE FROM peer_dm_deliveries WHERE peer_node = ?",
       args: [node],
     });
+    if (await peerDmOutboxTableExists(tx)) {
+      await tx.execute({
+        sql: "DELETE FROM peer_dm_outbox WHERE peer_node = ?",
+        args: [node],
+      });
+    }
     await tx.execute({
       sql: "DELETE FROM peer_grants WHERE node_name = ?",
       args: [node],
@@ -2139,6 +2160,260 @@ export async function commitPeerDmDeliveryReceipt(
   }
 }
 
+export type PeerDmOutboxStatus = "queued" | "delivered" | "failed";
+
+export interface PeerDmOutboxRecord {
+  deliveryId: string;
+  originNode: string;
+  peerNode: string;
+  peerLinkId: string;
+  peerNodeId?: string;
+  peerLinkGeneration: number;
+  localMessageId: string;
+  targetName: string;
+  targetAgentId?: string;
+  payloadJson: string;
+  status: PeerDmOutboxStatus;
+  attempts: number;
+  lastError?: string;
+  createdAt: number;
+  updatedAt: number;
+  deliveredAt?: number;
+}
+
+/**
+ * Atomically persist a queued outbound peer DM in `peer_dm_outbox` and its origin canonical
+ * `bus_messages` row (stamped with `waiting_for_peer` metadata) so disconnected sends never
+ * vanish and survive Gateway restarts. Idempotent on `deliveryId`.
+ */
+export async function enqueuePeerDmOutbox(
+  db: Client,
+  input: {
+    deliveryId: string;
+    originNode: string;
+    peerNode: string;
+    peerLinkId: string;
+    peerNodeId?: string;
+    peerLinkGeneration: number;
+    localMessageId: string;
+    targetName: string;
+    targetAgentId?: string;
+    payloadJson: string;
+    message: {
+      messageId: string;
+      kind: string;
+      fromName?: string;
+      fromAgentId?: string;
+      toName?: string;
+      toAgentId?: string;
+      summary?: string;
+      body: string;
+      provenance: Record<string, unknown>;
+      metadata: Record<string, unknown>;
+      createdAt: number;
+    };
+    now?: number;
+  },
+): Promise<"queued" | "duplicate"> {
+  const ts = input.now ?? Date.now();
+  const tx = await db.transaction("write");
+  try {
+    await tx.execute({
+      sql: `INSERT OR IGNORE INTO bus_messages
+            (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
+             thread_id, topic, summary, body, provenance_json, metadata_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)`,
+      args: [
+        input.message.messageId,
+        input.message.kind,
+        input.message.fromName ?? null,
+        input.message.fromAgentId ?? null,
+        input.message.toName ?? null,
+        input.message.toAgentId ?? null,
+        input.message.summary ?? null,
+        input.message.body,
+        JSON.stringify(input.message.provenance),
+        JSON.stringify(input.message.metadata),
+        input.message.createdAt,
+      ],
+    });
+    const outboxRes = await tx.execute({
+      sql: `INSERT OR IGNORE INTO peer_dm_outbox
+            (delivery_id, origin_node, peer_node, peer_link_id, peer_node_id, peer_link_generation,
+             local_message_id, target_name, target_agent_id, payload_json,
+             status, attempts, last_error, created_at, updated_at, delivered_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', 0, NULL, ?, ?, NULL)`,
+      args: [
+        input.deliveryId,
+        input.originNode,
+        input.peerNode,
+        input.peerLinkId,
+        input.peerNodeId ?? null,
+        input.peerLinkGeneration,
+        input.localMessageId,
+        input.targetName,
+        input.targetAgentId ?? null,
+        input.payloadJson,
+        input.message.createdAt,
+        ts,
+      ],
+    });
+    await tx.commit();
+    return Number(outboxRes.rowsAffected ?? 0) > 0 ? "queued" : "duplicate";
+  } catch (error) {
+    await tx.rollback().catch(() => undefined);
+    throw error;
+  }
+}
+
+export async function getPeerDmOutbox(
+  db: Client,
+  deliveryId: string,
+): Promise<PeerDmOutboxRecord | undefined> {
+  if (!(await peerDmOutboxTableExists(db))) return undefined;
+  const res = await db.execute({
+    sql: `SELECT delivery_id, origin_node, peer_node, peer_link_id, peer_node_id,
+                 peer_link_generation, local_message_id, target_name, target_agent_id,
+                 payload_json, status, attempts, last_error, created_at, updated_at, delivered_at
+          FROM peer_dm_outbox
+          WHERE delivery_id = ?
+          LIMIT 1`,
+    args: [deliveryId],
+  });
+  const row = res.rows[0];
+  return row ? toPeerDmOutboxRecord(row) : undefined;
+}
+
+export async function listQueuedPeerDmOutbox(
+  db: Client,
+  peerNode: string,
+  limit = 100,
+): Promise<PeerDmOutboxRecord[]> {
+  if (!(await peerDmOutboxTableExists(db))) return [];
+  const bounded = Math.max(1, Math.min(500, Math.trunc(limit)));
+  const res = await db.execute({
+    sql: `SELECT delivery_id, origin_node, peer_node, peer_link_id, peer_node_id,
+                 peer_link_generation, local_message_id, target_name, target_agent_id,
+                 payload_json, status, attempts, last_error, created_at, updated_at, delivered_at
+          FROM peer_dm_outbox
+          WHERE peer_node = ? AND status = 'queued'
+          ORDER BY created_at ASC, rowid ASC
+          LIMIT ?`,
+    args: [peerNode, bounded],
+  });
+  return res.rows.map(toPeerDmOutboxRecord);
+}
+
+export async function listQueuedPeerDmNodes(db: Client): Promise<string[]> {
+  if (!(await peerDmOutboxTableExists(db))) return [];
+  const res = await db.execute(
+    "SELECT DISTINCT peer_node FROM peer_dm_outbox WHERE status = 'queued'",
+  );
+  return res.rows.map((row) => String(row.peer_node));
+}
+
+export async function countQueuedPeerDmOutbox(db: Client, peerNode: string): Promise<number> {
+  if (!(await peerDmOutboxTableExists(db))) return 0;
+  const res = await db.execute({
+    sql: "SELECT COUNT(*) AS cnt FROM peer_dm_outbox WHERE peer_node = ? AND status = 'queued'",
+    args: [peerNode],
+  });
+  return Number(res.rows[0]?.cnt ?? 0);
+}
+
+export async function recordPeerDmOutboxAttempt(
+  db: Client,
+  deliveryId: string,
+  lastError: string,
+  now = Date.now(),
+): Promise<void> {
+  if (!(await peerDmOutboxTableExists(db))) return;
+  await db.execute({
+    sql: `UPDATE peer_dm_outbox
+          SET attempts = attempts + 1, last_error = ?, updated_at = ?
+          WHERE delivery_id = ? AND status = 'queued'`,
+    args: [redactPeerText(lastError), now, deliveryId],
+  });
+}
+
+export async function markPeerDmOutboxDelivered(
+  db: Client,
+  input: {
+    originNode: string;
+    deliveryId: string;
+    localMessageId: string;
+    remoteMessageId: string;
+    provenance: Record<string, unknown>;
+    metadata: Record<string, unknown>;
+    now?: number;
+  },
+): Promise<boolean> {
+  const ts = input.now ?? Date.now();
+  const tx = await db.transaction("write");
+  try {
+    const outboxRes = await tx.execute({
+      sql: `UPDATE peer_dm_outbox
+            SET status = 'delivered', last_error = NULL, updated_at = ?, delivered_at = ?
+            WHERE delivery_id = ? AND status = 'queued'`,
+      args: [ts, ts, input.deliveryId],
+    });
+    await tx.execute({
+      sql: `UPDATE peer_dm_deliveries
+            SET remote_message_id = COALESCE(remote_message_id, ?)
+            WHERE origin_node = ? AND delivery_id = ?`,
+      args: [input.remoteMessageId, input.originNode, input.deliveryId],
+    });
+    await tx.execute({
+      sql: `UPDATE bus_messages
+            SET provenance_json = ?, metadata_json = ?
+            WHERE message_id = ?`,
+      args: [
+        JSON.stringify(input.provenance),
+        JSON.stringify(input.metadata),
+        input.localMessageId,
+      ],
+    });
+    await tx.commit();
+    return Number(outboxRes.rowsAffected ?? 0) > 0;
+  } catch (error) {
+    await tx.rollback().catch(() => undefined);
+    throw error;
+  }
+}
+
+export async function markPeerDmOutboxFailed(
+  db: Client,
+  input: {
+    deliveryId: string;
+    localMessageId: string;
+    error: string;
+    metadata: Record<string, unknown>;
+    now?: number;
+  },
+): Promise<boolean> {
+  const ts = input.now ?? Date.now();
+  const tx = await db.transaction("write");
+  try {
+    const outboxRes = await tx.execute({
+      sql: `UPDATE peer_dm_outbox
+            SET status = 'failed', attempts = attempts + 1, last_error = ?, updated_at = ?
+            WHERE delivery_id = ? AND status = 'queued'`,
+      args: [redactPeerText(input.error), ts, input.deliveryId],
+    });
+    await tx.execute({
+      sql: `UPDATE bus_messages
+            SET metadata_json = ?
+            WHERE message_id = ?`,
+      args: [JSON.stringify(input.metadata), input.localMessageId],
+    });
+    await tx.commit();
+    return Number(outboxRes.rowsAffected ?? 0) > 0;
+  } catch (error) {
+    await tx.rollback().catch(() => undefined);
+    throw error;
+  }
+}
+
 export async function unshareThreadWithPeer(
   db: Client,
   threadName: string,
@@ -2857,6 +3132,13 @@ async function peerRelayMembersTableExists(db: Pick<Client, "execute">): Promise
   return result.rows.length > 0;
 }
 
+async function peerDmOutboxTableExists(db: Pick<Client, "execute">): Promise<boolean> {
+  const result = await db.execute(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'peer_dm_outbox' LIMIT 1",
+  );
+  return result.rows.length > 0;
+}
+
 /**
  * Load or once-generate this node's persistent secret relay slot ID (32 random bytes, base64url).
  * Stable across Gateway restarts so previously issued relay invites remain valid.
@@ -3309,12 +3591,38 @@ function toPeerLinkRow(row: Row): PeerLinkRow {
     rosterSynced: Number(row.roster_synced ?? 0) !== 0,
     rosterRevision: Number(row.roster_revision ?? 0),
     remoteNodeId: optionalString(row.remote_node_id),
+    remoteNexusVersion: optionalString(row.remote_nexus_version),
     remoteAgentCount: Number(row.remote_agent_count ?? 0),
+    queuedDmCount: Number(row.queued_dm_count ?? 0),
     lastConnectedAt: optionalNumber(row.last_connected_at),
     lastDisconnectedAt: optionalNumber(row.last_disconnected_at),
     lastError: rawLastError !== undefined ? redactPeerText(rawLastError) : undefined,
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
+  };
+}
+
+function toPeerDmOutboxRecord(row: Row): PeerDmOutboxRecord {
+  const rawStatus = String(row.status ?? "queued");
+  const status: PeerDmOutboxStatus =
+    rawStatus === "delivered" || rawStatus === "failed" ? rawStatus : "queued";
+  return {
+    deliveryId: String(row.delivery_id),
+    originNode: String(row.origin_node),
+    peerNode: String(row.peer_node),
+    peerLinkId: String(row.peer_link_id),
+    peerNodeId: optionalString(row.peer_node_id),
+    peerLinkGeneration: Number(row.peer_link_generation ?? 1),
+    localMessageId: String(row.local_message_id),
+    targetName: String(row.target_name),
+    targetAgentId: optionalString(row.target_agent_id),
+    payloadJson: String(row.payload_json),
+    status,
+    attempts: Number(row.attempts ?? 0),
+    lastError: optionalString(row.last_error),
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+    deliveredAt: optionalNumber(row.delivered_at),
   };
 }
 

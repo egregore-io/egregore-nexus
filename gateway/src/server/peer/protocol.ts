@@ -217,6 +217,7 @@ const peerHelloFrameSchema = z.object({
   nodeId: peerNodeUuidSchema.optional(),
   ownerName: z.string().trim().min(1).max(128).optional(),
   fingerprint: z.string().trim().min(1).max(64).optional(),
+  nexusVersion: z.string().trim().min(1).max(64).optional(),
   capabilities: z.array(z.string().min(1).max(64)).max(32).default([]),
 });
 
@@ -228,6 +229,7 @@ const peerWelcomeFrameSchema = z.object({
   nodeId: peerNodeUuidSchema.optional(),
   ownerName: z.string().trim().min(1).max(128).optional(),
   fingerprint: z.string().trim().min(1).max(64).optional(),
+  nexusVersion: z.string().trim().min(1).max(64).optional(),
   approvalState: z.enum(["approved", "pending", "refused"]).optional(),
   capabilities: z.array(z.string().min(1).max(64)).max(32).default([]),
 });
