@@ -28,8 +28,10 @@ import {
   bindPeerThreadDelivery,
   commitFencedPeerThreadShare,
   commitPeerDmDeliveryReceipt,
+  enqueuePeerDmOutbox,
   findProjectedRemoteAgent,
   getPeerDmDelivery,
+  getPeerDmOutbox,
   getPeerLink,
   getPeerLinkByLinkId,
   getPeerLinkByRemoteNodeId,
@@ -40,13 +42,55 @@ import {
   listPeersForSharedThread,
   listPeerSharedThreads,
   listPriorSharedThreadsForPeer,
+  listQueuedPeerDmOutbox,
+  markPeerDmOutboxDelivered,
+  markPeerDmOutboxFailed,
+  recordPeerDmOutboxAttempt,
   recordPeerThreadDeliveryReceipt,
   shareThreadWithPeer,
   unshareThreadWithPeer,
   type PeerDmDeliveryRecord,
+  type PeerDmOutboxRecord,
   type PeerLinkRow,
   type PeerSharedThreadRow,
 } from "./store";
+
+export interface RemoteDmAck extends Ack {
+  queued?: boolean;
+  deliveryStatus?: "delivered" | "waiting_for_peer";
+  waitingReason?: string;
+}
+
+interface QueuedPeerDmPayload {
+  params: Record<string, unknown>;
+  originMessage: {
+    localMessageId: string;
+    deliveryId: string;
+    peerNode: string;
+    peerLinkId?: string;
+    peerNodeId?: string;
+    peerLinkGeneration?: number;
+    targetName: string;
+    targetAgentId?: string;
+    fromName: string;
+    fromAgentId?: string;
+    senderKind: Kind;
+    senderLocality: Locality;
+    senderAccess?: string;
+    summary?: string;
+    body: string;
+    createdAt: number;
+    autoReply?: boolean;
+  };
+}
+
+export function formatWaitingForPeerReason(peerLink: Pick<PeerLinkRow, "node" | "ownerName">): string {
+  const owner = peerLink.ownerName?.trim();
+  if (owner) {
+    return `waiting for ${owner}'s machine`;
+  }
+  return `waiting for ${peerLink.node}`;
+}
 
 export const PEER_BUS_RPC_METHODS = {
   threadShare: "bus.thread.share",
@@ -167,6 +211,9 @@ export class PeerBusBridge {
   private readonly inFlightInbound = new Map<string, Promise<{ ok: true; messageId: string }>>();
   private readonly seenOutboundDm = new SeenDeliveryCache();
   private readonly seenOutboundThread = new SeenDeliveryCache();
+  private readonly flushingOutboxPeers = new Map<string, Promise<void>>();
+  private readonly rerunOutboxPeers = new Set<string>();
+  private stopped = false;
   private readonly failedThreadMirrors: Array<{
     messageId: string;
     threadName: string;
@@ -218,13 +265,226 @@ export class PeerBusBridge {
     });
     this.manager.onLinkApproved(async (node) => {
       await this.syncSharedThreadsForPeer(node);
+      await this.flushQueuedDmsForPeer(node);
     });
     this.manager.onPeerConnected((node) => {
       void this.syncSharedThreadsForPeer(node);
+      void this.flushQueuedDmsForPeer(node);
     });
+    for (const peer of this.manager.connectedPeers()) {
+      void this.flushQueuedDmsForPeer(peer);
+    }
   }
 
-  stop(): void { this.deliveryFailures.stop(); }
+  stop(): void {
+    this.stopped = true;
+    this.deliveryFailures.stop();
+  }
+
+  /**
+   * Drain queued store-and-forward DMs for `node` in FIFO order once the peer link is connected.
+   * Single-flight per peer so overlapping reconnect events never duplicate deliveries.
+   */
+  async flushQueuedDmsForPeer(node: string): Promise<void> {
+    const normalized = normalizePeerNode(node);
+    const existing = this.flushingOutboxPeers.get(normalized);
+    if (existing) {
+      this.rerunOutboxPeers.add(normalized);
+      return existing;
+    }
+    const run = (async () => {
+      do {
+        this.rerunOutboxPeers.delete(normalized);
+        await this.flushQueuedDmsForPeerOnce(normalized);
+      } while (!this.stopped && this.rerunOutboxPeers.has(normalized) && this.manager.isPeerConnected(normalized));
+    })().finally(() => {
+      if (this.flushingOutboxPeers.get(normalized) === run) {
+        this.flushingOutboxPeers.delete(normalized);
+      }
+      this.rerunOutboxPeers.delete(normalized);
+    });
+    this.flushingOutboxPeers.set(normalized, run);
+    return run;
+  }
+
+  private async flushQueuedDmsForPeerOnce(normalized: string): Promise<void> {
+    if (this.stopped || !this.manager.isPeerConnected(normalized)) return;
+    const db = await this.getDb();
+    const queued = await listQueuedPeerDmOutbox(db, normalized, 200);
+    if (queued.length === 0) return;
+
+    for (const row of queued) {
+      if (this.stopped || !this.manager.isPeerConnected(normalized)) break;
+      const peerLink = await getPeerLink(db, normalized);
+      const linkMatches =
+        Boolean(peerLink) &&
+        peerLink!.approvalState === "approved" &&
+        peerLink!.linkId === row.peerLinkId &&
+        peerLink!.generation === row.peerLinkGeneration &&
+        (!row.peerNodeId || !peerLink!.remoteNodeId || peerLink!.remoteNodeId === row.peerNodeId);
+
+      const parsedPayload = parseQueuedPeerDmPayload(row);
+      if (!parsedPayload) {
+        await markPeerDmOutboxFailed(db, {
+          deliveryId: row.deliveryId,
+          localMessageId: row.localMessageId,
+          error: "corrupt queued DM payload",
+          metadata: { deliveryStatus: "not_delivered", deliveryError: "corrupt queued DM payload" },
+          now: this.now(),
+        });
+        this.changeBus.publish("peer-links");
+        continue;
+      }
+
+      if (!linkMatches) {
+        const failReason = "peer link changed or was refused before queued DM could be delivered";
+        await this.failQueuedOutboxMessage(db, row, parsedPayload, failReason);
+        continue;
+      }
+
+      const existingDelivery = await getPeerDmDelivery(db, row.originNode, row.deliveryId);
+      if (existingDelivery?.remoteMessageId) {
+        await this.completeQueuedOutboxMessage(db, row, parsedPayload, existingDelivery.remoteMessageId);
+        continue;
+      }
+
+      try {
+        const remoteRes = await sendDmWithReceiptRecovery<{ ok?: boolean; messageId?: string }>({
+          manager: this.manager,
+          node: normalized,
+          generation: peerLink!.generation,
+          deliveryId: row.deliveryId,
+          assertCurrentLink: async () => {
+            const current = await getPeerLinkByLinkId(db, row.peerLinkId);
+            if (
+              !current ||
+              current.node !== normalized ||
+              current.generation !== row.peerLinkGeneration ||
+              (row.peerNodeId && current.remoteNodeId && current.remoteNodeId !== row.peerNodeId) ||
+              current.approvalState !== "approved"
+            ) {
+              throw new PeerLinkError("link_generation_mismatch", "queued DM peer link changed", 409);
+            }
+          },
+          params: parsedPayload.params,
+        });
+        const confirmedRemoteId =
+          typeof remoteRes?.messageId === "string" && remoteRes.messageId.trim().length > 0
+            ? remoteRes.messageId.trim()
+            : undefined;
+        if (!confirmedRemoteId) {
+          await recordPeerDmOutboxAttempt(
+            db,
+            row.deliveryId,
+            `peer ${normalized} did not return a durable DM delivery receipt`,
+            this.now(),
+          );
+          break;
+        }
+        await this.completeQueuedOutboxMessage(db, row, parsedPayload, confirmedRemoteId);
+      } catch (error) {
+        if (error instanceof PeerLinkError) {
+          if (
+            error.code === "peer_unreachable" ||
+            error.code === "peer_timeout" ||
+            error.code === "peer_delivery_uncertain" ||
+            error.status >= 500
+          ) {
+            await recordPeerDmOutboxAttempt(db, row.deliveryId, error.message, this.now());
+            break;
+          }
+          await this.failQueuedOutboxMessage(db, row, parsedPayload, error.message);
+          continue;
+        }
+        const errMsg = error instanceof Error ? error.message : String(error);
+        await recordPeerDmOutboxAttempt(db, row.deliveryId, errMsg, this.now());
+        break;
+      }
+    }
+  }
+
+  private async completeQueuedOutboxMessage(
+    db: Client,
+    row: PeerDmOutboxRecord,
+    payload: QueuedPeerDmPayload,
+    confirmedRemoteId: string,
+  ): Promise<void> {
+    const origin = payload.originMessage;
+    const deliveredMessage = this.buildOriginDmMessage({
+      localMessageId: origin.localMessageId,
+      deliveryId: origin.deliveryId,
+      remoteMessageId: confirmedRemoteId,
+      peerNode: row.peerNode,
+      peerLinkId: origin.peerLinkId,
+      peerNodeId: origin.peerNodeId,
+      peerLinkGeneration: origin.peerLinkGeneration,
+      targetName: origin.targetName,
+      targetAgentId: origin.targetAgentId,
+      caller: {
+        name: origin.fromName,
+        agentId: origin.fromAgentId,
+        kind: origin.senderKind,
+        locality: origin.senderLocality,
+      } as GatewayCallerIdentity,
+      senderAgentId: origin.fromAgentId,
+      senderAccess: origin.senderAccess,
+      summary: origin.summary,
+      body: origin.body,
+      createdAt: origin.createdAt,
+      autoReply: origin.autoReply,
+    });
+    const metadata: Record<string, unknown> = {
+      ...(origin.autoReply ? { auto_reply: true } : {}),
+      deliveryStatus: "delivered",
+    };
+    this.seenOutboundDm.set(origin.localMessageId, origin.localMessageId);
+    await markPeerDmOutboxDelivered(db, {
+      originNode: row.originNode,
+      deliveryId: row.deliveryId,
+      localMessageId: row.localMessageId,
+      remoteMessageId: confirmedRemoteId,
+      provenance: deliveredMessage.provenance,
+      metadata,
+      now: this.now(),
+    });
+    publishCanonicalMessageKeys(this.changeBus, { ...deliveredMessage, metadata });
+    this.changeBus.publish("peer-links");
+  }
+
+  private async failQueuedOutboxMessage(
+    db: Client,
+    row: PeerDmOutboxRecord,
+    payload: QueuedPeerDmPayload,
+    reason: string,
+  ): Promise<void> {
+    const origin = payload.originMessage;
+    const metadata: Record<string, unknown> = {
+      ...(origin.autoReply ? { auto_reply: true } : {}),
+      deliveryStatus: "not_delivered",
+      deliveryError: reason,
+    };
+    await markPeerDmOutboxFailed(db, {
+      deliveryId: row.deliveryId,
+      localMessageId: row.localMessageId,
+      error: reason,
+      metadata,
+      now: this.now(),
+    });
+    publishCanonicalMessageKeys(this.changeBus, {
+      messageId: origin.localMessageId,
+      kind: "dm",
+      fromName: origin.fromName,
+      fromAgentId: origin.fromAgentId,
+      toName: formatQualifiedRemoteName(origin.targetName, row.peerNode),
+      toAgentId: isOperatorBindingMarker(origin.targetAgentId) ? undefined : origin.targetAgentId,
+      summary: origin.summary,
+      body: origin.body,
+      provenance: {},
+      metadata,
+      createdAt: origin.createdAt,
+    });
+    this.changeBus.publish("peer-links");
+  }
 
   /** One authenticated hop. Never relay a caller-selected origin, second hop or private mailbox read. */
   private async receiveConsumerRpc(method: string, input: unknown, ctx: PeerLinkRequestContext) {
@@ -696,7 +956,7 @@ export class PeerBusBridge {
     caller: GatewayCallerIdentity,
     idempotencyKey?: string,
     options: { peerWitness?: PeerDmRouteWitness } = {},
-  ): Promise<Ack | null> {
+  ): Promise<RemoteDmAck | null> {
     if (request.to.verb !== "dm") return null;
     const db = await this.getDb();
     const { effectiveRequest, pinnedLink } = await this.resolveWitnessedDmRequest(
@@ -878,19 +1138,36 @@ export class PeerBusBridge {
       }
     }
 
-    if (!this.manager.isPeerConnected(target.node)) {
-      const recoverable =
-        peerLink.approvalState === "approved" &&
-        peerLink.status !== "error" &&
-        this.manager.currentLinkGeneration(target.node) === peerLink.generation;
+    const recoverable =
+      peerLink.approvalState === "approved" &&
+      peerLink.status !== "error" &&
+      this.manager.currentLinkGeneration(target.node) === peerLink.generation;
+
+    const existingOutbox =
+      existing && !existing.remoteMessageId
+        ? await getPeerDmOutbox(db, deliveryId)
+        : undefined;
+
+    let peerConnected = this.manager.isPeerConnected(target.node);
+    if (!peerConnected) {
       if (recoverable) {
+        if (existingOutbox?.status === "queued") {
+          return {
+            messageId: existing!.localMessageId,
+            queued: true,
+            deliveryStatus: "waiting_for_peer",
+            waitingReason: formatWaitingForPeerReason(peerLink),
+          };
+        }
         if (existing && !existing.remoteMessageId) {
           await this.manager.waitForPeerReady(target.node, peerLink.generation, 10_000);
         } else if (this.manager.isPeerConnecting(target.node)) {
           await this.manager.waitForInFlightConnection(target.node, peerLink.generation, 2_000);
         }
+        peerConnected = this.manager.isPeerConnected(target.node);
+      } else {
+        this.assertPeerReachable(target.node);
       }
-      this.assertPeerReachable(target.node);
     }
 
     const createdAt = this.now();
@@ -956,41 +1233,167 @@ export class PeerBusBridge {
 
     const operatorBinding = isOperatorBindingMarker(pinnedTargetAgentId);
     const fromQualified = qualifySenderForOrigin(caller.name, this.manager.localNodeName);
-
-    const remoteRes = await sendDmWithReceiptRecovery<{ ok?: boolean; messageId?: string }>({
-      manager: this.manager,
-      node: target.node,
-      generation: peerLink.generation,
+    const dmParams: Record<string, unknown> = {
       deliveryId,
-      assertCurrentLink: async () => {
-        const current = await getPeerLinkByLinkId(db, peerLink.linkId);
-        if (!current || current.node !== target.node || current.generation !== peerLink.generation ||
-            current.remoteNodeId !== peerLink.remoteNodeId || current.approvalState !== "approved") {
-          throw new PeerLinkError("link_generation_mismatch", "DM receipt recovery link changed", 409);
-        }
-      },
-      params: {
+      originGeneration: peerLink.generation,
+      originNode: this.manager.localNodeName,
+      via: [this.manager.localNodeName],
+      to: target.remoteName,
+      ...(operatorBinding
+        ? { targetKind: "operator" }
+        : pinnedTargetAgentId
+          ? { toAgentId: pinnedTargetAgentId }
+          : {}),
+      from: caller.name,
+      fromQualified,
+      fromKind: caller.kind === Kind.Agent ? "agent" : "human",
+      ...(caller.agentId ? { fromAgentId: caller.agentId } : {}),
+      ...(effectiveRequest.summary !== undefined ? { summary: effectiveRequest.summary } : {}),
+      body: effectiveRequest.body,
+      mention: effectiveRequest.mention ?? [],
+      createdAt,
+      ...(request.autoReply ? { autoReply: true } : {}),
+    };
+
+    const enqueueForLaterDelivery = async (): Promise<RemoteDmAck> => {
+      const waitingReason = formatWaitingForPeerReason(peerLink);
+      const metadata: Record<string, unknown> = {
+        ...(request.autoReply ? { auto_reply: true } : {}),
+        deliveryStatus: "waiting_for_peer",
+        waitingReason,
+        peerQueued: true,
+        peerNode: target.node,
+      };
+      const queuedMessage = this.buildOriginDmMessage({
+        localMessageId: bound.localMessageId,
         deliveryId,
-        originGeneration: peerLink.generation,
-        originNode: this.manager.localNodeName,
-        via: [this.manager.localNodeName],
-        to: target.remoteName,
-        ...(operatorBinding
-          ? { targetKind: "operator" }
-          : pinnedTargetAgentId
-            ? { toAgentId: pinnedTargetAgentId }
-            : {}),
-        from: caller.name,
-        fromQualified,
-        fromKind: caller.kind === Kind.Agent ? "agent" : "human",
-        ...(caller.agentId ? { fromAgentId: caller.agentId } : {}),
-        ...(effectiveRequest.summary !== undefined ? { summary: effectiveRequest.summary } : {}),
+        remoteMessageId: "",
+        peerNode: target.node,
+        peerLinkId: peerLink.linkId,
+        peerNodeId: peerLink.remoteNodeId,
+        peerLinkGeneration: peerLink.generation,
+        targetName: target.remoteName,
+        targetAgentId: pinnedTargetAgentId,
+        caller,
+        senderAgentId: effectiveSenderAgentId,
+        senderAccess: verifiedOwnerAccess,
+        summary: effectiveRequest.summary,
         body: effectiveRequest.body,
-        mention: effectiveRequest.mention ?? [],
-        createdAt,
-        ...(request.autoReply ? { autoReply: true } : {}),
-      },
-    });
+        createdAt: bound.createdAt,
+        autoReply: request.autoReply,
+      });
+      const queuedProvenance: Record<string, unknown> = {
+        ...queuedMessage.provenance,
+        peer: {
+          ...((queuedMessage.provenance.peer as Record<string, unknown>) ?? {}),
+          queued: true,
+          deliveryStatus: "waiting_for_peer",
+          waitingReason,
+        },
+      };
+      delete (queuedProvenance.peer as Record<string, unknown>).remoteMessageId;
+      const payload: QueuedPeerDmPayload = {
+        params: dmParams,
+        originMessage: {
+          localMessageId: bound.localMessageId,
+          deliveryId,
+          peerNode: target.node,
+          peerLinkId: peerLink.linkId,
+          peerNodeId: peerLink.remoteNodeId,
+          peerLinkGeneration: peerLink.generation,
+          targetName: target.remoteName,
+          targetAgentId: pinnedTargetAgentId,
+          fromName: caller.name,
+          fromAgentId: effectiveSenderAgentId ?? caller.agentId,
+          senderKind: caller.kind ?? Kind.Human,
+          senderLocality: caller.locality ?? Locality.Local,
+          senderAccess: verifiedOwnerAccess,
+          summary: effectiveRequest.summary,
+          body: effectiveRequest.body,
+          createdAt: bound.createdAt,
+          autoReply: request.autoReply,
+        },
+      };
+      const enqueueResult = await enqueuePeerDmOutbox(db, {
+        deliveryId,
+        originNode: this.manager.localNodeName,
+        peerNode: target.node,
+        peerLinkId: peerLink.linkId,
+        peerNodeId: peerLink.remoteNodeId,
+        peerLinkGeneration: peerLink.generation,
+        localMessageId: bound.localMessageId,
+        targetName: target.remoteName,
+        targetAgentId: pinnedTargetAgentId,
+        payloadJson: JSON.stringify(payload),
+        message: {
+          messageId: queuedMessage.messageId,
+          kind: queuedMessage.kind,
+          fromName: queuedMessage.fromName,
+          fromAgentId: queuedMessage.fromAgentId,
+          toName: queuedMessage.toName,
+          toAgentId: queuedMessage.toAgentId,
+          summary: queuedMessage.summary,
+          body: queuedMessage.body,
+          provenance: queuedProvenance,
+          metadata,
+          createdAt: queuedMessage.createdAt,
+        },
+        now: this.now(),
+      });
+      if (enqueueResult === "queued") {
+        publishCanonicalMessageKeys(this.changeBus, { ...queuedMessage, provenance: queuedProvenance, metadata });
+        this.changeBus.publish("peer-links");
+      }
+      // Guard against a concurrent reconnect right as the row committed.
+      if (this.manager.isPeerConnected(target.node)) {
+        void this.flushQueuedDmsForPeer(target.node);
+      }
+      return {
+        messageId: bound.localMessageId,
+        queued: true,
+        deliveryStatus: "waiting_for_peer",
+        waitingReason,
+      };
+    };
+
+    if (!peerConnected) {
+      return enqueueForLaterDelivery();
+    }
+
+    let remoteRes: { ok?: boolean; messageId?: string };
+    try {
+      remoteRes = await sendDmWithReceiptRecovery<{ ok?: boolean; messageId?: string }>({
+        manager: this.manager,
+        node: target.node,
+        generation: peerLink.generation,
+        deliveryId,
+        assertCurrentLink: async () => {
+          const current = await getPeerLinkByLinkId(db, peerLink.linkId);
+          if (!current || current.node !== target.node || current.generation !== peerLink.generation ||
+              current.remoteNodeId !== peerLink.remoteNodeId || current.approvalState !== "approved") {
+            throw new PeerLinkError("link_generation_mismatch", "DM receipt recovery link changed", 409);
+          }
+        },
+        params: dmParams,
+      });
+    } catch (error) {
+      if (
+        error instanceof PeerLinkError &&
+        (error.code === "peer_unreachable" || error.code === "peer_timeout")
+      ) {
+        const latestLink = await getPeerLinkByLinkId(db, peerLink.linkId);
+        if (
+          latestLink &&
+          latestLink.approvalState === "approved" &&
+          latestLink.status !== "error" &&
+          latestLink.generation === peerLink.generation &&
+          this.manager.currentLinkGeneration(target.node) === peerLink.generation
+        ) {
+          return enqueueForLaterDelivery();
+        }
+      }
+      throw error;
+    }
     const confirmedRemoteId =
       typeof remoteRes?.messageId === "string" && remoteRes.messageId.trim().length > 0
         ? remoteRes.messageId.trim()
@@ -2733,4 +3136,27 @@ function stringArray(value: unknown): string[] {
   return Array.isArray(value)
     ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
     : [];
+}
+
+function parseQueuedPeerDmPayload(row: PeerDmOutboxRecord): QueuedPeerDmPayload | null {
+  try {
+    const parsed = JSON.parse(row.payloadJson) as Partial<QueuedPeerDmPayload>;
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      !parsed.params ||
+      typeof parsed.params !== "object" ||
+      !parsed.originMessage ||
+      typeof parsed.originMessage !== "object" ||
+      typeof parsed.originMessage.localMessageId !== "string" ||
+      typeof parsed.originMessage.deliveryId !== "string" ||
+      typeof parsed.originMessage.fromName !== "string" ||
+      typeof parsed.originMessage.body !== "string"
+    ) {
+      return null;
+    }
+    return parsed as QueuedPeerDmPayload;
+  } catch {
+    return null;
+  }
 }

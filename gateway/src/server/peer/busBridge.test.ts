@@ -962,7 +962,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     await new Promise((resolve) => setTimeout(resolve, 120));
     expect(box2.receivedDms).toHaveLength(1); // 1 inbound from earl@desk (outbound went synchronously to desk)
 
-    // 4. Disconnect peer link -> DM and thread member add fail closed with 503 `peer_unreachable`.
+    // 4. Disconnect peer link -> DM queues (T-1680 store-and-forward) while thread member add fails closed with 503.
     await box2.manager.stop();
     await box2.stopServer();
     await waitFor(() => !desk.manager.isPeerConnected("box2"));
@@ -978,7 +978,11 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
       },
       routerDepsFor(desk),
     );
-    expect(downDmRes.status).toBe(503);
+    expect(downDmRes.status).toBe(201);
+    expect(downDmRes.body).toMatchObject({
+      queued: true,
+      deliveryStatus: "waiting_for_peer",
+    });
 
     await desk.commands.submit(
       COMMAND_KINDS.threadCreate,
@@ -1202,7 +1206,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     );
     expect(shareRes.status).toBe(201);
 
-    // Disconnect box2 -> both DM and shared-thread post fail honestly with 503 ("not delivered").
+    // Disconnect box2 -> DM queues for store-and-forward (T-1680) while shared-thread post fails honestly with 503 ("not delivered").
     await box2.manager.stop();
     await box2.stopServer();
     await waitFor(() => !desk.manager.isPeerConnected("box2"));
@@ -1218,8 +1222,11 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
       },
       routerDepsFor(desk),
     );
-    expect(offlineDmRes.status).toBe(503);
-    expect(JSON.stringify(offlineDmRes.body)).toContain("not delivered");
+    expect(offlineDmRes.status).toBe(201);
+    expect(offlineDmRes.body).toMatchObject({
+      queued: true,
+      deliveryStatus: "waiting_for_peer",
+    });
 
     const offlinePostRes = await handle(
       {

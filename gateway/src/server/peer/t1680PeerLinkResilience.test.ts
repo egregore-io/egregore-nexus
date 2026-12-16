@@ -1,0 +1,625 @@
+// @vitest-environment node
+import { createServer as createHttpServer, type Server as HttpServer } from "node:http";
+import { createServer as createTcpServer, type Server as TcpServer, type Socket } from "node:net";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
+import type { Client } from "@libsql/client";
+import { afterEach, describe, expect, it } from "vitest";
+
+import { handle, type ApiDeps } from "@server/api/router";
+import type { GatewayCallerIdentity } from "@server/api/http";
+import { GatewayChangeBus } from "@server/store/changeBus";
+import { createGatewayStore } from "@server/store/client";
+import { Kind, Locality } from "@shared/types";
+import { PeerBusBridge } from "./busBridge";
+import { PeerLinkManager } from "./manager";
+import { PEER_WS_PATH } from "./protocol";
+import { PeerRelay, PEER_RELAY_WS_PATH, resolvePeerRelayLimits } from "./relay";
+import { getPeerLink } from "./store";
+
+const cleanups: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const fn = cleanups.pop()!;
+    await fn().catch(() => undefined);
+  }
+});
+
+async function waitFor(predicate: () => Promise<boolean> | boolean, timeoutMs = 8_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+}
+
+function humanCaller(name: string): GatewayCallerIdentity {
+  return {
+    id: `human:${name}`,
+    name,
+    kind: Kind.Human,
+    locality: Locality.Local,
+    sessionId: `human_${name}`,
+    tier: "admin",
+  };
+}
+
+interface TestPeerNode {
+  name: string;
+  db: Client;
+  bus: GatewayChangeBus;
+  manager: PeerLinkManager;
+  bridge: PeerBusBridge;
+  server: HttpServer;
+  url: string;
+  receivedDms: Array<{ to: string; from: string; body: string; deliveryId?: string }>;
+  stopServer: () => Promise<void>;
+  restartServer: () => Promise<void>;
+}
+
+async function createPeerNode(
+  name: string,
+  ownerName: string,
+  opts: {
+    localNexusVersion?: string;
+    dialTimeoutMs?: number;
+    reconnectInitialMs?: number;
+    reconnectMaxMs?: number;
+    pingIntervalMs?: number;
+    heartbeatIdleTimeoutMs?: number;
+    relayHeartbeatIdleTimeoutMs?: number;
+    relayUrl?: string;
+    relayToken?: string;
+    now?: () => number;
+  } = {},
+): Promise<TestPeerNode> {
+  const folder = await mkdtemp(join(tmpdir(), `nexus-t1680-${name}-`));
+  const db = await createGatewayStore({ url: pathToFileURL(join(folder, "gateway.db")).href });
+  const bus = new GatewayChangeBus();
+  const receivedDms: TestPeerNode["receivedDms"] = [];
+
+  const manager = new PeerLinkManager({
+    db: () => db,
+    localNodeName: name,
+    machineIdReader: () => `t1680-machine-${name}`,
+    localOwnerName: () => ownerName,
+    localNexusVersion: opts.localNexusVersion,
+    allowTalkMode: true,
+    changeBus: bus,
+    dialTimeoutMs: opts.dialTimeoutMs ?? 2_000,
+    reconnectInitialMs: opts.reconnectInitialMs ?? 60,
+    reconnectMaxMs: opts.reconnectMaxMs ?? 200,
+    pingIntervalMs: opts.pingIntervalMs ?? 5_000,
+    heartbeatIdleTimeoutMs: opts.heartbeatIdleTimeoutMs,
+    relayHeartbeatIdleTimeoutMs: opts.relayHeartbeatIdleTimeoutMs,
+    relayUrl: opts.relayUrl,
+    relayToken: opts.relayToken,
+    relayCatalogPath: null,
+    now: opts.now,
+  });
+
+  const bridge = new PeerBusBridge({
+    manager,
+    db: () => db,
+    changeBus: bus,
+    localOperatorName: () => ownerName,
+    commands: {
+      submit: async (_kind, payload) => {
+        const rec = payload as Record<string, unknown>;
+        const to = (rec.to ?? {}) as Record<string, unknown>;
+        const id = `m_remote_${receivedDms.length + 1}`;
+        receivedDms.push({
+          to: String(to.name ?? to.agentId ?? ""),
+          from: String(rec.from ?? ""),
+          body: String(rec.body ?? ""),
+        });
+        return { messageId: id };
+      },
+    },
+  });
+  bridge.register();
+
+  const attachUpgrade = (srv: HttpServer) => {
+    srv.on("upgrade", (req, socket, head) => {
+      const path = (req.url ?? "").split("?")[0];
+      if (path === PEER_WS_PATH) {
+        manager.handleUpgrade(req, socket, head);
+      } else {
+        socket.destroy();
+      }
+    });
+  };
+
+  let server = createHttpServer((_req, res) => {
+    res.writeHead(404);
+    res.end();
+  });
+  attachUpgrade(server);
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const addr = server.address();
+  if (!addr || typeof addr === "string") throw new Error("failed to bind http server");
+  const port = addr.port;
+  const url = `http://127.0.0.1:${port}`;
+
+  await manager.start();
+
+  const node: TestPeerNode = {
+    name,
+    db,
+    bus,
+    manager,
+    bridge,
+    server,
+    url,
+    receivedDms,
+    stopServer: async () => {
+      await new Promise<void>((resolve) => node.server.close(() => resolve()));
+    },
+    restartServer: async () => {
+      node.server = createHttpServer((_req, res) => {
+        res.writeHead(404);
+        res.end();
+      });
+      attachUpgrade(node.server);
+      await new Promise<void>((resolve) => node.server.listen(port, "127.0.0.1", () => resolve()));
+    },
+  };
+
+  cleanups.push(async () => {
+    bridge.stop();
+    await manager.stop();
+    node.server.closeAllConnections?.();
+    await new Promise<void>((resolve) => node.server.close(() => resolve()));
+    db.close();
+    await rm(folder, { recursive: true, force: true });
+  });
+
+  return node;
+}
+
+function routerDepsFor(node: TestPeerNode): ApiDeps {
+  return {
+    canonicalDb: () => node.db,
+    peerLinks: () => node.manager,
+    peerBus: () => node.bridge,
+  };
+}
+
+async function seedLocalAgent(
+  db: Client,
+  input: { agentId: string; name: string; harness?: string },
+): Promise<void> {
+  const now = Date.now();
+  await db.execute({
+    sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
+          VALUES (?, ?, 'operator', 'agent', 'agent', ?, ?)`,
+    args: [
+      input.agentId,
+      input.name,
+      JSON.stringify({ kind: "local.agent", defaultHarness: input.harness ?? "codex" }),
+      now,
+    ],
+  });
+  await db.execute({
+    sql: `INSERT INTO runtime_descriptors
+          (runtime_id, agent_id, session_id, harness, mode, backend, cwd, status, updated_at)
+          VALUES (?, ?, ?, ?, 'headless', 'acp', '/workspace', 'online', ?)`,
+    args: [`rt_${input.agentId}`, input.agentId, `s_${input.agentId}`, input.harness ?? "codex", now],
+  });
+}
+
+describe("T-1680 peer link resilience, heartbeat tuning, store-and-forward DMs, and Nexus version reporting", () => {
+  it("keeps direct heartbeat at 35s while giving relay links and relay server 90s idle tolerances", async () => {
+    const folder = await mkdtemp(join(tmpdir(), "nexus-t1680-defaults-"));
+    const db = await createGatewayStore({ url: pathToFileURL(join(folder, "gateway.db")).href });
+    cleanups.push(async () => {
+      db.close();
+      await rm(folder, { recursive: true, force: true });
+    });
+
+    const mgr = new PeerLinkManager({
+      db: () => db,
+      localNodeName: "defaults-check",
+      machineIdReader: () => "t1680-defaults-machine",
+      relayCatalogPath: null,
+    });
+    expect(mgr.pingIntervalMs).toBe(10_000);
+    expect(mgr.heartbeatIdleTimeoutMs).toBe(35_000);
+    expect(mgr.relayHeartbeatIdleTimeoutMs).toBe(90_000);
+    expect(mgr.dialTimeoutMs).toBe(15_000);
+
+    const relayLimits = resolvePeerRelayLimits();
+    expect(relayLimits.idleTimeoutMs).toBe(90_000);
+  });
+
+  it("recovers outbound dial from a blackholed/stalled TCP handshake via dialTimeoutMs and system wake", async () => {
+    const sockets = new Set<Socket>();
+    let acceptedCount = 0;
+    const stallServer: TcpServer = createTcpServer((sock) => {
+      // Accept TCP and stay completely silent — simulates NAT/sleep blackhole where WS never opens.
+      acceptedCount += 1;
+      sockets.add(sock);
+      sock.on("close", () => sockets.delete(sock));
+    });
+    await new Promise<void>((resolve) => stallServer.listen(0, "127.0.0.1", () => resolve()));
+    const addr = stallServer.address();
+    if (!addr || typeof addr === "string") throw new Error("tcp listen failed");
+    const blackholePort = addr.port;
+    let blackholeClosed = false;
+    const closeBlackhole = async () => {
+      if (blackholeClosed) return;
+      blackholeClosed = true;
+      for (const s of sockets) s.destroy();
+      sockets.clear();
+      await new Promise<void>((resolve) => stallServer.close(() => resolve()));
+    };
+    cleanups.push(closeBlackhole);
+
+    const milan = await createPeerNode("milan-mac", "Milan", {
+      localNexusVersion: "0.2.5",
+      dialTimeoutMs: 120,
+      reconnectInitialMs: 60,
+      reconnectMaxMs: 120,
+    });
+    const earl = await createPeerNode("earl-pop", "Earl", {
+      localNexusVersion: "0.2.5",
+    });
+
+    // Pair with Earl first using a valid invite, then point Milan's stored link at the blackhole port
+    // by creating a manual outbound link to the blackhole port first, observing timeout + retry,
+    // then replacing the blackhole server on the same port with Earl's peer WebSocket handler.
+    const { token } = await earl.manager.createInboundLink("milan-mac", undefined, "talk");
+    await earl.manager.approveLink("milan-mac");
+
+    await milan.manager.addOutboundLink(
+      "earl-pop",
+      `http://127.0.0.1:${blackholePort}`,
+      token,
+      "talk",
+    );
+
+    // Wait for dial timeout to fire, release dialOwners, and retry at least once against the blackhole.
+    await waitFor(async () => {
+      const link = await getPeerLink(milan.db, "earl-pop");
+      return acceptedCount >= 2 && Boolean(link?.lastError?.toLowerCase().includes("timed out"));
+    }, 3_000);
+
+    // Swap the blackhole TCP socket for a real HTTP/WS server handled by Earl's PeerLinkManager on the same port!
+    await closeBlackhole();
+    const revivedServer = createHttpServer((_req, res) => {
+      res.writeHead(404);
+      res.end();
+    });
+    revivedServer.on("upgrade", (req, socket, head) => {
+      const path = (req.url ?? "").split("?")[0];
+      if (path === PEER_WS_PATH) {
+        earl.manager.handleUpgrade(req, socket, head);
+      } else {
+        socket.destroy();
+      }
+    });
+    await new Promise<void>((resolve) => revivedServer.listen(blackholePort, "127.0.0.1", () => resolve()));
+    cleanups.unshift(async () => {
+      revivedServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => revivedServer.close(() => resolve()));
+    });
+
+    // Trigger wake recovery and verify Milan connects automatically.
+    milan.manager.handleSystemWake();
+    await waitFor(() => milan.manager.isPeerConnected("earl-pop") && earl.manager.isPeerConnected("milan-mac"));
+  });
+
+  it("exchanges and persists Nexus versions across disconnect and exposes them via /api/v1/links", async () => {
+    const earl = await createPeerNode("earl-ver", "Earl", { localNexusVersion: "0.2.5" });
+    const milan = await createPeerNode("milan-ver", "Milan", { localNexusVersion: "0.2.4-mac" });
+
+    const { token } = await earl.manager.createInboundLink("milan-ver", undefined, "talk");
+    await earl.manager.approveLink("milan-ver");
+    await milan.manager.addOutboundLink("earl-ver", earl.url, token, "talk");
+
+    await waitFor(() => earl.manager.isPeerConnected("milan-ver") && milan.manager.isPeerConnected("earl-ver"));
+
+    // Verify both sides recorded the remote Nexus version and return localNexusVersion.
+    const earlList = await handle(
+      { method: "GET", path: "/api/v1/links", query: {}, headers: {}, caller: humanCaller("earl") },
+      routerDepsFor(earl),
+    );
+    expect(earlList.status).toBe(200);
+    expect((earlList.body as { localNexusVersion?: string }).localNexusVersion).toBe("0.2.5");
+
+    const earlDetail = await handle(
+      { method: "GET", path: "/api/v1/links/milan-ver", query: {}, headers: {}, caller: humanCaller("earl") },
+      routerDepsFor(earl),
+    );
+    expect(earlDetail.status).toBe(200);
+    expect(earlDetail.body).toMatchObject({
+      localNexusVersion: "0.2.5",
+      link: {
+        node: "milan-ver",
+        remoteNexusVersion: "0.2.4-mac",
+        status: "connected",
+      },
+    });
+
+    const milanDetail = await handle(
+      { method: "GET", path: "/api/v1/links/earl-ver", query: {}, headers: {}, caller: humanCaller("milan") },
+      routerDepsFor(milan),
+    );
+    expect(milanDetail.status).toBe(200);
+    expect(milanDetail.body).toMatchObject({
+      localNexusVersion: "0.2.4-mac",
+      link: {
+        node: "earl-ver",
+        remoteNexusVersion: "0.2.5",
+        status: "connected",
+      },
+    });
+
+    // Disconnect Milan and verify last-reported remoteNexusVersion stays visible for debugging.
+    await milan.manager.stop();
+    await waitFor(() => !earl.manager.isPeerConnected("milan-ver"));
+    const afterDisconnect = await handle(
+      { method: "GET", path: "/api/v1/links/milan-ver", query: {}, headers: {}, caller: humanCaller("earl") },
+      routerDepsFor(earl),
+    );
+    expect(afterDisconnect.status).toBe(200);
+    expect(afterDisconnect.body).toMatchObject({
+      localNexusVersion: "0.2.5",
+      link: {
+        node: "milan-ver",
+        remoteNexusVersion: "0.2.4-mac",
+        status: "disconnected",
+      },
+    });
+  });
+
+  it("queues DMs to a disconnected approved peer ('waiting for Milan\\'s machine') and flushes FIFO with zero duplicates on reconnect", async () => {
+    const earl = await createPeerNode("earl-q", "Earl", { localNexusVersion: "0.2.5" });
+    const milan = await createPeerNode("milan-q", "Milan", {
+      localNexusVersion: "0.2.5",
+      reconnectInitialMs: 60,
+      reconnectMaxMs: 120,
+    });
+    await seedLocalAgent(milan.db, { agentId: "a_milan_agent", name: "milan-agent" });
+
+    const { token } = await earl.manager.createInboundLink("milan-q", undefined, "talk");
+    await earl.manager.approveLink("milan-q");
+    await milan.manager.addOutboundLink("earl-q", earl.url, token, "talk");
+
+    await waitFor(async () => {
+      const rows = await earl.db.execute("SELECT 1 FROM peer_remote_agents WHERE agent_id = 'a_milan_agent'");
+      return rows.rows.length === 1 && earl.manager.isPeerConnected("milan-q");
+    });
+
+    // Drop Milan's link completely (simulating sleep / disconnect).
+    await milan.manager.stop();
+    await waitFor(() => !earl.manager.isPeerConnected("milan-q"));
+
+    // Send 1st DM while Milan is disconnected -> queues cleanly with waiting_for_peer status.
+    const dm1 = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: { "idempotency-key": "milan-offline-1" },
+        caller: humanCaller("Earl"),
+        body: { to: { verb: "dm", name: "milan-agent@milan-q" }, body: "first while offline" },
+      },
+      routerDepsFor(earl),
+    );
+    expect(dm1.status).toBe(201);
+    expect(dm1.body).toMatchObject({
+      queued: true,
+      deliveryStatus: "waiting_for_peer",
+      waitingReason: "waiting for Milan's machine",
+    });
+
+    // Idempotent retry of 1st DM must not duplicate the queued outbox row.
+    const dm1Dup = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: { "idempotency-key": "milan-offline-1" },
+        caller: humanCaller("Earl"),
+        body: { to: { verb: "dm", name: "milan-agent@milan-q" }, body: "first while offline" },
+      },
+      routerDepsFor(earl),
+    );
+    expect(dm1Dup.status).toBe(201);
+    expect((dm1Dup.body as { messageId: string }).messageId).toBe((dm1.body as { messageId: string }).messageId);
+
+    // Send 2nd DM while still disconnected.
+    const dm2 = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: { "idempotency-key": "milan-offline-2" },
+        caller: humanCaller("Earl"),
+        body: { to: { verb: "dm", name: "milan-agent@milan-q" }, body: "second while offline" },
+      },
+      routerDepsFor(earl),
+    );
+    expect(dm2.status).toBe(201);
+    expect(dm2.body).toMatchObject({
+      queued: true,
+      deliveryStatus: "waiting_for_peer",
+      waitingReason: "waiting for Milan's machine",
+    });
+
+    // Verify link detail exposes queuedDmCount = 2 and bus_messages holds waiting_for_peer metadata.
+    const linkDetailWhileDown = await handle(
+      { method: "GET", path: "/api/v1/links/milan-q", query: {}, headers: {}, caller: humanCaller("Earl") },
+      routerDepsFor(earl),
+    );
+    expect(linkDetailWhileDown.status).toBe(200);
+    expect((linkDetailWhileDown.body as { link: { queuedDmCount: number } }).link.queuedDmCount).toBe(2);
+
+    const msg1Before = await earl.db.execute({
+      sql: "SELECT metadata_json FROM bus_messages WHERE message_id = ?",
+      args: [(dm1.body as { messageId: string }).messageId],
+    });
+    expect(JSON.parse(String(msg1Before.rows[0]?.metadata_json ?? "{}"))).toMatchObject({
+      deliveryStatus: "waiting_for_peer",
+      waitingReason: "waiting for Milan's machine",
+      peerQueued: true,
+    });
+    expect(milan.receivedDms).toHaveLength(0);
+
+    // Reconnect Milan (simulating Mac waking up and restarting Gateway against the same DB).
+    const milanRevived = new PeerLinkManager({
+      db: () => milan.db,
+      localNodeName: "milan-q",
+      machineIdReader: () => "t1680-machine-milan-q",
+      localOwnerName: () => "Milan",
+      localNexusVersion: "0.2.5",
+      allowTalkMode: true,
+      changeBus: milan.bus,
+      reconnectInitialMs: 60,
+      reconnectMaxMs: 120,
+      pingIntervalMs: 5_000,
+      relayCatalogPath: null,
+    });
+    const milanRevivedBridge = new PeerBusBridge({
+      manager: milanRevived,
+      db: () => milan.db,
+      changeBus: milan.bus,
+      localOperatorName: () => "Milan",
+      commands: {
+        submit: async (_kind, payload) => {
+          const rec = payload as Record<string, unknown>;
+          const to = (rec.to ?? {}) as Record<string, unknown>;
+          const id = `m_revived_${milan.receivedDms.length + 1}`;
+          milan.receivedDms.push({
+            to: String(to.name ?? to.agentId ?? ""),
+            from: String(rec.from ?? ""),
+            body: String(rec.body ?? ""),
+          });
+          return { messageId: id };
+        },
+      },
+    });
+    milanRevivedBridge.register();
+    await milanRevived.start();
+    cleanups.push(async () => {
+      milanRevivedBridge.stop();
+      await milanRevived.stop();
+    });
+
+    // Both queued DMs flush automatically in FIFO order with zero duplicates!
+    await waitFor(() => milan.receivedDms.length === 2, 6_000);
+    expect(milan.receivedDms.map((m) => m.body)).toEqual([
+      "first while offline",
+      "second while offline",
+    ]);
+
+    await waitFor(async () => {
+      const link = await getPeerLink(earl.db, "milan-q");
+      return link?.queuedDmCount === 0;
+    });
+
+    const msg1After = await earl.db.execute({
+      sql: "SELECT metadata_json FROM bus_messages WHERE message_id = ?",
+      args: [(dm1.body as { messageId: string }).messageId],
+    });
+    expect(JSON.parse(String(msg1After.rows[0]?.metadata_json ?? "{}"))).toMatchObject({
+      deliveryStatus: "delivered",
+    });
+  });
+
+  it("never queues DMs for a refused peer link (fails closed with 503)", async () => {
+    const earl = await createPeerNode("earl-refuse", "Earl");
+    const bob = await createPeerNode("bob-refuse", "Bob");
+    await seedLocalAgent(bob.db, { agentId: "a_bob", name: "bob-bot" });
+
+    const { token } = await earl.manager.createInboundLink("bob-refuse", undefined, "talk");
+    await earl.manager.approveLink("bob-refuse");
+    await bob.manager.addOutboundLink("earl-refuse", earl.url, token, "talk");
+    await waitFor(async () => {
+      const rows = await earl.db.execute("SELECT 1 FROM peer_remote_agents WHERE agent_id = 'a_bob'");
+      return rows.rows.length === 1;
+    });
+
+    await earl.manager.refuseLink("bob-refuse");
+    await waitFor(() => !earl.manager.isPeerConnected("bob-refuse"));
+
+    const res = await handle(
+      {
+        method: "POST",
+        path: "/api/v1/messages",
+        query: {},
+        headers: {},
+        caller: humanCaller("Earl"),
+        body: { to: { verb: "dm", name: "bob-bot@bob-refuse" }, body: "should fail closed" },
+      },
+      routerDepsFor(earl),
+    );
+    expect(res.status).toBe(503);
+    expect((await getPeerLink(earl.db, "bob-refuse"))?.queuedDmCount).toBe(0);
+  });
+
+  it("tolerates stalls above direct heartbeat timeout on relay-backed peer links", async () => {
+    const relayFolder = await mkdtemp(join(tmpdir(), "nexus-t1680-relay-"));
+    const relayDb = await createGatewayStore({ url: pathToFileURL(join(relayFolder, "relay.db")).href });
+    const relay = new PeerRelay({
+      db: () => relayDb,
+      enabled: true,
+      requireToken: false,
+      limits: { idleTimeoutMs: 60_000, pingIntervalMs: 10_000 },
+    });
+    const relayServer = createHttpServer((_req, res) => {
+      res.writeHead(404);
+      res.end();
+    });
+    relayServer.on("upgrade", (req, socket, head) => {
+      const path = (req.url ?? "").split("?")[0];
+      if (path === PEER_RELAY_WS_PATH) {
+        relay.handleUpgrade(req, socket, head);
+      } else {
+        socket.destroy();
+      }
+    });
+    await new Promise<void>((resolve) => relayServer.listen(0, "127.0.0.1", () => resolve()));
+    const rAddr = relayServer.address();
+    if (!rAddr || typeof rAddr === "string") throw new Error("relay listen failed");
+    const relayUrl = `http://127.0.0.1:${rAddr.port}`;
+    cleanups.push(async () => {
+      await relay.stop();
+      await new Promise<void>((resolve) => relayServer.close(() => resolve()));
+      relayDb.close();
+      await rm(relayFolder, { recursive: true, force: true });
+    });
+
+    let fakeNow = Date.now();
+    const earl = await createPeerNode("earl-relay", "Earl", {
+      localNexusVersion: "0.2.5",
+      relayUrl,
+      pingIntervalMs: 250,
+      heartbeatIdleTimeoutMs: 750,
+      relayHeartbeatIdleTimeoutMs: 2_500,
+      now: () => fakeNow,
+    });
+    const milan = await createPeerNode("milan-relay", "Milan", {
+      localNexusVersion: "0.2.5",
+      pingIntervalMs: 250,
+      heartbeatIdleTimeoutMs: 750,
+      relayHeartbeatIdleTimeoutMs: 2_500,
+      now: () => fakeNow,
+    });
+
+    const invite = await earl.manager.createInvite({ node: "milan-relay", mode: "talk" });
+    await milan.manager.acceptInvite({ inviteCode: invite.inviteCode });
+    await waitFor(() => earl.manager.isPeerConnected("milan-relay") && milan.manager.isPeerConnected("earl-relay"));
+
+    // Advance fake clock past direct heartbeatIdleTimeoutMs (750ms) but under relayHeartbeatIdleTimeoutMs (2500ms).
+    fakeNow += 1_200;
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    expect(earl.manager.isPeerConnected("milan-relay")).toBe(true);
+    expect(milan.manager.isPeerConnected("earl-relay")).toBe(true);
+  });
+});

@@ -938,3 +938,41 @@ async fn link_relay_subcommand_reads_sets_disables_and_resets_without_ipc_token(
         .iter()
         .all(|(_, _, _, ipc)| !ipc));
 }
+
+#[test]
+fn link_show_displays_peer_and_local_nexus_versions_and_queued_dms() {
+    let with_versions = format_link_detail(&json!({
+        "localNexusVersion": "0.2.5",
+        "link": {
+            "node": "milans-macbook-pro.local",
+            "mode": "talk",
+            "direction": "inbound",
+            "approvalState": "approved",
+            "status": "disconnected",
+            "remoteNexusVersion": "0.2.4",
+            "queuedDmCount": 2
+        }
+    }));
+    assert!(with_versions.contains("Peer version: 0.2.4"), "out: {with_versions}");
+    assert!(with_versions.contains("Our version:  0.2.5"), "out: {with_versions}");
+    assert!(
+        with_versions.contains("Queued DMs:   2 (waiting for peer)"),
+        "out: {with_versions}"
+    );
+
+    let legacy_peer = format_link_detail(&json!({
+        "link": {
+            "node": "legacy-peer",
+            "mode": "talk",
+            "direction": "inbound",
+            "approvalState": "approved",
+            "status": "connected"
+        }
+    }));
+    assert!(legacy_peer.contains("Peer version: unknown"), "out: {legacy_peer}");
+    assert!(
+        legacy_peer.contains(&format!("Our version:  {}", env!("CARGO_PKG_VERSION"))),
+        "out: {legacy_peer}"
+    );
+    assert!(!legacy_peer.contains("Queued DMs:"), "out: {legacy_peer}");
+}

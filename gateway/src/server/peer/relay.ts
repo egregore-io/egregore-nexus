@@ -224,7 +224,7 @@ export function resolvePeerRelayLimits(limits: PeerRelayLimits = {}): ResolvedPe
     maxGlobalPendingBytes: Math.max(1, limits.maxGlobalPendingBytes ?? 16 * 1024 * 1024),
     maxOutboundBufferedBytes: Math.max(1, limits.maxOutboundBufferedBytes ?? 8 * 1024 * 1024),
     dialerAcceptTimeoutMs: Math.max(10, limits.dialerAcceptTimeoutMs ?? 10_000),
-    idleTimeoutMs: Math.max(50, limits.idleTimeoutMs ?? 30_000),
+    idleTimeoutMs: Math.max(50, limits.idleTimeoutMs ?? 90_000),
     pingIntervalMs: Math.max(50, limits.pingIntervalMs ?? 10_000),
     rateLimitBytesPerSec,
     rateLimitBurstBytes,

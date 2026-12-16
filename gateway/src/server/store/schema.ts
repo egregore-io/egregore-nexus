@@ -53,6 +53,7 @@ export const GATEWAY_CANONICAL_TABLES = [
   "peer_shared_threads",
   "peer_thread_deliveries",
   "peer_dm_deliveries",
+  "peer_dm_outbox",
   "peer_grants",
   "peer_invites",
   "peer_relay_members",
