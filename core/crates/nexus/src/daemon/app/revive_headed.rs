@@ -2607,49 +2607,121 @@ impl AppState {
             }
         }
         let _transition = self.store.lock_presence_transition().await;
-        let current_row = Sessions::new(&self.store)
-            .find_by_session_id(&meta.row.session_id)
-            .await
-            .map_err(|e| e.to_contract_error())?
-            .ok_or_else(refused)?;
-        if current_row.agent_id != prior.compatibility.agent_id
-            || current_row.agent != prior.compatibility.agent
-            || current_row.project != prior.compatibility.project
-            || current_row.cwd != prior.compatibility.cwd
-            || current_row.transport != prior.compatibility.transport
-            || current_row.harness_session_id != prior.compatibility.harness_session_id
-            || self
-                .agent_concrete
-                .as_ref()
-                .is_some_and(|agent| agent.is_live(&meta.row.session_id))
-        {
+        let mut prior_capsule = prior.capsule.clone();
+        for attempt in 0..2 {
+            let current_row = Sessions::new(&self.store)
+                .find_by_session_id(&meta.row.session_id)
+                .await
+                .map_err(|e| e.to_contract_error())?
+                .ok_or_else(|| {
+                    tracing::warn!(
+                        session_id = %meta.row.session_id.0,
+                        reason = "session_row_missing",
+                        "owned native ACP identity publication refused"
+                    );
+                    refused()
+                })?;
+            if current_row.agent_id != prior.compatibility.agent_id
+                || current_row.agent != prior.compatibility.agent
+                || current_row.project != prior.compatibility.project
+                || current_row.cwd != prior.compatibility.cwd
+                || current_row.transport != prior.compatibility.transport
+                || current_row.harness_session_id != prior.compatibility.harness_session_id
+                || self
+                    .agent_concrete
+                    .as_ref()
+                    .is_some_and(|agent| agent.is_live(&meta.row.session_id))
+            {
+                tracing::warn!(
+                    session_id = %meta.row.session_id.0,
+                    reason = "session_row_compatibility_changed",
+                    "owned native ACP identity publication refused"
+                );
+                return Err(refused());
+            }
+            let runtime = AgentRuntimes::new(&self.store)
+                .find_by_runtime_id(&meta.row.session_id.0)
+                .await
+                .map_err(|e| e.to_contract_error())?
+                .ok_or_else(|| {
+                    tracing::warn!(
+                        session_id = %meta.row.session_id.0,
+                        reason = "runtime_row_missing",
+                        "owned native ACP identity publication refused"
+                    );
+                    refused()
+                })?;
+            if observation.is_some_and(|observed| !observed.owns_runtime_observer(&runtime))
+                || (observation.is_none() && runtime.model_observer_token.is_some())
+            {
+                tracing::warn!(
+                    session_id = %meta.row.session_id.0,
+                    reason = "observer_ownership_mismatch",
+                    "owned native ACP identity publication refused"
+                );
+                return Err(refused());
+            }
+            let committed = AgentRuntimes::new(&self.store)
+                .commit_owned_acp_identity(
+                    &runtime,
+                    prior_capsule.as_ref(),
+                    &current_row,
+                    native_root,
+                    unpublished.used_fresh_fallback(),
+                )
+                .await
+                .map_err(|e| e.to_contract_error())?;
+            if committed && !observation.is_some_and(|observed| !observed.owns_runtime_observer(&runtime)) {
+                return Ok(());
+            }
+            if attempt == 0 && observation.is_some() {
+                if let Some(fresh) = AgentRuntimes::new(&self.store)
+                    .find_by_runtime_id(&meta.row.session_id.0)
+                    .await
+                    .map_err(|e| e.to_contract_error())?
+                {
+                    let same_owner =
+                        observation.is_some_and(|observed| observed.owns_runtime_observer(&fresh));
+                    let telemetry_bumped = fresh.model_report_revision != runtime.model_report_revision
+                        || fresh.model_observer_sequence != runtime.model_observer_sequence;
+                    if same_owner && telemetry_bumped {
+                        if let Some(fc) = nexus_store::repos::IdentitySessions::new(&self.store)
+                            .find(&meta.row.session_id.0)
+                            .await
+                            .map_err(|e| e.to_contract_error())?
+                        {
+                            if fc.native_resume_key.as_deref() == Some(native_root)
+                                && fc.agent_id == fresh.agent_id
+                                && fc.harness == fresh.harness
+                                && fc.cwd == fresh.cwd
+                                && fc.project == current_row.project
+                            {
+                                prior_capsule = Some(fc);
+                            }
+                        }
+                        tracing::info!(
+                            session_id = %meta.row.session_id.0,
+                            prev_rev = runtime.model_report_revision,
+                            next_rev = fresh.model_report_revision,
+                            prev_seq = runtime.model_observer_sequence,
+                            next_seq = fresh.model_observer_sequence,
+                            "retrying owned ACP identity publication after same-owner telemetry bump"
+                        );
+                        continue;
+                    }
+                }
+            }
+            tracing::warn!(
+                session_id = %meta.row.session_id.0,
+                committed,
+                attempt,
+                model_report_revision = runtime.model_report_revision,
+                model_observer_sequence = runtime.model_observer_sequence,
+                "owned native ACP identity publication could not be confirmed"
+            );
             return Err(refused());
         }
-        let runtime = AgentRuntimes::new(&self.store)
-            .find_by_runtime_id(&meta.row.session_id.0)
-            .await
-            .map_err(|e| e.to_contract_error())?
-            .ok_or_else(refused)?;
-        if observation.is_some_and(|observed| !observed.owns_runtime_observer(&runtime))
-            || (observation.is_none() && runtime.model_observer_token.is_some())
-        {
-            return Err(refused());
-        }
-        if !AgentRuntimes::new(&self.store)
-            .commit_owned_acp_identity(
-                &runtime,
-                prior.capsule.as_ref(),
-                &prior.compatibility,
-                native_root,
-                unpublished.used_fresh_fallback(),
-            )
-            .await
-            .map_err(|e| e.to_contract_error())?
-            || observation.is_some_and(|observed| !observed.owns_runtime_observer(&runtime))
-        {
-            return Err(refused());
-        }
-        Ok(())
+        Err(refused())
     }
 
     pub(super) async fn bind_published_runtime_locked(
