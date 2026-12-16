@@ -406,6 +406,10 @@ pub struct AppState {
     /// directory. Command workers must not reject a valid surviving bridge credential while its
     /// persistent identity capsule is still being materialized.
     boot_readiness: BootReadiness,
+    /// Boot barrier coordinating proxy supervisor readiness before boot adoption and startup
+    /// revive (`T-1683`). Defaults to `true` (settled) for tests and when proxy routing is
+    /// disabled; armed to `false` on daemon boot until `spawn_proxy_supervisor` settles.
+    proxy_boot_ready: Arc<tokio::sync::watch::Sender<bool>>,
     /// One coordinator per wiring. Construction is synchronous and does not enable observers.
     model_reporting: Arc<ModelReporting>,
     /// Live tracked subagents and `/proc` worker scanner registry.
@@ -567,6 +571,7 @@ impl AppState {
             compact_retry_not_before: Arc::new(Mutex::new(HashMap::new())),
             runtime_revive_gate: RuntimeReviveGate::default(),
             boot_readiness: BootReadiness::unmanaged(),
+            proxy_boot_ready: Arc::new(tokio::sync::watch::channel(true).0),
             command_worker_shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_requested: Arc::new(tokio::sync::Notify::new()),
             presence_reconciler_shutdown: tokio_util::sync::CancellationToken::new(),
@@ -1160,7 +1165,7 @@ impl AppState {
         config: &Config,
         registry: nexus_agent::AdapterRegistry,
     ) -> Self {
-        Self::wire_pty_inner(store, config, None, registry, None)
+        Self::wire_pty_inner(store, config, None, registry, None, false)
     }
 
     /// Production PTY-native wiring with an optional daemon-to-gateway stream publisher. Tests and
@@ -1186,12 +1191,35 @@ impl AppState {
         gateway_stream: Option<crate::daemon::gateway_stream_socket::GatewayStreamPublisher>,
         hook_decisions: Option<Arc<crate::daemon::hook_decisions::HookDecisionBroker>>,
     ) -> Self {
+        Self::wire_pty_for_daemon_boot(store, config, gateway_stream, hook_decisions, false)
+    }
+
+    /// Production daemon boot wiring with an optional proxy-boot readiness gate (`T-1683`).
+    ///
+    /// When `wait_for_proxy_boot` is `true`, boot adoption and startup revive wait (bounded)
+    /// until [`Self::mark_proxy_boot_settled`] is called after the proxy supervisor completes its
+    /// initial readiness check, while [`Self::wait_for_runtime_identity_ready`] still unblocks
+    /// immediately once directory restoration finishes.
+    pub fn wire_pty_for_daemon_boot(
+        store: Arc<Store>,
+        config: &Config,
+        gateway_stream: Option<crate::daemon::gateway_stream_socket::GatewayStreamPublisher>,
+        hook_decisions: Option<Arc<crate::daemon::hook_decisions::HookDecisionBroker>>,
+        wait_for_proxy_boot: bool,
+    ) -> Self {
         let mut registry = nexus_agent::AdapterRegistry::with_builtins();
         nexus_harness_antigravity::register(&mut registry);
         nexus_harness_claude::register(&mut registry);
         nexus_harness_codex::register(&mut registry);
         crate::spawn_spec::install_spawn_specs(&mut registry);
-        Self::wire_pty_inner(store, config, gateway_stream, registry, hook_decisions)
+        Self::wire_pty_inner(
+            store,
+            config,
+            gateway_stream,
+            registry,
+            hook_decisions,
+            wait_for_proxy_boot,
+        )
     }
 
     fn wire_pty_inner(
@@ -1200,6 +1228,7 @@ impl AppState {
         gateway_stream: Option<crate::daemon::gateway_stream_socket::GatewayStreamPublisher>,
         registry: nexus_agent::AdapterRegistry,
         hook_decisions: Option<Arc<crate::daemon::hook_decisions::HookDecisionBroker>>,
+        wait_for_proxy_boot: bool,
     ) -> Self {
         use nexus_agent::Agent;
         use nexus_identity::Identity;
@@ -1333,8 +1362,44 @@ impl AppState {
             ),
         ));
         state.install_codex_setup_hooks(&supervisor, &codex_setup_hook_slot);
+        if wait_for_proxy_boot {
+            state.proxy_boot_ready.send_replace(false);
+        }
         state.spawn_boot_respawn();
         state
+    }
+
+    /// Signal that initial proxy supervisor startup has settled (ready, unavailable, or disabled)
+    /// so boot adoption and startup revive can proceed (`T-1683`).
+    pub fn mark_proxy_boot_settled(&self) {
+        self.proxy_boot_ready.send_replace(true);
+    }
+
+    /// Whether the boot-time proxy readiness barrier has settled.
+    pub fn is_proxy_boot_settled(&self) -> bool {
+        *self.proxy_boot_ready.borrow()
+    }
+
+    /// Wait up to `budget` for initial proxy supervisor startup to settle before reviving or
+    /// adopting agents (`T-1683`). Returns `true` when settled, `false` on timeout or shutdown.
+    pub async fn wait_for_proxy_boot_ready(&self, budget: std::time::Duration) -> bool {
+        let mut rx = self.proxy_boot_ready.subscribe();
+        if *rx.borrow_and_update() {
+            return true;
+        }
+        tokio::select! {
+            res = rx.wait_for(|ready| *ready) => res.is_ok(),
+            _ = self.startup_revive.shutdown.cancelled() => false,
+            _ = tokio::time::sleep(budget) => {
+                tracing::warn!(
+                    target: "nexus::proxy",
+                    event = "proxy.boot_wait_timeout",
+                    budget_ms = budget.as_millis() as u64,
+                    "timed out waiting for proxy supervisor readiness on boot; proceeding with startup revive"
+                );
+                false
+            }
+        }
     }
 
     /// The shared assembly of [`AppState::wire_with_registry`] and [`AppState::wire_with_turn_exec`]:

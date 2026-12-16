@@ -332,12 +332,23 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     // Attach the durable hook-decision broker BEFORE `spawn_boot_respawn` runs so adopted headed
     // runtimes receive screen approval tracking, revived app-server runtimes receive brokered
     // approvals, and synchronous hook runtimes find `endpoint.json` immediately on boot.
-    let state = AppState::wire_pty_with_gateway_stream_and_hook_decisions(
+    // Arm the proxy boot barrier when proxy routing is enabled so adoption and startup revive
+    // wait (bounded) for the proxy supervisor to become ready before launching agents (T-1683).
+    let wait_for_proxy_boot = nexus::daemon::proxy_control::policy::proxy_enabled_env();
+    let state = AppState::wire_pty_for_daemon_boot(
         store.clone(),
         &config,
         Some(gateway_stream),
         Some(hook_decisions_broker),
+        wait_for_proxy_boot,
     );
+    struct ProxyBootSettleGuard<'a>(&'a AppState);
+    impl Drop for ProxyBootSettleGuard<'_> {
+        fn drop(&mut self) {
+            self.0.mark_proxy_boot_settled();
+        }
+    }
+    let proxy_boot_guard = ProxyBootSettleGuard(&state);
     // After the Gateway accepts a projection loss boundary, republish durable identities and
     // threads it could no longer receive (T-1004).
     let _projection_state_resync =
@@ -365,8 +376,6 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     }
     tracing::info!("nexus daemon runtime identity directory restored");
     nexus_store::repos::daemon_state::recover_prompt_receipts(&state.store).await?;
-    let command_worker = nexus::daemon::command_worker::spawn(state.clone());
-    tracing::info!("nexus daemon command worker running");
     let daemon_ipc = nexus::daemon::daemon_ipc::spawn_daemon_ipc(
         state.clone(),
         boot_epoch.clone(),
@@ -406,6 +415,11 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
                 None
             }
         };
+    // Release boot adoption and startup revive now that the proxy supervisor has settled (T-1683),
+    // and start the command worker after proxy readiness so queued launch commands also route cleanly.
+    drop(proxy_boot_guard);
+    let command_worker = nexus::daemon::command_worker::spawn(state.clone());
+    tracing::info!("nexus daemon command worker running");
 
     // A daemon restart must preserve headed harness terminals. Existing tmux/app-server processes
     // are durable runtime attachments; boot revive/rebind reconciles liveness instead of treating

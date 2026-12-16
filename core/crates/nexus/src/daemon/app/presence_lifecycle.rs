@@ -70,6 +70,10 @@ impl AppState {
                             "failed to backfill Claude resume ids during daemon boot"
                         );
                     }
+                    // Wait (bounded) for the proxy supervisor to settle on boot before adopting
+                    // surviving headed sessions so route restoration hits a ready proxy (T-1683).
+                    st.wait_for_proxy_boot_ready(std::time::Duration::from_secs(6))
+                        .await;
                     st.adopt_active_pty_runtimes().await;
                     // Membership was frozen after directory restoration, before ingress. Adoption
                     // and managed reconnects can still win: each candidate is checked again under
@@ -126,6 +130,8 @@ impl AppState {
                     if st.is_startup_revive_degraded() {
                         return;
                     }
+                    st.wait_for_proxy_boot_ready(std::time::Duration::from_secs(6))
+                        .await;
                     st.start_startup_revive_coordinator().await;
                     st.respawn_pending_agents_before(boot_pending_cutoff).await;
                 },
