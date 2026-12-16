@@ -286,6 +286,42 @@ impl StartupReviveCandidate {
         Ok(true)
     }
 
+    /// Clear a prior `OperatorStop` supervision report on explicit operator clear/resume
+    /// without resetting `attempts` or the retry budget, advancing `generation` and `revision`
+    /// so Gateway's monotonic `supervision_revision` accepts the cleared report (T-1651).
+    pub fn clear_supervision_operator_stop(
+        &mut self,
+        is_target_runtime: bool,
+        now: i64,
+    ) -> Result<Option<RuntimeSupervisionReport>, NexusError> {
+        let Some(supervision) = self.supervision.as_ref() else {
+            return Ok(None);
+        };
+        if supervision.desired != HarnessDesiredState::OperatorStopped
+            && supervision.report.reason != Some(RuntimeSupervisionReason::OperatorStop)
+        {
+            return Ok(None);
+        }
+        let generation = next_supervision_generation(Some(supervision))?;
+        let limit = supervision.report.attempt_limit;
+        let (next_state, next_reason) = if is_target_runtime {
+            (RuntimeSupervisionState::Watching, None)
+        } else {
+            (
+                RuntimeSupervisionState::Disabled,
+                Some(RuntimeSupervisionReason::Replaced),
+            )
+        };
+        let report = self.supervision_transition(next_state, next_reason, limit, now, None)?;
+        let supervision = self
+            .supervision
+            .as_mut()
+            .expect("existing supervision retained");
+        supervision.desired = HarnessDesiredState::Running;
+        supervision.generation = generation;
+        Ok(Some(report))
+    }
+
     fn matches(&self, runtime_id: &str, agent_id: &str) -> bool {
         self.runtime_id == runtime_id || (!agent_id.is_empty() && self.agent_id == agent_id)
     }
