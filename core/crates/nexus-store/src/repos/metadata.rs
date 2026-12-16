@@ -8,6 +8,7 @@
 //! ACL `role:` subjects) and `nexusAclAudit` (daemon-owned). External writes go through
 //! [`Metadata::write_agent_metadata_as`], which guards both inside the write transaction.
 
+use base64::Engine as _;
 use libsql::params;
 
 use nexus_common::NexusError;
@@ -56,6 +57,18 @@ pub struct EntityMetadataRow {
     pub metadata: serde_json::Value,
     pub revision: i64,
 }
+
+/// Agent-metadata key carrying optional display avatar metadata (`D-118a`, `T-1615`):
+/// either an identicon variant (`{ "kind": "identicon", "seed": "...", "palette"?: "..." }`)
+/// or a bounded raster image (`{ "kind": "image", "mime": "image/png|jpeg|webp", "data": "<base64>" }`).
+/// Kept strictly minimal and static on Nexus identity; Lens-side metadata stays in Lens.
+pub const AGENT_AVATAR_METADATA_KEY: &str = "avatar";
+
+/// Maximum decoded byte size of a custom uploaded avatar image (`64 KiB`).
+pub const AGENT_AVATAR_MAX_IMAGE_BYTES: usize = 65_536;
+
+/// Maximum UTF-8 character length of a custom identicon seed.
+pub const AGENT_AVATAR_MAX_SEED_CHARS: usize = 128;
 
 /// Agent-metadata key carrying the agent's role. The Gateway MCP access-control list resolves
 /// `role:` subjects from it, so only a local human operator may set, change or clear it through
@@ -527,12 +540,29 @@ impl<'a> Metadata<'a> {
             let mut next_metadata = if merge {
                 let mut merged = current.clone();
                 json_merge_patch(&mut merged, value);
+                // Treat `avatar` as a whole tagged value rather than recursively merging
+                // `identicon` and `image` fields across RFC 7396 merge patches (T-1615).
+                if let (Some(patch_obj), Some(merged_obj)) =
+                    (value.as_object(), merged.as_object_mut())
+                {
+                    if let Some(incoming_avatar) = patch_obj.get(AGENT_AVATAR_METADATA_KEY) {
+                        if incoming_avatar.is_null() {
+                            merged_obj.remove(AGENT_AVATAR_METADATA_KEY);
+                        } else {
+                            merged_obj.insert(
+                                AGENT_AVATAR_METADATA_KEY.to_string(),
+                                incoming_avatar.clone(),
+                            );
+                        }
+                    }
+                }
                 merged
             } else {
                 value.clone()
             };
             normalize_and_validate_agent_auto_reply(&mut next_metadata)?;
             normalize_and_validate_agent_default_mode(&mut next_metadata)?;
+            normalize_and_validate_agent_avatar(&mut next_metadata)?;
             let next_revision = current_revision
                 .checked_add(1)
                 .ok_or_else(|| NexusError::Store("agent metadata revision exhausted".into()))?;
@@ -802,6 +832,169 @@ fn normalize_and_validate_agent_default_mode(
         AGENT_DEFAULT_MODE_METADATA_KEY.to_string(),
         serde_json::Value::String(mode.as_str().to_string()),
     );
+    Ok(())
+}
+
+fn image_magic_matches_mime(mime: &str, bytes: &[u8]) -> bool {
+    match mime {
+        "image/png" => bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]),
+        "image/jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "image/webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        _ => false,
+    }
+}
+
+fn normalize_and_validate_agent_avatar(
+    metadata: &mut serde_json::Value,
+) -> Result<(), NexusError> {
+    let Some(map) = metadata.as_object_mut() else {
+        return Ok(());
+    };
+    let Some(raw) = map.get(AGENT_AVATAR_METADATA_KEY) else {
+        return Ok(());
+    };
+    if raw.is_null() {
+        map.remove(AGENT_AVATAR_METADATA_KEY);
+        return Ok(());
+    }
+    let Some(obj) = raw.as_object() else {
+        return Err(NexusError::Invalid(format!(
+            "agent metadata `{AGENT_AVATAR_METADATA_KEY}` must be an object or null"
+        )));
+    };
+    let Some(kind) = obj.get("kind").and_then(serde_json::Value::as_str) else {
+        return Err(NexusError::Invalid(format!(
+            "agent metadata `{AGENT_AVATAR_METADATA_KEY}.kind` must be 'identicon' or 'image'"
+        )));
+    };
+
+    let normalized = match kind {
+        "identicon" => {
+            for key in obj.keys() {
+                if !matches!(key.as_str(), "kind" | "seed" | "palette") {
+                    return Err(NexusError::Invalid(format!(
+                        "unexpected key `{key}` in `{AGENT_AVATAR_METADATA_KEY}` identicon"
+                    )));
+                }
+            }
+            let Some(seed_raw) = obj.get("seed").and_then(serde_json::Value::as_str) else {
+                return Err(NexusError::Invalid(format!(
+                    "`{AGENT_AVATAR_METADATA_KEY}.seed` must be a non-empty string"
+                )));
+            };
+            let seed = seed_raw.trim();
+            if seed.is_empty()
+                || seed.chars().count() > AGENT_AVATAR_MAX_SEED_CHARS
+                || seed.chars().any(|c| c.is_control())
+            {
+                return Err(NexusError::Invalid(format!(
+                    "`{AGENT_AVATAR_METADATA_KEY}.seed` must be 1..={AGENT_AVATAR_MAX_SEED_CHARS} printable characters"
+                )));
+            }
+            let mut clean = serde_json::Map::new();
+            clean.insert(
+                "kind".to_string(),
+                serde_json::Value::String("identicon".to_string()),
+            );
+            clean.insert(
+                "seed".to_string(),
+                serde_json::Value::String(seed.to_string()),
+            );
+            if let Some(palette_val) = obj.get("palette") {
+                if !palette_val.is_null() {
+                    let Some(palette_raw) = palette_val.as_str() else {
+                        return Err(NexusError::Invalid(format!(
+                            "`{AGENT_AVATAR_METADATA_KEY}.palette` must be a string"
+                        )));
+                    };
+                    let palette = palette_raw.trim().to_ascii_lowercase();
+                    if palette.is_empty()
+                        || palette.len() > 32
+                        || !palette
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+                    {
+                        return Err(NexusError::Invalid(format!(
+                            "`{AGENT_AVATAR_METADATA_KEY}.palette` must match [a-z0-9_-]{{1,32}}"
+                        )));
+                    }
+                    clean.insert(
+                        "palette".to_string(),
+                        serde_json::Value::String(palette),
+                    );
+                }
+            }
+            serde_json::Value::Object(clean)
+        }
+        "image" => {
+            for key in obj.keys() {
+                if !matches!(key.as_str(), "kind" | "mime" | "data") {
+                    return Err(NexusError::Invalid(format!(
+                        "unexpected key `{key}` in `{AGENT_AVATAR_METADATA_KEY}` image"
+                    )));
+                }
+            }
+            let Some(mime_raw) = obj.get("mime").and_then(serde_json::Value::as_str) else {
+                return Err(NexusError::Invalid(format!(
+                    "`{AGENT_AVATAR_METADATA_KEY}.mime` must be image/png, image/jpeg, or image/webp"
+                )));
+            };
+            let mime = mime_raw.trim().to_ascii_lowercase();
+            if !matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/webp") {
+                return Err(NexusError::Invalid(format!(
+                    "unsupported `{AGENT_AVATAR_METADATA_KEY}.mime` {mime_raw:?} (expected image/png, image/jpeg, or image/webp)"
+                )));
+            }
+            let Some(data_raw) = obj.get("data").and_then(serde_json::Value::as_str) else {
+                return Err(NexusError::Invalid(format!(
+                    "`{AGENT_AVATAR_METADATA_KEY}.data` must be a base64 string"
+                )));
+            };
+            let data = data_raw.trim();
+            // Reject obviously oversized strings before allocating a decode buffer.
+            let max_b64_len = (AGENT_AVATAR_MAX_IMAGE_BYTES / 3 + 2) * 4;
+            if data.is_empty() || data.len() > max_b64_len {
+                return Err(NexusError::Invalid(format!(
+                    "`{AGENT_AVATAR_METADATA_KEY}.data` exceeds maximum image size of {AGENT_AVATAR_MAX_IMAGE_BYTES} bytes"
+                )));
+            }
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .map_err(|_| {
+                    NexusError::Invalid(format!(
+                        "`{AGENT_AVATAR_METADATA_KEY}.data` must be valid base64"
+                    ))
+                })?;
+            if decoded.is_empty() || decoded.len() > AGENT_AVATAR_MAX_IMAGE_BYTES {
+                return Err(NexusError::Invalid(format!(
+                    "`{AGENT_AVATAR_METADATA_KEY}.data` decoded size must be 1..={AGENT_AVATAR_MAX_IMAGE_BYTES} bytes"
+                )));
+            }
+            if !image_magic_matches_mime(&mime, &decoded) {
+                return Err(NexusError::Invalid(format!(
+                    "`{AGENT_AVATAR_METADATA_KEY}.data` magic bytes do not match declared mime {mime}"
+                )));
+            }
+            let mut clean = serde_json::Map::new();
+            clean.insert(
+                "kind".to_string(),
+                serde_json::Value::String("image".to_string()),
+            );
+            clean.insert("mime".to_string(), serde_json::Value::String(mime));
+            clean.insert(
+                "data".to_string(),
+                serde_json::Value::String(data.to_string()),
+            );
+            serde_json::Value::Object(clean)
+        }
+        other => {
+            return Err(NexusError::Invalid(format!(
+                "invalid `{AGENT_AVATAR_METADATA_KEY}.kind` {other:?} (expected identicon|image)"
+            )));
+        }
+    };
+
+    map.insert(AGENT_AVATAR_METADATA_KEY.to_string(), normalized);
     Ok(())
 }
 
