@@ -868,6 +868,7 @@ endpoints enqueue daemon command intents unless explicitly marked as not impleme
 | GET | `/threads/:name/header` | Compact channel-open header: thread `topic`/`description`, last activity, members with presence, and active-runtime count resolved through durable agent identity. |
 | GET | `/threads/:name/history` | A thread's message history. Query: `limit`, backward `before`, or exact forward `after` + `afterRowid` cursor (ints). For authenticated human browser sessions, returned message ids are marked delivered for that exact session. |
 | GET | `/threads/:name/members` | A thread's members. |
+| GET | `/dms/recency` | Same reader scope as history. Returns `{ peers: [{ name, agentId, when, messageId, fromMe }] }` newest first by milliseconds then message ID, both directions, without bodies or receipts. Older servers return 404. |
 | GET | `/dms/:name/history` | The caller's DM history with one member. Query: `limit`, backward `before`, or exact forward `after` + `afterRowid` cursor (ints). For authenticated human browser sessions, returned message ids are marked delivered for that exact session. |
 | GET | `/members` | The member directory. Query: `includeOffline` (`true`/`1`). |
 | GET | `/search` | Search messages in your scope. Query: `q` (or `query`), `mode`, `thread`, `topic`, `with`, `since`, `limit`. |

@@ -1533,6 +1533,13 @@ impl CodexAppServer {
             });
         }
         scrub_inherited_identity_env(&mut command);
+        // When an explicit per-account or proxy-isolated CODEX_HOME or proxy route is active,
+        // scrub inherited OpenAI auth/base-url vars first so ambient daemon env never leaks
+        // into or overrides the resolved account/placeholder credentials in `spawn_env`.
+        if !shared_mode && (opts.codex_home.is_some() || proxy_base_url.is_some()) {
+            command.env_remove("OPENAI_API_KEY");
+            command.env_remove("OPENAI_BASE_URL");
+        }
         let spawn_env = if shared_mode {
             filtered_shared_server_env(&opts.env)
         } else {
@@ -2575,6 +2582,15 @@ pub fn filtered_shared_server_env(env: &[(String, String)]) -> Vec<(String, Stri
 /// shared `codex app-server` runs with its own model, developer instructions, `nexus-bus` MCP
 /// server, shell identity environment, and trusted project entry.
 pub fn thread_launch_config_from_opts(opts: &SupervisorOpts) -> ThreadLaunchConfig {
+    thread_launch_config_from_opts_with_launch_config(opts, None)
+}
+
+/// Same as [`thread_launch_config_from_opts`], concatenating any `launch_config.instructions`
+/// onto the Nexus identity `developerInstructions` without overwriting it.
+pub fn thread_launch_config_from_opts_with_launch_config(
+    opts: &SupervisorOpts,
+    launch_config: Option<&nexus_contracts::LaunchConfig>,
+) -> ThreadLaunchConfig {
     let mut config = serde_json::Map::new();
 
     if let Some(bus) = opts.bus_mcp.as_ref() {
@@ -2653,9 +2669,14 @@ pub fn thread_launch_config_from_opts(opts: &SupervisorOpts) -> ThreadLaunchConf
         config.insert("projects".into(), serde_json::Value::Object(projects));
     }
 
+    let identity_instructions = nexus_identity_developer_instructions(&opts.env);
+    let developer_instructions = nexus_common::merge_standing_instructions_text(
+        identity_instructions.as_deref(),
+        launch_config.and_then(|c| c.instructions.as_ref()),
+    );
     ThreadLaunchConfig {
         model: opts.model.clone(),
-        developer_instructions: nexus_identity_developer_instructions(&opts.env),
+        developer_instructions,
         config: (!config.is_empty()).then_some(config),
     }
 }
@@ -2751,8 +2772,8 @@ pub fn select_codex_hub_entry_name(
     unreachable!("unbounded candidate sequence always yields a free name")
 }
 
-/// Built-in `nexus-bus` MCP tools that Nexus auto-approves on its OWN bus server for Codex
-/// (`tools.<tool>.approval_mode = "approve"`). Mirrors the built-in tool list in
+/// Built-in `nexus-bus` MCP tools that Nexus auto-approves on its OWN legacy stdio bus server for
+/// Codex (`tools.<tool>.approval_mode = "approve"`). Mirrors the built-in tool list in
 /// `nexus-mcp-hub/src/builtin_bus.rs` and `antigravity/src/native/bridge.rs`.
 /// NEVER applied to any non-Nexus MCP server.
 pub const NEXUS_BUS_AUTO_APPROVE_TOOLS: &[&str] = &[
@@ -2760,28 +2781,75 @@ pub const NEXUS_BUS_AUTO_APPROVE_TOOLS: &[&str] = &[
     "inbox",
 ];
 
-/// JSON `tools` table for Codex `CODEX_CONFIG` / `thread/start` config that auto-approves ONLY
-/// Nexus's 11 built-in `nexus-bus` MCP tools.
-pub fn nexus_bus_tools_approval_json() -> serde_json::Value {
-    let mut map = serde_json::Map::with_capacity(NEXUS_BUS_AUTO_APPROVE_TOOLS.len());
-    for tool in NEXUS_BUS_AUTO_APPROVE_TOOLS {
+/// Nexus-owned built-in MCP Hub tools auto-approved on Nexus's own Hub server entry for Codex.
+/// Granted read-only plugin MCP tools are appended dynamically from `McpHubLaunchConfig::auto_approve_tools`.
+/// NEVER applied to Playwright, Chrome DevTools, or any non-Nexus MCP server.
+pub const NEXUS_HUB_AUTO_APPROVE_TOOLS: &[&str] = NEXUS_BUS_AUTO_APPROVE_TOOLS;
+
+fn tools_approval_json_with_extra(base: &[&str], extra: &[String]) -> serde_json::Value {
+    let mut map = serde_json::Map::with_capacity(base.len() + extra.len());
+    for tool in base {
         map.insert(
             (*tool).to_string(),
+            serde_json::json!({ "approval_mode": "approve" }),
+        );
+    }
+    for tool in extra {
+        map.insert(
+            tool.clone(),
             serde_json::json!({ "approval_mode": "approve" }),
         );
     }
     serde_json::Value::Object(map)
 }
 
-/// Inline TOML `tools` table for Codex `-c` overrides that auto-approves ONLY Nexus's 11 built-in
-/// `nexus-bus` MCP tools.
-pub fn nexus_bus_tools_approval_toml() -> String {
-    let entries = NEXUS_BUS_AUTO_APPROVE_TOOLS
-        .iter()
+fn tools_approval_toml_with_extra(base: &[&str], extra: &[String]) -> String {
+    let mut all: Vec<&str> = base.to_vec();
+    for tool in extra {
+        if !all.contains(&tool.as_str()) {
+            all.push(tool.as_str());
+        }
+    }
+    let entries = all
+        .into_iter()
         .map(|tool| format!("{tool} = {{ approval_mode = \"approve\" }}"))
         .collect::<Vec<_>>()
         .join(", ");
     format!("{{ {entries} }}")
+}
+
+/// JSON `tools` table for Codex `CODEX_CONFIG` / `thread/start` config that auto-approves ONLY
+/// Nexus's 11 built-in `nexus-bus` MCP tools (legacy stdio `nexus mcp`).
+pub fn nexus_bus_tools_approval_json() -> serde_json::Value {
+    tools_approval_json_with_extra(NEXUS_BUS_AUTO_APPROVE_TOOLS, &[])
+}
+
+/// Inline TOML `tools` table for Codex `-c` overrides that auto-approves ONLY Nexus's 11 built-in
+/// `nexus-bus` MCP tools (legacy stdio `nexus mcp`).
+pub fn nexus_bus_tools_approval_toml() -> String {
+    tools_approval_toml_with_extra(NEXUS_BUS_AUTO_APPROVE_TOOLS, &[])
+}
+
+/// JSON `tools` table for Codex `CODEX_CONFIG` MCP Hub entries auto-approving Nexus's 11 built-in
+/// bus tools plus any dynamically granted read-only plugin MCP tools.
+pub fn nexus_hub_tools_approval_json() -> serde_json::Value {
+    tools_approval_json_with_extra(NEXUS_HUB_AUTO_APPROVE_TOOLS, &[])
+}
+
+/// JSON `tools` table for Codex `CODEX_CONFIG` MCP Hub entries with dynamic plugin tools.
+pub fn nexus_hub_tools_approval_json_for(extra: &[String]) -> serde_json::Value {
+    tools_approval_json_with_extra(NEXUS_HUB_AUTO_APPROVE_TOOLS, extra)
+}
+
+/// Inline TOML `tools` table for Codex `-c` MCP Hub overrides auto-approving Nexus's 11 built-in
+/// bus tools.
+pub fn nexus_hub_tools_approval_toml() -> String {
+    tools_approval_toml_with_extra(NEXUS_HUB_AUTO_APPROVE_TOOLS, &[])
+}
+
+/// Inline TOML `tools` table for Codex `-c` MCP Hub overrides with dynamic plugin tools.
+pub fn nexus_hub_tools_approval_toml_for(extra: &[String]) -> String {
+    tools_approval_toml_with_extra(NEXUS_HUB_AUTO_APPROVE_TOOLS, extra)
 }
 
 /// Build Codex `-c` TOML overrides for the MCP Hub entry and launch-local suppression against an
@@ -2807,12 +2875,13 @@ pub fn codex_mcp_hub_config_overrides_for_config(
             codex_toml_key_segment(nexus_common::MCP_HUB_ENTRY_NAME)
         ));
     }
+    let extra_tools = hub.auto_approve_tools_for_launch();
     overrides.push(format!(
         "mcp_servers.{}={{ url = {}, bearer_token_env_var = {}, tools = {} }}",
         codex_toml_key_segment(&hub_entry_name),
         toml_string(&hub.hub_url),
         toml_string(nexus_common::NEXUS_MCP_TOKEN_ENV),
-        nexus_bus_tools_approval_toml(),
+        nexus_hub_tools_approval_toml_for(&extra_tools),
     ));
     let mut playwright_plugin_suppressed = false;
     for server in suppressed {

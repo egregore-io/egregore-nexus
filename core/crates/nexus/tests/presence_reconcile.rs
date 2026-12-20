@@ -376,6 +376,7 @@ async fn heartbeat_dead_probe_terminalizes_owned_injecting_delivery() {
             },
             created_at: nexus_common::now(),
             auto_reply: false,
+            relay: None,
         })
         .await
         .unwrap();

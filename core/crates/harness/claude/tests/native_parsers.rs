@@ -466,7 +466,7 @@ fn response_model_retains_native_identity_time_and_thinking_only_evidence() {
     );
     assert_eq!(
         profile().configured(),
-        nexus_contracts::ModelEvidenceCapability::Unverified
+        nexus_contracts::ModelEvidenceCapability::Supported
     );
 }
 

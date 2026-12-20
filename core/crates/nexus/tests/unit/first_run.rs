@@ -49,6 +49,7 @@ async fn installs_complete_stack_in_order_before_remembering_consent() {
         components: Components {
             gateway: true,
             webconsole: true,
+            ..Components::default()
         },
         answer: Some(true),
         ..Fake::default()
@@ -97,6 +98,7 @@ async fn failures_stop_sequence_and_do_not_record_completed_setup() {
             components: Components {
                 gateway: true,
                 webconsole: true,
+                ..Components::default()
             },
             answer: Some(true),
             fail: Some(fail),
@@ -146,6 +148,7 @@ async fn missing_gateway_cannot_record_webconsole_as_configured() {
         components: Components {
             gateway: false,
             webconsole: true,
+            ..Components::default()
         },
         answer: Some(true),
         ..Fake::default()

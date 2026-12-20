@@ -154,6 +154,7 @@ async fn enqueue_dm_with_obligation(
         body: body.into(),
         created_at,
         auto_reply: false,
+        relay: None,
     };
     Messages::new(store)
         .insert_with_agents(&msg, None, Some(to_agent_id))

@@ -59,23 +59,34 @@ impl AppState {
             if agent.disabled_at.is_some() {
                 continue;
             }
-            let transport = match (descriptor.mode.as_str(), descriptor.harness.as_str()) {
-                ("headless", _) => "acp",
-                ("headed", "codex") => "codex-appserver",
-                ("headed", "opencode") => "opencode-plugin",
-                ("headed", _) => "pty",
-                (mode, _) => {
-                    tracing::warn!(
-                        target: "nexus::revive",
-                        runtime_id = %descriptor.runtime_id,
-                        mode,
-                        "skipping resurrection capsule with unsupported launch mode"
-                    );
-                    continue;
-                }
-            };
+            let transport: Option<String> =
+                match (descriptor.mode.as_str(), descriptor.harness.as_str()) {
+                    ("headless", _) => Some("acp".to_string()),
+                    ("headed", "codex") => Some("codex-appserver".to_string()),
+                    ("headed", "opencode") => Some("opencode-plugin".to_string()),
+                    ("headed", _) => Some("pty".to_string()),
+                    // T-1656: Externally drained service agents (`--agent other`) have no daemon
+                    // harness transport; restoring them with `transport: None` preserves their
+                    // `client_key` across daemon restarts while keeping them excluded from
+                    // automatic harness spawn/revive (`is_externally_drained_session`).
+                    ("external", "other") => None,
+                    (mode, _) => {
+                        tracing::warn!(
+                            target: "nexus::revive",
+                            runtime_id = %descriptor.runtime_id,
+                            mode,
+                            "skipping resurrection capsule with unsupported launch mode"
+                        );
+                        continue;
+                    }
+                };
             let client_key = match descriptor.client_key.clone() {
                 Some(client_key) => client_key,
+                None if descriptor.mode == "external" => {
+                    // Never fabricate a random client_key for an external service agent whose
+                    // key was explicitly cleared; it must re-register with its own credential.
+                    continue;
+                }
                 None => {
                     let client_key = Self::new_client_key();
                     IdentitySessions::new(&self.store)
@@ -94,12 +105,13 @@ impl AppState {
                     tier: agent.tier.clone(),
                     harness_session_id: descriptor.native_resume_key.clone(),
                     // The client key is part of the runtime continuity capsule. Native headed
-                    // bridges can outlive the daemon, so rotating this credential at boot would
-                    // strand a live process even though its Nexus runtime identity was restored.
+                    // bridges and external service agents can outlive the daemon, so rotating this
+                    // credential at boot would strand a live process even though its Nexus runtime
+                    // identity was restored.
                     client_key: Some(client_key),
                     cwd: descriptor.cwd.clone(),
                     project: descriptor.project.clone(),
-                    transport: Some(transport.to_string()),
+                    transport,
                 })
                 .await?;
             sessions
@@ -261,7 +273,79 @@ impl AppState {
             transport,
             owner,
         )
-        .await
+        .await?;
+
+        // T-1867 production wiring: notify enabled `lifecycle.transition` / `session.context`
+        // plugins and drain persistent `inbox.db` into the live runtime (zero overhead when no
+        // plugin provides these points).
+        if self
+            .plugin_runtime
+            .has_enabled_point(crate::cli::plugin_registry::ExtensionPointKind::LifecycleTransition)
+        {
+            let _ = self
+                .plugin_runtime
+                .dispatch_lifecycle_transition(serde_json::json!({
+                    "sessionId": registered.session.0,
+                    "agentId": registered.agent_id,
+                    "name": registered.name,
+                    "harness": registered.kind.as_str(),
+                    "cwd": registered.cwd,
+                    "mode": if transport == "pty" { "headed" } else { "headless" },
+                    "state": "active",
+                    "to": "active",
+                }))
+                .await;
+        }
+        if self
+            .plugin_runtime
+            .has_enabled_point(crate::cli::plugin_registry::ExtensionPointKind::SessionContext)
+        {
+            if let Ok(Some(pointer)) = self
+                .plugin_runtime
+                .resolve_session_start_pointer(
+                    &registered.agent_id,
+                    &registered.session.0,
+                    registered.name.as_deref(),
+                )
+                .await
+            {
+                tracing::info!(
+                    target: nexus_common::STRUCTURED_EVENT_TARGET,
+                    event = "plugin.session.context.resolved",
+                    agent_id = %registered.agent_id,
+                    session_id = %registered.session,
+                    start_pointer_len = pointer.len(),
+                    "resolved plugin session start pointer"
+                );
+            }
+        }
+        if self.plugin_runtime.has_identities_inbox() {
+            if let Ok(Some(pending)) = self
+                .plugin_runtime
+                .dispatch_inbox_drain(&registered.agent_id, 50)
+                .await
+            {
+                for msg in pending {
+                    let Some(mid) = msg.get("messageId").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    // Enqueuing is not a delivery ACK. A delayed plugin cleanup
+                    // must never re-inject messages that core has already settled.
+                    if nexus_store::repos::thread_history::inbox_has_receipt(
+                        &self.store, mid, &registered.agent_id,
+                    ).await? {
+                        continue;
+                    }
+                    if let Err(error) = Inbox::new(&self.store)
+                        .enqueue(&nexus_contracts::MessageId(mid.to_string()), &registered.session)
+                        .await
+                    {
+                        tracing::warn!(target: "nexus::delivery", event="delivery.inbox.enqueue_failed", %error);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Persist a launcher-captured OS process ledger without making this telemetry load-bearing.
@@ -524,15 +608,36 @@ impl AppState {
     }
 
     /// Append an agent lifecycle event through the shared developer-event surface. This is
-    /// telemetry-only and mirrors the existing `started`/`stopped` lifecycle rows.
+    /// telemetry-only and mirrors the existing `started`/`stopped` lifecycle rows, carrying
+    /// structured Seam 4 fields (`agentId`, `sessionId`, `node`, `harness`, `mode`, `phase`, `ts`).
     pub(crate) async fn append_agent_lifecycle(
         &self,
         name: &str,
         session: &SessionId,
         lifecycle: &str,
     ) -> Result<(), NexusError> {
+        let ts = now();
+        let row = Sessions::new(&self.store)
+            .find_by_session_id(session)
+            .await
+            .ok()
+            .flatten();
+        let mode = row
+            .as_ref()
+            .and_then(|r| r.transport.as_deref())
+            .map(|t| if t == "pty" { "headed" } else { "headless" });
+        let data = serde_json::json!({
+            "agentId": row.as_ref().and_then(|r| r.agent_id.as_deref()),
+            "sessionId": session.0,
+            "node": nexus_common::derive_node_id().ok(),
+            "harness": row.as_ref().and_then(|r| r.agent.as_deref()),
+            "mode": mode,
+            "phase": lifecycle,
+            "ts": ts,
+        })
+        .to_string();
         DeveloperEvents::new(&self.store)
-            .append_agent_lifecycle(name, session, lifecycle, None, now())
+            .append_agent_lifecycle_with_data(name, session, lifecycle, None, Some(&data), ts)
             .await?;
         self.store.events().session_lifecycle_changed().signal();
         Ok(())

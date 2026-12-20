@@ -84,10 +84,10 @@ export async function createRecordingDestination(config: RecordingConfig, destin
   const authority = gateway.match(/^https?:\/\/([^/]+)/i)?.[1];
   if (!["http:", "https:"].includes(url.protocol) || !url.hostname || url.username || url.password
     || !authority || authority.includes("@")) throw new ProcessingAdapterError("invalid_request");
-  const ownedConfig = { python: config.python, root: config.root, gatewayUrl: gateway };
+  const ownedConfig: RecordingConfig = { python: config.python, ...(config.binary ? { binary: config.binary } : {}), root: config.root, gatewayUrl: gateway };
   const ownedDestination = Object.freeze({ ...destination });
   const workerOptions: WorkerOptions = { ...options.worker, module: "pipeline_service" };
-  const root: RecordingRootOwner = await acquireRecordingRoot(ownedConfig.root, gateway, ownedConfig.python);
+  const root: RecordingRootOwner = await acquireRecordingRoot(ownedConfig.root, gateway, ownedConfig.python, undefined, ownedConfig.binary);
   const lanes = new Map<string, Lane>();
   const activeTargets = new Set<string>();
   const operations = new Set<Promise<void>>();

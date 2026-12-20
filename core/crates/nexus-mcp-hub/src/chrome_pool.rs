@@ -130,6 +130,7 @@ pub struct SharedChromeProvider {
     grants: Arc<GrantStore>,
     sessions: Arc<SessionTable>,
     state: AsyncMutex<PoolState>,
+    cached_catalog: Mutex<Option<Vec<ToolSpec>>>,
     close_epochs: Mutex<BTreeMap<(String, String), u64>>,
     started: AtomicBool,
     fenced: AtomicBool,
@@ -189,6 +190,7 @@ impl SharedChromeProvider {
             grants,
             sessions,
             state: AsyncMutex::new(PoolState::default()),
+            cached_catalog: Mutex::new(None),
             close_epochs: Mutex::new(BTreeMap::new()),
             started: AtomicBool::new(false),
             fenced: AtomicBool::new(false),
@@ -606,6 +608,9 @@ impl SharedChromeProvider {
         }
         let mut tx = self.inner.transaction(remaining).await?;
         Self::catalog(&mut state, &mut tx).await?;
+        if let Ok(mut cached) = self.cached_catalog.lock() {
+            *cached = Some(state.catalog.clone());
+        }
         self.started.store(true, Ordering::Release);
         if !state.catalog.iter().any(|tool| tool.id == req.tool_id) {
             return Err(HubError::UnknownTool(req.tool_id));
@@ -749,6 +754,12 @@ impl McpProvider for SharedChromeProvider {
     fn is_lazy_unstarted(&self) -> bool {
         !self.started.load(Ordering::Acquire)
     }
+    fn cached_tools(&self) -> Option<Vec<ToolSpec>> {
+        if self.fenced.load(Ordering::Acquire) {
+            return None;
+        }
+        self.cached_catalog.lock().ok().and_then(|g| g.clone())
+    }
     async fn list_tools(&self) -> Result<Vec<ToolSpec>, HubError> {
         if self.fenced.load(Ordering::Acquire) {
             return Err(HubError::ProviderOffline("Chrome provider retired".into()));
@@ -771,6 +782,9 @@ impl McpProvider for SharedChromeProvider {
         Self::catalog(&mut state, &mut tx)
             .await
             .map_err(public_error)?;
+        if let Ok(mut cached) = self.cached_catalog.lock() {
+            *cached = Some(state.catalog.clone());
+        }
         self.started.store(true, Ordering::Release);
         Ok(state.catalog.clone())
     }

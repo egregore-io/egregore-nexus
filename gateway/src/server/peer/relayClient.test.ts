@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { createHash } from "node:crypto";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { promisify } from "node:util";
 import { existsSync } from "node:fs";
@@ -106,6 +107,7 @@ afterEach(async () => {
 async function createRelayHarness(limits: PeerRelayLimits = {}): Promise<RelayServerHarness> {
   const folder = await mkdtemp(join(tmpdir(), "nexus-relay-client-srv-"));
   const db = await createGatewayStore({ url: pathToFileURL(join(folder, "relay.sqlite")).href });
+  await applyGatewayDurableTestSchema(db);
   const captured: CapturedRelayTraffic = { upgradeHeaders: [], frames: [] };
 
   const resolvedLimits: PeerRelayLimits = {
@@ -246,6 +248,7 @@ async function createPeerNode(
   const db =
     options.existingDb?.db ??
     (await createGatewayStore({ url: pathToFileURL(join(folder, "node.sqlite")).href }));
+  await applyGatewayDurableTestSchema(db);
   const bus = new GatewayChangeBus();
   const seenIdem = new Map<string, string>();
   let seq = 0;
@@ -622,7 +625,7 @@ describe("hermetic real-daemon receipt path", () => {
         expect(outcome.ack?.messageId).toMatch(/^m_/);
         expect(rpc).toHaveBeenCalledTimes(2);
         expect(rpc.mock.calls[1]!.slice(0, 4)).toEqual(rpc.mock.calls[0]!.slice(0, 4));
-        const origin = await a.db.execute("SELECT remote_message_id FROM peer_dm_deliveries");
+        const origin = await a.db.execute("SELECT remote_message_id FROM gateway_peer_dm_deliveries");
         expect(origin.rows).toHaveLength(1);
         expect(origin.rows[0]!.remote_message_id).toBe(originalReceipt.messageId);
         expect(await send(a, b, daemonB.agentId, "original")).toEqual(outcome.ack);
@@ -707,7 +710,7 @@ describe("Peer relay client + E2E integration", () => {
     const { token: relayToken } = await relay.relay.createMember("legacy-host");
     const host = await createPeerNode("legacy-host", "Owner", { relayUrl: relay.httpUrl, relayToken });
     const { token } = await host.manager.createInboundLink("legacy-guest", undefined, "talk");
-    await host.db.execute("UPDATE peer_links SET protocol_version=1 WHERE node_name='legacy-guest'");
+    await host.db.execute("UPDATE gateway_peer_links SET protocol_version=1 WHERE node_name='legacy-guest'");
     await expireLegacyPeerLinks(host.db);
     const retired = await getPeerLink(host.db, "legacy-guest");
     expect(retired).toMatchObject({ protocolVersion: 1, status: "error", lastError: LEGACY_PEER_LINK_RENEWAL_ERROR });
@@ -737,7 +740,7 @@ describe("Peer relay client + E2E integration", () => {
         lastError: LEGACY_PEER_LINK_RENEWAL_ERROR,
       });
       expect((await getPeerLink(host.db, "legacy-guest"))?.remoteNodeId).toBeUndefined();
-      expect((await host.db.execute("SELECT COUNT(*) AS n FROM peer_remote_agents")).rows[0]?.n).toBe(0);
+      expect((await host.db.execute("SELECT COUNT(*) AS n FROM gateway_peer_remote_agents")).rows[0]?.n).toBe(0);
     } finally {
       encrypted?.terminate();
       ws.terminate();

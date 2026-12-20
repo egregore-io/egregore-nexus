@@ -84,6 +84,10 @@ export interface DaemonPushConnection {
   readonly daemonBootId?: string;
   /** Whether the connected daemon negotiated Phase 1 `rawEventQueue` capability. */
   readonly rawEventQueueSupported?: boolean;
+  /** Whether the connected daemon pushes `queue.changed` frames on command-queue transitions. */
+  readonly queueEventsSupported?: boolean;
+  /** Whether the connected daemon pushes `turn.observation` / `queue.state` frames. */
+  readonly turnObservationSupported?: boolean;
   /** Only independently owned readers may apply socket/parser flow control. */
   pause?(): void;
   resume?(): void;
@@ -97,6 +101,11 @@ export interface DaemonPushConnection {
   subscribeRawLive?(handlers: {
     onFrame: (frame: Record<string, unknown>) => void;
     onError?: (error: unknown) => void;
+  }): () => void;
+  subscribeQueueEvents?(handlers: {
+    onChanged?: (frame: { t: "queue.changed"; latestSeq: number }) => void;
+    onReady?: (info: { queueEventsSupported: boolean; turnObservationSupported: boolean }) => void;
+    onDisconnected?: () => void;
   }): () => void;
   subscribeProjections?(handlers: {
     onFrame: (

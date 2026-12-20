@@ -99,6 +99,22 @@ pub(crate) async fn broadcast_messages(
         topic: spec.topic_name.clone(),
         stamp: None,
     };
+    let mut effective_metadata = metadata;
+    if auto_reply {
+        let map = effective_metadata.get_or_insert_with(serde_json::Map::new);
+        map.insert(
+            nexus_store::repos::MESSAGE_AUTO_REPLY_METADATA_KEY.to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
+    crate::agent::normalize_admission(effective_metadata.as_mut())
+        .map_err(|error| NexusError::Invalid(error.message))?;
+    let bus_envelope = crate::agent::envelope(effective_metadata.as_ref()).cloned();
+    let metadata_json = effective_metadata
+        .map(|value| serde_json::to_string(&value))
+        .transpose()
+        .map_err(|error| NexusError::Store(error.to_string()))?;
+    let relay = nexus_store::repos::message_metadata_relay(metadata_json.as_deref());
     let msg = Message {
         id: message_id.clone(),
         project: ProjectId(
@@ -115,26 +131,12 @@ pub(crate) async fn broadcast_messages(
         provenance,
         created_at,
         auto_reply,
+        relay,
     };
 
     // ---- Single atomic unit: messages row + all in_flight rows (broadcast atomicity, §11). ----
     let provenance_json =
         serde_json::to_string(&msg.provenance).map_err(|e| NexusError::Store(e.to_string()))?;
-    let mut effective_metadata = metadata;
-    if auto_reply {
-        let map = effective_metadata.get_or_insert_with(serde_json::Map::new);
-        map.insert(
-            nexus_store::repos::MESSAGE_AUTO_REPLY_METADATA_KEY.to_string(),
-            serde_json::Value::Bool(true),
-        );
-    }
-    crate::agent::normalize_admission(effective_metadata.as_mut())
-        .map_err(|error| NexusError::Invalid(error.message))?;
-    let bus_envelope = crate::agent::envelope(effective_metadata.as_ref()).cloned();
-    let metadata_json = effective_metadata
-        .map(|value| serde_json::to_string(&value))
-        .transpose()
-        .map_err(|error| NexusError::Store(error.to_string()))?;
     let mention_json = (!mention.is_empty())
         .then(|| serde_json::to_string(&mention))
         .transpose()
@@ -208,24 +210,71 @@ pub(crate) async fn broadcast_messages(
         .has_split_authority()
         .then(|| DeliveryObligations::new(store));
     let mut inserted_obligations: Vec<String> = Vec::new();
+    let mut archived_recipients: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut offline_recipients: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut bound_sessions: std::collections::HashMap<String, nexus_contracts::SessionId> =
+        std::collections::HashMap::new();
+    let bindings = nexus_store::repos::SessionBindings::new(store);
+    for recipient in &delivered {
+        if let Some(agent_id) = recipient.agent_id.as_ref() {
+            if let Some(b) = bindings.get(&agent_id.0).await? {
+                match b.status {
+                    nexus_store::repos::SessionBindingStatus::Archived => {
+                        archived_recipients.insert(agent_id.0.clone());
+                    }
+                    nexus_store::repos::SessionBindingStatus::Offline => {
+                        offline_recipients.insert(agent_id.0.clone());
+                    }
+                    nexus_store::repos::SessionBindingStatus::Active => {
+                        if let Some(sid) = b.active_session_id {
+                            bound_sessions.insert(agent_id.0.clone(), nexus_contracts::SessionId(sid));
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let (Some(obligations), Some(continuity_payload)) = (&obligations, continuity_payload) {
         let mut batch = Vec::with_capacity(delivered.len() + pull_consumers.len());
+        let mut archived_batch = Vec::new();
         for recipient in &delivered {
             let recipient_agent_id = recipient
                 .agent_id
                 .as_ref()
                 .map(|id| id.0.clone())
                 .unwrap_or_else(|| recipient.session.0.clone());
-            batch.push(NewDeliveryObligation {
+            // T-1333 Seam 2: durable agents bind at delivery time (mark_injecting), never at send time.
+            // Legacy session-only rows without an agent_id retain their direct session id.
+            let recipient_runtime_id = if recipient.agent_id.is_some() {
+                None
+            } else {
+                Some(recipient.session.0.clone())
+            };
+            let obligation = NewDeliveryObligation {
                 message_id: msg.id.0.clone(),
                 dedupe_key: format!("delivery:{}:{recipient_agent_id}", msg.id.0),
-                recipient_agent_id,
-                recipient_runtime_id: Some(recipient.session.0.clone()),
+                recipient_agent_id: recipient_agent_id.clone(),
+                recipient_runtime_id,
                 payload_json: continuity_payload.clone(),
                 attempt: 0,
                 state: "pending".into(),
                 created_at,
-            });
+            };
+            if archived_recipients.contains(&recipient_agent_id) {
+                archived_batch.push(obligation);
+            } else {
+                batch.push(obligation);
+            }
+        }
+        if !archived_batch.is_empty() {
+            obligations.insert_batch(&archived_batch).await?;
+            for ob in &archived_batch {
+                let _ = obligations
+                    .dead_letter_for_archived_agent(&ob.recipient_agent_id, created_at)
+                    .await?;
+            }
         }
         if !pull_consumers.is_empty() {
             // A legacy publish has a text body. Convert it at the producer boundary;
@@ -261,10 +310,22 @@ pub(crate) async fn broadcast_messages(
     let recipients_json = serde_json::to_string(
         &delivered
             .iter()
+            .filter(|recipient| {
+                recipient
+                    .agent_id
+                    .as_ref()
+                    .is_none_or(|id| !archived_recipients.contains(&id.0))
+            })
             .map(|recipient| {
+                let target_session = recipient
+                    .agent_id
+                    .as_ref()
+                    .and_then(|id| bound_sessions.get(&id.0))
+                    .map(|s| s.0.as_str())
+                    .unwrap_or(recipient.session.0.as_str());
                 serde_json::json!({
                     "inFlightId": new_message_id().0,
-                    "session": recipient.session.0,
+                    "session": target_session,
                     "agentId": recipient.agent_id.as_ref().map(|id| id.0.clone()),
                 })
             })
@@ -445,6 +506,15 @@ pub(crate) async fn broadcast_messages(
         .map_err(|error| NexusError::Internal(format!("broadcast commit task failed: {error}")))?
     };
     write_result?;
+    if msg.scope == Scope::Thread {
+        nexus_store::repos::thread_history::flush(store).await;
+    }
+    if !archived_recipients.is_empty() {
+        let inbox = nexus_store::repos::Inbox::new(store);
+        for aid in &archived_recipients {
+            let _ = inbox.mark_archived_for_agent(aid, created_at).await?;
+        }
+    }
 
     // ---- Post-release: project message.accepted BEFORE waking recipients so ----
     // ---- any immediate delivery.settled error observes bus_messages on Gateway. ----
@@ -458,15 +528,29 @@ pub(crate) async fn broadcast_messages(
     }
 
     // ---- Ring each recipient's bell (durable rows and projections already emitted). ----
-    let bell_results = join_all(delivered.iter().map(|recipient| {
-        let realtime = realtime.clone();
-        let session = recipient.session.clone();
-        let message = msg.id.clone();
-        async move {
-            let result = realtime.enqueue(&session, &message).await;
-            (session, result)
-        }
-    }))
+    let bell_results = join_all(
+        delivered
+            .iter()
+            .filter(|recipient| {
+                recipient.agent_id.as_ref().is_none_or(|id| {
+                    !archived_recipients.contains(&id.0) && !offline_recipients.contains(&id.0)
+                })
+            })
+            .map(|recipient| {
+                let realtime = realtime.clone();
+                let session = recipient
+                    .agent_id
+                    .as_ref()
+                    .and_then(|id| bound_sessions.get(&id.0))
+                    .cloned()
+                    .unwrap_or_else(|| recipient.session.clone());
+                let message = msg.id.clone();
+                async move {
+                    let result = realtime.enqueue(&session, &message).await;
+                    (session, result)
+                }
+            }),
+    )
     .await;
     for (session, result) in bell_results {
         if let Err(error) = result {

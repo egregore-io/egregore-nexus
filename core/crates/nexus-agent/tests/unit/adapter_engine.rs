@@ -71,53 +71,6 @@ fn inherited_opencode_state_env_is_scrubbed() {
 }
 
 #[test]
-fn orphan_sweep_candidate_requires_nexus_key_orphan_parent_and_acp_command() {
-    let snapshot = ProcSnapshot {
-        pid: 42,
-        ppid: 1,
-        pgrp: 42,
-        cmdline: "node /tmp/codex-acp/server.js".to_string(),
-        environ: b"NEXUS_CLIENT_KEY=ck_test\0NEXUS_NAME=agent\0".to_vec(),
-        parent_cmdline: None,
-    };
-
-    assert!(is_orphaned_nexus_acp_process(&snapshot));
-
-    let mut without_key = snapshot.clone();
-    without_key.environ = b"NEXUS_NAME=agent\0".to_vec();
-    assert!(!is_orphaned_nexus_acp_process(&without_key));
-
-    let mut supervised = snapshot.clone();
-    supervised.ppid = 1234;
-    supervised.parent_cmdline = Some("nexus daemon run".to_string());
-    assert!(!is_orphaned_nexus_acp_process(&supervised));
-}
-
-#[test]
-fn orphan_sweep_excludes_durable_app_server_processes() {
-    let snapshot = ProcSnapshot {
-        pid: 99,
-        ppid: 1,
-        pgrp: 99,
-        cmdline: "codex app-server --listen unix:///tmp/codex.sock".to_string(),
-        environ: b"NEXUS_CLIENT_KEY=ck_test\0NEXUS_NAME=agent\0".to_vec(),
-        parent_cmdline: None,
-    };
-
-    assert!(
-        !is_orphaned_nexus_acp_process(&snapshot),
-        "durable app-server processes are adopted after restart, not swept"
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn proc_stat_parser_handles_comm_with_spaces() {
-    let stat = "1234 (fake acp agent) S 1 1234 1234 0 -1 4194560";
-    assert_eq!(parse_proc_stat_ids(stat), Some((1, 1234)));
-}
-
-#[test]
 fn turn_activity_stamps_consistent_item_ids_across_chunks_splits_and_resets_on_clear() {
     let activity = TurnActivity::new();
     let (token, mut rx) = activity.install_live_owned();
@@ -167,4 +120,71 @@ fn turn_activity_stamps_consistent_item_ids_across_chunks_splits_and_resets_on_c
     let next_turn = activity.take();
     let next_turn_id = next_turn[0].data["itemId"].as_str().expect("next turn id");
     assert_ne!(next_turn_id, after_tool_id);
+}
+
+#[test]
+fn acp_pending_tool_calls_block_idle_for_teardown_until_completed() {
+    use agent_client_protocol::schema::v1::{
+        ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
+    };
+
+    let engine = AcpEngine::new();
+    let connection = {
+        let mut ev = engine.evidence.lock().unwrap();
+        ev.state = TurnState::VerifiedIdle;
+        ev.connection.clone()
+    };
+    assert!(engine.is_idle_for_teardown());
+    assert_eq!(engine.pending_tool_call_count(), 0);
+
+    // Pending / in-progress tool call makes the headless ACP runtime non-idle even after VerifiedIdle.
+    let mut tc = ToolCall::new("tc_bg_1", "run_tests");
+    tc.status = ToolCallStatus::InProgress;
+    engine
+        .evidence
+        .lock()
+        .unwrap()
+        .observe_session_update(&connection, &SessionUpdate::ToolCall(tc));
+    assert_eq!(engine.pending_tool_call_count(), 1);
+    assert!(
+        !engine.is_idle_for_teardown(),
+        "in-progress ACP tool call must keep is_idle_for_teardown() false (T-1184)"
+    );
+
+    // Completing the tool call restores idle-for-teardown.
+    let mut fields = ToolCallUpdateFields::new();
+    fields.status = Some(ToolCallStatus::Completed);
+    let tcu = ToolCallUpdate::new("tc_bg_1", fields);
+    engine
+        .evidence
+        .lock()
+        .unwrap()
+        .observe_session_update(&connection, &SessionUpdate::ToolCallUpdate(tcu));
+    assert_eq!(engine.pending_tool_call_count(), 0);
+    assert!(engine.is_idle_for_teardown());
+}
+
+#[tokio::test]
+async fn tracked_prompt_future_never_repolls_after_completion() {
+    async fn oneshot_async_fn(val: u32) -> u32 {
+        tokio::task::yield_now().await;
+        val
+    }
+
+    // Completed async fn: settle_if_pending must be a no-op and never trigger
+    // "async fn resumed after completion".
+    let mut resolved = TrackedPromptFuture::new(oneshot_async_fn(42));
+    assert!(resolved.is_pending());
+    assert_eq!((&mut resolved).await, 42);
+    assert!(!resolved.is_pending());
+    resolved.settle_if_pending(Duration::from_millis(50)).await;
+    assert!(!resolved.is_pending());
+
+    // Pending async fn: settle_if_pending polls it once up to the grace window and drains it.
+    let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
+    let mut pending = TrackedPromptFuture::new(async move { rx.await.unwrap_or(0) });
+    assert!(pending.is_pending());
+    let _ = tx.send(7);
+    pending.settle_if_pending(Duration::from_millis(50)).await;
+    assert!(!pending.is_pending());
 }

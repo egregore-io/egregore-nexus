@@ -305,12 +305,23 @@ async fn main() -> Result<()> {
         tokio::io::stdin().compat(),
     );
     let busy_turn_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let busy_prompt_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
     Agent
         .builder()
         .name("fake-acp-agent")
         .on_receive_dispatch(
             async move |dispatch: Dispatch, cx: ConnectionTo<Client>| {
+                if let Dispatch::Notification(ref notification) = dispatch {
+                    if notification.method == "session/cancel" {
+                        if let Ok(path) = std::env::var("FAKE_ACP_CANCEL_JOURNAL") {
+                            use std::io::Write;
+                            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path)
+                                .map_err(agent_client_protocol::util::internal_error)?;
+                            writeln!(file, "session/cancel").map_err(agent_client_protocol::util::internal_error)?;
+                        }
+                    }
+                }
                 if let Dispatch::Request(request, responder) = dispatch {
                     if request.method == "session/prompt" {
                         if let Ok(path) = std::env::var("FAKE_ACP_PROMPT_JOURNAL") {
@@ -379,6 +390,18 @@ async fn main() -> Result<()> {
                     {
                         // A provider permitting concurrent configuration/steering must keep reading its
                         // input while the prompt is unresolved, unlike the serial legacy fixture.
+                        let prompt_seq =
+                            busy_prompt_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        let hang_nth: Option<usize> = std::env::var("FAKE_ACP_BUSY_HANG_NTH_PROMPT")
+                            .ok()
+                            .and_then(|v| v.parse().ok());
+                        if hang_nth == Some(prompt_seq) {
+                            tokio::spawn(async move {
+                                let _keep = responder;
+                                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                            });
+                            return Ok(Handled::Yes);
+                        }
                         let active_flag = busy_turn_active.clone();
                         let cx_clone = cx.clone();
                         tokio::spawn(async move {
@@ -644,6 +667,7 @@ async fn main() -> Result<()> {
                     None
                 };
                 if let Some(error) = prompt_error {
+                    fixture_gate("FAKE_ACP_PROMPT_ERROR_GATE").await;
                     let result = responder.respond_with_error(error);
                     if let Some(delay_ms) = std::env::var("FAKE_ACP_PROMPT_ERROR_THEN_REPLY_MS")
                         .ok()
@@ -796,6 +820,28 @@ async fn main() -> Result<()> {
                         }
                     });
                 if std::env::var("FAKE_ACP_NO_TURN_END").is_ok() || omit_turn_end_once {
+                    if let Some(interval_ms) = std::env::var("FAKE_ACP_HANG_USAGE_INTERVAL_MS")
+                        .ok()
+                        .and_then(|raw| raw.parse::<u64>().ok())
+                        .filter(|&ms| ms > 0)
+                    {
+                        let usage_cx = cx.clone();
+                        let usage_session = session_id.clone();
+                        tokio::spawn(async move {
+                            for tick in 1_u64..=30 {
+                                tokio::time::sleep(std::time::Duration::from_millis(interval_ms))
+                                    .await;
+                                let _ = usage_cx.send_notification(SessionNotification::new(
+                                    usage_session.clone(),
+                                    SessionUpdate::UsageUpdate(
+                                        agent_client_protocol::schema::v1::UsageUpdate::new(
+                                            tick, 200_000,
+                                        ),
+                                    ),
+                                ));
+                            }
+                        });
+                    }
                     return Ok(());
                 }
 

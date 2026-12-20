@@ -48,7 +48,8 @@ use super::protocol::{thread_launch_config_digest, ThreadLaunchConfig};
 use super::questions::QuestionPort;
 use super::supervisor::{
     canonicalize_codex_home_path, codex_homes_match, is_shared_app_server_dir,
-    resolve_machine_codex_home_from_env, thread_launch_config_from_opts, CodexAppServer,
+    resolve_machine_codex_home_from_env, thread_launch_config_from_opts_with_launch_config,
+    CodexAppServer,
     SupervisorOpts,
 };
 use super::transport::{CodexAppServerTransport, ConfigReconcileGate, PreStartError};
@@ -1324,9 +1325,36 @@ impl CodexBridge {
         options: BridgeLaunchOptions,
         base_timeout: Duration,
     ) -> Result<UnpublishedCodexBridge, CodexRpcError> {
-        self.unpublished_revive_with_timeout_base_inner(opts, events, options, base_timeout, false)
-            .await?
-            .ok_or_else(|| CodexRpcError::Connect("codex app-server failed to start".into()))
+        self.spawn_unpublished_revive_with_timeout_base_and_proxy(
+            opts,
+            events,
+            options,
+            base_timeout,
+            None,
+        )
+        .await
+    }
+
+    /// Phase 2 (outside `LifecycleGate`) with an explicit base timeout floor and optional
+    /// per-session Nexus Proxy base URL (`T-1660`).
+    pub async fn spawn_unpublished_revive_with_timeout_base_and_proxy(
+        &self,
+        opts: SupervisorOpts,
+        events: Arc<dyn EventSink>,
+        options: BridgeLaunchOptions,
+        base_timeout: Duration,
+        proxy_base_url: Option<String>,
+    ) -> Result<UnpublishedCodexBridge, CodexRpcError> {
+        self.unpublished_revive_with_timeout_base_inner(
+            opts,
+            events,
+            options,
+            base_timeout,
+            false,
+            proxy_base_url.as_deref(),
+        )
+        .await?
+        .ok_or_else(|| CodexRpcError::Connect("codex app-server failed to start".into()))
     }
 
     /// Phase 2 (outside `LifecycleGate`) in adopt-only mode: adopts an already-running
@@ -1342,8 +1370,15 @@ impl CodexBridge {
         options: BridgeLaunchOptions,
         base_timeout: Duration,
     ) -> Result<Option<UnpublishedCodexBridge>, CodexRpcError> {
-        self.unpublished_revive_with_timeout_base_inner(opts, events, options, base_timeout, true)
-            .await
+        self.unpublished_revive_with_timeout_base_inner(
+            opts,
+            events,
+            options,
+            base_timeout,
+            true,
+            None,
+        )
+        .await
     }
 
     async fn unpublished_revive_with_timeout_base_inner(
@@ -1353,6 +1388,7 @@ impl CodexBridge {
         options: BridgeLaunchOptions,
         base_timeout: Duration,
         adopt_only: bool,
+        proxy_base_url: Option<&str>,
     ) -> Result<Option<UnpublishedCodexBridge>, CodexRpcError> {
         let tid = options.known_thread_id.ok_or_else(|| {
             CodexRpcError::Connect("unpublished codex revive requires known_thread_id".into())
@@ -1369,7 +1405,10 @@ impl CodexBridge {
                 "refusing shared codex revive without explicit per-session cwd".into(),
             ));
         }
-        let thread_config = thread_launch_config_from_opts(&opts);
+        let thread_config = thread_launch_config_from_opts_with_launch_config(
+            &opts,
+            options.launch_config.as_ref(),
+        );
         let (home, policy, mut server) = if shared_mode {
             let home = resolve_opts_codex_home(&opts, Some(&tid), &options.resume_codex_homes)?;
             let policy = refuse_unsupported(resolve_home_policy(&home, &options.launch_args))?;
@@ -1402,10 +1441,11 @@ impl CodexBridge {
                 })
                 .await;
             }
-            let server = CodexAppServer::start_with_memory_limits_and_launch_config(
+            let server = CodexAppServer::start_with_memory_limits_launch_config_and_proxy(
                 opts,
                 &options.memory_limits,
                 options.launch_config.as_ref(),
+                proxy_base_url,
             )
             .await?;
             (home, policy, ServerRef::Exclusive(server))
@@ -1709,7 +1749,8 @@ impl CodexBridge {
         let policy = refuse_unsupported(self.record_policy(&session, &home, &launch_args))?;
         let rollout_root = home.join("sessions");
         let resume_cwd = opts.cwd.clone();
-        let thread_config = thread_launch_config_from_opts(&opts);
+        let thread_config =
+            thread_launch_config_from_opts_with_launch_config(&opts, launch_config.as_ref());
 
         let existing_handle = {
             let mut handles = self.handles.lock().unwrap();

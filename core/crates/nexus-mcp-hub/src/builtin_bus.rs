@@ -269,6 +269,10 @@ impl McpProvider for NexusBusProvider {
         ProviderKind::Builtin
     }
 
+    fn cached_tools(&self) -> Option<Vec<ToolSpec>> {
+        Some(Self::tool_specs())
+    }
+
     async fn list_tools(&self) -> Result<Vec<ToolSpec>, HubError> {
         Ok(Self::tool_specs())
     }

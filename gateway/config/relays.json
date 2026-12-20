@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "relays": [
+    {
+      "id": "egregore-public",
+      "label": "Default public peer relay",
+      "url": "https://node.egregorelabs.io",
+      "default": true
+    }
+  ]
+}

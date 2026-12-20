@@ -10,7 +10,10 @@ use nexus_contracts::message::{Message, Provenance};
 use nexus_contracts::{GatewayProjectionEffect, GatewayProjectionKind, Kind};
 
 use crate::error::{store_err, store_msg};
-use crate::repos::metadata::{message_metadata_is_auto_reply, MESSAGE_AUTO_REPLY_METADATA_KEY};
+use crate::repos::metadata::{
+    message_metadata_is_auto_reply, message_metadata_relay, MESSAGE_AUTO_REPLY_METADATA_KEY,
+    MESSAGE_RELAY_METADATA_KEY,
+};
 use crate::repos::sessions::{get_opt_int, get_opt_text, get_text};
 use crate::repos::Agents;
 use crate::state::Store;
@@ -72,9 +75,21 @@ impl<'a> Messages<'a> {
             Scope::Dm => None,
         }
         .unwrap_or_else(|| msg.provenance.from.clone());
-        let metadata_json = msg
-            .auto_reply
-            .then(|| serde_json::json!({ MESSAGE_AUTO_REPLY_METADATA_KEY: true }).to_string());
+        let metadata_json = {
+            let mut map = serde_json::Map::new();
+            if msg.auto_reply {
+                map.insert(
+                    MESSAGE_AUTO_REPLY_METADATA_KEY.to_string(),
+                    serde_json::Value::Bool(true),
+                );
+            }
+            if let Some(relay) = &msg.relay {
+                if let Ok(value) = serde_json::to_value(relay) {
+                    map.insert(MESSAGE_RELAY_METADATA_KEY.to_string(), value);
+                }
+            }
+            (!map.is_empty()).then(|| serde_json::Value::Object(map).to_string())
+        };
         let txn = self.store.begin_write_txn("messages.insert").await?;
         let result = async {
             txn.execute(
@@ -120,6 +135,9 @@ impl<'a> Messages<'a> {
                 txn.rollback(&error).await?;
                 return Err(error);
             }
+        }
+        if msg.scope == Scope::Thread {
+            super::thread_history::flush(self.store).await;
         }
         Ok(msg.id.clone())
     }
@@ -228,10 +246,12 @@ impl<'a> Messages<'a> {
         metadata_col: Option<i32>,
     ) -> Result<Message, NexusError> {
         let provenance: Provenance = serde_json::from_str(&get_text(row, 8)?).map_err(store_msg)?;
-        let auto_reply = match metadata_col {
-            Some(col) => message_metadata_is_auto_reply(get_opt_text(row, col)?.as_deref()),
-            None => false,
+        let metadata_raw = match metadata_col {
+            Some(col) => get_opt_text(row, col)?,
+            None => None,
         };
+        let auto_reply = message_metadata_is_auto_reply(metadata_raw.as_deref());
+        let relay = message_metadata_relay(metadata_raw.as_deref());
         Ok(Message {
             id: MessageId(get_text(row, 1)?),
             from: get_text(row, 2)?,
@@ -244,6 +264,7 @@ impl<'a> Messages<'a> {
             project: ProjectId(get_text(row, 9)?),
             created_at: get_opt_int(row, 10)?.unwrap_or(0),
             auto_reply,
+            relay,
         })
     }
 
@@ -302,11 +323,168 @@ impl<'a> Messages<'a> {
         }
         Ok(results)
     }
+
+    /// Keyset-paginated read of canonical `messages` rows (primarily for Gateway DM/topic reads
+    /// via `local.messages.page` where `core_shared_thread_messages_v1` only stores threads).
+    pub async fn page_local_messages(
+        &self,
+        query: &LocalMessagePageQuery,
+    ) -> Result<Vec<LocalMessageRow>, NexusError> {
+        let mut clauses: Vec<String> = Vec::new();
+        let mut args: Vec<libsql::Value> = Vec::new();
+
+        if let Some(ref mid) = query.message_id {
+            args.push(libsql::Value::Text(mid.clone()));
+            clauses.push(format!("message_id = ?{}", args.len()));
+        }
+        if let Some(ref kind) = query.kind {
+            args.push(libsql::Value::Text(kind.clone()));
+            clauses.push(format!("kind = ?{}", args.len()));
+        }
+        if let Some(ref topic) = query.topic {
+            args.push(libsql::Value::Text(topic.clone()));
+            clauses.push(format!("topic = ?{}", args.len()));
+        }
+        if let Some(ref thread_id) = query.thread_id {
+            args.push(libsql::Value::Text(thread_id.clone()));
+            clauses.push(format!("thread_id = ?{}", args.len()));
+        }
+        if let Some(ref project) = query.project {
+            args.push(libsql::Value::Text(project.clone()));
+            clauses.push(format!("project = ?{}", args.len()));
+        }
+        if let Some(ref participant) = query.participant {
+            args.push(libsql::Value::Text(participant.clone()));
+            let idx = args.len();
+            clauses.push(format!(
+                "(from_name = ?{idx} OR from_agent_id = ?{idx} OR to_name = ?{idx} OR to_agent_id = ?{idx})"
+            ));
+        }
+        if let Some(ref peer) = query.peer {
+            args.push(libsql::Value::Text(peer.clone()));
+            let idx = args.len();
+            clauses.push(format!(
+                "(from_name = ?{idx} OR from_agent_id = ?{idx} OR to_name = ?{idx} OR to_agent_id = ?{idx})"
+            ));
+        }
+        if let Some((ts, ref mid)) = query.before {
+            args.push(libsql::Value::Integer(ts));
+            let ts_idx = args.len();
+            if let Some(m) = mid {
+                args.push(libsql::Value::Text(m.clone()));
+                let mid_idx = args.len();
+                clauses.push(format!(
+                    "(created_at < ?{ts_idx} OR (created_at = ?{ts_idx} AND message_id < ?{mid_idx}))"
+                ));
+            } else {
+                clauses.push(format!("created_at < ?{ts_idx}"));
+            }
+        }
+        if let Some((ts, ref mid)) = query.after {
+            args.push(libsql::Value::Integer(ts));
+            let ts_idx = args.len();
+            if let Some(m) = mid {
+                args.push(libsql::Value::Text(m.clone()));
+                let mid_idx = args.len();
+                clauses.push(format!(
+                    "(created_at > ?{ts_idx} OR (created_at = ?{ts_idx} AND message_id > ?{mid_idx}))"
+                ));
+            } else {
+                clauses.push(format!("created_at > ?{ts_idx}"));
+            }
+        }
+
+        let limit = query.limit.clamp(1, 500);
+        let order = if query.ascending {
+            "ORDER BY created_at ASC, message_id ASC"
+        } else {
+            "ORDER BY created_at DESC, message_id DESC"
+        };
+        let where_sql = if clauses.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", clauses.join(" AND "))
+        };
+        let sql = format!(
+            "SELECT message_id, kind, from_name, from_agent_id, to_name, to_agent_id, \
+                    thread_id, topic, summary, body, provenance, created_at, \
+                    metadata_json, mention_json, project \
+             FROM messages {where_sql} {order} LIMIT {limit}"
+        );
+
+        let mut rows = self
+            .store
+            .conn
+            .query(&sql, libsql::params_from_iter(args))
+            .await
+            .map_err(store_err)?;
+
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            out.push(LocalMessageRow {
+                message_id: get_text(&row, 0)?,
+                kind: get_text(&row, 1)?,
+                from_name: get_opt_text(&row, 2)?,
+                from_agent_id: get_opt_text(&row, 3)?,
+                to_name: get_opt_text(&row, 4)?,
+                to_agent_id: get_opt_text(&row, 5)?,
+                thread_id: get_opt_text(&row, 6)?,
+                topic: get_opt_text(&row, 7)?,
+                summary: get_opt_text(&row, 8)?,
+                body: get_text(&row, 9)?,
+                provenance_json: get_text(&row, 10)?,
+                created_at: get_opt_int(&row, 11)?.unwrap_or(0),
+                metadata_json: get_opt_text(&row, 12)?.unwrap_or_else(|| "{}".to_string()),
+                mention_json: get_opt_text(&row, 13)?.unwrap_or_else(|| "[]".to_string()),
+                project: get_opt_text(&row, 14)?,
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// Filter & stable `(created_at, message_id)` keyset cursor for [`Messages::page_local_messages`].
+#[derive(Debug, Clone, Default)]
+pub struct LocalMessagePageQuery {
+    pub message_id: Option<String>,
+    pub kind: Option<String>,
+    pub topic: Option<String>,
+    pub thread_id: Option<String>,
+    pub project: Option<String>,
+    pub participant: Option<String>,
+    pub peer: Option<String>,
+    pub before: Option<(i64, Option<String>)>,
+    pub after: Option<(i64, Option<String>)>,
+    pub ascending: bool,
+    pub limit: usize,
+}
+
+/// Canonical message projection returned by [`Messages::page_local_messages`].
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalMessageRow {
+    pub message_id: String,
+    pub kind: String,
+    pub from_name: Option<String>,
+    pub from_agent_id: Option<String>,
+    pub to_name: Option<String>,
+    pub to_agent_id: Option<String>,
+    pub thread_id: Option<String>,
+    pub topic: Option<String>,
+    pub summary: Option<String>,
+    pub body: String,
+    pub provenance_json: String,
+    pub created_at: i64,
+    pub metadata_json: String,
+    pub mention_json: String,
+    pub project: Option<String>,
 }
 
 fn row_to_message(row: &libsql::Row) -> Result<Message, NexusError> {
     let provenance: Provenance = serde_json::from_str(&get_text(row, 7)?).map_err(store_msg)?;
-    let auto_reply = message_metadata_is_auto_reply(get_opt_text(row, 10)?.as_deref());
+    let metadata_raw = get_opt_text(row, 10)?;
+    let auto_reply = message_metadata_is_auto_reply(metadata_raw.as_deref());
+    let relay = message_metadata_relay(metadata_raw.as_deref());
     Ok(Message {
         id: MessageId(get_text(row, 0)?),
         from: get_text(row, 1)?,
@@ -319,5 +497,6 @@ fn row_to_message(row: &libsql::Row) -> Result<Message, NexusError> {
         project: ProjectId(get_text(row, 8)?),
         created_at: get_opt_int(row, 9)?.unwrap_or(0),
         auto_reply,
+        relay,
     })
 }

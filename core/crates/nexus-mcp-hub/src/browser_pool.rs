@@ -796,6 +796,10 @@ impl McpProvider for SharedPlaywrightProvider {
         !self.tools_cached.load(Ordering::Acquire) && self.spawn_count.load(Ordering::Acquire) == 0
     }
 
+    fn cached_tools(&self) -> Option<Vec<ToolSpec>> {
+        self.cached_tools.try_lock().ok().and_then(|g| g.clone())
+    }
+
     async fn list_tools(&self) -> Result<Vec<ToolSpec>, HubError> {
         if let Some(cached) = self.cached_tools.lock().await.clone() {
             return Ok(cached);

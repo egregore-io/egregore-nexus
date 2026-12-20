@@ -71,6 +71,7 @@ fn sample_hub() -> nexus_common::McpHubLaunchConfig {
             "playwright".to_string(),
             "custom.dotted-server".to_string(),
         ],
+        auto_approve_tools: Vec::new(),
     }
 }
 

@@ -1253,6 +1253,67 @@ async fn explicit_stop_holds_queued_prompt_until_matching_native_cancelled_termi
 }
 
 #[tokio::test]
+async fn explicit_stop_jsonrpc_cancel_error_proves_verified_idle_and_releases_successor() {
+    let dir = std::env::temp_dir().join(nexus_common::new_binding_id());
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut command = fake_command();
+    command.env.extend([
+        (
+            "FAKE_ACP_PROMPT_JOURNAL".into(),
+            dir.join("prompts").display().to_string(),
+        ),
+        (
+            "FAKE_ACP_PROMPT_ERROR_ONCE".into(),
+            dir.join("err_once").display().to_string(),
+        ),
+        (
+            "FAKE_ACP_PROMPT_ERROR_MESSAGE".into(),
+            "Request cancelled".into(),
+        ),
+        (
+            "FAKE_ACP_PROMPT_ERROR_GATE".into(),
+            dir.join("response").display().to_string(),
+        ),
+    ]);
+    let engine = Arc::new(AcpEngine::new());
+    engine.spawn_and_initialize(&command).await.unwrap();
+    engine
+        .new_session(None, &LaunchCtx::default())
+        .await
+        .unwrap();
+    let first = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.inject_completion_observed("A".into()).await }
+    });
+    wait_fixture_marker(&dir.join("response.entered")).await;
+    let second = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.inject_completion_observed("B".into()).await }
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        engine.stop_active_turn_native(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    first.abort();
+    let _ = first.await;
+    std::fs::write(dir.join("response.release"), b"release").unwrap();
+    let completed = tokio::time::timeout(std::time::Duration::from_secs(3), second).await;
+    let final_count = native_prompt_count(&dir);
+    let final_state = engine.observe_turn().state;
+    engine.kill().await;
+    std::fs::remove_dir_all(dir).unwrap();
+    completed.unwrap().unwrap().unwrap();
+    assert_eq!(
+        final_count, 2,
+        "matching JSON-RPC cancellation error must release successor B"
+    );
+    assert_eq!(final_state, nexus_contracts::TurnState::VerifiedIdle);
+}
+
+#[tokio::test]
 async fn explicit_stop_disconnect_and_unknown_response_never_release_successor() {
     // A malformed native response is not a terminal. Disconnection is not a terminal either.
     for raw in [None, Some("{}")] {
@@ -3704,4 +3765,58 @@ async fn acp_disconnected_prompt_admission_stays_terminal_contract_error() {
         matches!(inject_err, nexus_contracts::InjectError::Contract(_)),
         "disconnected ACP engine must remain InjectError::Contract, got {inject_err:?}"
     );
+}
+
+/// T-1789: After a daemon restart / fresh session open or resume on headless Codex, Claude, or
+/// agy, `PromptEvidence` starts in `TurnState::Unknown` with no active `current_request`, no
+/// `older_unresolved`, and no pending tool calls. Explicit Stop (`stop_active_turn_native`) must
+/// treat that binding as already idle, promote `observe_turn()` to `VerifiedIdle` (advancing
+/// revision), and return `Ok(())` rather than throwing an adapter error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stop_active_turn_native_promotes_resumed_idle_unknown_to_verified_idle() {
+    use nexus_contracts::TurnState;
+
+    for harness in ["codex", "claude", "antigravity"] {
+        let engine = AcpEngine::for_harness(HarnessId::new(harness).unwrap());
+        engine
+            .spawn_and_initialize(&fake_command())
+            .await
+            .expect("spawn + initialize");
+        engine
+            .new_session(None, &LaunchCtx::default())
+            .await
+            .expect("session/new");
+
+        let before = engine.observe_turn();
+        assert_eq!(
+            before.state,
+            TurnState::Unknown,
+            "{harness}: freshly opened/resumed ACP binding starts in TurnState::Unknown"
+        );
+        let before_rev = before.stamp.as_ref().expect("stamp").revision;
+
+        engine
+            .stop_active_turn_native()
+            .await
+            .expect("explicit Stop on idle Unknown binding must succeed without adapter error");
+
+        let after = engine.observe_turn();
+        assert_eq!(
+            after.state,
+            TurnState::VerifiedIdle,
+            "{harness}: Stop on idle Unknown binding must promote observation to VerifiedIdle"
+        );
+        assert!(
+            after.stamp.as_ref().expect("stamp").revision > before_rev,
+            "{harness}: promotion to VerifiedIdle must monotonically advance observation revision"
+        );
+
+        // Calling Stop again once already VerifiedIdle remains cleanly idempotent.
+        engine
+            .stop_active_turn_native()
+            .await
+            .expect("repeat Stop on VerifiedIdle binding must remain idempotent");
+
+        engine.kill().await;
+    }
 }

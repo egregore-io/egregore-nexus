@@ -33,7 +33,7 @@ pub const SETTING: &str = "NEXUS_ACP_HEADED_TERMINAL";
 /// Push the harness's natively queued input into its context now.
 pub const SEND_QUEUED_NOW: &str = "_nexus/session/send_queued_now";
 /// Move an active foreground task into the background when supported by the headed binding.
-pub const BACKGROUND_TASK: &str = "_nexus/session/background_task";
+pub const BACKGROUND_TASK: &str = nexus_contracts::background_ops::NEXUS_SESSION_BACKGROUND_TASK;
 /// Reception facts for one pending prompt: `terminal_received`, then `api_accepted`.
 pub const RECEPTION: &str = "_nexus/session/reception";
 /// Authoritative settlement notification for a bridged permission or elicitation request.
@@ -62,6 +62,16 @@ impl HeadedAcpPolicy {
     }
 }
 
+/// Dispatch lane for a headed prompt. External ACP clients always use `Operator`;
+/// daemon-internal dispatch may specify `Bus`, `BusQueued`, or sequenced `Steer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeadedPromptKind {
+    Operator,
+    Bus,
+    BusQueued,
+    Steer,
+}
+
 /// The narrow operations this bridge drives on one captured headed binding.
 #[async_trait]
 pub trait HeadedTurnPort: Send + Sync {
@@ -74,6 +84,17 @@ pub trait HeadedTurnPort: Send + Sync {
         text: &str,
         observer: Arc<dyn TurnAcceptanceObserver>,
     ) -> Result<OperatorPromptAdmission, String>;
+    /// Submit with an explicit daemon-internal dispatch kind (bus priority, queued bus, or
+    /// sequenced interrupt-and-prompt steer). Defaults to [`Self::admit_prompt`].
+    async fn admit_prompt_with_kind(
+        &self,
+        text: &str,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+        kind: HeadedPromptKind,
+    ) -> Result<OperatorPromptAdmission, String> {
+        let _ = kind;
+        self.admit_prompt(text, observer).await
+    }
     async fn interrupt(&self) -> Result<(), String>;
     async fn send_queued_now(&self) -> Result<bool, String>;
     fn uses_native_result(&self) -> bool {
@@ -259,6 +280,27 @@ pub fn attach_with_requests(
     updates: HeadedUpdateSource,
     requests: Option<Arc<dyn HeadedRequestPort>>,
 ) -> AcpPortResult<AcpAttachment> {
+    attach_inner(port, target, updates, requests, false)
+}
+
+/// Daemon-internal headed attachment that additionally honors `_meta.nexus.dispatchKind`
+/// (`bus` / `bus_queued` / `steer`) on `session/prompt`. Never used for external clients.
+pub(crate) fn attach_internal_with_requests(
+    port: Arc<dyn HeadedTurnPort>,
+    target: &AcpSessionTarget,
+    updates: HeadedUpdateSource,
+    requests: Option<Arc<dyn HeadedRequestPort>>,
+) -> AcpPortResult<AcpAttachment> {
+    attach_inner(port, target, updates, requests, true)
+}
+
+fn attach_inner(
+    port: Arc<dyn HeadedTurnPort>,
+    target: &AcpSessionTarget,
+    updates: HeadedUpdateSource,
+    requests: Option<Arc<dyn HeadedRequestPort>>,
+    allow_internal_dispatch_kind: bool,
+) -> AcpPortResult<AcpAttachment> {
     if target.runtime_id != target.session_id
         || target
             .conversation_id
@@ -282,6 +324,7 @@ pub fn attach_with_requests(
         watermark,
         session_id: target.session_id.0.clone(),
         runtime_id: target.runtime_id.0.clone(),
+        allow_internal_dispatch_kind,
         state: Mutex::new(State {
             last_projected_event_id: initial_projection_watermark,
             ..State::default()
@@ -361,6 +404,7 @@ struct Scope {
     watermark: UpdateWatermark,
     session_id: String,
     runtime_id: String,
+    allow_internal_dispatch_kind: bool,
     state: Mutex<State>,
     changed: Notify,
     retired: CancellationToken,
@@ -1103,6 +1147,21 @@ impl Sender {
             cancel_requested: false,
         });
         drop(state);
+        let dispatch_kind = if scope.allow_internal_dispatch_kind {
+            match params
+                .get("_meta")
+                .and_then(|m| m.get("nexus"))
+                .and_then(|n| n.get("dispatchKind"))
+                .and_then(Value::as_str)
+            {
+                Some("bus") => HeadedPromptKind::Bus,
+                Some("bus_queued") => HeadedPromptKind::BusQueued,
+                Some("steer") => HeadedPromptKind::Steer,
+                _ => HeadedPromptKind::Operator,
+            }
+        } else {
+            HeadedPromptKind::Operator
+        };
         let weak = Arc::downgrade(scope);
         let port = scope.port.clone();
         tokio::spawn(async move {
@@ -1110,7 +1169,9 @@ impl Sender {
                 scope: weak.clone(),
                 serial,
             });
-            let admitted = port.admit_prompt(&text, observer.clone()).await;
+            let admitted = port
+                .admit_prompt_with_kind(&text, observer.clone(), dispatch_kind)
+                .await;
             observer.with_prompt(|scope, state, prompt| match admitted {
                 Ok(admission) => {
                     let admission = match admission {

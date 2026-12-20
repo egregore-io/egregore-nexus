@@ -9,7 +9,6 @@ import {
   GATEWAY_SERVICE_IPC_CALLER,
 } from "../daemon/ipc";
 import { formatErrorForLog } from "../store/storageErrors";
-import { purgeIdentityProjectionRows } from "./apply";
 
 const EXPORT_PAGE_LIMIT = 500;
 const MAX_EXPORT_PAGES = 1_000;
@@ -20,6 +19,8 @@ const LOCAL_OPERATOR_CALLER: DaemonIpcCaller = GATEWAY_SERVICE_IPC_CALLER;
 export interface ReconcileDurableAgentsOptions {
   now?: () => number;
   shouldAbort?: () => boolean;
+  /** Invoked for each stale agent ID identified during read-only view reconciliation (e.g. evicting RAM nowStore). */
+  onDropAgent?: (agentId: string) => void;
 }
 
 export interface ReconcileDurableAgentsResult {
@@ -96,52 +97,61 @@ export async function reconcileDurableAgents(
   }
 
   try {
-    const tx = await db.transaction("write");
-    try {
-      if (options.shouldAbort?.()) {
-        return { status: "aborted", droppedAgentIds: [] };
-      }
-      const result = await tx.execute(
-        "SELECT agent_id, role, metadata_json, updated_at FROM identities",
-      );
-      const droppedAgentIds: string[] = [];
-      for (const row of result.rows) {
-        const agentId = typeof row.agent_id === "string" ? row.agent_id : String(row.agent_id ?? "");
-        if (!agentId || liveAgentIds.has(agentId)) continue;
-        if (!isAgentIdentityRow(agentId, row.role, row.metadata_json)) continue;
-        const updatedAt = Number(row.updated_at);
-        if (!Number.isFinite(updatedAt) || updatedAt >= queryStartedAt) continue;
-        droppedAgentIds.push(agentId);
-      }
-      // An outage can leave metadata behind without an identity row. It cannot be found by
-      // the identity sweep above, but the same complete durable snapshot remains authoritative.
-      const orphanedMetadata = await tx.execute(
-        `SELECT m.agent_id, m.updated_at FROM agent_metadata m
-         LEFT JOIN identities i ON i.agent_id = m.agent_id
-         WHERE i.agent_id IS NULL`,
-      );
-      for (const row of orphanedMetadata.rows) {
-        const agentId = String(row.agent_id ?? "");
-        if (!agentId || agentId === "local-operator" || liveAgentIds.has(agentId)) continue;
-        const updatedAt = Number(row.updated_at);
-        if (!Number.isFinite(updatedAt) || updatedAt >= queryStartedAt) continue;
-        droppedAgentIds.push(agentId);
-      }
-      if (droppedAgentIds.length === 0) {
-        return { status: "ok", droppedAgentIds: [] };
-      }
-      for (const agentId of droppedAgentIds) {
-        await purgeIdentityProjectionRows(tx, agentId);
-      }
-      await tx.commit();
-      return { status: "ok", droppedAgentIds };
-    } finally {
-      if (!tx.closed) await tx.rollback();
+    if (options.shouldAbort?.()) {
+      return { status: "aborted", droppedAgentIds: [] };
     }
+    const result = await db.execute(
+      `SELECT d.agent_id, d.tier, m.metadata_json, d.updated_at
+       FROM identities_directory_v1 d
+       LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id`,
+    );
+    const droppedSet = new Set<string>();
+    for (const row of result.rows) {
+      const agentId = typeof row.agent_id === "string" ? row.agent_id : String(row.agent_id ?? "");
+      if (!agentId || liveAgentIds.has(agentId)) continue;
+      const meta = parseMetadataObject(row.metadata_json);
+      const role = typeof meta.role === "string" ? meta.role : row.tier;
+      if (!isAgentIdentityRow(agentId, role, row.metadata_json)) continue;
+      const updatedAt = parseTimestamp(row.updated_at);
+      if (updatedAt === null || updatedAt >= queryStartedAt) continue;
+      droppedSet.add(agentId);
+    }
+    const orphanedMetadata = await db.execute(
+      `SELECT m.agent_id, m.updated_at
+       FROM identities_metadata_v1 m
+       LEFT JOIN identities_directory_v1 d ON d.agent_id = m.agent_id
+       WHERE d.agent_id IS NULL`,
+    );
+    for (const row of orphanedMetadata.rows) {
+      const agentId = String(row.agent_id ?? "");
+      if (!agentId || agentId === "local-operator" || liveAgentIds.has(agentId)) continue;
+      const updatedAt = parseTimestamp(row.updated_at);
+      if (updatedAt === null || updatedAt >= queryStartedAt) continue;
+      droppedSet.add(agentId);
+    }
+    if (options.shouldAbort?.()) {
+      return { status: "aborted", droppedAgentIds: [] };
+    }
+    const droppedAgentIds = [...droppedSet];
+    for (const agentId of droppedAgentIds) {
+      options.onDropAgent?.(agentId);
+    }
+    return { status: "ok", droppedAgentIds };
   } catch (error) {
     logReconcileFailure("apply", error);
     return { status: "failed", droppedAgentIds: [] };
   }
+}
+
+function parseTimestamp(value: unknown): number | null {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string" && value.trim().length > 0) {
+    const num = Number(value);
+    if (Number.isFinite(num)) return num;
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
 }
 
 export function isAgentIdentityRow(

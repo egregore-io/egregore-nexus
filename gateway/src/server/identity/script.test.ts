@@ -12,6 +12,7 @@ import { Kind, Locality, Tier } from "@shared/types";
 import { SYSTEM_IDENTITY_SCOPES } from "../auth/principal";
 import { identityFromBearer } from "../auth/requestIdentity";
 import { initSchema } from "../conversation/store";
+import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
 import {
   currentScript,
   issueScriptCredential,
@@ -28,6 +29,7 @@ async function freshDb(): Promise<Client> {
   const db = createClient({ url: ":memory:" });
   dbs.push(db);
   await initSchema(db);
+  await applyDomain2DurableTestSchema(db);
   return db;
 }
 
@@ -45,14 +47,14 @@ describe("script credentials", () => {
     const db = await freshDb();
     const issued = await issueScriptCredential(db, SCRIPT, { now: NOW });
     expect(issued.token).toMatch(/^nx_script_[A-Za-z0-9_-]{43}$/);
-    const rows = await db.execute("SELECT kind, principal_id, secret_hash FROM credentials");
+    const rows = await db.execute("SELECT kind, principal_id, secret_hash FROM gateway_credentials");
     expect(rows.rows).toHaveLength(1);
     expect(rows.rows[0]).toMatchObject({
       kind: "script",
       principal_id: "a_backup",
       secret_hash: createHash("sha256").update(issued.token).digest("hex"),
     });
-    const dump = JSON.stringify((await db.execute("SELECT * FROM credentials")).rows);
+    const dump = JSON.stringify((await db.execute("SELECT * FROM gateway_credentials")).rows);
     expect(dump).not.toContain(issued.token);
   });
 
@@ -98,7 +100,7 @@ describe("script credentials", () => {
     const db = await freshDb();
     const { token } = await issueScriptCredential(db, SCRIPT, { now: NOW });
     await db.execute({
-      sql: "UPDATE credentials SET kind = 'bearer'",
+      sql: "UPDATE gateway_credentials SET kind = 'bearer'",
       args: [],
     });
     expect(await currentScript(token, { db, now: () => NOW + 1 })).toBeNull();

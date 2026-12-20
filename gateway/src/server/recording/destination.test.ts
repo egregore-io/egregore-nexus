@@ -127,7 +127,7 @@ describe("bounded direct PACT optional destination", () => {
     const f = await fixture("block", { worker: { requestMs: 60_000 } }); const payload = await handoff();
     const pending = execute(f.executor, payload).catch(error => error);
     await expect.poll(() => f.events().some(row => row.request?.op === "process")).toBe(true);
-    unlinkSync(join(f.config.root, ".gateway-owner.sqlite3"));
+    unlinkSync(join(f.config.root, ".gateway-owner.fence"));
     expect(await pending).toMatchObject({ code: "unavailable" }); expect(f.live()).toBe(0);
     await expect(execute(f.executor, payload)).rejects.toMatchObject({ code: "unavailable" });
   });

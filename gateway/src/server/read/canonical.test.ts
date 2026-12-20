@@ -1,10 +1,28 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { createClient } from "@libsql/client";
 import { describe, expect, it } from "vitest";
 
 import { RuntimeSubagentKind } from "@shared/types";
-import { migrateGatewayStore } from "../store/migrations";
+import { querySingleAgentActivityHistory } from "../api/agentActivityHistory";
 import {
+  bootstrapGatewayCutoverTestDb,
+  seedGatewayNotification,
+  seedSharedDelivery,
+  seedSharedIdentity,
+  seedSharedMessage,
+  seedSharedRuntime,
+  seedSharedThread,
+  seedSharedThreadMember,
+  seedSharedTopic,
+  seedSharedTopicSubscription,
+} from "./tests/sharedViewTestSchema";
+import {
+  bindLocalMessagesPageReader,
   canonicalDmHistory,
+  type LocalMessageIpcRow,
+  canonicalDmRecency,
+  canonicalExactSessionBinding,
   canonicalHistory,
   canonicalMessageById,
   canonicalAgentShow,
@@ -16,38 +34,47 @@ import {
   canonicalMetadata,
   canonicalNotifications,
   canonicalRuntimes,
+  canonicalSearch,
+  canonicalSessionModelReport,
+  canonicalSessionRuntimeId,
   canonicalThreadHistory,
   canonicalThreadMembers,
   canonicalThreads,
   canonicalTopics,
 } from "./canonical";
+import { markNotificationsRead, queryNotificationFeed } from "./notificationsFeed";
 
-describe("canonical Gateway REST reads", () => {
+describe("canonical Gateway REST reads (shared views + gateway_* cutover)", () => {
   it("preserves projected locality/access and refuses unknown entity kinds", async () => {
     const db = createClient({ url: ":memory:" });
-    await migrateGatewayStore(db);
-    await db.execute({
-      sql: `INSERT INTO bus_messages
-        (message_id, kind, from_name, to_name, body, provenance_json, created_at)
-        VALUES (?, 'dm', 'outside', 'operator', 'hello', ?, 1)`,
-      args: [
-        "m_external",
-        JSON.stringify({
-          from: "outside",
-          kind: "human",
-          locality: "external",
-          access: "guest",
-        }),
-      ],
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedMessage(db, {
+      messageId: "m_external",
+      kind: "dm",
+      fromName: "outside",
+      toName: "operator",
+      body: "hello",
+      provenanceJson: JSON.stringify({
+        from: "outside",
+        kind: "human",
+        locality: "external",
+        access: "guest",
+      }),
+      createdAt: 1,
     });
 
     await expect(canonicalMessageById(db, "m_external", "operator"))
       .resolves.toMatchObject({
         provenance: { kind: "human", locality: "external", access: "guest" },
       });
-    await db.execute({
-      sql: "UPDATE bus_messages SET provenance_json = ? WHERE message_id = ?",
-      args: [JSON.stringify({ kind: "remote.human" }), "m_external"],
+    await seedSharedMessage(db, {
+      messageId: "m_external",
+      kind: "dm",
+      fromName: "outside",
+      toName: "operator",
+      body: "hello",
+      provenanceJson: JSON.stringify({ kind: "remote.human" }),
+      createdAt: 1,
     });
     await expect(canonicalMessageById(db, "m_external", "operator"))
       .rejects.toThrow(/unknown entity kind/);
@@ -56,23 +83,52 @@ describe("canonical Gateway REST reads", () => {
 
   it("serves threads, DMs, topics, notifications and opaque cursor pages", async () => {
     const db = createClient({ url: ":memory:" });
-    await migrateGatewayStore(db);
-    await db.batch([
-      "INSERT INTO identities VALUES ('a_alpha','alpha',NULL,'agent','agent','{}',1)",
-      "INSERT INTO identities VALUES ('a_blake','blake',NULL,'agent','agent','{}',1)",
-      "INSERT INTO threads VALUES ('t_design','design',NULL,1,1)",
-      "INSERT INTO thread_members VALUES ('t_design','a_alpha',1,NULL)",
-      "INSERT INTO topics VALUES ('builds',1,1)",
-      "INSERT INTO topic_subscriptions VALUES ('builds','a_alpha',NULL,'0',1,1)",
-      `INSERT INTO bus_messages
-        (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
-         thread_id, topic, summary, body, provenance_json, created_at) VALUES
-        ('m_t1','thread','alpha','a_alpha','design',NULL,'t_design',NULL,NULL,'first','{}',10),
-        ('m_t2','thread','browser-user','a_browser','design',NULL,'t_design',NULL,NULL,'second',
-         '{"from":"browser-user","kind":"human","project":"default","thread":"design"}',11),
-        ('m_d1','dm','alpha','a_alpha','blake','a_blake',NULL,NULL,NULL,'dm','{}',12)`,
-      "INSERT INTO notifications VALUES ('n_1','m_d1','build','{\"agentId\":\"a_blake\"}',NULL,'done',13)",
-    ], "write");
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, { agentId: "a_alpha", name: "alpha" });
+    await seedSharedIdentity(db, { agentId: "a_blake", name: "blake" });
+    await seedSharedThread(db, { threadId: "t_design", name: "design", createdAt: 1, updatedAt: 1 });
+    await seedSharedThreadMember(db, { threadId: "t_design", agentId: "a_alpha", joinedAt: 1 });
+    await seedSharedTopic(db, { topic: "builds", createdAt: 1, updatedAt: 1 });
+    await seedSharedTopicSubscription(db, { topic: "builds", agentId: "a_alpha", cursor: "0" });
+    await seedSharedMessage(db, {
+      messageId: "m_t1",
+      kind: "thread",
+      fromName: "alpha",
+      fromAgentId: "a_alpha",
+      toName: "design",
+      threadId: "t_design",
+      body: "first",
+      createdAt: 10,
+    });
+    await seedSharedMessage(db, {
+      messageId: "m_t2",
+      kind: "thread",
+      fromName: "browser-user",
+      fromAgentId: "a_browser",
+      toName: "design",
+      threadId: "t_design",
+      body: "second",
+      provenanceJson: '{"from":"browser-user","kind":"human","project":"default","thread":"design"}',
+      createdAt: 11,
+    });
+    await seedSharedMessage(db, {
+      messageId: "m_d1",
+      kind: "dm",
+      fromName: "alpha",
+      fromAgentId: "a_alpha",
+      toName: "blake",
+      toAgentId: "a_blake",
+      body: "dm",
+      createdAt: 12,
+    });
+    await seedGatewayNotification(db, {
+      notificationId: "n_1",
+      messageId: "m_d1",
+      source: "build",
+      targetJson: '{"agentId":"a_blake"}',
+      body: "done",
+      createdAt: 13,
+    });
 
     expect(await canonicalThreads(db)).toMatchObject([
       { threadId: "t_design", name: "design", members: ["alpha"], lastAt: 11 },
@@ -100,14 +156,12 @@ describe("canonical Gateway REST reads", () => {
 
   it("projects legacy-name thread memberships when no stable identity row is joined", async () => {
     const db = createClient({ url: ":memory:" });
-    await migrateGatewayStore(db);
-    await db.batch([
-      "INSERT INTO threads VALUES ('t_lens','lens-check',NULL,1,1)",
-      "INSERT INTO thread_members VALUES ('t_lens','legacy-name:Human Example',1,NULL)",
-      "INSERT INTO thread_members VALUES ('t_lens','legacy-name:lens-codex',2,NULL)",
-      "INSERT INTO identities VALUES ('a_claude','lens-claude',NULL,'agent','agent','{}',1)",
-      "INSERT INTO thread_members VALUES ('t_lens','a_claude',3,NULL)",
-    ], "write");
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedThread(db, { threadId: "t_lens", name: "lens-check", createdAt: 1, updatedAt: 1 });
+    await seedSharedThreadMember(db, { threadId: "t_lens", agentId: "legacy-name:Human Example", joinedAt: 1 });
+    await seedSharedThreadMember(db, { threadId: "t_lens", agentId: "legacy-name:lens-codex", joinedAt: 2 });
+    await seedSharedIdentity(db, { agentId: "a_claude", name: "lens-claude" });
+    await seedSharedThreadMember(db, { threadId: "t_lens", agentId: "a_claude", joinedAt: 3 });
 
     const listed = await canonicalThreads(db);
     expect(listed).toHaveLength(1);
@@ -124,17 +178,33 @@ describe("canonical Gateway REST reads", () => {
     db.close();
   });
 
-  it("resolves an agent-session name from Gateway-owned identity/runtime state", async () => {
+  it("resolves an agent-session name from authoritative identity/runtime views", async () => {
     const db = createClient({ url: ":memory:" });
-    await migrateGatewayStore(db);
-    await db.batch([
-      `INSERT INTO identities VALUES
-        ('a_codex','codex','alex','lead','admin',
-         '{"project":"default","ownerProject":"default"}',1)`,
-      `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES
-        ('r_old','a_codex','s_old','codex','headless',NULL,NULL,NULL,'stopped',2),
-        ('r_live','a_codex','s_live','codex','headless',NULL,NULL,NULL,'busy',3)`,
-    ], "write");
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, {
+      agentId: "a_codex",
+      name: "codex",
+      tier: "admin",
+      metadata: { owner: "alex", project: "default", ownerProject: "default" },
+    });
+    await seedSharedRuntime(db, {
+      runtimeId: "r_old",
+      agentId: "a_codex",
+      sessionId: "s_old",
+      harness: "codex",
+      mode: "headless",
+      status: "stopped",
+      updatedAt: 2,
+    });
+    await seedSharedRuntime(db, {
+      runtimeId: "r_live",
+      agentId: "a_codex",
+      sessionId: "s_live",
+      harness: "codex",
+      mode: "headless",
+      status: "busy",
+      updatedAt: 3,
+    });
 
     await expect(canonicalAgentSessionTarget(db, "codex")).resolves.toEqual({
       sessionId: "s_live",
@@ -149,17 +219,82 @@ describe("canonical Gateway REST reads", () => {
     db.close();
   });
 
+  it("preserves distinct runtime_id != session_id via identities_directory_v1 when core view session_id is NULL", async () => {
+    const db = createClient({ url: ":memory:" });
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, {
+      agentId: "a_kernel",
+      name: "kernel",
+      activeSessionId: "s_authoritative_1",
+      updatedAt: 10,
+    });
+    await seedSharedRuntime(db, {
+      runtimeId: "r_live_99",
+      agentId: "a_kernel",
+      sessionId: null, // Matches real core_shared_runtime_status_v1 where session_id is NULL
+      harness: "claude",
+      mode: "headed",
+      backend: "mux",
+      cwd: "/workspace/project",
+      status: "online",
+      startedAt: 5,
+      updatedAt: 10,
+    });
+    await seedSharedRuntime(db, {
+      runtimeId: "r_stopped_88",
+      agentId: "a_kernel",
+      sessionId: null,
+      harness: "claude",
+      mode: "headed",
+      backend: "mux",
+      status: "stopped",
+      startedAt: 1,
+      updatedAt: 4,
+    });
+
+    const members = await canonicalMembers(db);
+    expect(members).toHaveLength(1);
+    expect(members[0]).toMatchObject({
+      agentId: "a_kernel",
+      name: "kernel",
+      sessionId: "s_authoritative_1",
+      presence: "online",
+    });
+
+    await expect(canonicalSessionRuntimeId(db, "a_kernel", "s_authoritative_1"))
+      .resolves.toBe("r_live_99");
+    await expect(canonicalExactSessionBinding(db, "s_authoritative_1"))
+      .resolves.toEqual({ agentId: "a_kernel", sessionId: "s_authoritative_1" });
+    // Runtime ID must NEVER masquerade as an exact session binding
+    await expect(canonicalExactSessionBinding(db, "r_live_99"))
+      .rejects.toThrow("outbound_gate_binding_unavailable");
+
+    await expect(canonicalAgentSessionTarget(db, {
+      agentId: "a_kernel",
+      sessionId: "s_authoritative_1",
+      exact: true,
+    })).resolves.toMatchObject({
+      sessionId: "s_authoritative_1",
+      runtimeId: "r_live_99",
+    });
+
+    const runtimes = await canonicalRuntimes(db, { includeStopped: true });
+    expect(runtimes.find((r) => r.runtimeId === "r_live_99")).toMatchObject({
+      runtimeId: "r_live_99",
+      cwd: "/workspace/project",
+      transport: "pty",
+      active: true,
+    });
+    db.close();
+  });
+
   it("uses a stable agent id exclusively when display metadata is stale", async () => {
     const db = createClient({ url: ":memory:" });
-    await migrateGatewayStore(db);
-    await db.batch([
-      `INSERT INTO identities VALUES
-        ('a_real','current-name',NULL,'agent','agent','{}',1),
-        ('a_other','stale-name',NULL,'agent','agent','{}',1)`,
-      `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES
-        ('r_real','a_real','s_real','codex','headless',NULL,NULL,NULL,'online',2),
-        ('r_other','a_other','s_other','claude','headless',NULL,NULL,NULL,'online',2)`,
-    ], "write");
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, { agentId: "a_real", name: "current-name" });
+    await seedSharedIdentity(db, { agentId: "a_other", name: "stale-name" });
+    await seedSharedRuntime(db, { runtimeId: "r_real", agentId: "a_real", sessionId: "s_real", harness: "codex", mode: "headless", status: "online", updatedAt: 2 });
+    await seedSharedRuntime(db, { runtimeId: "r_other", agentId: "a_other", sessionId: "s_other", harness: "claude", mode: "headless", status: "online", updatedAt: 2 });
 
     await expect(canonicalAgentSessionTarget(db, {
       agentId: "a_real",
@@ -174,15 +309,11 @@ describe("canonical Gateway REST reads", () => {
 
   it("uses a stable session id exclusively when display metadata is stale", async () => {
     const db = createClient({ url: ":memory:" });
-    await migrateGatewayStore(db);
-    await db.batch([
-      `INSERT INTO identities VALUES
-        ('a_real','current-name',NULL,'agent','agent','{}',1),
-        ('a_other','stale-name',NULL,'agent','agent','{}',1)`,
-      `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES
-        ('r_real','a_real','s_real','codex','headless',NULL,NULL,NULL,'online',2),
-        ('r_other','a_other','s_other','claude','headless',NULL,NULL,NULL,'online',2)`,
-    ], "write");
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, { agentId: "a_real", name: "current-name" });
+    await seedSharedIdentity(db, { agentId: "a_other", name: "stale-name" });
+    await seedSharedRuntime(db, { runtimeId: "r_real", agentId: "a_real", sessionId: "s_real", harness: "codex", mode: "headless", status: "online", updatedAt: 2 });
+    await seedSharedRuntime(db, { runtimeId: "r_other", agentId: "a_other", sessionId: "s_other", harness: "claude", mode: "headless", status: "online", updatedAt: 2 });
 
     await expect(canonicalAgentSessionTarget(db, {
       sessionId: "s_real",
@@ -197,15 +328,11 @@ describe("canonical Gateway REST reads", () => {
 
   it("prefers an exact session id over a newer colliding runtime id", async () => {
     const db = createClient({ url: ":memory:" });
-    await migrateGatewayStore(db);
-    await db.batch([
-      `INSERT INTO identities VALUES
-        ('a_session_owner','session-owner',NULL,'agent','agent','{}',1),
-        ('a_runtime_alias','runtime-alias',NULL,'agent','agent','{}',1)`,
-      `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES
-        ('r_session_owner','a_session_owner','s_collision','codex','headless',NULL,NULL,NULL,'online',2),
-        ('s_collision','a_runtime_alias','s_alias','claude','headless',NULL,NULL,NULL,'online',99)`,
-    ], "write");
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, { agentId: "a_session_owner", name: "session-owner" });
+    await seedSharedIdentity(db, { agentId: "a_runtime_alias", name: "runtime-alias" });
+    await seedSharedRuntime(db, { runtimeId: "r_session_owner", agentId: "a_session_owner", sessionId: "s_collision", harness: "codex", mode: "headless", status: "online", updatedAt: 2 });
+    await seedSharedRuntime(db, { runtimeId: "s_collision", agentId: "a_runtime_alias", sessionId: "s_alias", harness: "claude", mode: "headless", status: "online", updatedAt: 99 });
 
     await expect(canonicalAgentSessionTarget(db, { sessionId: "s_collision" }))
       .resolves.toEqual({
@@ -232,16 +359,18 @@ describe("canonical Gateway REST reads", () => {
 
   it("agent show reads auto_reply and default_mode from the live metadata bag", async () => {
     const db = createClient({ url: ":memory:" });
-    await migrateGatewayStore(db);
-    // identity.upserted stores its whole payload; the settings live under agentMetadata, and a
-    // later identity.metadata.updated only rewrites agent_metadata.
-    await db.batch([
-      `INSERT INTO identities VALUES
-        ('a_mode','moded',NULL,'agent','agent','{"agentId":"a_mode","agentMetadata":{"auto_reply":"all","default_mode":"ask"}}',1),
-        ('a_plain','plain',NULL,'agent','agent','{"agentId":"a_plain","agentMetadata":{}}',1)`,
-      `INSERT INTO agent_metadata (agent_id, metadata_json, revision, updated_at) VALUES
-        ('a_mode', '{"auto_reply":"off","default_mode":"skip-all"}', 2, 2)`,
-    ], "write");
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, {
+      agentId: "a_mode",
+      name: "moded",
+      metadata: { auto_reply: "off", default_mode: "skip-all" },
+      metadataRevision: 2,
+    });
+    await seedSharedIdentity(db, {
+      agentId: "a_plain",
+      name: "plain",
+      metadata: { agentId: "a_plain", agentMetadata: {} },
+    });
 
     await expect(canonicalAgentShow(db, "a_mode")).resolves.toMatchObject({
       agent: { agentId: "a_mode", autoReply: "off", defaultMode: "skip-all" },
@@ -254,11 +383,12 @@ describe("canonical Gateway REST reads", () => {
 
   it("agent show falls back to the identity payload's agentMetadata", async () => {
     const db = createClient({ url: ":memory:" });
-    await migrateGatewayStore(db);
-    await db.batch([
-      `INSERT INTO identities VALUES
-        ('a_payload','payload',NULL,'agent','agent','{"agentId":"a_payload","agentMetadata":{"auto_reply":"all","default_mode":"accept-edits"}}',1)`,
-    ], "write");
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, {
+      agentId: "a_payload",
+      name: "payload",
+      metadata: { agentId: "a_payload", agentMetadata: { auto_reply: "all", default_mode: "accept-edits" } },
+    });
     await expect(canonicalAgentShow(db, "a_payload")).resolves.toMatchObject({
       agent: { autoReply: "all", defaultMode: "accept-edits" },
     });
@@ -267,18 +397,11 @@ describe("canonical Gateway REST reads", () => {
 
   it("prefers an exact stable agent id over a colliding display alias on every agent read", async () => {
     const db = createClient({ url: ":memory:" });
-    await migrateGatewayStore(db);
-    await db.batch([
-      `INSERT INTO identities VALUES
-        ('a_collision','id-owner',NULL,'agent','agent','{"marker":"id"}',1),
-        ('a_alias_owner','a_collision',NULL,'agent','agent','{"marker":"alias"}',2)`,
-      `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES
-        ('r_id','a_collision','s_id','codex','headless',NULL,NULL,NULL,'online',2),
-        ('r_alias','a_alias_owner','s_alias','claude','headless',NULL,NULL,NULL,'online',2)`,
-      `INSERT INTO agent_metadata (agent_id, metadata_json, revision, updated_at) VALUES
-        ('a_collision', '{"marker":"id"}', 1, 1),
-        ('a_alias_owner', '{"marker":"alias"}', 1, 2)`,
-    ], "write");
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, { agentId: "a_collision", name: "id-owner", metadata: { marker: "id" }, metadataRevision: 1 });
+    await seedSharedIdentity(db, { agentId: "a_alias_owner", name: "a_collision", metadata: { marker: "alias" }, metadataRevision: 1 });
+    await seedSharedRuntime(db, { runtimeId: "r_id", agentId: "a_collision", sessionId: "s_id", harness: "codex", mode: "headless", status: "online", updatedAt: 2 });
+    await seedSharedRuntime(db, { runtimeId: "r_alias", agentId: "a_alias_owner", sessionId: "s_alias", harness: "claude", mode: "headless", status: "online", updatedAt: 2 });
 
     await expect(canonicalAgentSessionTarget(db, "a_collision")).resolves.toMatchObject({
       sessionId: "s_id",
@@ -303,19 +426,31 @@ describe("canonical Gateway REST reads", () => {
 
   it("uses exact-id-first globally unique identity resolution for DM history", async () => {
     const db = createClient({ url: ":memory:" });
-    await migrateGatewayStore(db);
-    await db.batch([
-      `INSERT INTO identities VALUES
-        ('a_alias_owner','a_collision',NULL,'agent','agent','{}',1),
-        ('a_collision','id-owner',NULL,'agent','agent','{}',2),
-        ('a_duplicate_one','duplicate',NULL,'agent','agent','{}',3),
-        ('a_duplicate_two','duplicate',NULL,'agent','agent','{}',4)`,
-      `INSERT INTO bus_messages
-        (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
-         body, provenance_json, created_at) VALUES
-        ('m_exact','dm','sender','a_sender','id-owner','a_collision','exact','{}',10),
-        ('m_alias','dm','sender','a_sender','a_collision','a_alias_owner','alias','{}',11)`,
-    ], "write");
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, { agentId: "a_alias_owner", name: "a_collision" });
+    await seedSharedIdentity(db, { agentId: "a_collision", name: "id-owner" });
+    await seedSharedIdentity(db, { agentId: "a_duplicate_one", name: "duplicate" });
+    await seedSharedIdentity(db, { agentId: "a_duplicate_two", name: "duplicate" });
+    await seedSharedMessage(db, {
+      messageId: "m_exact",
+      kind: "dm",
+      fromName: "sender",
+      fromAgentId: "a_sender",
+      toName: "id-owner",
+      toAgentId: "a_collision",
+      body: "exact",
+      createdAt: 10,
+    });
+    await seedSharedMessage(db, {
+      messageId: "m_alias",
+      kind: "dm",
+      fromName: "sender",
+      fromAgentId: "a_sender",
+      toName: "a_collision",
+      toAgentId: "a_alias_owner",
+      body: "alias",
+      createdAt: 11,
+    });
 
     await expect(canonicalDmHistory(db, "a_collision", "sender", { limit: 10 }))
       .resolves.toMatchObject({ rows: [{ messageId: "m_exact" }] });
@@ -324,27 +459,21 @@ describe("canonical Gateway REST reads", () => {
     db.close();
   });
 
-  it("loads delegated agent-session grants from canonical identity projection metadata", async () => {
+  it("loads delegated agent-session grants from canonical identity metadata view", async () => {
     const db = createClient({ url: ":memory:" });
-    await migrateGatewayStore(db);
-    await db.execute({
-      sql: `INSERT INTO identities VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      args: [
-        "a_managed",
-        "managed",
-        "owner",
-        "agent",
-        "agent",
-        JSON.stringify({
-          accessGrants: [{
-            principalProject: "stale-project",
-            principalName: "stale-delegate",
-            principalAgentId: "a_delegate",
-            role: "viewer",
-          }],
-        }),
-        1,
-      ],
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, {
+      agentId: "a_managed",
+      name: "managed",
+      metadata: {
+        owner: "owner",
+        accessGrants: [{
+          principalProject: "stale-project",
+          principalName: "stale-delegate",
+          principalAgentId: "a_delegate",
+          role: "viewer",
+        }],
+      },
     });
 
     await expect(canonicalAgentAccessGrantsByAgentId(db, "a_managed"))
@@ -360,12 +489,9 @@ describe("canonical Gateway REST reads", () => {
 
   it("rejects an ambiguous projected agent name instead of taking limit one", async () => {
     const db = createClient({ url: ":memory:" });
-    await migrateGatewayStore(db);
-    await db.batch([
-      `INSERT INTO identities VALUES
-        ('a_duplicate_one','duplicate',NULL,'agent','agent','{}',1),
-        ('a_duplicate_two','duplicate',NULL,'agent','agent','{}',2)`,
-    ], "write");
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, { agentId: "a_duplicate_one", name: "duplicate" });
+    await seedSharedIdentity(db, { agentId: "a_duplicate_two", name: "duplicate" });
 
     await expect(canonicalAgentSessionTarget(db, "duplicate"))
       .rejects.toThrow("ambiguous agent name");
@@ -382,18 +508,21 @@ describe("canonical Gateway REST reads", () => {
     "projects coherent fleet harnesses for %s members",
     async (kind) => {
       const db = createClient({ url: ":memory:" });
-      await migrateGatewayStore(db);
-      await db.batch([
-        `INSERT INTO identities VALUES
-          ('a_alpha','alpha','alex','lead','admin',
-           '{"project":"default","kind":"${kind}","currentWork":"shipping"}',1),
-          ('a_blake','blake',NULL,'agent','agent',
-           '{"project":"other","kind":"agent"}',1)`,
-        `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES
-          ('r_old','a_alpha','s_old','codex','headless','acp','/old',NULL,'stopped',2),
-          ('r_live','a_alpha','s_live','codex','headed','tmux','/work',NULL,'busy',3),
-          ('r_blake','a_blake','s_blake','claude','headless','acp','/work',NULL,'online',4)`,
-      ], "write");
+      await bootstrapGatewayCutoverTestDb(db);
+      await seedSharedIdentity(db, {
+        agentId: "a_alpha",
+        name: "alpha",
+        tier: "admin",
+        metadata: { owner: "alex", project: "default", kind, currentWork: "shipping" },
+      });
+      await seedSharedIdentity(db, {
+        agentId: "a_blake",
+        name: "blake",
+        metadata: { project: "other", kind: "agent" },
+      });
+      await seedSharedRuntime(db, { runtimeId: "r_old", agentId: "a_alpha", sessionId: "s_old", harness: "codex", mode: "headless", backend: "acp", cwd: "/old", status: "stopped", updatedAt: 2 });
+      await seedSharedRuntime(db, { runtimeId: "r_live", agentId: "a_alpha", sessionId: "s_live", harness: "codex", mode: "headed", backend: "tmux", cwd: "/work", status: "busy", updatedAt: 3 });
+      await seedSharedRuntime(db, { runtimeId: "r_blake", agentId: "a_blake", sessionId: "s_blake", harness: "claude", mode: "headless", backend: "acp", cwd: "/work", status: "online", updatedAt: 4 });
 
       await expect(canonicalMembers(db, {
         includeOffline: false,
@@ -423,7 +552,7 @@ describe("canonical Gateway REST reads", () => {
   it("does not invent roster harnesses for non-agents or missing evidence", async () => {
     const db = createClient({ url: ":memory:" });
     try {
-      await migrateGatewayStore(db);
+      await bootstrapGatewayCutoverTestDb(db);
       const cases = [
         ...["human", "local.human", "external.human", "trusted.human",
           "app", "local.app", "notification", "local.notification",
@@ -435,21 +564,24 @@ describe("canonical Gateway REST reads", () => {
       ];
       for (const [index, value] of cases.entries()) {
         const id = `a_${index}`;
-        await db.execute({
-          sql: "INSERT INTO identities VALUES (?, ?, NULL, 'agent', 'agent', ?, 1)",
-          args: [id, id, JSON.stringify({ kind: value.kind })],
-        });
-        await db.execute({
-          sql: `INSERT INTO runtime_descriptors
-            (runtime_id, agent_id, session_id, harness, mode, backend, status, updated_at)
-            VALUES (?, ?, ?, ?, 'headed', 'tmux', 'online', 1)`,
-          args: [`r_${index}`, id, `s_${index}`, value.harness],
+        await seedSharedIdentity(db, { agentId: id, name: id, metadata: { kind: value.kind } });
+        await seedSharedRuntime(db, {
+          runtimeId: `r_${index}`,
+          agentId: id,
+          sessionId: `s_${index}`,
+          harness: value.harness,
+          mode: "headed",
+          backend: "tmux",
+          status: "online",
+          updatedAt: 1,
         });
       }
-      await db.execute(`INSERT INTO identities VALUES
-        ('a_absent','absent',NULL,'agent','agent','{"kind":"local.agent"}',1),
-        ('a_default','default',NULL,'agent','agent',
-          '{"kind":"local.agent","defaultHarness":"claude"}',1)`);
+      await seedSharedIdentity(db, { agentId: "a_absent", name: "absent", metadata: { kind: "local.agent" } });
+      await seedSharedIdentity(db, {
+        agentId: "a_default",
+        name: "default",
+        metadata: { kind: "local.agent", defaultHarness: "claude" },
+      });
       const members = await canonicalMembers(db, { includeOffline: true });
       for (const [index, value] of cases.entries()) {
         const member = members.find((row) => row.agentId === `a_${index}`);
@@ -464,19 +596,20 @@ describe("canonical Gateway REST reads", () => {
     }
   });
 
-  it("keeps project and display role inside metadata instead of agent.show, reading agent_metadata not system envelope", async () => {
+  it("keeps project and display role inside metadata instead of agent.show, reading identities_metadata_v1", async () => {
     const db = createClient({ url: ":memory:" });
-    await migrateGatewayStore(db);
-    await db.batch([
-      `INSERT INTO identities VALUES
-        ('a_alpha','alpha','alex','reviewer','agent',
-         '{"project":"lens","kind":"local.agent","defaultHarness":"codex"}',1)`,
-      `INSERT INTO agent_metadata (agent_id, metadata_json, revision, updated_at) VALUES
-        ('a_alpha', '{"lens":{"project":"workbench","role":"reviewer"}}', 3, 2)`,
-      `INSERT INTO identities VALUES
-        ('a_unseeded','unseeded',NULL,'agent','agent',
-         '{"project":"lens","kind":"local.agent","accessGrants":[]}',1)`,
-    ], "write");
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, {
+      agentId: "a_alpha",
+      name: "alpha",
+      metadata: { lens: { project: "workbench", role: "reviewer" } },
+      metadataRevision: 3,
+    });
+    await seedSharedIdentity(db, {
+      agentId: "a_unseeded",
+      name: "unseeded",
+      seedMetadataRow: false,
+    });
 
     const shown = await canonicalAgentShow(db, "a_alpha");
     expect(shown?.agent).toMatchObject({
@@ -511,14 +644,12 @@ describe("canonical Gateway REST reads", () => {
 
   it("attaches live subagents only to active runtimes across canonical runtime, agent, and member reads", async () => {
     const db = createClient({ url: ":memory:" });
-    await migrateGatewayStore(db);
-    await db.batch([
-      "INSERT INTO identities VALUES ('a_alpha','alpha',NULL,'agent','agent','{}',1)",
-      "INSERT INTO identities VALUES ('a_grace','grace',NULL,'agent','agent','{}',1)",
-      "INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES ('r_alpha_live','a_alpha','s_alpha_live','codex','pty','native',NULL,NULL,'online',3)",
-      "INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES ('r_alpha_stopped','a_alpha','s_alpha_stopped','claude','pty','native',NULL,NULL,'stopped',2)",
-      "INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES ('r_grace_stopped','a_grace','s_grace_stopped','codex','pty','native',NULL,NULL,'stopped',1)",
-    ], "write");
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, { agentId: "a_alpha", name: "alpha" });
+    await seedSharedIdentity(db, { agentId: "a_grace", name: "grace" });
+    await seedSharedRuntime(db, { runtimeId: "r_alpha_live", agentId: "a_alpha", sessionId: "s_alpha_live", harness: "codex", mode: "pty", backend: "native", status: "online", updatedAt: 3 });
+    await seedSharedRuntime(db, { runtimeId: "r_alpha_stopped", agentId: "a_alpha", sessionId: "s_alpha_stopped", harness: "claude", mode: "pty", backend: "native", status: "stopped", updatedAt: 2 });
+    await seedSharedRuntime(db, { runtimeId: "r_grace_stopped", agentId: "a_grace", sessionId: "s_grace_stopped", harness: "codex", mode: "pty", backend: "native", status: "stopped", updatedAt: 1 });
 
     const subagent = {
       id: "agent-1",
@@ -551,25 +682,44 @@ describe("canonical Gateway REST reads", () => {
 
     const members = await canonicalMembers(db, { includeOffline: true, subagentsByRuntimeId });
     expect(members.find((m) => m.name === "alpha")?.subagents).toEqual([subagent]);
+    expect(members.find((m) => m.name === "alpha")?.presence).toBe("busy");
     expect(members.find((m) => m.name === "grace")?.subagents).toBeUndefined();
+
+    const bgProcess = {
+      id: "claude-bg-shell-1",
+      who: "shell",
+      kind: RuntimeSubagentKind.BackgroundProcess,
+      task: "cargo test",
+      startedAt: 1795947817000,
+      live: true,
+    };
+    const bgMembers = await canonicalMembers(db, {
+      includeOffline: true,
+      subagentsByRuntimeId: { r_ada_live: [bgProcess] },
+    });
+    expect(bgMembers.find((m) => m.name === "alpha")?.presence).toBe("busy");
+    expect(bgMembers.find((m) => m.name === "alpha")?.backgroundTasks).toBe(1);
+    const bgRuntimes = await canonicalRuntimes(db, {
+      includeStopped: true,
+      subagentsByRuntimeId: { r_ada_live: [bgProcess] },
+    });
+    expect(bgRuntimes.find((r) => r.runtimeId === "r_alpha_live")?.presence).toBe("busy");
+    expect(bgRuntimes.find((r) => r.runtimeId === "r_alpha_live")?.backgroundTasks).toBe(1);
 
     db.close();
   });
 
   it("normalizes stored headed mux/tmux viewer backends to pty transport for terminal attachment", async () => {
     const db = createClient({ url: ":memory:" });
-    await migrateGatewayStore(db);
-    await db.batch([
-      "INSERT INTO identities VALUES ('a_mux','nimbus',NULL,'agent','agent','{}',1)",
-      "INSERT INTO identities VALUES ('a_tmux','legacy',NULL,'agent','agent','{}',1)",
-      "INSERT INTO identities VALUES ('a_codex','timber',NULL,'agent','agent','{}',1)",
-      "INSERT INTO identities VALUES ('a_acp','headless',NULL,'agent','agent','{}',1)",
-      `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,backend,cwd,native_resume_key,status,updated_at) VALUES
-        ('r_mux','a_mux','r_mux','agy','headed','mux','/work',NULL,'online',4),
-        ('r_tmux','a_tmux','r_tmux','claude','headed','tmux','/work',NULL,'online',3),
-        ('r_codex','a_codex','r_codex','codex','headed','codex-appserver','/work',NULL,'online',2),
-        ('r_acp','a_acp','r_acp','claude','headless','acp','/work',NULL,'online',1)`,
-    ], "write");
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, { agentId: "a_mux", name: "nimbus" });
+    await seedSharedIdentity(db, { agentId: "a_tmux", name: "legacy" });
+    await seedSharedIdentity(db, { agentId: "a_codex", name: "timber" });
+    await seedSharedIdentity(db, { agentId: "a_acp", name: "headless" });
+    await seedSharedRuntime(db, { runtimeId: "r_mux", agentId: "a_mux", sessionId: "r_mux", harness: "agy", mode: "headed", backend: "mux", cwd: "/work", status: "online", updatedAt: 4 });
+    await seedSharedRuntime(db, { runtimeId: "r_tmux", agentId: "a_tmux", sessionId: "r_tmux", harness: "claude", mode: "headed", backend: "tmux", cwd: "/work", status: "online", updatedAt: 3 });
+    await seedSharedRuntime(db, { runtimeId: "r_codex", agentId: "a_codex", sessionId: "r_codex", harness: "codex", mode: "headed", backend: "codex-appserver", cwd: "/work", status: "online", updatedAt: 2 });
+    await seedSharedRuntime(db, { runtimeId: "r_acp", agentId: "a_acp", sessionId: "r_acp", harness: "claude", mode: "headless", backend: "acp", cwd: "/work", status: "online", updatedAt: 1 });
 
     const runtimes = await canonicalRuntimes(db);
     expect(runtimes.find((r) => r.runtimeId === "r_mux")?.transport).toBe("pty");
@@ -581,17 +731,13 @@ describe("canonical Gateway REST reads", () => {
 
   it("canonicalHistory bounds by since/until and paginates losslessly across same-ms ties with beforeId", async () => {
     const db = createClient({ url: ":memory:" });
-    await migrateGatewayStore(db);
-    await db.batch([
-      `INSERT INTO bus_messages
-        (message_id, kind, from_name, to_name, body, provenance_json, metadata_json, created_at) VALUES
-        ('m_1','dm','worker','Owner@desk','before turn','{}','{}',900),
-        ('m_2','dm','worker','Owner@desk','in turn first','{}','{}',1000),
-        ('m_3','dm','Owner@desk','worker','in turn tie a','{}','{}',1000),
-        ('m_4','dm','Owner@desk','worker','in turn tie b','{}','{}',1000),
-        ('m_5','dm','worker','Owner@desk','delayed auto reply','{}','{"auto_reply":true}',1050),
-        ('m_6','dm','worker','Owner@desk','after turn','{}','{}',1200)`,
-    ], "write");
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedMessage(db, { messageId: "m_1", kind: "dm", fromName: "worker", toName: "Owner@desk", body: "before turn", createdAt: 900 });
+    await seedSharedMessage(db, { messageId: "m_2", kind: "dm", fromName: "worker", toName: "Owner@desk", body: "in turn first", createdAt: 1000 });
+    await seedSharedMessage(db, { messageId: "m_3", kind: "dm", fromName: "Owner@desk", toName: "worker", body: "in turn tie a", createdAt: 1000 });
+    await seedSharedMessage(db, { messageId: "m_4", kind: "dm", fromName: "Owner@desk", toName: "worker", body: "in turn tie b", createdAt: 1000 });
+    await seedSharedMessage(db, { messageId: "m_5", kind: "dm", fromName: "worker", toName: "Owner@desk", body: "delayed auto reply", metadataJson: '{"auto_reply":true}', createdAt: 1050 });
+    await seedSharedMessage(db, { messageId: "m_6", kind: "dm", fromName: "worker", toName: "Owner@desk", body: "after turn", createdAt: 1200 });
 
     const page1 = await canonicalHistory(db, {
       caller: "worker",
@@ -618,16 +764,11 @@ describe("canonical Gateway REST reads", () => {
 
   it("canonicalMemberByTarget resolves sessionId-only targets across both session_id and runtime_id", async () => {
     const db = createClient({ url: ":memory:" });
-    await migrateGatewayStore(db);
-    await db.batch([
-      "INSERT INTO identities VALUES ('a_alpha','alpha',NULL,'agent','agent','{}',1)",
-      "INSERT INTO identities VALUES ('a_beta','beta',NULL,'agent','agent','{}',1)",
-      `INSERT INTO runtime_descriptors
-        (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, updated_at)
-        VALUES
-        ('r_alpha','a_alpha','s_alpha','claude','headed','pty',NULL,NULL,'online',10),
-        ('r_beta','a_beta','s_beta','codex','headless','acp',NULL,NULL,'busy',20)`,
-    ], "write");
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, { agentId: "a_alpha", name: "alpha" });
+    await seedSharedIdentity(db, { agentId: "a_beta", name: "beta" });
+    await seedSharedRuntime(db, { runtimeId: "r_alpha", agentId: "a_alpha", sessionId: "s_alpha", harness: "claude", mode: "headed", backend: "pty", status: "online", updatedAt: 10 });
+    await seedSharedRuntime(db, { runtimeId: "r_beta", agentId: "a_beta", sessionId: "s_beta", harness: "codex", mode: "headless", backend: "acp", status: "busy", updatedAt: 20 });
 
     await expect(canonicalMemberByTarget(db, { sessionId: "s_alpha" })).resolves.toMatchObject({
       agentId: "a_alpha",
@@ -641,6 +782,382 @@ describe("canonical Gateway REST reads", () => {
       sessionId: "s_beta",
       presence: "busy",
     });
+    db.close();
+  });
+
+  it("older session transitioning to offline with a newer updated_at never shadows a live session", async () => {
+    const db = createClient({ url: ":memory:" });
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, { agentId: "a_alpha", name: "alpha" });
+    await seedSharedIdentity(db, { agentId: "a_deg", name: "deg" });
+    await seedSharedRuntime(db, { runtimeId: "r_alpha_old", agentId: "a_alpha", sessionId: "s_alpha_old", harness: "claude", mode: "headed", backend: "pty", status: "offline", updatedAt: 500 });
+    await seedSharedRuntime(db, { runtimeId: "r_alpha_new", agentId: "a_alpha", sessionId: "s_alpha_new", harness: "claude", mode: "headed", backend: "pty", status: "online", updatedAt: 200 });
+    await seedSharedRuntime(db, { runtimeId: "r_deg_old", agentId: "a_deg", sessionId: "s_deg_old", harness: "codex", mode: "headed", backend: "codex-appserver", status: "offline", updatedAt: 600 });
+    await seedSharedRuntime(db, { runtimeId: "r_deg_mid", agentId: "a_deg", sessionId: "s_deg_mid", harness: "codex", mode: "headed", backend: "codex-appserver", status: "needs_setup", updatedAt: 300 });
+    await seedSharedRuntime(db, { runtimeId: "r_deg_new", agentId: "a_deg", sessionId: "s_deg_new", harness: "codex", mode: "headed", backend: "codex-appserver", status: "busy", updatedAt: 100 });
+
+    const members = await canonicalMembers(db, { includeOffline: false });
+    expect(members.find((m) => m.agentId === "a_alpha")).toMatchObject({
+      sessionId: "s_alpha_new",
+      presence: "online",
+    });
+    expect(members.find((m) => m.agentId === "a_deg")).toMatchObject({
+      sessionId: "s_deg_new",
+      presence: "busy",
+    });
+
+    await expect(canonicalMemberByTarget(db, { agentId: "a_alpha" })).resolves.toMatchObject({
+      sessionId: "s_alpha_new",
+      presence: "online",
+    });
+
+    const liveRuntimes = await canonicalRuntimes(db, { includeStopped: false });
+    expect(liveRuntimes.map((r) => r.runtimeId)).not.toContain("r_alpha_old");
+    expect(liveRuntimes.map((r) => r.runtimeId)).not.toContain("r_deg_old");
+    expect(liveRuntimes.map((r) => r.runtimeId)).toContain("r_alpha_new");
+    expect(liveRuntimes.map((r) => r.runtimeId)).toContain("r_deg_new");
+    db.close();
+  });
+
+  it("serves notification feed and read state from gateway_notifications + gateway_notification_reads + core_shared_delivery_v1", async () => {
+    const db = createClient({ url: ":memory:" });
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, { agentId: "a_rover", name: "rover", activeSessionId: "s_rover_1" });
+    await seedSharedRuntime(db, { runtimeId: "r_rover_1", agentId: "a_rover", sessionId: null, status: "online", updatedAt: 100 });
+    await seedSharedMessage(db, {
+      messageId: "m_ok",
+      kind: "dm",
+      fromName: "ci",
+      toName: "rover",
+      toAgentId: "a_rover",
+      body: "build green",
+      createdAt: 1000,
+    });
+    await seedSharedMessage(db, {
+      messageId: "m_fail",
+      kind: "dm",
+      fromName: "triage",
+      toName: "rover",
+      toAgentId: "a_rover",
+      body: "please check",
+      createdAt: 2000,
+    });
+    await seedGatewayNotification(db, {
+      notificationId: "n_ok",
+      messageId: "m_ok",
+      source: "ci",
+      targetJson: JSON.stringify({ agentId: "a_rover" }),
+      summary: "CI passed",
+      body: "build green",
+      createdAt: 1000,
+    });
+    await seedSharedDelivery(db, {
+      messageId: "m_fail",
+      recipientAgentId: "a_rover",
+      recipientRuntimeId: "r_rover_1",
+      state: "failed",
+      createdAt: 2000,
+      updatedAt: 2050,
+    });
+
+    const beforeRead = await queryNotificationFeed(db);
+    expect(beforeRead.items).toHaveLength(2);
+    expect(beforeRead.counts.unread).toBe(2);
+    expect(beforeRead.counts.byKind).toEqual({ notification: 1, delivery_failure: 1 });
+    expect(beforeRead.items[0]).toMatchObject({
+      kind: "delivery_failure",
+      agentId: "a_rover",
+      agentName: "rover",
+      sessionId: "s_rover_1",
+      deliveryState: "error",
+      seen: false,
+    });
+
+    const mark = await markNotificationsRead(db, ["n_ok"], { now: () => 3000 });
+    expect(mark).toEqual({ ok: true, readAt: 3000, markedIds: ["n_ok"] });
+
+    const afterRead = await queryNotificationFeed(db);
+    expect(afterRead.counts.unread).toBe(1);
+    expect(afterRead.items.find((item) => item.id === "n_ok")).toMatchObject({
+      seen: true,
+      readAt: 3000,
+    });
+    db.close();
+  });
+
+  it("enforces production CHECK(kind='thread') on core_shared_thread_messages_v1 while serving DMs and topics via local.messages.page", async () => {
+    const db = createClient({ url: ":memory:" });
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, { agentId: "a_alpha", name: "alpha" });
+    await seedSharedIdentity(db, { agentId: "a_blake", name: "blake" });
+
+    // Direct DM insert into the thread-only backing table MUST fail CHECK(kind='thread') just like 0005_core_thread_messages.sql.
+    await expect(
+      db.execute({
+        sql: `INSERT INTO _fixture_core_shared_thread_messages
+              (message_id, kind, from_name, to_name, thread_id, body, provenance_json, created_at)
+              VALUES ('m_bad_dm', 'dm', 'alpha', 'blake', '', 'illegal', '{}', 100)`,
+        args: [],
+      }),
+    ).rejects.toThrow(/CHECK constraint failed/i);
+
+    await seedSharedMessage(db, {
+      messageId: "m_dm_1",
+      kind: "dm",
+      fromName: "alpha",
+      fromAgentId: "a_alpha",
+      toName: "blake",
+      toAgentId: "a_blake",
+      body: "hello blake secret",
+      createdAt: 100,
+    });
+    await seedSharedMessage(db, {
+      messageId: "m_topic_1",
+      kind: "topic",
+      fromName: "alpha",
+      fromAgentId: "a_alpha",
+      topic: "releases",
+      body: "release 8.3.71 ready",
+      createdAt: 200,
+    });
+
+    expect((await canonicalDmRecency(db, "alpha", "a_alpha")).peers).toMatchObject([
+      { name: "blake", agentId: "a_blake", when: 100, messageId: "m_dm_1", fromMe: true },
+    ]);
+    expect((await canonicalHistory(db, { caller: "alpha", callerAgentId: "a_alpha", with: "blake", limit: 10 }))
+      .map((r) => r.messageId)).toEqual(["m_dm_1"]);
+    expect((await canonicalHistory(db, { topic: "releases", limit: 10 })).map((r) => r.messageId))
+      .toEqual(["m_topic_1"]);
+    expect((await canonicalSearch(db, { query: "secret", caller: "alpha", callerAgentId: "a_alpha", with: "blake", limit: 10 }))
+      .map((r) => r.messageId)).toEqual(["m_dm_1"]);
+    expect((await canonicalSearch(db, { query: "8.3.71", topic: "releases", limit: 10 }))
+      .map((r) => r.messageId)).toEqual(["m_topic_1"]);
+    expect((await canonicalMessageById(db, "m_dm_1", "alpha", "a_alpha"))?.body).toBe("hello blake secret");
+    expect(await canonicalMessageById(db, "m_dm_1", "intruder", "a_intruder")).toBeNull();
+    expect((await canonicalMessageById(db, "m_topic_1"))?.body).toBe("release 8.3.71 ready");
+    db.close();
+  });
+
+  it("reads cold model_report_json and supervision_report_json directly from core_shared_runtime_status_v1 before nowStore hydrates", async () => {
+    const db = createClient({ url: ":memory:" });
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, {
+      agentId: "a_cold",
+      name: "cold-agent",
+      activeSessionId: "s_cold_1",
+    });
+    const fixtureModelReport = JSON.parse(
+      readFileSync(resolve("../core/crates/nexus-contracts/fixtures/runtime.model_report.json"), "utf8"),
+    ).modelReport as Record<string, unknown>;
+    const modelReportRevision = Number(fixtureModelReport.reportRevision);
+    const modelReportJson = JSON.stringify(fixtureModelReport);
+    const supervisionReportJson = JSON.stringify({
+      revision: 2,
+      state: "backoff",
+      restartAttempts: 1,
+      attemptLimit: 3,
+      updatedAtMs: 1_780_000_000_000,
+      nextRetryAtMs: 1_780_000_005_000,
+      reason: "unexpected_exit",
+    });
+    await seedSharedRuntime(db, {
+      runtimeId: "r_cold_1",
+      agentId: "a_cold",
+      sessionId: null,
+      harness: "claude",
+      mode: "headed",
+      status: "online",
+      startedAt: 1_780_000_000_000,
+      updatedAt: 1_780_000_000_000,
+      modelReportRevision,
+      modelReportJson,
+      supervisionRevision: 2,
+      supervisionReportJson,
+    });
+
+    const coldModel = await canonicalSessionModelReport(db, {
+      agentId: "a_cold",
+      runtimeId: "r_cold_1",
+      sessionId: "s_cold_1",
+    });
+    expect(coldModel.report).toEqual(fixtureModelReport);
+
+    const coldRuntimes = await canonicalRuntimes(db, { includeStopped: true });
+    expect(coldRuntimes).toHaveLength(1);
+    expect(coldRuntimes[0]?.modelReport).toEqual(fixtureModelReport);
+    expect(coldRuntimes[0]?.supervisionReport).toMatchObject({
+      revision: 2,
+      state: "backoff",
+      restartAttempts: 1,
+    });
+    db.close();
+  });
+
+  it("paginates local.messages.page beyond 500 rows for DM recency, search, and agent activity without dropping older matches", async () => {
+    const db = createClient({ url: ":memory:" });
+    await bootstrapGatewayCutoverTestDb(db);
+    await seedSharedIdentity(db, { agentId: "a_alpha", name: "alpha", activeSessionId: "s_alpha" });
+    await seedSharedIdentity(db, { agentId: "a_blake", name: "blake", activeSessionId: "s_blake" });
+    await seedSharedIdentity(db, { agentId: "a_cora", name: "cora", activeSessionId: "s_cora" });
+
+    const baseMs = 1_780_000_000_000;
+    const allRows: LocalMessageIpcRow[] = [];
+    // 620 newer DMs between blake -> alpha (alpha receives them; does NOT match search needle or bravo/cora).
+    for (let i = 1; i <= 620; i += 1) {
+      allRows.push({
+        messageId: `m_bulk_${String(i).padStart(4, "0")}`,
+        kind: "dm",
+        fromName: "blake",
+        fromAgentId: "a_blake",
+        toName: "alpha",
+        toAgentId: "a_alpha",
+        threadId: null,
+        topic: null,
+        summary: null,
+        body: `routine chatter ${i}`,
+        provenanceJson: JSON.stringify({ from: "blake", kind: "agent" }),
+        createdAt: baseMs + i * 1_000,
+        metadataJson: "{}",
+        mentionJson: "[]",
+        project: null,
+      });
+    }
+    // Row #621 (older than the newest 500!): alpha -> cora with the search needle!
+    const oldTargetMs = baseMs - 60_000;
+    allRows.push({
+      messageId: "m_old_dm_match",
+      kind: "dm",
+      fromName: "alpha",
+      fromAgentId: "a_alpha",
+      toName: "cora",
+      toAgentId: "a_cora",
+      threadId: null,
+      topic: null,
+      summary: null,
+      body: "needle-beyond-500-dm",
+      provenanceJson: JSON.stringify({ from: "alpha", kind: "agent" }),
+      createdAt: oldTargetMs,
+      metadataJson: "{}",
+      mentionJson: "[]",
+      project: null,
+    });
+    // 550 newer topic rows + 1 older topic match past row 500.
+    for (let i = 1; i <= 550; i += 1) {
+      allRows.push({
+        messageId: `m_topic_bulk_${String(i).padStart(4, "0")}`,
+        kind: "topic",
+        fromName: "blake",
+        fromAgentId: "a_blake",
+        toName: "releases",
+        toAgentId: null,
+        threadId: null,
+        topic: "releases",
+        summary: null,
+        body: `topic chatter ${i}`,
+        provenanceJson: JSON.stringify({ from: "blake", kind: "agent" }),
+        createdAt: baseMs + i * 1_000,
+        metadataJson: "{}",
+        mentionJson: "[]",
+        project: null,
+      });
+    }
+    allRows.push({
+      messageId: "m_old_topic_match",
+      kind: "topic",
+      fromName: "blake",
+      fromAgentId: "a_blake",
+      toName: "releases",
+      toAgentId: null,
+      threadId: null,
+      topic: "releases",
+      summary: null,
+      body: "needle-beyond-500-topic",
+      provenanceJson: JSON.stringify({ from: "blake", kind: "agent" }),
+      createdAt: oldTargetMs,
+      metadataJson: "{}",
+      mentionJson: "[]",
+      project: null,
+    });
+
+    // Simulate real daemon IPC `local.messages.page` clamping each page to 500 rows with keyset pagination.
+    bindLocalMessagesPageReader(db, async (params) => {
+      let filtered = allRows.filter((row) => {
+        if (params.kind && row.kind !== params.kind) return false;
+        if (params.topic && row.topic !== params.topic) return false;
+        if (params.participant) {
+          const p = params.participant;
+          if (row.fromAgentId !== p && row.toAgentId !== p && row.fromName !== p && row.toName !== p) {
+            return false;
+          }
+        }
+        if (params.peer) {
+          const peer = params.peer;
+          if (row.fromAgentId !== peer && row.toAgentId !== peer && row.fromName !== peer && row.toName !== peer) {
+            return false;
+          }
+        }
+        if (params.beforeCreatedAt !== undefined) {
+          if (params.beforeMessageId) {
+            if (
+              !(row.createdAt < params.beforeCreatedAt
+                || (row.createdAt === params.beforeCreatedAt && row.messageId < params.beforeMessageId))
+            ) {
+              return false;
+            }
+          } else if (!(row.createdAt < params.beforeCreatedAt)) {
+            return false;
+          }
+        }
+        return true;
+      });
+      filtered.sort((a, b) =>
+        params.ascending
+          ? (a.createdAt - b.createdAt) || (a.messageId < b.messageId ? -1 : 1)
+          : (b.createdAt - a.createdAt) || (b.messageId < a.messageId ? -1 : 1),
+      );
+      const cap = Math.min(500, params.limit ?? 500);
+      return filtered.slice(0, cap);
+    });
+
+    // 1. DM recency must find `cora` beyond row 620.
+    const recency = await canonicalDmRecency(db, "alpha", "a_alpha");
+    expect(recency.peers.map((r) => r.name)).toContain("cora");
+
+    // 2. Scoped DM search, topic search, and unscoped search must all find rows beyond 500.
+    const dmSearch = await canonicalSearch(db, {
+      query: "needle-beyond-500-dm",
+      caller: "alpha",
+      callerAgentId: "a_alpha",
+      with: "cora",
+      limit: 10,
+    });
+    expect(dmSearch.map((r) => r.messageId)).toEqual(["m_old_dm_match"]);
+
+    const topicSearch = await canonicalSearch(db, {
+      query: "needle-beyond-500-topic",
+      topic: "releases",
+      limit: 10,
+    });
+    expect(topicSearch.map((r) => r.messageId)).toEqual(["m_old_topic_match"]);
+
+    const unscopedSearch = await canonicalSearch(db, {
+      query: "needle-beyond-500-dm",
+      caller: "alpha",
+      callerAgentId: "a_alpha",
+      limit: 10,
+    });
+    expect(unscopedSearch.map((r) => r.messageId)).toEqual(["m_old_dm_match"]);
+
+    // 3. Agent activity history must count alpha's sent DM at row #621 (not dropped behind 620 received DMs).
+    const activity = await querySingleAgentActivityHistory(db, {
+      agentId: "a_alpha",
+      bucket: "1h",
+      buckets: 2,
+      nowMs: baseMs + 700_000,
+    });
+    const totalActivity = activity.points.reduce((sum, pt) => sum + pt.count, 0);
+    expect(totalActivity).toBe(1);
+
     db.close();
   });
 });

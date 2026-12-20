@@ -103,7 +103,7 @@ impl<'a> ConsumerBus<'a> {
             return Err(invalid("expected bus options"));
         }
         let tx = self.0.begin_identity_write_txn("consumer_bus").await?;
-        let result = execute(&tx, who, op, p, now).await;
+        let result = execute(&tx, who, op, p, now, self.0.delivery_retention()).await;
         match result {
             Ok(v) => {
                 tx.commit().await?;
@@ -119,6 +119,7 @@ impl<'a> ConsumerBus<'a> {
         if !self.0.has_split_authority() {
             return Ok(());
         }
+        super::thread_history::flush(self.0).await;
         let tx = self.0.begin_identity_write_txn("bus_retention").await?;
         expire(&tx, now).await?;
         tx.commit().await
@@ -133,15 +134,19 @@ async fn expire(tx: &WriteTxn, now: i64) -> Result<(), E> {
         .await?;
     // Never settle native injection behind the adapter's back. Its own expiry transaction
     // terminalizes in_flight first and archives the same durable position.
-    tx.execute(
-        "INSERT INTO bus_dead
+    let expired = tx
+        .execute(
+            "INSERT INTO bus_dead
       SELECT p.seq,p.id,d.message_id,p.consumer,d.recipient_runtime_id,d.payload_json,d.dedupe_key,
              d.attempt,d.state,p.expires,'timeout'
       FROM bus_positions p JOIN delivery_obligations d ON d.message_id=p.message_id
         AND d.recipient_agent_id=p.consumer WHERE p.expires<=?1 AND d.state='queued'",
-        params![now],
-    )
-    .await?;
+            params![now],
+        )
+        .await?;
+    if expired != 0 {
+        tracing::warn!(target: "nexus_store::retention", expired, "bus.delivery.expired");
+    }
     tx.execute(
         "DELETE FROM delivery_obligations WHERE (message_id,recipient_agent_id) IN
       (SELECT message_id,consumer FROM bus_positions WHERE expires<=?1) AND state='queued'",
@@ -169,6 +174,7 @@ async fn execute(
     op: &str,
     p: Value,
     now: i64,
+    policy: crate::delivery_retention::DeliveryRetention,
 ) -> Result<Value, E> {
     let name = match field(&p, "name")? {
         Some(s) => label(s)?,
@@ -224,7 +230,7 @@ async fn execute(
             .filter(|s| matches!(*s, "normal" | "ephemeral"))
             .ok_or_else(|| invalid("channelType required"))?;
         tx.execute(
-            "INSERT OR IGNORE INTO bus_channels(channel,kind,owner,created_at) VALUES (?1,?2,?3,?4)",
+            "INSERT OR IGNORE INTO bus_channels(channel,kind,owner,created_at,updated_at) VALUES (?1,?2,?3,?4,?4)",
             params![ch, kind, who.owner,now],
         )
         .await?;
@@ -260,7 +266,17 @@ async fn execute(
         {
             return Err(E::Unauthorized);
         }
-        return send(tx, &who, &p, channel, ephemeral, now, ttl).await;
+        return send(
+            tx,
+            &who,
+            &p,
+            channel,
+            ephemeral,
+            now,
+            ttl,
+            policy.channel_cap_ms(),
+        )
+        .await;
     }
     if ephemeral && op == "receive" {
         let mut rows = tx
@@ -308,16 +324,45 @@ async fn execute(
         "subscribe" => {
             let ch = channel.ok_or_else(|| invalid("channel required"))?;
             let group = field(&p, "group")?.map(label).transpose()?;
-            tx.execute("INSERT INTO bus_subscribers(channel,consumer,team,subscribed_at) VALUES (?1,?2,?3,?4) ON CONFLICT(channel,consumer) DO UPDATE SET team=excluded.team",params![ch,c.as_str(),group,now]).await?;
+            tx.execute("INSERT INTO bus_subscribers(channel,consumer,team,subscribed_at,updated_at) VALUES (?1,?2,?3,?4,?4) ON CONFLICT(channel,consumer) DO UPDATE SET team=excluded.team, updated_at=excluded.updated_at",params![ch,c.as_str(),group,now]).await?;
             Ok(json!({"subscribed":true,"channel":ch}))
         }
+        "unsubscribe" => {
+            let ch = channel.ok_or_else(|| invalid("channel required"))?;
+            tx.execute(
+                "DELETE FROM bus_subscribers WHERE channel=?1 AND consumer=?2",
+                params![ch, c.as_str()],
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM delivery_obligations
+                 WHERE recipient_agent_id=?1
+                   AND state='queued'
+                   AND json_extract(payload_json, '$.busEnvelope.channel')=?2",
+                params![c.as_str(), ch],
+            )
+            .await?;
+            Ok(json!({"unsubscribed":true,"channel":ch}))
+        }
         "receive" => receive(tx, &c, &p, channel, now, limit).await,
-        "ack" | "nack" => settle(tx, &c, &p, cursor, op == "nack").await,
+        "ack" | "nack" => {
+            settle(
+                tx,
+                &c,
+                &p,
+                cursor,
+                op == "nack",
+                now,
+                policy.dm_cleanup_on_delivery,
+            )
+            .await
+        }
         "dlq" => dlq(tx, &who, &c, &p, now, cursor, limit).await,
         _ => Err(invalid("unknown bus operation")),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn send(
     tx: &WriteTxn,
     who: &Principal<'_>,
@@ -326,6 +371,7 @@ async fn send(
     ephemeral: bool,
     now: i64,
     ttl: i64,
+    channel_cap_ms: i64,
 ) -> Result<Value, E> {
     let to = field(p, "to")?.map(label).transpose()?;
     if to.is_some() == channel.is_some() {
@@ -411,6 +457,13 @@ async fn send(
                 ttl
             } else {
                 default
+            };
+            // Freeze the admission deadline. A reload must not retroactively
+            // shorten an outstanding lease or extend a bounded channel.
+            let effective = if channel.is_some() {
+                effective.min(channel_cap_ms)
+            } else {
+                effective
             };
             retain = retain.max(effective);
             v["ttlMs"] = json!(effective);
@@ -525,7 +578,15 @@ fn ids(p: &Value) -> Result<String, E> {
         .ok_or_else(|| invalid("provide delivery ids"))?;
     Ok(json!(list).to_string())
 }
-async fn settle(tx: &WriteTxn, c: &str, p: &Value, cursor: i64, nack: bool) -> Result<Value, E> {
+async fn settle(
+    tx: &WriteTxn,
+    c: &str,
+    p: &Value,
+    cursor: i64,
+    nack: bool,
+    now: i64,
+    cleanup_dm: bool,
+) -> Result<Value, E> {
     let selected = if p.get("cursor").is_some() {
         if p.get("ids").is_some() || nack {
             return Err(invalid("use ids or an ack cursor"));
@@ -537,6 +598,56 @@ async fn settle(tx: &WriteTxn, c: &str, p: &Value, cursor: i64, nack: bool) -> R
     } else {
         ids(p)?
     };
+    if !nack {
+        tx.execute(
+            "INSERT INTO core_delivery_receipts
+               (message_id,recipient_agent_id,delivered_at,stage,settled_at)
+             SELECT d.message_id,d.recipient_agent_id,?4,'delivered',?4
+             FROM delivery_obligations d WHERE d.recipient_agent_id=?1 AND d.state='queued'
+               AND d.message_id IN (SELECT message_id FROM bus_positions
+                 WHERE consumer=?1 AND leased_until IS NOT NULL
+                   AND (id IN (SELECT value FROM json_each(?2)) OR seq<=?3))
+             ON CONFLICT(message_id,recipient_agent_id) DO UPDATE
+               SET delivered_at=excluded.delivered_at,stage=excluded.stage,settled_at=excluded.settled_at
+               WHERE core_delivery_receipts.delivered_at IS NULL",
+            params![c, selected.as_str(), cursor, now],
+        ).await?;
+    }
+    // Opted-out direct sends leave a terminal payload, never a receivable
+    // position. They do not pin a consumer cursor or cause another delivery.
+    let retained = if !nack && !cleanup_dm {
+        let saved = tx
+            .execute(
+                "UPDATE delivery_obligations SET state='delivered', updated_at=?4
+             WHERE recipient_agent_id=?1 AND state='queued'
+             AND json_extract(payload_json,'$.busEnvelope.channel') IS NULL
+             AND message_id IN (SELECT message_id FROM bus_positions
+               WHERE consumer=?1 AND leased_until IS NOT NULL
+               AND (id IN (SELECT value FROM json_each(?2)) OR seq<=?3))",
+                params![c, selected.as_str(), cursor, now],
+            )
+            .await?;
+        if saved > 0 {
+            tx.execute(
+                "DELETE FROM bus_positions WHERE consumer=?1 AND leased_until IS NOT NULL
+                AND (id IN (SELECT value FROM json_each(?2)) OR seq<=?3)
+                AND message_id IN (SELECT message_id FROM delivery_obligations
+                 WHERE recipient_agent_id=?1 AND state='delivered')",
+                params![c, selected.as_str(), cursor],
+            )
+            .await?;
+            tx.execute(
+                "UPDATE bus_consumers SET cursor=coalesce(
+                (SELECT min(seq)-1 FROM bus_positions WHERE consumer=?1),high_water)
+                WHERE consumer=?1",
+                params![c],
+            )
+            .await?;
+        }
+        saved
+    } else {
+        0
+    };
     let count=tx.execute(if nack{
         "UPDATE bus_positions SET leased_until=NULL WHERE consumer=?1 AND leased_until IS NOT NULL
           AND (id IN (SELECT value FROM json_each(?2)) OR seq<=?3)"
@@ -545,7 +656,7 @@ async fn settle(tx: &WriteTxn, c: &str, p: &Value, cursor: i64, nack: bool) -> R
           AND message_id IN (SELECT message_id FROM bus_positions WHERE consumer=?1 AND leased_until IS NOT NULL
             AND (id IN (SELECT value FROM json_each(?2)) OR seq<=?3))"
     },params![c,selected,cursor]).await?;
-    Ok(json!({"count":count,"cursor":watermark(tx,c).await?}))
+    Ok(json!({"count":count+retained,"cursor":watermark(tx,c).await?}))
 }
 
 async fn dlq(

@@ -15,6 +15,7 @@ import {
   Kind,
   AgentAccessRole,
   AutoReplyMode,
+  LaunchGrantEffect,
   RecoveryDesired,
   RecoveryStatus,
 } from "@shared/types";
@@ -77,12 +78,63 @@ export const notifySendSchema = z.object({
   idempotencyKey: z.string().min(1).optional(),
 });
 
+const RELAY_THREAD_RE = /^[TD]-[1-9][0-9]*\/TH-[1-9][0-9]*$/;
+
+/** Relay provenance metadata sent on Action Board comment DMs (`T-1734` / `T-1732`). */
+export const messageRelayMetadataSchema = z
+  .object({
+    source: z.literal("action-board"),
+    thread: z.string().min(1).max(64).regex(RELAY_THREAD_RE, "invalid relay thread ref"),
+    author: z
+      .string()
+      .min(1)
+      .max(256)
+      .refine((v) => v.trim().length > 0, "relay author must not be blank"),
+  })
+  .strict();
+
+/** Optional voice-dictation context attached by Lens voice send (`T-1734`). */
+export const messageVoiceContextSchema = z
+  .object({
+    before: z.string().max(1024).default(""),
+    selection: z.string().max(1024).default(""),
+    after: z.string().max(1024).default(""),
+    cue: z.literal("sorry").default("sorry"),
+  })
+  .strict();
+
+/** Allowed caller-supplied metadata on `POST /messages` (strictly excludes daemon-owned keys). */
+export const sendMetadataSchema = z
+  .object({
+    relay: messageRelayMetadataSchema.optional(),
+    origin: z.literal("voice").optional(),
+    voiceContext: messageVoiceContextSchema.optional(),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    const hasOrigin = val.origin !== undefined;
+    const hasVoiceContext = val.voiceContext !== undefined;
+    if (hasOrigin !== hasVoiceContext) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "metadata.origin and metadata.voiceContext must be provided together",
+      });
+    }
+    if (val.relay === undefined && !hasOrigin) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "metadata must include relay or voice fields",
+      });
+    }
+  });
+
 /** POST /messages → send */
 export const sendSchema = z.object({
   to: sendTargetSchema,
   summary: z.string().optional(),
   body: z.string().refine(hasMessageBody, EMPTY_MESSAGE_BODY),
   mention: z.array(z.string()).optional(),
+  metadata: sendMetadataSchema.optional(),
   idempotencyKey: z.string().min(1).optional(),
   clientMessageId: z.string().refine(isClientMessageId, "invalid clientMessageId").optional(),
   autoReply: z.boolean().optional(),
@@ -103,6 +155,9 @@ const LAUNCH_HUB_GRANT_TARGET_RE = /^(\*|[A-Za-z0-9_-]{1,64}(\/[A-Za-z0-9_-]{1,6
 const MAX_LAUNCH_SETTINGS_BYTES = 64 * 1024;
 const MAX_LAUNCH_SETTINGS_DEPTH = 64;
 const MAX_LAUNCH_SKILL_BYTES = 64 * 1024;
+const MAX_LAUNCH_INSTRUCTIONS_BYTES = 64 * 1024;
+const LAUNCH_INSTRUCTIONS_SHA_RE = /^[0-9a-fA-F]{1,64}$/;
+const NO_CONTROL_CHARS_RE = /^[^\u0000-\u001f\u007f-\u009f]+$/;
 
 function hasNoNulAndBoundedDepth(val: unknown, depth: number): boolean {
   if (depth > MAX_LAUNCH_SETTINGS_DEPTH) return false;
@@ -152,7 +207,7 @@ export const launchMcpServerSpecSchema = z.discriminatedUnion("type", [
 
 export const launchHubGrantSchema = z.object({
   target: z.string().trim().regex(LAUNCH_HUB_GRANT_TARGET_RE, "invalid hub grant target"),
-  effect: z.enum(["allow", "deny"]),
+  effect: z.nativeEnum(LaunchGrantEffect),
 }).strict();
 
 export const launchSkillSpecSchema = z.object({
@@ -164,6 +219,42 @@ export const launchSkillSpecSchema = z.object({
     (content) => Buffer.byteLength(content, "utf8") <= MAX_LAUNCH_SKILL_BYTES,
     "skill content exceeds 64 KiB limit",
   ),
+}).strict();
+
+export const launchStandingInstructionsSchema = z.object({
+  text: z
+    .string()
+    .refine((v) => v.trim().length > 0, "launchConfig.instructions.text must not be empty")
+    .refine((v) => !v.includes("\0"), "launchConfig.instructions.text must not contain NUL")
+    .refine(
+      (v) => Buffer.byteLength(v, "utf8") <= MAX_LAUNCH_INSTRUCTIONS_BYTES,
+      "launchConfig.instructions.text exceeds 64 KiB limit",
+    ),
+  sha256: z
+    .string()
+    .regex(LAUNCH_INSTRUCTIONS_SHA_RE, "launchConfig.instructions.sha256 must be 1..=64 hex chars")
+    .optional(),
+  roleId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .regex(NO_CONTROL_CHARS_RE, "invalid roleId")
+    .optional(),
+  projectId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .regex(NO_CONTROL_CHARS_RE, "invalid projectId")
+    .optional(),
+  versionTag: z
+    .string()
+    .trim()
+    .min(1)
+    .max(160)
+    .regex(NO_CONTROL_CHARS_RE, "invalid versionTag")
+    .optional(),
 }).strict();
 
 export const launchConfigSchema = z.object({
@@ -205,6 +296,7 @@ export const launchConfigSchema = z.object({
       "duplicate skill names are not allowed",
     )
     .optional(),
+  instructions: launchStandingInstructionsSchema.optional(),
 }).strict();
 
 /** POST /agents → launch (admin.spawn) */
@@ -227,7 +319,12 @@ export const lifecycleExactIdSchema = z.string().min(1).max(256)
 export const agentLifecycleSchema = z.discriminatedUnion("action", [
   z.object({
     sessionId: lifecycleExactIdSchema,
-    action: z.enum(["restart", "stop", "resume"]),
+    action: z.literal("stop"),
+  }).strict(),
+  z.object({
+    sessionId: lifecycleExactIdSchema,
+    action: z.enum(["restart", "resume"]),
+    launchConfig: launchConfigSchema.optional(),
   }).strict(),
   z.object({
     sessionId: lifecycleExactIdSchema,
@@ -1033,6 +1130,14 @@ export const peerRelayMemberCreateSchema = z
   })
   .strict();
 
+export const peerLinkRelayUpdateSchema = z
+  .object({
+    relayUrl: z.string().max(2048).nullable().optional(),
+    disabled: z.boolean().optional(),
+    reset: z.boolean().optional(),
+  })
+  .strict();
+
 // Inferred output types (used by handlers for typed command-intent params).
 export type PeerLinkUpsertBody = z.infer<typeof peerLinkUpsertSchema>;
 export type PeerInviteCreateBody = z.infer<typeof peerInviteCreateSchema>;
@@ -1241,5 +1346,12 @@ export const mcpGrantResetSchema = z
     agent: z.string().trim().min(1).max(128),
     target: z.string().trim().min(1).max(160).optional(),
     expectedRevision: z.number().int().min(0).optional(),
+  })
+  .strict();
+
+/** POST /notifications/read — mark one or more feed items as read (T-1524). */
+export const notificationsReadBodySchema = z
+  .object({
+    ids: z.array(z.string().trim().min(1).max(256)).min(1).max(200),
   })
   .strict();

@@ -1014,6 +1014,7 @@ async fn local_pre_injection_target_dead_and_unreachable_notify_sender() {
                 body,
                 created_at: now(),
                 auto_reply: false,
+                relay: None,
             };
             Messages::new(&store)
                 .insert_with_agents(&msg, Some("a_alice_t1032"), Some(&to_agent))
@@ -1214,6 +1215,7 @@ async fn anti_loop_notification_and_boot_dead_letter_projection() {
         body: "prior failure notice".into(),
         created_at: now(),
         auto_reply: false,
+        relay: None,
     };
     Messages::new(&store)
         .insert_with_agents(&notif_msg, Some("a_alice_boot_t1032"), Some("a_bravo_dead_notif_t1032"))
@@ -1280,6 +1282,7 @@ async fn anti_loop_notification_and_boot_dead_letter_projection() {
             body: format!("boot test {msg_id}"),
             created_at: now(),
             auto_reply: false,
+            relay: None,
         };
         Messages::new(&store)
             .insert_with_agents(&msg, Some("a_alice_boot_t1032"), Some("a_bravo_boot_dead"))

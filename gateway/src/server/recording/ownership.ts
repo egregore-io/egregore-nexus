@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { RecordingError } from "./config";
+import { emitGatewayLog, MAX_STDERR_TAIL_BYTES, truncateStderrTail } from "../logging/nexusLogsDb";
 
 export interface RecordingRootOwner {
   (): Promise<void>;
@@ -12,22 +13,24 @@ export interface RecordingRootOwner {
 // stdin EOF releases the transaction after a Gateway crash. An unexpected helper
 // death fences the manager; surviving native writers retain their own OS locks.
 const helper = String.raw`
-import os, sqlite3, stat, sys, threading, time
+import errno, os, stat, sys, threading, time
 from pathlib import Path
+if os.name == 'posix':
+    import fcntl
+else:
+    import msvcrt
 
 class FenceError(Exception):
     pass
 
-_SQLITE_BUSY = getattr(sqlite3, 'SQLITE_BUSY', 5)
-_SQLITE_LOCKED = getattr(sqlite3, 'SQLITE_LOCKED', 6)
-
 def _is_lock_busy(error):
-    if not isinstance(error, sqlite3.OperationalError):
-        return False
-    code = getattr(error, 'sqlite_errorcode', None)
-    if type(code) is int:
-        return (code & 0xff) in (_SQLITE_BUSY, _SQLITE_LOCKED)
-    return str(error).strip().lower() in ('database is locked', 'database table is locked')
+    if isinstance(error, (BlockingIOError, PermissionError)):
+        return True
+    if isinstance(error, OSError) and getattr(error, 'errno', None) in (
+        errno.EAGAIN, errno.EACCES, getattr(errno, 'EWOULDBLOCK', errno.EAGAIN),
+    ):
+        return True
+    return False
 
 def check(path, directory=False):
     info = path.lstat()
@@ -40,8 +43,8 @@ def check(path, directory=False):
     return info.st_dev, info.st_ino
 
 root = Path(sys.argv[1])
-path = root / '.gateway-owner.sqlite3'
-connection = None
+path = root / '.gateway-owner.fence'
+fd = None
 try:
     root_identity = check(root, True)
     for suffix in ('', '-journal', '-wal', '-shm'):
@@ -49,25 +52,32 @@ try:
         if candidate.exists() or candidate.is_symlink():
             check(candidate)
     try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        created_fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         identity = check(path)
+        if path.lstat().st_size != 0:
+            raise FenceError('recording_root_lock_invalid')
+        flags = os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0)
+        fd = os.open(path, flags, 0o600)
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != identity or st.st_size != 0:
+            raise FenceError('recording_root_lock_invalid')
     else:
-        try:
-            info = os.fstat(fd)
-            identity = info.st_dev, info.st_ino
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        fd = created_fd
+        info = os.fstat(fd)
+        identity = info.st_dev, info.st_ino
+        os.fsync(fd)
     if check(path) != identity or check(root, True) != root_identity:
         raise FenceError('recording_root_owner_changed')
-    connection = sqlite3.connect(path, timeout=0, isolation_level=None)
     deadline = time.monotonic() + 1.0
     while True:
         try:
-            connection.execute('BEGIN EXCLUSIVE')
+            if os.name == 'posix':
+                fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
             break
-        except sqlite3.OperationalError as error:
+        except OSError as error:
             if not _is_lock_busy(error):
                 raise
             remaining = deadline - time.monotonic()
@@ -79,8 +89,11 @@ try:
     if check(path) != identity:
         raise FenceError('recording_root_owner_changed')
 except Exception as error:
-    if connection is not None:
-        connection.close()
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     code = str(error) if isinstance(error, FenceError) else (
         'recording_root_owned_or_abandoned' if _is_lock_busy(error)
         else 'recording_root_lock_invalid')
@@ -102,22 +115,53 @@ try:
         if check(path) != identity or check(root, True) != root_identity:
             raise FenceError('recording_root_owner_changed')
 finally:
-    connection.close()
+    try:
+        os.close(fd)
+    except OSError:
+        pass
 `;
 
-export async function acquireKernelFence(root: string, python: string, signal?: AbortSignal): Promise<RecordingRootOwner> {
+export async function acquireKernelFence(root: string, python: string, signal?: AbortSignal, binary?: string): Promise<RecordingRootOwner> {
   if (signal?.aborted) throw new RecordingError("recording_root_lock_cancelled");
   const env: NodeJS.ProcessEnv = { ...process.env, PYTHONUNBUFFERED: "1" };
   delete env.PYTHONPATH; delete env.PYTHONHOME;
-  const child = spawn(python, ["-I", "-u", "-c", helper, root], { cwd: root, env, stdio: ["pipe", "pipe", "pipe"], shell: false });
+  const cmd = binary ? binary : python;
+  const args = binary ? ["root-fence", "--root", root, "--lock-file", ".gateway-owner.fence"] : ["-I", "-u", "-c", helper, root];
+  const child = spawn(cmd, args, { cwd: root, env, stdio: ["pipe", "pipe", "pipe"], shell: false });
   let alive = true; let releasing = false;
+  let stderrRing: Buffer = Buffer.alloc(0);
   let lose!: () => void;
   const lost = new Promise<void>(resolve => { lose = resolve; });
-  const closed = new Promise<void>(resolve => child.once("close", () => {
-    alive = false; if (!releasing) lose(); resolve();
+  const closed = new Promise<void>(resolve => child.once("close", (code, signal) => {
+    alive = false;
+    if (!releasing) {
+      emitGatewayLog({
+        level: "error",
+        event: "recording.fence.exit",
+        summary: `recording root kernel fence exited unexpectedly (code=${code ?? "null"} signal=${signal ?? "none"})`,
+        outcome: "fail",
+        error: {
+          kind: "fence_exit",
+          code: "recording_root_owner_lost",
+          message: `kernel fence exited with code=${code ?? "null"} signal=${signal ?? "none"}`,
+          exit_code: code,
+          signal,
+          stderr_tail: truncateStderrTail(stderrRing.toString("utf8")),
+        },
+        data: { pid: child.pid ?? null },
+      });
+      lose();
+    }
+    resolve();
   }));
-  // Never forward interpreter diagnostics, environment details or arbitrary text.
-  child.stderr.on("data", () => undefined);
+  // Never forward interpreter diagnostics to HTTP callers; retain bounded scrubbed tail for logs.db only.
+  child.stderr.on("data", (chunk: Buffer) => {
+    if (chunk.length > 0) {
+      const combined = stderrRing.length > 0 ? Buffer.concat([stderrRing, chunk]) : chunk;
+      const maxKeep = MAX_STDERR_TAIL_BYTES * 2;
+      stderrRing = combined.length > maxKeep ? combined.subarray(combined.length - maxKeep) : combined;
+    }
+  });
   child.stdin.on("error", () => child.kill("SIGKILL"));
   let rejectReady!: (error: Error) => void;
   const cancel = () => { rejectReady?.(new RecordingError("recording_root_lock_cancelled")); child.kill("SIGKILL"); };

@@ -9,10 +9,11 @@ use std::os::unix::fs::PermissionsExt;
 
 #[cfg(target_os = "linux")]
 fn stop_fake_service(home: &std::path::Path) {
-    let Ok(pid) = fs::read_to_string(home.join("daemon.pid")) else {
-        return;
-    };
-    let _ = Command::new("kill").arg(pid.trim()).status();
+    for file in ["daemon.pid", "mcp-hub.pid"] {
+        if let Ok(pid) = fs::read_to_string(home.join(file)) {
+            let _ = Command::new("kill").arg(pid.trim()).status();
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -52,6 +53,11 @@ fn owned_sleep(home: &std::path::Path, managed: bool) -> std::process::Child {
 fn nexus() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_nexus"));
     command.env("NEXUS_TEST_DAEMON_BINARY", env!("CARGO_BIN_EXE_nexus"));
+    if let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") {
+        if let Ok(addr) = listener.local_addr() {
+            command.env("NEXUS_MCP_HUB_BIND", addr.to_string());
+        }
+    }
     command
 }
 
@@ -173,7 +179,7 @@ fn daemon_install_enables_and_starts_the_systemd_user_service() {
     let systemctl = fake_bin.join("systemctl");
     fs::write(
         &systemctl,
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\nif [ \"$*\" = \"--user start nexus-daemon.service\" ]; then\n  setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n  printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\nfi\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\nif [ \"$*\" = \"--user start nexus-daemon.service\" ]; then\n  setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n  printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\nfi\nif [ \"$*\" = \"--user restart nexus-mcp-hub.service\" ]; then\n  setsid \"$NEXUS_TEST_DAEMON_BINARY\" mcp-hub run --nexus-home \"$NEXUS_HOME\" --bind \"$NEXUS_MCP_HUB_BIND\" --no-playwright </dev/null >\"$NEXUS_HOME/mcp-hub-test.log\" 2>&1 &\n  printf '%s\\n' \"$!\" > \"$NEXUS_HOME/mcp-hub.pid\"\nfi\n",
     )
     .unwrap();
     fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
@@ -390,7 +396,7 @@ fn wsl_install_transfers_a_running_self_daemon_to_systemd() {
     let systemctl = fake_bin.join("systemctl");
     fs::write(
         &systemctl,
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\nif [ \"$*\" = \"--user start nexus-daemon.service\" ]; then\n  setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n  printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\nfi\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\nif [ \"$*\" = \"--user start nexus-daemon.service\" ]; then\n  setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n  printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\nfi\nif [ \"$*\" = \"--user restart nexus-mcp-hub.service\" ]; then\n  setsid \"$NEXUS_TEST_DAEMON_BINARY\" mcp-hub run --nexus-home \"$NEXUS_HOME\" --bind \"$NEXUS_MCP_HUB_BIND\" --no-playwright </dev/null >\"$NEXUS_HOME/mcp-hub-test.log\" 2>&1 &\n  printf '%s\\n' \"$!\" > \"$NEXUS_HOME/mcp-hub.pid\"\nfi\n",
     )
     .unwrap();
     fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
@@ -493,7 +499,7 @@ fn daemon_install_applies_safe_stop_dropin_before_stopping_legacy_systemd_unit()
     fs::write(
         &systemctl,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show --property=MainPID,InvocationID nexus-daemon.service\")\n    printf 'MainPID={old_pid}\\nInvocationID=11111111111111111111111111111111\\n'\n    ;;\n  \"--user daemon-reload\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    fi\n    ;;\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      cat \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show --property=MainPID,InvocationID nexus-daemon.service\")\n    printf 'MainPID={old_pid}\\nInvocationID=11111111111111111111111111111111\\n'\n    ;;\n  \"--user daemon-reload\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    fi\n    ;;\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      cat \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\n  \"--user restart nexus-mcp-hub.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" mcp-hub run --nexus-home \"$NEXUS_HOME\" --bind \"$NEXUS_MCP_HUB_BIND\" --no-playwright </dev/null >\"$NEXUS_HOME/mcp-hub-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/mcp-hub.pid\"\n    ;;\nesac\n",
             units.display(),
             loaded_state.display(),
             loaded_state.display(),
@@ -684,7 +690,7 @@ fn daemon_install_protects_mixed_unit_with_short_timeout_stop_sec() {
     fs::write(
         &systemctl,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show --property=MainPID,InvocationID nexus-daemon.service\")\n    printf 'MainPID={old_pid}\\nInvocationID=11111111111111111111111111111111\\n'\n    ;;\n  \"--user daemon-reload\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    fi\n    ;;\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      cat \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show --property=MainPID,InvocationID nexus-daemon.service\")\n    printf 'MainPID={old_pid}\\nInvocationID=11111111111111111111111111111111\\n'\n    ;;\n  \"--user daemon-reload\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    fi\n    ;;\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -f \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      cat \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\n  \"--user restart nexus-mcp-hub.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" mcp-hub run --nexus-home \"$NEXUS_HOME\" --bind \"$NEXUS_MCP_HUB_BIND\" --no-playwright </dev/null >\"$NEXUS_HOME/mcp-hub-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/mcp-hub.pid\"\n    ;;\nesac\n",
             units.display(),
             loaded_state.display(),
             loaded_state.display(),
@@ -844,7 +850,7 @@ fn daemon_install_reloads_stale_loaded_systemd_state_when_disk_unit_is_safe() {
     fs::write(
         &systemctl,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show --property=MainPID,InvocationID nexus-daemon.service\")\n    printf 'MainPID={old_pid}\\nInvocationID=11111111111111111111111111111111\\n'\n    ;;\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user daemon-reload\")\n    printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    cat \"{}\" > \"{}\"\n    if [ -e \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'present\\n' > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show --property=MainPID,InvocationID nexus-daemon.service\")\n    printf 'MainPID={old_pid}\\nInvocationID=11111111111111111111111111111111\\n'\n    ;;\n  \"--user show \"*)\n    cat \"{}\"\n    ;;\n  \"--user daemon-reload\")\n    printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n' > \"{}\"\n    ;;\n  \"--user stop nexus-daemon.service\")\n    cat \"{}\" > \"{}\"\n    if [ -e \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'present\\n' > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\n  \"--user restart nexus-mcp-hub.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" mcp-hub run --nexus-home \"$NEXUS_HOME\" --bind \"$NEXUS_MCP_HUB_BIND\" --no-playwright </dev/null >\"$NEXUS_HOME/mcp-hub-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/mcp-hub.pid\"\n    ;;\nesac\n",
             loaded_state.display(),
             loaded_state.display(),
             loaded_state.display(),
@@ -1014,7 +1020,7 @@ fn daemon_install_allows_safe_disk_unit_with_already_safe_loaded_state_without_d
     fs::write(
         &systemctl,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show --property=MainPID,InvocationID nexus-daemon.service\")\n    printf 'MainPID={old_pid}\\nInvocationID=11111111111111111111111111111111\\n'\n    ;;\n  \"--user show \"*)\n    printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n'\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -e \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'present\\n' > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\nesac\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NEXUS_TEST_SYSTEMCTL_LOG\"\ncase \"$*\" in\n  \"--user show --property=MainPID,InvocationID nexus-daemon.service\")\n    printf 'MainPID={old_pid}\\nInvocationID=11111111111111111111111111111111\\n'\n    ;;\n  \"--user show \"*)\n    printf 'KillMode=mixed\\nTimeoutStopUSec=60s\\n'\n    ;;\n  \"--user stop nexus-daemon.service\")\n    if [ -e \"{}/nexus-daemon.service.d/99-nexus-upgrade-stop.conf\" ]; then\n      printf 'present\\n' > \"{}\"\n    fi\n    kill -9 {old_pid} 2>/dev/null || true\n    ;;\n  \"--user start nexus-daemon.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" daemon run </dev/null >\"$NEXUS_HOME/daemon-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/daemon.pid\"\n    ;;\n  \"--user restart nexus-mcp-hub.service\")\n    setsid \"$NEXUS_TEST_DAEMON_BINARY\" mcp-hub run --nexus-home \"$NEXUS_HOME\" --bind \"$NEXUS_MCP_HUB_BIND\" --no-playwright </dev/null >\"$NEXUS_HOME/mcp-hub-test.log\" 2>&1 &\n    printf '%s\\n' \"$!\" > \"$NEXUS_HOME/mcp-hub.pid\"\n    ;;\nesac\n",
             units.display(),
             dropin_at_stop.display(),
         ),

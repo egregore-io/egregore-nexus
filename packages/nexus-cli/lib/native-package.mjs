@@ -1,5 +1,5 @@
 import {
-  accessSync, closeSync, constants, copyFileSync, cpSync, fstatSync, fsyncSync, linkSync,
+  accessSync, chmodSync, closeSync, constants, copyFileSync, cpSync, fstatSync, fsyncSync, linkSync,
   lstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, realpathSync, renameSync, rmSync, unlinkSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
@@ -140,7 +140,53 @@ export function selectedNativePackage({ packageRoot, ...host } = {}) {
   const acp = join(root, "acp");
   if (!verifiedAcp(acp, integrity.acpSha256)) return fail("acp_integrity_mismatch");
   return Object.freeze({ name, version, target, binary, sha256: integrity.sha256, platform,
-    acp, acpSha256: integrity.acpSha256 });
+    acp, acpSha256: integrity.acpSha256, packageDir: root });
+}
+
+function mirrorOptionalSubsystems(selected, compatibilityDir) {
+  const suffix = selected.platform === "win32" ? ".exe" : "";
+  for (const binName of [`pact-memory-mcp${suffix}`, `nexus-accounts${suffix}`]) {
+    const src = join(selected.packageDir, "bin", binName);
+    const stat = lstatSync(src, { throwIfNoEntry: false });
+    if (stat && stat.isFile() && !stat.isSymbolicLink()) {
+      const dest = join(compatibilityDir, binName);
+      const tmp = join(compatibilityDir, `.${binName}.${randomUUID()}.tmp`);
+      try {
+        copyFileSync(src, tmp, constants.COPYFILE_EXCL);
+        if (selected.platform !== "win32") chmodSync(tmp, 0o755);
+        renameSync(tmp, dest);
+      } finally {
+        try { unlinkSync(tmp); } catch { /* already renamed */ }
+      }
+    }
+  }
+  const srcShare = join(selected.packageDir, "share");
+  const shareStat = lstatSync(srcShare, { throwIfNoEntry: false });
+  if (shareStat && shareStat.isDirectory() && !shareStat.isSymbolicLink()) {
+    const destShare = join(compatibilityDir, "share");
+    const tmpShare = join(compatibilityDir, `.share.${randomUUID()}.tmp`);
+    const prevShare = join(compatibilityDir, `.share.${randomUUID()}.prev`);
+    let movedPrev = false;
+    try {
+      cpSync(srcShare, tmpShare, { recursive: true, force: false, errorOnExist: true });
+      const existing = lstatSync(destShare, { throwIfNoEntry: false });
+      if (existing) {
+        renameSync(destShare, prevShare);
+        movedPrev = true;
+      }
+      try {
+        renameSync(tmpShare, destShare);
+      } catch (error) {
+        if (movedPrev) {
+          try { renameSync(prevShare, destShare); } catch { /* best-effort rollback */ }
+        }
+        throw error;
+      }
+      if (movedPrev) rmSync(prevShare, { recursive: true, force: true });
+    } finally {
+      rmSync(tmpShare, { recursive: true, force: true });
+    }
+  }
 }
 
 function compatibilityPath(packageRoot, selected) {
@@ -175,7 +221,10 @@ export function materializeNativeBinary({
 }) {
   const selected = selectedNativePackage({ packageRoot, ...host });
   const compatibility = compatibilityPath(packageRoot, selected);
-  if (verifiedCompatibility(compatibility, selected)) return compatibility;
+  if (verifiedCompatibility(compatibility, selected)) {
+    mirrorOptionalSubsystems(selected, dirname(compatibility));
+    return compatibility;
+  }
   const root = realpathSync(packageRoot);
   for (const directory of [join(root, "native"), join(root, "native", selected.target)]) {
     try { mkdirSync(directory); } catch (error) { if (error.code !== "EEXIST") throw error; }
@@ -210,7 +259,8 @@ export function materializeNativeBinary({
       if (previous) renameSync(backup, acp);
       throw error;
     }
-    if (previous) rmSync(backup, { recursive: true });
+    if (previous) rmSync(backup, { recursive: true, force: true });
+    mirrorOptionalSubsystems(selected, dirname(compatibility));
     return compatibility;
   } catch (error) {
     if (error instanceof NativePackageError) throw error;

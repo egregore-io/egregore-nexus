@@ -39,7 +39,7 @@ use nexus_harness_claude::native::{
     hooks::{hook_log_path, identity_path, message_delta_log_path, statusline_path},
     model_catalog::{ClaudeProbeContext, ModelCatalog},
     model_reporting::{ClaudeResponseModel, ClaudeTranscriptRead},
-    receipt::{matches_local_command, matches_submitted_prompt},
+    receipt::{classify_submitted_prompt, matches_local_command, PromptReceipt},
     statusline::decode as decode_statusline,
     statusline_capture::StatuslineSnapshot,
     transcript::{
@@ -65,12 +65,42 @@ pub const DEFAULT_CLAUDE_NATIVE_FORWARDER_POLL_MS: u64 = 250;
 /// Fast polling cadence while an active prompt delivery awaits its receipt confirmation.
 const FAST_RECEIPT_POLL: Duration = Duration::from_millis(25);
 const FAST_STOP_OBSERVATION_WINDOW: Duration = Duration::from_secs(2);
-/// Bounded cadence for off-hot-path full-prefix transcript verification.
+/// Minimum cooldown between off-hot-path full-prefix transcript scrubs when the transcript changed.
 const DEFAULT_FULL_PREFIX_VERIFY_INTERVAL: Duration = Duration::from_secs(30);
+/// Cooldown between full-prefix scrubs when the transcript file's metadata `(len, mtime, ctime)`
+/// has not changed since the last passing full scrub.
+const FULL_PREFIX_VERIFY_UNCHANGED_INTERVAL: Duration = Duration::from_secs(600);
+/// Duty-cycle multiplier applied to the previous scrub's wall time so huge transcripts never keep
+/// background verification running nearly back-to-back (caps steady-state duty cycle at <= 10%).
+const FULL_PREFIX_VERIFY_DUTY_FACTOR: u32 = 10;
 /// Per-step read chunk size for rate-limited background full-prefix verification.
 const FULL_PREFIX_VERIFY_STEP_BYTES: usize = 256 * 1024;
 /// Pause between background verification chunks to keep I/O and CPU bounded.
 const FULL_PREFIX_VERIFY_STEP_PAUSE: Duration = Duration::from_millis(10);
+
+type FullPrefixVerifyFingerprint = (u64, Option<std::time::SystemTime>, Option<i128>);
+
+#[derive(Debug, Clone)]
+struct FullPrefixVerifySchedule {
+    last_completed_at: std::time::Instant,
+    last_scrub_duration: Duration,
+    last_verified_fingerprint: Option<FullPrefixVerifyFingerprint>,
+    last_verified_generation: Option<u64>,
+}
+
+/// Compute the cooldown after a completed full-prefix scrub so large or idle transcripts never
+/// spin continuously in background SHA-256 verification.
+pub(crate) fn next_full_prefix_verify_cooldown(
+    last_scrub_duration: Duration,
+    file_unchanged: bool,
+) -> Duration {
+    let base = if file_unchanged {
+        FULL_PREFIX_VERIFY_UNCHANGED_INTERVAL
+    } else {
+        DEFAULT_FULL_PREFIX_VERIFY_INTERVAL
+    };
+    base.max(last_scrub_duration.saturating_mul(FULL_PREFIX_VERIFY_DUTY_FACTOR))
+}
 
 /// Operator prompts Claude has queued natively and whose hook is still owed, per binding.
 /// Beyond this a new queued admission is refused before any write; admitted ones are never
@@ -273,6 +303,9 @@ pub(super) struct ClaudeActivity {
     /// compaction runs inside a foreground turn and never ends it.
     manual_compact_pending: Option<ManualCompactFence>,
     transcript_turn: ClaudeTurnAncestry,
+    /// Bounded pre-hook ancestry for a native `Input` written ~20-30 ms before `UserPromptSubmit`
+    /// arrives in `hooks.jsonl`, promoted on hook match so Stop never loses the turn root (T-1781).
+    pending_transcript_turn: ClaudeTurnAncestry,
     /// Root native input time never moves backward within the captured source lifetime. This
     /// survives per-prompt ancestry resets so an old copied root cannot reanchor a newer input.
     transcript_input_at_ms: Option<u64>,
@@ -382,7 +415,26 @@ pub(crate) struct ClaudeStopQueueInput {
     pub(crate) queue_row: String,
 }
 
+// Only these two classifications identify a whole prompt. TextDelivered cannot
+// distinguish different attachments, and a rewritten echo must never steal an
+// exact match from another pending registration.
+const RECEIPT_PASSES: [PromptReceipt; 2] = [PromptReceipt::Exact, PromptReceipt::Normalized];
+
 impl PendingAcceptedInput {
+    fn log_receipt(&self, stage: &'static str, pass: PromptReceipt) {
+        // The native registration is scoped to this observation owner. The
+        // acceptance observer owns the client message ID and its trace.
+        tracing::debug!(
+            target: "nexus::claude_receipt",
+            observation_owner = %self.owner,
+            pending_id = self.id,
+            native_session_id = self.native_session.as_deref(),
+            stage,
+            normalized = pass == PromptReceipt::Normalized,
+            "matched native input registration"
+        );
+    }
+
     /// Our paste waits for our own Enter and no human key landed after it: no receipt binds.
     fn awaits_our_enter(&self) -> bool {
         self.awaiting_enter.as_ref().is_some_and(|keyed| !keyed())
@@ -667,6 +719,7 @@ impl ClaudeTurnCompletion {
                 open_reused_closed_prompt_id: false,
                 manual_compact_pending: None,
                 transcript_turn: ClaudeTurnAncestry::default(),
+                pending_transcript_turn: ClaudeTurnAncestry::default(),
                 transcript_input_at_ms: None,
                 transcript_input_seq: 0,
                 fast_observation_until: None,
@@ -1383,6 +1436,7 @@ impl ClaudeTurnCompletion {
             return (false, false);
         }
         state.transcript_turn = ClaudeTurnAncestry::default();
+        state.pending_transcript_turn = ClaudeTurnAncestry::default();
         state.transcript_input_at_ms = None;
         state.transcript_input_seq = 0;
         state.model_reporting_attached = true;
@@ -2188,7 +2242,7 @@ impl ClaudeTurnCompletion {
         change: impl FnOnce(&mut PendingAcceptedInput),
     ) {
         let mut inputs = self.accepted_inputs.lock().unwrap();
-        let matches_candidate = |pending: &PendingAcceptedInput| {
+        let matches_candidate = |pending: &PendingAcceptedInput, pass: PromptReceipt| {
             pending.owner == self.owner
                 && pending.receipt.is_none()
                 && !pending.accepting
@@ -2196,14 +2250,18 @@ impl ClaudeTurnCompletion {
                 && !pending.retained_after_queue_admission
                 && !pending.superseded_by_redelivery
                 && !pending.accepted.load(Ordering::SeqCst)
-                && matches_submitted_prompt(&pending.text, written)
+                && classify_submitted_prompt(&pending.text, written) == pass
         };
-        let idx = inputs
-            .iter()
-            .rposition(|p| p.redelivering && matches_candidate(p))
-            .or_else(|| inputs.iter().rposition(matches_candidate));
-        if let Some(idx) = idx {
-            change(&mut inputs[idx]);
+        for pass in RECEIPT_PASSES {
+            let idx = inputs
+                .iter()
+                .rposition(|p| p.redelivering && matches_candidate(p, pass))
+                .or_else(|| inputs.iter().rposition(|p| matches_candidate(p, pass)));
+            if let Some(idx) = idx {
+                inputs[idx].log_receipt("driver", pass);
+                change(&mut inputs[idx]);
+                break;
+            }
         }
     }
 
@@ -2313,9 +2371,16 @@ impl ClaudeTurnCompletion {
                 let mut claims = Vec::new();
                 let mut exact_claimed = false;
                 let mut bus_claimed = false;
-                // Prefer entries that already saw a matching hook when multiple identical
-                // registrations exist, then unhooked entries.
-                for has_hook in [true, false] {
+                // A hook only breaks ties within one match class. A normalized
+                // hook must never steal an exact transcript row from another input.
+                for (pass, has_hook) in RECEIPT_PASSES
+                    .into_iter()
+                    .flat_map(|pass| [true, false].map(|hook| (pass, hook)))
+                {
+                    if pass == PromptReceipt::Normalized && (exact_consumed_before || exact_claimed)
+                    {
+                        continue;
+                    }
                     for pending in inputs.iter_mut() {
                         if pending.owner != self.owner
                             || pending.superseded_by_redelivery
@@ -2345,7 +2410,7 @@ impl ClaudeTurnCompletion {
                             _ => (false, None),
                         };
                         let blocked_by_fence = if entry_is_bus {
-                            bus_consumed_before
+                            bus_consumed_before || pass != PromptReceipt::Exact
                         } else {
                             exact_consumed_before || exact_claimed
                         };
@@ -2365,7 +2430,8 @@ impl ClaudeTurnCompletion {
                         let matched = if let Some(expected_ids) = expected_ids {
                             carries_expected_ids(expected_ids, &ids)
                         } else {
-                            local || matches_submitted_prompt(&pending.text, &row.input.text)
+                            local
+                                || classify_submitted_prompt(&pending.text, &row.input.text) == pass
                         };
                         if !matched {
                             continue;
@@ -2375,6 +2441,7 @@ impl ClaudeTurnCompletion {
                         } else {
                             exact_claimed = true;
                         }
+                        pending.log_receipt("transcript", pass);
                         pending.transcript_credited = true;
                         pending.accepting = true;
                         if local {
@@ -2673,6 +2740,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
             // A corrupt FIRST record yields no typed candidates while the model watermark can
             // still advance over a hidden input. Retain uncertainty even without native authority.
             state.transcript_turn.exhausted = true;
+            state.pending_transcript_turn.exhausted = true;
             if !state.unknown {
                 state.unknown = true;
                 state.revision = state.revision.saturating_add(1);
@@ -2697,6 +2765,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                     ambiguous: &mut state.ambiguous,
                     revision: &mut state.revision,
                     transcript_turn: &mut state.transcript_turn,
+                    pending_transcript_turn: &mut state.pending_transcript_turn,
                     transcript_input_at_ms: &mut state.transcript_input_at_ms,
                     transcript_input_seq: &mut state.transcript_input_seq,
                 },
@@ -2767,6 +2836,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
         let mut saw_compact_end = false;
         let mut pre_compact_accepted: Vec<Arc<dyn TurnAcceptanceObserver>> = Vec::new();
         let mut subagent_actions: Vec<SubagentHookAction> = Vec::new();
+        let mut hook_activity_events: Vec<&'static str> = Vec::new();
         let mut inputs = self.accepted_inputs.lock().unwrap();
         for record in records {
             if record.end_offset <= state.offset {
@@ -2794,6 +2864,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                     state.transcript_input_at_ms = None;
                     state.transcript_input_seq = 0;
                     state.transcript_turn = ClaudeTurnAncestry::default();
+                    state.pending_transcript_turn = ClaudeTurnAncestry::default();
                     state.resume_seed_unconfirmed = false;
                     state.statusline_active = None;
                     state.last_persisted_switch_id = None;
@@ -2846,7 +2917,15 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                     if ancestry_prompt_changes
                         && (!state.transcript_turn.exhausted || current_hook_changes)
                     {
-                        state.transcript_turn = ClaudeTurnAncestry::default();
+                        if record.prompt_id.is_some()
+                            && state.pending_transcript_turn.prompt_id == record.prompt_id
+                        {
+                            state.transcript_turn =
+                                std::mem::take(&mut state.pending_transcript_turn);
+                        } else {
+                            state.transcript_turn = ClaudeTurnAncestry::default();
+                            state.pending_transcript_turn = ClaudeTurnAncestry::default();
+                        }
                     }
                     let reused_closed_prompt_id = !state.ambiguous
                         && state.open.is_none()
@@ -2861,50 +2940,57 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                     self.signal_submission();
                     if let Some(prompt) = record.prompt.as_deref() {
                         let ids = record_ids(prompt);
-                        for pending in inputs.iter_mut().filter(|pending| {
-                            pending.owner == self.owner
-                                && pending.native_session == record.session_id
-                                && pending.after_offset < record.end_offset
-                                && pending.receipt.is_none()
-                                && !pending.hook_absorbed
-                                && !pending.superseded_by_redelivery
-                                && !pending.awaits_our_enter()
-                        }) {
-                            let (entry_is_bus, matched) = match &pending.receipt_kind {
-                                InputReceiptKind::BusEnvelope { expected_ids }
-                                    if !expected_ids.is_empty() =>
-                                {
-                                    (true, carries_expected_ids(expected_ids, &ids))
-                                }
-                                InputReceiptKind::BusEnvelope { .. }
-                                | InputReceiptKind::ExactPrompt => (
-                                    false,
-                                    matches_submitted_prompt(&pending.text, prompt)
-                                        || matches_local_command(&pending.text, prompt),
-                                ),
-                            };
-                            if matched {
-                                pending.receipt = Some(record.clone());
-                                pending.receipt_bound.store(true, Ordering::SeqCst);
-                                if let Some(tracked) = state
-                                    .interrupted
-                                    .prompts
-                                    .iter_mut()
-                                    .rev()
-                                    .find(|tracked| tracked.pending_id == pending.id)
-                                {
-                                    tracked.prompt_id = record.prompt_id.clone();
-                                    tracked.delivered_to_tui = true;
-                                    tracked.was_native_queued = false;
-                                    if tracked.native_session.is_none() {
-                                        tracked.native_session = record.session_id.clone();
+                        'match_hook: for pass in RECEIPT_PASSES {
+                            for pending in inputs.iter_mut().filter(|pending| {
+                                pending.owner == self.owner
+                                    && pending.native_session == record.session_id
+                                    && pending.after_offset < record.end_offset
+                                    && pending.receipt.is_none()
+                                    && !pending.hook_absorbed
+                                    && !pending.superseded_by_redelivery
+                                    && !pending.awaits_our_enter()
+                            }) {
+                                let (entry_is_bus, matched) = match &pending.receipt_kind {
+                                    InputReceiptKind::BusEnvelope { expected_ids }
+                                        if !expected_ids.is_empty() =>
+                                    {
+                                        (
+                                            true,
+                                            pass == PromptReceipt::Exact
+                                                && carries_expected_ids(expected_ids, &ids),
+                                        )
                                     }
-                                }
-                                state
-                                    .interrupted
-                                    .stamp_native_receipt(pending.id, record.hook_at_ms);
-                                if !entry_is_bus {
-                                    break;
+                                    InputReceiptKind::BusEnvelope { .. }
+                                    | InputReceiptKind::ExactPrompt => (
+                                        false,
+                                        classify_submitted_prompt(&pending.text, prompt) == pass
+                                            || matches_local_command(&pending.text, prompt),
+                                    ),
+                                };
+                                if matched {
+                                    pending.log_receipt("hook", pass);
+                                    pending.receipt = Some(record.clone());
+                                    pending.receipt_bound.store(true, Ordering::SeqCst);
+                                    if let Some(tracked) = state
+                                        .interrupted
+                                        .prompts
+                                        .iter_mut()
+                                        .rev()
+                                        .find(|tracked| tracked.pending_id == pending.id)
+                                    {
+                                        tracked.prompt_id = record.prompt_id.clone();
+                                        tracked.delivered_to_tui = true;
+                                        tracked.was_native_queued = false;
+                                        if tracked.native_session.is_none() {
+                                            tracked.native_session = record.session_id.clone();
+                                        }
+                                    }
+                                    state
+                                        .interrupted
+                                        .stamp_native_receipt(pending.id, record.hook_at_ms);
+                                    if !entry_is_bus {
+                                        break 'match_hook;
+                                    }
                                 }
                             }
                         }
@@ -3013,31 +3099,48 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                         );
                     }
                     // Claude Code includes the authoritative `background_tasks` array on every
-                    // `Stop` hook. Because no foreground subagent can still be running once the
-                    // parent turn stops, reconciling against running `type == "subagent"` entries
-                    // prunes any cancelled/killed subagents that never emitted `SubagentStop`
-                    // while excluding background `type == "shell"` tasks.
-                    if let Some(bg_subagents) = record.background_tasks.as_ref() {
+                    // `Stop` hook. Reconcile running subagents into `claude_hook` AND running
+                    // non-subagent background tasks (background Bash shells, Monitors, etc.) into
+                    // `claude_bg` so background processes keep the runtime non-idle (T-1184).
+                    if let Some(bg_tasks) = record.background_tasks.as_ref() {
                         let fallback_started = record
                             .hook_at_ms
                             .and_then(|ms| i64::try_from(ms).ok())
                             .unwrap_or_else(nexus_common::now);
-                        let summaries = bg_subagents
-                            .iter()
-                            .map(|bg| RuntimeSubagentSummary {
-                                id: format!("claude-subagent-{}", bg.id),
-                                who: bg
-                                    .agent_type
-                                    .clone()
-                                    .unwrap_or_else(|| "subagent".to_string()),
-                                kind: RuntimeSubagentKind::ClaudeSubagent,
-                                task: bg.description.clone(),
-                                started_at: fallback_started,
-                                model: None,
-                                live: true,
-                            })
-                            .collect();
-                        subagent_actions.push(SubagentHookAction::Reconcile(summaries));
+                        let mut subagent_summaries = Vec::new();
+                        let mut background_summaries = Vec::new();
+                        for bg in bg_tasks {
+                            if bg.is_subagent() {
+                                subagent_summaries.push(RuntimeSubagentSummary {
+                                    id: format!("claude-subagent-{}", bg.id),
+                                    who: bg
+                                        .agent_type
+                                        .clone()
+                                        .unwrap_or_else(|| "subagent".to_string()),
+                                    kind: RuntimeSubagentKind::ClaudeSubagent,
+                                    task: bg.description.clone(),
+                                    started_at: fallback_started,
+                                    model: None,
+                                    live: true,
+                                });
+                            } else {
+                                background_summaries.push(RuntimeSubagentSummary {
+                                    id: format!("claude-bg-{}", bg.id),
+                                    who: bg
+                                        .agent_type
+                                        .clone()
+                                        .unwrap_or_else(|| bg.task_type.clone()),
+                                    kind: RuntimeSubagentKind::BackgroundProcess,
+                                    task: bg.description.clone(),
+                                    started_at: fallback_started,
+                                    model: None,
+                                    live: true,
+                                });
+                            }
+                        }
+                        subagent_actions.push(SubagentHookAction::Reconcile(subagent_summaries));
+                        subagent_actions
+                            .push(SubagentHookAction::ReconcileBackground(background_summaries));
                     }
                 }
                 Some("SessionStart") if record.source.as_deref() == Some("compact") => {
@@ -3072,6 +3175,7 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                         state.unknown = false;
                         state.ambiguous = false;
                         state.transcript_turn = ClaudeTurnAncestry::default();
+                        state.pending_transcript_turn = ClaudeTurnAncestry::default();
                     }
                     saw_compact_end = state.open.is_none();
                     saw_session_start = true;
@@ -3124,8 +3228,17 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                     saw_compact_end = true;
                 }
                 Some(
-                    "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PermissionRequest",
+                    ev @ ("PreToolUse"
+                    | "PostToolUse"
+                    | "PostToolUseFailure"
+                    | "PermissionRequest"),
                 ) => {
+                    match ev {
+                        "PreToolUse" => hook_activity_events.push("PreToolUse"),
+                        "PostToolUse" => hook_activity_events.push("PostToolUse"),
+                        "PostToolUseFailure" => hook_activity_events.push("PostToolUseFailure"),
+                        _ => hook_activity_events.push("PermissionRequest"),
+                    }
                     let pid = record
                         .prompt_id
                         .clone()
@@ -3217,9 +3330,17 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
         if let Some((model, effort)) = persist {
             self.notify_model_effort_persisted(model, effort);
         }
-        if !subagent_actions.is_empty() {
+        if !subagent_actions.is_empty() || !hook_activity_events.is_empty() {
             if let Some(tracker) = self.subagents.lock().unwrap().clone() {
-                apply_subagent_hook_actions(&tracker, subagent_actions);
+                for ev in hook_activity_events {
+                    tracker
+                        .sink
+                        .registry()
+                        .record_hook_event(&tracker.runtime_id, ev, None);
+                }
+                if !subagent_actions.is_empty() {
+                    apply_subagent_hook_actions(&tracker, subagent_actions);
+                }
             }
         }
         if saw_session_start {
@@ -3332,15 +3453,51 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                         *at == snapshot.observed_at && *payload == snapshot.payload
                     });
                 if !duplicate {
-                    if let Some(telemetry_profile) = reporter.reporting.profile().telemetry() {
-                        let supports_context = telemetry_profile.context().capability()
-                            == nexus_contracts::ModelEvidenceCapability::Supported;
-                        let supports_quota = telemetry_profile.quota().capability()
-                            == nexus_contracts::ModelEvidenceCapability::Supported;
-                        if supports_context || supports_quota {
-                            if !reporter.reporting.sink().bind_native_root(&root) {
-                                revoke_reporter = true;
-                            } else {
+                    let supports_configured = reporter.reporting.profile().configured()
+                        == nexus_contracts::ModelEvidenceCapability::Supported;
+                    let telemetry_profile = reporter.reporting.profile().telemetry();
+                    let supports_context = telemetry_profile.is_some_and(|p| {
+                        p.context().capability()
+                            == nexus_contracts::ModelEvidenceCapability::Supported
+                    });
+                    let supports_quota = telemetry_profile.is_some_and(|p| {
+                        p.quota().capability()
+                            == nexus_contracts::ModelEvidenceCapability::Supported
+                    });
+                    let has_model = supports_configured && decoded.model.is_some();
+                    if has_model || supports_context || supports_quota {
+                        if !reporter.reporting.sink().bind_native_root(&root) {
+                            revoke_reporter = true;
+                        } else {
+                            if let Some(model) = decoded.model.as_ref().filter(|_| supports_configured)
+                            {
+                                if let Ok(source) = nexus_contracts::ModelObservationSource::new(
+                                    nexus_harness_claude::native::statusline::SOURCE,
+                                ) {
+                                    let obs = nexus_contracts::ModelObservation {
+                                        model_id: model.model_id.clone(),
+                                        provider_id: None,
+                                        source,
+                                        observed_at: snapshot.observed_at,
+                                        native_session_id: Some(root.clone()),
+                                        native_turn_id: None,
+                                        native_message_id: None,
+                                        native_reported_at: None,
+                                    };
+                                    if obs.validate().is_ok() {
+                                        let update =
+                                            nexus_contracts::model_report::NativeModelUpdate {
+                                                native_session_id: root.clone(),
+                                                field: nexus_contracts::model_report::ModelEvidenceField::Configured,
+                                                value: nexus_contracts::model_report::ModelEvidenceValue::Observed(obs),
+                                            };
+                                        if !reporter.reporting.sink().observe(update) {
+                                            revoke_reporter = true;
+                                        }
+                                    }
+                                }
+                            }
+                            if !revoke_reporter && (supports_context || supports_quota) {
                                 for update in decoded.updates {
                                     let allowed = match &update {
                                         nexus_contracts::telemetry::NativeTelemetryUpdate::Context { .. } => {
@@ -3361,10 +3518,10 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
                                         break;
                                     }
                                 }
-                                if !revoke_reporter {
-                                    reporter.last_statusline =
-                                        Some((snapshot.observed_at, snapshot.payload.clone()));
-                                }
+                            }
+                            if !revoke_reporter {
+                                reporter.last_statusline =
+                                    Some((snapshot.observed_at, snapshot.payload.clone()));
                             }
                         }
                     }
@@ -3490,43 +3647,86 @@ pub fn spawn_claude_native_forwarder_with_tool_events(
         let _model_lifetime = model_lifetime;
         let delay = Duration::from_millis(poll_ms.max(1));
         let scrub_in_flight = Arc::new(AtomicBool::new(false));
-        let mut last_full_verify = std::time::Instant::now();
+        let scrub_schedule = Arc::new(std::sync::Mutex::new(FullPrefixVerifySchedule {
+            last_completed_at: std::time::Instant::now(),
+            last_scrub_duration: Duration::ZERO,
+            last_verified_fingerprint: None,
+            last_verified_generation: None,
+        }));
         let mut watcher = TranscriptFileWatcher::from_bridge_paths(&paths);
         loop {
             if completion.as_ref().is_some_and(|c| !c.is_current()) {
                 break;
             }
             // Bounded-rate off-hot-path full-prefix verification: runs at most one non-overlapping
-            // chunked scrub per `DEFAULT_FULL_PREFIX_VERIFY_INTERVAL` and fails closed if any
-            // byte in `0..checkpoint.byte_floor()` disagrees with the retained checkpoint.
+            // chunked scrub after a duty-cycle-bounded cooldown (longer when the file has not
+            // changed since the last passing full scrub) and fails closed if any byte in
+            // `0..checkpoint.byte_floor()` disagrees with the retained checkpoint.
             if let Some(owner) = &completion {
-                if last_full_verify.elapsed() >= DEFAULT_FULL_PREFIX_VERIFY_INTERVAL
-                    && !scrub_in_flight.swap(true, Ordering::SeqCst)
-                {
+                let maybe_due = {
+                    let guard = scrub_schedule
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let min_cooldown = next_full_prefix_verify_cooldown(
+                        guard.last_scrub_duration,
+                        false,
+                    );
+                    guard.last_completed_at.elapsed() >= min_cooldown
+                };
+                if maybe_due && !scrub_in_flight.swap(true, Ordering::SeqCst) {
                     if let Some((generation, checkpoint)) = owner.snapshot_model_checkpoint() {
-                        last_full_verify = std::time::Instant::now();
-                        let (owner, session_for_log, cancel, in_flight) = (
-                            owner.clone(),
-                            session.clone(),
-                            scrub_cancel.clone(),
-                            scrub_in_flight.clone(),
-                        );
-                        tokio::task::spawn_blocking(move || {
-                            let _guard = ScrubInFlightGuard(in_flight);
-                            if checkpoint.verify_full_prefix_rate_limited(
-                                FULL_PREFIX_VERIFY_STEP_BYTES,
-                                FULL_PREFIX_VERIFY_STEP_PAUSE,
-                                &cancel,
-                            ) == Some(false)
-                            {
-                                tracing::warn!(
-                                    target: "nexus::claude_native_forwarder",
-                                    session = %session_for_log,
-                                    "native transcript full-prefix continuity mismatch detected off hot path; revoking model reporting fail-closed"
+                        let current_fp = checkpoint.file_stat_fingerprint();
+                        let should_run = {
+                            let guard = scrub_schedule
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let unchanged = current_fp.is_some()
+                                && guard.last_verified_generation == Some(generation)
+                                && guard.last_verified_fingerprint == current_fp;
+                            let cooldown = next_full_prefix_verify_cooldown(
+                                guard.last_scrub_duration,
+                                unchanged,
+                            );
+                            guard.last_completed_at.elapsed() >= cooldown
+                        };
+                        if should_run {
+                            let (owner, session_for_log, cancel, in_flight, schedule) = (
+                                owner.clone(),
+                                session.clone(),
+                                scrub_cancel.clone(),
+                                scrub_in_flight.clone(),
+                                scrub_schedule.clone(),
+                            );
+                            tokio::task::spawn_blocking(move || {
+                                let _guard = ScrubInFlightGuard(in_flight);
+                                let started = std::time::Instant::now();
+                                let outcome = checkpoint.verify_full_prefix_rate_limited(
+                                    FULL_PREFIX_VERIFY_STEP_BYTES,
+                                    FULL_PREFIX_VERIFY_STEP_PAUSE,
+                                    &cancel,
                                 );
-                                owner.revoke_model_reporting_if_generation(generation);
-                            }
-                        });
+                                let elapsed = started.elapsed();
+                                if outcome == Some(false) {
+                                    tracing::warn!(
+                                        target: "nexus::claude_native_forwarder",
+                                        session = %session_for_log,
+                                        "native transcript full-prefix continuity mismatch detected off hot path; revoking model reporting fail-closed"
+                                    );
+                                    owner.revoke_model_reporting_if_generation(generation);
+                                }
+                                let mut guard = schedule
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                guard.last_completed_at = std::time::Instant::now();
+                                guard.last_scrub_duration = elapsed;
+                                if outcome == Some(true) {
+                                    guard.last_verified_generation = Some(generation);
+                                    guard.last_verified_fingerprint = current_fp;
+                                }
+                            });
+                        } else {
+                            scrub_in_flight.store(false, Ordering::SeqCst);
+                        }
                     } else {
                         scrub_in_flight.store(false, Ordering::SeqCst);
                     }
@@ -3695,6 +3895,7 @@ enum SubagentHookAction {
     },
     Remove(String),
     Reconcile(Vec<RuntimeSubagentSummary>),
+    ReconcileBackground(Vec<RuntimeSubagentSummary>),
     Enrich {
         id: String,
         task: Option<String>,
@@ -3707,6 +3908,10 @@ fn apply_subagent_hook_actions(tracker: &ClaudeSubagentTracker, actions: Vec<Sub
         match action {
             SubagentHookAction::ClearAll => {
                 tracker.sink.clear_all(&tracker.runtime_id);
+                tracker
+                    .sink
+                    .registry()
+                    .clear_source(&tracker.runtime_id, "claude_bg");
             }
             SubagentHookAction::Upsert {
                 summary,
@@ -3739,6 +3944,14 @@ fn apply_subagent_hook_actions(tracker: &ClaudeSubagentTracker, actions: Vec<Sub
                 tracker.sink.reconcile_live(
                     &tracker.runtime_id,
                     tracker.agent_id.as_deref(),
+                    summaries,
+                );
+            }
+            SubagentHookAction::ReconcileBackground(summaries) => {
+                tracker.sink.registry().replace_source(
+                    &tracker.runtime_id,
+                    tracker.agent_id.as_deref(),
+                    "claude_bg",
                     summaries,
                 );
             }
@@ -4603,5 +4816,28 @@ impl Drop for PromptWriteGuard<'_> {
             state.model_switch.hook_len = None;
             self.owner.notify.notify_waiters();
         }
+    }
+}
+
+#[cfg(test)]
+mod full_prefix_verify_schedule_tests {
+    use super::*;
+
+    #[test]
+    fn cooldown_bounds_duty_cycle_for_large_transcripts_and_backs_off_when_unchanged() {
+        assert_eq!(
+            next_full_prefix_verify_cooldown(Duration::from_millis(50), false),
+            DEFAULT_FULL_PREFIX_VERIFY_INTERVAL
+        );
+        // A 23-second scrub on a ~600 MB transcript must wait >= 230s (<=10% duty cycle).
+        assert_eq!(
+            next_full_prefix_verify_cooldown(Duration::from_secs(23), false),
+            Duration::from_secs(230)
+        );
+        // An unchanged transcript backs off to at least 10 minutes.
+        assert_eq!(
+            next_full_prefix_verify_cooldown(Duration::from_secs(23), true),
+            FULL_PREFIX_VERIFY_UNCHANGED_INTERVAL
+        );
     }
 }

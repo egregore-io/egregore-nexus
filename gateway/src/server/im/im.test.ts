@@ -2,6 +2,7 @@ import { createClient, type Client } from "@libsql/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import {
   accountForImUser,
   createImAccount,
@@ -31,6 +32,7 @@ let db: Client;
 beforeEach(async () => {
   db = createClient({ url: ":memory:" });
   await migrateGatewayStore(db);
+  await applyGatewayDurableTestSchema(db);
 });
 afterEach(() => db.close());
 
@@ -98,12 +100,12 @@ describe("im_rooms repository", () => {
 describe("im_identity_links repository", () => {
   it("refuses to map a room whose chat keeps a legacy binding, leaving both tables unchanged", async () => {
     await db.batch([
-      "INSERT INTO transport_lane_bindings VALUES ('slack','C_old','thread','old-thread',1,'')",
-      "INSERT INTO transport_lane_bindings VALUES ('slack','D_old','dm','x_person',1,'')",
+      "INSERT INTO gateway_transport_lane_bindings VALUES ('slack','C_old','thread','old-thread',1,'')",
+      "INSERT INTO gateway_transport_lane_bindings VALUES ('slack','D_old','dm','x_person',1,'')",
     ], "write");
     const snapshot = async () => ({
-      rooms: (await db.execute("SELECT * FROM im_rooms ORDER BY room_id")).rows.map((r) => ({ ...r })),
-      lanes: (await db.execute("SELECT * FROM transport_lane_bindings ORDER BY external_chat_id")).rows.map((r) => ({ ...r })),
+      rooms: (await db.execute("SELECT * FROM gateway_im_rooms ORDER BY room_id")).rows.map((r) => ({ ...r })),
+      lanes: (await db.execute("SELECT * FROM gateway_transport_lane_bindings ORDER BY external_chat_id")).rows.map((r) => ({ ...r })),
     });
     const before = await snapshot();
     await expect(mapImRoom(db, { provider: "slack", roomId: "C_old", threadName: "new-thread", createdBy: "op" }))
@@ -119,13 +121,13 @@ describe("im_identity_links repository", () => {
   it("rolls back the room row when the in-transaction guard fails", async () => {
     // Simulate a binding that appears between the pre-check and the batch: a trigger rewrites
     // the shared binding to another lane right after the INSERT OR IGNORE.
-    await db.execute(`CREATE TRIGGER im_test_race AFTER INSERT ON im_rooms BEGIN
-      INSERT OR REPLACE INTO transport_lane_bindings VALUES (NEW.provider, NEW.room_id, 'dm', 'x_race', 1, '');
+    await db.execute(`CREATE TRIGGER im_test_race AFTER INSERT ON gateway_im_rooms BEGIN
+      INSERT OR REPLACE INTO gateway_transport_lane_bindings VALUES (NEW.provider, NEW.room_id, 'dm', 'x_race', 1, '');
     END`);
     try {
       await expect(mapImRoom(db, { provider: "slack", roomId: "C_race", threadName: "t", createdBy: "op" })).rejects.toThrow();
-      expect((await db.execute("SELECT COUNT(*) AS n FROM im_rooms WHERE room_id = 'C_race'")).rows[0]?.n).toBe(0);
-      expect((await db.execute("SELECT COUNT(*) AS n FROM transport_lane_bindings WHERE external_chat_id = 'C_race'")).rows[0]?.n).toBe(0);
+      expect((await db.execute("SELECT COUNT(*) AS n FROM gateway_im_rooms WHERE room_id = 'C_race'")).rows[0]?.n).toBe(0);
+      expect((await db.execute("SELECT COUNT(*) AS n FROM gateway_transport_lane_bindings WHERE external_chat_id = 'C_race'")).rows[0]?.n).toBe(0);
     } finally {
       await db.execute("DROP TRIGGER IF EXISTS im_test_race");
     }
@@ -134,7 +136,7 @@ describe("im_identity_links repository", () => {
   it("links an IM user to an existing local principal only", async () => {
     await expect(linkImIdentity(db, { provider: "slack", imUserId: "U_OWNER", principalId: "h_missing", linkedBy: "op" }))
       .rejects.toThrow(/unknown principal/);
-    await db.execute("INSERT INTO principals VALUES ('h_owner','local.human','admin',1)");
+    await db.execute("INSERT INTO gateway_principals VALUES ('h_owner','local.human','admin',1)");
     await linkImIdentity(db, { provider: "slack", imUserId: "U_OWNER", principalId: "h_owner", linkedBy: "op" }, 7);
     expect(await imIdentityLink(db, "slack", "U_OWNER")).toEqual({
       provider: "slack", imUserId: "U_OWNER", principalId: "h_owner", linkedBy: "op", createdAt: 7,
@@ -186,7 +188,7 @@ describe("inbound classification", () => {
   it("identifies self, sibling and own-echo traffic", async () => {
     await createImAccount(db, { accountId: "acct_nimbus", adapter: "slack", provider: "slack", agentId: "a_nimbus", agentName: "nimbus", imUserId: "U_NIMBUS" });
     await createImAccount(db, { accountId: "acct_indigo", adapter: "slack", provider: "slack", agentId: "a_indigo", agentName: "indigo", imUserId: "U_INDIGO" });
-    await db.execute(`INSERT INTO transport_outbox (obligation_id, message_id, provider, external_chat_id, lane_kind,
+    await db.execute(`INSERT INTO gateway_transport_outbox (obligation_id, message_id, provider, external_chat_id, lane_kind,
       lane_name, text, state, external_message_id, created_at) VALUES ('ob','m','slack','C1','thread','t','x','delivered','C1:111',1)`);
     const base = { provider: "slack", accountId: "acct_nimbus", imMessageId: "C1:999" };
     expect(await localImTraffic(db, { ...base, imUserId: "U_NIMBUS" })).toBe("im.self");
@@ -224,9 +226,9 @@ describe("outbound account resolution", () => {
 describe("ingress dedupe window", () => {
   it("prunes dedupe keys older than seven days only", async () => {
     const now = 10 * TRANSPORT_INGRESS_WINDOW_MS;
-    await db.execute({ sql: "INSERT INTO transport_ingress VALUES ('slack','old',?)", args: [now - TRANSPORT_INGRESS_WINDOW_MS - 1] });
-    await db.execute({ sql: "INSERT INTO transport_ingress VALUES ('slack','new',?)", args: [now - 1] });
+    await db.execute({ sql: "INSERT INTO gateway_transport_ingress VALUES ('slack','old',?)", args: [now - TRANSPORT_INGRESS_WINDOW_MS - 1] });
+    await db.execute({ sql: "INSERT INTO gateway_transport_ingress VALUES ('slack','new',?)", args: [now - 1] });
     expect(await pruneTransportIngress(db, now)).toBe(1);
-    expect((await db.execute("SELECT ingress_id FROM transport_ingress")).rows).toMatchObject([{ ingress_id: "new" }]);
+    expect((await db.execute("SELECT ingress_id FROM gateway_transport_ingress")).rows).toMatchObject([{ ingress_id: "new" }]);
   });
 });

@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 
 import type { Client } from "@libsql/client";
 
+import { allocateDurableSequenceId } from "../durableSequences";
+
 export type HookVerdictAction = "allow" | "block" | "modify";
 
 export interface HookVerdictDiffSummary {
@@ -316,18 +318,20 @@ function mapRow(row: Record<string, unknown>): HookVerdictRecord {
   };
 }
 
-/** Durable hook_verdicts repository backed by gateway.db (v11 schema). */
+/** Durable gateway_hook_verdicts repository backed by nexus.db (portable BIGINT sequence IDs). */
 export class GatewayHookVerdictRepo implements HookVerdictStore {
   constructor(private readonly db: Pick<Client, "execute">) {}
 
   async recordVerdict(verdict: NewHookVerdictRecord): Promise<HookVerdictRecord> {
     const { record, diffSummaryJson } = normalizeNewVerdict(verdict);
-    const result = await this.db.execute({
-      sql: `INSERT INTO hook_verdicts (
-              lane_key, seq, invocation_id, hook_id, verdict, reason,
+    const id = await allocateDurableSequenceId(this.db, "gateway_hook_verdicts");
+    await this.db.execute({
+      sql: `INSERT INTO gateway_hook_verdicts (
+              id, lane_key, seq, invocation_id, hook_id, verdict, reason,
               timed_out, duration_ms, raw_sha256, modified_sha256, diff_summary_json, created_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       args: [
+        id,
         record.laneKey,
         record.seq,
         record.invocationId,
@@ -343,7 +347,7 @@ export class GatewayHookVerdictRepo implements HookVerdictStore {
       ],
     });
     return {
-      id: Number(result.lastInsertRowid ?? 0),
+      id,
       ...record,
     };
   }
@@ -359,7 +363,7 @@ export class GatewayHookVerdictRepo implements HookVerdictStore {
     const result = await this.db.execute({
       sql: `SELECT id, lane_key, seq, invocation_id, hook_id, verdict, reason,
                    timed_out, duration_ms, raw_sha256, modified_sha256, diff_summary_json, created_ms
-            FROM hook_verdicts
+            FROM gateway_hook_verdicts
             WHERE lane_key = ? AND seq > ?
             ORDER BY seq ASC, id ASC
             LIMIT ?`,
@@ -374,7 +378,7 @@ export class GatewayHookVerdictRepo implements HookVerdictStore {
     const result = await this.db.execute({
       sql: `SELECT id, lane_key, seq, invocation_id, hook_id, verdict, reason,
                    timed_out, duration_ms, raw_sha256, modified_sha256, diff_summary_json, created_ms
-            FROM hook_verdicts
+            FROM gateway_hook_verdicts
             WHERE hook_id = ?
             ORDER BY created_ms DESC, id DESC
             LIMIT ?`,
@@ -388,7 +392,7 @@ export class GatewayHookVerdictRepo implements HookVerdictStore {
     const result = await this.db.execute({
       sql: `SELECT id, lane_key, seq, invocation_id, hook_id, verdict, reason,
                    timed_out, duration_ms, raw_sha256, modified_sha256, diff_summary_json, created_ms
-            FROM hook_verdicts
+            FROM gateway_hook_verdicts
             ORDER BY id DESC
             LIMIT ?`,
       args: [bounded],

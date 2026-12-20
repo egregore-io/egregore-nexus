@@ -3959,3 +3959,222 @@ async fn cold_root_prompt_settles(receipt_after_stop: bool) {
         "a repeated Stop must not publish a second prompt result"
     );
 }
+
+#[tokio::test]
+async fn mid_turn_and_non_idle_auxiliary_session_start_cannot_hijack_root() {
+    use nexus_contracts::events::WsEvent;
+    use nexus_contracts::ports::EventSink;
+    use nexus_contracts::SessionId;
+    use nexus_harness_antigravity::native::bridge::AntigravityNativeBridgePaths;
+    use nexus_harness_antigravity::native::forwarder::forward_once_with_observations_in_brain_root;
+    use nexus_harness_antigravity::storage::{
+        AntigravityRuntimeLaunch, AntigravityRuntimeStateRepo,
+    };
+    use nexus_store::Store;
+    use std::io::Write;
+    use std::sync::Mutex;
+
+    struct CollectSink(Mutex<Vec<WsEvent>>);
+    #[async_trait]
+    impl EventSink for CollectSink {
+        async fn emit(&self, event: WsEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let brain_root = dir.path().join("brain");
+    let root_conv = "bf915df3-9d31-4f26-b092-f85e43b24be0";
+    let aux_mid_turn = "12d9849a-e27b-4df5-a5d8-523a0ec12a2f";
+    let aux_bg_active = "cc62d0cd-425a-4bd7-a2ab-92319144e4db";
+    let mk_transcript = |cid: &str, model: &str| {
+        let log_dir = brain_root.join(cid).join(".system_generated").join("logs");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let path = log_dir.join("transcript_full.jsonl");
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n",
+                json!({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "source": "MODEL",
+                    "model": model,
+                    "created_at": "2026-12-17T08:38:49Z",
+                    "input_tokens": 5000,
+                    "output_tokens": 50
+                })
+            ),
+        )
+        .unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let root_tpath = mk_transcript(root_conv, "gemini-4-neon-medium");
+    let aux1_tpath = mk_transcript(aux_mid_turn, "gemini-4-hydrogen-low");
+    let aux2_tpath = mk_transcript(aux_bg_active, "gemini-4-hydrogen-low");
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_t1763_no_aux_hijack".into());
+    let paths = AntigravityNativeBridgePaths::from_bridge_dir(dir.path().join("bridge"));
+    std::fs::create_dir_all(&paths.bridge_dir).unwrap();
+    AntigravityRuntimeStateRepo::new(&store)
+        .upsert_launch(AntigravityRuntimeLaunch {
+            runtime_id: session.clone(),
+            bridge_dir: paths.bridge_dir.clone(),
+            antigravity_session_id: None,
+            launch_cwd: dir.path().to_path_buf(),
+            transcript_path: None,
+            bridge_pid: None,
+            add_dirs: Vec::new(),
+            execution_mode: None,
+        })
+        .await
+        .unwrap();
+
+    let sink = Arc::new(CollectSink(Mutex::new(Vec::new())));
+    let completion = Arc::new(AntigravityTurnCompletion::new(
+        None,
+        Some(paths.hook_log_path.clone()),
+    ));
+    let append = |value: serde_json::Value| {
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&paths.hook_log_path)
+            .unwrap();
+        writeln!(f, "{value}").unwrap();
+    };
+
+    // 1. Real Nimbus root starts and opens a foreground turn.
+    append(json!({
+        "event": "SessionStart", "at": 1797496700000_u64,
+        "payload": {
+            "hookEventName": "SessionStart",
+            "conversationId": root_conv,
+            "rootConversationId": root_conv,
+            "modelName": "gemini-4-neon-medium",
+            "transcriptPath": root_tpath
+        }
+    }));
+    append(json!({
+        "event": "PreInvocation", "at": 1797496701000_u64,
+        "payload": {
+            "hookEventName": "PreInvocation",
+            "conversationId": root_conv,
+            "rootConversationId": root_conv,
+            "invocationNum": 0,
+            "modelName": "gemini-4-neon-medium",
+            "transcriptPath": root_tpath
+        }
+    }));
+    forward_once_with_observations_in_brain_root(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        sink.clone(),
+        None,
+        Some(completion.clone()),
+        Some(&brain_root),
+    )
+    .await
+    .unwrap();
+    assert!(!completion.can_rotate_root());
+    let stored0 = AntigravityRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored0.antigravity_session_id.as_deref(), Some(root_conv));
+
+    // 2. While the Nimbus turn is open, an auxiliary Hydrogen invocation emits SessionStart..Stop
+    // with rootConversationId == conversationId. It must NOT hijack or retire root_conv.
+    for ev in ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] {
+        append(json!({
+            "event": ev, "at": 1797496705000_u64,
+            "payload": {
+                "hookEventName": ev,
+                "conversationId": aux_mid_turn,
+                "rootConversationId": aux_mid_turn,
+                "modelName": "gemini-4-hydrogen-low",
+                "transcriptPath": aux1_tpath,
+                "fullyIdle": ev == "Stop"
+            }
+        }));
+    }
+    forward_once_with_observations_in_brain_root(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        sink.clone(),
+        None,
+        Some(completion.clone()),
+        Some(&brain_root),
+    )
+    .await
+    .unwrap();
+    let stored = AntigravityRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.antigravity_session_id.as_deref(),
+        Some(root_conv),
+        "mid-turn auxiliary Hydrogen SessionStart must not hijack Nimbus root"
+    );
+    assert!(
+        !stored.retired_roots.iter().any(|r| r == root_conv),
+        "real Nimbus root must not be retired by mid-turn auxiliary call"
+    );
+
+    // 3. Foreground turn stops with fullyIdle=false (background command still running), and
+    // another auxiliary Hydrogen invocation fires before PostToolUse returns to root_conv.
+    append(json!({
+        "event": "Stop", "at": 1797496710000_u64,
+        "payload": {
+            "hookEventName": "Stop",
+            "conversationId": root_conv,
+            "rootConversationId": root_conv,
+            "modelName": "gemini-4-neon-medium",
+            "fullyIdle": false,
+            "transcriptPath": root_tpath
+        }
+    }));
+    for ev in ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] {
+        append(json!({
+            "event": ev, "at": 1797496711000_u64,
+            "payload": {
+                "hookEventName": ev,
+                "conversationId": aux_bg_active,
+                "rootConversationId": aux_bg_active,
+                "modelName": "gemini-4-hydrogen-low",
+                "transcriptPath": aux2_tpath,
+                "fullyIdle": ev == "Stop"
+            }
+        }));
+    }
+    forward_once_with_observations_in_brain_root(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        sink.clone(),
+        None,
+        Some(completion.clone()),
+        Some(&brain_root),
+    )
+    .await
+    .unwrap();
+    assert!(!completion.can_rotate_root());
+    let stored2 = AntigravityRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored2.antigravity_session_id.as_deref(),
+        Some(root_conv),
+        "fullyIdle=false auxiliary Hydrogen SessionStart must not hijack Nimbus root"
+    );
+    assert!(!stored2.retired_roots.iter().any(|r| r == root_conv));
+}

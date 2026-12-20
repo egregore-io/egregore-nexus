@@ -832,3 +832,134 @@ async fn privileged_writer_sets_role_but_not_default_mode() {
         .expect_err("a privileged agent never changes the approval mode");
     assert_forbidden(refused);
 }
+
+/// T-1615 (D-118a): optional custom avatar metadata on static Nexus agent identity
+/// supports identicon variants and bounded raster images (PNG/JPEG/WebP <= 64 KiB),
+/// rejecting SVG, mismatched magic bytes, unknown keys, and oversized payloads.
+#[tokio::test]
+async fn agent_avatar_metadata_validates_identicon_and_bounded_raster_images() {
+    let store = migrated().await;
+    seed_entities(&store, "nexus").await;
+    let repo = Metadata::new(&store);
+
+    // 1. Identicon variant round-trip and normalization
+    let set_id = repo
+        .merge_patch(
+            "nexus",
+            MetadataEntity::Agent,
+            "a_1",
+            &serde_json::json!({
+                "avatar": { "kind": "identicon", "seed": "  vector-alt-7  ", "palette": "Cobalt" }
+            }),
+            Some(0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        set_id.metadata["avatar"],
+        serde_json::json!({ "kind": "identicon", "seed": "vector-alt-7", "palette": "cobalt" })
+    );
+
+    // 2. Bounded PNG image round-trip over an existing identicon (atomic replacement, no leftover seed/palette)
+    let png_bytes: &[u8] = &[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00];
+    let png_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png_bytes);
+    let set_img = repo
+        .merge_patch(
+            "nexus",
+            MetadataEntity::Agent,
+            "a_1",
+            &serde_json::json!({
+                "avatar": { "kind": "image", "mime": "image/png", "data": png_b64 }
+            }),
+            Some(1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(set_img.metadata["avatar"]["kind"], "image");
+    assert_eq!(set_img.metadata["avatar"]["mime"], "image/png");
+    assert!(set_img.metadata["avatar"].get("seed").is_none());
+
+    // 3. Rejects SVG (XSS guard)
+    let svg_b64 = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        b"<svg onload=alert(1)/>",
+    );
+    assert!(matches!(
+        repo.merge_patch(
+            "nexus",
+            MetadataEntity::Agent,
+            "a_1",
+            &serde_json::json!({
+                "avatar": { "kind": "image", "mime": "image/svg+xml", "data": svg_b64 }
+            }),
+            Some(2),
+        )
+        .await
+        .unwrap_err(),
+        NexusError::Invalid(_)
+    ));
+
+    // 4. Rejects PNG MIME with non-PNG magic bytes
+    assert!(matches!(
+        repo.merge_patch(
+            "nexus",
+            MetadataEntity::Agent,
+            "a_1",
+            &serde_json::json!({
+                "avatar": { "kind": "image", "mime": "image/png", "data": svg_b64 }
+            }),
+            Some(2),
+        )
+        .await
+        .unwrap_err(),
+        NexusError::Invalid(_)
+    ));
+
+    // 5. Rejects oversized PNG (> 64 KiB)
+    let mut big_png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+    big_png.resize(65_537, 0xAB);
+    let big_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &big_png);
+    assert!(matches!(
+        repo.merge_patch(
+            "nexus",
+            MetadataEntity::Agent,
+            "a_1",
+            &serde_json::json!({
+                "avatar": { "kind": "image", "mime": "image/png", "data": big_b64 }
+            }),
+            Some(2),
+        )
+        .await
+        .unwrap_err(),
+        NexusError::Invalid(_)
+    ));
+
+    // 6. Rejects extra unknown keys (keeps Nexus identity strictly minimal)
+    assert!(matches!(
+        repo.merge_patch(
+            "nexus",
+            MetadataEntity::Agent,
+            "a_1",
+            &serde_json::json!({
+                "avatar": { "kind": "identicon", "seed": "ok", "lensExtra": true }
+            }),
+            Some(2),
+        )
+        .await
+        .unwrap_err(),
+        NexusError::Invalid(_)
+    ));
+
+    // 7. Null resets avatar back to default
+    let cleared = repo
+        .merge_patch(
+            "nexus",
+            MetadataEntity::Agent,
+            "a_1",
+            &serde_json::json!({ "avatar": null }),
+            Some(2),
+        )
+        .await
+        .unwrap();
+    assert!(cleared.metadata.get("avatar").is_none());
+}

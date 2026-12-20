@@ -113,8 +113,9 @@ export async function createDirectRecordingReader(config: RecordingConfig, desti
   serviceHealth: RecordingServiceHealth, options: DirectRecordingReaderOptions = {}): Promise<DirectRecordingReader> {
   require(typeof serviceHealth === "function", "recording_health_required");
   const configuration = "recording_configuration_invalid";
-  object(config, ["python", "root", "gatewayUrl"], configuration, ["tokenFile"]);
-  require(absolute(config.python) && absolute(config.root) && gatewayUrl(config.gatewayUrl), configuration);
+  object(config, ["python", "root", "gatewayUrl"], configuration, ["tokenFile", "binary"]);
+  const hasBinary = typeof config.binary === "string" && config.binary.length > 0;
+  require((hasBinary ? absolute(config.binary) : absolute(config.python)) && absolute(config.root) && gatewayUrl(config.gatewayUrl), configuration);
   // A legacy token-file option is inert: it grants no read authority and is never opened or forwarded.
   require(config.tokenFile === undefined || absolute(config.tokenFile), configuration);
   object(destination, ["identity", "generation"], "recording_destination_invalid");
@@ -122,6 +123,7 @@ export async function createDirectRecordingReader(config: RecordingConfig, desti
   object(options, [], configuration, ["maxReaders", "worker", "mode"]);
   require(options.mode === undefined || options.mode === "direct" || options.mode === "hook", configuration);
   const mode = options.mode ?? "direct";
+  require(!hasBinary || mode === "hook", configuration);
   const maximum = options.maxReaders === undefined ? 4 : options.maxReaders;
   require(typeof maximum === "number" && Number.isSafeInteger(maximum) && maximum >= 1 && maximum <= 4, configuration);
   if (options.worker !== undefined) {
@@ -131,17 +133,27 @@ export async function createDirectRecordingReader(config: RecordingConfig, desti
       require(timeout === undefined || typeof timeout === "number" && Number.isSafeInteger(timeout) && timeout > 0, configuration);
     }
   }
-  const owned = { python: config.python, root: config.root, gatewayUrl: config.gatewayUrl };
+  const owned: RecordingConfig = {
+    python: config.python,
+    ...(hasBinary ? { binary: config.binary } : {}),
+    root: config.root,
+    gatewayUrl: config.gatewayUrl,
+  };
   const target = Object.freeze({ identity: destination.identity, generation: destination.generation });
   const workerOptions: WorkerOptions = { ...options.worker, module: mode === "hook" ? "hook_service" : "pipeline_service" };
   try {
-    const executable = await realpath(owned.python);
-    await checkedPath(executable, false, false);
-    if (executable !== owned.python) {
-      await checkedPath(dirname(owned.python), true, false);
-      await checkedPath(join(dirname(dirname(owned.python)), "pyvenv.cfg"), false, false);
+    if (owned.binary) {
+      await checkedPath(owned.binary, false, false);
+      await access(owned.binary, constants.X_OK);
+    } else {
+      const executable = await realpath(owned.python);
+      await checkedPath(executable, false, false);
+      if (executable !== owned.python) {
+        await checkedPath(dirname(owned.python), true, false);
+        await checkedPath(join(dirname(dirname(owned.python)), "pyvenv.cfg"), false, false);
+      }
+      await access(owned.python, constants.X_OK);
     }
-    await access(owned.python, constants.X_OK);
     await checkedPath(owned.root, true, true);
   } catch { throw new RecordingError(configuration); }
 

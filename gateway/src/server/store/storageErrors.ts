@@ -476,10 +476,16 @@ export function classifyTransientStorageError(error: unknown): TransientStorageE
     if (typeof current !== "object") break;
     const record = current as {
       name?: unknown;
+      kind?: unknown;
       code?: unknown;
       rawCode?: unknown;
       cause?: unknown;
     };
+    if (record.name === "GatewayPluginDbError" && typeof record.kind === "string") {
+      if (record.kind === "rate_limited" || record.kind === "timeout") return "sqlite_busy";
+      if (record.kind === "resource_exhausted") return "sqlite_full";
+      if (record.kind === "transport") return "storage_io_error";
+    }
     if (typeof record.name === "string" && NON_STORAGE_ERROR_NAMES.has(record.name)) {
       return null;
     }

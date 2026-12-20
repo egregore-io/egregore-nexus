@@ -118,8 +118,12 @@ pub struct McpHubServiceInstallOptions {
 
 impl Default for McpHubServiceInstallOptions {
     fn default() -> Self {
+        let bind = std::env::var("NEXUS_MCP_HUB_BIND")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_HUB_BIND.to_string());
         Self {
-            bind: DEFAULT_HUB_BIND.to_string(),
+            bind,
             nexus_home: None,
             binary: None,
             no_playwright: false,
@@ -469,7 +473,7 @@ fn stop_registered_unit() -> Result<(), String> {
     Err("MCP hub background services are unsupported on this platform".into())
 }
 
-fn run_cmd(program: &str, args: &[&str]) -> Result<(), String> {
+pub(crate) fn run_cmd(program: &str, args: &[&str]) -> Result<(), String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
     let output = lifecycle_process::run_bounded(
@@ -543,7 +547,7 @@ fn read_definition(path: &Path) -> Result<Option<DefinitionSnapshot>, String> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn replace_definition(path: &Path, contents: &[u8]) -> Result<(), String> {
+pub(crate) fn replace_definition(path: &Path, contents: &[u8]) -> Result<(), String> {
     if contents.len() > MAX_DEFINITION_BYTES {
         return Err("MCP hub service definition exceeds its byte limit".into());
     }
@@ -676,7 +680,7 @@ pub fn windows_registration(spec: &McpHubServiceSpec) -> String {
     )
 }
 
-fn systemd_quote(value: &str) -> String {
+pub(crate) fn systemd_quote(value: &str) -> String {
     format!(
         "\"{}\"",
         value
@@ -686,7 +690,7 @@ fn systemd_quote(value: &str) -> String {
     )
 }
 
-fn xml_escape(value: &str) -> String {
+pub(crate) fn xml_escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")

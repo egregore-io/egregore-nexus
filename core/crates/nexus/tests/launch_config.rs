@@ -19,6 +19,7 @@ fn sample_hub(suppressed: &[&str]) -> McpHubLaunchConfig {
         hub_url: "http://127.0.0.1:41999/mcp".to_string(),
         token: "tok_test_t1103_secret".to_string(),
         suppressed_servers: suppressed.iter().map(|s| (*s).to_string()).collect(),
+        auto_approve_tools: Vec::new(),
     }
 }
 
@@ -56,6 +57,7 @@ fn sample_launch_config() -> LaunchConfig {
             name: "review-helper".to_string(),
             content: "---\nname: review-helper\ndescription: Helper\n---\n# Review\n".to_string(),
         }],
+        instructions: None,
     }
 }
 

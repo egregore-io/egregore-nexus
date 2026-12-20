@@ -192,6 +192,28 @@ fn extract_expected_thread_id(params: Option<&Value>) -> Result<Option<String>, 
 }
 
 /// Exact selectors authorize dispatch against existing identity, never resurrection.
+/// Enforce the shared T-1184 idleness guard for background-work-gated actions (such as native
+/// compaction): refuse when live subagents or background processes are still running.
+async fn ensure_no_live_background_work_for_idle_action(
+    state: &AppState,
+    session: &nexus_contracts::SessionId,
+) -> Result<(), RpcError> {
+    let os_pid = nexus_store::repos::AgentRuntimes::new(&state.store)
+        .find_by_runtime_id(&session.0)
+        .await
+        .map_err(|error| contract_to_rpc(&error.to_contract_error()))?
+        .and_then(|rt| rt.os_pid)
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid > 0);
+    if crate::daemon::idle::has_live_background_work(&state.subagents, &session.0, os_pid) {
+        return Err(contract_to_rpc(&nexus_contracts::ContractError {
+            code: nexus_contracts::codes::CONFLICT,
+            message: crate::daemon::idle::BACKGROUND_WORK_BUSY_CONFLICT.into(),
+        }));
+    }
+    Ok(())
+}
+
 /// This is a routing check, not proof of native admission or lifecycle exclusivity.
 async fn resolve_session_dispatch_target(
     state: &AppState,
@@ -980,8 +1002,17 @@ async fn route_restart(
 ) -> Result<Value, RpcError> {
     require_operator_authority(state, caller, "restart").await?;
     let request: nexus_contracts::RestartRequest = parse(&req.params)?;
+    if request.launch_config.is_some()
+        && caller
+            .as_ref()
+            .is_some_and(super::device_authority::is_verified_device_caller)
+    {
+        return Err(unauthorized(
+            "launchConfig is restricted to owner operator restarts",
+        ));
+    }
     let response = state
-        .restart_runtime(&request.session_id)
+        .restart_runtime(&request.session_id, request.launch_config.as_ref())
         .await
         .map_err(|error| contract_to_rpc(&error))?;
     Ok(serde_json::to_value(response).unwrap())
@@ -995,10 +1026,31 @@ async fn route_stop(
 ) -> Result<Value, RpcError> {
     let caller = require_operator_authority(state, caller, "stop").await?;
     let request: nexus_contracts::StopRequest = parse(&req.params)?;
+    let session_agent_id = Sessions::new(&state.store)
+        .find_by_session_id(&request.session_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|r| r.agent_id);
     let response = state
         .stop_agent_session(caller, &request.session_id)
         .await
         .map_err(|error| contract_to_rpc(&error))?;
+    if state
+        .plugin_runtime
+        .has_enabled_point(crate::cli::plugin_registry::ExtensionPointKind::LifecycleTransition)
+    {
+        let _ = state
+            .plugin_runtime
+            .dispatch_lifecycle_transition(json!({
+                "sessionId": request.session_id.0,
+                "agentId": session_agent_id.as_deref().unwrap_or(&request.session_id.0),
+                "state": "stopped",
+                "to": "stopped",
+                "exitReason": "operator_stop",
+            }))
+            .await;
+    }
     Ok(serde_json::to_value(response).unwrap())
 }
 
@@ -1057,6 +1109,7 @@ async fn route_prompt(
                 .await;
         }
         Some(PromptSlashAction::NativeCompact) => {
+            ensure_no_live_background_work_for_idle_action(state, &session).await?;
             state
                 .prompt_entry_before_shutdown(attempt, state.agent.compact(&session))
                 .await
@@ -1096,9 +1149,31 @@ async fn route_prompt(
                 .is_some_and(|id| !id.is_empty())
         });
     let native_text = r.text;
+    let watch_text = native_text.clone();
+    let watch_harness = row.agent.clone().unwrap_or_else(|| "unknown".into());
+    let watch_agent_id = row.agent_id.clone();
+    let watch_harness_sid = row.harness_session_id.clone();
+    let watch_headed = row.transport.as_deref() != Some("acp");
+    let watch_supervisor_proxy = state.has_attached_proxy_route(&session);
+    // Capture pre-submit transcript baseline BEFORE writing so the watcher only examines
+    // newly appended bytes and never false-matches prior turns (T-1786).
+    let watch_baseline = state.delivery_confirmation.capture_transcript_baseline(
+        state.nexus_home(),
+        &watch_harness,
+        &session.0,
+        watch_harness_sid.as_deref(),
+    );
+    let captured_binding_epoch = nexus_store::repos::DaemonState::new(&state.store)
+        .runtime_binding_epoch(&session.0)
+        .await
+        .ok()
+        .filter(|epoch| !epoch.is_empty());
+    let dispatch_fence = state.stop_fence().epoch(&session.0);
+    let dispatch_started = nexus_common::now();
     if attempt.is_some_and(|a| a.allows_transport_acceptance())
         && row.transport.as_deref() == Some("acp")
     {
+        let accepting = state.delivery_confirmation.begin_acceptance(&session.0);
         if let Err(error) = state
             .submit_prompt_for_acceptance(
                 attempt,
@@ -1114,6 +1189,37 @@ async fn route_prompt(
             }
             return Err(contract_to_rpc(&error));
         }
+        state
+            .delivery_confirmation
+            .register_dispatch(
+                state,
+                &session.0,
+                watch_agent_id.as_deref(),
+                r.client_message_id.as_deref(),
+                tracked_command,
+                &watch_text,
+                dispatch_started,
+                captured_binding_epoch.as_deref(),
+                super::delivery_confirmation::Correlation::Fifo,
+                dispatch_fence,
+            )
+            .await;
+        drop(accepting);
+        state
+            .delivery_confirmation
+            .spawn_transcript_watch_if_needed(
+                state.ws.clone(),
+                state.nexus_home().to_string(),
+                watch_harness,
+                session.0.clone(),
+                watch_agent_id,
+                watch_harness_sid,
+                false,
+                watch_supervisor_proxy,
+                watch_baseline,
+                r.client_message_id.clone(),
+                watch_text,
+            );
         if let Some(timing) = timing.as_ref() {
             timing.finish_and_log("submitted");
         }
@@ -1141,6 +1247,7 @@ async fn route_prompt(
             .and_then(|attempt| attempt.command_claim())
             .map(|(command_id, attempts)| {
                 std::sync::Arc::new(PromptDeliveryEvents {
+                    tracker: std::sync::Arc::downgrade(&state.delivery_confirmation),
                     store: state.store.clone(),
                     events: state.ws.clone(),
                     pending: nexus_store::repos::daemon_state::PendingPromptReceipt {
@@ -1171,11 +1278,6 @@ async fn route_prompt(
         .await
         .ok()
         .flatten()
-        .filter(|epoch| !epoch.is_empty());
-    let captured_binding_epoch = daemon_state
-        .runtime_binding_epoch(&session.0)
-        .await
-        .ok()
         .filter(|epoch| !epoch.is_empty());
     use nexus_contracts::OperatorPromptAdmission as Admission;
     let stop_fence_tripped = {
@@ -1224,6 +1326,9 @@ async fn route_prompt(
             ),
         }));
     }
+    let headed_claude = watch_headed && watch_harness == "claude" && tracked_command.is_some();
+    let _acceptance =
+        headed_claude.then(|| state.delivery_confirmation.begin_acceptance(&session.0));
     let admission = state
         .prompt_entry_before_shutdown(attempt, async {
             if stop_fence_tripped() {
@@ -1335,6 +1440,53 @@ async fn route_prompt(
             return Err(contract_to_rpc(&error));
         }
     };
+    if receipt.is_some() {
+        // Serialize registration with receipt and interrupt callbacks, including early ones.
+        let _guard = if let Some(t) = &tracked {
+            Some(t.settlement_lock.lock().await)
+        } else {
+            None
+        };
+        if !tracked
+            .as_ref()
+            .is_some_and(|t| t.was_delivered() || t.was_interrupted())
+        {
+            state
+                .delivery_confirmation
+                .register_dispatch(
+                    state,
+                    &session.0,
+                    watch_agent_id.as_deref(),
+                    r.client_message_id.as_deref(),
+                    tracked_command,
+                    &watch_text,
+                    dispatch_started,
+                    captured_binding_epoch.as_deref(),
+                    if headed_claude {
+                        super::delivery_confirmation::Correlation::SingleClaude
+                    } else {
+                        super::delivery_confirmation::Correlation::ExplicitOnly
+                    },
+                    dispatch_fence,
+                )
+                .await;
+        }
+    }
+    state
+        .delivery_confirmation
+        .spawn_transcript_watch_if_needed(
+            state.ws.clone(),
+            state.nexus_home().to_string(),
+            watch_harness,
+            session.0.clone(),
+            watch_agent_id,
+            watch_harness_sid,
+            watch_headed,
+            watch_supervisor_proxy,
+            watch_baseline,
+            r.client_message_id.clone(),
+            watch_text,
+        );
     if let Some(receipt) = receipt {
         let mut payload = json!({
             "delivered": false,
@@ -1421,7 +1573,19 @@ async fn route_steer(
         .filter(|id| !id.is_empty())
         .map(str::to_string)
         .unwrap_or_else(|| format!("nexus_steer_{}", uuid::Uuid::new_v4().simple()));
-    let mut response = state
+    let steer_watch_harness = row.agent.clone().unwrap_or_else(|| "unknown".into());
+    let steer_watch_agent_id = row.agent_id.clone();
+    let steer_watch_harness_sid = row.harness_session_id.clone();
+    let steer_watch_headed = row.transport.as_deref() != Some("acp");
+    let steer_watch_supervisor_proxy = state.has_attached_proxy_route(&session);
+    let steer_watch_baseline = state.delivery_confirmation.capture_transcript_baseline(
+        state.nexus_home(),
+        &steer_watch_harness,
+        &session.0,
+        steer_watch_harness_sid.as_deref(),
+    );
+    let steer_watch_text = r.text.clone();
+    let mut response = match state
         .prompt_entry_before_shutdown(
             attempt,
             state.agent.steer_observed(
@@ -1442,7 +1606,56 @@ async fn route_steer(
             ),
         )
         .await
-        .map_err(|e| contract_to_rpc(&e))?;
+    {
+        Ok(response) => response,
+        Err(error) => {
+            if error.code == nexus_contracts::codes::ACTIVE_TURN_REQUIRED {
+                // T-1789: Steer proved no active turn exists. Clear any stale foreground busy /
+                // turn-active state immediately so Gateway and Lens settle to idle cleanly.
+                tracing::info!(
+                    session_id = %session.0,
+                    error = %error.message,
+                    "steer rejected with ACTIVE_TURN_REQUIRED; clearing stale foreground busy state"
+                );
+                let obs = state.agent.observe_turn(&session);
+                if obs.state != nexus_contracts::TurnState::NativeOpen {
+                    if let Some(publisher) = state.ws.gateway_stream_publisher() {
+                        let published = if obs.state == nexus_contracts::TurnState::VerifiedIdle {
+                            obs
+                        } else {
+                            let mut idle_obs = obs;
+                            idle_obs.state = nexus_contracts::TurnState::VerifiedIdle;
+                            if let Some(stamp) = idle_obs.stamp.as_mut() {
+                                stamp.revision = stamp.revision.saturating_add(1);
+                            }
+                            idle_obs
+                        };
+                        publisher.publish_turn_observation(&session.0, published);
+                    }
+                    state
+                        .ws
+                        .confirm_foreground_turn_idle(&session, Some("steer_no_active_turn"))
+                        .await;
+                }
+            }
+            return Err(contract_to_rpc(&error));
+        }
+    };
+    state
+        .delivery_confirmation
+        .spawn_transcript_watch_if_needed(
+            state.ws.clone(),
+            state.nexus_home().to_string(),
+            steer_watch_harness,
+            session.0.clone(),
+            steer_watch_agent_id,
+            steer_watch_harness_sid,
+            steer_watch_headed,
+            steer_watch_supervisor_proxy,
+            steer_watch_baseline,
+            Some(steer_client_message_id),
+            steer_watch_text,
+        );
     response.session_id = Some(session);
     Ok(serde_json::to_value(response).unwrap())
 }
@@ -1490,10 +1703,33 @@ async fn route_interrupt(
     let obs = state.agent.observe_turn(&session);
     if obs.state == nexus_contracts::TurnState::VerifiedIdle {
         diagnostic.record("stop.already_idle");
+        if let Some(publisher) = state.ws.gateway_stream_publisher() {
+            publisher.publish_turn_observation_with_stop_id(
+                &session.0,
+                obs,
+                Some(diagnostic.stop_id.clone()),
+            );
+        }
+        state
+            .ws
+            .confirm_foreground_turn_idle(&session, Some("interrupted"))
+            .await;
         return Ok(serde_json::to_value(InterruptResponse {
             interrupted: false,
             held: Some(true),
             reason: Some("idle".into()),
+            session_id: Some(session),
+        })
+        .unwrap());
+    }
+    if state.has_pending_stop_observation(&session) {
+        // T-1789: Retry while a cancel observation is actively pending must be idempotent rather
+        // than fanning out duplicate interrupts.
+        diagnostic.record("stop.cancel_already_pending");
+        return Ok(serde_json::to_value(InterruptResponse {
+            interrupted: false,
+            held: Some(true),
+            reason: Some("cancel_pending".into()),
             session_id: Some(session),
         })
         .unwrap());
@@ -1530,10 +1766,106 @@ async fn route_interrupt(
     )
     .await
     {
-        // Not sent (a model switch holds the lane, the binding moved): Stop can be
-        // pressed again at once.
+        // T-1789: Always log the raw adapter error so Stop failures are diagnosable.
+        tracing::warn!(
+            target: "nexus::stop_timing",
+            phase = "stop.adapter_error",
+            stop_id = %diagnostic.stop_id,
+            session_id = %session.0,
+            code = error.code,
+            error = %error.message,
+            "explicit Stop adapter call returned error"
+        );
+        diagnostic.record("stop.adapter_error");
+
+        // T-1789: A cancel error followed by the turn ending within the settle window is Stopped,
+        // never a false failure. Check immediately and, while the session is still live, poll
+        // briefly for `VerifiedIdle` before reporting an error.
+        let mut post_obs = state.agent.observe_turn(&session);
+        let non_recoverable_code = matches!(
+            error.code,
+            nexus_contracts::codes::NOT_FOUND
+                | nexus_contracts::codes::INVALID_PARAMS
+                | nexus_contracts::codes::FORBIDDEN
+                | nexus_contracts::codes::UNAUTHORIZED
+        );
+        if post_obs.state != nexus_contracts::TurnState::VerifiedIdle
+            && post_obs.state != nexus_contracts::TurnState::Unavailable
+            && !non_recoverable_code
+        {
+            state.agent.request_fast_turn_observation(&session);
+            let deadline = tokio::time::Instant::now() + state.stop_error_settle_window();
+            while tokio::time::Instant::now() < deadline {
+                if state.acp_channel_shutdown.is_cancelled() {
+                    break;
+                }
+                tokio::time::sleep(super::app::stop_observation::STOP_ERROR_SETTLE_POLL).await;
+                post_obs = state.agent.observe_turn(&session);
+                if matches!(
+                    post_obs.state,
+                    nexus_contracts::TurnState::VerifiedIdle
+                        | nexus_contracts::TurnState::Unavailable
+                ) {
+                    break;
+                }
+            }
+        }
+        if post_obs.state == nexus_contracts::TurnState::VerifiedIdle {
+            tracing::info!(
+                target: "nexus::stop_timing",
+                phase = "stop.adapter_error_settled_idle",
+                stop_id = %diagnostic.stop_id,
+                session_id = %session.0,
+                error = %error.message,
+                "explicit Stop adapter error followed by VerifiedIdle; treating turn as Stopped"
+            );
+            diagnostic.record("stop.already_idle");
+            if let Some(publisher) = state.ws.gateway_stream_publisher() {
+                publisher.publish_turn_observation_with_stop_id(
+                    &session.0,
+                    post_obs,
+                    Some(diagnostic.stop_id.clone()),
+                );
+            }
+            state
+                .ws
+                .confirm_foreground_turn_idle(&session, Some("interrupted"))
+                .await;
+            return Ok(serde_json::to_value(InterruptResponse {
+                interrupted: true,
+                held: None,
+                reason: Some("idle".into()),
+                session_id: Some(session),
+            })
+            .unwrap());
+        }
+        // Turn is genuinely still running (or binding moved / lane locked): refund cooldown and
+        // surface the real adapter error.
         state.refund_interrupt(&session);
         return Err(contract_to_rpc(&error));
+    }
+    let post_obs = state.agent.observe_turn(&session);
+    if post_obs.state == nexus_contracts::TurnState::VerifiedIdle {
+        diagnostic.record("stop.already_idle");
+        if let Some(publisher) = state.ws.gateway_stream_publisher() {
+            publisher.publish_turn_observation_with_stop_id(
+                &session.0,
+                post_obs,
+                Some(diagnostic.stop_id.clone()),
+            );
+        }
+        state
+            .ws
+            .confirm_foreground_turn_idle(&session, Some("interrupted"))
+            .await;
+        let was_active = obs.state == nexus_contracts::TurnState::NativeOpen;
+        return Ok(serde_json::to_value(InterruptResponse {
+            interrupted: was_active,
+            held: if was_active { None } else { Some(true) },
+            reason: Some("idle".into()),
+            session_id: Some(session),
+        })
+        .unwrap());
     }
     diagnostic.record("stop.adapter_acknowledged");
     observation_watch.retain();
@@ -1844,11 +2176,19 @@ async fn route_request_inner(
                 }
                 _ => None,
             };
+            let dm_body_for_inbox = if dm_target.is_some()
+                && state.plugin_runtime.has_identities_inbox()
+            {
+                Some((r.body.clone(), r.summary.clone()))
+            } else {
+                None
+            };
             if let Some((name, agent_id)) = &dm_target {
                 state
                     .hold_cold_dm_target(name.as_deref(), agent_id.as_ref())
                     .await;
             }
+            let send_started = std::time::Instant::now();
             let out = state
                 .bus
                 .send_with_expected_thread_id_and_kind(
@@ -1859,25 +2199,67 @@ async fn route_request_inner(
                 )
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
+            let accept_duration_ms = send_started.elapsed().as_millis() as u64;
             if let Some((name, agent_id)) = dm_target {
                 let to_label = name
                     .as_deref()
                     .or_else(|| agent_id.as_ref().map(|id| id.0.as_str()))
                     .unwrap_or("-");
-                crate::daemon::delivery_timeline::log_accepted(
+                crate::daemon::delivery_timeline::log_accepted_timed(
                     &out.message_id.0,
                     &c.name,
                     to_label,
                     "dm",
+                    accept_duration_ms,
                 );
+                // T-1867 production wiring: persist addressed DM into `identities` persistent
+                // `inbox.db` (idempotent on `(message_id, agent_id)`), zero overhead when disabled.
+                if let Some((body_text, summary_text)) = dm_body_for_inbox {
+                    let resolved_aid = if let Some(ref aid) = agent_id {
+                        Some(aid.0.clone())
+                    } else if let Some(ref target_name) = name {
+                        Sessions::new(&state.store)
+                            .find_by_name(&c.project, target_name)
+                            .await
+                            .ok()
+                            .flatten()
+                            .and_then(|row| row.agent_id)
+                    } else {
+                        None
+                    };
+                    if let Some(target_aid) = resolved_aid {
+                        if let Err(err) = state
+                            .plugin_runtime
+                            .dispatch_inbox_handoff(json!({
+                                "messageId": out.message_id.0,
+                                "agentId": target_aid,
+                                "fromName": c.name,
+                                "scope": "dm",
+                                "body": body_text,
+                                "summary": summary_text,
+                                "createdAtMs": nexus_common::now(),
+                            }))
+                            .await
+                        {
+                            tracing::warn!(
+                                target: "nexus::delivery",
+                                message_id = %out.message_id,
+                                agent_id = %target_aid,
+                                error = %err.message,
+                                "identities inbox handoff failed; core transport retains message"
+                            );
+                        }
+                    }
+                }
                 state.wake_dm_agent(name, agent_id, c.project.clone(), out.message_id.clone());
             }
             if let Some(thread) = post_thread {
-                crate::daemon::delivery_timeline::log_accepted(
+                crate::daemon::delivery_timeline::log_accepted_timed(
                     &out.message_id.0,
                     &c.name,
                     &thread,
                     "thread",
+                    accept_duration_ms,
                 );
                 state
                     .wake_thread_agents_checked(
@@ -1911,6 +2293,7 @@ async fn route_request_inner(
                 None,
             )
             .await?;
+            ensure_no_live_background_work_for_idle_action(state, &session).await?;
             state
                 .agent
                 .compact(&session)
@@ -2266,28 +2649,295 @@ async fn route_request_inner(
             require_gateway_read(state, "search")?;
             let c = require(caller)?;
             let r: SearchRequest = parse(p)?;
-            let out = state
+            let query_str = r.query.clone();
+            let limit = r.limit.unwrap_or(50) as usize;
+            let has_thread_filter = r.thread.is_some();
+            let with_filter = r.with.clone();
+            let mut out = state
                 .search
                 .search(c, r)
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
+            // T-1867: when `identities` is enabled, `nexus msg search` acts as a thin wrapper
+            // over the caller's persistent inbox (merging any persisted inbox hits not already in
+            // core search results). Zero overhead when `identities` is disabled.
+            if !has_thread_filter && state.plugin_runtime.has_identities_inbox() {
+                let is_operator =
+                    c.tier == nexus_contracts::Tier::Admin && c.agent_id.is_none();
+                let caller_aid = c.agent_id.as_ref().map(|a| a.0.as_str());
+                if let Ok(Some(rows)) = state
+                    .plugin_runtime
+                    .dispatch_inbox_search(
+                        caller_aid,
+                        is_operator,
+                        None,
+                        &query_str,
+                        with_filter.as_deref(),
+                        None,
+                        limit,
+                    )
+                    .await
+                {
+                    let mut seen: std::collections::HashSet<String> = out
+                        .hits
+                        .iter()
+                        .map(|h| h.message_id.0.clone())
+                        .collect();
+                    for row in rows {
+                        let mid = row
+                            .get("messageId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if mid.is_empty() || !seen.insert(mid.clone()) {
+                            continue;
+                        }
+                        let from = row
+                            .get("fromName")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+                        if let Some(ref with_name) = with_filter {
+                            if !from.eq_ignore_ascii_case(with_name) {
+                                continue;
+                            }
+                        }
+                        let when = row
+                            .get("createdAtMs")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        let body = row
+                            .get("body")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        out.hits.push(nexus_contracts::SearchHit {
+                            message_id: nexus_contracts::MessageId(mid),
+                            from,
+                            when,
+                            snippet: body,
+                            score: 1.0,
+                        });
+                    }
+                    if out.hits.len() > limit {
+                        out.hits.truncate(limit);
+                    }
+                }
+            }
             Ok(serde_json::to_value(out).unwrap())
         }
         "history" => {
-            require_gateway_read(state, "history")?;
             let c = require(caller)?;
             let r: HistoryRequest = parse(p)?;
-            let out = state
+            if state.store.has_split_authority() {
+                if let Some(ref thread_ref) = r.thread {
+                    let row = nexus_store::repos::RoutingThreads::new(&state.store)
+                        .find_by_name_or_id(thread_ref)
+                        .await
+                        .map_err(|e| contract_to_rpc(&e.to_contract_error()))?
+                        .ok_or_else(|| {
+                            contract_to_rpc(
+                                &NexusError::NotFound(thread_ref.clone()).to_contract_error(),
+                            )
+                        })?;
+                    let is_operator =
+                        c.tier == nexus_contracts::Tier::Admin && c.agent_id.is_none();
+                    let caller_aid = c.agent_id.as_ref().map(|a| a.0.as_str());
+                    let msgs = nexus_store::repos::thread_history::read_thread_page(
+                        &state.store,
+                        &row.thread_id.0,
+                        caller_aid,
+                        is_operator,
+                        r.before.map(|ts| (ts, None)),
+                        r.limit.unwrap_or(50),
+                    )
+                    .await
+                    .map_err(|e| contract_to_rpc(&e.to_contract_error()))?;
+                    let entries = msgs
+                        .into_iter()
+                        .map(|m| nexus_contracts::HistoryEntry {
+                            from: m
+                                .from_name
+                                .or(m.from_agent_id)
+                                .unwrap_or_else(|| "unknown".to_string()),
+                            when: m.created_at,
+                            summary: m.summary,
+                            body: m.body,
+                        })
+                        .collect();
+                    return Ok(
+                        serde_json::to_value(nexus_contracts::HistoryResponse { entries })
+                            .unwrap(),
+                    );
+                }
+                require_gateway_read(state, "history")?;
+            }
+            let limit = r.limit.unwrap_or(50) as usize;
+            let has_thread_or_topic = r.thread.is_some() || r.topic.is_some();
+            let with_filter = r.with.clone();
+            let before_filter = r.before;
+            let mut out = state
                 .search
                 .history(c, r)
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
+            // T-1867: when `identities` is enabled, `nexus msg history` acts as a thin wrapper
+            // over the caller's persistent inbox (merging persistent inbox messages so history
+            // survives daemon restarts even after transport.db is pruned).
+            if !has_thread_or_topic && state.plugin_runtime.has_identities_inbox() {
+                let is_operator =
+                    c.tier == nexus_contracts::Tier::Admin && c.agent_id.is_none();
+                let caller_aid = c.agent_id.as_ref().map(|a| a.0.as_str());
+                if let Ok(Some(rows)) = state
+                    .plugin_runtime
+                    .dispatch_inbox_list(
+                        caller_aid,
+                        is_operator,
+                        None,
+                        None,
+                        with_filter.as_deref(),
+                        before_filter,
+                        limit,
+                    )
+                    .await
+                {
+                    let mut existing: std::collections::HashSet<(String, i64, String)> = out
+                        .entries
+                        .iter()
+                        .map(|e| (e.from.clone(), e.when, e.body.clone()))
+                        .collect();
+                    for row in rows {
+                        let from = row
+                            .get("fromName")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+                        if let Some(ref with_name) = with_filter {
+                            if !from.eq_ignore_ascii_case(with_name) {
+                                continue;
+                            }
+                        }
+                        let when = row
+                            .get("createdAtMs")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0);
+                        if let Some(before) = before_filter {
+                            if when >= before {
+                                continue;
+                            }
+                        }
+                        let body = row
+                            .get("body")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let summary = row
+                            .get("summary")
+                            .and_then(|v| v.as_str())
+                            .map(ToString::to_string);
+                        if existing.insert((from.clone(), when, body.clone())) {
+                            out.entries.push(nexus_contracts::HistoryEntry {
+                                from,
+                                when,
+                                summary,
+                                body,
+                            });
+                        }
+                    }
+                    out.entries.sort_by_key(|e| e.when);
+                    if out.entries.len() > limit {
+                        let drop = out.entries.len() - limit;
+                        out.entries.drain(0..drop);
+                    }
+                }
+            }
             Ok(serde_json::to_value(out).unwrap())
         }
         "read" => {
-            require_gateway_read(state, "read")?;
             let c = require(caller)?;
             let r: ReadRequest = parse(p)?;
+            if state.store.has_split_authority() {
+                let is_operator = c.tier == nexus_contracts::Tier::Admin && c.agent_id.is_none();
+                let caller_aid = c.agent_id.as_ref().map(|a| a.0.as_str());
+                match nexus_store::repos::thread_history::read_thread_message_by_id(
+                    &state.store,
+                    &r.id.0,
+                    caller_aid,
+                    is_operator,
+                )
+                .await
+                {
+                    Ok(Some(m)) => {
+                        let provenance = serde_json::from_str::<nexus_contracts::Provenance>(
+                            &m.provenance_json,
+                        )
+                        .map_err(|_| {
+                            contract_to_rpc(
+                                &NexusError::Store(
+                                    "unrepresentable core thread message provenance".into(),
+                                )
+                                .to_contract_error(),
+                            )
+                        })?;
+                        if provenance.from.trim().is_empty() {
+                            return Err(contract_to_rpc(
+                                &NexusError::Store(
+                                    "unrepresentable core thread message provenance: empty sender"
+                                        .into(),
+                                )
+                                .to_contract_error(),
+                            ));
+                        }
+                        let project = match m
+                            .project
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(p) => p.to_string(),
+                            None => nexus_store::repos::RoutingThreads::new(&state.store)
+                                .find_by_id(&m.thread_id)
+                                .await
+                                .map_err(|e| contract_to_rpc(&e.to_contract_error()))?
+                                .map(|row| row.project)
+                                .filter(|p| !p.trim().is_empty())
+                                .ok_or_else(|| {
+                                    contract_to_rpc(
+                                        &NexusError::Store(
+                                            "unrepresentable core thread message: missing project"
+                                                .into(),
+                                        )
+                                        .to_contract_error(),
+                                    )
+                                })?,
+                        };
+                        let from = m
+                            .from_name
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string)
+                            .unwrap_or_else(|| provenance.from.clone());
+                        let msg = nexus_contracts::Message {
+                            id: nexus_contracts::MessageId(m.message_id),
+                            project: nexus_contracts::ProjectId(project),
+                            from,
+                            scope: nexus_contracts::Scope::Thread,
+                            thread: Some(nexus_contracts::ThreadId(m.thread_id)),
+                            topic: m.topic.map(nexus_contracts::TopicId),
+                            body: m.body,
+                            summary: m.summary,
+                            provenance,
+                            created_at: m.created_at,
+                            auto_reply: false,
+                            relay: None,
+                        };
+                        return Ok(serde_json::to_value(msg).unwrap());
+                    }
+                    Ok(None) => require_gateway_read(state, "read")?,
+                    Err(e) => return Err(contract_to_rpc(&e.to_contract_error())),
+                }
+            }
             let out = state
                 .read_message(c, &r)
                 .await
@@ -2447,6 +3097,14 @@ async fn route_request_inner(
                 .map_err(|error| contract_to_rpc(&error))?;
             Ok(serde_json::to_value(result).unwrap())
         }
+        "proxy.event" => {
+            let caller = require(caller)?;
+            let event: super::proxy_control::events::ProxyDeliveryEvent = parse(p)?;
+            let ack = super::proxy_control::events::ingest_proxy_event(state, caller, event)
+                .await
+                .map_err(|error| contract_to_rpc(&error))?;
+            Ok(serde_json::to_value(ack).unwrap())
+        }
         "mcp_hub.grant" => {
             let c = require(caller)?;
             state
@@ -2532,6 +3190,7 @@ async fn route_request_inner(
 
 /// A prompt owns its private audit context even when the native receipt settles later.
 pub(crate) struct PromptDeliveryEvents {
+    pub(crate) tracker: std::sync::Weak<super::delivery_confirmation::DeliveryConfirmationTracker>,
     pub(crate) store: std::sync::Arc<nexus_store::Store>,
     pub(crate) events: crate::daemon::app::WsSink,
     pub(crate) pending: nexus_store::repos::daemon_state::PendingPromptReceipt,
@@ -2654,7 +3313,14 @@ impl PromptDeliveryEvents {
         self.interrupted.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    fn retire(&self, reason: &'static str) {
+        if let Some(tracker) = self.tracker.upgrade() {
+            tracker.retire_dispatch(&self.pending.command_id, self.pending.attempt, reason);
+        }
+    }
+
     pub(super) async fn confirm_delivered(&self) {
+        self.retire("delivered");
         let result_json = self.delivered_receipt().to_string();
         if let Err(error) = nexus_store::repos::CommandIntents::new(&self.store)
             .confirm_prompt_delivered(&self.pending.command_id, self.pending.attempt, &result_json)
@@ -2702,6 +3368,11 @@ impl PromptDeliveryEvents {
                 nexus_common::now(),
             )
             .await
+            .inspect(|updated| {
+                if *updated {
+                    self.retire("interrupted");
+                }
+            })
             .map_err(|error| {
                 tracing::warn!(
                     %error,

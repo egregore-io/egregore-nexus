@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { createHash } from "node:crypto";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { createServer, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -82,6 +83,7 @@ async function createBusNode(
 ): Promise<BusNodeHarness> {
   const folder = await mkdtemp(join(tmpdir(), `nexus-peer-bus-${name}-`));
   const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
+  await applyGatewayDurableTestSchema(db);
   const bus = new GatewayChangeBus();
   const threads = new Map<string, LocalThreadState>();
   const receivedDms: BusNodeHarness["receivedDms"] = [];
@@ -508,7 +510,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     await seedLocalAgent(desk.db, { agentId: "a_sender", name: "sender" });
     await seedLocalAgent(box2.db, { agentId: "a_receiver", name: "receiver" });
     await connectPair(desk, box2, "talk");
-    await waitFor(async () => (await desk.db.execute("SELECT 1 FROM peer_remote_agents WHERE agent_id = 'a_receiver'")).rows.length === 1);
+    await waitFor(async () => (await desk.db.execute("SELECT 1 FROM gateway_peer_remote_agents WHERE agent_id = 'a_receiver'")).rows.length === 1);
     const notifications: Array<{ request: unknown; caller?: GatewayCallerIdentity }> = [];
     const submit = desk.commands.submit;
     desk.commands.submit = async <T>(kind: string, req: unknown, caller?: GatewayCallerIdentity, opts?: { idempotencyKey?: string }): Promise<T> => {
@@ -521,7 +523,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     }, { name: "sender", project: "default", kind: Kind.Agent, agentId: "a_sender", tier: Tier.Agent }, "t1032-original");
     expect(ack?.messageId).toBeTruthy();
     expect(notifications).toHaveLength(0);
-    const original = await desk.db.execute({ sql: "SELECT * FROM peer_dm_deliveries WHERE local_message_id = ?", args: [ack!.messageId] });
+    const original = await desk.db.execute({ sql: "SELECT * FROM gateway_peer_dm_deliveries WHERE local_message_id = ?", args: [ack!.messageId] });
     const remoteId = String(original.rows[0]!.remote_message_id);
     await applyCanonicalProjection(box2.db, {
       version: 1, daemonEpoch: "t1032-terminal-error", seq: 1, eventId: "t1032-error", occurredAt: Date.now(), kind: "delivery.settled",
@@ -535,7 +537,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     expect(notice.body).not.toContain("PRIVATE_PROVIDER_ERROR");
     expect(notifications[0]!.caller?.kind).toBe(Kind.Notification);
     expect(box2.receivedDms).toHaveLength(1);
-    expect((await desk.db.execute({ sql: "SELECT remote_message_id FROM peer_dm_deliveries WHERE local_message_id = ?", args: [ack!.messageId] })).rows[0]!.remote_message_id).toBe(remoteId);
+    expect((await desk.db.execute({ sql: "SELECT remote_message_id FROM gateway_peer_dm_deliveries WHERE local_message_id = ?", args: [ack!.messageId] })).rows[0]!.remote_message_id).toBe(remoteId);
   });
 
   it("deterministic precommit refusals are typed and sanitized; unknown acceptance failures remain uncertain", async () => {
@@ -567,7 +569,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     await connectPair(desk, box2);
 
     await waitFor(async () => {
-      const members = await desk.db.execute("SELECT 1 FROM peer_remote_agents WHERE agent_id = 'a_box2_claude'");
+      const members = await desk.db.execute("SELECT 1 FROM gateway_peer_remote_agents WHERE agent_id = 'a_box2_claude'");
       return members.rows.length === 1;
     });
 
@@ -879,7 +881,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     await connectPair(desk, box2);
 
     await waitFor(async () => {
-      const rows = await desk.db.execute("SELECT 1 FROM peer_remote_agents WHERE agent_id = 'a_box2_claude'");
+      const rows = await desk.db.execute("SELECT 1 FROM gateway_peer_remote_agents WHERE agent_id = 'a_box2_claude'");
       return rows.rows.length === 1;
     });
 
@@ -962,7 +964,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     await new Promise((resolve) => setTimeout(resolve, 120));
     expect(box2.receivedDms).toHaveLength(1); // 1 inbound from owner@desk (outbound went synchronously to desk)
 
-    // 4. Disconnect peer link -> DM and thread member add fail closed with 503 `peer_unreachable`.
+    // 4. Disconnect peer link -> DM queues (T-1680 store-and-forward) while thread member add fails closed with 503.
     await box2.manager.stop();
     await box2.stopServer();
     await waitFor(() => !desk.manager.isPeerConnected("box2"));
@@ -978,7 +980,11 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
       },
       routerDepsFor(desk),
     );
-    expect(downDmRes.status).toBe(503);
+    expect(downDmRes.status).toBe(201);
+    expect(downDmRes.body).toMatchObject({
+      queued: true,
+      deliveryStatus: "waiting_for_peer",
+    });
 
     await desk.commands.submit(
       COMMAND_KINDS.threadCreate,
@@ -1022,7 +1028,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     // 2. Incomplete share row (`thread_id IS NULL`) MUST NOT act as consent (409 thread_identity_mismatch).
     await box2.commands.submit(COMMAND_KINDS.threadCreate, { name: "null-share" }, humanCaller("owner"));
     await box2.db.execute({
-      sql: "INSERT INTO peer_shared_threads (thread_name, node_name, thread_id, created_at) VALUES ('null-share', 'desk', NULL, ?)",
+      sql: "INSERT INTO gateway_peer_shared_threads (thread_name, node_name, thread_id, created_at) VALUES ('null-share', 'desk', NULL, ?)",
       args: [Date.now()],
     });
     await expect(
@@ -1202,7 +1208,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     );
     expect(shareRes.status).toBe(201);
 
-    // Disconnect box2 -> both DM and shared-thread post fail honestly with 503 ("not delivered").
+    // Disconnect box2 -> DM queues for store-and-forward (T-1680) while shared-thread post fails honestly with 503 ("not delivered").
     await box2.manager.stop();
     await box2.stopServer();
     await waitFor(() => !desk.manager.isPeerConnected("box2"));
@@ -1218,8 +1224,11 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
       },
       routerDepsFor(desk),
     );
-    expect(offlineDmRes.status).toBe(503);
-    expect(JSON.stringify(offlineDmRes.body)).toContain("not delivered");
+    expect(offlineDmRes.status).toBe(201);
+    expect(offlineDmRes.body).toMatchObject({
+      queued: true,
+      deliveryStatus: "waiting_for_peer",
+    });
 
     const offlinePostRes = await handle(
       {
@@ -1265,7 +1274,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
         args: [newId, thread],
       });
       await node.db.execute({
-        sql: "UPDATE peer_shared_threads SET thread_id = ? WHERE thread_name = ?",
+        sql: "UPDATE gateway_peer_shared_threads SET thread_id = ? WHERE thread_name = ?",
         args: [newId, thread],
       });
       node.threads.get(thread)!.threadId = newId;
@@ -1302,11 +1311,11 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     // Even if share metadata were manually tampered to point at the replacement, the persisted
     // delivery receipt and peerTargets on A still refuse re-mirroring after bridge restart.
     await desk.db.execute({
-      sql: "UPDATE peer_shared_threads SET remote_thread_id = ? WHERE thread_name = ? AND node_name = 'box2'",
+      sql: "UPDATE gateway_peer_shared_threads SET remote_thread_id = ? WHERE thread_name = ? AND node_name = 'box2'",
       args: [replacement, thread],
     });
     await box2.db.execute({
-      sql: "UPDATE peer_shared_threads SET thread_id = ? WHERE thread_name = ? AND node_name = 'desk'",
+      sql: "UPDATE gateway_peer_shared_threads SET thread_id = ? WHERE thread_name = ? AND node_name = 'desk'",
       args: [replacement, thread],
     });
     expect((await canonicalThreadHistory(box2.db, thread, { limit: 20 })).rows).toHaveLength(0);
@@ -1585,7 +1594,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     await connectPair(desk, box2, "owner");
 
     await waitFor(async () => {
-      const rows = await desk.db.execute("SELECT 1 FROM peer_remote_agents WHERE agent_id = 'a_box2_claude'");
+      const rows = await desk.db.execute("SELECT 1 FROM gateway_peer_remote_agents WHERE agent_id = 'a_box2_claude'");
       return rows.rows.length === 1;
     });
 
@@ -1885,7 +1894,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     //    immutable witness on `parentHumanMsgId` refuses 409 with zero delivery to B!
     await hostNode.manager.removeLink("milan-laptop");
     await hostNode.db.execute({
-      sql: `INSERT INTO peer_links
+      sql: `INSERT INTO gateway_peer_links
             (node_name, link_id, wire_node_name, url, direction, mode, approval_state, owner_name,
              fingerprint, generation, token_hash, status, roster_synced, roster_revision,
              remote_node_id, created_at, updated_at)
@@ -2001,7 +2010,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     expect(shareRes.status).toBe(201);
     const opsShare = (
       await hostNode.db.execute(
-        "SELECT thread_id, remote_thread_id FROM peer_shared_threads WHERE thread_name = 'ops' AND node_name = 'milan' LIMIT 1",
+        "SELECT thread_id, remote_thread_id FROM gateway_peer_shared_threads WHERE thread_name = 'ops' AND node_name = 'milan' LIMIT 1",
       )
     ).rows[0]!;
 
@@ -2226,7 +2235,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     let holdNextBind = true;
     const executeSpy = vi.spyOn(hostNode.db, "execute").mockImplementation(async (stmt: unknown) => {
       const sql = typeof stmt === "string" ? stmt : (stmt as { sql?: string })?.sql ?? "";
-      if (holdNextBind && sql.includes("INSERT OR IGNORE INTO peer_dm_deliveries")) {
+      if (holdNextBind && sql.includes("INSERT OR IGNORE INTO gateway_peer_dm_deliveries")) {
         holdNextBind = false;
         reachedBind();
         await bindGate;
@@ -2351,12 +2360,12 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     let holdNextLinkLookup = true;
     const executeSpy = vi.spyOn(hostNode.db, "execute").mockImplementation(async (stmt: unknown) => {
       const sql = typeof stmt === "string" ? stmt : (stmt as { sql?: string })?.sql ?? "";
-      if (sql.includes("FROM peer_dm_deliveries")) {
+      if (sql.includes("FROM gateway_peer_dm_deliveries")) {
         sawInitialDeliveryLookup = true;
       } else if (
         sawInitialDeliveryLookup &&
         holdNextLinkLookup &&
-        sql.includes("FROM peer_links l") &&
+        sql.includes("FROM gateway_peer_links l") &&
         sql.includes("WHERE l.node_name = ?")
       ) {
         holdNextLinkLookup = false;
@@ -2378,11 +2387,11 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
 
     // Bind remote_message_id (as failure reporter CAS does) and concurrently mutate peer_links generation & remote_node_id.
     await origExecute({
-      sql: "UPDATE peer_dm_deliveries SET remote_message_id = 'm_milan_remote_2' WHERE origin_node = ? AND delivery_id = ?",
+      sql: "UPDATE gateway_peer_dm_deliveries SET remote_message_id = 'm_milan_remote_2' WHERE origin_node = ? AND delivery_id = ?",
       args: [hostNode.name, deliveryId],
     });
     await origExecute({
-      sql: "UPDATE peer_links SET generation = 2, remote_node_id = '99999999-9999-4999-8999-999999999999' WHERE node_name = 'milan'",
+      sql: "UPDATE gateway_peer_links SET generation = 2, remote_node_id = '99999999-9999-4999-8999-999999999999' WHERE node_name = 'milan'",
       args: [],
     });
 
@@ -2412,7 +2421,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     await connectPair(desk, box2);
 
     await waitFor(async () => {
-      const rows = await desk.db.execute("SELECT 1 FROM peer_remote_agents WHERE agent_id = 'a_box2_claude'");
+      const rows = await desk.db.execute("SELECT 1 FROM gateway_peer_remote_agents WHERE agent_id = 'a_box2_claude'");
       return rows.rows.length === 1;
     });
 
@@ -2474,7 +2483,7 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
     });
 
     const row = await desk.db.execute({
-      sql: "SELECT remote_message_id FROM peer_dm_deliveries WHERE origin_node = ? AND delivery_id = ?",
+      sql: "SELECT remote_message_id FROM gateway_peer_dm_deliveries WHERE origin_node = ? AND delivery_id = ?",
       args: [desk.name, deliveryId],
     });
     expect(row.rows[0]?.remote_message_id).toBeTruthy();
@@ -2520,15 +2529,15 @@ describe("PeerBusBridge (two-node shared channels, membership sync, and name@nod
       shared: true,
     });
     expect(lookupDaemonThread).toHaveBeenCalledWith("beacon-milan");
-    const backfilled = await desk.db.execute({
-      sql: "SELECT thread_id, name, archived_at FROM threads WHERE thread_id = ?",
+    const sharedRow = await desk.db.execute({
+      sql: "SELECT thread_name, node_name, thread_id FROM gateway_peer_shared_threads WHERE thread_id = ?",
       args: ["t_348b6b18000040008000000000000001"],
     });
-    expect(backfilled.rows).toHaveLength(1);
-    expect(backfilled.rows[0]).toMatchObject({
+    expect(sharedRow.rows).toHaveLength(1);
+    expect(sharedRow.rows[0]).toMatchObject({
+      thread_name: "beacon-milan",
+      node_name: "box2",
       thread_id: "t_348b6b18000040008000000000000001",
-      name: "beacon-milan",
-      archived_at: null,
     });
 
     // 2. Share by t_... thread_id: resolves canonical name and immutable threadId, succeeds.

@@ -3182,6 +3182,7 @@ async fn deferred_mail_reconciliation_case(hold_archive_reply: bool) {
             },
             created_at: 0,
             auto_reply: false,
+            relay: None,
         })
         .await
         .unwrap();
@@ -5648,6 +5649,7 @@ async fn system_error_after_cyber_policy_turn_reconciles_and_delivers_after_upgr
             },
             created_at: 0,
             auto_reply: false,
+            relay: None,
         })
         .await
         .unwrap();
@@ -5917,6 +5919,7 @@ async fn stale_active_turn_recovers_via_thread_read_and_cold_reload_clears_activ
             },
             created_at: 0,
             auto_reply: false,
+            relay: None,
         })
         .await
         .unwrap();

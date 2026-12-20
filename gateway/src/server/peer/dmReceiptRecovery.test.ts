@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { createServer } from "node:http";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { mkdtemp, rm } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -141,6 +142,7 @@ describe("durable DM receipt recovery", () => {
   it("detects and recycles a half-open stalled socket on peer_timeout without burning recovery on the dead socket, while preserving live sockets", async () => {
     const folder = await mkdtemp(join(tmpdir(), "dm-stalled-recovery-"));
     const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
+    await applyGatewayDurableTestSchema(db);
     const bus = new GatewayChangeBus();
     let fakeNow = 1_000_000;
     const manager = new PeerLinkManager({
@@ -241,6 +243,7 @@ describe("durable DM receipt recovery", () => {
   it("Control A: recycleStalledConnection does not dial or replace a healthy same-generation successor attached during markStatusBestEffort await", async () => {
     const folder = await mkdtemp(join(tmpdir(), "dm-stalled-control-a-"));
     const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
+    await applyGatewayDurableTestSchema(db);
     const bus = new GatewayChangeBus();
     let fakeNow = 1_000_000;
     const manager = new PeerLinkManager({
@@ -358,6 +361,7 @@ describe("durable DM receipt recovery", () => {
   it("Control B: recycleStalledConnection does not supersede a fresh same-generation dial holding dialOwners during markStatusBestEffort await", async () => {
     const folder = await mkdtemp(join(tmpdir(), "dm-stalled-control-b-"));
     const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
+    await applyGatewayDurableTestSchema(db);
     const bus = new GatewayChangeBus();
     let fakeNow = 1_000_000;
     const manager = new PeerLinkManager({
@@ -518,6 +522,7 @@ describe("durable DM receipt recovery", () => {
   it("RED-2: ensurePeerHealthyOrRecover forces peer.ping liveness probe when forceProbe is true even if an unrelated frame arrived < 2s ago", async () => {
     const folder = await mkdtemp(join(tmpdir(), "dm-force-probe-fresh-activity-"));
     const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
+    await applyGatewayDurableTestSchema(db);
     const bus = new GatewayChangeBus();
     let fakeNow = 1_000_000;
     const manager = new PeerLinkManager({

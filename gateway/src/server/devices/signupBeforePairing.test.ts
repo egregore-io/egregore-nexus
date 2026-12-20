@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { initSchema } from "@server/conversation/store";
 import { loadOrCreateNodeSigningIdentity } from "@server/peer/nodeIdentity";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
 import { REQUIRE_SIGNUP_BEFORE_PAIRING } from "../../shared/devicePolicy";
 import { makeDispatch } from "../../routes/api/v1/$";
 import { canonicalEnrollmentProofPayload, sha256Buffer } from "./crypto";
@@ -42,6 +43,7 @@ async function setup() {
   const db = createClient({ url: pathToFileURL(join(dir, "gateway.db")).href });
   dbs.push(db);
   await migrateGatewayStore(db);
+  await applyDomain2DurableTestSchema(db);
   await initSchema(db);
   const signing = loadOrCreateNodeSigningIdentity({ nexusHome: dir, readMachineId: () => `t1108-h1-${dir}` });
   await updateRemoteAccessPolicy(db, { enabled: true, carrierMode: "direct", actorId: "op", now: Date.now() });

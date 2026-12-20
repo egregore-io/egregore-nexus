@@ -32,25 +32,6 @@ export function failureReportId(report: Omit<FailureReport, "reportId">): string
   ])).digest("hex");
 }
 
-function parseSettledAttempt(lastEventId: unknown, errorJson: unknown): number | null {
-  if (typeof lastEventId === "string") {
-    const match = /^delivery:(.+):(\d+):([^:]+)$/.exec(lastEventId);
-    if (match) {
-      const attempt = Number(match[2]);
-      if (nonNegative(attempt)) return attempt;
-    }
-  }
-  if (typeof errorJson === "string" && errorJson.trim().length > 0) {
-    try {
-      const code = (JSON.parse(errorJson) as { code?: unknown } | null)?.code;
-      if (code === "target_dead" || code === "target_unreachable") return 0;
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
 /** Called inside the canonical delivery.settled transaction. Never copies provider error text. */
 function jsonObject(raw: unknown): Record<string, unknown> | null {
   try {
@@ -65,10 +46,16 @@ function jsonObject(raw: unknown): Record<string, unknown> | null {
 
 export async function enqueuePeerDeliveryFailure(tx: Transaction, payload: Record<string, unknown>, at: number): Promise<boolean> {
   if (payload.state !== "error" || !text(payload.messageId) || !text(payload.recipientAgentId) || !nonNegative(payload.attempt)) return false;
-  const rows = await tx.execute({
-    sql: "SELECT kind, to_agent_id, provenance_json, metadata_json FROM bus_messages WHERE message_id = ?",
+  let rows = await tx.execute({
+    sql: "SELECT kind, to_agent_id, provenance_json, metadata_json FROM gateway_peer_messages WHERE message_id = ?",
     args: [payload.messageId],
   });
+  if (rows.rows.length === 0) {
+    rows = await tx.execute({
+      sql: "SELECT kind, to_agent_id, provenance_json, metadata_json FROM core_shared_thread_messages_v1 WHERE message_id = ?",
+      args: [payload.messageId],
+    });
+  }
   const row = rows.rows[0];
   if (!row || row.kind !== "dm" || row.to_agent_id !== payload.recipientAgentId) return false;
   const provenance = jsonObject(row.provenance_json);
@@ -83,47 +70,74 @@ export async function enqueuePeerDeliveryFailure(tx: Transaction, payload: Recor
   };
   const reportId = failureReportId(report);
   // A full outbox backpressures projection ACKs instead of silently losing a failure.
-  const capacity = await tx.execute("SELECT COUNT(*) AS n FROM peer_delivery_failures WHERE state = 'pending'");
-  const existing = await tx.execute({ sql: "SELECT 1 FROM peer_delivery_failures WHERE report_id = ?", args: [reportId] });
+  const capacity = await tx.execute("SELECT COUNT(*) AS n FROM gateway_peer_delivery_failures WHERE state = 'pending'");
+  const existing = await tx.execute({ sql: "SELECT 1 FROM gateway_peer_delivery_failures WHERE report_id = ?", args: [reportId] });
   if (Number(capacity.rows[0]?.n) >= 4096 && existing.rows.length === 0) throw new Error("peer delivery failure outbox full");
   const inserted = await tx.execute({
-    sql: `INSERT OR IGNORE INTO peer_delivery_failures
-      (report_id, link_id, node_id, generation, report_json, state, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)`,
+    sql: `INSERT INTO gateway_peer_delivery_failures
+      (report_id, link_id, node_id, generation, report_json, state, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)
+      ON CONFLICT(report_id) DO NOTHING`,
     args: [reportId, peer.originLinkId, peer.originNodeId, peer.originLinkGeneration, JSON.stringify({ ...report, reportId }), at],
   });
-  await tx.execute(`DELETE FROM peer_delivery_failures WHERE state != 'pending' AND report_id NOT IN
-    (SELECT report_id FROM peer_delivery_failures WHERE state != 'pending' ORDER BY created_at DESC LIMIT 4096)`);
+  await tx.execute(`DELETE FROM gateway_peer_delivery_failures WHERE state != 'pending' AND report_id NOT IN
+    (SELECT report_id FROM gateway_peer_delivery_failures WHERE state != 'pending' ORDER BY created_at DESC LIMIT 4096)`);
   return (inserted.rowsAffected ?? 0) > 0;
 }
 
-/** Reconcile a newly inserted bus_messages row if delivery.settled(error) already arrived first. */
+export interface PendingDeliveryErrorWitness {
+  recipientAgentId: string;
+  attempt: number;
+  settledAt: number;
+}
+
+/** Reconcile a newly inserted message row if delivery.settled(error) already arrived first. */
 export async function reconcilePendingDeliveryFailureForMessage(
   tx: Transaction,
   messageId: string,
   at: number,
+  inMemoryErrors: readonly PendingDeliveryErrorWitness[] = [],
 ): Promise<boolean> {
   if (!text(messageId)) return false;
   const outcomes = await tx.execute({
-    sql: `SELECT recipient_agent_id, state, error_json, settled_at, last_event_id
-          FROM delivery_outcomes
+    sql: `SELECT recipient_agent_id, state, attempt, updated_at
+          FROM core_shared_delivery_v1
           WHERE message_id = ? AND state = 'error'`,
     args: [messageId],
   });
-  let enqueued = false;
+  const candidates: PendingDeliveryErrorWitness[] = [];
+  const seen = new Set<string>();
   for (const row of outcomes.rows) {
     if (String(row.state) !== "error" || !text(row.recipient_agent_id)) continue;
-    const attempt = parseSettledAttempt(row.last_event_id, row.error_json);
-    if (attempt === null) continue;
-    const settledAt = Number(row.settled_at);
+    const attempt = Number(row.attempt);
+    if (!nonNegative(attempt)) continue;
+    const settledAt = Number(row.updated_at);
+    const key = `${row.recipient_agent_id}\0${attempt}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    candidates.push({
+      recipientAgentId: row.recipient_agent_id,
+      attempt,
+      settledAt: Number.isFinite(settledAt) ? settledAt : at,
+    });
+  }
+  for (const witness of inMemoryErrors) {
+    if (!text(witness.recipientAgentId) || !nonNegative(witness.attempt)) continue;
+    const key = `${witness.recipientAgentId}\0${witness.attempt}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    candidates.push(witness);
+  }
+  let enqueued = false;
+  for (const item of candidates) {
     if (await enqueuePeerDeliveryFailure(
       tx,
       {
         messageId,
-        recipientAgentId: row.recipient_agent_id,
+        recipientAgentId: item.recipientAgentId,
         state: "error",
-        attempt,
+        attempt: item.attempt,
       },
-      Number.isFinite(settledAt) ? settledAt : at,
+      item.settledAt,
     )) {
       enqueued = true;
     }
@@ -166,23 +180,23 @@ export class PeerDeliveryFailureReporter {
     this.running = true;
     try {
       const db = await this.deps.db();
-      const rows = await db.execute("SELECT * FROM peer_delivery_failures WHERE state = 'pending' ORDER BY last_attempt_at, created_at, report_id LIMIT 16");
+      const rows = await db.execute("SELECT * FROM gateway_peer_delivery_failures WHERE state = 'pending' ORDER BY last_attempt_at, created_at, report_id LIMIT 16");
       for (const row of rows.rows) {
         if (this.stopped) break;
         const link = await getPeerLinkByLinkId(db, String(row.link_id));
         if (!link || link.remoteNodeId !== row.node_id || link.generation !== Number(row.generation) || link.approvalState !== "approved") {
-          await db.execute({ sql: "UPDATE peer_delivery_failures SET state = 'superseded' WHERE report_id = ?", args: [String(row.report_id)] });
+          await db.execute({ sql: "UPDATE gateway_peer_delivery_failures SET state = 'superseded' WHERE report_id = ?", args: [String(row.report_id)] });
           continue;
         }
         try {
           // Round-robin pending failures; an unavailable sender cannot starve newer reports.
-          await db.execute({ sql: "UPDATE peer_delivery_failures SET last_attempt_at = ? WHERE report_id = ?", args: [Date.now(), String(row.report_id)] });
+          await db.execute({ sql: "UPDATE gateway_peer_delivery_failures SET last_attempt_at = ? WHERE report_id = ?", args: [Date.now(), String(row.report_id)] });
           if (this.stopped) break;
           const receipt = await this.deps.manager.callRpcForGeneration<{ ok?: boolean; messageId?: string }>(
             link.node, link.generation, DM_FAILURE_RPC, JSON.parse(String(row.report_json)), 3000,
           );
           if (receipt.ok === true && text(receipt.messageId)) {
-            await db.execute({ sql: "UPDATE peer_delivery_failures SET state = 'done' WHERE report_id = ?", args: [String(row.report_id)] });
+            await db.execute({ sql: "UPDATE gateway_peer_delivery_failures SET state = 'done' WHERE report_id = ?", args: [String(row.report_id)] });
           }
         } catch {
           // Missing origin receipt, disconnect and lost report ACK all retain the SAME report.
@@ -210,7 +224,7 @@ export class PeerDeliveryFailureReporter {
                    d.sender_agent_id, d.sender_name, d.sender_kind, d.sender_locality, d.sender_access,
                    m.message_id AS m_message_id, m.kind AS m_kind, m.to_name AS m_to_name, m.to_agent_id AS m_to_agent_id,
                    m.from_agent_id AS m_from_agent_id, m.from_name AS m_from_name, m.provenance_json AS m_provenance_json
-        FROM peer_dm_deliveries d LEFT JOIN bus_messages m ON m.message_id = d.local_message_id
+        FROM gateway_peer_dm_deliveries d LEFT JOIN gateway_peer_messages m ON m.message_id = d.local_message_id
         WHERE d.delivery_id = ?`,
       args: [report.deliveryId],
     });
@@ -294,7 +308,7 @@ export class PeerDeliveryFailureReporter {
     }
     if (row.remote_message_id == null) {
       const bindRes = await db.execute({
-        sql: `UPDATE peer_dm_deliveries
+        sql: `UPDATE gateway_peer_dm_deliveries
               SET remote_message_id = ?
               WHERE origin_node = ? AND delivery_id = ?
                 AND (remote_message_id IS NULL OR remote_message_id = ?)`,

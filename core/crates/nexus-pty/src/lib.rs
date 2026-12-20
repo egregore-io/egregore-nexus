@@ -555,6 +555,13 @@ pub trait HarnessInput: Send + Sync {
         Err(nexus_contracts::AcpPortError::Unsupported)
     }
 
+    /// True when this binding is a structured native plugin bridge (e.g. OpenCode) that
+    /// dispatches turns over its own HTTP/JSON protocol rather than raw PTY writes, while its
+    /// external ACP lane settles only on full turn completion.
+    fn uses_native_plugin_bridge(&self) -> bool {
+        false
+    }
+
     /// Opt in to the daemon's harness-neutral headed ACP bridge. Only a binding whose operator
     /// prompt path reports acceptance from the harness's own submit record, and whose records
     /// are projected as `agent.update` including a native turn end, may return true.

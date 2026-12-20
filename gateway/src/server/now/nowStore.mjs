@@ -369,12 +369,35 @@ export function createGatewayNowStore(options = {}) {
       if (rt.agentId === agentId) list.push(rt);
     }
     list.sort((a, b) => {
-      const aStopped = a.active ? 0 : 1;
-      const bStopped = b.active ? 0 : 1;
-      if (aStopped !== bStopped) return aStopped - bStopped;
+      const rank = (rt) => {
+        const s = canonicalPresence(rt.presence);
+        if (rt.active && (s === "online" || s === "busy" || s === "active")) return 0;
+        if (rt.active && s !== "offline") return 1;
+        return 2;
+      };
+      const diff = rank(a) - rank(b);
+      if (diff !== 0) return diff;
       return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
     });
     return list;
+  }
+
+  function backgroundTasksCountFor(subagents) {
+    if (!Array.isArray(subagents) || subagents.length === 0) return undefined;
+    let count = 0;
+    for (const entry of subagents) {
+      if (entry && entry.live === true && (entry.kind === "background_process" || entry.kind === "codex_exec")) {
+        count += 1;
+      }
+    }
+    return count > 0 ? count : undefined;
+  }
+
+  function effectivePresenceWithBackgroundWork(presence, subagents) {
+    if (presence === "online" && Array.isArray(subagents) && subagents.some((entry) => entry && entry.live === true)) {
+      return "busy";
+    }
+    return presence;
   }
 
   function buildMemberRow(identity, preferredRuntime, subagentsByRuntimeId) {
@@ -389,6 +412,9 @@ export function createGatewayNowStore(options = {}) {
       ? (subagentsByRuntimeId?.[runtimeId] ?? rt?.subagents)
       : undefined;
     const subagents = Array.isArray(rawSubagents) && rawSubagents.length > 0 ? rawSubagents : undefined;
+    const backgroundTasks = backgroundTasksCountFor(subagents);
+    const presence = effectivePresenceWithBackgroundWork(status, subagents);
+    const turnActive = status !== "offline" && typeof rt?.turnActive === "boolean" ? rt.turnActive : undefined;
     const currentWork = str(rt?.currentWork) ?? str(metadata.currentWork);
     return {
       name: identity.name ?? identity.agentId,
@@ -397,9 +423,11 @@ export function createGatewayNowStore(options = {}) {
       ...(isAgentMemberKind(kind) && harness ? { agent: harness } : {}),
       kind,
       ...(identity.tier ? { tier: identity.tier } : {}),
-      presence: status,
+      presence,
       ...(currentWork ? { currentWork } : {}),
       ...(subagents ? { subagents } : {}),
+      ...(turnActive !== undefined ? { turnActive } : {}),
+      ...(backgroundTasks !== undefined ? { backgroundTasks } : {}),
     };
   }
 
@@ -409,17 +437,22 @@ export function createGatewayNowStore(options = {}) {
       ? (subagentsByRuntimeId?.[rt.runtimeId] ?? rt.subagents)
       : undefined;
     const subagents = Array.isArray(rawSubagents) && rawSubagents.length > 0 ? rawSubagents : undefined;
+    const backgroundTasks = backgroundTasksCountFor(subagents);
+    const presence = effectivePresenceWithBackgroundWork(canonicalPresence(rt.presence), subagents);
+    const turnActive = active && typeof rt.turnActive === "boolean" ? rt.turnActive : undefined;
     return {
       runtimeId: rt.runtimeId,
       agentId: rt.agentId,
       ...(rt.modelReport ? { modelReport: rt.modelReport } : {}),
       ...(rt.supervisionReport ? { supervisionReport: rt.supervisionReport } : {}),
       ...(subagents ? { subagents } : {}),
+      ...(turnActive !== undefined ? { turnActive } : {}),
+      ...(backgroundTasks !== undefined ? { backgroundTasks } : {}),
       ...(identity?.name ? { name: identity.name } : {}),
       harness: rt.harness ?? "unknown",
       ...(rt.cwd ? { cwd: rt.cwd } : {}),
       ...(rt.transport ? { transport: rt.transport } : {}),
-      presence: canonicalPresence(rt.presence),
+      presence,
       active,
       startedAt: rt.startedAt ?? 0,
       ...(active ? {} : { stoppedAt: rt.stoppedAt ?? rt.updatedAt ?? 0 }),
@@ -450,6 +483,8 @@ export function createGatewayNowStore(options = {}) {
       lastHeartbeat: runtime?.lastHeartbeat ?? null,
       supervisionReport: runtime?.supervisionReport ?? null,
       subagents: runtime?.subagents ?? null,
+      ...(runtime?.turnActive !== undefined ? { turnActive: runtime.turnActive } : {}),
+      ...(runtime?.backgroundTasks !== undefined ? { backgroundTasks: runtime.backgroundTasks } : {}),
       member,
       ...(runtime ? { runtime } : {}),
     };
@@ -605,6 +640,11 @@ export function createGatewayNowStore(options = {}) {
         : undefined;
 
     const paused = typeof payload.paused === "boolean" ? payload.paused : (previous?.paused ?? false);
+    const turnActive = typeof payload.turnActive === "boolean"
+      ? payload.turnActive
+      : typeof payload.turn_active === "boolean"
+        ? payload.turn_active
+        : (active && previous?.agentId === agentId ? previous.turnActive : undefined);
     const currentWork = payload.currentWork === null
       ? undefined
       : (str(payload.currentWork ?? payload.current_work) ?? previous?.currentWork);
@@ -621,6 +661,7 @@ export function createGatewayNowStore(options = {}) {
       presence,
       active,
       paused,
+      ...(active && typeof turnActive === "boolean" ? { turnActive } : {}),
       ...(currentWork ? { currentWork } : {}),
       startedAt,
       stoppedAt: active ? undefined : (posNum(payload.stoppedAt ?? payload.stopped_at) ?? ts),
@@ -654,6 +695,7 @@ export function createGatewayNowStore(options = {}) {
       lastHeartbeat: undefined,
       updatedAt: ts,
       subagents: undefined,
+      turnActive: undefined,
     };
     runtimes.set(runtimeId, updated);
     if (emitDelta) {
@@ -671,12 +713,18 @@ export function createGatewayNowStore(options = {}) {
     const presence = str(payload?.presence ?? payload?.status) ?? "unknown";
     const active = presence.toLowerCase() !== "stopped" && presence.toLowerCase() !== "offline";
     const ts = num(occurredAt) ?? nowFn();
+    const incomingTurnActive = typeof payload?.turnActive === "boolean"
+      ? payload.turnActive
+      : typeof payload?.turn_active === "boolean"
+        ? payload.turn_active
+        : undefined;
     const updated = {
       ...previous,
       presence,
       active,
       ...(typeof payload?.paused === "boolean" ? { paused: payload.paused } : {}),
-      ...(active ? { lastHeartbeat: ts } : { stoppedAt: ts, subagents: undefined }),
+      ...(active && incomingTurnActive !== undefined ? { turnActive: incomingTurnActive } : {}),
+      ...(active ? { lastHeartbeat: ts } : { stoppedAt: ts, subagents: undefined, turnActive: undefined }),
       updatedAt: ts,
     };
     runtimes.set(runtimeId, updated);
@@ -1644,7 +1692,13 @@ export function createGatewayNowStore(options = {}) {
     }
     return () => {
       for (const off of offs) {
-        try { off(); } catch {}
+        try {
+          off();
+        } catch (err) {
+          process.stderr.write(
+            `[gateway:now] push unsubscribe failed: ${err instanceof Error ? err.message : String(err)}\n`,
+          );
+        }
       }
     };
   }

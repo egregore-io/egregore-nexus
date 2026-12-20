@@ -131,7 +131,7 @@ pub struct GatewayReadClient {
 
 impl GatewayReadClient {
     pub(crate) fn discover_if_present(home: &Path) -> Result<Option<Self>, ContractError> {
-        let path = home.join("gateway.json");
+        let path = crate::cli::plugin_registry::gateway_discovery_path(home);
         match std::fs::metadata(&path) {
             Ok(_) => Self::discover(home).map(Some),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -143,7 +143,7 @@ impl GatewayReadClient {
     }
 
     pub(crate) fn discover(home: &Path) -> Result<Self, ContractError> {
-        let path = home.join("gateway.json");
+        let path = crate::cli::plugin_registry::gateway_discovery_path(home);
         let raw = std::fs::read_to_string(&path)
             .map_err(|error| unavailable(&format!("cannot read {}: {error}", path.display())))?;
         let discovery: GatewayDiscovery = serde_json::from_str(&raw)
@@ -314,6 +314,15 @@ impl GatewayReadClient {
             .await
     }
 
+    pub(crate) async fn put_link_json(
+        &self,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, GatewayHttpError> {
+        self.request_local_admin_json(Method::PUT, path, Some(body), true)
+            .await
+    }
+
     pub(crate) async fn delete_link_json(
         &self,
         path: &str,
@@ -461,6 +470,8 @@ impl GatewayReadClient {
                 lifecycle_state: None,
                 dead_reason: None,
                 subagents: Vec::new(),
+                turn_active: None,
+                background_tasks: None,
             })
             .collect())
     }

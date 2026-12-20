@@ -1230,6 +1230,7 @@ async fn add_operator_prompt_to_store(
     };
     pending.arm(store).await.unwrap();
     Arc::new(crate::daemon::routing::PromptDeliveryEvents {
+        tracker: std::sync::Weak::new(),
         store: store.clone(),
         events: ws.clone(),
         pending,
@@ -2131,6 +2132,7 @@ async fn db_failure_retains_settlement_without_false_turn_end_and_stale_attempt_
     let (store, _ws, mut rx, prompt_events) =
         setup_operator_prompt_store("cmd_stale", "cm_stale", "s_stale", "stale").await;
     let stale_events = crate::daemon::routing::PromptDeliveryEvents {
+        tracker: std::sync::Weak::new(),
         store: store.clone(),
         events: prompt_events.events.clone(),
         pending: PendingPromptReceipt {

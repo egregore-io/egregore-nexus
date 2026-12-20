@@ -125,12 +125,46 @@ impl AppState {
                     supervisor.kill_and_wait(&session).await;
                     continue;
                 }
+                let adopted_agent_id = row
+                    .agent_id
+                    .as_deref()
+                    .unwrap_or(session.0.as_str());
+                if !self
+                    .adopted_headed_proxy_route_is_live(
+                        runtime.harness.as_str(),
+                        adopted_agent_id,
+                        &session,
+                    )
+                    .await
+                {
+                    tracing::warn!(
+                        target: "nexus::revive",
+                        session = %session,
+                        name = %row.display_name(),
+                        harness = %runtime.harness,
+                        "adopted mux runtime has dead or mismatched proxy route; tearing down for clean respawn"
+                    );
+                    supervisor.kill_and_wait(&session).await;
+                    self.retire_dead_port_headed_mux(runtime.harness.as_str(), &session)
+                        .await;
+                    continue;
+                }
+                self.restore_adopted_headed_proxy_route(
+                    supervisor,
+                    runtime.harness.as_str(),
+                    adopted_agent_id,
+                    &session,
+                )
+                .await;
             }
             if let Err(error) = self
                 .presence
                 .mark_transport_present(&session, TransportHandle::EventLoop)
                 .await
             {
+                if let Some(supervisor) = &self.pty {
+                    self.detach_headed_proxy_route(supervisor, runtime.harness.as_str(), &session);
+                }
                 tracing::warn!(
                     target: "nexus::presence",
                     session = %session,
@@ -168,6 +202,235 @@ impl AppState {
                 w.ring(&session);
             }
             self.kick_setup_monitor();
+        }
+    }
+
+    async fn restore_adopted_headed_proxy_route(
+        &self,
+        supervisor: &PtySupervisor,
+        harness: &str,
+        agent_id: &str,
+        session: &SessionId,
+    ) -> bool {
+        let home = self.nexus_home();
+        match harness {
+            "claude"
+                if crate::daemon::proxy_control::claude_route::has_persisted_claude_proxy_route(
+                    home,
+                    &session.0,
+                ) =>
+            {
+                match crate::daemon::proxy_control::policy::try_prepare_route(
+                    "claude",
+                    agent_id,
+                    &session.0,
+                    || {
+                        crate::daemon::proxy_control::claude_route::restore_proxy_route(
+                            self,
+                            agent_id,
+                            &session.0,
+                            &session.0,
+                        )
+                    },
+                )
+                .await
+                {
+                    Ok(Some(route)) => {
+                        supervisor.attach_claude_proxy_route(session.clone(), route);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "nexus::proxy",
+                            session = %session,
+                            harness = "claude",
+                            error = %error.message,
+                            "failed to restore Claude proxy route during boot adoption"
+                        );
+                        false
+                    }
+                }
+            }
+            "agy"
+                if crate::daemon::proxy_control::agy_route::has_persisted_agy_proxy_route(
+                    home,
+                    &session.0,
+                ) =>
+            {
+                match crate::daemon::proxy_control::policy::try_prepare_route(
+                    "agy",
+                    agent_id,
+                    &session.0,
+                    || {
+                        crate::daemon::proxy_control::agy_route::restore_agy_proxy_route(
+                            self,
+                            agent_id,
+                            &session.0,
+                            &session.0,
+                        )
+                    },
+                )
+                .await
+                {
+                    Ok(Some(route)) => {
+                        supervisor.attach_agy_proxy_route(session.clone(), route);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "nexus::proxy",
+                            session = %session,
+                            harness = "agy",
+                            error = %error.message,
+                            "failed to restore Antigravity proxy route during boot adoption"
+                        );
+                        false
+                    }
+                }
+            }
+            "codex"
+                if crate::daemon::proxy_control::codex_route::has_persisted_codex_proxy_route(
+                    home,
+                    &session.0,
+                ) =>
+            {
+                match crate::daemon::proxy_control::policy::try_prepare_route(
+                    "codex",
+                    agent_id,
+                    &session.0,
+                    || {
+                        crate::daemon::proxy_control::codex_route::restore_codex_proxy_route(
+                            self,
+                            agent_id,
+                            &session.0,
+                            &session.0,
+                        )
+                    },
+                )
+                .await
+                {
+                    Ok(Some(route)) => {
+                        supervisor.attach_codex_proxy_route(session.clone(), route);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "nexus::proxy",
+                            session = %session,
+                            harness = "codex",
+                            error = %error.message,
+                            "failed to restore Codex proxy route during boot adoption"
+                        );
+                        false
+                    }
+                }
+            }
+            "hermes"
+                if crate::daemon::proxy_control::hermes_route::has_persisted_hermes_proxy_route(
+                    home,
+                    &session.0,
+                ) =>
+            {
+                match crate::daemon::proxy_control::policy::try_prepare_route(
+                    "hermes",
+                    agent_id,
+                    &session.0,
+                    || {
+                        crate::daemon::proxy_control::hermes_route::restore_hermes_proxy_route(
+                            self,
+                            agent_id,
+                            &session.0,
+                            &session.0,
+                        )
+                    },
+                )
+                .await
+                {
+                    Ok(Some(route)) => {
+                        supervisor.attach_hermes_proxy_route(session.clone(), route);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "nexus::proxy",
+                            session = %session,
+                            harness = "hermes",
+                            error = %error.message,
+                            "failed to restore Hermes proxy route during boot adoption"
+                        );
+                        false
+                    }
+                }
+            }
+            "pi"
+                if crate::daemon::proxy_control::pi_route::has_persisted_pi_proxy_route(
+                    home,
+                    &session.0,
+                ) =>
+            {
+                match crate::daemon::proxy_control::policy::try_prepare_route(
+                    "pi",
+                    agent_id,
+                    &session.0,
+                    || {
+                        crate::daemon::proxy_control::pi_route::restore_pi_proxy_route(
+                            self,
+                            agent_id,
+                            &session.0,
+                            &session.0,
+                        )
+                    },
+                )
+                .await
+                {
+                    Ok(Some(route)) => {
+                        supervisor.attach_pi_proxy_route(session.clone(), route);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "nexus::proxy",
+                            session = %session,
+                            harness = "pi",
+                            error = %error.message,
+                            "failed to restore Pi proxy route during boot adoption"
+                        );
+                        false
+                    }
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn detach_headed_proxy_route(
+        &self,
+        supervisor: &PtySupervisor,
+        harness: &str,
+        session: &SessionId,
+    ) {
+        match harness {
+            "claude" => {
+                let _ = supervisor.detach_claude_proxy_route(session);
+            }
+            "agy" => {
+                let _ = supervisor.detach_agy_proxy_route(session);
+            }
+            "codex" => {
+                let _ = supervisor.detach_codex_proxy_route(session);
+            }
+            "hermes" => {
+                let _ = supervisor.detach_hermes_proxy_route(session);
+            }
+            "pi" => {
+                let _ = supervisor.detach_pi_proxy_route(session);
+            }
+            _ => {}
         }
     }
 
@@ -418,12 +681,41 @@ impl AppState {
             let cancel = lease.arm_attempt_cancel();
             drop(lease);
 
+            if !self
+                .adopted_headed_proxy_route_is_live("codex", meta.agent_id(), &session)
+                .await
+            {
+                tracing::warn!(
+                    target: "nexus::revive",
+                    session = %session,
+                    name = %row.display_name(),
+                    "active codex-appserver runtime has dead or mismatched proxy route; skipping boot adoption for clean respawn"
+                );
+                self.retire_dead_port_headed_mux("codex", &session).await;
+                continue;
+            }
+
+            let codex_proxy_attached = self
+                .restore_adopted_headed_proxy_route(
+                    &supervisor,
+                    "codex",
+                    meta.agent_id(),
+                    &session,
+                )
+                .await;
+
             let open_res = tokio::select! {
                 biased;
                 _ = self.startup_revive.shutdown.cancelled() => {
+                    if codex_proxy_attached {
+                        let _ = supervisor.detach_codex_proxy_route(&session);
+                    }
                     break;
                 }
                 _ = cancel.cancelled() => {
+                    if codex_proxy_attached {
+                        let _ = supervisor.detach_codex_proxy_route(&session);
+                    }
                     continue;
                 }
                 res = supervisor.spawn_unpublished_codex_appserver(
@@ -443,6 +735,9 @@ impl AppState {
             let u = match open_res {
                 Ok(u) => u,
                 Err(error) => {
+                    if codex_proxy_attached {
+                        let _ = supervisor.detach_codex_proxy_route(&session);
+                    }
                     tracing::warn!(
                         target: "nexus::revive",
                         session = %session,
@@ -462,6 +757,9 @@ impl AppState {
                 || self.startup_revive.shutdown.is_cancelled()
                 || self.presence.is_background_offline_fenced()
             {
+                if codex_proxy_attached {
+                    let _ = supervisor.detach_codex_proxy_route(&session);
+                }
                 unpublished.dispose_loser().await;
                 if self.startup_revive.shutdown.is_cancelled() {
                     break;
@@ -475,6 +773,9 @@ impl AppState {
                 || self.presence.is_background_offline_fenced()
             {
                 drop(lease);
+                if codex_proxy_attached {
+                    let _ = supervisor.detach_codex_proxy_route(&session);
+                }
                 unpublished.dispose_loser().await;
                 if self.startup_revive.shutdown.is_cancelled() {
                     break;
@@ -494,6 +795,9 @@ impl AppState {
                 Ok(_) => {}
                 Err(revive_headed::BindFailure::Loser(loser, loss)) => {
                     drop(lease);
+                    if codex_proxy_attached {
+                        let _ = supervisor.detach_codex_proxy_route(&session);
+                    }
                     loser.dispose_loser().await;
                     tracing::debug!(
                         target: "nexus::revive",
@@ -505,6 +809,9 @@ impl AppState {
                 }
                 Err(revive_headed::BindFailure::Error(loser, error)) => {
                     drop(lease);
+                    if codex_proxy_attached {
+                        let _ = supervisor.detach_codex_proxy_route(&session);
+                    }
                     if let Some(loser) = loser {
                         loser.dispose_loser().await;
                     }

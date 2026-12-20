@@ -27,8 +27,7 @@ export const DEFAULT_BATCH_BYTES = 4 * 1024 * 1024; // 4 MiB
 export const DEFAULT_FLUSH_INTERVAL_MS = 750; // Within 500ms-1s target
 
 const CHUNK_FILENAME_RE = /^gateway-cache-([0-9a-f]{16})-([0-9]{6})\.sqlite$/;
-const WRITER_LOCK_FILENAME = ".writer-lock.sqlite";
-const JOURNAL_FILENAME = ".journal.sqlite";
+const STREAM_JOURNAL_FILENAME = "stream.db";
 const SAFE_CONSUMER_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 export interface HotCacheInFlightBatch {
@@ -277,7 +276,6 @@ export class HotCacheStore extends EventEmitter {
   private persistenceChain: Promise<void> = Promise.resolve();
   private lastPersistenceError: unknown = null;
 
-  private lockDb: DatabaseSync | null = null;
   private journalDb: DatabaseSync | null = null;
   private activeDb: DatabaseSync | null = null;
   private insertStmt: StatementSync | null = null;
@@ -311,7 +309,7 @@ export class HotCacheStore extends EventEmitter {
       const chunkId = formatChunkId(this.epoch, 1);
       const db = new DatabaseSync(":memory:");
       db.exec(`
-        CREATE TABLE events (
+        CREATE TABLE gateway_hotcache_events (
           seq           INTEGER PRIMARY KEY,
           lane_key      TEXT NOT NULL,
           event_kind    TEXT NOT NULL,
@@ -319,11 +317,11 @@ export class HotCacheStore extends EventEmitter {
           created_ms    INTEGER NOT NULL,
           payload       BLOB NOT NULL
         );
-        CREATE INDEX idx_events_lane_seq ON events(lane_key, seq);
+        CREATE INDEX idx_gateway_hotcache_events_lane_seq ON gateway_hotcache_events(lane_key, seq);
       `);
       this.activeDb = db;
       this.insertStmt = db.prepare(
-        "INSERT INTO events (seq, lane_key, event_kind, invocation_id, created_ms, payload) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO gateway_hotcache_events (seq, lane_key, event_kind, invocation_id, created_ms, payload) VALUES (?, ?, ?, ?, ?, ?)",
       );
       this.chunks.push({
         chunkId,
@@ -346,10 +344,9 @@ export class HotCacheStore extends EventEmitter {
     }
     this.rootDir = options.rootDir;
     ensurePrivateDir(this.rootDir);
-    this.acquireWriterLock();
+    this.openExclusiveJournalDb();
 
     try {
-      this.openJournalDb();
       const recovered = this.recoverExistingChunks();
       if (recovered) {
         this.epoch = recovered.epoch;
@@ -385,40 +382,23 @@ export class HotCacheStore extends EventEmitter {
     return this.chunks[this.chunks.length - 1]!.chunkId;
   }
 
-  private acquireWriterLock(): void {
-    const lockPath = join(this.rootDir!, WRITER_LOCK_FILENAME);
-    if (!existsSync(lockPath)) {
-      createPrivateEmptyFile(lockPath);
-    } else {
-      assertPrivateFile(lockPath);
-    }
-    let db: DatabaseSync | null = null;
-    try {
-      db = new DatabaseSync(lockPath, { timeout: 0 });
-      db.exec("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;");
-      enforcePrivateSqliteFiles(lockPath);
-      this.lockDb = db;
-    } catch (error) {
-      try { db?.close(); } catch { /* ignore */ }
-      if (error instanceof RecordingError) throw error;
-      throw new RecordingError("recording_hotcache_writer_locked", 503);
-    }
-  }
-
-  private openJournalDb(): void {
-    const journalPath = join(this.rootDir!, JOURNAL_FILENAME);
+  private openExclusiveJournalDb(): void {
+    const journalPath = join(this.rootDir!, STREAM_JOURNAL_FILENAME);
     if (!existsSync(journalPath)) {
       createPrivateEmptyFile(journalPath);
     } else {
       assertPrivateFile(journalPath);
     }
-    const db = new DatabaseSync(journalPath, { timeout: 5000 });
+    let db: DatabaseSync | null = null;
     try {
+      db = new DatabaseSync(journalPath, { timeout: 0 });
       db.exec(`
-        PRAGMA busy_timeout = 5000;
+        PRAGMA busy_timeout = 0;
+        PRAGMA locking_mode = EXCLUSIVE;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = FULL;
-        CREATE TABLE IF NOT EXISTS hotcache_pending_gaps (
+        BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS gateway_hotcache_pending_gaps (
           consumer_id  TEXT NOT NULL,
           epoch        TEXT NOT NULL,
           from_seq     INTEGER NOT NULL,
@@ -431,7 +411,7 @@ export class HotCacheStore extends EventEmitter {
           updated_ms   INTEGER NOT NULL,
           PRIMARY KEY (consumer_id, epoch, from_seq, to_seq)
         );
-        CREATE TABLE IF NOT EXISTS hotcache_batch_journal (
+        CREATE TABLE IF NOT EXISTS gateway_hotcache_batch_journal (
           consumer_id  TEXT NOT NULL,
           lane_key     TEXT NOT NULL,
           first_seq    INTEGER NOT NULL,
@@ -444,12 +424,15 @@ export class HotCacheStore extends EventEmitter {
           created_ms   INTEGER NOT NULL,
           PRIMARY KEY (consumer_id, lane_key, first_seq)
         );
+        COMMIT;
       `);
       enforcePrivateSqliteFiles(journalPath);
       this.journalDb = db;
     } catch (error) {
-      try { db.close(); } catch { /* ignore */ }
-      throw error;
+      try { db?.exec("ROLLBACK;"); } catch { /* ignore */ }
+      try { db?.close(); } catch { /* ignore */ }
+      if (error instanceof RecordingError) throw error;
+      throw new RecordingError("recording_hotcache_writer_locked", 503);
     }
   }
 
@@ -464,7 +447,7 @@ export class HotCacheStore extends EventEmitter {
       return;
     }
     this.journalDb.prepare(`
-      INSERT OR REPLACE INTO hotcache_batch_journal
+      INSERT OR REPLACE INTO gateway_hotcache_batch_journal
         (consumer_id, lane_key, first_seq, last_seq, epoch, chunk_id, seqs_json, checkpoint, status, created_ms)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
@@ -491,7 +474,7 @@ export class HotCacheStore extends EventEmitter {
       return;
     }
     this.journalDb.prepare(`
-      UPDATE hotcache_batch_journal
+      UPDATE gateway_hotcache_batch_journal
       SET status = 'settled'
       WHERE consumer_id = ? AND lane_key = ? AND first_seq = ?
     `).run(consumerId, laneKey, firstSeq);
@@ -528,12 +511,12 @@ export class HotCacheStore extends EventEmitter {
       this.journalDb.exec("BEGIN IMMEDIATE;");
       try {
         this.journalDb.prepare(`
-          UPDATE hotcache_batch_journal
+          UPDATE gateway_hotcache_batch_journal
           SET status = 'evicted_partial'
           WHERE consumer_id = ? AND lane_key = ? AND first_seq = ?
         `).run(consumerId, laneKey, firstSeq);
         this.journalDb.prepare(`
-          INSERT OR IGNORE INTO hotcache_pending_gaps
+          INSERT OR IGNORE INTO gateway_hotcache_pending_gaps
             (consumer_id, epoch, from_seq, to_seq, missed_count, from_ms, to_ms, reason, floor_chunk, updated_ms)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `).run(
@@ -580,7 +563,7 @@ export class HotCacheStore extends EventEmitter {
     }
     const rows = this.journalDb.prepare(`
       SELECT consumer_id, lane_key, first_seq, last_seq, epoch, chunk_id, seqs_json, checkpoint, status, created_ms
-      FROM hotcache_batch_journal
+      FROM gateway_hotcache_batch_journal
       WHERE consumer_id = ? AND epoch = ?
       ORDER BY first_seq ASC
     `).all(consumerId, this.epoch) as Array<Record<string, unknown>>;
@@ -618,7 +601,7 @@ export class HotCacheStore extends EventEmitter {
       return;
     }
     this.journalDb.prepare(`
-      DELETE FROM hotcache_batch_journal
+      DELETE FROM gateway_hotcache_batch_journal
       WHERE consumer_id = ? AND last_seq <= ?
     `).run(consumerId, throughSeq);
   }
@@ -664,7 +647,7 @@ export class HotCacheStore extends EventEmitter {
         const ro = new DatabaseSync(item.path, { readOnly: true, timeout: 5000 });
         try {
           const row = ro.prepare(
-            "SELECT MIN(seq) AS min_seq, MAX(seq) AS max_seq, COUNT(*) AS cnt, MIN(created_ms) AS min_ms, MAX(created_ms) AS max_ms FROM events",
+            "SELECT MIN(seq) AS min_seq, MAX(seq) AS max_seq, COUNT(*) AS cnt, MIN(created_ms) AS min_ms, MAX(created_ms) AS max_ms FROM gateway_hotcache_events",
           ).get() as Record<string, unknown> | undefined;
           const rowCount = Number(row?.cnt ?? 0);
           const minSeq = rowCount > 0 ? Number(row?.min_seq ?? 0) : 0;
@@ -714,7 +697,7 @@ export class HotCacheStore extends EventEmitter {
       `);
       if (createSchema) {
         db.exec(`
-          CREATE TABLE IF NOT EXISTS events (
+          CREATE TABLE IF NOT EXISTS gateway_hotcache_events (
             seq           INTEGER PRIMARY KEY,
             lane_key      TEXT NOT NULL,
             event_kind    TEXT NOT NULL,
@@ -722,13 +705,13 @@ export class HotCacheStore extends EventEmitter {
             created_ms    INTEGER NOT NULL,
             payload       BLOB NOT NULL
           );
-          CREATE INDEX IF NOT EXISTS idx_events_lane_seq ON events(lane_key, seq);
+          CREATE INDEX IF NOT EXISTS idx_gateway_hotcache_events_lane_seq ON gateway_hotcache_events(lane_key, seq);
         `);
       }
       enforcePrivateSqliteFiles(chunkPath);
       this.activeDb = db;
       this.insertStmt = db.prepare(
-        "INSERT INTO events (seq, lane_key, event_kind, invocation_id, created_ms, payload) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO gateway_hotcache_events (seq, lane_key, event_kind, invocation_id, created_ms, payload) VALUES (?, ?, ?, ?, ?, ?)",
       );
     } catch (error) {
       try { db.close(); } catch { /* ignore */ }
@@ -1050,13 +1033,13 @@ export class HotCacheStore extends EventEmitter {
     const rows = filterConsumerId
       ? (this.journalDb.prepare(`
           SELECT consumer_id, epoch, from_seq, to_seq, missed_count, from_ms, to_ms, reason, floor_chunk, updated_ms
-          FROM hotcache_pending_gaps
+          FROM gateway_hotcache_pending_gaps
           WHERE consumer_id = ?
           ORDER BY from_seq ASC
         `).all(filterConsumerId) as Array<Record<string, unknown>>)
       : (this.journalDb.prepare(`
           SELECT consumer_id, epoch, from_seq, to_seq, missed_count, from_ms, to_ms, reason, floor_chunk, updated_ms
-          FROM hotcache_pending_gaps
+          FROM gateway_hotcache_pending_gaps
           ORDER BY from_seq ASC
         `).all() as Array<Record<string, unknown>>);
 
@@ -1117,7 +1100,7 @@ export class HotCacheStore extends EventEmitter {
 
       if (!this.closed && this.journalDb) {
         this.journalDb.prepare(`
-          DELETE FROM hotcache_pending_gaps
+          DELETE FROM gateway_hotcache_pending_gaps
           WHERE consumer_id = ? AND epoch = ? AND from_seq = ? AND to_seq = ? AND reason = ?
         `).run(consumerId, epoch, fromSeq, toSeq, reason);
       }
@@ -1230,10 +1213,10 @@ export class HotCacheStore extends EventEmitter {
       const active = this.chunks[0]!;
       const rawRows = options.laneKey
         ? this.activeDb.prepare(
-            "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM events WHERE lane_key = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+            "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM gateway_hotcache_events WHERE lane_key = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
           ).all(options.laneKey, options.afterSeq, limit)
         : this.activeDb.prepare(
-            "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+            "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM gateway_hotcache_events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
           ).all(options.afterSeq, limit);
       for (const raw of rawRows as Array<Record<string, unknown>>) {
         const laneKey = String(raw.lane_key);
@@ -1260,10 +1243,10 @@ export class HotCacheStore extends EventEmitter {
       try {
         const rawRows = options.laneKey
           ? ro.prepare(
-              "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM events WHERE lane_key = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+              "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM gateway_hotcache_events WHERE lane_key = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
             ).all(options.laneKey, options.afterSeq, remaining)
           : ro.prepare(
-              "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+              "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM gateway_hotcache_events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
             ).all(options.afterSeq, remaining);
         for (const raw of rawRows as Array<Record<string, unknown>>) {
           const laneKey = String(raw.lane_key);
@@ -1297,7 +1280,7 @@ export class HotCacheStore extends EventEmitter {
       if (!this.activeDb) return out;
       const active = this.chunks[0]!;
       const stmt = this.activeDb.prepare(
-        "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM events WHERE seq = ?",
+        "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM gateway_hotcache_events WHERE seq = ?",
       );
       for (const ref of refs) {
         const raw = stmt.get(ref.seq) as Record<string, unknown> | undefined;
@@ -1328,7 +1311,7 @@ export class HotCacheStore extends EventEmitter {
       const ro = this.openReadOnlyChunk(chunkId);
       try {
         const stmt = ro.prepare(
-          "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM events WHERE seq = ?",
+          "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM gateway_hotcache_events WHERE seq = ?",
         );
         for (const seq of seqs) {
           const raw = stmt.get(seq) as Record<string, unknown> | undefined;
@@ -1485,21 +1468,21 @@ export class HotCacheStore extends EventEmitter {
         this.journalDb.exec("BEGIN IMMEDIATE;");
         try {
           const insertGap = this.journalDb.prepare(`
-            INSERT OR IGNORE INTO hotcache_pending_gaps
+            INSERT OR IGNORE INTO gateway_hotcache_pending_gaps
               (consumer_id, epoch, from_seq, to_seq, missed_count, from_ms, to_ms, reason, floor_chunk, updated_ms)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `);
           const pruneBatch = this.journalDb.prepare(`
-            DELETE FROM hotcache_batch_journal
+            DELETE FROM gateway_hotcache_batch_journal
             WHERE consumer_id = ? AND last_seq <= ?
           `);
           const findStraddling = this.journalDb.prepare(`
             SELECT lane_key, first_seq, last_seq, seqs_json
-            FROM hotcache_batch_journal
+            FROM gateway_hotcache_batch_journal
             WHERE consumer_id = ? AND epoch = ? AND status = 'inflight' AND first_seq <= ? AND last_seq > ?
           `);
           const markPartial = this.journalDb.prepare(`
-            UPDATE hotcache_batch_journal
+            UPDATE gateway_hotcache_batch_journal
             SET status = 'evicted_partial'
             WHERE consumer_id = ? AND lane_key = ? AND first_seq = ?
           `);
@@ -1625,11 +1608,6 @@ export class HotCacheStore extends EventEmitter {
       try { this.journalDb.exec("PRAGMA wal_checkpoint(TRUNCATE);"); } catch { /* ignore */ }
       try { this.journalDb.close(); } catch { /* ignore */ }
       this.journalDb = null;
-    }
-    if (this.lockDb) {
-      try { this.lockDb.exec("ROLLBACK;"); } catch { /* ignore */ }
-      try { this.lockDb.close(); } catch { /* ignore */ }
-      this.lockDb = null;
     }
   }
 

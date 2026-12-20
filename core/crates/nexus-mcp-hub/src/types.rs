@@ -46,6 +46,14 @@ pub enum CallerOrigin {
     Remote,
 }
 
+fn default_sender_kind() -> String {
+    "agent".to_string()
+}
+
+fn default_caller_tier() -> String {
+    "agent".to_string()
+}
+
 /// Verified caller identity derived strictly from an authenticated hub token (never from tool args).
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,6 +68,18 @@ pub struct VerifiedCaller {
     pub node: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_key: Option<String>,
+    /// Seam 3 caller kind (`"agent" | "system" | "user"`).
+    #[serde(default = "default_sender_kind")]
+    pub sender_kind: String,
+    /// Seam 3 identity tier (`"privileged" | "agent" | "restricted" | "system"`).
+    #[serde(default = "default_caller_tier")]
+    pub tier: String,
+    /// Seam 3 monotonic operator-signed tier version.
+    #[serde(default)]
+    pub tier_version: u64,
+    /// Seam 3 active identity key id bound to this caller token, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
 }
 
 impl VerifiedCaller {
@@ -83,6 +103,10 @@ impl fmt::Debug for VerifiedCaller {
             .field("role", &self.role)
             .field("origin", &self.origin)
             .field("node", &self.node)
+            .field("sender_kind", &self.sender_kind)
+            .field("tier", &self.tier)
+            .field("tier_version", &self.tier_version)
+            .field("key_id", &self.key_id)
             .field("client_key", &self.client_key.as_ref().map(|_| "[REDACTED]"))
             .finish()
     }
@@ -363,6 +387,13 @@ pub trait McpProvider: Send + Sync {
     fn is_lazy_unstarted(&self) -> bool {
         false
     }
+    /// Non-blocking snapshot of the provider's already-cached tool catalog without spawning
+    /// processes, acquiring busy upstream RPC locks, or performing live I/O. Used by control-plane
+    /// endpoints (`/grants/effective`, `/health`, `/providers`) so active tool calls on slow
+    /// upstreams (such as Chrome) never stall operator grant queries.
+    fn cached_tools(&self) -> Option<Vec<ToolSpec>> {
+        None
+    }
     async fn list_tools(&self) -> Result<Vec<ToolSpec>, HubError>;
     async fn call_tool(&self, req: ToolCallRequest) -> Result<ToolCallOutcome, HubError>;
 
@@ -613,4 +644,27 @@ pub trait ToolAdmissionHook: Send + Sync {
         &self,
         request: ToolAdmissionRequest,
     ) -> Result<ToolAdmissionDecision, HubError>;
+}
+
+/// Bridge from the first-party MCP Hub plugin to Nexus Core's `plugin.mcp.*` double-gating IPC
+/// (`T-1866` Slice 8).
+///
+/// Architecture boundary:
+/// - Nexus Core owns ONLY the `mcp.tools` extension point dispatch and the Nexus grant decision
+///   (`plugin.mcp.list_tools` / `plugin.mcp.call_tool`).
+/// - The MCP Hub plugin hosts the single MCP server per Nexus-owned process and exposes tools
+///   registered by enabled plugins strictly after Nexus grants them to `caller`.
+#[async_trait]
+pub trait PluginToolsBridge: Send + Sync {
+    async fn list_granted_plugin_tools(
+        &self,
+        caller: &VerifiedCaller,
+    ) -> Result<Vec<ToolSpec>, HubError>;
+
+    async fn call_granted_plugin_tool(
+        &self,
+        caller: &VerifiedCaller,
+        wire_name: &str,
+        arguments: Value,
+    ) -> Result<ToolCallOutcome, HubError>;
 }

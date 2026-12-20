@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { Client } from "@libsql/client";
 import { Kind, Locality, Tier } from "@shared/types";
-import type { GatewayCallerIdentity } from "../api/http";
+import type { GatewayCallerIdentity, PrincipalScope } from "../api/http";
 import {
   resolveLocalCallerByClientKey,
   verifyDaemonOperatorToken,
@@ -12,7 +12,12 @@ import { currentHuman } from "../identity/human";
 import { currentBearer } from "../identity/bearer";
 import { currentScript } from "../identity/script";
 import { parseCookies } from "../http/cookies";
-import { LOCAL_IPC_BUS_SCOPES, SYSTEM_IDENTITY_SCOPES, tierFromToken } from "./principal";
+import {
+  HUMAN_ADMIN_SCOPES,
+  LOCAL_IPC_BUS_SCOPES,
+  SYSTEM_IDENTITY_SCOPES,
+  tierFromToken,
+} from "./principal";
 import {
   extractDeviceTokenFromRequest,
   resolveDeviceCallerFromToken,
@@ -221,7 +226,9 @@ export async function resolveGatewayCaller(
     return { caller: human };
   }
   if (bearer) {
-    const caller = await identityFromBearer(bearer, deps);
+    const method = request.method.toUpperCase();
+    const allowRotatedGrace = method === "GET" || method === "HEAD";
+    const caller = await identityFromBearer(bearer, deps, { allowRotatedGrace });
     return caller ? { caller } : unauthorized("invalid bearer token");
   }
   if (policy.rejectInvalidExplicit && hasExplicitCredential(request)) return unauthorized("invalid explicit credential");
@@ -338,19 +345,19 @@ async function resolveLocalIpcCaller(
     }
     const agentId = resolved.agentId?.trim() || undefined;
     const sessionId = resolved.sessionId?.trim() || undefined;
+    const kind = parseLocalCallerKind(resolved.kind);
     const tier = tierFromToken(resolved.tier);
+    const scopes = resolveLocalCallerScopes(resolved.scopes, kind, tier);
     return {
       caller: {
         id: agentId ?? sessionId ?? `local:${clientKey}`,
         name: resolved.name.trim(),
         project: resolved.project?.trim() || "default",
-        kind: parseLocalCallerKind(resolved.kind),
+        kind,
         locality: parseLocalCallerLocality(resolved.locality),
         tier,
         credentialFacet: "machine",
-        scopes: tier === Tier.System
-          ? [...SYSTEM_IDENTITY_SCOPES]
-          : [...LOCAL_IPC_BUS_SCOPES],
+        scopes,
         ...(agentId ? { agentId } : {}),
         ...(sessionId ? { sessionId, runtimeId: sessionId } : {}),
         clientKey,
@@ -374,6 +381,29 @@ async function resolveLocalIpcCaller(
       runtimeId: LOCAL_BUS_BRIDGE_SESSION_ID,
     },
   };
+}
+
+const VALID_PRINCIPAL_SCOPES: ReadonlySet<string> = new Set<string>(HUMAN_ADMIN_SCOPES);
+
+function resolveLocalCallerScopes(
+  rawScopes: string[] | null | undefined,
+  kind: Kind,
+  tier: Tier,
+): PrincipalScope[] {
+  if (Array.isArray(rawScopes)) {
+    const out: PrincipalScope[] = [];
+    for (const raw of rawScopes) {
+      if (typeof raw !== "string") continue;
+      const scope = raw.trim();
+      if (!VALID_PRINCIPAL_SCOPES.has(scope)) continue;
+      if (scope === "admin:*" && kind !== Kind.Human) continue;
+      if (!out.includes(scope as PrincipalScope)) {
+        out.push(scope as PrincipalScope);
+      }
+    }
+    return out;
+  }
+  return tier === Tier.System ? [...SYSTEM_IDENTITY_SCOPES] : [...LOCAL_IPC_BUS_SCOPES];
 }
 
 function parseLocalCallerKind(kind: string | undefined): Kind {
@@ -417,7 +447,11 @@ async function identityFromToken(token: string, deps: GatewayIdentityDeps): Prom
   try { return await currentHuman(token, { db: await deps.db(), now: deps.now }); } catch { return null; }
 }
 
-export async function identityFromBearer(token: string, deps: GatewayIdentityDeps): Promise<GatewayCallerIdentity | null> {
+export async function identityFromBearer(
+  token: string,
+  deps: GatewayIdentityDeps,
+  options?: { allowRotatedGrace?: boolean },
+): Promise<GatewayCallerIdentity | null> {
   if (token.startsWith("nx_dev_")) {
     try {
       const db = deps.canonicalDb
@@ -432,7 +466,15 @@ export async function identityFromBearer(token: string, deps: GatewayIdentityDep
   if (token.startsWith("nx_script_")) {
     try { return await currentScript(token, { db: await deps.db(), now: deps.now ?? Date.now }); } catch { return null; }
   }
-  try { return await currentBearer(token, { db: await deps.db(), now: deps.now ?? Date.now }); } catch { return null; }
+  try {
+    return await currentBearer(
+      token,
+      { db: await deps.db(), now: deps.now ?? Date.now },
+      options,
+    );
+  } catch {
+    return null;
+  }
 }
 
 export function hasExplicitCredential(request: Request): boolean {

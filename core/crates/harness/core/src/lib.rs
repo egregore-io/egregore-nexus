@@ -287,6 +287,31 @@ impl HarnessLaunchSpec {
     }
 }
 
+/// Description of a conversation held open by another program outside Nexus (for example a
+/// harness-managed background session that blocks `--resume`), along with the validated argv
+/// to stop the conflicting copy (`T-1520`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldConversationConflict {
+    /// Opaque conflicting session id reported by the harness (strictly validated).
+    pub external_session_id: String,
+    /// Executable name to stop the conflicting copy (never run through a shell).
+    pub stop_program: String,
+    /// Arguments passed directly to `stop_program`.
+    pub stop_args: Vec<String>,
+    /// Plain-word explanation shown to the operator.
+    pub summary: String,
+}
+
+impl HeldConversationConflict {
+    /// Human-readable stop command string (e.g. `claude stop a7656123`).
+    pub fn stop_command_display(&self) -> String {
+        let mut parts = Vec::with_capacity(1 + self.stop_args.len());
+        parts.push(self.stop_program.as_str());
+        parts.extend(self.stop_args.iter().map(String::as_str));
+        parts.join(" ")
+    }
+}
+
 /// Harness launch contract shared by the daemon, CLI, and harness crates.
 pub trait Harness: Send + Sync {
     /// Read-only prerequisites for resurrecting a stopped runtime. A hold is not a failed
@@ -454,6 +479,12 @@ pub trait Harness: Send + Sync {
     /// e.g. `--resume session id` or `thread id`.
     fn resume_key_description(&self) -> &'static str {
         "native session id"
+    }
+
+    /// Inspect harness error or terminal output for a conversation held open by another program
+    /// outside Nexus (`T-1520`). Default returns `None`.
+    fn detect_held_conversation(&self, _output: &str) -> Option<HeldConversationConflict> {
+        None
     }
 
     /// Build the local CLI/TUI command for `nexus launch --tui`.

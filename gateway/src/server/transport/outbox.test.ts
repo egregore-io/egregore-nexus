@@ -3,8 +3,10 @@ import { describe, expect, it } from "vitest";
 
 import { bindLane } from "@server/store/repos/lane-bindings";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { createImAccount } from "@server/im/accounts";
 import { mapImRoom } from "@server/im/rooms";
+import { subscribeGatewayLogs, type StructuredLogRecord } from "@server/logging/nexusLogsDb";
 import {
   enqueueObligationsForMessage,
   listPendingObligations,
@@ -16,6 +18,7 @@ describe("chat-addressed transport outbox", () => {
   it("fans one thread message out once per bound chat, not per external subject", async () => {
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
     await bindLane(db, { provider: "telegram", externalChatId: "group-1", laneKind: "thread", laneName: "design" });
     await db.batch([
       "INSERT INTO principals VALUES ('x_1','external.human','guest',1)",
@@ -42,6 +45,7 @@ describe("chat-addressed transport outbox", () => {
   it("creates distinct deterministic obligations for two chats and replay adds none", async () => {
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
     await bindLane(db, { provider: "telegram", externalChatId: "group-a", laneKind: "thread", laneName: "design" });
     await bindLane(db, { provider: "telegram", externalChatId: "group-b", laneKind: "thread", laneName: "design" });
     const row = message("m_two", "thread", "design");
@@ -58,11 +62,18 @@ describe("chat-addressed transport outbox", () => {
   it("routes DMs by external principal, logs no-route, and settles idempotently", async () => {
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
-    await expect(enqueueObligationsForMessage(db, message("m_none", "dm", "x_missing")))
-      .resolves.toBe(0);
-    const log = await db.execute("SELECT message, data FROM logs ORDER BY seq DESC LIMIT 1");
-    expect(log.rows[0]?.message).toBe("transport.no_route");
-    expect(String(log.rows[0]?.data)).toContain("x_missing");
+    await applyGatewayDurableTestSchema(db);
+    const emitted: StructuredLogRecord[] = [];
+    const unsub = subscribeGatewayLogs((rec) => emitted.push(rec));
+    try {
+      await expect(enqueueObligationsForMessage(db, message("m_none", "dm", "x_missing")))
+        .resolves.toBe(0);
+    } finally {
+      unsub();
+    }
+    const noRoute = emitted.find((rec) => rec.data?.code === "transport.no_route");
+    expect(noRoute?.level).toBe("debug");
+    expect(JSON.stringify(noRoute?.data ?? {})).toContain("x_missing");
 
     await bindLane(db, { provider: "telegram", externalChatId: "private-7", laneKind: "dm", laneName: "x_person" });
     await expect(enqueueObligationsForMessage(db, message("m_dm", "dm", "x_person")))
@@ -81,6 +92,7 @@ describe("IM routing bugs", () => {
     const db = createClient({ url: ":memory:" });
     try {
       await migrateGatewayStore(db);
+      await applyGatewayDurableTestSchema(db);
       await bindLane(db, { provider: "slack", externalChatId: "C_origin", laneKind: "thread", laneName: "design" });
       await bindLane(db, { provider: "slack", externalChatId: "C_other", laneKind: "thread", laneName: "design" });
       await projectedMessage(db, "m_inbound", {
@@ -98,6 +110,7 @@ describe("IM routing bugs", () => {
     const db = createClient({ url: ":memory:" });
     try {
       await migrateGatewayStore(db);
+      await applyGatewayDurableTestSchema(db);
       await bindLane(db, { provider: "slack", externalChatId: "C_origin", laneKind: "thread", laneName: "design" });
       await projectedMessage(db, "m_local", {
         provenance: { from: "nimbus", kind: "agent", locality: "local" },
@@ -111,6 +124,7 @@ describe("IM routing bugs", () => {
     const db = createClient({ url: ":memory:" });
     try {
       await migrateGatewayStore(db);
+      await applyGatewayDurableTestSchema(db);
       await createImAccount(db, { accountId: "acct_nimbus", adapter: "slack", provider: "slack", agentId: "a_nimbus", agentName: "nimbus", imUserId: "U_NIMBUS" });
       await createImAccount(db, { accountId: "acct_indigo", adapter: "slack", provider: "slack", agentId: "a_indigo", agentName: "indigo", imUserId: "U_INDIGO" });
       await mapImRoom(db, { provider: "slack", roomId: "C_demo", threadName: "slack-demo", createdBy: "operator" });
@@ -134,13 +148,20 @@ describe("IM routing bugs", () => {
     const db = createClient({ url: ":memory:" });
     try {
       await migrateGatewayStore(db);
+      await applyGatewayDurableTestSchema(db);
       await createImAccount(db, { accountId: "acct_nimbus", adapter: "slack", provider: "slack", agentId: "a_nimbus", agentName: "nimbus" });
       await mapImRoom(db, { provider: "slack", roomId: "C_demo", threadName: "slack-demo", createdBy: "operator" });
       await projectedMessage(db, "m_from_ben", { fromAgentId: "a_ben", provenance: { from: "ben", kind: "agent" } });
-      await expect(enqueueObligationsForMessage(db, message("m_from_ben", "thread", "slack-demo"))).resolves.toBe(0);
-      const log = await db.execute("SELECT message, data FROM logs WHERE scope = 'im' ORDER BY seq DESC LIMIT 1");
-      expect(log.rows[0]?.message).toBe("im.no_account");
-      expect(String(log.rows[0]?.data)).not.toContain("hello");
+      const emitted: StructuredLogRecord[] = [];
+      const unsub = subscribeGatewayLogs((rec) => emitted.push(rec));
+      try {
+        await expect(enqueueObligationsForMessage(db, message("m_from_ben", "thread", "slack-demo"))).resolves.toBe(0);
+      } finally {
+        unsub();
+      }
+      const noAccount = emitted.find((rec) => rec.data?.code === "im.no_account");
+      expect(noAccount).toBeDefined();
+      expect(JSON.stringify(noAccount?.data ?? {})).not.toContain("hello");
     } finally { db.close(); }
   });
 
@@ -148,8 +169,9 @@ describe("IM routing bugs", () => {
     const db = createClient({ url: ":memory:" });
     try {
       await migrateGatewayStore(db);
+      await applyGatewayDurableTestSchema(db);
       await createImAccount(db, { accountId: "acct_nimbus", adapter: "slack", provider: "slack", agentId: "a_nimbus", agentName: "nimbus" });
-      await db.execute("INSERT INTO transport_lane_bindings VALUES ('slack','D_owner','dm','x_owner',1,'acct_nimbus')");
+      await db.execute("INSERT INTO gateway_transport_lane_bindings VALUES ('slack','D_owner','dm','x_owner',1,'acct_nimbus')");
       await projectedMessage(db, "m_nimbus_dm", { fromAgentId: "a_nimbus", provenance: { from: "nimbus", kind: "agent" } });
       await projectedMessage(db, "m_ben_dm", { fromAgentId: "a_ben", provenance: { from: "ben", kind: "agent" } });
       await expect(enqueueObligationsForMessage(db, message("m_nimbus_dm", "dm", "x_owner"))).resolves.toBe(1);

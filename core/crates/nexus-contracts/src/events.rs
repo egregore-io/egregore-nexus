@@ -136,6 +136,12 @@ pub enum AgentUpdateKind {
     /// "Not enough messages to compact."). The Gateway carries it to clients as AG-UI CUSTOM
     /// `nexus.compaction`.
     Compaction,
+    /// Tiered delivery confirmation or upstream proxy/turn error (T-1422). `data`:
+    /// `{"kind": "input_seen" | "proxy_error" | "hook_seen" | "turn_error", "tier": "proxy" | "hook" | "pact" | "acp",
+    /// "state": "sent" | "in_context" | "failed", "agentId"?, "sessionId", "clientMessageId"?,
+    /// "provider"?, "status"?, "errorKind"?, "retryAfterMs"?, "reason"?, "ts"}`.
+    /// Carried to clients as AG-UI CUSTOM `nexus.delivery_status`.
+    DeliveryStatus,
 }
 
 /// Canonical `agent.update` payload for `kind: "tool_call"` — C-TOOL v1

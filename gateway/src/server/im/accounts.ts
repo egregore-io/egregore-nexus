@@ -60,12 +60,12 @@ export async function createImAccount(
   // One statement: the provider-exclusivity check is part of the write (R3), so concurrent
   // creates and pins cannot both commit different workspaces.
   const inserted = await db.execute({
-    sql: `INSERT INTO im_accounts
+    sql: `INSERT INTO gateway_im_accounts
             (account_id, adapter, provider, workspace, agent_id, agent_name, mode, im_user_id,
              secret_key, config_json, enabled, enabled_at, state, state_reason, created_at, updated_at)
           SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 'stopped', NULL, ?, ?
           WHERE ? = '' OR NOT EXISTS (
-            SELECT 1 FROM im_accounts o WHERE o.provider = ? AND o.workspace != '' AND o.workspace != ?)`,
+            SELECT 1 FROM gateway_im_accounts o WHERE o.provider = ? AND o.workspace != '' AND o.workspace != ?)`,
     args: [
       accountId,
       requiredText(input.adapter, "adapter"),
@@ -94,7 +94,7 @@ export async function createImAccount(
 
 export async function getImAccount(db: SqlExecutor, accountId: string): Promise<ImAccount | undefined> {
   const rows = await db.execute({
-    sql: "SELECT * FROM im_accounts WHERE account_id = ? LIMIT 1",
+    sql: "SELECT * FROM gateway_im_accounts WHERE account_id = ? LIMIT 1",
     args: [accountId],
   });
   return rows.rows[0] ? mapAccount(rows.rows[0]) : undefined;
@@ -106,16 +106,16 @@ export async function listImAccounts(
 ): Promise<ImAccount[]> {
   const rows = filter.provider
     ? await db.execute({
-      sql: "SELECT * FROM im_accounts WHERE provider = ? ORDER BY account_id",
+      sql: "SELECT * FROM gateway_im_accounts WHERE provider = ? ORDER BY account_id",
       args: [filter.provider],
     })
-    : await db.execute("SELECT * FROM im_accounts ORDER BY account_id");
+    : await db.execute("SELECT * FROM gateway_im_accounts ORDER BY account_id");
   return rows.rows.map(mapAccount);
 }
 
 export async function hasImAccounts(db: SqlExecutor, provider: string): Promise<boolean> {
   const rows = await db.execute({
-    sql: "SELECT 1 FROM im_accounts WHERE provider = ? LIMIT 1",
+    sql: "SELECT 1 FROM gateway_im_accounts WHERE provider = ? LIMIT 1",
     args: [provider],
   });
   return rows.rows.length > 0;
@@ -129,7 +129,7 @@ export async function setImAccountEnabled(
   now = Date.now(),
 ): Promise<boolean> {
   const result = await db.execute({
-    sql: `UPDATE im_accounts
+    sql: `UPDATE gateway_im_accounts
           SET enabled = ?, enabled_at = CASE WHEN ? = 1 THEN ? ELSE enabled_at END, updated_at = ?
           WHERE account_id = ?`,
     args: [enabled ? 1 : 0, enabled ? 1 : 0, now, now, accountId],
@@ -146,7 +146,7 @@ export async function setImAccountState(
   now = Date.now(),
 ): Promise<boolean> {
   const result = await db.execute({
-    sql: "UPDATE im_accounts SET state = ?, state_reason = ?, updated_at = ? WHERE account_id = ?",
+    sql: "UPDATE gateway_im_accounts SET state = ?, state_reason = ?, updated_at = ? WHERE account_id = ?",
     args: [requiredText(state, "state"), reason ?? null, now, accountId],
   });
   return result.rowsAffected > 0;
@@ -159,14 +159,14 @@ export async function setImAccountUser(
   now = Date.now(),
 ): Promise<boolean> {
   const result = await db.execute({
-    sql: "UPDATE im_accounts SET im_user_id = ?, updated_at = ? WHERE account_id = ?",
+    sql: "UPDATE gateway_im_accounts SET im_user_id = ?, updated_at = ? WHERE account_id = ?",
     args: [requiredText(imUserId, "imUserId"), now, accountId],
   });
   return result.rowsAffected > 0;
 }
 
 export async function deleteImAccount(db: SqlExecutor, accountId: string): Promise<boolean> {
-  const result = await db.execute({ sql: "DELETE FROM im_accounts WHERE account_id = ?", args: [accountId] });
+  const result = await db.execute({ sql: "DELETE FROM gateway_im_accounts WHERE account_id = ?", args: [accountId] });
   return result.rowsAffected > 0;
 }
 
@@ -177,7 +177,7 @@ export async function accountForImUser(
   imUserId: string,
 ): Promise<ImAccount | undefined> {
   const rows = await db.execute({
-    sql: `SELECT * FROM im_accounts WHERE provider = ? AND im_user_id = ?
+    sql: `SELECT * FROM gateway_im_accounts WHERE provider = ? AND im_user_id = ?
           ORDER BY account_id LIMIT 1`,
     args: [provider, imUserId],
   });
@@ -192,7 +192,7 @@ export async function personalAccountForAgent(
   workspace?: string,
 ): Promise<ImAccount | undefined> {
   const rows = await db.execute({
-    sql: `SELECT * FROM im_accounts
+    sql: `SELECT * FROM gateway_im_accounts
           WHERE provider = ? AND agent_id = ? AND mode = 'personal'
             AND (? IS NULL OR workspace = ?)
           ORDER BY account_id LIMIT 1`,
@@ -207,7 +207,7 @@ export async function relayAccountFor(
   workspace?: string,
 ): Promise<ImAccount | undefined> {
   const rows = await db.execute({
-    sql: `SELECT * FROM im_accounts
+    sql: `SELECT * FROM gateway_im_accounts
           WHERE provider = ? AND mode = 'relay' AND (? IS NULL OR workspace = ?)
           ORDER BY account_id LIMIT 1`,
     args: [provider, workspace ?? null, workspace ?? null],
@@ -254,7 +254,7 @@ export async function setImAccountConfig(
 ): Promise<boolean> {
   assertNoInlineSecretsInConfig(config);
   const result = await db.execute({
-    sql: "UPDATE im_accounts SET config_json = ?, updated_at = ? WHERE account_id = ?",
+    sql: "UPDATE gateway_im_accounts SET config_json = ?, updated_at = ? WHERE account_id = ?",
     args: [JSON.stringify(config), now, accountId],
   });
   return result.rowsAffected > 0;
@@ -271,7 +271,7 @@ async function otherWorkspaceOnProvider(
   exceptAccountId?: string,
 ): Promise<boolean> {
   const rows = await db.execute({
-    sql: `SELECT 1 FROM im_accounts
+    sql: `SELECT 1 FROM gateway_im_accounts
           WHERE provider = ? AND workspace != '' AND workspace != ? AND account_id != ?
           LIMIT 1`,
     args: [provider, workspace, exceptAccountId ?? ""],
@@ -303,11 +303,11 @@ export async function pinImAccountWorkspace(
   }
   // One statement (R3): pin only if no other account on the provider holds another workspace.
   const result = await db.execute({
-    sql: `UPDATE im_accounts SET workspace = ?, updated_at = ?
+    sql: `UPDATE gateway_im_accounts SET workspace = ?, updated_at = ?
           WHERE account_id = ? AND workspace = ''
             AND NOT EXISTS (
-              SELECT 1 FROM im_accounts o
-              WHERE o.provider = im_accounts.provider AND o.account_id != im_accounts.account_id
+              SELECT 1 FROM gateway_im_accounts o
+              WHERE o.provider = gateway_im_accounts.provider AND o.account_id != gateway_im_accounts.account_id
                 AND o.workspace != '' AND o.workspace != ?)`,
     args: [workspace, now, accountId, workspace],
   });

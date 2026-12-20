@@ -11,4 +11,4 @@ export const PRE_PAINT_SRC = `(function(){try{
   if(c.search===false) d.dataset.search='open';
   if(s.accent) d.dataset.accent=s.accent;
   if(typeof s.backdropDim==='number') d.style.setProperty('--lens-backdrop-dim', String(s.backdropDim));
-}catch(e){}})();`;
+}catch(_e){/* SAFE-IGNORE: pre-paint falls back to default theme if localStorage is unavailable or corrupt */}})();`;

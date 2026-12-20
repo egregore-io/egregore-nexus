@@ -460,6 +460,7 @@ impl<'a> InboxSubscriptions<'a> {
                     }
                 }
                 txn.commit().await?;
+                super::thread_history::flush(self.store).await;
                 Ok(true)
             }
             Err(error) => {

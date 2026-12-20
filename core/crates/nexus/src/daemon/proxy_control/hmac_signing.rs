@@ -1010,7 +1010,7 @@ pub fn sign_control(
         mac: ZERO_MAC_HEX.to_string(),
     };
     let signing_bytes = control_signing_bytes(&proof, method, path, body)?;
-    let _ = validate_control_payload(&proof, body)?;
+    let _validated = validate_control_payload(&proof, body)?;
 
     let mut mac = HmacSha256::new_from_slice(key.as_bytes())
         .map_err(|_| ProxyControlError::auth_failed("invalid HMAC key"))?;

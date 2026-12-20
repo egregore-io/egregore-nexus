@@ -374,10 +374,11 @@ impl BoundHubServer {
                 .then(nexus_mcp_hub::chrome_pool::ChromePoolConfig::default_npx),
         };
 
-        let broker: Arc<dyn BrokerClient> = if stub_broker_allowed(args.allow_stub_broker) {
-            Arc::new(StubBrokerClient::new())
-        } else {
-            Arc::new(LiveBrokerClient::new(nexus_home))
+        let live_broker = (!stub_broker_allowed(args.allow_stub_broker))
+            .then(|| Arc::new(LiveBrokerClient::new(nexus_home)));
+        let broker: Arc<dyn BrokerClient> = match &live_broker {
+            Some(live) => Arc::clone(live) as Arc<dyn BrokerClient>,
+            None => Arc::new(StubBrokerClient::new()),
         };
 
         // Step 3: Initialize McpHub (loads tokens.json / focus.json) BEFORE publishing files.
@@ -387,6 +388,10 @@ impl BoundHubServer {
                 format!("error: failed to initialize MCP hub: {err}"),
             )
         })?;
+        // T-1866 Slice 8: bridge enabled plugin `mcp.tools` through core's double-gating IPC.
+        if let Some(live) = live_broker {
+            hub.set_plugin_tools_bridge(Some(live));
+        }
 
         // Step 4: Publish admin.token (0600) and hub.json (0600); propagate any publication error.
         let token_path = state_dir.join("admin.token");
@@ -840,6 +845,20 @@ fn install_shutdown_signal() -> impl std::future::Future<Output = ()> + Send + '
 async fn run_server(args: McpHubRunArgs) -> ExitCode {
     nexus_common::init_tracing();
 
+    let nexus_home = args
+        .nexus_home
+        .clone()
+        .unwrap_or_else(crate::daemon::lifecycle::nexus_home);
+    let logs_dir = nexus_store::nexus_logs_dir(&nexus_home);
+    let node_id = args
+        .node
+        .clone()
+        .or_else(|| nexus_common::derive_node_id().ok())
+        .unwrap_or_else(|| "local".into());
+    let _logs_db_writer =
+        nexus_store::spawn_logs_db_writer(logs_dir, "mcp-hub", node_id.clone());
+    nexus_common::register_structured_log_sink("mcp-hub", node_id, _logs_db_writer.sink());
+
     let shutdown = install_shutdown_signal();
     let bound = match BoundHubServer::prepare(&args).await {
         Ok(b) => b,
@@ -849,6 +868,10 @@ async fn run_server(args: McpHubRunArgs) -> ExitCode {
         }
     };
     tracing::info!(
+        target: "nexus::mcp_hub",
+        component = "mcp-hub",
+        event = "mcp_hub.boot.ready",
+        outcome = "ok",
         local_addr = %bound.local_addr,
         node = bound.hub.node_name(),
         broker_mode = bound.hub.broker_mode().as_str(),

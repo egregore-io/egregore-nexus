@@ -5,6 +5,7 @@
 //! heartbeat until their ingress is routed through the daemon.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use tokio::sync::Notify;
 
@@ -12,6 +13,7 @@ use tokio::sync::Notify;
 pub struct StoreEventBus {
     command_intent_inserted: StoreEventTopic,
     command_intent_completed: StoreEventTopic,
+    command_queue_changed: Arc<StoreEventTopic>,
     inbox_enqueued: StoreEventTopic,
     developer_event_appended: StoreEventTopic,
     stream_row_appended: StoreEventTopic,
@@ -22,9 +24,15 @@ pub struct StoreEventBus {
 impl StoreEventBus {
     /// Create an empty event bus.
     pub fn new() -> Self {
+        let command_queue_changed = Arc::new(StoreEventTopic::new());
         StoreEventBus {
-            command_intent_inserted: StoreEventTopic::new(),
-            command_intent_completed: StoreEventTopic::new(),
+            command_intent_inserted: StoreEventTopic::with_cascade(Arc::clone(
+                &command_queue_changed,
+            )),
+            command_intent_completed: StoreEventTopic::with_cascade(Arc::clone(
+                &command_queue_changed,
+            )),
+            command_queue_changed,
             inbox_enqueued: StoreEventTopic::new(),
             developer_event_appended: StoreEventTopic::new(),
             stream_row_appended: StoreEventTopic::new(),
@@ -41,6 +49,13 @@ impl StoreEventBus {
     /// Rows that reached `done`, `error`, or `cancelled` and can complete a held daemon IPC call.
     pub fn command_intent_completed(&self) -> &StoreEventTopic {
         &self.command_intent_completed
+    }
+
+    /// Any transition appended to `command_intent_events` (insert, claim, start, edit, reorder,
+    /// defer, promote, cancel, complete, fail). Drives daemon-to-Gateway `queue.changed` push
+    /// wakes so Gateway eliminates periodic `eventsAfter` polling.
+    pub fn command_queue_changed(&self) -> &StoreEventTopic {
+        &self.command_queue_changed
     }
 
     /// Rows inserted into `in_flight`.
@@ -73,6 +88,7 @@ impl StoreEventBus {
 pub struct StoreEventTopic {
     epoch: AtomicU64,
     notify: Notify,
+    cascade: Option<Arc<StoreEventTopic>>,
 }
 
 impl StoreEventTopic {
@@ -80,6 +96,15 @@ impl StoreEventTopic {
         StoreEventTopic {
             epoch: AtomicU64::new(0),
             notify: Notify::new(),
+            cascade: None,
+        }
+    }
+
+    fn with_cascade(cascade: Arc<StoreEventTopic>) -> Self {
+        StoreEventTopic {
+            epoch: AtomicU64::new(0),
+            notify: Notify::new(),
+            cascade: Some(cascade),
         }
     }
 
@@ -88,10 +113,13 @@ impl StoreEventTopic {
         self.epoch.load(Ordering::SeqCst)
     }
 
-    /// Signal this topic.
+    /// Signal this topic (and any cascaded aggregate topic).
     pub fn signal(&self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.notify.notify_waiters();
+        if let Some(cascade) = &self.cascade {
+            cascade.signal();
+        }
     }
 
     /// Wait until this topic observes a signal after `epoch`.

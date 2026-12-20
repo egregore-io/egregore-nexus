@@ -72,6 +72,12 @@ const COMPACTION_FIELDS = [
   "operationId", "phase", "source", "trigger", "startedAt", "endedAt", "durationMs", "preTokens", "postTokens",
   "detail",
 ] as const;
+/** T-1422: tiered delivery confirmation & structured proxy/turn error stream. */
+export const NEXUS_DELIVERY_STATUS_EVENT = "nexus.delivery_status";
+const DELIVERY_STATUS_FIELDS = [
+  "kind", "tier", "state", "confirmed", "confirmedBy", "proxyRouted", "nativePosition", "orderKey",
+  "agentId", "clientMessageId", "provider", "status", "errorKind", "retryAfterMs", "reason", "ts",
+] as const;
 
 /** CUSTOM event name carrying a content-free unresolved equal-text pairing record. */
 export const NEXUS_UNRESOLVED_TEXT_PAIRING_EVENT = "nexus.unresolved_text_pairing";
@@ -547,6 +553,14 @@ export function acpToAguiEvents(
       const value: Record<string, unknown> = { sessionId: ev.sessionId };
       for (const key of COMPACTION_FIELDS) if (has(data, key)) value[key] = data[key];
       out.push(customEvent(NEXUS_COMPACTION_EVENT, value));
+      break;
+    }
+
+    case "delivery_status": {
+      // T-1422: tiered delivery confirmation / structured proxy or turn error → CUSTOM nexus.delivery_status.
+      const value: Record<string, unknown> = { sessionId: ev.sessionId };
+      for (const key of DELIVERY_STATUS_FIELDS) if (has(data, key)) value[key] = data[key];
+      out.push(customEvent(NEXUS_DELIVERY_STATUS_EVENT, value));
       break;
     }
 

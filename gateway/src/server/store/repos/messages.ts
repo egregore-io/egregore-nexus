@@ -229,10 +229,11 @@ export async function insertCanonicalMessage(
   changeBus?: GatewayChangeBus,
 ): Promise<"inserted" | "duplicate"> {
   const result = await db.execute({
-    sql: `INSERT OR IGNORE INTO bus_messages
+    sql: `INSERT INTO gateway_peer_messages
           (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
            thread_id, topic, summary, body, provenance_json, metadata_json, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(message_id) DO NOTHING`,
     args: [
       message.messageId,
       message.kind,
@@ -254,6 +255,59 @@ export async function insertCanonicalMessage(
   return "inserted";
 }
 
+/**
+ * Idempotently bind legacy pre-upgrade owner/operator peer DM rows in `gateway_peer_messages`
+ * to the durable human owner `agentId` (T-1203).
+ */
+export async function backfillOwnerPeerMessageIds(
+  db: Pick<Client, "execute">,
+  ownerAgentId: string,
+): Promise<void> {
+  await db.execute({
+    sql: `UPDATE gateway_peer_messages
+          SET to_agent_id = ?
+          WHERE kind = 'dm' AND to_agent_id IS NULL
+            AND (
+              (from_name = 'peer.delivery.failure' AND from_agent_id IS NULL)
+              OR LOWER(COALESCE(to_name, '')) = 'operator'
+            )`,
+    args: [ownerAgentId],
+  });
+  await db.execute({
+    sql: `UPDATE gateway_peer_messages
+          SET from_agent_id = ?
+          WHERE kind = 'dm' AND from_agent_id IS NULL
+            AND provenance_json LIKE '%"kind":"human"%'`,
+    args: [ownerAgentId],
+  });
+}
+
+/** Update origin metadata/provenance on a mirrored peer DM message row. */
+export async function updateCanonicalMessageOriginMeta(
+  db: Pick<Client, "execute">,
+  input: {
+    messageId: string;
+    metadata: Record<string, unknown>;
+    provenance?: Record<string, unknown>;
+  },
+): Promise<void> {
+  if (input.provenance) {
+    await db.execute({
+      sql: `UPDATE gateway_peer_messages
+            SET provenance_json = ?, metadata_json = ?
+            WHERE message_id = ?`,
+      args: [JSON.stringify(input.provenance), JSON.stringify(input.metadata), input.messageId],
+    });
+  } else {
+    await db.execute({
+      sql: `UPDATE gateway_peer_messages
+            SET metadata_json = ?
+            WHERE message_id = ?`,
+      args: [JSON.stringify(input.metadata), input.messageId],
+    });
+  }
+}
+
 export async function pageCanonicalMessages(
   db: Client,
   target: CanonicalMessageTarget,
@@ -267,7 +321,7 @@ export async function pageCanonicalMessages(
 
   if (suppliedCursor && !fromOrigin && cursor) {
     const anchor = await db.execute({
-      sql: `SELECT 1 FROM bus_messages
+      sql: `SELECT 1 FROM gateway_peer_messages
             WHERE ${clause.sql} AND created_at = ? AND message_id = ? LIMIT 1`,
       args: [...clause.args, cursor.at, cursor.id],
     });
@@ -281,7 +335,7 @@ export async function pageCanonicalMessages(
 
   if (options.before && cursor) {
     const result = await db.execute({
-      sql: `SELECT * FROM bus_messages
+      sql: `SELECT * FROM gateway_peer_messages
             WHERE ${clause.sql}
               AND (created_at < ? OR (created_at = ? AND message_id < ?))
             ORDER BY created_at DESC, message_id DESC LIMIT ?`,
@@ -292,7 +346,7 @@ export async function pageCanonicalMessages(
 
   if (options.after && cursor) {
     const result = await db.execute({
-      sql: `SELECT * FROM bus_messages
+      sql: `SELECT * FROM gateway_peer_messages
             WHERE ${clause.sql}
               AND (created_at > ? OR (created_at = ? AND message_id > ?))
             ORDER BY created_at ASC, message_id ASC LIMIT ?`,
@@ -303,7 +357,7 @@ export async function pageCanonicalMessages(
 
   if (fromOrigin) {
     const result = await db.execute({
-      sql: `SELECT * FROM bus_messages WHERE ${clause.sql}
+      sql: `SELECT * FROM gateway_peer_messages WHERE ${clause.sql}
             ORDER BY created_at ASC, message_id ASC LIMIT ?`,
       args: [...clause.args, limit],
     });
@@ -319,7 +373,7 @@ async function latestPage(
   limit: number,
 ): Promise<CanonicalGatewayMessage[]> {
   const result = await db.execute({
-    sql: `SELECT * FROM bus_messages WHERE ${clause.sql}
+    sql: `SELECT * FROM gateway_peer_messages WHERE ${clause.sql}
           ORDER BY created_at DESC, message_id DESC LIMIT ?`,
     args: [...clause.args, limit],
   });
@@ -356,6 +410,7 @@ function mapMessage(row: Row): CanonicalGatewayMessage {
     createdAt: Number(row.created_at),
     ...(autoReply ? { autoReply: true } : {}),
     ...(isClientMessageId(clientMessageId) ? { clientMessageId } : {}),
+    ...(metadata && Object.keys(metadata).length > 0 ? { metadata } : {}),
   };
 }
 

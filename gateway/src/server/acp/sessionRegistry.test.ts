@@ -29,7 +29,7 @@ async function fixture() {
   const deps = { db, storeInstanceId, authorize };
   return { db, config, deps, registry: makeAcpSessionRegistry(deps), setOwner: (v: AcpContextOwner) => { currentOwner = v; }, setBinding: (v: AcpContextBinding) => { currentBinding = v; }, grant: (v: boolean) => { granted = v; }, checks: () => checks };
 }
-async function rows(db: Client) { return (await db.execute("SELECT * FROM acp_context_aliases ORDER BY alias")).rows; }
+async function rows(db: Client) { return (await db.execute("SELECT * FROM gateway_acp_context_aliases ORDER BY alias")).rows; }
 
 it("atomically converges concurrent identical registrations and resolves immutable metadata after reopen", async () => {
   const f = await fixture();
@@ -80,7 +80,7 @@ it("has the same foreign registration result shape with or without another owner
       return new Proxy(tx, { get(t, k) {
         if (k === "execute") return async (stmt: InStatement) => {
           const result = await t.execute(stmt);
-          if (typeof stmt !== "string" && stmt.sql.includes("INSERT INTO acp_context_aliases")) hidden.grant(false);
+          if (typeof stmt !== "string" && stmt.sql.includes("INSERT INTO gateway_acp_context_aliases")) hidden.grant(false);
           return result;
         };
         const value = Reflect.get(t, k); return typeof value === "function" ? value.bind(t) : value;
@@ -135,7 +135,7 @@ it("rechecks authority after an awaited alias lookup and does not disclose remov
     const db = new Proxy(f.db, { get(target, key) {
       if (key === "execute") return async (...args: unknown[]) => {
         const result = await (target.execute as (...args: unknown[]) => Promise<unknown>)(...args);
-        const stmt = args[0]; if (typeof stmt === "object" && stmt !== null && "sql" in stmt && String(stmt.sql).includes("FROM acp_context_aliases")) change();
+        const stmt = args[0]; if (typeof stmt === "object" && stmt !== null && "sql" in stmt && String(stmt.sql).includes("FROM gateway_acp_context_aliases")) change();
         return result;
       };
       const value = Reflect.get(target, key); return typeof value === "function" ? value.bind(target) : value;
@@ -166,7 +166,7 @@ it("uses real request authorization and refuses a canonical grant removed during
   const db = new Proxy(f.db, { get(target, key) {
     if (key === "execute") return async (stmt: InStatement) => {
       const result = await target.execute(stmt);
-      if (typeof stmt !== "string" && stmt.sql.includes("FROM acp_context_aliases")) await target.execute(`UPDATE identities SET metadata_json='{"ownerAgentId":"native-owner"}'`);
+      if (typeof stmt !== "string" && stmt.sql.includes("FROM gateway_acp_context_aliases")) await target.execute(`UPDATE identities SET metadata_json='{"ownerAgentId":"native-owner"}'`);
       return result;
     };
     const value = Reflect.get(target, key); return typeof value === "function" ? value.bind(target) : value;
@@ -188,7 +188,7 @@ it.each(["before", "after"] as const)("denies disclosure when authority is remov
       return new Proxy(tx, { get(t, k) {
         if (k === "execute") return async (stmt: InStatement) => {
           const result = await t.execute(stmt);
-          if (typeof stmt !== "string" && stmt.sql.includes("INSERT INTO acp_context_aliases")) {
+          if (typeof stmt !== "string" && stmt.sql.includes("INSERT INTO gateway_acp_context_aliases")) {
             events.push("inserted");
             if (when === "before") { f.grant(false); events.push("authority-lost"); }
           }
@@ -217,7 +217,7 @@ it.each(["before", "after"] as const)("denies disclosure when authority is remov
 it("rolls back failed inserts and ignored writes without partial alias metadata or secret errors", async () => {
   const f = await fixture();
   for (const action of ["RAISE(ABORT,'private-native-context credential')", "RAISE(IGNORE)"]) {
-    await f.db.execute(`CREATE TRIGGER reject_context BEFORE INSERT ON acp_context_aliases BEGIN SELECT ${action}; END`);
+    await f.db.execute(`CREATE TRIGGER reject_context BEFORE INSERT ON gateway_acp_context_aliases BEGIN SELECT ${action}; END`);
     await expect(f.registry.register(descriptor)).rejects.toThrow("ACP context registry unavailable or denied");
     expect(await rows(f.db)).toHaveLength(0); await f.db.execute("DROP TRIGGER reject_context");
   }
@@ -234,14 +234,14 @@ it.each([
   expect(await rows(f.db)).toHaveLength(0);
 });
 
-it("pins copied inputs across awaits and never stores callbacks, credentials or unknown fields", async () => {
+it("pins copied inputs across awaits and never stores callbacks, gateway_credentials or unknown fields", async () => {
   const f = await fixture(); const mutable = { ...descriptor };
   const registry = makeAcpSessionRegistry({ ...f.deps, authorize: async (target, operation) => {
     mutable.nativeContextId = "mutated-secret"; return f.deps.authorize(target, operation);
   } });
   const alias = await registry.register(mutable);
   expect((await registry.resolve(alias, binding)).descriptor.nativeContextId).toBe(descriptor.nativeContextId);
-  const columns = (await f.db.execute("PRAGMA table_info(acp_context_aliases)")).rows.map(r => r.name);
+  const columns = (await f.db.execute("PRAGMA table_info(gateway_acp_context_aliases)")).rows.map(r => r.name);
   expect(columns).toEqual(["alias", "owner_namespace", "owner_id", "project", "agent_id", "backend_id", "runtime_id", "session_id", "native_owner_generation", "native_context_id", "provenance", "created_at"]);
 });
 
@@ -249,7 +249,7 @@ it("binds local ownership to this store instance and fails closed on replaced/co
   const f = await fixture(); f.setOwner({ namespace: "local-store", id: "aci_11111111-1111-4111-8111-111111111111", project: "default" });
   await expect(f.registry.register(descriptor)).rejects.toThrow();
   f.setOwner(owner); const alias = await f.registry.register(descriptor);
-  await f.db.execute("UPDATE acp_context_instance SET instance_id='aci_22222222-2222-4222-8222-222222222222'");
+  await f.db.execute("UPDATE gateway_acp_context_instance SET instance_id='aci_22222222-2222-4222-8222-222222222222'");
   await expect(f.registry.resolve(alias, binding)).rejects.toThrow();
   await expect(f.registry.register(descriptor)).rejects.toThrow();
   f.db.close(); await expect(f.registry.resolve(alias, binding)).rejects.toThrow("ACP context registry unavailable or denied");
@@ -257,6 +257,6 @@ it("binds local ownership to this store instance and fails closed on replaced/co
 
 it("validates stored descriptor metadata before returning it, even when schema marker is intact", async () => {
   const f = await fixture(); const alias = await f.registry.register(descriptor);
-  await f.db.execute("UPDATE acp_context_aliases SET native_context_id=char(10)");
+  await f.db.execute("UPDATE gateway_acp_context_aliases SET native_context_id=char(10)");
   await expect(f.registry.resolve(alias, binding)).rejects.toThrow("ACP context registry unavailable or denied");
 });

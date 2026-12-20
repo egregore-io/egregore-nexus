@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -7,6 +8,7 @@ import { tmpdir } from "node:os";
 import { createClient, type Client, type TransactionMode } from "@libsql/client";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyDurableHooksTestSchema } from "./test-fixtures/durableHooksSchema";
 import { collectClosedSqliteHandles } from "../../../test-fixtures/closedSqliteHandles";
 import { ProcessingService } from "./processingService";
 import type { ProcessingDefinition, ProcessingHandoff, ProcessingOptionalExecutor } from "./processingTypes";
@@ -16,7 +18,7 @@ import { installedProcessingPython, processingRepository } from "./processingFix
 
 let python: ReturnType<typeof installedProcessingPython>;
 beforeAll(() => { python = installedProcessingPython(); }, 20_000);
-afterAll(() => python.close());
+afterAll(() => python?.close());
 
 const directories: string[] = []; const clients: Client[] = []; const services: ProcessingService[] = [];
 export function request(id = "work_1", lane = "s"): any {
@@ -33,7 +35,7 @@ export function latch() { let release!: () => void; const promise = new Promise<
 async function fixture(extra: any = {}) {
   const directory = mkdtempSync(join(tmpdir(), "processing-service-")); directories.push(directory);
   const url = `file:${join(directory, "state.db")}`; const ownershipUrl = `file:${join(directory, "owner.db")}`;
-  const db = createClient({ url }); clients.push(db); await migrateGatewayStore(db);
+  const db = createClient({ url }); clients.push(db); await migrateGatewayStore(db); await applyDurableHooksTestSchema(db);
   const worker = join(directory, "worker.cjs");
   writeFileSync(worker, `let n=0;require('node:readline').createInterface({input:process.stdin}).on('line',line=>{const r=JSON.parse(line); const {protocol,requestId,invocationId,generation}=r;r.document.data.text='transformed:'+ ++n;process.stdout.write(JSON.stringify({protocol,requestId,invocationId,generation,result:{action:'replace',document:r.document}})+'\\n');});`);
   const definition: ProcessingDefinition = { generation: request().generation, events: ["agent.output"],
@@ -75,7 +77,7 @@ describe("runnable durable local processing service", () => {
       const tx = await transaction(mode); const execute = tx.execute.bind(tx);
       tx.execute = async statement => {
         const result = await execute(statement);
-        if (hold && typeof statement === "string" && statement.startsWith("SELECT * FROM processing_jobs")) {
+        if (hold && typeof statement === "string" && statement.startsWith("SELECT * FROM gateway_processing_jobs")) {
           hold = false; entered.release(); await gate.promise;
         }
         return result;
@@ -92,7 +94,7 @@ describe("runnable durable local processing service", () => {
     symlinkSync(join(f.directory, "state.db"), alias);
     const service = new ProcessingService({ db: f.db, ownershipUrl: `file:${alias}`, definitions: [f.definition] }); services.push(service);
     await expect(service.start()).rejects.toMatchObject({ code: "invalid_request" });
-    expect((await f.db.execute("SELECT name FROM sqlite_master WHERE name='processing_owner'")).rows).toHaveLength(0);
+    expect((await f.db.execute("SELECT name FROM sqlite_master WHERE name='gateway_processing_owner'")).rows).toHaveLength(0);
   });
   it("revokes an aborted queued caller's wait without pretending to erase accepted durable work", async () => {
     const f = await fixture(); await f.service.start(); const first = await f.service.prepareJob(request("first"));
@@ -205,7 +207,7 @@ def output(event):
     await f.service.close(); const service = new ProcessingService({ db: f.db, ownershipUrl: f.ownershipUrl, definitions: [f.definition] });
     services.push(service); await service.start(); const prepared = await service.prepareJob(request());
     expect(readFileSync(counter, "utf8")).toBe("1"); await service.close(); f.db.close();
-    const reopened = createClient({ url: f.url }); clients.push(reopened); await migrateGatewayStore(reopened);
+    const reopened = createClient({ url: f.url }); clients.push(reopened); await migrateGatewayStore(reopened); await applyDurableHooksTestSchema(reopened);
     const next = new ProcessingService({ db: reopened, ownershipUrl: f.ownershipUrl, definitions: [f.definition] }); services.push(next); await next.start();
     expect(await next.prepareJob({ ...request(), requestId: "new_attempt" })).toEqual(prepared);
     expect(readFileSync(counter, "utf8")).toBe("1"); expect((await next.status()).workers).toBe(0);
@@ -287,7 +289,7 @@ await service.start(); await service.prepareJob(${JSON.stringify(request())});
   });
   it("rejects pending caller promises if attempt persistence fails instead of hanging", async () => {
     const f = await fixture(); await f.service.start();
-    await f.db.execute("CREATE TRIGGER ignore_attempt BEFORE UPDATE ON processing_jobs BEGIN SELECT RAISE(IGNORE); END");
+    await f.db.execute("CREATE TRIGGER ignore_attempt BEFORE UPDATE ON gateway_processing_jobs BEGIN SELECT RAISE(IGNORE); END");
     const pending = f.service.prepareJob(request());
     const result = await Promise.race([pending.then(() => "success", e => e.code), new Promise(resolve => setTimeout(() => resolve("hung"), 100))]);
     await f.db.execute("DROP TRIGGER ignore_attempt"); expect(result).toBe("integrity_failure");
@@ -451,5 +453,61 @@ await service.start(); await service.prepareJob(${JSON.stringify(request())});
     await service.close();
     expect(Date.now() - closeStart).toBeLessThan(1_000);
     expect((service as unknown as { backoffTimer?: unknown }).backoffTimer).toBeUndefined();
+  });
+
+  it("enforces gateway_cutover_generation_fence and gateway_cutover_unresolved_effects across restart and rollback", async () => {
+    const f = await fixture();
+    await f.service.close();
+
+    // Active cutover fence blocks ProcessingService restart.
+    const fenceClient = createClient({ url: f.ownershipUrl });
+    try {
+      await fenceClient.execute(`
+        CREATE TABLE IF NOT EXISTS gateway_cutover_generation_fence (
+          singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+          phase TEXT NOT NULL
+        )
+      `);
+      await fenceClient.execute(`
+        INSERT INTO gateway_cutover_generation_fence (singleton, phase)
+        VALUES (1, 'cutover_complete')
+        ON CONFLICT(singleton) DO UPDATE SET phase = excluded.phase
+      `);
+    } finally {
+      fenceClient.close();
+    }
+
+    const blocked = new ProcessingService({ db: f.db, ownershipUrl: f.ownershipUrl, definitions: [f.definition] });
+    services.push(blocked);
+    await expect(blocked.start()).rejects.toMatchObject({ code: "unavailable" });
+
+    // Unresolved cutover effects ALSO block restart even after fence transitions to rolled_back.
+    const effectsClient = createClient({ url: f.ownershipUrl });
+    try {
+      await effectsClient.execute("UPDATE gateway_cutover_generation_fence SET phase = 'rolled_back' WHERE singleton = 1");
+      await effectsClient.execute("CREATE TABLE IF NOT EXISTS gateway_cutover_unresolved_effects (id TEXT PRIMARY KEY)");
+      await effectsClient.execute("INSERT INTO gateway_cutover_unresolved_effects (id) VALUES ('eff_1')");
+    } finally {
+      effectsClient.close();
+    }
+
+    const blockedByEffects = new ProcessingService({ db: f.db, ownershipUrl: f.ownershipUrl, definitions: [f.definition] });
+    services.push(blockedByEffects);
+    await expect(blockedByEffects.start()).rejects.toMatchObject({ code: "unavailable" });
+
+    // Draining unresolved effects with phase = 'rolled_back' permits clean restart.
+    const drainClient = createClient({ url: f.ownershipUrl });
+    try {
+      await drainClient.execute("DELETE FROM gateway_cutover_unresolved_effects");
+    } finally {
+      drainClient.close();
+    }
+
+    const resumed = new ProcessingService({ db: f.db, ownershipUrl: f.ownershipUrl, definitions: [f.definition] });
+    services.push(resumed);
+    await resumed.start();
+    const prepared = await resumed.prepareJob(request("work_after_rollback"));
+    expect(prepared.invocationId).toBe("work_after_rollback");
+    await resumed.close();
   });
 });

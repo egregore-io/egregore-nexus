@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { createClient } from "@libsql/client";
 import { createServer } from "node:http";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyGatewayDurableTestSchema } from "../store/tests/durableTestSchema";
 import { currentBearer, issueBearerToken } from "../identity/bearer";
 import { localOperatorCaller } from "../auth/webAuthMode";
 import { Kind, Tier } from "@shared/types";
@@ -20,8 +21,8 @@ const binding = { gateway: "http://127.0.0.1:4100", agentId: "a_one", sessionId:
 async function setup(options: { intervalMs?: number; now?: () => number; workerResult?: () => unknown; autoClose?: boolean } = {}) {
   const root = await mkdtemp(join(tmpdir(), "gateway-manager-")); roots.push(root);
   const db = createClient({ url: ":memory:" });
-  await db.execute("CREATE TABLE runtime_descriptors(agent_id TEXT,session_id TEXT,status TEXT)");
-  await db.execute("INSERT INTO runtime_descriptors VALUES ('a_one','s_one','online')");
+  await applyGatewayDurableTestSchema(db);
+  await db.execute("INSERT INTO core_shared_runtime_status_v1 (runtime_id, session_id, agent_id, status) VALUES ('r_one','s_one','a_one','online')");
   const workers: Array<RecordingWorker & { finish(): void; ops: string[] }> = [];
   const revokes: string[] = [];
   const createWorker = vi.fn((_readOnly: boolean) => {
@@ -51,7 +52,7 @@ describe("Gateway-owned recording manager", () => {
     const f = await setup();
     try {
       await f.manager.start();
-      await unlink(join(f.root, ".gateway-owner.sqlite3"));
+      await unlink(join(f.root, ".gateway-owner.fence"));
       await vi.waitFor(() => expect(f.workers[0]!.ops).toContain("close"));
       await expect(f.manager.history(binding, { cursor: null, direction: "before", limit: 1 })).rejects.toThrow("recording_unavailable");
       expect(f.workers).toHaveLength(1); expect(f.revokes).toEqual([]);
@@ -162,7 +163,7 @@ describe("Gateway-owned recording manager", () => {
       await f.manager.start();
       const request = vi.spyOn(f.workers[0]!, "request").mockImplementationOnce(() => new Promise(r => { resolve = r; }));
       await vi.waitFor(() => expect(request).toHaveBeenCalledWith("status"));
-      await unlink(join(f.root, ".gateway-owner.sqlite3"));
+      await unlink(join(f.root, ".gateway-owner.fence"));
       await vi.waitFor(() => expect(f.workers[0]!.ops).toContain("close"));
       expect(f.revokes).toEqual([]);
     } finally {
@@ -185,15 +186,15 @@ describe("Gateway-owned recording manager", () => {
   });
   it("reports visible capacity rather than silently claiming fleet coverage", async () => {
     const f = await setup();
-    for (let i = 0; i < 33; i++) await f.db.execute(`INSERT INTO runtime_descriptors VALUES ('a_${i}','s_${i}','online')`);
+    for (let i = 0; i < 33; i++) await f.db.execute(`INSERT INTO core_shared_runtime_status_v1 (runtime_id, session_id, agent_id, status) VALUES ('r_${i}','s_${i}','a_${i}','online')`);
     await f.manager.start(); expect(f.workers).toHaveLength(32);
     expect(await f.manager.status(binding)).toMatchObject({ state: "capacity" });
     const stop = f.manager.stop(); f.workers.forEach(w => w.finish()); await stop; f.db.close();
   });
   it("fences late credential completion during stop without spawning", async () => {
     const root = await mkdtemp(join(tmpdir(), "gateway-late-")); roots.push(root);
-    const db = createClient({ url: ":memory:" }); await db.execute("CREATE TABLE runtime_descriptors(agent_id TEXT,session_id TEXT,status TEXT)");
-    await db.execute("INSERT INTO runtime_descriptors VALUES ('a_one','s_one','online')");
+    const db = createClient({ url: ":memory:" }); await applyGatewayDurableTestSchema(db);
+    await db.execute("INSERT INTO core_shared_runtime_status_v1 (runtime_id, session_id, agent_id, status) VALUES ('r_one','s_one','a_one','online')");
     let release!: (value: { token: string; expiresAt: number; revoke(): Promise<void> }) => void;
     const credential = vi.fn(() => new Promise<{ token: string; expiresAt: number; revoke(): Promise<void> }>(r => { release = r; }));
     const createWorker = vi.fn(); const revoke = vi.fn(async () => {});
@@ -246,7 +247,7 @@ describe("Gateway-owned recording manager", () => {
       const root = await mkdtemp(join(tmpdir(), "gateway-token-")); roots.push(root);
       const tokenFile = join(root, "access-token"); const recordingRoot = join(root, "recordings");
       await mkdir(recordingRoot, { mode: 0o700 });
-      const db = createClient({ url: ":memory:" }); await migrateGatewayStore(db);
+      const db = createClient({ url: ":memory:" }); await migrateGatewayStore(db); await applyGatewayDurableTestSchema(db);
       await db.batch([
         `INSERT INTO identities VALUES ('a_one','one','default','agent','agent','{"ownerAgentId":"a_owner"}',1)`,
         `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,status,updated_at) VALUES ('r_one','a_one','s_one','claude','headed','online',1)`,
@@ -301,8 +302,8 @@ describe("Gateway-owned recording manager", () => {
     const root = join(dir, "recordings"); const python = join(dir, "python");
     await writeFile(python, `#!/bin/sh\nexec ${testPython} "$@"\n`, { mode: 0o700 });
     const db = createClient({ url: ":memory:" });
-    await db.execute("CREATE TABLE runtime_descriptors(agent_id TEXT,session_id TEXT,status TEXT)");
-    await db.execute("INSERT INTO runtime_descriptors VALUES ('a_one','s_one','online')");
+    await applyGatewayDurableTestSchema(db);
+    await db.execute("INSERT INTO core_shared_runtime_status_v1 (runtime_id, session_id, agent_id, status) VALUES ('r_one','s_one','a_one','online')");
     const gateway = "https://canonical.example/nexus";
     const request = vi.fn(async (_op: string, fields?: Record<string, unknown>) => ({ version: 1, binding: fields?.binding, recordingId: "nexus_fake", state: "recording", error: null, receipt: null }));
     const server = createServer(); vi.spyOn(server, "address").mockReturnValue({ address: "127.0.0.1", family: "IPv4", port: 4100 });
@@ -323,8 +324,8 @@ describe("Gateway-owned recording manager", () => {
     let failStorage = true;
     const root = await mkdtemp(join(tmpdir(), "gateway-manager-storage-")); roots.push(root);
     const db = createClient({ url: ":memory:" });
-    await db.execute("CREATE TABLE runtime_descriptors(agent_id TEXT,session_id TEXT,status TEXT)");
-    await db.execute("INSERT INTO runtime_descriptors VALUES ('a_one','s_one','online')");
+    await applyGatewayDurableTestSchema(db);
+    await db.execute("INSERT INTO core_shared_runtime_status_v1 (runtime_id, session_id, agent_id, status) VALUES ('r_one','s_one','a_one','online')");
     const workers: Array<RecordingWorker & { finish(): void }> = [];
     const manager = new RecordingManager({ root, python: testPython }, binding.gateway, {
       db: () => db,

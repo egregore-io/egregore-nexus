@@ -208,7 +208,14 @@ pub async fn register(
                 }
             }
             Err(error) => {
-                let _ = tx.rollback(&error).await;
+                if let Err(rb_err) = tx.rollback(&error).await {
+                    tracing::warn!(
+                        target: "nexus::proxy",
+                        event = "proxy.registration.rollback_failed",
+                        error = %rb_err,
+                        "failed to roll back proxy registration transaction"
+                    );
+                }
             }
         }
     }
@@ -224,6 +231,7 @@ fn provision_key(
 ) -> Result<(), NexusError> {
     #[cfg(not(unix))]
     {
+        // SAFE-IGNORE: unused parameters on non-Unix platforms before returning explicit unsupported error.
         let _ = (home, path, key, lease, possible_effect);
         return Err(NexusError::Invalid(
             "proxy private provisioning requires Unix ownership proof".into(),

@@ -8,12 +8,13 @@ import { mkdtemp, access, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
 import { issueBearerToken } from "../identity/bearer";
 import { Kind, Tier } from "@shared/types";
 import { makeDispatch } from "../../routes/api/v1/$";
 import { createSessionAcpBackend } from "./session";
 
-// Non-NEXUS test knobs survive the suite's intentional removal of live Nexus credentials.
+// Non-NEXUS test knobs survive the suite's intentional removal of live Nexus gateway_credentials.
 const enabled = !!process.env.ACP_PROOF_CORE_FIXTURE && !!process.env.ACP_PROOF_FAKE_HARNESS && !!process.env.ACP_PROOF_PYTHON;
 it.skipIf(!enabled)("real Core IPC and native ACP through Gateway and both SDK wrappers", async () => {
   const home = await mkdtemp(join(tmpdir(), "nexus-acp-connected-"));
@@ -32,6 +33,7 @@ it.skipIf(!enabled)("real Core IPC and native ACP through Gateway and both SDK w
       try { await access(join(home, "daemon-ipc-endpoint.json")); break; } catch { await new Promise(r => setTimeout(r, 25)); }
     }
     await migrateGatewayStore(db);
+    await applyDomain2DurableTestSchema(db);
     await db.batch([
       `INSERT INTO identities (agent_id,name,role,tier,metadata_json,updated_at) VALUES ('agent-config','config','default','agent','{}',1)`,
       `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,status,updated_at) VALUES ('runtime-config','agent-config','runtime-config','fake-config','headless','online',1)`,
@@ -51,7 +53,7 @@ it.skipIf(!enabled)("real Core IPC and native ACP through Gateway and both SDK w
     await new Promise<void>(r => server!.listen(0, "127.0.0.1", r));
     const address = server.address() as import("node:net").AddressInfo;
     const url = `http://127.0.0.1:${address.port}`;
-    // Import only our repository-local wrapper; no provider credentials or client bootstrap.
+    // Import only our repository-local wrapper; no provider gateway_credentials or client bootstrap.
     const { Client } = await import("../../../../sdk/javascript/src/index.mjs");
     const client = new Client(url, token);
     try {

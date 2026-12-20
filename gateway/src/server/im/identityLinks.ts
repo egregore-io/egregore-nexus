@@ -24,12 +24,12 @@ export async function linkImIdentity(
   const imUserId = requiredText(input.imUserId, "imUserId");
   const principalId = requiredText(input.principalId, "principalId");
   const principal = await db.execute({
-    sql: "SELECT 1 FROM principals WHERE principal_id = ? LIMIT 1",
+    sql: "SELECT 1 FROM gateway_principals WHERE principal_id = ? LIMIT 1",
     args: [principalId],
   });
   if (principal.rows.length === 0) throw new Error(`unknown principal ${principalId}`);
   await db.execute({
-    sql: `INSERT INTO im_identity_links (provider, im_user_id, principal_id, linked_by, created_at)
+    sql: `INSERT INTO gateway_im_identity_links (provider, im_user_id, principal_id, linked_by, created_at)
           VALUES (?, ?, ?, ?, ?)
           ON CONFLICT(provider, im_user_id) DO UPDATE SET
             principal_id = excluded.principal_id, linked_by = excluded.linked_by,
@@ -45,7 +45,7 @@ export async function imIdentityLink(
   imUserId: string,
 ): Promise<ImIdentityLink | undefined> {
   const rows = await db.execute({
-    sql: "SELECT * FROM im_identity_links WHERE provider = ? AND im_user_id = ? LIMIT 1",
+    sql: "SELECT * FROM gateway_im_identity_links WHERE provider = ? AND im_user_id = ? LIMIT 1",
     args: [provider, imUserId],
   });
   return rows.rows[0] ? mapLink(rows.rows[0]) : undefined;
@@ -53,14 +53,14 @@ export async function imIdentityLink(
 
 export async function listImIdentityLinks(db: SqlExecutor, provider?: string): Promise<ImIdentityLink[]> {
   const rows = provider
-    ? await db.execute({ sql: "SELECT * FROM im_identity_links WHERE provider = ? ORDER BY im_user_id", args: [provider] })
-    : await db.execute("SELECT * FROM im_identity_links ORDER BY provider, im_user_id");
+    ? await db.execute({ sql: "SELECT * FROM gateway_im_identity_links WHERE provider = ? ORDER BY im_user_id", args: [provider] })
+    : await db.execute("SELECT * FROM gateway_im_identity_links ORDER BY provider, im_user_id");
   return rows.rows.map(mapLink);
 }
 
 export async function unlinkImIdentity(db: SqlExecutor, provider: string, imUserId: string): Promise<boolean> {
   const result = await db.execute({
-    sql: "DELETE FROM im_identity_links WHERE provider = ? AND im_user_id = ?",
+    sql: "DELETE FROM gateway_im_identity_links WHERE provider = ? AND im_user_id = ?",
     args: [provider, imUserId],
   });
   return result.rowsAffected > 0;
@@ -85,7 +85,7 @@ export const LOCAL_OPERATOR_LINK_PRINCIPAL_ID = "local-operator";
 
 export async function ensureOperatorLinkPrincipal(db: SqlExecutor, now = Date.now()): Promise<void> {
   await db.execute({
-    sql: `INSERT OR IGNORE INTO principals (principal_id, kind, access, created_at)
+    sql: `INSERT OR IGNORE INTO gateway_principals (principal_id, kind, access, created_at)
           VALUES (?, 'local.operator.link', 'guest', ?)`,
     args: [LOCAL_OPERATOR_LINK_PRINCIPAL_ID, now],
   });
@@ -109,7 +109,7 @@ export async function imSenderName(
   if (link?.principalId === LOCAL_OPERATOR_LINK_PRINCIPAL_ID) return input.operatorName();
   if (link) {
     const alias = await db.execute({
-      sql: "SELECT alias FROM principal_aliases WHERE principal_id = ? ORDER BY alias LIMIT 1",
+      sql: "SELECT alias FROM gateway_principal_aliases WHERE principal_id = ? ORDER BY alias LIMIT 1",
       args: [link.principalId],
     });
     if (alias.rows[0]?.alias) return String(alias.rows[0].alias);

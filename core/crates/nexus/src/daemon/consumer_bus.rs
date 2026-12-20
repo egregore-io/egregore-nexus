@@ -141,6 +141,7 @@ pub(super) async fn route(
                 p["origin"] = json!(caller.name);
                 p.as_object_mut().unwrap().remove("targetAgentId");
                 state.hold_cold_dm_target(None, Some(&id)).await;
+                let send_started = std::time::Instant::now();
                 let ack = nexus_bus::agent::send_with_kind(
                     state.bus.as_ref(),
                     caller,
@@ -150,11 +151,12 @@ pub(super) async fn route(
                 )
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
-                crate::daemon::delivery_timeline::log_accepted(
+                crate::daemon::delivery_timeline::log_accepted_timed(
                     &ack.message_id.0,
                     &caller.name,
                     &id.0,
                     "dm",
+                    send_started.elapsed().as_millis() as u64,
                 );
                 state.wake_dm_agent(
                     None,
@@ -193,6 +195,7 @@ pub(super) async fn route(
             },
             created_at: at,
             auto_reply: false,
+            relay: None,
         };
         let timing = if envelope["headers"]["priority"] == "urgent" {
             DeliveryTiming::default()

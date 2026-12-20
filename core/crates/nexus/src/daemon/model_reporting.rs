@@ -20,12 +20,15 @@ use nexus_agent::adapter::{AdapterTelemetryCapability, AdapterTelemetryReporting
 use nexus_common::NexusError;
 use nexus_contracts::model_report::{
     ModelEvidenceCapability, ModelEvidenceField, ModelEvidenceSlot, ModelEvidenceValue,
-    ModelObservationSink, ModelReportBackend, ModelUnknownReason, NativeModelUpdate,
-    RuntimeModelReport,
+    ModelObservationSink, ModelObservationSource, ModelReportBackend, ModelUnknownReason,
+    NativeModelUpdate, RuntimeModelReport,
 };
 use nexus_contracts::telemetry::{
-    AccountQuotaSlot, ContextSlot, NativeTelemetryUpdate, NativeTelemetryValue,
-    RuntimeTelemetryReport, TelemetryAvailability, TelemetryMetadata, TokenUsageSlot,
+    AccountQuotaObservation, AccountQuotaSlot, ContextObservation, ContextPercentageValue,
+    ContextSlot, ContextTokenValue, NativeTelemetryUpdate, NativeTelemetryValue, QuotaWindow,
+    RuntimeTelemetryReport, TelemetryAvailability, TelemetryCounter, TelemetryId,
+    TelemetryMetadata, TelemetryProvenance, TelemetryQuantity, TelemetryTimestamp,
+    TokenUsageSlot,
 };
 use nexus_contracts::{ports::EventSink, AgentId, SessionId};
 use nexus_identity::{
@@ -141,6 +144,81 @@ fn telemetry_changed_immediately(
                 || telemetry_slot_immediate_transition(prev.quota.status, next.quota.status)
         }
     }
+}
+
+fn selected_model_id(report: &RuntimeModelReport) -> Option<&str> {
+    for slot in [&report.configured, &report.turn_selected, &report.response_reported] {
+        if let ModelEvidenceSlot::Observed { observation, .. } = slot {
+            let id = observation.model_id.trim();
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+fn normalize_model_family(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_lowercase();
+    for prefix in [
+        "us.anthropic.",
+        "eu.anthropic.",
+        "anthropic/",
+        "anthropic:",
+        "google/",
+        "google:",
+        "openai/",
+        "openai:",
+        "models/",
+        "vertex/",
+        "bedrock/",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.to_owned();
+            break;
+        }
+    }
+    if let Some((base, stamp)) = s.rsplit_once('@') {
+        if stamp.len() == 8 && stamp.bytes().all(|b| b.is_ascii_digit()) {
+            s = base.to_owned();
+        }
+    }
+    if let Some((base, stamp)) = s.rsplit_once('-') {
+        if stamp.len() == 8 && stamp.bytes().all(|b| b.is_ascii_digit()) {
+            s = base.to_owned();
+        }
+    }
+    for effort in ["-xhigh", "-high", "-medium", "-low", "-max", "-minimal"] {
+        if let Some(base) = s.strip_suffix(effort) {
+            if !base.is_empty() {
+                s = base.to_owned();
+                break;
+            }
+        }
+    }
+    s
+}
+
+pub(crate) fn proxy_model_matches_selected(selected: &str, proxy_model: &str) -> bool {
+    let sel = normalize_model_family(selected);
+    let prx = normalize_model_family(proxy_model);
+    if sel.is_empty() || prx.is_empty() {
+        return true;
+    }
+    if sel == prx {
+        return true;
+    }
+    // Match Claude shorthand aliases (`opus`, `sonnet`, `haiku`, `fable`) against full
+    // `claude-<alias>-*` proxy model identifiers without allowing cross-tier matches.
+    for alias in ["opus", "sonnet", "haiku", "fable"] {
+        let prefix = format!("claude-{alias}");
+        if (sel == alias && (prx == prefix || prx.starts_with(&format!("{prefix}-"))))
+            || (prx == alias && (sel == prefix || sel.starts_with(&format!("{prefix}-"))))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn should_project_immediately(
@@ -685,6 +763,7 @@ struct CellState {
     committed: bool,
     activated: bool,
     native_root: Option<String>,
+    account_ref: Option<String>,
     sequence: i64,
     report: RuntimeModelReport,
 }
@@ -870,13 +949,14 @@ impl ModelObservationSink for ModelObserverHandle {
                     status,
                     capability: profile.usage().capability(),
                     observation,
+                    account_ref: state.account_ref.clone(),
                 };
             }
             NativeTelemetryUpdate::Context {
                 native_session_id,
                 value,
             } => {
-                let Some((status, observation)) = captured_telemetry_value(
+                let Some((status, mut observation)) = captured_telemetry_value(
                     value,
                     profile.context(),
                     &native_session_id,
@@ -884,6 +964,48 @@ impl ModelObservationSink for ModelObserverHandle {
                 ) else {
                     return false;
                 };
+                // Preserve previously observed effective capacity on the same native root when a
+                // subsequent transcript/usage sample reports only used_tokens (e.g. Antigravity
+                // PLANNER_RESPONSE after proxy fetchAvailableModels or statusLine established capacity).
+                if let Some(obs) = observation.as_mut() {
+                    if obs.effective_capacity_tokens.is_none() {
+                        if let Some(prev_obs) = current.context.observation.as_ref().filter(|prev| {
+                            prev.metadata.native_session_id == obs.metadata.native_session_id
+                        }) {
+                            if let Some(prev_cap) = prev_obs.effective_capacity_tokens.clone() {
+                                let cap_val = prev_cap.value.get();
+                                obs.effective_capacity_tokens = Some(prev_cap);
+                                if let Some(used_val) = obs.used_tokens.as_ref().map(|u| u.value.get()) {
+                                    if cap_val > 0 {
+                                        let rem = cap_val.saturating_sub(used_val);
+                                        let basis = TelemetryId::new("nexus.context.preserved-capacity").ok();
+                                        if obs.remaining_tokens.is_none() {
+                                            if let Ok(counter) = TelemetryCounter::new(rem) {
+                                                obs.remaining_tokens = Some(ContextTokenValue {
+                                                    value: counter,
+                                                    provenance: TelemetryProvenance::Derived,
+                                                    basis: basis.clone(),
+                                                });
+                                            }
+                                        }
+                                        if obs.remaining_percent.is_none() {
+                                            let pct = ((rem as f64 / cap_val as f64) * 100.0)
+                                                .clamp(0.0, 100.0)
+                                                .round();
+                                            if let Ok(qty) = TelemetryQuantity::new(pct) {
+                                                obs.remaining_percent = Some(ContextPercentageValue {
+                                                    value: qty,
+                                                    provenance: TelemetryProvenance::Derived,
+                                                    basis,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 replacement.context = ContextSlot {
                     status,
                     capability: profile.context().capability(),
@@ -905,6 +1027,7 @@ impl ModelObservationSink for ModelObserverHandle {
                     status,
                     capability: profile.quota().capability(),
                     observation,
+                    account_ref: state.account_ref.clone(),
                 };
             }
         }
@@ -951,12 +1074,16 @@ fn captured_telemetry_value<T>(
     }
 }
 
-fn initial_telemetry(profile: &AdapterTelemetryReportingProfile) -> RuntimeTelemetryReport {
+fn initial_telemetry(
+    profile: &AdapterTelemetryReportingProfile,
+    account_ref: Option<String>,
+) -> RuntimeTelemetryReport {
     RuntimeTelemetryReport {
         usage: TokenUsageSlot {
             status: TelemetryAvailability::Unknown,
             capability: profile.usage().capability(),
             observation: None,
+            account_ref: account_ref.clone(),
         },
         context: ContextSlot {
             status: TelemetryAvailability::Unknown,
@@ -967,6 +1094,7 @@ fn initial_telemetry(profile: &AdapterTelemetryReportingProfile) -> RuntimeTelem
             status: TelemetryAvailability::Unknown,
             capability: profile.quota().capability(),
             observation: None,
+            account_ref,
         },
     }
 }
@@ -1344,7 +1472,7 @@ impl ModelReporting {
             response_reported: unknown(capabilities.response_reported),
             telemetry: telemetry
                 .as_ref()
-                .map(|profile| Box::new(initial_telemetry(profile))),
+                .map(|profile| Box::new(initial_telemetry(profile, None))),
         };
         let state = CellState {
             closed: false,
@@ -1352,6 +1480,7 @@ impl ModelReporting {
             committed: false,
             activated: false,
             native_root: None,
+            account_ref: None,
             sequence: 0,
             report: initial.clone(),
         };
@@ -1433,6 +1562,469 @@ impl ModelReporting {
             .get(runtime)
             .and_then(|slot| slot.current.lock().unwrap().upgrade())
             .is_some_and(|cell| !cell.state.lock().unwrap().closed)
+    }
+
+    /// Project a passive proxy `usage_observed` event (prompt tokens + optional allowlisted
+    /// model catalog context window) into a live runtime's `ModelReporting` context slot.
+    ///
+    /// Per-call proxy models belong strictly to analytics (`logs.db` `proxy.usage.observed`):
+    /// - Never stamp a per-call proxy model onto `ContextObservation.model`.
+    /// - When the runtime already has a known selected model (`configured`, `turn_selected`, or
+    ///   `response_reported`), ignore auxiliary/side-call proxy traffic whose model belongs to a
+    ///   different model family (e.g. `gemini-4-hydrogen` side calls on a `gemini-4-neon` agent,
+    ///   or `claude-haiku-*` side calls on a `claude-opus-*` agent) so side calls cannot pollute
+    ///   displayed model identity or clobber headless context occupancy.
+    pub(crate) fn observe_proxy_context(
+        &self,
+        runtime: &SessionId,
+        model: Option<&str>,
+        used_tokens: u64,
+        context_window_tokens: Option<u64>,
+        observed_at: i64,
+    ) -> bool {
+        if used_tokens == 0 && context_window_tokens.is_none() {
+            return false;
+        }
+        let cell = {
+            let registry = self.inner.registry.lock().unwrap();
+            if !registry.ready || registry.shutdown {
+                return false;
+            }
+            registry
+                .slots
+                .get(runtime)
+                .and_then(|slot| slot.current.lock().unwrap().upgrade())
+        };
+        let Some(cell) = cell else {
+            return false;
+        };
+        let mut state = cell.state.lock().unwrap();
+        if state.closed {
+            return false;
+        }
+        if let (Some(proxy_model), Some(selected_model)) =
+            (model, selected_model_id(&state.report))
+        {
+            if !proxy_model_matches_selected(selected_model, proxy_model) {
+                return false;
+            }
+        }
+        let native_root = state
+            .native_root
+            .clone()
+            .unwrap_or_else(|| runtime.0.clone());
+        let Ok(native_session_id) = TelemetryId::new(&native_root) else {
+            return false;
+        };
+        let Ok(observed_ts) = TelemetryTimestamp::new(observed_at) else {
+            return false;
+        };
+        let Ok(source) = ModelObservationSource::new("nexus.proxy.usage") else {
+            return false;
+        };
+        let Ok(basis) = TelemetryId::new("nexus.proxy:response-usage-and-model-catalog") else {
+            return false;
+        };
+
+        let mut replacement = state
+            .report
+            .telemetry
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| RuntimeTelemetryReport {
+                usage: TokenUsageSlot {
+                    status: TelemetryAvailability::Unknown,
+                    capability: ModelEvidenceCapability::Unverified,
+                    observation: None,
+                    account_ref: state.account_ref.clone(),
+                },
+                context: ContextSlot {
+                    status: TelemetryAvailability::Unknown,
+                    capability: ModelEvidenceCapability::Supported,
+                    observation: None,
+                },
+                quota: AccountQuotaSlot {
+                    status: TelemetryAvailability::Unknown,
+                    capability: ModelEvidenceCapability::Unverified,
+                    observation: None,
+                    account_ref: state.account_ref.clone(),
+                },
+            });
+
+        // Never clobber an authoritative non-proxy native observation (e.g. Claude/agy statusLine,
+        // Codex app_server, ACP usage_update) with proxy usage from an auxiliary/subagent call.
+        // Only enrich missing capacity (and derive remaining% if absent) on an existing native
+        // observation; emit a full `nexus.proxy.usage` observation only when no native observation
+        // is present.
+        if let Some(existing) = replacement.context.observation.as_mut() {
+            if existing.metadata.source.as_str() != "nexus.proxy.usage" {
+                let Some(new_cap) = context_window_tokens.filter(|&c| c > 0) else {
+                    return false;
+                };
+                if existing.effective_capacity_tokens.is_some() {
+                    return false;
+                }
+                let Ok(cap_counter) = TelemetryCounter::new(new_cap) else {
+                    return false;
+                };
+                existing.effective_capacity_tokens = Some(ContextTokenValue {
+                    value: cap_counter,
+                    provenance: TelemetryProvenance::Native,
+                    basis: None,
+                });
+                if existing.remaining_percent.is_none() {
+                    if let Some(used_val) = existing.used_tokens.as_ref().map(|u| u.value.get()) {
+                        let rem = new_cap.saturating_sub(used_val);
+                        if existing.remaining_tokens.is_none() {
+                            if let Ok(rem_counter) = TelemetryCounter::new(rem) {
+                                existing.remaining_tokens = Some(ContextTokenValue {
+                                    value: rem_counter,
+                                    provenance: TelemetryProvenance::Derived,
+                                    basis: Some(basis.clone()),
+                                });
+                            }
+                        }
+                        let rem_p = ((rem as f64 / new_cap as f64) * 100.0)
+                            .clamp(0.0, 100.0)
+                            .round();
+                        if let Ok(qty) = TelemetryQuantity::new(rem_p) {
+                            existing.remaining_percent = Some(ContextPercentageValue {
+                                value: qty,
+                                provenance: TelemetryProvenance::Derived,
+                                basis: Some(basis),
+                            });
+                        }
+                    }
+                }
+                if existing.validate().is_err() || replacement.validate().is_err() {
+                    return false;
+                }
+                let Some(sequence) = state.sequence.checked_add(1) else {
+                    state.closed = true;
+                    cell.latest.send_replace(state.snapshot());
+                    return false;
+                };
+                state.report.telemetry = Some(Box::new(replacement));
+                state.sequence = sequence;
+                cell.latest.send_replace(state.snapshot());
+                return true;
+            }
+        }
+
+        let prev_cap = replacement
+            .context
+            .observation
+            .as_ref()
+            .and_then(|obs| obs.effective_capacity_tokens.as_ref())
+            .map(|c| c.value.get());
+        let cap_opt = context_window_tokens.filter(|&c| c > 0).or(prev_cap);
+        let prev_used = replacement
+            .context
+            .observation
+            .as_ref()
+            .and_then(|obs| obs.used_tokens.as_ref())
+            .map(|u| u.value.get());
+        let effective_used = if used_tokens > 0 {
+            Some(used_tokens)
+        } else {
+            prev_used
+        };
+
+        let effective_capacity_tokens = cap_opt.and_then(|cap| {
+            TelemetryCounter::new(cap).ok().map(|value| ContextTokenValue {
+                value,
+                provenance: TelemetryProvenance::Native,
+                basis: None,
+            })
+        });
+        let used_token_val = effective_used.and_then(|u| {
+            TelemetryCounter::new(u).ok().map(|value| ContextTokenValue {
+                value,
+                provenance: TelemetryProvenance::Estimated,
+                basis: Some(basis.clone()),
+            })
+        });
+        let (remaining_tokens, used_percent, remaining_percent) =
+            match (effective_used, cap_opt) {
+                (Some(used), Some(cap)) if cap > 0 => {
+                    let rem = cap.saturating_sub(used);
+                    let used_p = ((used as f64 / cap as f64) * 100.0).round();
+                    let rem_p = ((rem as f64 / cap as f64) * 100.0)
+                        .clamp(0.0, 100.0)
+                        .round();
+                    (
+                        TelemetryCounter::new(rem).ok().map(|value| ContextTokenValue {
+                            value,
+                            provenance: TelemetryProvenance::Derived,
+                            basis: Some(basis.clone()),
+                        }),
+                        TelemetryQuantity::new(used_p)
+                            .ok()
+                            .map(|value| ContextPercentageValue {
+                                value,
+                                provenance: TelemetryProvenance::Derived,
+                                basis: Some(basis.clone()),
+                            }),
+                        TelemetryQuantity::new(rem_p)
+                            .ok()
+                            .map(|value| ContextPercentageValue {
+                                value,
+                                provenance: TelemetryProvenance::Derived,
+                                basis: Some(basis.clone()),
+                            }),
+                    )
+                }
+                _ => (None, None, None),
+            };
+
+        let obs = ContextObservation {
+            metadata: TelemetryMetadata {
+                native_session_id,
+                source,
+                observed_at: observed_ts,
+                native_reported_at: None,
+            },
+            // T-1763: per-call proxy models stay in analytics only, never in displayed runtime
+            // model telemetry.
+            model: None,
+            effective_capacity_tokens,
+            used_tokens: used_token_val,
+            remaining_tokens,
+            used_percent,
+            remaining_percent,
+            output_reserve_tokens: None,
+            compaction_count: None,
+            reset_id: None,
+        };
+        if obs.validate().is_err() {
+            return false;
+        }
+        replacement.context = ContextSlot {
+            status: TelemetryAvailability::Observed,
+            capability: ModelEvidenceCapability::Supported,
+            observation: Some(obs),
+        };
+        if replacement.validate().is_err() {
+            return false;
+        }
+        let Some(sequence) = state.sequence.checked_add(1) else {
+            state.closed = true;
+            cell.latest.send_replace(state.snapshot());
+            return false;
+        };
+        state.report.telemetry = Some(Box::new(replacement));
+        state.sequence = sequence;
+        cell.latest.send_replace(state.snapshot());
+        true
+    }
+
+    /// Project a passive proxy `quota_observed` event (from allowlisted quota endpoints or
+    /// upstream rate-limit headers) into a live runtime's `ModelReporting` quota slot so
+    /// Gateway `quotaMerge.ts` updates Lens usage meters and persists into `nexus-accounts`.
+    pub(crate) fn observe_proxy_quota(
+        &self,
+        runtime: &SessionId,
+        provider: Option<&str>,
+        account_ref: Option<&str>,
+        raw_windows: &[serde_json::Value],
+        observed_at: i64,
+    ) -> bool {
+        if raw_windows.is_empty() {
+            return false;
+        }
+        let cell = {
+            let registry = self.inner.registry.lock().unwrap();
+            if !registry.ready || registry.shutdown {
+                return false;
+            }
+            registry
+                .slots
+                .get(runtime)
+                .and_then(|slot| slot.current.lock().unwrap().upgrade())
+        };
+        let Some(cell) = cell else {
+            return false;
+        };
+        let mut state = cell.state.lock().unwrap();
+        if state.closed {
+            return false;
+        }
+        let native_root = state
+            .native_root
+            .clone()
+            .unwrap_or_else(|| runtime.0.clone());
+        let Ok(native_session_id) = TelemetryId::new(&native_root) else {
+            return false;
+        };
+        let Ok(observed_ts) = TelemetryTimestamp::new(observed_at) else {
+            return false;
+        };
+        let Ok(source) = ModelObservationSource::new("nexus.proxy.quota") else {
+            return false;
+        };
+        let Ok(provider_id) = TelemetryId::new(
+            provider
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("proxy"),
+        ) else {
+            return false;
+        };
+        let Ok(units_pct) = TelemetryId::new("percent") else {
+            return false;
+        };
+        let Ok(units_count) = TelemetryId::new("count") else {
+            return false;
+        };
+
+        let mut windows = Vec::new();
+        let mut seen_ids = HashSet::new();
+        for (idx, raw) in raw_windows.iter().take(16).enumerate() {
+            let Some(obj) = raw.as_object() else {
+                continue;
+            };
+            let raw_id = obj
+                .get("window")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("quota");
+            let candidate_id = if seen_ids.contains(raw_id) {
+                format!("{raw_id}-{idx}")
+            } else {
+                raw_id.to_string()
+            };
+            let Ok(window_id) = TelemetryId::new(candidate_id.chars().take(64).collect::<String>())
+            else {
+                continue;
+            };
+            let used_pct = obj
+                .get("usedPercent")
+                .and_then(serde_json::Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            let rem_pct = used_pct.map(|u| (100.0 - u).clamp(0.0, 100.0));
+            let remaining_requests = obj
+                .get("remainingRequests")
+                .or_else(|| obj.get("remainingAmount"))
+                .and_then(serde_json::Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            let remaining_tokens = obj
+                .get("remainingTokens")
+                .and_then(serde_json::Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            let resets_at = obj
+                .get("resetsAtUnixSec")
+                .and_then(serde_json::Value::as_i64)
+                .filter(|&s| s > 0)
+                .and_then(|s| TelemetryTimestamp::new(s.saturating_mul(1000)).ok());
+            let window_seconds = obj
+                .get("windowSeconds")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|&s| s > 0)
+                .and_then(|s| TelemetryCounter::new(s).ok());
+            let (units, used, remaining, used_percent, remaining_percent) =
+                if let (Some(up), Some(rp)) = (used_pct, rem_pct) {
+                    (
+                        units_pct.clone(),
+                        None,
+                        None,
+                        TelemetryQuantity::new(up).ok(),
+                        TelemetryQuantity::new(rp).ok(),
+                    )
+                } else if let Some(rem) = remaining_requests.or(remaining_tokens) {
+                    (
+                        units_count.clone(),
+                        None,
+                        TelemetryQuantity::new(rem).ok(),
+                        None,
+                        None,
+                    )
+                } else {
+                    continue;
+                };
+            let win = QuotaWindow {
+                window_id: window_id.clone(),
+                units,
+                used,
+                remaining,
+                limit: None,
+                used_percent,
+                remaining_percent,
+                resets_at,
+                window_seconds,
+            };
+            if win.validate().is_ok() && seen_ids.insert(window_id.as_str().to_string()) {
+                windows.push(win);
+            }
+        }
+        if windows.is_empty() {
+            return false;
+        }
+
+        let effective_account_ref = account_ref
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| state.account_ref.clone());
+        let obs = AccountQuotaObservation {
+            metadata: TelemetryMetadata {
+                native_session_id,
+                source,
+                observed_at: observed_ts,
+                native_reported_at: None,
+            },
+            provider_id,
+            account_id: effective_account_ref
+                .as_deref()
+                .and_then(|a| TelemetryId::new(a).ok()),
+            windows,
+        };
+        if obs.validate().is_err() {
+            return false;
+        }
+
+        let mut replacement = state
+            .report
+            .telemetry
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| RuntimeTelemetryReport {
+                usage: TokenUsageSlot {
+                    status: TelemetryAvailability::Unknown,
+                    capability: ModelEvidenceCapability::Unverified,
+                    observation: None,
+                    account_ref: effective_account_ref.clone(),
+                },
+                context: ContextSlot {
+                    status: TelemetryAvailability::Unknown,
+                    capability: ModelEvidenceCapability::Unverified,
+                    observation: None,
+                },
+                quota: AccountQuotaSlot {
+                    status: TelemetryAvailability::Unknown,
+                    capability: ModelEvidenceCapability::Supported,
+                    observation: None,
+                    account_ref: effective_account_ref.clone(),
+                },
+            });
+        replacement.quota = AccountQuotaSlot {
+            status: TelemetryAvailability::Observed,
+            capability: ModelEvidenceCapability::Supported,
+            observation: Some(obs),
+            account_ref: effective_account_ref,
+        };
+        if replacement.validate().is_err() {
+            return false;
+        }
+        let Some(sequence) = state.sequence.checked_add(1) else {
+            state.closed = true;
+            cell.latest.send_replace(state.snapshot());
+            return false;
+        };
+        state.report.telemetry = Some(Box::new(replacement));
+        state.sequence = sequence;
+        cell.latest.send_replace(state.snapshot());
+        true
     }
 
     pub(crate) fn activate(&self, handle: &ModelObserverHandle, root: &str) -> bool {
@@ -2671,6 +3263,25 @@ impl Inner {
             }
             if updates.changed().await.is_err() {
                 return Ok(false);
+            }
+        }
+        if let Ok(Some(runtime_row)) = AgentRuntimes::new(&self.store)
+            .find_by_runtime_id(&cell.key.runtime_id.0)
+            .await
+        {
+            if let Some(acc_ref) = crate::daemon::account_launch::lookup_account_ref(
+                &self.store,
+                &cell.key.agent_id.0,
+                &runtime_row.harness,
+            )
+            .await
+            {
+                let mut state = cell.state.lock().unwrap();
+                state.account_ref = Some(acc_ref.clone());
+                if let Some(ref mut telemetry) = state.report.telemetry {
+                    telemetry.usage.account_ref = Some(acc_ref.clone());
+                    telemetry.quota.account_ref = Some(acc_ref);
+                }
             }
         }
         let admitted = {

@@ -14,7 +14,7 @@ import { describe, expect, it, vi } from "vitest";
 import { RecordingManager } from "../recording/service";
 import { RecorderProcess } from "../recording/worker";
 import { RecordingError } from "../recording/config";
-import { createHeadlessGatewayServer } from "./headless";
+import { createHeadlessGatewayServer, isClientDisconnectError } from "./headless";
 
 type Handler = (request: Request) => Promise<Response>;
 type Adapter = "headless" | "packaged";
@@ -197,4 +197,123 @@ describe.each<Adapter>(["headless", "packaged"])("%s HTTP request cancellation",
       await http.close(); await rm(root, { recursive: true, force: true });
     }
   });
+});
+
+describe("headless SSE disconnect handling", () => {
+  it("classifies premature close as client disconnect only when client is gone", () => {
+    const err = Object.assign(new Error("Premature close"), { code: "ERR_STREAM_PREMATURE_CLOSE" });
+    const live = new AbortController();
+    const aborted = new AbortController();
+    aborted.abort();
+    expect(isClientDisconnectError(err, { destroyed: false }, { destroyed: false, writableEnded: false }, live.signal)).toBe(false);
+    expect(isClientDisconnectError(err, { destroyed: false }, { destroyed: true, writableEnded: false }, live.signal)).toBe(true);
+    expect(isClientDisconnectError(err, { destroyed: false }, { destroyed: false, writableEnded: false }, aborted.signal)).toBe(true);
+    expect(isClientDisconnectError(new Error("boom"), { destroyed: true }, { destroyed: true, writableEnded: false }, aborted.signal)).toBe(false);
+  });
+
+  it("does not log gateway.http.error HTTP 500 when an SSE client disconnects cleanly from /api/v1/members/events", async () => {
+    const root = await mkdtemp(join(tmpdir(), "nexus-headless-sse-close-"));
+    const cancelled = vi.fn();
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    const stderrChunks: string[] = [];
+    const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+      stderrChunks.push(String(chunk));
+      return true;
+    }) as typeof process.stderr.write);
+    const http = await serve("headless", root, async () => {
+      return new Response(new ReadableStream<Uint8Array>({
+        start(source) {
+          controller = source;
+          source.enqueue(new TextEncoder().encode("event: ready\ndata: {}\n\n"));
+        },
+        cancel: cancelled,
+      }), { headers: { "content-type": "text/event-stream" } });
+    });
+    const client = new AbortController();
+    try {
+      const response = await fetch(`${http.gateway}/api/v1/members/events`, { signal: client.signal });
+      expect(new TextDecoder().decode((await response.body!.getReader().read()).value)).toContain("event: ready");
+      client.abort();
+      await vi.waitFor(() => expect(cancelled).toHaveBeenCalledOnce(), { timeout: 1_000 });
+      await new Promise(resolve => setTimeout(resolve, 50));
+      const joined = stderrChunks.join("");
+      expect(joined).not.toContain("gateway.http.error");
+      expect(joined).not.toContain("Premature close");
+    } finally {
+      stderrSpy.mockRestore();
+      client.abort();
+      if (!cancelled.mock.calls.length) controller?.close();
+      await http.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("client disconnect before JSON response writes", () => {
+  it("classifies ERR_STREAM_DESTROYED as client disconnect only when client is gone", () => {
+    const err = Object.assign(
+      new Error("Cannot pipe to a closed or destroyed stream"),
+      { code: "ERR_STREAM_DESTROYED" },
+    );
+    const live = new AbortController();
+    const aborted = new AbortController();
+    aborted.abort();
+    expect(isClientDisconnectError(err, { destroyed: false }, { destroyed: false, writableEnded: false }, live.signal)).toBe(false);
+    expect(isClientDisconnectError(err, { destroyed: false }, { destroyed: true, writableEnded: false }, live.signal)).toBe(true);
+    expect(isClientDisconnectError(err, { destroyed: true }, { destroyed: false, writableEnded: false }, live.signal)).toBe(true);
+    expect(isClientDisconnectError(err, { destroyed: false }, { destroyed: false, writableEnded: false }, aborted.signal)).toBe(true);
+  });
+
+  for (const adapter of ["headless", "packaged"] as const) {
+    it(`${adapter}: does not throw ERR_STREAM_DESTROYED or log gateway.http.error HTTP 500 when client disconnects before handler resolves`, async () => {
+      const root = await mkdtemp(join(tmpdir(), `nexus-${adapter}-t1892-`));
+      let resolveRelease!: () => void;
+      const release = new Promise<void>((resolve) => { resolveRelease = resolve; });
+      const bodyCancelled = vi.fn();
+      const stderrChunks: string[] = [];
+      const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(((chunk: unknown) => {
+        stderrChunks.push(String(chunk));
+        return true;
+      }) as typeof process.stderr.write);
+      const http = await serve(adapter, root, async () => {
+        await release;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(source) {
+              source.enqueue(new TextEncoder().encode(JSON.stringify({ ok: true, providers: [] })));
+              source.close();
+            },
+            cancel: bodyCancelled,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      });
+      const client = new AbortController();
+      try {
+        const pending = fetch(`${http.gateway}/api/v1/mcp/grants/effective?agent=a_test`, {
+          signal: client.signal,
+        }).catch(() => undefined);
+        await vi.waitFor(() => expect(http.exchanges.length).toBe(1), { timeout: 1_000 });
+        client.abort();
+        await pending;
+        // Wait until the server side observes the closed socket before resolving the slow handler.
+        await vi.waitFor(
+          () => expect(http.exchanges[0]!.res.destroyed || http.exchanges[0]!.req.destroyed).toBe(true),
+          { timeout: 1_000 },
+        );
+        resolveRelease();
+        await Promise.all(http.completed);
+        await vi.waitFor(() => expect(bodyCancelled).toHaveBeenCalledOnce(), { timeout: 1_000 });
+        const joined = stderrChunks.join("");
+        expect(joined).not.toContain("gateway.http.error");
+        expect(joined).not.toContain("Cannot pipe to a closed or destroyed stream");
+      } finally {
+        stderrSpy.mockRestore();
+        resolveRelease();
+        client.abort();
+        await http.close();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+  }
 });

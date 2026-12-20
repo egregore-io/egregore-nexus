@@ -6,7 +6,8 @@ from __future__ import annotations
 import hashlib
 
 from .pipeline_codec import (CHUNK_BYTES, MAX_RECORD_BYTES, SMALL_RECORD_BYTES,
-                             _depth, _document, _portable, _same, _token, validate_binding)
+                             _depth, _document, _portable, _same, _token,
+                             strip_record_timestamps, validate_binding)
 from .protocol import MAX_FRAME_BYTES, decode_json, encode_response, fields, require
 
 PROTOCOL = "nexus.agent-hook/v1"
@@ -108,26 +109,27 @@ def encode_records(binding: dict, event: dict, generation: str) -> list[dict]:
 def decode_records(records: list[dict], binding: dict) -> dict:
     require(type(records) is list and 0 < len(records) <= MAX_FRAME_BYTES // CHUNK_BYTES + 1,
             "corrupt_evidence")
-    _portable(records)
-    encode_response(records)
-    require(type(records[-1]) is dict and type(records[-1].get("payload")) is dict, "corrupt_evidence")
-    payload = records[-1]["payload"]
+    canonical = strip_record_timestamps(records)
+    _portable(canonical)
+    encode_response(canonical)
+    require(type(canonical[-1]) is dict and type(canonical[-1].get("payload")) is dict, "corrupt_evidence")
+    payload = canonical[-1]["payload"]
     require(type(payload.get("version")) is int and payload["version"] == 1
             and _same(payload.get("binding"), binding), "corrupt_evidence")
     _token(payload.get("generation"))
     common = {"version", "binding", "generation"}
     if "event" in payload:
         fields(payload, common | {"event"})
-        require(len(records) == 1, "corrupt_evidence")
+        require(len(canonical) == 1, "corrupt_evidence")
         event = payload["event"]
     else:
         fields(payload, common | {"encoding", "byteLength", "sha256", "chunkIds"})
         require(payload["encoding"] == "json-text" and type(payload["byteLength"]) is int
                 and 0 < payload["byteLength"] <= MAX_FRAME_BYTES and type(payload["sha256"]) is str
-                and type(payload["chunkIds"]) is list and len(payload["chunkIds"]) == len(records) - 1,
+                and type(payload["chunkIds"]) is list and len(payload["chunkIds"]) == len(canonical) - 1,
                 "corrupt_evidence")
         fragments = []
-        for index, record in enumerate(records[:-1]):
+        for index, record in enumerate(canonical[:-1]):
             require(type(record) is dict and type(record.get("payload")) is dict, "corrupt_evidence")
             chunk = record["payload"]
             fields(chunk, {"version", "encoding", "index", "data"})
@@ -142,5 +144,5 @@ def decode_records(records: list[dict], binding: dict) -> dict:
                 "corrupt_evidence")
         event = decode_json(raw)
     event = validate_event(event, binding)
-    require(_same(encode_records(binding, event, payload["generation"]), records), "corrupt_evidence")
+    require(_same(encode_records(binding, event, payload["generation"]), canonical), "corrupt_evidence")
     return event

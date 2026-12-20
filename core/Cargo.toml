@@ -86,6 +86,7 @@ libsql = { version = "0.6", default-features = false, features = ["core"] }
 libsql-sys = { version = "=0.8.0", default-features = false }
 hmac = "0.12"
 sha2 = "0.10"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 axum = "0.7"
 tower = "0.5"
 hyper = { version = "1", features = ["client", "http1"] }

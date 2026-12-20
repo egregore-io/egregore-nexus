@@ -86,7 +86,7 @@ pub fn render_injected_turn_for(batch: &NexusBatch, receiver: &str) -> String {
 fn single_plain_human_dm(batch: &NexusBatch) -> Option<&nexus_contracts::BatchMessage> {
     if batch.threads.is_empty() && batch.dms.len() == 1 {
         let m = &batch.dms[0];
-        if matches!(m.kind, Kind::Human) && matches!(m.scope, Scope::Dm) {
+        if matches!(m.kind, Kind::Human) && matches!(m.scope, Scope::Dm) && m.relay.is_none() {
             return Some(m);
         }
     }
@@ -145,10 +145,33 @@ fn render_batch_inner(batch: &NexusBatch, receiver: Option<&str>, native: bool) 
         if m.auto_reply {
             attrs.push_str(" auto_reply=\"true\"");
         }
+        if let Some(relay) = &m.relay {
+            attrs.push_str(&format!(
+                " via=\"{}\" author=\"{}\"",
+                escape_xml_attr(&relay.source),
+                escape_xml_attr(&relay.author),
+            ));
+        }
         s.push_str(&format!("  <nexus {attrs}>{}</nexus>\n", m.body));
     }
     s.push_str("</nexus-batch>");
     s
+}
+
+fn escape_xml_attr(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\r' | '\n' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn scope_token(scope: Scope) -> &'static str {

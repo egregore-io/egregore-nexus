@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -159,6 +160,7 @@ async function jsonRequest(
 async function createTalkNode(name: string, ownerName: string): Promise<TalkNode> {
   const folder = await mkdtemp(join(tmpdir(), `nexus-talk-only-${name}-`));
   const db = await createGatewayStore({ url: pathToFileURL(join(folder, "talk.sqlite")).href });
+  await applyGatewayDurableTestSchema(db);
   const bus = new GatewayChangeBus();
   const threads = new Map<string, { threadId: string; name: string; members: Set<string> }>();
   const seenIdem = new Map<string, string>();
@@ -674,7 +676,7 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
       command: "rm -rf /secret",
     });
     await hostNode.db.execute({
-      sql: "UPDATE peer_grants SET capabilities_json = ? WHERE node_name = 'dana-desktop' AND subject_id = 'a_shared'",
+      sql: "UPDATE gateway_peer_grants SET capabilities_json = ? WHERE node_name = 'dana-desktop' AND subject_id = 'a_shared'",
       args: [JSON.stringify(["session.read", "session.prompt", "session.interrupt", "dm", "session.hitl"])],
     });
     expect((await proxyRemoteSessionAcpRequestsList(dana.manager, target, authz.peerCaller)).status).toBe(403);
@@ -922,7 +924,7 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
     await waitFor(async () => hostNode.manager.isPeerConnected("dana-desktop"));
     await dana.manager.stop();
     await waitFor(async () => !hostNode.manager.isPeerConnected("dana-desktop"));
-    expect((await hostNode.db.execute("SELECT 1 FROM peer_shared_threads")).rows).toHaveLength(0);
+    expect((await hostNode.db.execute("SELECT 1 FROM gateway_peer_shared_threads")).rows).toHaveLength(0);
     for (const thread of ["premat-one", "premat-two"]) {
       expect((await jsonRequest(hostNode, "POST", "/api/v1/links/dana-desktop/threads", { thread })).status).toBe(503);
       expect((await jsonRequest(hostNode, "DELETE", `/api/v1/links/dana-desktop/threads/${thread}`)).status).toBe(200);
@@ -1115,7 +1117,7 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
     });
     const atomicThreadId = String(atomicRow.rows[0]!.thread_id);
     await hostNode.db.execute({
-      sql: `INSERT INTO peer_shared_threads (thread_name, node_name, thread_id, remote_thread_id, unshared_at, created_at)
+      sql: `INSERT INTO gateway_peer_shared_threads (thread_name, node_name, thread_id, remote_thread_id, unshared_at, created_at)
             VALUES ('atomic-tomb', 'dana-desktop', ?, NULL, ?, ?)`,
       args: [atomicThreadId, Date.now(), Date.now()],
     });
@@ -1148,7 +1150,7 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
       const res = await origCallRpc(node, method, params, timeoutMsOrOpts);
       if (method === "bus.thread.share" && p?.action === "share" && p.thread === "atomic-race") {
         await hostNode.db.execute({
-          sql: `INSERT INTO peer_shared_threads (thread_name, node_name, thread_id, remote_thread_id, unshared_at, created_at)
+          sql: `INSERT INTO gateway_peer_shared_threads (thread_name, node_name, thread_id, remote_thread_id, unshared_at, created_at)
                 VALUES ('atomic-race', 'dana-desktop', ?, NULL, ?, ?)`,
           args: [raceThreadId, Date.now(), Date.now()],
         });
@@ -1450,6 +1452,7 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
     //    serialized write transactions auto-disambiguate (`owner` and `owner-2`) without overwriting either!
     const rawFolder = await mkdtemp(join(tmpdir(), "nexus-talk-race-milan-"));
     const rawDb = await createGatewayStore({ url: pathToFileURL(join(rawFolder, "race.sqlite")).href });
+    await applyGatewayDurableTestSchema(rawDb);
     const bus = new GatewayChangeBus();
     let heldWrites = 0;
     let releaseBarrier!: () => void;
@@ -1526,7 +1529,7 @@ describe("Talk-only links (approved invites, manual approval, owner boundaries, 
         capabilities: ["dm", "session.read"],
       });
       await rawDb.execute({
-        sql: `INSERT INTO peer_shared_threads (thread_name, node_name, thread_id, remote_thread_id, unshared_at, created_at)
+        sql: `INSERT INTO gateway_peer_shared_threads (thread_name, node_name, thread_id, remote_thread_id, unshared_at, created_at)
               VALUES (?, ?, ?, NULL, NULL, ?)`,
         args: ["winner-thread", "owner", "th_winner_1", Date.now()],
       });

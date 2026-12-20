@@ -113,11 +113,26 @@ export async function getDurableQueueMeta(
   db: Pick<Client, "execute"> | Pick<Transaction, "execute">,
 ): Promise<DurableQueueMeta> {
   const res = await db.execute(
-    "SELECT durable_epoch, durable_floor_seq FROM durable_queue_meta WHERE id = 1 LIMIT 1",
+    "SELECT durable_epoch, durable_floor_seq FROM gateway_durable_queue_meta WHERE id = 1 LIMIT 1",
   );
   const row = res.rows[0];
   if (!row) {
-    throw new Error("durable_queue_meta row is missing; run Gateway migrations first");
+    const now = Date.now();
+    const fallbackEpoch = `gw_${now}`;
+    await db.execute({
+      sql: `INSERT INTO gateway_durable_queue_meta (id, durable_epoch, durable_floor_seq, updated_at)
+            VALUES (1, ?, 0, ?)
+            ON CONFLICT(id) DO NOTHING`,
+      args: [fallbackEpoch, now],
+    });
+    const reread = await db.execute(
+      "SELECT durable_epoch, durable_floor_seq FROM gateway_durable_queue_meta WHERE id = 1 LIMIT 1",
+    );
+    const created = reread.rows[0];
+    return {
+      durableEpoch: String(created?.durable_epoch ?? fallbackEpoch),
+      durableFloorSeq: Math.max(0, Number(created?.durable_floor_seq ?? 0)),
+    };
   }
   return {
     durableEpoch: String(row.durable_epoch),
@@ -128,22 +143,24 @@ export async function getDurableQueueMeta(
 export async function getDurableEventsStats(
   db: Pick<Client, "execute"> | Pick<Transaction, "execute">,
 ): Promise<DurableEventsStats> {
-  const [statsRes, meta, aggRes] = await Promise.all([
-    db.execute("SELECT row_count, payload_bytes FROM durable_events_stats WHERE id = 1 LIMIT 1"),
+  const [meta, aggRes] = await Promise.all([
     getDurableQueueMeta(db),
     db.execute(
-      "SELECT MIN(occurred_at) AS oldest_occurred_at, COALESCE(MAX(seq), 0) AS max_seq FROM durable_events",
+      `SELECT COUNT(*) AS row_count,
+              COALESCE(SUM(payload_bytes), 0) AS payload_bytes,
+              MIN(occurred_at) AS oldest_occurred_at,
+              COALESCE(MAX(seq), 0) AS max_seq
+       FROM gateway_durable_events`,
     ),
   ]);
-  const statsRow = statsRes.rows[0];
   const aggRow = aggRes.rows[0];
   const rawOldest = aggRow?.oldest_occurred_at;
   const oldestOccurredAt =
     rawOldest === null || rawOldest === undefined ? null : Number(rawOldest);
   const maxSeq = Math.max(0, Number(aggRow?.max_seq ?? 0));
   return {
-    rowCount: Math.max(0, Number(statsRow?.row_count ?? 0)),
-    payloadBytes: Math.max(0, Number(statsRow?.payload_bytes ?? 0)),
+    rowCount: Math.max(0, Number(aggRow?.row_count ?? 0)),
+    payloadBytes: Math.max(0, Number(aggRow?.payload_bytes ?? 0)),
     oldestOccurredAt:
       oldestOccurredAt !== null && Number.isFinite(oldestOccurredAt) ? oldestOccurredAt : null,
     currentSeq: Math.max(maxSeq, meta.durableFloorSeq),
@@ -166,9 +183,10 @@ export async function insertDurableEvent(
   const payloadJson = JSON.stringify(event.payload ?? {});
   const payloadBytes = Buffer.byteLength(payloadJson, "utf8");
   const res = await tx.execute({
-    sql: `INSERT OR IGNORE INTO durable_events
+    sql: `INSERT INTO gateway_durable_events
           (event_id, daemon_epoch, daemon_seq, topic, kind, occurred_at, payload_json, payload_bytes)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(event_id) DO NOTHING`,
     args: [
       event.eventId,
       event.daemonEpoch,
@@ -189,15 +207,15 @@ export async function insertDurableEvent(
     };
   }
   const existing = await tx.execute({
-    sql: "SELECT seq, topic, payload_bytes FROM durable_events WHERE event_id = ? LIMIT 1",
+    sql: "SELECT seq, topic, payload_bytes FROM gateway_durable_events WHERE event_id = ? LIMIT 1",
     args: [event.eventId],
   });
   const row = existing.rows[0];
   if (!row) {
-    throw new Error(`failed to resolve durable_events seq for ${event.eventId}`);
+    throw new Error(`failed to resolve gateway_durable_events seq for ${event.eventId}`);
   }
   return {
-    inserted: false,
+    inserted: res.rowsAffected > 0,
     seq: Number(row.seq),
     topic: String(row.topic) as DurableEventTopic,
     payloadBytes: Number(row.payload_bytes),
@@ -216,7 +234,7 @@ export async function readDurableEventsSince(
   const limit = Math.max(1, Math.min(1000, Math.floor(options.limit ?? 500)));
   const [meta, maxRes] = await Promise.all([
     getDurableQueueMeta(db),
-    db.execute("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM durable_events"),
+    db.execute("SELECT COALESCE(MAX(seq), 0) AS max_seq FROM gateway_durable_events"),
   ]);
   const currentSeq = Math.max(Number(maxRes.rows[0]?.max_seq ?? 0), meta.durableFloorSeq);
   const streamEpoch = options.streamEpoch ?? null;
@@ -265,7 +283,7 @@ export async function readDurableEventsSince(
   const effectiveAfterSeq = Math.max(options.afterSeq, meta.durableFloorSeq);
   const res = await db.execute({
     sql: `SELECT seq, event_id, daemon_epoch, daemon_seq, topic, kind, occurred_at, payload_json, payload_bytes
-          FROM durable_events
+          FROM gateway_durable_events
           WHERE seq > ? ${options.topic ? "AND topic = ?" : ""}
           ORDER BY seq ASC
           LIMIT ?`,
@@ -317,9 +335,9 @@ export async function pruneDurableEventsBatch(
     const meta = await getDurableQueueMeta(tx);
     const candidatesRes = await tx.execute({
       sql: `SELECT de.seq, de.occurred_at, de.payload_bytes
-            FROM durable_events AS de
+            FROM gateway_durable_events AS de
             WHERE NOT EXISTS (
-              SELECT 1 FROM projection_after_commit_obligations AS o
+              SELECT 1 FROM gateway_after_commit_obligations AS o
               WHERE o.event_id = de.event_id
             )
             ORDER BY de.seq ASC
@@ -327,7 +345,7 @@ export async function pruneDurableEventsBatch(
       args: [batchSize],
     });
     const statsRes = await tx.execute(
-      "SELECT row_count, payload_bytes FROM durable_events_stats WHERE id = 1 LIMIT 1",
+      "SELECT COUNT(*) AS row_count, COALESCE(SUM(payload_bytes), 0) AS payload_bytes FROM gateway_durable_events",
     );
     let currentRows = Math.max(0, Number(statsRes.rows[0]?.row_count ?? 0));
     let currentBytes = Math.max(0, Number(statsRes.rows[0]?.payload_bytes ?? 0));
@@ -351,23 +369,23 @@ export async function pruneDurableEventsBatch(
     if (toDeleteSeqs.length > 0) {
       const placeholders = toDeleteSeqs.map(() => "?").join(", ");
       const delRes = await tx.execute({
-        sql: `DELETE FROM durable_events WHERE seq IN (${placeholders})`,
+        sql: `DELETE FROM gateway_durable_events WHERE seq IN (${placeholders})`,
         args: toDeleteSeqs,
       });
       deleted = delRes.rowsAffected;
       const maxDeletedSeq = toDeleteSeqs[toDeleteSeqs.length - 1]!;
       nextFloorSeq = Math.max(meta.durableFloorSeq, maxDeletedSeq);
       await tx.execute({
-        sql: `UPDATE durable_queue_meta
-              SET durable_floor_seq = MAX(durable_floor_seq, ?),
+        sql: `UPDATE gateway_durable_queue_meta
+              SET durable_floor_seq = CASE WHEN durable_floor_seq > ? THEN durable_floor_seq ELSE ? END,
                   updated_at = ?
               WHERE id = 1`,
-        args: [maxDeletedSeq, now],
+        args: [maxDeletedSeq, maxDeletedSeq, now],
       });
     }
 
     const afterStats = await tx.execute(
-      "SELECT row_count, payload_bytes FROM durable_events_stats WHERE id = 1 LIMIT 1",
+      "SELECT COUNT(*) AS row_count, COALESCE(SUM(payload_bytes), 0) AS payload_bytes FROM gateway_durable_events",
     );
     const remainingRows = Math.max(0, Number(afterStats.rows[0]?.row_count ?? 0));
     const remainingPayloadBytes = Math.max(0, Number(afterStats.rows[0]?.payload_bytes ?? 0));
@@ -379,10 +397,10 @@ export async function pruneDurableEventsBatch(
         hasMore = true;
       } else {
         const nextOldest = await tx.execute({
-          sql: `SELECT 1 FROM durable_events AS de
+          sql: `SELECT 1 FROM gateway_durable_events AS de
                 WHERE de.occurred_at < ?
                   AND NOT EXISTS (
-                    SELECT 1 FROM projection_after_commit_obligations AS o
+                    SELECT 1 FROM gateway_after_commit_obligations AS o
                     WHERE o.event_id = de.event_id
                   )
                 LIMIT 1`,

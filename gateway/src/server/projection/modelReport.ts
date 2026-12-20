@@ -63,6 +63,7 @@ const quota = z.object({
 }).refine((v) => new Set(v.windows.map((w) => w.windowId)).size === v.windows.length);
 const telemetrySlot = <T extends z.ZodType>(observation: T) => z.object({
   status: z.enum(TelemetryAvailability), capability, observation: optional(observation),
+  accountRef: optional(boundedId(128)),
 }).refine((v) => v.status === TelemetryAvailability.Observed
   ? v.capability === ModelEvidenceCapability.Supported && v.observation !== undefined
   : v.observation === undefined);

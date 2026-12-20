@@ -42,6 +42,387 @@ describe("consumer bus", () => {
     } finally { stop(); }
   });
 
+  it("deduplicates unchanged payloads, skips offline members on TTL renewal, and renews TTL only for live members", async () => {
+    vi.useFakeTimers();
+    try {
+      let nowMs = 1_700_000_000_000;
+      const store = createGatewayNowStore();
+      store.upsertIdentity({ agentId: "a_live", name: "live" });
+      store.upsertRuntime({
+        agentId: "a_live",
+        runtimeId: "r_live",
+        sessionId: "s_live",
+        mode: "headless",
+        harness: "claude",
+        active: true,
+        presence: "online",
+      });
+      store.upsertIdentity({ agentId: "a_off", name: "offline" });
+      store.upsertRuntime({
+        agentId: "a_off",
+        runtimeId: "r_off",
+        sessionId: "s_off",
+        mode: "headless",
+        harness: "claude",
+        active: false,
+        presence: "offline",
+      });
+      store.markHydrated(true);
+
+      const published: Array<{ key: string; value: Record<string, unknown> }> = [];
+      const query = vi.fn(async (_method: string, body: { key: string; payload: string }) => {
+        published.push({
+          key: body.key,
+          value: JSON.parse(Buffer.from(body.payload, "base64").toString("utf8")),
+        });
+      });
+
+      const stop = startStatusPublisher(
+        store,
+        query as unknown as typeof callDaemonQuery,
+        { now: () => nowMs, ttlMs: 60_000 },
+      );
+      try {
+        // Initial hydration publishes both a_live and a_off once.
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(published.map((p) => p.key).sort()).toEqual(["a_live", "a_off"]);
+        published.length = 0;
+
+        // Re-emitting an identical status delta for a_live or a_off produces ZERO bus.publishStatus calls!
+        store.upsertRuntime({
+          agentId: "a_live",
+          runtimeId: "r_live",
+          sessionId: "s_live",
+          mode: "headless",
+          harness: "claude",
+          active: true,
+          presence: "online",
+        });
+        store.upsertRuntime({
+          agentId: "a_off",
+          runtimeId: "r_off",
+          sessionId: "s_off",
+          mode: "headless",
+          harness: "claude",
+          active: false,
+          presence: "offline",
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(published).toHaveLength(0);
+
+        // Advance past 30s TTL renewal window: ONLY a_live renews; a_off is NEVER re-published!
+        nowMs += 30_000;
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(published.map((p) => p.key)).toEqual(["a_live"]);
+        published.length = 0;
+
+        // Genuine state change (a_live -> busy) publishes immediately without waiting for TTL.
+        nowMs += 1_000;
+        store.upsertRuntime({
+          agentId: "a_live",
+          runtimeId: "r_live",
+          sessionId: "s_live",
+          mode: "headless",
+          harness: "claude",
+          active: true,
+          presence: "busy",
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(published).toHaveLength(1);
+        expect(published[0]).toMatchObject({ key: "a_live", value: { presence: "busy" } });
+        published.length = 0;
+
+        // Transition a_live -> offline publishes once, then subsequent 30s ticks produce ZERO publishes!
+        nowMs += 1_000;
+        store.upsertRuntime({
+          agentId: "a_live",
+          runtimeId: "r_live",
+          sessionId: "s_live",
+          mode: "headless",
+          harness: "claude",
+          active: false,
+          presence: "offline",
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(published).toHaveLength(1);
+        expect(published[0]).toMatchObject({ key: "a_live", value: { presence: "offline" } });
+        published.length = 0;
+
+        nowMs += 60_000;
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(published).toHaveLength(0);
+      } finally {
+        stop();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("anchors TTL renewal to send start with safety margin under delayed responses and retries transient failures before expiry", async () => {
+    vi.useFakeTimers();
+    try {
+      let nowMs = 1_700_000_000_000;
+      const store = createGatewayNowStore();
+      store.upsertIdentity({ agentId: "a_live", name: "live-agent" });
+      store.upsertRuntime({
+        agentId: "a_live",
+        runtimeId: "r_live",
+        sessionId: "s_live",
+        mode: "headless",
+        harness: "claude",
+        active: true,
+        presence: "online",
+      });
+      store.markHydrated(true);
+
+      const sendTimes: number[] = [];
+      let failOnce = false;
+      let delayMs = 400;
+      const query = vi.fn(async (_method: string, _params: Record<string, unknown>) => {
+        sendTimes.push(nowMs);
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("transient ipc timeout");
+        }
+        // Simulate delayed IPC response so post-await now() is well after send start.
+        if (delayMs > 0) {
+          await new Promise<void>((resolve) => {
+            setTimeout(() => {
+              nowMs += delayMs;
+              resolve();
+            }, delayMs);
+          });
+        }
+        return { ok: true };
+      });
+
+      const stop = startStatusPublisher(store, query as Parameters<typeof startStatusPublisher>[1], {
+        now: () => nowMs,
+        ttlMs: 60_000,
+      });
+      try {
+        // Initial publish starts at t=0, completes at t=+400ms.
+        await Promise.resolve();
+        await vi.advanceTimersByTimeAsync(400);
+        expect(sendTimes).toHaveLength(1);
+        expect(sendTimes[0]).toBe(1_700_000_000_000);
+
+        // Advance to t=30_000ms (29_600ms after response, 30_000ms after send start).
+        // Anchoring to send start with 2s safety margin (28_000ms) MUST renew BEFORE 30s
+        // instead of skipping and racing 60s expiry!
+        delayMs = 0;
+        nowMs += 27_600;
+        await vi.advanceTimersByTimeAsync(27_600);
+        expect(sendTimes).toHaveLength(2);
+        expect(sendTimes[1]! - sendTimes[0]!).toBeLessThanOrEqual(28_000);
+
+        // Next renewal fails transiently -> MUST retry with bounded backoff well before 60s expiry!
+        failOnce = true;
+        nowMs += 28_000;
+        await vi.advanceTimersByTimeAsync(28_000);
+        expect(sendTimes).toHaveLength(3); // failed attempt at +28s
+
+        // Advance 2_000ms for retry -> succeeds at +30s (still 30s before 60s expiry!).
+        nowMs += 2_000;
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(sendTimes).toHaveLength(4);
+        expect(sendTimes[3]! - sendTimes[1]!).toBeLessThan(35_000);
+      } finally {
+        stop();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds persistent fast rejection per key without spinning and keeps other live keys renewing cleanly", async () => {
+    vi.useFakeTimers();
+    try {
+      let nowMs = 1_700_000_000_000;
+      const store = createGatewayNowStore();
+      store.upsertIdentity({ agentId: "a_good", name: "good-agent" });
+      store.upsertIdentity({ agentId: "a_bad", name: "bad-agent" });
+      store.upsertRuntime({
+        agentId: "a_good",
+        runtimeId: "r_good",
+        sessionId: "s_good",
+        mode: "headless",
+        harness: "claude",
+        active: true,
+        presence: "online",
+      });
+      store.upsertRuntime({
+        agentId: "a_bad",
+        runtimeId: "r_bad",
+        sessionId: "s_bad",
+        mode: "headless",
+        harness: "claude",
+        active: true,
+        presence: "online",
+      });
+      store.markHydrated(true);
+
+      const goodCalls: number[] = [];
+      const badCalls: number[] = [];
+      let rejectBad = false;
+      const query = vi.fn(async (_method: string, params: Record<string, unknown>) => {
+        if (params.key === "a_good") {
+          goodCalls.push(nowMs);
+          return { ok: true };
+        }
+        if (params.key === "a_bad") {
+          badCalls.push(nowMs);
+          if (rejectBad) throw new Error("persistent fast rejection");
+          return { ok: true };
+        }
+        return { ok: true };
+      });
+
+      const stop = startStatusPublisher(store, query as Parameters<typeof startStatusPublisher>[1], {
+        now: () => nowMs,
+        ttlMs: 60_000,
+      });
+      try {
+        // Initial publish of both live keys succeeds at t=0.
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(goodCalls).toHaveLength(1);
+        expect(badCalls).toHaveLength(1);
+
+        // Now arm persistent immediate rejection on a_bad and advance 60s in 1s steps.
+        // At t=28s: a_good renews cleanly, a_bad fails -> backs off 2s -> 4s -> 8s -> 10s (NO 1ms spin!).
+        // At t=56s: a_good renews a 2nd time cleanly AND does NOT reset a_bad's backoff!
+        rejectBad = true;
+        for (let step = 0; step < 60; step += 1) {
+          nowMs += 1_000;
+          await vi.advanceTimersByTimeAsync(1_000);
+        }
+
+        // a_good renewed cleanly at t=28s and t=56s (initial + 2 renewals = 3 calls).
+        expect(goodCalls).toHaveLength(3);
+        // a_bad had initial (t=0) + failed renewal (t=28s) + bounded retries (t=30, 34, 42, 52 = 6 total),
+        // NEVER a 1ms spin (which would have been thousands of calls).
+        expect(badCalls.length).toBeGreaterThanOrEqual(4);
+        expect(badCalls.length).toBeLessThanOrEqual(7);
+        // Verify consecutive failed retry gaps are monotonically backed off (>= 2s, >= 4s, >= 8s, >= 10s).
+        const failGaps = badCalls.slice(2).map((t, i) => t - badCalls[i + 1]!);
+        expect(failGaps[0]).toBeGreaterThanOrEqual(2_000);
+        expect(failGaps[1]).toBeGreaterThanOrEqual(4_000);
+        expect(failGaps[2]).toBeGreaterThanOrEqual(8_000);
+      } finally {
+        stop();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears expired retryState on reverted live payload without 1ms spin and never drops offline transitions during live backoff", async () => {
+    vi.useFakeTimers();
+    try {
+      let nowMs = 1_700_000_000_000;
+      const store = createGatewayNowStore();
+      store.upsertIdentity({ agentId: "a_rev", name: "revert-agent" });
+      store.upsertIdentity({ agentId: "a_off", name: "offline-agent" });
+      store.upsertRuntime({
+        agentId: "a_rev",
+        runtimeId: "r_rev",
+        sessionId: "s_rev",
+        mode: "headless",
+        harness: "claude",
+        active: true,
+        presence: "online",
+      });
+      store.upsertRuntime({
+        agentId: "a_off",
+        runtimeId: "r_off",
+        sessionId: "s_off",
+        mode: "headless",
+        harness: "claude",
+        active: true,
+        presence: "online",
+      });
+      store.markHydrated(true);
+
+      const seen: Array<{ key: string; presence?: string; at: number }> = [];
+      let failKeys = new Set<string>();
+      const query = vi.fn(async (_method: string, params: Record<string, unknown>) => {
+        const key = String(params.key);
+        const decoded = JSON.parse(Buffer.from(String(params.payload), "base64").toString("utf8")) as { presence?: string };
+        seen.push({ key, presence: decoded.presence, at: nowMs });
+        if (failKeys.has(key)) throw new Error("transient failure");
+        return { ok: true };
+      });
+
+      const stop = startStatusPublisher(store, query as Parameters<typeof startStatusPublisher>[1], {
+        now: () => nowMs,
+        ttlMs: 60_000,
+      });
+      try {
+        // t=0: both publish online cleanly.
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(seen).toHaveLength(2);
+        seen.length = 0;
+
+        // t=100: both transition to busy and fail -> arms per-key live backoff (nextRetryAt = 2100).
+        nowMs += 100;
+        failKeys = new Set(["a_rev", "a_off"]);
+        store.upsertRuntime({
+          agentId: "a_rev", runtimeId: "r_rev", sessionId: "s_rev",
+          mode: "headless", harness: "claude", active: true, presence: "busy",
+        });
+        store.upsertRuntime({
+          agentId: "a_off", runtimeId: "r_off", sessionId: "s_off",
+          mode: "headless", harness: "claude", active: true, presence: "busy",
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(seen.map((s) => `${s.key}:${s.presence}`)).toEqual(["a_rev:busy", "a_off:busy"]);
+        seen.length = 0;
+
+        // t=200: a_rev reverts to online (matches lastPublished), a_off transitions to offline!
+        nowMs += 100;
+        failKeys = new Set();
+        store.upsertRuntime({
+          agentId: "a_rev", runtimeId: "r_rev", sessionId: "s_rev",
+          mode: "headless", harness: "claude", active: true, presence: "online",
+        });
+        store.upsertRuntime({
+          agentId: "a_off", runtimeId: "r_off", sessionId: "s_off",
+          mode: "headless", harness: "claude", active: false, presence: "offline",
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+
+        // a_off MUST deliver its offline transition immediately (not dropped by live backoff!).
+        expect(seen).toEqual([{ key: "a_off", presence: "offline", at: nowMs }]);
+        seen.length = 0;
+
+        // Advance past t=2100 up to t=27_000 -> a_rev clears stale retryState cleanly with ZERO 1ms spin!
+        for (let step = 0; step < 26; step += 1) {
+          nowMs += 1_000;
+          await vi.advanceTimersByTimeAsync(1_000);
+        }
+        expect(seen).toHaveLength(0);
+
+        // At t=28_200: a_rev renews cleanly once, a_off stays silent.
+        nowMs += 2_000;
+        await vi.advanceTimersByTimeAsync(2_000);
+        expect(seen.map((s) => `${s.key}:${s.presence}`)).toEqual(["a_rev:online"]);
+      } finally {
+        stop();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each(["register", "receive", "ack", "nack", "create", "subscribe", "dlq"])(
     "passes the authenticated principal to bus.%s", async operation => {
       const { deps, daemonQuery } = fixture();

@@ -96,6 +96,7 @@ pub fn build_router(hub: Arc<McpHub>) -> Router {
         )
         .route("/tokens/issue", post(handle_issue_token))
         .route("/tokens/revoke", post(handle_revoke_token))
+        .route("/tokens/update-tier", post(handle_update_token_tier))
         .route(
             "/focus/:agent_key",
             get(handle_get_focus).put(handle_put_focus),
@@ -221,6 +222,20 @@ fn auth_admin(hub: &McpHub, headers: &HeaderMap) -> Result<(), Response> {
     Ok(())
 }
 
+fn build_initialize_instructions(caller: &VerifiedCaller) -> String {
+    let mut parts = vec![format!("agent={}", caller.name)];
+    if !caller.role.trim().is_empty() {
+        parts.push(format!("role={}", caller.role.trim()));
+    }
+    if !caller.project.trim().is_empty() {
+        parts.push(format!("project={}", caller.project.trim()));
+    }
+    format!(
+        "Nexus MCP Hub ({}). Follow your boot-loaded standing instructions and use nexus-bus tools for bus messaging.",
+        parts.join(", ")
+    )
+}
+
 fn json_rpc_result(id: Value, result: Value) -> Value {
     json!({
         "jsonrpc": "2.0",
@@ -278,6 +293,7 @@ async fn handle_mcp_post(
 
     if method == "initialize" {
         let session_id = hub.sessions().create(&caller);
+        let instructions_pointer = build_initialize_instructions(&caller);
         let payload = json_rpc_result(
             id,
             json!({
@@ -288,7 +304,8 @@ async fn handle_mcp_post(
                 "serverInfo": {
                     "name": "nexus-mcp-hub",
                     "version": env!("CARGO_PKG_VERSION"),
-                }
+                },
+                "instructions": instructions_pointer,
             }),
         );
         let mut resp = (StatusCode::OK, Json(payload)).into_response();
@@ -340,6 +357,14 @@ async fn handle_mcp_post(
                 )
                     .into_response();
             };
+            let trace_id = headers
+                .get("x-nexus-trace-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("tr_{}", &Uuid::new_v4().simple().to_string()[..18]));
+            let started = std::time::Instant::now();
             let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             let idempotency_key = params
                 .get("_meta")
@@ -369,19 +394,52 @@ async fn handle_mcp_post(
             )
             .await
             {
-                Ok(outcome) => (
-                    StatusCode::OK,
-                    Json(json_rpc_result(
-                        id,
-                        serde_json::to_value(outcome).unwrap_or(Value::Null),
-                    )),
-                )
-                    .into_response(),
-                Err(err) => (
-                    StatusCode::OK,
-                    Json(json_rpc_error(id, err.json_rpc_code(), err.to_string())),
-                )
-                    .into_response(),
+                Ok(outcome) => {
+                    let duration_ms = started.elapsed().as_millis() as u64;
+                    tracing::info!(
+                        target: "nexus::mcp_hub",
+                        component = "mcp-hub",
+                        event = "mcp_hub.tool.call",
+                        outcome = if outcome.is_error { "fail" } else { "ok" },
+                        trace_id = %trace_id,
+                        agent = %caller.name,
+                        session_id = %caller.session_id,
+                        tool = wire_name,
+                        duration_ms,
+                        is_error = outcome.is_error,
+                        "MCP Hub tool call completed"
+                    );
+                    (
+                        StatusCode::OK,
+                        Json(json_rpc_result(
+                            id,
+                            serde_json::to_value(outcome).unwrap_or(Value::Null),
+                        )),
+                    )
+                        .into_response()
+                }
+                Err(err) => {
+                    let duration_ms = started.elapsed().as_millis() as u64;
+                    tracing::warn!(
+                        target: "nexus::mcp_hub",
+                        component = "mcp-hub",
+                        event = "mcp_hub.tool.call",
+                        outcome = "fail",
+                        trace_id = %trace_id,
+                        agent = %caller.name,
+                        session_id = %caller.session_id,
+                        tool = wire_name,
+                        duration_ms,
+                        error_code = err.json_rpc_code(),
+                        error = %err,
+                        "MCP Hub tool call failed"
+                    );
+                    (
+                        StatusCode::OK,
+                        Json(json_rpc_error(id, err.json_rpc_code(), err.to_string())),
+                    )
+                        .into_response()
+                }
             }
         }
         other => (
@@ -396,7 +454,7 @@ async fn handle_mcp_post(
     }
 }
 
-async fn dispatch_tool_call(
+pub(crate) async fn dispatch_tool_call(
     hub: &McpHub,
     caller: &VerifiedCaller,
     wire_name: &str,
@@ -410,6 +468,16 @@ async fn dispatch_tool_call(
             provider_id,
             tool_id,
         } => {
+            // T-1866 Slice 8: tools provided by enabled Nexus plugins via `mcp.tools` (not
+            // hosted as a built-in/static/dynamic Hub provider) delegate directly to Nexus Core's
+            // double-gated `plugin.mcp.call_tool` IPC.
+            if !hub.has_registered_provider(&provider_id) {
+                if let Some(bridge) = hub.plugin_tools_bridge() {
+                    return bridge
+                        .call_granted_plugin_tool(caller, wire_name, arguments)
+                        .await;
+                }
+            }
             // Authoritative Nexus-owned MCP access grant check runs BEFORE focus, provider
             // lookup, or upstream invocation (T-921).
             let grant = hub.grants().evaluate(caller, &provider_id, &tool_id);
@@ -519,6 +587,20 @@ async fn dispatch_tool_call(
             let provider = hub.provider_for_call(&effective_provider_id, &effective_wire_name)?;
             if !provider.online() {
                 return Err(HubError::ProviderOffline(effective_provider_id));
+            }
+            // T-1333 Seam 3: restricted tier enforces read-only tool effects on every request.
+            if caller.tier == "restricted" {
+                let tools = provider.list_tools().await.unwrap_or_default();
+                let is_read_only = tools
+                    .iter()
+                    .find(|t| t.id == effective_tool_id)
+                    .is_some_and(|t| t.effect == crate::types::ToolEffect::Read);
+                if !is_read_only {
+                    return Err(HubError::PermissionDenied(format!(
+                        "tool '{effective_provider_id}/{effective_tool_id}' is denied for restricted-tier caller '{}'",
+                        caller.agent_id
+                    )));
+                }
             }
             let req = ToolCallRequest {
                 request_id,
@@ -893,15 +975,36 @@ async fn handle_submit_dynamic_result(
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueTokenHttpRequest {
+    #[serde(flatten)]
+    base: IssueTokenRequest,
+    #[serde(default)]
+    sender_kind: Option<String>,
+    #[serde(default)]
+    tier: Option<String>,
+    #[serde(default)]
+    tier_version: Option<u64>,
+    #[serde(default)]
+    key_id: Option<String>,
+}
+
 async fn handle_issue_token(
     State(hub): State<Arc<McpHub>>,
     headers: HeaderMap,
-    Json(req): Json<IssueTokenRequest>,
+    Json(req): Json<IssueTokenHttpRequest>,
 ) -> Response {
     if let Err(resp) = auth_admin(&hub, &headers) {
         return resp;
     }
-    let issued = match hub.tokens().issue(req) {
+    let issued = match hub.tokens().issue_with_identity(
+        req.base,
+        req.sender_kind,
+        req.tier,
+        req.tier_version,
+        req.key_id,
+    ) {
         Ok(i) => i,
         Err(err) => {
             return (
@@ -970,6 +1073,28 @@ async fn handle_revoke_token(
                     .into_response();
             }
         }
+    } else if let (Some(ref aid), Some(ref kid)) = (&req.agent_id, &req.key_id) {
+        match hub.tokens().revoke_by_agent_key(aid, kid) {
+            Ok(list) => revoked.extend(list),
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("failed to persist key revocation: {err}") })),
+                )
+                    .into_response();
+            }
+        }
+    } else if let Some(ref aid) = req.agent_id {
+        match hub.tokens().revoke_by_agent(aid) {
+            Ok(list) => revoked.extend(list),
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "error": format!("failed to persist agent revocation: {err}") })),
+                )
+                    .into_response();
+            }
+        }
     }
     for caller in &revoked {
         hub.sessions()
@@ -980,6 +1105,69 @@ async fn handle_revoke_token(
     (
         StatusCode::OK,
         Json(json!({ "revokedCount": revoked.len() })),
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateTokenTierRequest {
+    agent_id: String,
+    tier: String,
+    tier_version: u64,
+    #[serde(default)]
+    revoke_excess_grants: bool,
+}
+
+async fn handle_update_token_tier(
+    State(hub): State<Arc<McpHub>>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateTokenTierRequest>,
+) -> Response {
+    if let Err(resp) = auth_admin(&hub, &headers) {
+        return resp;
+    }
+    let tier = req.tier.trim().to_ascii_lowercase();
+    if !matches!(tier.as_str(), "privileged" | "agent" | "restricted" | "system") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": format!("invalid tier '{}'", req.tier) })),
+        )
+            .into_response();
+    }
+    let updated = match hub
+        .tokens()
+        .update_agent_tier(&req.agent_id, &tier, req.tier_version)
+    {
+        Ok(n) => n,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("failed to update caller tier: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    let mut grants_reset = false;
+    if req.revoke_excess_grants {
+        if let Ok(_removed) = hub.grants().reset_grants(ResetGrantsRequest {
+            agent_id: req.agent_id.clone(),
+            target: None,
+            actor: "daemon:tier-downgrade".to_string(),
+            expected_revision: None,
+        }) {
+            grants_reset = true;
+        }
+    }
+    let notified = hub.sessions().notify_tools_list_changed_for_agent(&req.agent_id);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "updatedTokens": updated,
+            "grantsReset": grants_reset,
+            "notifiedSessions": notified,
+        })),
     )
         .into_response()
 }

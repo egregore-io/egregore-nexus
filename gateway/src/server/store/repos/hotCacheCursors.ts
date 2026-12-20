@@ -1,5 +1,7 @@
 import type { Client } from "@libsql/client";
 
+import { allocateDurableSequenceId } from "../durableSequences";
+
 export interface HotCacheCursor {
   consumerId: string;
   epoch: string;
@@ -47,7 +49,7 @@ function assertNonNegativeInt(value: number, field: string): void {
   }
 }
 
-/** Durable hotcache_cursors / hotcache_gaps repository backed by gateway.db. */
+/** Durable gateway_hotcache_cursors / gateway_hotcache_gaps repository backed by nexus.db. */
 export class GatewayHotCacheCursorRepo implements HotCacheCursorStore {
   constructor(private readonly db: Pick<Client, "execute">) {}
 
@@ -55,7 +57,7 @@ export class GatewayHotCacheCursorRepo implements HotCacheCursorStore {
     assertToken(consumerId, "consumerId");
     const result = await this.db.execute({
       sql: `SELECT consumer_id, epoch, chunk_id, last_seq, updated_ms
-            FROM hotcache_cursors
+            FROM gateway_hotcache_cursors
             WHERE consumer_id = ?`,
       args: [consumerId],
     });
@@ -73,7 +75,7 @@ export class GatewayHotCacheCursorRepo implements HotCacheCursorStore {
   async listCursors(): Promise<HotCacheCursor[]> {
     const result = await this.db.execute(
       `SELECT consumer_id, epoch, chunk_id, last_seq, updated_ms
-       FROM hotcache_cursors
+       FROM gateway_hotcache_cursors
        ORDER BY consumer_id ASC`,
     );
     return result.rows.map(row => ({
@@ -92,7 +94,7 @@ export class GatewayHotCacheCursorRepo implements HotCacheCursorStore {
     assertNonNegativeInt(cursor.lastSeq, "lastSeq");
     assertNonNegativeInt(cursor.updatedMs, "updatedMs");
     await this.db.execute({
-      sql: `INSERT INTO hotcache_cursors (consumer_id, epoch, chunk_id, last_seq, updated_ms)
+      sql: `INSERT INTO gateway_hotcache_cursors (consumer_id, epoch, chunk_id, last_seq, updated_ms)
             VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(consumer_id) DO UPDATE SET
               epoch = excluded.epoch,
@@ -111,13 +113,14 @@ export class GatewayHotCacheCursorRepo implements HotCacheCursorStore {
     assertNonNegativeInt(gap.missedCount, "missedCount");
     assertNonNegativeInt(gap.fromMs, "fromMs");
     assertNonNegativeInt(gap.toMs, "toMs");
-    const result = await this.db.execute({
-      sql: `INSERT INTO hotcache_gaps (consumer_id, from_seq, to_seq, missed_count, from_ms, to_ms, reason)
-            VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      args: [gap.consumerId, gap.fromSeq, gap.toSeq, gap.missedCount, gap.fromMs, gap.toMs, gap.reason],
+    const id = await allocateDurableSequenceId(this.db, "gateway_hotcache_gaps");
+    await this.db.execute({
+      sql: `INSERT INTO gateway_hotcache_gaps (id, consumer_id, from_seq, to_seq, missed_count, from_ms, to_ms, reason)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      args: [id, gap.consumerId, gap.fromSeq, gap.toSeq, gap.missedCount, gap.fromMs, gap.toMs, gap.reason],
     });
     return {
-      id: Number(result.lastInsertRowid ?? 0),
+      id,
       ...gap,
     };
   }
@@ -127,7 +130,7 @@ export class GatewayHotCacheCursorRepo implements HotCacheCursorStore {
     const bounded = Math.max(1, Math.min(500, Math.trunc(limit)));
     const result = await this.db.execute({
       sql: `SELECT id, consumer_id, from_seq, to_seq, missed_count, from_ms, to_ms, reason
-            FROM hotcache_gaps
+            FROM gateway_hotcache_gaps
             WHERE consumer_id = ?
             ORDER BY id DESC
             LIMIT ?`,
@@ -148,7 +151,7 @@ export class GatewayHotCacheCursorRepo implements HotCacheCursorStore {
   async getGapSummary(consumerId: string): Promise<HotCacheGapSummary> {
     assertToken(consumerId, "consumerId");
     const countRow = await this.db.execute({
-      sql: "SELECT COUNT(*) AS count FROM hotcache_gaps WHERE consumer_id = ?",
+      sql: "SELECT COUNT(*) AS count FROM gateway_hotcache_gaps WHERE consumer_id = ?",
       args: [consumerId],
     });
     const gapCount = Number(countRow.rows[0]?.count ?? 0);

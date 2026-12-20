@@ -5,13 +5,20 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
+from .pipeline_codec import strip_record_timestamp
 from .protocol import decode_json, encode_response, fields, identifier, require, validate_receipt
 
+_EVENT_KINDS_CONTRACT = json.loads(
+    Path(__file__).with_name("recording_event_kinds.json").read_text(encoding="utf-8")
+)
+
 KIND = "nexus.recording.evidence.v1"
-KINDS = {"text", "thinking", "tool_call", "plan", "commands", "user_input", "turn_end", "compaction"}
+KINDS = frozenset(_EVENT_KINDS_CONTRACT["kinds"].keys())
 
 
 def validate_binding(binding: dict) -> None:
@@ -115,5 +122,6 @@ def validate_evidence(record: dict, binding: dict, revision: int) -> None:
         expected = gap_record(binding, payload.get("envelope"), payload.get("predecessor"), revision)
     else:
         require(False, "corrupt_evidence")
-    # Optional native created_at_ns is not a source event timestamp.
-    require(all(record.get(key) == value for key, value in expected.items()), "corrupt_evidence")
+    # Optional native created_at_ns is not a source event timestamp; still fail closed if malformed.
+    canonical = strip_record_timestamp(record)
+    require(all(canonical.get(key) == value for key, value in expected.items()), "corrupt_evidence")

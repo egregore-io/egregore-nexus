@@ -201,6 +201,76 @@ impl AppState {
         true
     }
 
+    /// Emit terminal `delivery.settled` (`state = "error"`, `errorCode = "recipient_purged"`)
+    /// Gateway projection events so senders immediately see that queued/pending messages to a
+    /// purged agent failed rather than staying silently unsettled forever (T-1778).
+    pub(crate) async fn project_purged_recipient_settlements(
+        &self,
+        obligations: &[nexus_store::repos::PurgedDeliveryObligation],
+        source: &str,
+    ) {
+        let occurred_at = now();
+        for ob in obligations {
+            let attempt = ob.attempt.max(1);
+            let in_flight_id = ob
+                .in_flight_id
+                .clone()
+                .unwrap_or_else(|| format!("{}:{}", ob.message_id, ob.recipient_agent_id));
+            self.ws
+                .project(GatewayProjectionEffect {
+                    event_id: format!(
+                        "delivery:{in_flight_id}:{attempt}:error"
+                    ),
+                    occurred_at,
+                    kind: GatewayProjectionKind::DeliverySettled,
+                    payload: serde_json::json!({
+                        "inFlightId": in_flight_id,
+                        "messageId": ob.message_id,
+                        "recipientSessionId": ob.recipient_runtime_id,
+                        "recipientAgentId": ob.recipient_agent_id,
+                        "state": "error",
+                        "attempt": attempt,
+                        "deliveredAt": serde_json::Value::Null,
+                        "ackedAt": serde_json::Value::Null,
+                        "failedAt": occurred_at,
+                        "errorCode": nexus_store::repos::RECIPIENT_PURGED_ERROR_CODE,
+                        "errorReason": nexus_store::repos::RECIPIENT_PURGED_ERROR_REASON,
+                        "errorDetails": serde_json::json!({ "source": source }),
+                    }),
+                })
+                .await;
+        }
+    }
+
+    /// Safe one-time boot migration (T-1778): prune orphaned `identity_sessions` and settle
+    /// orphaned `delivery_obligations` left behind by earlier agent purges, projecting
+    /// `delivery.settled` (`recipient_purged`) to Gateway before boot restoration runs.
+    pub async fn reconcile_purged_agent_orphans_once(
+        &self,
+    ) -> Result<nexus_store::repos::OrphanPurgeCleanupReport, NexusError> {
+        let report = DeliveryObligations::new(&self.store)
+            .migrate_purged_agent_orphans_once(now())
+            .await?;
+        if !report.already_migrated {
+            if !report.settled_obligations.is_empty() {
+                self.project_purged_recipient_settlements(
+                    &report.settled_obligations,
+                    "purged_agent_orphan_migration",
+                )
+                .await;
+            }
+            if report.pruned_identity_sessions > 0 || !report.settled_obligations.is_empty() {
+                tracing::info!(
+                    target: "nexus::boot",
+                    pruned_identity_sessions = report.pruned_identity_sessions,
+                    settled_obligations = report.settled_obligations.len(),
+                    "completed one-time purged-agent orphan cleanup migration (T-1778)"
+                );
+            }
+        }
+        Ok(report)
+    }
+
     /// Rebuild boot-scoped message and inbox rows from the minimal persistent delivery journal.
     ///
     /// This is deliberately idempotent within one boot: the message row is inserted once and the
@@ -217,15 +287,37 @@ impl AppState {
         let mut restored = 0;
 
         for obligation in obligations {
+            // T-1333 Seam 2: consult neutral session_bindings first.
+            let binding = nexus_store::repos::SessionBindings::new(&self.store)
+                .get(&obligation.recipient_agent_id)
+                .await?;
+            if let Some(ref b) = binding {
+                if b.status == nexus_store::repos::SessionBindingStatus::Archived {
+                    let _ = DeliveryObligations::new(&self.store)
+                        .dead_letter_for_archived_agent(&obligation.recipient_agent_id, now())
+                        .await?;
+                    continue;
+                }
+            }
             // A durable recipient edge does not require a live runtime. External agents have
             // no runtime capsule to reconstruct, but their accepted obligations must still age
             // into the normal timeout state machine without fabricating registration/presence.
-            let stable_agent = nexus_store::repos::Agents::new(&self.store)
-                .find_by_id(&obligation.recipient_agent_id)
-                .await?
-                .is_some();
+            let stable_agent = binding.is_some()
+                || nexus_store::repos::Agents::new(&self.store)
+                    .find_by_id(&obligation.recipient_agent_id)
+                    .await?
+                    .is_some();
             let mut verified_runtime = None;
-            if let Some(runtime_id) = obligation.recipient_runtime_id.as_deref() {
+            if let Some(ref b) = binding {
+                if b.status == nexus_store::repos::SessionBindingStatus::Active {
+                    if let Some(ref active_sid) = b.active_session_id {
+                        let runtime = SessionId(active_sid.clone());
+                        if sessions.find_by_session_id(&runtime).await?.is_some() {
+                            verified_runtime = Some(runtime);
+                        }
+                    }
+                }
+            } else if let Some(runtime_id) = obligation.recipient_runtime_id.as_deref() {
                 let runtime = SessionId(runtime_id.to_string());
                 if let Some(row) = sessions.find_by_session_id(&runtime).await? {
                     if (stable_agent
@@ -329,6 +421,50 @@ impl AppState {
             restored += 1;
         }
         Ok(restored)
+    }
+
+    /// Immediately wake and rebind pending deliveries for `agent_id` onto a newly attached session
+    /// (called by `session_binding.set`).
+    pub(crate) async fn wake_pending_obligations_for_agent(
+        &self,
+        agent_id: &str,
+        session_id: &SessionId,
+    ) -> Result<usize, NexusError> {
+        let mut woken = 0usize;
+        if self.store.has_split_authority() {
+            let obligations = DeliveryObligations::new(&self.store)
+                .pending_for_agent(agent_id)
+                .await?;
+            for obligation in obligations {
+                if obligation.state != "pending" {
+                    continue;
+                }
+                let Ok(payload) = decode_delivery_obligation(&obligation.payload_json) else {
+                    continue;
+                };
+                if payload.message.id.0 != obligation.message_id {
+                    continue;
+                }
+                self.restore_agent_input(
+                    payload,
+                    agent_id,
+                    true,
+                    Some(session_id.clone()),
+                    obligation.created_at,
+                    false,
+                )
+                .await?;
+                woken += 1;
+            }
+        }
+        let rebound = Inbox::new(&self.store)
+            .rebind_pending_for_agent(agent_id, session_id)
+            .await?;
+        woken = woken.max(rebound as usize);
+        if let Some(wiring) = &self.loop_wiring {
+            wiring.ring(session_id);
+        }
+        Ok(woken)
     }
 
     /// Materialize just the requeued consumer's fresh position, never a second copy
@@ -450,6 +586,26 @@ impl AppState {
                 .await
                 .map_err(|e| NexusError::Store(e.to_string()))?;
         }
+        // Deduplicate any surviving `transport.db` pending/notified row for the same
+        // `(message_id, recipient)` whose `recipient_session` differs from the target session
+        // (including `NULL` agent-only rows that must rebind to a verified runtime, across runtime
+        // rebirth, or legacy session-keyed rows), so boot restore never inserts a second copy or
+        // leaves a stale `NULL` row blocking `INSERT OR IGNORE`.
+        let target_session_key: Option<&str> = verified_runtime.as_ref().map(|rt| rt.0.as_str());
+        self.store
+            .conn
+            .execute(
+                "DELETE FROM in_flight
+                 WHERE message_id = ?1
+                   AND state IN ('pending', 'notified')
+                   AND recipient_session IS NOT ?2
+                   AND (recipient_agent_id = ?3
+                        OR (recipient_agent_id IS NULL AND recipient_session = ?3))",
+                libsql::params![message.id.0.clone(), target_session_key, recipient],
+            )
+            .await
+            .map_err(|e| NexusError::Store(e.to_string()))?;
+
         if let Some(runtime) = verified_runtime {
             inbox
                 .enqueue_with_timing(&message.id, &runtime, payload.delivery_timing)

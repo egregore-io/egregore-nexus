@@ -122,6 +122,11 @@ async fn inspect_inner(state: &AppState) -> ProxyPluginStatus {
         return unavailable("The registered Nexus Proxy control interface is incompatible.");
     };
     let Ok(health) = client.health_discover().await else {
+        if let Some(diag) =
+            super::supervisor::diagnose_proxy_supervisor_paths(state.nexus_home_path(), None)
+        {
+            return ProxyPluginStatus::unavailable(PLUGIN_ID.into(), diag.summary());
+        }
         return unavailable("Nexus Proxy is installed but authenticated health is unavailable; start the separately installed plugin and inspect its status.");
     };
     let expected: BTreeSet<_> = grant.protocols.iter().copied().collect();

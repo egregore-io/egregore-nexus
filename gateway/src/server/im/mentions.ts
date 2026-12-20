@@ -19,7 +19,7 @@ export async function imMentionDirectory(
   const byName = new Map<string, string>();
   const byUserId = new Map<string, string>();
   const accounts = await db.execute({
-    sql: `SELECT agent_name, im_user_id, mode FROM im_accounts
+    sql: `SELECT agent_name, im_user_id, mode FROM gateway_im_accounts
           WHERE provider = ? AND im_user_id IS NOT NULL ORDER BY account_id`,
     args: [provider],
   });
@@ -32,9 +32,9 @@ export async function imMentionDirectory(
   }
   const links = await db.execute({
     sql: `SELECT l.im_user_id, l.principal_id,
-                 (SELECT alias FROM principal_aliases a WHERE a.principal_id = l.principal_id
+                 (SELECT alias FROM gateway_principal_aliases a WHERE a.principal_id = l.principal_id
                   ORDER BY alias LIMIT 1) AS alias
-          FROM im_identity_links l WHERE l.provider = ? ORDER BY l.created_at, l.im_user_id`,
+          FROM gateway_im_identity_links l WHERE l.provider = ? ORDER BY l.created_at, l.im_user_id`,
     args: [provider],
   });
   for (const row of links.rows) {

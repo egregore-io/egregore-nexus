@@ -1130,6 +1130,18 @@ async fn writable_composer(
             ));
         }
         if !target.input.is_alive() {
+            if target.terminal.input_screen_available() {
+                let (full_screen, _) = target.terminal.draft_panes_for(target.strategy);
+                if let Some(conflict) =
+                    crate::harness_registry::detect_held_conversation_in_output(&full_screen)
+                {
+                    return Err(format!(
+                        "{} Run `{}` to stop the other copy, then retry.",
+                        conflict.summary,
+                        conflict.stop_command_display()
+                    ));
+                }
+            }
             return Err(format!(
                 "{} exited before its input prompt rendered",
                 target.label
@@ -1365,9 +1377,11 @@ async fn writable_composer(
                     "bus message waiting: harness input prompt not ready yet".into(),
                 ));
                 waiting = format!(
-                    "{} input prompt never rendered within {}s",
+                    "{} input prompt never rendered within {}s ({:?}, {})",
                     target.label,
-                    timing.prompt_ready.as_secs()
+                    timing.prompt_ready.as_secs(),
+                    target.strategy,
+                    target.strategy.prompt_diagnostic(&full)
                 );
             }
         }

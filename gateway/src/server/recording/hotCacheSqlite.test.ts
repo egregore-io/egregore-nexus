@@ -17,6 +17,13 @@ import { SessionFanoutHub, encodeCursor, type SessionFanoutFrame } from "../stre
 import { GatewayChangeBus } from "../store/changeBus";
 import { createGatewayStore } from "../store/client";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyGatewayDurableTestSchema } from "../store/tests/durableTestSchema";
+
+async function createTestStore(url: string) {
+  const db = await createGatewayStore({ url });
+  await applyGatewayDurableTestSchema(db);
+  return db;
+}
 import {
   GatewayHotCacheCursorRepo,
   type HotCacheCursor,
@@ -147,13 +154,13 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
     const activeId = store.activeChunkId;
     const ro = store.openReadOnlyChunk(activeId);
     try {
-      const rows = ro.prepare("SELECT seq, invocation_id FROM events").all() as Array<Record<string, unknown>>;
+      const rows = ro.prepare("SELECT seq, invocation_id FROM gateway_hotcache_events").all() as Array<Record<string, unknown>>;
       expect(rows).toEqual([{ seq: 1, invocation_id: "iso-1" }]);
       expect(() =>
-        ro.prepare("INSERT INTO events (seq, lane_key, event_kind, invocation_id, created_ms, payload) VALUES (?, ?, ?, ?, ?, ?)")
+        ro.prepare("INSERT INTO gateway_hotcache_events (seq, lane_key, event_kind, invocation_id, created_ms, payload) VALUES (?, ?, ?, ?, ?, ?)")
           .run(99, "bad", "text", "bad", 1, Buffer.from("{}")),
       ).toThrow(/readonly/i);
-      expect(() => ro.prepare("DELETE FROM events").run()).toThrow(/readonly/i);
+      expect(() => ro.prepare("DELETE FROM gateway_hotcache_events").run()).toThrow(/readonly/i);
     } finally {
       store.closeReadOnlyChunk(activeId, ro);
     }
@@ -163,9 +170,9 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
     const sealedId = store.listChunks()[0]!.chunkId;
     const roSealed = store.openReadOnlyChunk(sealedId);
     try {
-      const rows = roSealed.prepare("SELECT seq, invocation_id FROM events").all() as Array<Record<string, unknown>>;
+      const rows = roSealed.prepare("SELECT seq, invocation_id FROM gateway_hotcache_events").all() as Array<Record<string, unknown>>;
       expect(rows).toEqual([{ seq: 1, invocation_id: "iso-1" }]);
-      expect(() => roSealed.prepare("DELETE FROM events").run()).toThrow(/readonly/i);
+      expect(() => roSealed.prepare("DELETE FROM gateway_hotcache_events").run()).toThrow(/readonly/i);
     } finally {
       store.closeReadOnlyChunk(sealedId, roSealed);
     }
@@ -248,6 +255,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
     const db = createClient({ url: `file:${join(base, "gateway.db")}` });
     try {
       await migrateGatewayStore(db);
+      await applyGatewayDurableTestSchema(db);
       const cursorRepo = new GatewayHotCacheCursorRepo(db);
       const store = new HotCacheStore({
         rootDir,
@@ -337,6 +345,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
     const db = createClient({ url: `file:${join(base, "gateway.db")}` });
     try {
       await migrateGatewayStore(db);
+      await applyGatewayDurableTestSchema(db);
       const cursorRepo = new GatewayHotCacheCursorRepo(db);
 
       // Phase 1: Write 10 events, advance pact-recorder only through seq 4, then close (simulating restart).
@@ -406,6 +415,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
     const db = createClient({ url: `file:${join(base, "gateway.db")}` });
     try {
       await migrateGatewayStore(db);
+      await applyGatewayDurableTestSchema(db);
       const cursorRepo = new GatewayHotCacheCursorRepo(db);
       const store = new HotCacheStore({ rootDir, maxChunkBytes: 64 * 1024, maxChunks: 4, cursorStore: cursorRepo });
       storesToClose.push(store);
@@ -485,6 +495,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
     const db = createClient({ url: `file:${join(base, "gateway.db")}` });
     try {
       await migrateGatewayStore(db);
+      await applyGatewayDurableTestSchema(db);
       const cursorRepo = new GatewayHotCacheCursorRepo(db);
       const store = new HotCacheStore({ rootDir: hotCacheDir, maxChunkBytes: 64 * 1024, maxChunks: 4, cursorStore: cursorRepo });
       storesToClose.push(store);
@@ -550,7 +561,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
   it("wires live outbound-push, history-projection, and after-receipt consumers to durable HotCacheStore + gateway.db", async () => {
     const base = createTempDir();
     const hotCacheDir = join(base, "gw-hotcache");
-    const db = await createGatewayStore({ url: `file:${join(base, "gateway.db")}` });
+    const db = await createTestStore(`file:${join(base, "gateway.db")}`);
     const cursorRepo = new GatewayHotCacheCursorRepo(db);
     await stopGatewayHotCache();
     const store = await startGatewayHotCache({ db, rootDir: hotCacheDir });
@@ -673,6 +684,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
     const hotCacheDir = join(base, "r3-hotcache");
     const db = createClient({ url: `file:${join(base, "gateway.db")}` });
     await migrateGatewayStore(db);
+      await applyGatewayDurableTestSchema(db);
     const cursorRepo = new GatewayHotCacheCursorRepo(db);
 
     const laneKeys = [
@@ -775,6 +787,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
     const hotCacheDir = join(base, "r4-hotcache");
     const db = createClient({ url: `file:${join(base, "gateway.db")}` });
     await migrateGatewayStore(db);
+      await applyGatewayDurableTestSchema(db);
     const realRepo = new GatewayHotCacheCursorRepo(db);
 
     let failCursorWrites = true;
@@ -886,6 +899,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
 
     const db = createClient({ url: `file:${join(base, "gateway.db")}` });
     await migrateGatewayStore(db);
+      await applyGatewayDurableTestSchema(db);
     const realRepo = new GatewayHotCacheCursorRepo(db);
 
     const readNativeHistory = (binding: typeof laneA) => {
@@ -1067,7 +1081,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
     const base = createTempDir();
     const nexusHome = join(base, "nexus-home");
     mkdirSync(nexusHome, { mode: 0o700 });
-    const db = await createGatewayStore({ url: `file:${join(base, "gateway.db")}` });
+    const db = await createTestStore(`file:${join(base, "gateway.db")}`);
     const cursorRepo = new GatewayHotCacheCursorRepo(db);
 
     const fanoutEmitters = new Map<string, (frame: SessionFanoutFrame) => void>();
@@ -1236,7 +1250,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
     const recordingRoot = join(base, "recording-hooks");
     mkdirSync(nexusHome, { mode: 0o700 });
     mkdirSync(recordingRoot, { mode: 0o700 });
-    const db = await createGatewayStore({ url: `file:${join(base, "gateway.db")}` });
+    const db = await createTestStore(`file:${join(base, "gateway.db")}`);
     const cursorRepo = new GatewayHotCacheCursorRepo(db);
 
     const repoRoot = resolve(process.cwd(), "..");
@@ -1346,7 +1360,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
     const base = createTempDir();
     const nexusHome = join(base, "nexus-home");
     mkdirSync(nexusHome, { mode: 0o700 });
-    const db = await createGatewayStore({ url: `file:${join(base, "gateway.db")}` });
+    const db = await createTestStore(`file:${join(base, "gateway.db")}`);
     const cursorRepo = new GatewayHotCacheCursorRepo(db);
 
     try {
@@ -1543,7 +1557,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
   it("fairness: all-cold prefix filling RAM lets healthy-lane suffix progress before cold recovery, then settles cold tail exactly once across recovery and restart", async () => {
     const base = createTempDir();
     const hotCacheDir = join(base, "r3-fairness-hotcache");
-    const db = await createGatewayStore({ url: `file:${join(base, "gateway.db")}` });
+    const db = await createTestStore(`file:${join(base, "gateway.db")}`);
     const cursorRepo = new GatewayHotCacheCursorRepo(db);
 
     const coldLane = JSON.stringify(["a_cold", "s1"]);
@@ -1609,7 +1623,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
 
       // Part 2: Crash while cold prefix is still failing and healthy suffix already settled, then recover after restart!
       const hotCacheDir2 = join(base, "r3-fairness-restart");
-      const db2 = await createGatewayStore({ url: `file:${join(base, "gateway2.db")}` });
+      const db2 = await createTestStore(`file:${join(base, "gateway2.db")}`);
       const cursorRepo2 = new GatewayHotCacheCursorRepo(db2);
       try {
         const storeA = new HotCacheStore({ rootDir: hotCacheDir2, maxChunkBytes: 64 * 1024, maxChunks: 16, cursorStore: cursorRepo2 });
@@ -1702,7 +1716,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
       join(repoRoot, "sdk/python/src"),
     ].join(":");
 
-    const db = await createGatewayStore({ url: `file:${join(base, "gateway.db")}` });
+    const db = await createTestStore(`file:${join(base, "gateway.db")}`);
     const realRepo = new GatewayHotCacheCursorRepo(db);
 
     const readNativeHistory = (binding: typeof laneA) => {
@@ -1867,7 +1881,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
   it("unconditional: frozen batch larger than restart working set never regroups or deadlocks while interleaved healthy sibling lanes progress", async () => {
     const base = createTempDir();
     const hotCacheDir = join(base, "r5-unit-oversized");
-    const db = await createGatewayStore({ url: `file:${join(base, "gateway.db")}` });
+    const db = await createTestStore(`file:${join(base, "gateway.db")}`);
     const cursorRepo = new GatewayHotCacheCursorRepo(db);
 
     const laneKeyA = JSON.stringify([laneA.agentId, laneA.sessionId]);
@@ -1963,7 +1977,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
     const base = createTempDir();
     const nexusHome = join(base, "nexus-home");
     mkdirSync(nexusHome, { mode: 0o700 });
-    const db = await createGatewayStore({ url: `file:${join(base, "gateway.db")}` });
+    const db = await createTestStore(`file:${join(base, "gateway.db")}`);
     const cursorRepo = new GatewayHotCacheCursorRepo(db);
 
     const fanoutEmitters = new Map<string, (frame: SessionFanoutFrame) => void>();
@@ -2091,7 +2105,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
   it("byte-deficit fairness: cooling head occupying ~768/1024 bytes yields to ~512-byte healthy sibling rows before cold recovery, then settles cold tail in strict FIFO with zero duplicates", async () => {
     const base = createTempDir();
     const hotCacheDir = join(base, "r3-byte-deficit");
-    const db = await createGatewayStore({ url: `file:${join(base, "gateway.db")}` });
+    const db = await createTestStore(`file:${join(base, "gateway.db")}`);
     const cursorRepo = new GatewayHotCacheCursorRepo(db);
 
     const coldLane = JSON.stringify(["a_byte_cold", "s1"]);
@@ -2169,7 +2183,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
       storesToClose.pop();
 
       // Subcase B: Write-failure cooling head (~768 bytes) followed by ~512-byte healthy rows.
-      const dbB = await createGatewayStore({ url: `file:${join(base, "gateway-b.db")}` });
+      const dbB = await createTestStore(`file:${join(base, "gateway-b.db")}`);
       const cursorRepoB = new GatewayHotCacheCursorRepo(dbB);
       try {
         const storeB = new HotCacheStore({ rootDir: join(hotCacheDir, "fail"), maxChunkBytes: 64 * 1024, maxChunks: 8, cursorStore: cursorRepoB });
@@ -2233,7 +2247,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
   it("R5a (bounded multi-lane hydration): many in-flight frozen lanes stay within global RAM working-set budget, dehydrate while cooling, allow healthy progress, and replay verbatim on recovery", async () => {
     const base = createTempDir();
     const hotCacheDir = join(base, "r5a-bounded-hydration");
-    const db = await createGatewayStore({ url: `file:${join(base, "gateway.db")}` });
+    const db = await createTestStore(`file:${join(base, "gateway.db")}`);
     const cursorRepo = new GatewayHotCacheCursorRepo(db);
 
     const frozenLanes = Array.from({ length: 8 }, (_, idx) => JSON.stringify([`a_frz_${idx}`, "s1"]));
@@ -2362,7 +2376,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
   it("R5b (partial hard-cap eviction of chunk-straddling frozen batch): refuses silent subset shrink, preserves journal integrity, records explicit partial_batch_rolled_off gap, and allows interleaved healthy + post-gap progress", async () => {
     const base = createTempDir();
     const hotCacheDir = join(base, "r5b-straddling-evict");
-    const db = await createGatewayStore({ url: `file:${join(base, "gateway.db")}` });
+    const db = await createTestStore(`file:${join(base, "gateway.db")}`);
     const cursorRepo = new GatewayHotCacheCursorRepo(db);
 
     const straddleLane = JSON.stringify(["a_straddle", "s1"]);
@@ -2510,7 +2524,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
     })).toThrow("recording_hotcache_configuration_invalid");
 
     // startGatewayHotCache wires env limits end-to-end (e.g. 512 MiB -> 8 chunks).
-    const db = await createGatewayStore({ url: `file:${join(base, "gateway.db")}` });
+    const db = await createTestStore(`file:${join(base, "gateway.db")}`);
     try {
       const configuredStore = await startGatewayHotCache({
         env: { NEXUS_HOME: join(base, "nh"), NEXUS_HOTCACHE_MAX_MIB: "512" },

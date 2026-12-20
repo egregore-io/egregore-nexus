@@ -509,6 +509,9 @@ impl Store {
             && !self
                 .column_exists("command_intents", "caller_device_authority_json")
                 .await?;
+        let has_account_bindings = self.object_exists("table", "account_bindings").await?;
+        let needs_account_binding_proxy_col = has_account_bindings
+            && !self.column_exists("account_bindings", "proxy_url").await?;
         let tx = self
             .begin_write_txn("remote_device_authority_schema")
             .await?;
@@ -532,12 +535,72 @@ impl Store {
                    resources_json     TEXT NOT NULL,
                    operate_expires_at INTEGER,
                    updated_at         INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS session_bindings (
+                   agent_id             TEXT PRIMARY KEY,
+                   active_session_id    TEXT,
+                   status               TEXT NOT NULL DEFAULT 'offline',
+                   key_id               TEXT,
+                   public_key           TEXT,
+                   revoked_key_ids_json TEXT NOT NULL DEFAULT '[]',
+                   tier                 TEXT NOT NULL DEFAULT 'agent',
+                   tier_version         INTEGER NOT NULL DEFAULT 0,
+                   tier_updated_at      TEXT,
+                   tier_signed_by       TEXT,
+                   tier_signature       TEXT,
+                   scopes_json          TEXT NOT NULL DEFAULT '[]',
+                   updated_at           INTEGER NOT NULL
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_session_bindings_active_session
+                   ON session_bindings(active_session_id)
+                   WHERE active_session_id IS NOT NULL;
+                 CREATE TABLE IF NOT EXISTS account_attachment_versions (
+                   agent_id       TEXT PRIMARY KEY,
+                   version        INTEGER NOT NULL DEFAULT 0,
+                   updated_at_iso TEXT,
+                   signed_by      TEXT,
+                   signature      TEXT,
+                   updated_at     INTEGER NOT NULL
+                 );
+                 CREATE TABLE IF NOT EXISTS account_bindings (
+                   agent_id            TEXT NOT NULL,
+                   harness             TEXT NOT NULL,
+                   account_id          TEXT NOT NULL,
+                   provider_id         TEXT NOT NULL DEFAULT 'accounts',
+                   profile_mode        TEXT NOT NULL DEFAULT 'host_default',
+                   env_overrides_json  TEXT NOT NULL DEFAULT '{}',
+                   env_unset_json      TEXT NOT NULL DEFAULT '[]',
+                   expected_handle     TEXT,
+                   proxy_url           TEXT,
+                   status              TEXT NOT NULL DEFAULT 'active',
+                   attachments_version INTEGER NOT NULL DEFAULT 0,
+                   updated_at_iso      TEXT,
+                   signed_by           TEXT,
+                   signature           TEXT,
+                   updated_at          INTEGER NOT NULL,
+                   PRIMARY KEY (agent_id, harness)
+                 );
+                 CREATE INDEX IF NOT EXISTS idx_account_bindings_account_id
+                   ON account_bindings(account_id);
+                 CREATE INDEX IF NOT EXISTS idx_account_bindings_provider_id
+                   ON account_bindings(provider_id);
+                 CREATE TABLE IF NOT EXISTS agent_proxy_overrides (
+                   agent_id   TEXT PRIMARY KEY,
+                   proxy_url  TEXT NOT NULL,
+                   updated_at INTEGER NOT NULL
                  );",
             )
             .await?;
             if needs_device_auth_col {
                 tx.execute(
                     "ALTER TABLE command_intents ADD COLUMN caller_device_authority_json TEXT",
+                    (),
+                )
+                .await?;
+            }
+            if needs_account_binding_proxy_col {
+                tx.execute(
+                    "ALTER TABLE account_bindings ADD COLUMN proxy_url TEXT",
                     (),
                 )
                 .await?;
@@ -556,6 +619,15 @@ impl Store {
             .execute(
                 "CREATE INDEX IF NOT EXISTS idx_command_intents_kind_created
                  ON command_intents(kind, created_at)",
+                (),
+            )
+            .await
+            .map_err(store_err)?;
+        self.conn
+            .execute(
+                "CREATE INDEX IF NOT EXISTS idx_command_intents_kind_active
+                 ON command_intents(kind, created_at)
+                 WHERE status IN ('pending', 'claimed')",
                 (),
             )
             .await

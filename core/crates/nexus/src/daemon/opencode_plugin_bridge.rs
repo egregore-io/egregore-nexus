@@ -585,6 +585,10 @@ impl HarnessInput for OpenCodePluginInput {
         acp::attach(&self.state, target)
     }
 
+    fn uses_native_plugin_bridge(&self) -> bool {
+        true
+    }
+
     async fn send_bus_turn(
         &self,
         text: &str,

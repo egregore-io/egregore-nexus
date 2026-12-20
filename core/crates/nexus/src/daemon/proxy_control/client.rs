@@ -525,7 +525,14 @@ where
             )
         })?;
     tokio::spawn(async move {
-        let _ = conn.await;
+        if let Err(err) = conn.await {
+            tracing::debug!(
+                target: "nexus::proxy",
+                event = "proxy.control.conn_closed",
+                error = %err,
+                "proxy control HTTP/1.1 connection driver closed with error"
+            );
+        }
     });
 
     let request = Request::builder()

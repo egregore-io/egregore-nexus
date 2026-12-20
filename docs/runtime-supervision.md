@@ -2,6 +2,15 @@
 
 Nexus owns transport identity, lifecycle admission and native process restoration. The optional [harness-readiness operator tool](../integrations/harness-readiness/README.md) owns steady-state restart schedules, per-agent opt-in, retry windows and notification. Published Nexus does not run a continuous post-ready restart policy.
 
+## Desktop CLI selection
+
+On a desktop installation, the daemon exports `NEXUS_CLI` through
+`current/runtime/bin/nexus` when the sibling `current` link resolves to
+its own release. Launches that prepend the CLI directory to `PATH` use
+the same stable path. Subsequent upgrades and rollbacks then take effect
+on the next CLI invocation. Sessions launched with an older, versioned
+path need one relaunch to inherit the change.
+
 ## Boot recovery and operator intent
 
 T-880 boot recovery remains daemon-owned: restore or adopt exact recorded native conversations with bounded concurrency and persisted boot-attempt state. `revive_on_startup` controls this boot behavior. Successful native stability finishes that boot worker; an empty inbox, later exit or liveness poll does not enroll another continuous restart loop. Existing accepted-message transport opening remains a separate routing mechanism.

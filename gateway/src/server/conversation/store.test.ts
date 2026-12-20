@@ -3,10 +3,10 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import { createClient, type Client } from "@libsql/client";
 
+import { bootstrapGatewayCutoverTestDb } from "../read/tests/sharedViewTestSchema";
 import {
   appendLog,
   appendLogs,
-  initSchema,
   saveMessage,
   getMessages,
   getLogs,
@@ -33,7 +33,7 @@ describe("conversation store — persist + read back (the refresh path)", () => 
   let db: Client;
   beforeEach(async () => {
     db = createClient({ url: ":memory:" });
-    await initSchema(db);
+    await bootstrapGatewayCutoverTestDb(db);
   });
 
   it("persists messages and reads them back in chronological order", async () => {
@@ -75,7 +75,7 @@ describe("conversation store — persist + read back (the refresh path)", () => 
   });
 
   it("delegates configuration to the local canonical Gateway store", () => {
-    expect(conversationDbConfig({}).url).toMatch(/[/\\]\.nexus[/\\]gateway\.db$/);
+    expect(conversationDbConfig({}).url).toMatch(/[/\\]\.nexus[/\\]stream\.db$/);
     expect(
       conversationDbConfig({
         NEXUS_GATEWAY_DB: "file:/tmp/gateway.db",
@@ -87,13 +87,37 @@ describe("conversation store — persist + read back (the refresh path)", () => 
     ).toThrow(GatewayStoreConfigError);
   });
 
-  it("uses rendered cache tables inside the canonical schema", async () => {
-    const tables = await db.execute(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'rendered_%' ORDER BY name",
-    );
-    expect(tables.rows.map((row) => String(row.name))).toEqual([
-      "rendered_conversations",
-      "rendered_messages",
+  it("prunes expired gateway_credentials and orphaned gateway_human_session rows", async () => {
+    await db.batch([
+      `INSERT INTO gateway_credentials
+        (credential_id, principal_id, kind, secret_hash, scopes_json, expires_at, revoked_at, created_at, metadata_json)
+        VALUES
+        ('cred_expired', 'p_1', 'bearer', 'h_exp', '[]', 500, NULL, 100, '{"refresh_expires_at":800}'),
+        ('cred_live', 'p_1', 'bearer', 'h_live', '[]', 500, NULL, 100, '{"refresh_expires_at":1500}'),
+        ('cred_human_old', 'p_2', 'human', 'h_hum_old', '[]', 800, NULL, 100, '{}'),
+        ('cred_human_live', 'p_3', 'human', 'h_hum_live', '[]', 2000, NULL, 100, '{}')`,
+      `INSERT INTO gateway_human_session
+        (cookie_token, name, client_key, project, daemon_session_id, created_at)
+        VALUES
+        ('cred_human_old', 'old', 'ck_1', 'default', 's_1', 100),
+        ('cred_human_live', 'live', 'ck_2', 'default', 's_2', 100)`,
+    ], "write");
+
+    const sweep = await pruneWebconsoleOperationalRows(db, {
+      retentionMs: 100,
+      sizeThresholdMb: 1,
+      now: 1000,
+    });
+
+    expect(sweep.restBearerTokens).toBe(1);
+    const remainingCreds = await db.execute("SELECT credential_id FROM gateway_credentials ORDER BY credential_id");
+    expect(remainingCreds.rows.map((r) => String(r.credential_id))).toEqual([
+      "cred_human_live",
+      "cred_live",
+    ]);
+    const remainingSessions = await db.execute("SELECT cookie_token FROM gateway_human_session ORDER BY cookie_token");
+    expect(remainingSessions.rows.map((r) => String(r.cookie_token))).toEqual([
+      "cred_human_live",
     ]);
   });
 
@@ -125,17 +149,14 @@ describe("conversation store — persist + read back (the refresh path)", () => 
     ]);
   });
 
-  it("appends a request's log lines in one write batch", async () => {
-    const calls: Array<{ count: number; mode: string | undefined }> = [];
-    const counted = new Proxy(db, {
+  it("appends a request's log lines without writing retired SQLite logs tables", async () => {
+    const sqlCalls: string[] = [];
+    const tracked = new Proxy(db, {
       get(target, property) {
-        if (property === "batch") {
-          return async (
-            statements: Parameters<Client["batch"]>[0],
-            mode?: Parameters<Client["batch"]>[1],
-          ) => {
-            calls.push({ count: statements.length, mode });
-            return target.batch(statements, mode);
+        if (property === "batch" || property === "execute") {
+          return async (...args: unknown[]) => {
+            sqlCalls.push(String(property));
+            return (target[property] as (...a: unknown[]) => Promise<unknown>)(...args);
           };
         }
         const value = Reflect.get(target, property, target) as unknown;
@@ -143,12 +164,32 @@ describe("conversation store — persist + read back (the refresh path)", () => 
       },
     }) as Client;
 
-    await appendLogs(counted, [
+    await appendLogs(tracked, [
       { ts: 1, level: "info", scope: "send", message: "one" },
       { ts: 2, level: "warn", scope: "send", message: "two" },
     ]);
 
-    expect(calls).toEqual([{ count: 2, mode: "write" }]);
-    expect((await getLogs(db)).map((row) => row.message)).toEqual(["one", "two"]);
+    expect(sqlCalls).toEqual([]);
+    expect((await getLogs(tracked)).map((row) => row.message)).toEqual(["one", "two"]);
+  });
+
+  it("keeps log seq strictly monotonic across store reopen so LogDrawer afterSeq never stalls", async () => {
+    await appendLog(db, { ts: 1000, level: "info", scope: "send", message: "before-restart" });
+    const preRestart = await getLogs(db);
+    expect(preRestart).toHaveLength(1);
+    const afterSeq = preRestart[0]!.seq!;
+    expect(afterSeq).toBeGreaterThan(0);
+
+    // Simulate Gateway restart with a brand-new store client.
+    const reopened = createClient({ url: ":memory:" });
+    try {
+      await appendLog(reopened, { ts: 1001, level: "info", scope: "send", message: "after-restart" });
+      const postRestart = await getLogs(reopened, { afterSeq });
+      expect(postRestart).toHaveLength(1);
+      expect(postRestart[0]!.message).toBe("after-restart");
+      expect(postRestart[0]!.seq!).toBeGreaterThan(afterSeq);
+    } finally {
+      reopened.close();
+    }
   });
 });

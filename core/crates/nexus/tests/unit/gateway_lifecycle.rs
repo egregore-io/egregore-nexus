@@ -72,11 +72,7 @@ fn windows_path_resolution_finds_the_cmd_shim() {
 
 #[cfg(windows)]
 #[test]
-fn windows_gateway_shim_migration_executes_the_batch_shim() {
-    // The regression this pins: gateway start died at store migration with
-    // `'\"C:\...\nexus-gateway.cmd\"' is not recognized as an internal or external command`,
-    // because the cmd.exe wrapper was hand-rolled and `Command::arg` escaped its quotes. Drive a
-    // real `.cmd` shim through the real migration boundary, from a path containing a space.
+fn windows_gateway_shim_command_invokes_batch_shim_directly() {
     let temp = TempDir::new().unwrap();
     let install_dir = temp.path().join("Program Files/Egregore Nexus");
     fs::create_dir_all(&install_dir).unwrap();
@@ -92,18 +88,17 @@ fn windows_gateway_shim_migration_executes_the_batch_shim() {
         resolve_gateway_installation(Some(launcher.clone().into_os_string()), None, true).unwrap();
     let mut command = gateway_command(&installation);
     command
-        .arg("--migrate-only")
+        .arg("--api-only")
         .env("CAPTURE_ARGS", &capture)
         .stdin(Stdio::null());
 
-    run_gateway_store_migration(&mut command, Duration::from_secs(30)).unwrap();
-
+    assert!(command.status().unwrap().success());
     assert_eq!(
         fs::read_to_string(&capture)
             .unwrap()
             .lines()
             .collect::<Vec<_>>(),
-        vec!["--migrate-only"],
+        vec!["--api-only"],
         "the shim must receive its argv intact"
     );
 }
@@ -168,31 +163,17 @@ fn gateway_health_tolerates_one_loaded_event_loop_delay() {
 }
 
 #[test]
-fn gateway_uses_shared_detach_and_bounded_migration_boundaries() {
+fn gateway_uses_shared_detach_and_never_orchestrates_gateway_migrations() {
     let source = include_str!("../../src/gateway_lifecycle.rs");
 
     assert!(source.contains("lifecycle_process::spawn_detached"));
-    assert!(source.contains("GATEWAY_MIGRATION_TIMEOUT"));
-    assert!(source.contains("run_gateway_store_migration"));
+    assert!(!source.contains("run_gateway_store_migration"));
+    assert!(!source.contains("--migrate-only"));
     assert!(!source.contains("fn detach_command("));
-}
-
-#[cfg(unix)]
-#[test]
-fn gateway_store_migration_timeout_is_typed_and_bounded() {
-    let mut command = std::process::Command::new("sh");
-    command.args(["-c", "sleep 60"]);
-    let started = std::time::Instant::now();
-
-    let error = run_gateway_store_migration(&mut command, Duration::from_millis(150)).unwrap_err();
-
-    assert!(error.message().contains("timed out"));
-    assert!(started.elapsed() < Duration::from_secs(3));
 }
 
 struct FakeBackend {
     installed: bool,
-    migration_fails: bool,
     state: Mutex<GatewayRuntimeStatus>,
     operations: Mutex<Vec<&'static str>>,
 }
@@ -201,7 +182,6 @@ impl FakeBackend {
     fn installed(state: GatewayRuntimeStatus) -> Self {
         Self {
             installed: true,
-            migration_fails: false,
             state: Mutex::new(state),
             operations: Mutex::new(Vec::new()),
         }
@@ -210,15 +190,9 @@ impl FakeBackend {
     fn missing() -> Self {
         Self {
             installed: false,
-            migration_fails: false,
             state: Mutex::new(GatewayRuntimeStatus::Down),
             operations: Mutex::new(Vec::new()),
         }
-    }
-
-    fn with_migration_failure(mut self) -> Self {
-        self.migration_fails = true;
-        self
     }
 
     fn operations(&self) -> Vec<&'static str> {
@@ -242,18 +216,6 @@ impl GatewayBackend for FakeBackend {
     async fn ensure_daemon(&self) -> Result<(), GatewayLifecycleError> {
         self.operations.lock().unwrap().push("ensure_daemon");
         Ok(())
-    }
-
-    fn prepare_store(
-        &self,
-        _installation: &GatewayInstallation,
-    ) -> Result<(), GatewayLifecycleError> {
-        self.operations.lock().unwrap().push("prepare_store");
-        if self.migration_fails {
-            Err(GatewayLifecycleError::lifecycle("migration failed"))
-        } else {
-            Ok(())
-        }
     }
 
     fn status(&self) -> GatewayRuntimeStatus {
@@ -308,27 +270,7 @@ async fn start_ensures_daemon_before_gateway_spawn() {
     assert!(matches!(result, GatewayRuntimeStatus::Live { .. }));
     assert_eq!(
         backend.operations(),
-        [
-            "resolve",
-            "ensure_daemon",
-            "prepare_store",
-            "status",
-            "spawn",
-            "wait_ready"
-        ]
-    );
-}
-
-#[tokio::test]
-async fn failed_store_migration_prevents_gateway_spawn() {
-    let backend = FakeBackend::installed(GatewayRuntimeStatus::Down).with_migration_failure();
-
-    let error = start_with(&backend).await.unwrap_err();
-
-    assert!(error.message().contains("migration failed"));
-    assert_eq!(
-        backend.operations(),
-        ["resolve", "ensure_daemon", "prepare_store"]
+        ["resolve", "ensure_daemon", "status", "spawn", "wait_ready"]
     );
 }
 
@@ -343,7 +285,7 @@ async fn live_start_is_idempotent_but_still_ensures_daemon() {
 
     assert_eq!(
         backend.operations(),
-        ["resolve", "ensure_daemon", "prepare_store", "status"]
+        ["resolve", "ensure_daemon", "status"]
     );
 }
 
@@ -360,7 +302,6 @@ async fn start_never_signals_a_degraded_discovery_pid() {
         [
             "resolve",
             "ensure_daemon",
-            "prepare_store",
             "status",
             "clear_stale",
             "spawn",
@@ -383,7 +324,6 @@ async fn restart_stops_only_gateway_then_starts_it() {
         [
             "resolve",
             "ensure_daemon",
-            "prepare_store",
             "status",
             "stop",
             "spawn",
@@ -403,7 +343,7 @@ async fn restart_requires_force_before_signalling_a_degraded_discovery_pid() {
     assert!(error.message().contains("--force"));
     assert_eq!(
         backend.operations(),
-        ["resolve", "ensure_daemon", "prepare_store", "status"]
+        ["resolve", "ensure_daemon", "status"]
     );
 }
 
@@ -420,7 +360,6 @@ async fn restart_stops_a_live_but_unhealthy_gateway_before_respawn() {
         [
             "resolve",
             "ensure_daemon",
-            "prepare_store",
             "status",
             "stop",
             "spawn",
@@ -701,6 +640,7 @@ fn gateway_health_probe_parses_storage_and_retention_diagnostics() {
         "store":"gateway",
         "storage":{
             "dbBytes":1048576,
+            "walBytes":4096,
             "freelistBytes":65536,
             "autoVacuum":"incremental",
             "reclaimNeedsVacuum":false
@@ -800,25 +740,17 @@ fn gateway_health_probe_decodes_chunked_response() {
 }
 
 #[test]
-fn offline_gateway_storage_reads_db_and_wal_metadata_and_json_report_is_additive() {
+fn offline_gateway_storage_never_reads_gateway_db_files_directly_and_json_report_is_additive() {
     let temp = TempDir::new().unwrap();
     assert_eq!(read_offline_gateway_storage(temp.path()), (None, None));
 
     fs::write(temp.path().join("gateway.db"), vec![0_u8; 1234]).unwrap();
     fs::write(temp.path().join("gateway.db-wal"), vec![0_u8; 567]).unwrap();
 
+    // Core does not read Gateway-owned SQLite or WAL files directly (T-1866).
     let (storage, retention) = read_offline_gateway_storage(temp.path());
     assert!(retention.is_none());
-    assert_eq!(
-        storage,
-        Some(GatewayStorageDiagnostics {
-            db_bytes: 1234,
-            wal_bytes: Some(567),
-            freelist_bytes: None,
-            auto_vacuum: None,
-            reclaim_needs_vacuum: false,
-        })
-    );
+    assert!(storage.is_none());
 
     let without_storage = GatewayStatusReport {
         installed: true,
@@ -835,7 +767,13 @@ fn offline_gateway_storage_reads_db_and_wal_metadata_and_json_report_is_additive
     assert!(json_without.get("projection").is_none());
 
     let with_storage = GatewayStatusReport {
-        storage,
+        storage: Some(GatewayStorageDiagnostics {
+            db_bytes: 1234,
+            wal_bytes: Some(567),
+            freelist_bytes: None,
+            auto_vacuum: None,
+            reclaim_needs_vacuum: false,
+        }),
         ..without_storage
     };
     let json_with = serde_json::to_value(&with_storage).unwrap();

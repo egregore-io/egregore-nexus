@@ -133,7 +133,7 @@ impl AppState {
         use HarnessTeardownOutcome::{Confirmed, NotTracked, Unconfirmed};
         let outcome = match teardown_route(row.transport.as_deref()) {
             TeardownRoute::Acp => {
-                if let Some(a) = &self.agent_concrete {
+                let detached = if let Some(a) = &self.agent_concrete {
                     if a.detach_session(&row.session_id, true).await {
                         Confirmed
                     } else {
@@ -142,7 +142,13 @@ impl AppState {
                     }
                 } else {
                     NotTracked
-                }
+                };
+                self.detach_headless_proxy_route(
+                    row.agent.as_deref().unwrap_or(""),
+                    &row.session_id,
+                )
+                .await;
+                detached
             }
             TeardownRoute::Pty => {
                 if let Some(pty) = &self.pty {
@@ -552,8 +558,59 @@ impl AppState {
             ))
             .to_contract_error());
         }
-        self.remove_selected_agent(caller, row, None, true, true)
-            .await
+        let stop_started = std::time::Instant::now();
+        let stop_agent = row.display_name();
+        let stop_harness = row.agent.as_deref().unwrap_or("unknown").to_string();
+        let stop_mode = if row.transport.as_deref() == Some("pty") {
+            "headed"
+        } else {
+            "headless"
+        };
+        let stop_trace_id = nexus_common::new_trace_id();
+        tracing::info!(
+            target: "nexus::launch",
+            event = "agent.stop.start",
+            trace_id = %stop_trace_id,
+            agent = %stop_agent,
+            session_id = %session,
+            harness = %stop_harness,
+            mode = stop_mode,
+            "starting agent stop"
+        );
+        match self.remove_selected_agent(caller, row, None, true, true).await {
+            Ok(resp) => {
+                tracing::info!(
+                    target: "nexus::launch",
+                    event = "agent.stop.ok",
+                    outcome = "ok",
+                    trace_id = %stop_trace_id,
+                    agent = %stop_agent,
+                    session_id = %session,
+                    harness = %stop_harness,
+                    mode = stop_mode,
+                    duration_ms = stop_started.elapsed().as_millis() as u64,
+                    "agent stopped"
+                );
+                Ok(resp)
+            }
+            Err(err) => {
+                tracing::error!(
+                    target: "nexus::launch",
+                    event = "agent.stop.fail",
+                    outcome = "fail",
+                    trace_id = %stop_trace_id,
+                    agent = %stop_agent,
+                    session_id = %session,
+                    harness = %stop_harness,
+                    mode = stop_mode,
+                    duration_ms = stop_started.elapsed().as_millis() as u64,
+                    error = %err.message,
+                    error_code = %err.code,
+                    "agent stop failed"
+                );
+                Err(err)
+            }
+        }
     }
 
     async fn remove_selected_agent(
@@ -585,10 +642,25 @@ impl AppState {
             .runtime_revive_gate
             .acquire_for_runtime(purge_agent_id.as_deref(), &row.session_id)
             .await;
+        // T-254: if a newer active runtime already replaced this session for the same agent,
+        // scope the operator-stop tombstone strictly to this older runtime_id so stopping it
+        // cannot mark the newer live session operator-stopped / offline.
+        let replaced_by_newer_runtime = match purge_agent_id.as_deref() {
+            Some(aid) => self
+                .is_runtime_replaced(aid, &row.session_id.0)
+                .await
+                .map_err(|e| e.to_contract_error())?,
+            None => false,
+        };
+        let operator_stop_agent_id = if replaced_by_newer_runtime {
+            None
+        } else {
+            purge_agent_id.as_deref()
+        };
         self.record_operator_stop_under_lease(
             Some(&lease),
             &row.session_id.0,
-            purge_agent_id.as_deref(),
+            operator_stop_agent_id,
         )
         .await?;
 
@@ -614,6 +686,18 @@ impl AppState {
             .mark_transport_offline(&row.session_id)
             .await
             .map_err(|e| e.to_contract_error())?;
+        // T-1333 Seam 2: auto-detach neutral session binding on session stop/exit.
+        if let Err(error) = nexus_store::repos::SessionBindings::new(&self.store)
+            .detach_by_session(&row.session_id.0, now())
+            .await
+        {
+            tracing::warn!(
+                target: "nexus::lifecycle",
+                session = %row.session_id,
+                %error,
+                "failed to auto-detach session_binding on teardown"
+            );
+        }
         if !stop_only {
             AgentAccessGrants::new(&self.store)
                 .purge_actor(&row.project, row.name.as_deref(), purge_agent_id.as_deref())
@@ -754,21 +838,63 @@ impl AppState {
                 )
                 .await;
             }
+            let volatile_unsettled = Inbox::new(&self.store)
+                .unsettled_for_purge(&r.session_id, target_agent_id.as_deref())
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        target: "nexus::delivery",
+                        session = %r.session_id,
+                        %error,
+                        "failed to snapshot volatile in_flight rows before agent purge"
+                    );
+                    Vec::new()
+                });
             let outcome = self
                 .presence
                 .purge_selected(r.clone(), target_agent_id.clone(), transition)
                 .await
                 .map_err(|error| error.into_nexus_error().to_contract_error())?;
-            if matches!(
-                outcome,
+            let durable_settled = match outcome {
                 crate::daemon::services::presence::PresencePurgeOutcome::Managed(
-                    nexus_store::repos::sessions::SelectedIdentityPurge::SelectionChanged
+                    nexus_store::repos::sessions::SelectedIdentityPurge::SelectionChanged,
+                ) => {
+                    return Err(NexusError::Invalid(
+                        "purge selection changed; earlier native release effects may remain".into(),
+                    )
+                    .to_contract_error());
+                }
+                crate::daemon::services::presence::PresencePurgeOutcome::Managed(
+                    nexus_store::repos::sessions::SelectedIdentityPurge::Purged(receipt),
+                ) => receipt.settled_obligations().to_vec(),
+                crate::daemon::services::presence::PresencePurgeOutcome::Legacy(settled) => settled,
+            };
+            // Combine durable obligations settled inside the purge commit with any volatile
+            // in_flight rows that existed only in transport storage (deduped by message+recipient).
+            let mut to_project = durable_settled;
+            let mut seen: HashSet<(String, String)> = to_project
+                .iter()
+                .map(|ob| (ob.message_id.clone(), ob.recipient_agent_id.clone()))
+                .collect();
+            for ob in volatile_unsettled {
+                if seen.insert((ob.message_id.clone(), ob.recipient_agent_id.clone())) {
+                    to_project.push(ob);
+                }
+            }
+            if !to_project.is_empty() {
+                let settled_message_ids: Vec<nexus_contracts::MessageId> = to_project
+                    .iter()
+                    .map(|ob| nexus_contracts::MessageId(ob.message_id.clone()))
+                    .collect();
+                self.notify_local_senders_for_settled_messages(
+                    &r.session_id,
+                    &settled_message_ids,
+                    nexus_store::repos::RECIPIENT_PURGED_ERROR_CODE,
+                    nexus_store::repos::RECIPIENT_PURGED_ERROR_REASON,
                 )
-            ) {
-                return Err(NexusError::Invalid(
-                    "purge selection changed; earlier native release effects may remain".into(),
-                )
-                .to_contract_error());
+                .await;
+                self.project_purged_recipient_settlements(&to_project, "agent_purge")
+                    .await;
             }
             let _ = nexus_common::remove_launch_config_snapshot(
                 std::path::Path::new(&self.nexus_home),

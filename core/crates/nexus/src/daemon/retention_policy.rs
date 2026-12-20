@@ -118,6 +118,7 @@ pub struct RetentionSweep {
     pub runtime_sidecars: u64,
     pub producer_identities: u64,
     pub agent_runtimes: u64,
+    pub registered_days14_rows: u64,
 }
 
 impl RetentionSweep {
@@ -136,6 +137,7 @@ impl RetentionSweep {
             + self.runtime_sidecars
             + self.producer_identities
             + self.agent_runtimes
+            + self.registered_days14_rows
     }
 
     fn add(&mut self, other: RetentionSweep) {
@@ -153,6 +155,7 @@ impl RetentionSweep {
         self.runtime_sidecars += other.runtime_sidecars;
         self.producer_identities += other.producer_identities;
         self.agent_runtimes += other.agent_runtimes;
+        self.registered_days14_rows += other.registered_days14_rows;
     }
 }
 
@@ -359,6 +362,7 @@ pub(crate) async fn maybe_reap_operational_tables(
             policy,
             ts,
             Some(state),
+            Some(&state.retention_registry),
             !ran_subscription_next_reap,
         )
         .await?,
@@ -377,7 +381,20 @@ pub async fn reap_operational_tables(
     policy: OperationalRetentionPolicy,
     ts: i64,
 ) -> Result<RetentionSweep, NexusError> {
-    reap_operational_tables_with_presence(store, policy, ts, None, true).await
+    reap_operational_tables_with_presence(store, policy, ts, None, None, true).await
+}
+
+/// Run an operational retention sweep with an explicit allowlisted [`nexus_store::RetentionRegistry`]
+/// (the same `Days14` bounded pruner wired into `AppState::retention_registry` and
+/// `maybe_reap_operational_tables`).
+pub async fn reap_operational_tables_with_registry(
+    store: &Store,
+    retention_registry: &std::sync::RwLock<nexus_store::RetentionRegistry>,
+    policy: OperationalRetentionPolicy,
+    ts: i64,
+) -> Result<RetentionSweep, NexusError> {
+    reap_operational_tables_with_presence(store, policy, ts, None, Some(retention_registry), true)
+        .await
 }
 
 async fn reap_operational_tables_with_presence(
@@ -385,6 +402,7 @@ async fn reap_operational_tables_with_presence(
     policy: OperationalRetentionPolicy,
     ts: i64,
     state: Option<&AppState>,
+    retention_registry: Option<&std::sync::RwLock<nexus_store::RetentionRegistry>>,
     include_subscription_next_reap: bool,
 ) -> Result<RetentionSweep, NexusError> {
     let Some(cutoff) = policy.cutoff(ts) else {
@@ -468,17 +486,37 @@ async fn reap_operational_tables_with_presence(
              WHERE (state = 'acked' AND acked_at IS NOT NULL AND acked_at <= ?1)
                 OR (
                   state = 'error'
-                  AND EXISTS (
-                    SELECT 1 FROM messages m
-                    WHERE m.message_id = in_flight.message_id
-                      AND m.created_at IS NOT NULL
-                      AND m.created_at <= ?1
+                  AND (
+                    (failed_at IS NOT NULL AND failed_at <= ?1)
+                    OR EXISTS (
+                      SELECT 1 FROM messages m
+                      WHERE m.message_id = in_flight.message_id
+                        AND m.created_at IS NOT NULL
+                        AND m.created_at <= ?1
+                    )
                   )
                 )",
             params![cutoff],
         )
         .await
         .map_err(sql_err)?;
+
+    if store.has_split_authority() {
+        // Reap orphan transport messages whose terminal in_flight rows were just expired.
+        store
+            .conn
+            .execute(
+                "DELETE FROM messages
+                 WHERE created_at IS NOT NULL
+                   AND created_at <= ?1
+                   AND NOT EXISTS (
+                     SELECT 1 FROM in_flight f WHERE f.message_id = messages.message_id
+                   )",
+                params![cutoff],
+            )
+            .await
+            .map_err(sql_err)?;
+    }
 
     if !store.has_split_authority() && policy.materializer_retention_ms > 0 {
         let m_cutoff = ts.saturating_sub(policy.materializer_retention_ms);
@@ -598,6 +636,36 @@ async fn reap_operational_tables_with_presence(
         }
     };
 
+    if let Some(registry_lock) = retention_registry {
+        let registry_snapshot = registry_lock
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let days14_tables: Vec<String> = registry_snapshot
+            .days14_tables()
+            .into_iter()
+            .map(|(t, _)| t.to_string())
+            .collect();
+        for table in days14_tables {
+            if !identity_table_exists(store, &table).await? {
+                continue;
+            }
+            match registry_snapshot
+                .prune_table_batch(store, &table, ts, nexus_store::DEFAULT_PRUNE_BATCH_LIMIT)
+                .await
+            {
+                Ok(pruned) => sweep.registered_days14_rows += pruned,
+                Err(err) => {
+                    tracing::warn!(
+                        table = %table,
+                        error = %err,
+                        "allowlisted 14d retention batch failed; continuing sweep"
+                    );
+                }
+            }
+        }
+    }
+
     Ok(sweep)
 }
 
@@ -657,6 +725,20 @@ async fn table_exists(store: &Store, table: &str) -> Result<bool, NexusError> {
     Ok(rows.next().await.map_err(sql_err)?.is_some())
 }
 
+async fn identity_table_exists(store: &Store, table: &str) -> Result<bool, NexusError> {
+    let mut rows = store
+        .identity_conn()
+        .query(
+            "SELECT 1 FROM sqlite_master
+             WHERE type = 'table' AND name = ?1
+             LIMIT 1",
+            params![table],
+        )
+        .await
+        .map_err(sql_err)?;
+    Ok(rows.next().await.map_err(sql_err)?.is_some())
+}
+
 async fn main_db_size_bytes(store: &Store) -> Result<Option<i64>, NexusError> {
     let Some(page_count) = pragma_i64(store, "PRAGMA page_count").await? else {
         return Ok(None);
@@ -695,6 +777,7 @@ fn log_retention_sweep(sweep: RetentionSweep, policy: OperationalRetentionPolicy
         runtime_sidecars = sweep.runtime_sidecars,
         producer_identities = sweep.producer_identities,
         agent_runtimes = sweep.agent_runtimes,
+        registered_days14_rows = sweep.registered_days14_rows,
         retention_ms = policy.retention_ms,
         size_threshold_mb = policy.size_threshold_mb,
         "reaped operational rows"

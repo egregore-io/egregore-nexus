@@ -425,7 +425,7 @@ describe("Gateway-owned _nexus/context/ methods on backend egress", () => {
       expect(messages.slice(0, 3)).toEqual([extension, nearMiss, created]);
       const genuine = JSON.parse(messages[3]!);
       expect(genuine).toEqual({ jsonrpc: "2.0", method: "_nexus/context/alias", params: { sessionId: "context-1", alias: expect.stringMatching(/^acp_/) } });
-      expect(genuine.params.alias).toBe((await db.execute("SELECT alias FROM acp_context_aliases")).rows[0]!.alias);
+      expect(genuine.params.alias).toBe((await db.execute("SELECT alias FROM gateway_acp_context_aliases")).rows[0]!.alias);
       expect(messages[4]).toBe(extension);
       expect(deps.logs).toEqual(Array(2 * lookalikes.length).fill("acp_context_backend_reserved"));
       expect(ws.readyState).toBe(WebSocket.OPEN); expect(fx.closes()).toBe(0); expect(fx.sent).toEqual([newSession]);
@@ -517,7 +517,7 @@ describe("MAX_FRAME bound on every frame the single egress writer sends", () => 
       const fresh = await fx.client(); fresh.ws.send(lookup('"after"', own.alias));
       await vi.waitFor(() => expect(fresh.messages).toHaveLength(1));
       expect(fresh.messages[0]).toBe(own.result('"after"'));
-      expect(Number((await db.execute("SELECT COUNT(*) AS n FROM acp_context_aliases")).rows[0]!.n)).toBe(1);
+      expect(Number((await db.execute("SELECT COUNT(*) AS n FROM gateway_acp_context_aliases")).rows[0]!.n)).toBe(1);
     } finally { await fx.close(); }
   }, 30_000);
 

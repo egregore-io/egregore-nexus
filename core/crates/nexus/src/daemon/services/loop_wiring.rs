@@ -368,8 +368,13 @@ impl LoopWiring {
         // the agent never wakes. An empty `project` is the classic launch→project-scope footgun.
         tracing::info!(
             target: "nexus::launch",
+            event = "launch.loop_spawn",
+            outcome = "ok",
+            trace_id = %nexus_common::new_trace_id(),
             session = %session,
+            session_id = %session,
             project = %project,
+            duration_ms = 0u64,
             "spawning per-agent event loop"
         );
         let handle = EventLoop::spawn(

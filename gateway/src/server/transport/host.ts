@@ -10,6 +10,7 @@ import { Kind, Locality, Tier } from "@shared/types";
 import { sendViaCommandIngress } from "@server/messagePost/commandIngress";
 import { bindLane } from "@server/store/repos/lane-bindings";
 import { logImEvent } from "@server/im/db";
+import { emitGatewayLog } from "@server/logging/nexusLogsDb";
 import {
   getImAccount,
   listImAccounts,
@@ -35,7 +36,6 @@ import type { ImPolicySeams } from "@server/im/policy";
 import type { GatewayCallerIdentity } from "@server/api/http";
 import type { SendRequest } from "@shared/types";
 import {
-  externalPrincipalIdForSubject,
   upsertSubjectBinding,
   type PrincipalRow,
 } from "@server/store/repos/principals";
@@ -114,6 +114,8 @@ export interface TransportHostOptions {
   imAdapters?: Record<string, { command: string; args: string[] }>;
   /** The local operator's Nexus name (operator-linked IM users show as it). */
   operatorName?: () => string;
+  /** Optional structured transport log observer (tests / diagnostics). */
+  onLog?: (entry: { level: string; transport: string; message: string }) => Promise<void> | void;
   /** How long an adapter query (ensureRoom, rooms, members) may take. */
   queryTimeoutMs?: number;
 }
@@ -823,7 +825,7 @@ class TransportController {
     // 2. Dedupe (provider-wide key, so N accounts in one room deliver once).
     const now = Date.now();
     const inserted = await db.execute({
-      sql: `INSERT OR IGNORE INTO transport_ingress (provider, ingress_id, received_at)
+      sql: `INSERT OR IGNORE INTO gateway_transport_ingress (provider, ingress_id, received_at)
             VALUES (?, ?, ?)`,
       args: [provider, ingressId, now],
     });
@@ -883,7 +885,7 @@ class TransportController {
       await (this.options.onIngress ?? defaultIngress)(event);
     } catch (error) {
       await db.execute({
-        sql: "DELETE FROM transport_ingress WHERE provider = ? AND ingress_id = ?",
+        sql: "DELETE FROM gateway_transport_ingress WHERE provider = ? AND ingress_id = ?",
         args: [provider, ingressId],
       });
       throw error;
@@ -1053,10 +1055,20 @@ class TransportController {
     if (generation !== this.generation) return;
     let redacted = String(message);
     for (const secret of this.secretValues) redacted = redacted.replaceAll(secret, "[REDACTED]");
-    await (await this.options.db()).execute({
-      sql: `INSERT INTO logs (ts, level, scope, conversation_id, message, data)
-            VALUES (?, ?, 'transport', ?, ?, ?)`,
-      args: [Date.now(), normalizedLevel(level), this.manifest.name, redacted, null],
+    const mappedLevel = normalizedLevel(level);
+    if (this.options.onLog) {
+      await this.options.onLog({
+        level: mappedLevel,
+        transport: this.manifest.name,
+        message: redacted,
+      });
+    }
+    emitGatewayLog({
+      level: mappedLevel === "error" || mappedLevel === "warn" || mappedLevel === "debug" ? mappedLevel : "info",
+      component: "gateway",
+      event: "gateway.im.event",
+      summary: `[${this.manifest.name}] ${redacted.slice(0, 240)}`,
+      data: { transport: this.manifest.name, scope: "transport" },
     });
   }
 
@@ -1120,22 +1132,6 @@ interface IngressAuthorityInput {
  * NO lane: an unknown chat is never an implicit DM grant. Routing and DM policy decide that.
  */
 export async function bindIngressAuthority(db: Client, input: IngressAuthorityInput) {
-  const principalId = externalPrincipalIdForSubject(input.provider, input.externalUserId);
-  const createdAt = Date.now();
-  await db.batch([
-    {
-      sql: `INSERT OR IGNORE INTO principals
-              (principal_id, kind, access, created_at)
-            VALUES (?, 'external.human', 'guest', ?)`,
-      args: [principalId, createdAt],
-    },
-    {
-      sql: `INSERT OR IGNORE INTO subject_bindings
-              (provider, external_user_id, principal_id, display_name, created_at)
-            VALUES (?, ?, ?, ?, ?)`,
-      args: [input.provider, input.externalUserId, principalId, input.displayName ?? null, createdAt],
-    },
-  ], "write");
   const principal = await upsertSubjectBinding(db, {
     provider: input.provider,
     externalUserId: input.externalUserId,
@@ -1226,7 +1222,7 @@ async function senderNames(db: Client, messageIds: string[]): Promise<Map<string
   for (let index = 0; index < unique.length; index += 200) {
     const slice = unique.slice(index, index + 200);
     const rows = await db.execute({
-      sql: `SELECT message_id, from_name FROM bus_messages
+      sql: `SELECT message_id, from_name FROM core_shared_thread_messages_v1
             WHERE message_id IN (${slice.map(() => "?").join(", ")})`,
       args: slice,
     });

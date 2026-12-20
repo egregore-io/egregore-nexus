@@ -811,41 +811,80 @@ impl<'a> AgentRuntimes<'a> {
         runtime_id: &str,
         generated_agent_id: Option<&str>,
     ) -> Result<(), NexusError> {
+        self.remove_staged_registration_with_settlement(runtime_id, generated_agent_id)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn remove_staged_registration_with_settlement(
+        &self,
+        runtime_id: &str,
+        generated_agent_id: Option<&str>,
+    ) -> Result<Vec<crate::repos::PurgedDeliveryObligation>, NexusError> {
         let tx = self
             .store
             .begin_identity_write_txn("agent_registration_rollback")
             .await?;
-        let result = async {
+        let result: Result<Vec<crate::repos::PurgedDeliveryObligation>, NexusError> = async {
             require_unversioned_runtime(&tx, runtime_id).await?;
             tx.execute(
                 "DELETE FROM agent_runtimes WHERE runtime_id = ?1",
                 params![runtime_id],
             )
             .await?;
-            if let Some(agent_id) = generated_agent_id {
+            let has_identity_sessions =
+                crate::repos::delivery_obligations::table_exists_in_txn(&tx, "identity_sessions")
+                    .await?;
+            if has_identity_sessions {
                 tx.execute(
-                    "DELETE FROM agents WHERE agent_id = ?1
-                     AND NOT EXISTS (
-                       SELECT 1 FROM agent_runtimes WHERE agent_id = ?1
-                     )
-                     AND NOT EXISTS (
-                       SELECT 1 FROM agent_credentials WHERE agent_id = ?1
-                     )
-                     AND NOT EXISTS (
-                       SELECT 1 FROM native_thread_bindings WHERE agent_id = ?1
-                     )",
-                    params![agent_id],
+                    "DELETE FROM identity_sessions WHERE runtime_id = ?1",
+                    params![runtime_id],
                 )
                 .await?;
             }
-            Ok(())
+            let mut settled = Vec::new();
+            if let Some(agent_id) = generated_agent_id {
+                let deleted_agents = tx
+                    .execute(
+                        "DELETE FROM agents WHERE agent_id = ?1
+                         AND NOT EXISTS (
+                           SELECT 1 FROM agent_runtimes WHERE agent_id = ?1
+                         )
+                         AND NOT EXISTS (
+                           SELECT 1 FROM agent_credentials WHERE agent_id = ?1
+                         )
+                         AND NOT EXISTS (
+                           SELECT 1 FROM native_thread_bindings WHERE agent_id = ?1
+                         )",
+                        params![agent_id],
+                    )
+                    .await?;
+                if deleted_agents > 0 {
+                    if has_identity_sessions {
+                        tx.execute(
+                            "DELETE FROM identity_sessions WHERE agent_id = ?1",
+                            params![agent_id],
+                        )
+                        .await?;
+                    }
+                    settled = crate::repos::delivery_obligations::settle_purged_obligations_in_txn(
+                        &tx,
+                        self.store.has_split_authority(),
+                        Some(agent_id),
+                        Some(runtime_id),
+                        now(),
+                    )
+                    .await?;
+                }
+            }
+            Ok(settled)
         }
         .await;
         match result {
-            Ok(()) => {
+            Ok(settled) => {
                 tx.commit().await?;
                 self.store.events().session_lifecycle_changed().signal();
-                Ok(())
+                Ok(settled)
             }
             Err(error) => {
                 tx.rollback(&error).await?;
@@ -1701,6 +1740,14 @@ impl<'a> AgentRuntimes<'a> {
         runtime_id: &str,
         entry: RuntimeProcessIds,
     ) -> Result<(), NexusError> {
+        // Observe before taking the write lock. Bare PID rows never confer signal authority.
+        let witness = self
+            .store
+            .identity_home()
+            .and_then(|home| nexus_common::process_ids::RuntimeOwner::observe(entry, home, true))
+            .map(|proof| serde_json::to_string(&proof))
+            .transpose()
+            .map_err(|e| NexusError::Store(e.to_string()))?;
         let ts = now();
         let tx = self
             .store
@@ -1733,6 +1780,21 @@ impl<'a> AgentRuntimes<'a> {
                 params![runtime_id, new_pid, new_pgid],
             )
             .await?;
+            let key = format!("runtime_owner:{runtime_id}");
+            tx.execute(
+                "DELETE FROM daemon_state WHERE key = ?1",
+                params![key.as_str()],
+            )
+            .await?;
+            if let Some(proof) = witness {
+                tx.execute(
+                    "INSERT INTO daemon_state (key, value, updated_at) \
+                     SELECT ?1, json_array(value, ?2), ?3 FROM daemon_state \
+                     WHERE key = 'boot_epoch' AND value <> ''",
+                    params![key.as_str(), proof, ts],
+                )
+                .await?;
+            }
             if prev_pid.is_some() && (prev_pid != Some(new_pid) || prev_pgid != Some(new_pgid)) {
                 crate::repos::daemon_state::bump_runtime_binding_epoch_in_txn(
                     &tx,
@@ -1776,6 +1838,12 @@ impl<'a> AgentRuntimes<'a> {
                 params![runtime_id],
             )
             .await?;
+            let key = format!("runtime_owner:{runtime_id}");
+            tx.execute(
+                "DELETE FROM daemon_state WHERE key = ?1",
+                params![key.as_str()],
+            )
+            .await?;
             if had_process {
                 crate::repos::daemon_state::bump_runtime_binding_epoch_in_txn(
                     &tx,
@@ -1793,7 +1861,7 @@ impl<'a> AgentRuntimes<'a> {
     /// List rows whose durable process ids should be considered for daemon boot reaping.
     ///
     /// Active ACP rows are daemon-owned stdio processes and cannot be adopted after daemon death,
-    /// so a matching ledger tuple is an orphan. Stopped/offline rows are also candidates. Active
+    /// so their ownership must be checked. Stopped/offline rows are also candidates. Active
     /// headed/app-server rows remain adoptable and are deliberately excluded.
     pub async fn list_boot_process_reap_candidates(
         &self,

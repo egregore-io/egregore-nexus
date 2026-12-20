@@ -1,0 +1,407 @@
+//! Shared activity-based liveness rule across all harnesses (T-1147).
+//!
+//! Checked on a 5-second cadence in one shared module for every harness (headed and headless),
+//! in strict priority order:
+//! 1. Model request going through the proxy, or a tool call executing (for direct non-proxy
+//!    sessions such as Codex direct: transcript or hook activity as the request signal) -> `busy`.
+//! 2. Else a background task running -> `busy` (background).
+//! 3. Else a subagent running -> `busy` (subagent).
+//! 4. Else -> `idle` (`Presence::Online`).
+//!
+//! `needs_setup` (sign-in required) and `offline` (process gone) remain authoritative and are
+//! never overwritten by the activity check.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use nexus_contracts::Presence;
+use serde::{Deserialize, Serialize};
+
+/// Cadence for the shared activity-based liveness pass (5 seconds).
+pub const DEFAULT_ACTIVITY_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Active window for direct non-proxy transcript/hook activity when no explicit turn-end has
+/// closed the turn yet.
+pub const DEFAULT_DIRECT_ACTIVITY_WINDOW_MS: i64 = 15_000;
+
+/// Upper bound on how long an unclosed proxy `input_seen` stays marked in-flight without a
+/// matching `usage_observed`, `proxy_error`, or `turn_end` event.
+///
+/// Strictly greater than `DEFAULT_WEDGE_CHECK_THRESHOLD_SECS` (300s) so a hung proxy request
+/// stays `busy` long enough for the separate evidence-backed wedge check to run.
+pub const DEFAULT_PROXY_INFLIGHT_MAX_AGE_MS: i64 = 900_000;
+
+/// Window within which actual incoming progress events (`input_seen`, `usage_observed`, tool
+/// updates, transcript/hook activity) count as active progress for the wedge check.
+pub const DEFAULT_PROGRESS_WINDOW_MS: i64 = 60_000;
+
+const MAX_TRACKED_SESSIONS: usize = 1024;
+const MAX_ACTIVE_TOOL_CALLS_PER_SESSION: usize = 256;
+
+/// Result of the 4-step activity liveness evaluation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityStatus {
+    /// Step 1: active proxy model request, executing tool call, or direct transcript/hook activity.
+    BusyModelOrTool,
+    /// Step 2: live background task / process running.
+    BusyBackgroundTask,
+    /// Step 3: live subagent running.
+    BusySubagent,
+    /// Step 4: no active work -> idle.
+    Idle,
+}
+
+impl ActivityStatus {
+    /// Map the 4-step activity status to Nexus `Presence`.
+    pub const fn as_presence(self) -> Presence {
+        match self {
+            Self::BusyModelOrTool | Self::BusyBackgroundTask | Self::BusySubagent => Presence::Busy,
+            Self::Idle => Presence::Online,
+        }
+    }
+
+    /// Concise human-readable reason for diagnostics and logs.
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::BusyModelOrTool => "model_or_tool",
+            Self::BusyBackgroundTask => "background_task",
+            Self::BusySubagent => "subagent",
+            Self::Idle => "idle",
+        }
+    }
+}
+
+/// Inputs gathered for one session before running the 4-step activity check.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ActivitySnapshot {
+    /// True when a model request is currently in flight through the proxy.
+    pub proxy_request_active: bool,
+    /// True when one or more tool calls are currently executing.
+    pub tool_call_active: bool,
+    /// True for direct (non-proxy) sessions when recent transcript or hook activity indicates an
+    /// active model/tool turn (same signal standard as T-1786).
+    pub direct_transcript_or_hook_active: bool,
+    /// Count of live background tasks/processes for this runtime (T-1184).
+    pub live_background_tasks: usize,
+    /// Count of live subagents for this runtime (T-1184).
+    pub live_subagents: usize,
+}
+
+/// Pure 4-step activity-based liveness decision shared across all harnesses:
+/// 1. proxy model request or tool call (or direct transcript/hook activity) -> `BusyModelOrTool`
+/// 2. background task running -> `BusyBackgroundTask`
+/// 3. subagent running -> `BusySubagent`
+/// 4. else -> `Idle`
+pub const fn evaluate_activity_liveness(snapshot: &ActivitySnapshot) -> ActivityStatus {
+    if snapshot.proxy_request_active
+        || snapshot.tool_call_active
+        || snapshot.direct_transcript_or_hook_active
+    {
+        ActivityStatus::BusyModelOrTool
+    } else if snapshot.live_background_tasks > 0 {
+        ActivityStatus::BusyBackgroundTask
+    } else if snapshot.live_subagents > 0 {
+        ActivityStatus::BusySubagent
+    } else {
+        ActivityStatus::Idle
+    }
+}
+
+/// Whether `current_presence` is eligible for the 4-step activity check.
+/// `needs_setup` and `offline` (and `not_responding` handled separately) are preserved untouched.
+pub fn is_activity_managed_presence(current_presence: Option<&str>) -> bool {
+    matches!(current_presence, Some("online") | Some("busy"))
+}
+
+#[derive(Debug, Default, Clone)]
+struct SessionActivityRecord {
+    seen_proxy_traffic: bool,
+    proxy_request_started_ms: Option<i64>,
+    active_tool_calls: HashSet<String>,
+    unnamed_tool_call_depth: usize,
+    last_direct_activity_ms: Option<i64>,
+    last_progress_ms: Option<i64>,
+}
+
+impl SessionActivityRecord {
+    fn has_active_tool_calls(&self) -> bool {
+        !self.active_tool_calls.is_empty() || self.unnamed_tool_call_depth > 0
+    }
+}
+
+/// Thread-safe per-session activity tracker fed by proxy events, tool-call hooks/updates, direct
+/// transcript/hook events, and turn-end boundaries.
+#[derive(Debug, Default, Clone)]
+pub struct ActivityLivenessTracker {
+    sessions: Arc<Mutex<HashMap<String, SessionActivityRecord>>>,
+}
+
+impl ActivityLivenessTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn with_record<F>(&self, session_id: &str, f: F)
+    where
+        F: FnOnce(&mut SessionActivityRecord),
+    {
+        let mut map = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !map.contains_key(session_id) && map.len() >= MAX_TRACKED_SESSIONS {
+            if let Some(evict_key) = map
+                .iter()
+                .min_by_key(|(_, rec)| rec.last_progress_ms.unwrap_or(0))
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&evict_key);
+            }
+        }
+        let rec = map.entry(session_id.to_string()).or_default();
+        f(rec);
+    }
+
+    /// Record a model request observed entering the proxy (`input_seen`).
+    pub fn record_proxy_request_seen(&self, session_id: &str, ts_ms: i64) {
+        self.with_record(session_id, |rec| {
+            rec.seen_proxy_traffic = true;
+            rec.proxy_request_started_ms = Some(ts_ms);
+            rec.last_progress_ms = Some(ts_ms);
+        });
+    }
+
+    /// Record a proxy model response completing (`usage_observed` or `proxy_error`).
+    pub fn record_proxy_response_completed(&self, session_id: &str, ts_ms: i64) {
+        self.with_record(session_id, |rec| {
+            rec.seen_proxy_traffic = true;
+            rec.proxy_request_started_ms = None;
+            rec.last_progress_ms = Some(ts_ms);
+        });
+    }
+
+    /// Record a tool call starting (supports parallel tool calls via bounded ID set / depth).
+    pub fn record_tool_call_started(
+        &self,
+        session_id: &str,
+        tool_call_id: Option<&str>,
+        ts_ms: i64,
+    ) {
+        self.with_record(session_id, |rec| {
+            if let Some(id) = tool_call_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if rec.active_tool_calls.len() < MAX_ACTIVE_TOOL_CALLS_PER_SESSION {
+                    rec.active_tool_calls.insert(id.to_string());
+                }
+            } else {
+                rec.unnamed_tool_call_depth = rec.unnamed_tool_call_depth.saturating_add(1);
+            }
+            rec.last_progress_ms = Some(ts_ms);
+        });
+    }
+
+    /// Record a tool call completing (only clears tool-active once all parallel calls finish).
+    pub fn record_tool_call_finished(
+        &self,
+        session_id: &str,
+        tool_call_id: Option<&str>,
+        ts_ms: i64,
+    ) {
+        self.with_record(session_id, |rec| {
+            if let Some(id) = tool_call_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if !rec.active_tool_calls.remove(id) && rec.unnamed_tool_call_depth > 0 {
+                    rec.unnamed_tool_call_depth -= 1;
+                }
+            } else if rec.unnamed_tool_call_depth > 0 {
+                rec.unnamed_tool_call_depth -= 1;
+            } else if rec.active_tool_calls.len() == 1 {
+                rec.active_tool_calls.clear();
+            }
+            rec.last_progress_ms = Some(ts_ms);
+        });
+    }
+
+    /// Record a hook lifecycle event (`PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `Stop`, etc.).
+    pub fn record_hook_event(
+        &self,
+        session_id: &str,
+        hook_event: &str,
+        tool_call_id: Option<&str>,
+        ts_ms: i64,
+    ) {
+        match hook_event {
+            "PreToolUse" => {
+                self.record_tool_call_started(session_id, tool_call_id, ts_ms);
+                self.record_transcript_or_hook_activity(session_id, ts_ms);
+            }
+            "PostToolUse" | "PostToolUseFailure" => {
+                self.record_tool_call_finished(session_id, tool_call_id, ts_ms);
+                self.record_transcript_or_hook_activity(session_id, ts_ms);
+            }
+            "Stop" | "StopFailure" => {
+                self.record_turn_ended(session_id, ts_ms);
+            }
+            _ => {
+                self.record_transcript_or_hook_activity(session_id, ts_ms);
+            }
+        }
+    }
+
+    /// Record transcript or hook activity (request/output progress for direct non-proxy sessions).
+    pub fn record_transcript_or_hook_activity(&self, session_id: &str, ts_ms: i64) {
+        self.with_record(session_id, |rec| {
+            rec.last_direct_activity_ms = Some(ts_ms);
+            rec.last_progress_ms = Some(ts_ms);
+        });
+    }
+
+    /// Record explicit turn completion (`TurnEnd` / `confirm_foreground_turn_idle`).
+    pub fn record_turn_ended(&self, session_id: &str, ts_ms: i64) {
+        self.with_record(session_id, |rec| {
+            rec.proxy_request_started_ms = None;
+            rec.active_tool_calls.clear();
+            rec.unnamed_tool_call_depth = 0;
+            rec.last_direct_activity_ms = None;
+            rec.last_progress_ms = Some(ts_ms);
+        });
+    }
+
+    /// Clear tracked state when a session goes offline or is torn down.
+    pub fn clear_session(&self, session_id: &str) {
+        let mut map = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(session_id);
+    }
+
+    /// Whether this session has observed traffic through the proxy (covers headless proxy routes).
+    pub fn has_seen_proxy_traffic(&self, session_id: &str) -> bool {
+        let map = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(session_id).is_some_and(|rec| rec.seen_proxy_traffic)
+    }
+
+    /// Last observed actual progress timestamp (epoch ms) for wedge-check elapsed calculation.
+    pub fn last_activity_ms(&self, session_id: &str) -> Option<i64> {
+        let map = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(session_id).and_then(|rec| rec.last_progress_ms)
+    }
+
+    /// True only when real progress events arrived within `DEFAULT_PROGRESS_WINDOW_MS`.
+    /// Deliberately independent of `native_turn_open` and unclosed `proxy_request_started_ms`
+    /// so a hung open turn cannot mask silence in the wedge check.
+    pub fn has_recent_progress(&self, session_id: &str, now_ms: i64) -> bool {
+        self.last_activity_ms(session_id)
+            .is_some_and(|ts| now_ms.saturating_sub(ts) <= DEFAULT_PROGRESS_WINDOW_MS)
+    }
+
+    /// Build an [`ActivitySnapshot`] for `session_id` at `now_ms`.
+    pub fn snapshot_for_session(
+        &self,
+        session_id: &str,
+        now_ms: i64,
+        is_direct_non_proxy: bool,
+        native_turn_open: bool,
+        live_background_tasks: usize,
+        live_subagents: usize,
+    ) -> ActivitySnapshot {
+        let map = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rec = map.get(session_id);
+        let proxy_request_active = rec
+            .and_then(|r| r.proxy_request_started_ms)
+            .is_some_and(|started| now_ms.saturating_sub(started) <= DEFAULT_PROXY_INFLIGHT_MAX_AGE_MS);
+        let tool_call_active = rec.is_some_and(SessionActivityRecord::has_active_tool_calls);
+        let direct_recent = rec
+            .and_then(|r| r.last_direct_activity_ms)
+            .is_some_and(|ts| now_ms.saturating_sub(ts) <= DEFAULT_DIRECT_ACTIVITY_WINDOW_MS);
+        let direct_transcript_or_hook_active = if is_direct_non_proxy {
+            direct_recent || native_turn_open
+        } else {
+            native_turn_open
+        };
+        ActivitySnapshot {
+            proxy_request_active,
+            tool_call_active,
+            direct_transcript_or_hook_active,
+            live_background_tasks,
+            live_subagents,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evaluates_four_step_priority_order() {
+        let s1 = ActivitySnapshot {
+            proxy_request_active: true,
+            tool_call_active: false,
+            direct_transcript_or_hook_active: false,
+            live_background_tasks: 2,
+            live_subagents: 1,
+        };
+        assert_eq!(evaluate_activity_liveness(&s1), ActivityStatus::BusyModelOrTool);
+        assert_eq!(evaluate_activity_liveness(&s1).as_presence(), Presence::Busy);
+
+        let s2 = ActivitySnapshot {
+            live_background_tasks: 1,
+            live_subagents: 2,
+            ..Default::default()
+        };
+        assert_eq!(evaluate_activity_liveness(&s2), ActivityStatus::BusyBackgroundTask);
+
+        let s3 = ActivitySnapshot {
+            live_subagents: 1,
+            ..Default::default()
+        };
+        assert_eq!(evaluate_activity_liveness(&s3), ActivityStatus::BusySubagent);
+
+        assert_eq!(
+            evaluate_activity_liveness(&ActivitySnapshot::default()),
+            ActivityStatus::Idle
+        );
+    }
+
+    #[test]
+    fn parallel_tool_calls_stay_busy_until_all_finish() {
+        let tracker = ActivityLivenessTracker::new();
+        let now = 1_000_000;
+
+        tracker.record_tool_call_started("s_par", Some("tc_1"), now);
+        tracker.record_tool_call_started("s_par", Some("tc_2"), now + 100);
+        // First tool completes while second is still running -> still BusyModelOrTool
+        tracker.record_tool_call_finished("s_par", Some("tc_1"), now + 500);
+        let mid = tracker.snapshot_for_session("s_par", now + 600, false, false, 0, 0);
+        assert_eq!(evaluate_activity_liveness(&mid), ActivityStatus::BusyModelOrTool);
+
+        // Second tool completes -> Idle
+        tracker.record_tool_call_finished("s_par", Some("tc_2"), now + 900);
+        let done = tracker.snapshot_for_session("s_par", now + 1_000, false, false, 0, 0);
+        assert_eq!(evaluate_activity_liveness(&done), ActivityStatus::Idle);
+    }
+
+    #[test]
+    fn hung_proxy_request_stays_busy_past_wedge_threshold_without_recent_progress() {
+        let tracker = ActivityLivenessTracker::new();
+        let now = 1_000_000;
+        tracker.record_proxy_request_seen("s_hung", now);
+
+        // At 350s (> 300s wedge threshold, < 900s proxy max age): still busy, NOT progressing
+        let t_350s = now + 350_000;
+        let snap = tracker.snapshot_for_session("s_hung", t_350s, false, false, 0, 0);
+        assert_eq!(evaluate_activity_liveness(&snap), ActivityStatus::BusyModelOrTool);
+        assert!(!tracker.has_recent_progress("s_hung", t_350s));
+    }
+}

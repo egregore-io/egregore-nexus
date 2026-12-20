@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { mkdtemp, rm } from "node:fs/promises";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -168,6 +169,7 @@ describe("nodeIdentity (OS-derived UUIDv5)", () => {
   it("does not crash PeerLinkManager startup when machine ID is unavailable, and fails closed on linking endpoints", async () => {
     const folder = await mkdtemp(join(tmpdir(), "nexus-missing-machine-id-"));
     const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
+    await applyGatewayDurableTestSchema(db);
     const manager = new PeerLinkManager({
       db: () => db,
       localNodeName: "desk",

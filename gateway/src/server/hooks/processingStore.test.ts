@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { createClient, type Client } from "@libsql/client";
 import { afterEach, describe, expect, it } from "vitest";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyDurableHooksTestSchema } from "./test-fixtures/durableHooksSchema";
 import { prepareProcessing } from "./processingAdapter";
 import { ProcessingStore } from "./processingStore";
 import { collectClosedSqliteHandles } from "../../../test-fixtures/closedSqliteHandles";
@@ -18,7 +19,7 @@ const directories: string[] = []; const clients: Client[] = [];
 async function fixture() {
   const directory = mkdtempSync(join(tmpdir(), "processing-store-")); directories.push(directory);
   const url = `file:${join(directory, "state.db")}`;
-  const db = createClient({ url }); clients.push(db); await migrateGatewayStore(db);
+  const db = createClient({ url }); clients.push(db); await migrateGatewayStore(db); await applyDurableHooksTestSchema(db);
   return { db, url, store: new ProcessingStore(db) };
 }
 afterEach(async () => { clients.splice(0).forEach(db => db.close()); await collectClosedSqliteHandles();
@@ -31,7 +32,7 @@ describe("durable processing store", () => {
     await store.finish({ protocol: raw.protocol, requestId: "finish", invocationId: raw.invocationId,
       generation: raw.generation, preparedDigest: prepared.preparedDigest, binding: raw.binding,
       core: { kind: "stored", receipt: { id: "m" } } }, { identity: "recorder", generation: "v1" }, true);
-    await db.execute("UPDATE processing_handoffs SET record_json=replace(record_json,'\"attempts\":0','\"attempts\":9')");
+    await db.execute("UPDATE gateway_processing_handoffs SET record_json=replace(record_json,'\"attempts\":0','\"attempts\":9')");
     await expect(store.listHandoffs()).rejects.toMatchObject({ code: "integrity_failure" });
   });
   it("lets the explicit no-further-Core-retry owner retire unfinished preparation and unprepared failure", async () => {
@@ -51,7 +52,7 @@ describe("durable processing store", () => {
   });
   it("detects same-size admitted document corruption before it can become a new callback input", async () => {
     const { db, store } = await fixture(); await store.admit(request());
-    await db.execute("UPDATE processing_jobs SET record_json=replace(record_json,'🦀','🦞')");
+    await db.execute("UPDATE gateway_processing_jobs SET record_json=replace(record_json,'🦀','🦞')");
     await expect(store.get("work_1")).rejects.toMatchObject({ code: "integrity_failure" });
   });
   it("strictly rejects corrupted Core facts, binding, digest and state on persisted reread", async () => {
@@ -63,13 +64,13 @@ describe("durable processing store", () => {
       await store.finish({ protocol: raw.protocol, requestId: "finish", invocationId: raw.invocationId,
         generation: raw.generation, preparedDigest: prepared.preparedDigest, binding: raw.binding,
         core: { kind: "stored", receipt: { id: "original" } } }, undefined, false);
-      const row = (await db.execute("SELECT record_json FROM processing_jobs")).rows[0]!;
+      const row = (await db.execute("SELECT record_json FROM gateway_processing_jobs")).rows[0]!;
       const value = JSON.parse(String(row.record_json)); change(value);
       // Recalculate UTF8 size to ensure validation does not merely rely on byte_count.
       const canonical = (v: any): string => v !== null && typeof v === "object" && !Array.isArray(v)
         ? `{${Object.keys(v).sort().map(k => `${JSON.stringify(k)}:${canonical(v[k])}`).join(",")}}`
         : Array.isArray(v) ? `[${v.map(canonical).join(",")}]` : JSON.stringify(v);
-      await db.execute({ sql: "UPDATE processing_jobs SET record_json=?", args: [canonical(value)] });
+      await db.execute({ sql: "UPDATE gateway_processing_jobs SET record_json=?", args: [canonical(value)] });
       await expect(store.get(raw.invocationId)).rejects.toMatchObject({ code: "integrity_failure" });
     }
   });
@@ -121,7 +122,7 @@ describe("durable processing store", () => {
       await expect(store.admit(changed)).rejects.toMatchObject({ code: "identity_mismatch" });
     }
     await store.savePrepared(raw.invocationId, await prepareProcessing(raw, null));
-    await db.execute("UPDATE processing_jobs SET record_json=replace(record_json,'\"handlerApplied\":false','\"handlerApplied\":0')");
+    await db.execute("UPDATE gateway_processing_jobs SET record_json=replace(record_json,'\"handlerApplied\":false','\"handlerApplied\":0')");
     await expect(store.get(raw.invocationId)).rejects.toMatchObject({ code: "integrity_failure" });
   });
   it("rejects UTF8 admission before executing and retains raw work after result budget rollback", async () => {

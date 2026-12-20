@@ -10,7 +10,8 @@ import {
   sharedDaemonPushConnector,
 } from "../agui/daemonPushRelay.mjs";
 import { closeGatewayStore, getGatewayStore } from "../store/client";
-import { migrateGatewayStore } from "../store/migrations";
+import { bootstrapGatewayCutoverTestDb } from "../read/tests/sharedViewTestSchema";
+import { getInMemoryProjectionCursor, readDurableProjectionCursor } from "./apply";
 import type { ProjectionFrame } from "./consumer";
 import {
   GatewayProjectionService,
@@ -157,7 +158,7 @@ describe("projection backlog delivered before the projection subscriber exists",
   async function testDb(dir: string): Promise<Client> {
     const db = createClient({ url: `file:${join(dir, "gateway.db")}` });
     cleanups.push(() => db.close());
-    await migrateGatewayStore(db);
+    await bootstrapGatewayCutoverTestDb(db);
     return db;
   }
 
@@ -188,8 +189,8 @@ describe("projection backlog delivered before the projection subscriber exists",
     await service.start();
 
     await waitFor(() => daemon.acked === 5, 4_000, "daemon ACKed through seq 5");
-    const rows = await db.execute("SELECT seq FROM projection_events ORDER BY seq");
-    expect(rows.rows.map((row) => Number(row.seq))).toEqual([1, 2, 3, 4, 5]);
+    expect(getInMemoryProjectionCursor(db, "daemon")?.throughSeq).toBe(5);
+    expect(daemon.acks).toEqual([1, 2, 3, 4, 5]);
     expect(service.status()).toMatchObject({ status: "ok", throughSeq: 5, daemonEpoch: EPOCH });
   });
 
@@ -248,6 +249,7 @@ describe("Gateway starts before the daemon stream endpoint", () => {
     try {
       process.env.NEXUS_HOME = dir;
       process.env.NEXUS_GATEWAY_DB = `file:${join(dir, "gateway.db")}`;
+      await bootstrapGatewayCutoverTestDb(await getGatewayStore());
       expect(await startGatewayProjectionService({
         fetchDurableAgentIds: async () => [],
         reconcileIntervalMs: 0,
@@ -259,8 +261,8 @@ describe("Gateway starts before the daemon stream endpoint", () => {
       }));
 
       await waitFor(() => daemon.acked === 3, 3_000, "late daemon backlog acknowledged");
-      const rows = await (await getGatewayStore()).execute("SELECT seq FROM projection_events ORDER BY seq");
-      expect(rows.rows.map((row) => Number(row.seq))).toEqual([1, 2, 3]);
+      expect((await readDurableProjectionCursor(await getGatewayStore(), "daemon"))?.throughSeq).toBe(3);
+      expect(daemon.acks).toEqual([1, 2, 3]);
       expect(daemon.hellos).toHaveLength(1);
     } finally {
       await stopGatewayProjectionService();

@@ -132,13 +132,13 @@ pub fn session_context(
                     (Some(u), Some(cap)) => {
                         let u_val = u.get();
                         let cap_val = cap.get();
-                        let rem = cap_val.checked_sub(u_val);
+                        let rem = cap_val.saturating_sub(u_val);
                         let used_p = (u_val as f64 / cap_val as f64) * 100.0;
-                        let rem_p = rem.map(|r| (r as f64 / cap_val as f64) * 100.0);
+                        let rem_p = ((rem as f64 / cap_val as f64) * 100.0).clamp(0.0, 100.0);
                         (
-                            rem.and_then(derived_tokens),
+                            derived_tokens(rem),
                             derived_pct(used_p),
-                            rem_p.and_then(derived_pct),
+                            derived_pct(rem_p),
                         )
                     }
                     _ => (None, None, None),

@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { EventEmitter } from "node:events";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { createServer, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -77,6 +78,7 @@ async function createNode(
 ): Promise<NodeHarness> {
   const folder = await mkdtemp(join(tmpdir(), `nexus-peer-${name}-`));
   const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
+  await applyGatewayDurableTestSchema(db);
   const bus = options.changeBus ?? new GatewayChangeBus();
   const manager = new PeerLinkManager({
     db: () => db,
@@ -861,6 +863,7 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
   it("defaults pingIntervalMs to 10_000 and heartbeatIdleTimeoutMs to 35_000 (tolerating >11s stalls) while publishing all presence/link keys", async () => {
     const folder = await mkdtemp(join(tmpdir(), "nexus-peer-heartbeat-"));
     const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
+    await applyGatewayDurableTestSchema(db);
     const bus = new GatewayChangeBus();
     let fakeNow = 1_000_000;
     const manager = new PeerLinkManager({
@@ -1189,6 +1192,7 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
     // Same nodeId (even on a manager with a distinct localNodeName) is rejected 409 node_id_conflict.
     const sameIdDir = await mkdtemp(join(tmpdir(), "nexus-same-node-id-"));
     const sameIdDb = await createGatewayStore({ url: pathToFileURL(join(sameIdDir, "peer.sqlite")).href });
+    await applyGatewayDurableTestSchema(sameIdDb);
     const sameIdManager = new PeerLinkManager({
       db: () => sameIdDb,
       localNodeName: "box2-alias",
@@ -1384,6 +1388,7 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
     const impersonatorDb = await createGatewayStore({
       url: pathToFileURL(join(impersonatorDir, "peer.sqlite")).href,
     });
+    await applyGatewayDurableTestSchema(impersonatorDb);
     const impersonator = new PeerLinkManager({
       db: () => impersonatorDb,
       localNodeName: "box2-impostor",
@@ -1415,6 +1420,7 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
     const cloneDb = await createGatewayStore({
       url: pathToFileURL(join(cloneDir, "peer.sqlite")).href,
     });
+    await applyGatewayDurableTestSchema(cloneDb);
     const clone = new PeerLinkManager({
       db: () => cloneDb,
       localNodeName: "desk-clone",
@@ -1640,15 +1646,15 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
       capabilities: ["dm", "session.read"],
     });
     await primaryHost.db.execute({
-      sql: `INSERT INTO peer_shared_threads (thread_name, node_name, thread_id, remote_thread_id, unshared_at, created_at)
+      sql: `INSERT INTO gateway_peer_shared_threads (thread_name, node_name, thread_id, remote_thread_id, unshared_at, created_at)
             VALUES ('proj', 'owner-2', 'th_local_1', 'th_remote_1', NULL, 100)`,
     });
     await primaryHost.db.execute({
-      sql: `INSERT INTO peer_thread_deliveries (peer_node, message_id, thread_name, origin_thread_id, remote_thread_id, remote_message_id, created_at)
+      sql: `INSERT INTO gateway_peer_thread_deliveries (peer_node, message_id, thread_name, origin_thread_id, remote_thread_id, remote_message_id, created_at)
             VALUES ('owner-2', 'm_1', 'proj', 'th_local_1', 'th_remote_1', 'rm_1', 100)`,
     });
     await primaryHost.db.execute({
-      sql: `INSERT INTO peer_dm_deliveries (origin_node, delivery_id, caller_key, peer_node, target_name, target_agent_id, remote_message_id, local_message_id, created_at)
+      sql: `INSERT INTO gateway_peer_dm_deliveries (origin_node, delivery_id, caller_key, peer_node, target_name, target_agent_id, remote_message_id, local_message_id, created_at)
             VALUES ('owner', 'd_1', 'owner', 'owner-2', 'coder', 'a_earlb_1', 'rm_dm_1', 'lm_dm_1', 100)`,
     });
 
@@ -1713,11 +1719,11 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
       remoteThreadId: "th_remote_1",
     });
     expect(
-      (await primaryHost.db.execute("SELECT peer_node FROM peer_thread_deliveries WHERE message_id = 'm_1'"))
+      (await primaryHost.db.execute("SELECT peer_node FROM gateway_peer_thread_deliveries WHERE message_id = 'm_1'"))
         .rows[0]?.peer_node,
     ).toBe("owner-laptop");
     expect(
-      (await primaryHost.db.execute("SELECT peer_node FROM peer_dm_deliveries WHERE delivery_id = 'd_1'"))
+      (await primaryHost.db.execute("SELECT peer_node FROM gateway_peer_dm_deliveries WHERE delivery_id = 'd_1'"))
         .rows[0]?.peer_node,
     ).toBe("owner-laptop");
     const renamedMembers = await canonicalMembers(primaryHost.db);
@@ -2062,6 +2068,7 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
     // A legacy descriptor with no persisted start uses updatedAt, even if an
     // earlier start exists in retained history. Roster export must not scan it.
     const coldDb = await createGatewayStore({ url: ":memory:" });
+    await applyGatewayDurableTestSchema(coldDb);
     try {
       await coldDb.batch(
         [
@@ -2094,7 +2101,7 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
         expect(coldSnap.startedAt).toBe(2500);
         expect(coldSnap.updatedAt).toBe(2500);
         expect(execute).toHaveBeenCalledTimes(1);
-        expect(execute).toHaveBeenCalledWith(expect.stringContaining("LEFT JOIN runtime_descriptors"));
+        expect(execute).toHaveBeenCalledWith(expect.stringContaining("LEFT JOIN core_shared_runtime_status_v1"));
       } finally {
         execute.mockRestore();
       }
@@ -2255,10 +2262,12 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
     const dir = await mkdtemp(join(tmpdir(), "nexus-r1-durable-start-"));
     const url = pathToFileURL(join(dir, "gateway.db")).toString();
     const peerDb = await createGatewayStore({ url: ":memory:" });
+    await applyGatewayDurableTestSchema(peerDb);
     let db1: Client | undefined;
     let db2: Client | undefined;
     try {
       db1 = await createGatewayStore({ url });
+      await applyGatewayDurableTestSchema(db1);
       await applyCanonicalProjection(db1, {
         eventId: "id:pruned:1",
         daemonEpoch: "boot-1",
@@ -2314,6 +2323,7 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
 
       // Reopen a brand-new cold Client and export to a fresh peer row.
       db2 = await createGatewayStore({ url });
+      await applyGatewayDurableTestSchema(db2);
       const snapshots = await collectLocalAgentSnapshots(db2);
       const local = snapshots.find((a) => a.agentId === "a_durable")!;
       expect(local.startedAt).toBe(950);

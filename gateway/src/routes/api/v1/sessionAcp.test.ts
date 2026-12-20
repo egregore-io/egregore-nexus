@@ -307,4 +307,92 @@ describe("exact session ACP configuration", () => {
     const change = await f.request("acp", { jsonrpc: "2.0", id: 2, method: "session/set_config_option", params: { sessionId: "s_target", configId: "provider-model", value: "m/b" } }, access);
     expect(change.status).toBe(403); expect(f.call).not.toHaveBeenCalled();
   });
+  it("forwards session/fork, _nexus/session/fork, and _nexus/session/rewind with historyCapabilities", async () => {
+    const f = await fixture();
+    const caps = { canFork: true, canRewind: true, restoresFiles: false, granularity: "turn", rewindInPlace: false };
+    f.read.mockResolvedValueOnce({ ...state, historyCapabilities: caps, methods: [...state.methods, "session/fork", "_nexus/session/fork", "_nexus/session/rewind"] });
+    const modelsRes = await f.request("models");
+    expect(modelsRes.status).toBe(200);
+    expect(await modelsRes.json()).toMatchObject({ historyCapabilities: caps });
+
+    for (const method of ["session/fork", "_nexus/session/fork", "_nexus/session/rewind"] as const) {
+      f.call.mockResolvedValueOnce({ sessionId: "s_forked", parentSessionId: "s_target", forkKind: method.endsWith("rewind") ? "rewind" : "fork", originalPreserved: true, inPlace: false });
+      const res = await f.request("acp", { jsonrpc: "2.0", id: 9, method, params: { sessionId: "s_target", messageId: "m_1", messageOrdinal: 1 } });
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ jsonrpc: "2.0", id: 9, result: { sessionId: "s_forked", parentSessionId: "s_target", originalPreserved: true } });
+    }
+    expect(f.call).toHaveBeenCalledTimes(3);
+  });
+  it("forwards backgroundCapabilities and background_task/list/foreground/stop with read-only list access", async () => {
+    const f = await fixture();
+    const bgCaps = {
+      canBackground: true,
+      canList: true,
+      canForeground: false,
+      canStop: false,
+      foregroundReason: "Claude Code headed TUI has no programmatic foreground control",
+      stopReason: "Claude Code headed TUI has no programmatic stop-by-task-id control",
+    };
+    f.read.mockResolvedValueOnce({
+      ...state,
+      backgroundCapabilities: bgCaps,
+      methods: [...state.methods, "_nexus/session/background_task", "_nexus/session/background_tasks/list"],
+    });
+    const modelsRes = await f.request("models");
+    expect(modelsRes.status).toBe(200);
+    expect(await modelsRes.json()).toMatchObject({ backgroundCapabilities: bgCaps });
+
+    // Background active task with optional toolCallId
+    f.call.mockResolvedValueOnce({ outcome: "sent" });
+    const bgRes = await f.request("acp", {
+      jsonrpc: "2.0",
+      id: 11,
+      method: "_nexus/session/background_task",
+      params: { sessionId: "s_target", toolCallId: "tc_1" },
+    });
+    expect(bgRes.status).toBe(200);
+    expect(await bgRes.json()).toMatchObject({ jsonrpc: "2.0", id: 11, result: { outcome: "sent" } });
+
+    // Invalid empty toolCallId rejected cleanly at parse boundary
+    const badBg = await f.request("acp", {
+      jsonrpc: "2.0",
+      id: 12,
+      method: "_nexus/session/background_task",
+      params: { sessionId: "s_target", toolCallId: "  " },
+    });
+    expect(badBg.status).toBe(400);
+
+    // Foreground/stop require non-empty taskId
+    for (const method of ["_nexus/session/background_tasks/foreground", "_nexus/session/background_tasks/stop"] as const) {
+      const bad = await f.request("acp", { jsonrpc: "2.0", id: 13, method, params: { sessionId: "s_target" } });
+      expect(bad.status).toBe(400);
+    }
+
+    // Viewer delegation can call read-only _nexus/session/background_tasks/list
+    await f.db.execute(`UPDATE identities SET metadata_json = '{"ownerAgentId":"a_owner","accessGrants":[{"principalAgentId":"a_viewer","principalName":"viewer","principalProject":"default","role":"viewer"}]}' WHERE agent_id='a_target'`);
+    const viewerToken = await f.token(["agent:read"], "a_viewer");
+    f.call.mockResolvedValueOnce({ tasks: [{ id: "bg-1", who: "Bash", kind: "background_process", startedAt: 1000, live: true }], capabilities: bgCaps });
+    const listRes = await f.request("acp", {
+      jsonrpc: "2.0",
+      id: 14,
+      method: "_nexus/session/background_tasks/list",
+      params: { sessionId: "s_target" },
+    }, viewerToken);
+    expect(listRes.status).toBe(200);
+    expect(await listRes.json()).toMatchObject({
+      jsonrpc: "2.0",
+      id: 14,
+      result: { tasks: [{ id: "bg-1", live: true }], capabilities: bgCaps },
+    });
+
+    // Viewer cannot invoke write background_task
+    const viewerWrite = await f.request("acp", {
+      jsonrpc: "2.0",
+      id: 15,
+      method: "_nexus/session/background_task",
+      params: { sessionId: "s_target" },
+    }, viewerToken);
+    expect(viewerWrite.status).toBe(403);
+    expect(f.call).toHaveBeenCalledTimes(2);
+  });
 });

@@ -7,6 +7,7 @@ use typeshare::typeshare;
 
 use crate::enums::{Kind, Scope};
 use crate::ids::MessageId;
+use crate::message::MessageRelay;
 
 /// The shape line the agent sees: `dms=N thread=M total=T` (backend §2.3.1).
 #[typeshare]
@@ -41,6 +42,9 @@ pub struct BatchMessage {
     /// True when the message was emitted by the daemon auto-reply engine.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_reply: bool,
+    /// Present when the message was relayed by an upstream surface such as the Action Board.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<MessageRelay>,
 }
 
 /// `consume` (drain-once) request — the held-receive window for one drain.

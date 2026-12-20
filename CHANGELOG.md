@@ -2,8 +2,22 @@
 
 ## Unreleased
 
+### Fixed
+
+- Let pending phone downloads drain after the Gateway closes a TLS session.
+  Respect tunnel backpressure when timing Lens asset reads.
+
+- Recognize tall Antigravity task trays after a turn ends and report structural
+  reasons for unrecognized trays without logging terminal content.
+
+- PACT recorder confirmations now identify the local operator on daemon IPC
+  while retaining the target session on the delivery event.
+- Headed agy recognizes tall running-task trays during busy turns. Queued DMs
+  await acceptance, and repeated delivery holds now escalate on the fifth retry.
+
 ### Added
 
+- DM recency is available in one read for cross-device agent ordering.
 - Android Lens can complete a fresh owner passkey login in a browser and return
   a single-use, one-minute S256-bound code to the app (T-1302).
 
@@ -44,6 +58,13 @@
   real-browser qualification separate from synthetic provider tests.
 
 ### Fixed
+
+- Desktop agents follow the active CLI across upgrades and rollbacks.
+
+- Prevent daemon startup in a copied home from signalling another daemon’s agents. Removed the machine-wide ACP orphan sweep.
+- Retire interrupted dispatches and prefer exact Claude receipts across hook sources.
+- Reconcile Lens dispatches after Claude expands tabs or a serialized ACP request
+  reaches the proxy without its client message ID (T-1897).
 
 - Keep headed Claude mail moving when a clipped session title makes approval
   wording in an earlier reply or the paste look like an open dialog (T-1298).

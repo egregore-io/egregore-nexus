@@ -681,3 +681,108 @@ async fn forward_attached_input_swallows_ctrl_c_when_binding_is_retired() {
     );
     assert_eq!(written, vec![b"ab".to_vec(), b"cd".to_vec()]);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn auth_handshake_unblocks_when_binding_retires() {
+    use tokio::net::UnixStream;
+
+    struct IdleWriter;
+    impl nexus_pty::TerminalWriter for IdleWriter {
+        fn write_bytes(&self, _bytes: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    struct IdleBackend(broadcast::Sender<Vec<u8>>);
+    impl TerminalBackend for IdleBackend {
+        fn attach(&self) -> nexus_pty::TerminalAttachment {
+            nexus_pty::TerminalAttachment {
+                reader: self.0.subscribe(),
+                writer: Arc::new(IdleWriter),
+            }
+        }
+        fn resize(&self, _cols: u16, _rows: u16) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let (tx, _keepalive) = broadcast::channel(8);
+    let backend: Arc<dyn TerminalBackend> = Arc::new(IdleBackend(tx));
+    let registry = TerminalSocketRegistry::default();
+    let session = SessionId("s_t1067_auth_retire".into());
+    let endpoint = registry.bind(session.clone(), backend).unwrap();
+
+    // Connect without sending Auth, then retire the binding (simulating daemon restart/unbind).
+    let mut client = UnixStream::connect(&endpoint.path).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    registry.unbind(&session);
+
+    let res = tokio::time::timeout(Duration::from_secs(2), read_terminal_frame(&mut client))
+        .await
+        .expect("retiring binding must terminate pending auth handshake within 2s");
+    match res {
+        Ok(TerminalFrame::Error(msg)) => assert!(msg.contains("closed"), "unexpected error: {msg}"),
+        Err(err) => assert!(matches!(
+            err.kind(),
+            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+        )),
+        other => panic!("unexpected frame on retired auth handshake: {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn manifest_is_written_atomically_with_0600_and_no_leftover_tmp() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct NoopWriter;
+    impl nexus_pty::TerminalWriter for NoopWriter {
+        fn write_bytes(&self, _bytes: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    struct NoopBackend(broadcast::Sender<Vec<u8>>);
+    impl TerminalBackend for NoopBackend {
+        fn attach(&self) -> nexus_pty::TerminalAttachment {
+            nexus_pty::TerminalAttachment {
+                reader: self.0.subscribe(),
+                writer: Arc::new(NoopWriter),
+            }
+        }
+        fn resize(&self, _cols: u16, _rows: u16) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("nexus-t1067-manifest-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let _guard = manifest_env_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let prev = std::env::var_os("NEXUS_TERMINAL_MANIFEST_DIR");
+    std::env::set_var("NEXUS_TERMINAL_MANIFEST_DIR", &dir);
+
+    let (tx, _keepalive) = broadcast::channel(8);
+    let backend: Arc<dyn TerminalBackend> = Arc::new(NoopBackend(tx));
+    let registry = TerminalSocketRegistry::default();
+    let session = SessionId("s_t1067_atomic_manifest".into());
+    let endpoint = registry.bind(session.clone(), backend).unwrap();
+
+    let manifest_path = dir.join("s_t1067_atomic_manifest.json");
+    assert!(manifest_path.exists());
+    let mode = std::fs::metadata(&manifest_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let parsed = read_terminal_endpoint_manifest(&session).expect("manifest readable");
+    assert_eq!(parsed.token, endpoint.token);
+    let entries: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["s_t1067_atomic_manifest.json"]);
+
+    registry.unbind(&session);
+    match prev {
+        Some(v) => std::env::set_var("NEXUS_TERMINAL_MANIFEST_DIR", v),
+        None => std::env::remove_var("NEXUS_TERMINAL_MANIFEST_DIR"),
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

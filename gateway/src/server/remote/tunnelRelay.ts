@@ -13,6 +13,7 @@ import WebSocket, { WebSocketServer, type RawData } from "ws";
 import { computeSpkiFingerprint, verifyNodeStatement } from "../peer/nodeIdentity";
 import { authenticatePeerRelayMember } from "../peer/store";
 import { startLensHeartbeat } from "./lensHeartbeat";
+import { endAfterDrain } from "./responseDrain";
 import { MAX_CLIENT_HELLO_BYTES, parseTlsClientHello } from "./tlsSni";
 import {
   buildTunnelPublicUrl,
@@ -888,7 +889,7 @@ export class TunnelRelay {
     try {
       const existing = await tx.execute({
         sql: `SELECT public_key_fingerprint, public_key_spki_b64, key_epoch
-              FROM remote_tunnel_nodes
+              FROM gateway_remote_tunnel_nodes
               WHERE node_id = ?
               LIMIT 1`,
         args: [params.nodeId],
@@ -896,7 +897,7 @@ export class TunnelRelay {
       const row = existing.rows[0];
       if (!row) {
         await tx.execute({
-          sql: `INSERT INTO remote_tunnel_nodes
+          sql: `INSERT INTO gateway_remote_tunnel_nodes
                   (node_id, public_key_fingerprint, public_key_spki_b64, key_epoch, first_seen_at, last_seen_at)
                 VALUES (?, ?, ?, ?, 0, 0)`,
           args: [
@@ -929,7 +930,7 @@ export class TunnelRelay {
             return { ok: false, reason: "node public key mismatch" };
           }
           await tx.execute({
-            sql: `UPDATE remote_tunnel_nodes
+            sql: `UPDATE gateway_remote_tunnel_nodes
                   SET public_key_fingerprint = ?, public_key_spki_b64 = ?, key_epoch = ?, last_seen_at = 0
                   WHERE node_id = ?`,
             args: [
@@ -946,7 +947,7 @@ export class TunnelRelay {
             return { ok: false, reason: "node key epoch rollback rejected" };
           }
           await tx.execute({
-            sql: `UPDATE remote_tunnel_nodes
+            sql: `UPDATE gateway_remote_tunnel_nodes
                   SET key_epoch = ?, last_seen_at = 0
                   WHERE node_id = ?`,
             args: [params.keyEpoch, params.nodeId],
@@ -1221,15 +1222,9 @@ export class TunnelRelay {
       stream.reportClose(frame.reason === "upstream_end" ? "upstream_end" : "node_closed");
       stream.ended = true;
       stream.cleanupListeners();
-      tunnel.streams.delete(stream.streamId);
-      if (!stream.socket.destroyed) {
-        stream.socket.end();
-        const timer = setTimeout(() => {
-          if (!stream.socket.destroyed) stream.socket.destroy();
-        }, 1_000);
-        timer.unref?.();
-        stream.socket.once("close", () => clearTimeout(timer));
-      }
+      endAfterDrain(stream.socket, () => {
+        tunnel.streams.delete(stream.streamId);
+      });
     }
   }
 

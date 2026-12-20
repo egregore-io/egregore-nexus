@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { createServer, type Server } from "node:http";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -61,6 +62,7 @@ afterEach(async () => {
 async function node(name: string): Promise<Node> {
   const directory = await mkdtemp(join(tmpdir(), "nexus-t1005-manager-"));
   const db = await createGatewayStore({ url: pathToFileURL(join(directory, "gateway.sqlite")).href });
+  await applyGatewayDurableTestSchema(db);
   const bus = new GatewayChangeBus();
   const queued: Node["queued"] = [];
   const commands: CommandIntentSender = {
@@ -383,7 +385,7 @@ describe("fail-closed publication ownership and recipient indistinguishability",
       }
       expect(host.queued).toEqual([]);
       expect((await host.db.execute("SELECT COUNT(*) AS n FROM bus_messages")).rows[0]?.n).toBe(0);
-      expect((await host.db.execute("SELECT COUNT(*) AS n FROM peer_dm_deliveries")).rows[0]?.n).toBe(0);
+      expect((await host.db.execute("SELECT COUNT(*) AS n FROM gateway_peer_dm_deliveries")).rows[0]?.n).toBe(0);
       await host.manager.setVisibility("guest", "hidden");
       // The refused delivery ID remains unspent; visible admission still executes exactly once.
       await expect(dm(guest, host, "indistinguishable-0", { toAgentId: "agent-hidden" }))

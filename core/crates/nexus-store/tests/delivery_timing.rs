@@ -27,6 +27,8 @@ fn message(id: &str) -> Message {
         },
         created_at: 1,
         auto_reply: false,
+        relay: None,
+        relay: None,
     }
 }
 

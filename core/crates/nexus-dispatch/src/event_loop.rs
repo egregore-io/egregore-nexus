@@ -73,6 +73,8 @@ const STALL_WARN_RATE_LIMIT: std::time::Duration = std::time::Duration::from_sec
 /// Consecutive pre-entry deferrals on the same head-of-line message before promoting from `INFO`
 /// to rate-limited `WARN`.
 const REPEATED_DEFERRED_WARN_THRESHOLD: u32 = 3;
+/// Escalate once per stalled head without changing delivery state or forcing input.
+const DEFERRED_ESCALATION_THRESHOLD: u32 = 5;
 
 /// Bounded backoff schedule for supervising failed pre-entry `injecting -> notified` restorations.
 /// Only proven pre-entry claims (zero bytes submitted to the harness) may enter this retry loop.
@@ -92,6 +94,20 @@ const OPERATOR_ACTION_STORAGE_RETRY_BACKOFFS: &[std::time::Duration] = &[
     std::time::Duration::from_millis(500),
     std::time::Duration::from_millis(1_000),
     std::time::Duration::from_millis(2_000),
+];
+
+/// Bounded exponential backoff schedule for failed `claim_batch` retries outside an active
+/// operator-action hold (T-1898). Prevents a failing claim from re-ringing the bell in an
+/// unbounded hot loop while still retrying transient store contention automatically.
+const CLAIM_FAILURE_RETRY_BACKOFFS: &[std::time::Duration] = &[
+    std::time::Duration::from_millis(100),
+    std::time::Duration::from_millis(250),
+    std::time::Duration::from_millis(500),
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(5),
+    std::time::Duration::from_secs(10),
+    std::time::Duration::from_secs(30),
 ];
 
 /// Last-resort backstop await for harness turn-completion. On elapse the batch is dead-lettered
@@ -158,10 +174,18 @@ async fn run(session: SessionId, deps: LoopDeps) {
     );
     let mut boundary_recheck_at: Option<tokio::time::Instant> = None;
     let mut operator_action_hold = OperatorActionHoldState::default();
+    let mut claim_failure_backoff = ClaimFailureBackoff::default();
     let mut pending_pre_entry_restores = PendingPreEntryRestores::default();
     let mut hold_warn = HoldWarnTracker::default();
     let mut deferred_loop = DeferredLoopTracker::default();
     let mut waiting_on_question = false;
+    let agent_label = nexus_store::repos::Sessions::new(&deps.store)
+        .find_by_session_id(&session)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|row| row.name)
+        .unwrap_or_else(|| session.0.clone());
     loop {
         let mut scheduled_recheck = if !pending_pre_entry_restores.is_empty() {
             // Keep pre-entry restoration supervision inside this loop task so teardown cleanly
@@ -279,6 +303,7 @@ async fn run(session: SessionId, deps: LoopDeps) {
         if decision == WakeDecision::Hold && !allow_operator_action_retry {
             if matches!(state, AgentState::Paused | AgentState::Offline) {
                 operator_action_hold.clear_all();
+                claim_failure_backoff.clear();
                 boundary_recheck_at = None;
             }
             hold_warn.emit_or_debug(&session, state, "wake_policy_hold");
@@ -294,6 +319,7 @@ async fn run(session: SessionId, deps: LoopDeps) {
                 let current_state = deps.registry.get(&session);
                 if matches!(current_state, AgentState::Paused | AgentState::Offline) {
                     operator_action_hold.clear_all();
+                    claim_failure_backoff.clear();
                     boundary_recheck_at = None;
                 }
                 hold_warn.emit_or_debug(&session, current_state, "concurrent_hold_before_busy");
@@ -321,6 +347,7 @@ async fn run(session: SessionId, deps: LoopDeps) {
             {
                 if matches!(current_state, AgentState::Paused | AgentState::Offline) {
                     operator_action_hold.clear_all();
+                    claim_failure_backoff.clear();
                     boundary_recheck_at = None;
                 }
                 hold_warn.emit_or_debug(&session, current_state, "hold_during_drain");
@@ -350,6 +377,7 @@ async fn run(session: SessionId, deps: LoopDeps) {
                 Ok(Some(batch)) => batch,
                 Ok(None) => {
                     operator_action_hold.storage_retry.clear();
+                    claim_failure_backoff.clear();
                     deferred_loop.clear();
                     break;
                 }
@@ -377,6 +405,7 @@ async fn run(session: SessionId, deps: LoopDeps) {
             let batch = timed_batch.batch;
             if batch.counts.total == 0 {
                 operator_action_hold.storage_retry.clear();
+                claim_failure_backoff.clear();
                 break;
             }
 
@@ -423,16 +452,20 @@ async fn run(session: SessionId, deps: LoopDeps) {
             };
             match action {
                 DeliveryAction::NativeQueue | DeliveryAction::NativeSteer => {
-                    if !claim_batch(&session, &inbox, &batch).await {
-                        if !operator_action_hold.on_pre_entry_storage_failure(
+                    if let Err(reason) = claim_batch(&session, &inbox, &batch).await {
+                        let held = operator_action_hold.on_pre_entry_storage_failure(
                             &session,
                             &deps.registry,
                             &mut boundary_recheck_at,
-                        ) {
-                            deps.bell.ring(&session);
+                        );
+                        let delay =
+                            claim_failure_backoff.record_failure(&session, &batch, &reason, held);
+                        if !held {
+                            boundary_recheck_at = Some(tokio::time::Instant::now() + delay);
                         }
                         break;
                     }
+                    claim_failure_backoff.clear();
                     operator_action_hold.storage_retry.clear();
                     match queue_claimed_batch(&session, &deps, &inbox, &batch).await {
                         QueueBatchOutcome::Delivered => {
@@ -452,12 +485,14 @@ async fn run(session: SessionId, deps: LoopDeps) {
                             reason,
                             failed_restore_ids,
                         } => {
-                            deferred_loop.record_and_warn(
-                                &session,
-                                deps.registry.get(&session),
-                                &reason,
-                                batch.message_ids.first(),
-                            );
+                            deferred_loop
+                                .record_and_warn(
+                                    &session,
+                                    &deps,
+                                    &reason,
+                                    batch.message_ids.first(),
+                                )
+                                .await;
                             pending_pre_entry_restores.record(failed_restore_ids);
                             if operator_action_hold.active {
                                 operator_action_hold.clear_all();
@@ -539,16 +574,21 @@ async fn run(session: SessionId, deps: LoopDeps) {
             // Persist the one permitted attempt before crossing the harness boundary. If the
             // daemon exits after this point, boot recovery turns `injecting` into the terminal
             // `delivery_outcome_unknown`; it never guesses that retrying is safe.
-            if !claim_batch(&session, &inbox, &batch).await {
-                if !operator_action_hold.on_pre_entry_storage_failure(
+            let claim_started = std::time::Instant::now();
+            if let Err(reason) = claim_batch(&session, &inbox, &batch).await {
+                let held = operator_action_hold.on_pre_entry_storage_failure(
                     &session,
                     &deps.registry,
                     &mut boundary_recheck_at,
-                ) {
-                    deps.bell.ring(&session);
+                );
+                let delay = claim_failure_backoff.record_failure(&session, &batch, &reason, held);
+                if !held {
+                    boundary_recheck_at = Some(tokio::time::Instant::now() + delay);
                 }
                 break;
             }
+            let claim_duration_ms = claim_started.elapsed().as_millis() as u64;
+            claim_failure_backoff.clear();
             operator_action_hold.storage_retry.clear();
             let timeline_ids = batch
                 .message_ids
@@ -556,12 +596,38 @@ async fn run(session: SessionId, deps: LoopDeps) {
                 .map(|id| id.0.as_str())
                 .collect::<Vec<_>>()
                 .join(",");
+            let head_message_id = batch
+                .message_ids
+                .first()
+                .map(|id| id.0.as_str())
+                .unwrap_or("");
+            let batch_trace_id = nexus_common::new_trace_id();
+            let wake_started = std::time::Instant::now();
+            tracing::info!(
+                target: "nexus_dispatch::loop",
+                event = "delivery.wake.received",
+                outcome = "ok",
+                trace_id = %batch_trace_id,
+                agent = %agent_label,
+                session_id = %session,
+                client_message_id = head_message_id,
+                message_ids = %timeline_ids,
+                count = batch.counts.total,
+                duration_ms = claim_duration_ms,
+                "recipient event loop woke and claimed delivery batch"
+            );
             tracing::info!(
                 target: nexus_common::log::DELIVERY_TIMELINE_TARGET,
                 stage = "queued",
+                outcome = "ok",
+                trace_id = %batch_trace_id,
+                agent = %agent_label,
                 session = %session,
+                session_id = %session,
+                client_message_id = head_message_id,
                 message_ids = %timeline_ids,
                 count = batch.counts.total,
+                duration_ms = claim_duration_ms,
                 "delivery timeline: queued for consumer"
             );
 
@@ -603,17 +669,31 @@ async fn run(session: SessionId, deps: LoopDeps) {
                         match result {
                             Ok(()) => {
                                 deferred_loop.clear();
+                                let inject_duration_ms = wake_started.elapsed().as_millis() as u64;
                                 tracing::info!(
                                     target: "nexus_dispatch::loop",
+                                    event = "delivery.inject.done",
+                                    outcome = "ok",
+                                    trace_id = %batch_trace_id,
+                                    agent = %agent_label,
+                                    session_id = %session,
                                     session = %session,
+                                    client_message_id = head_message_id,
+                                    message_ids = %timeline_ids,
                                     count = batch.counts.total,
+                                    duration_ms = inject_duration_ms,
                                     "turn injected; marking delivered"
                                 );
                                 tracing::info!(
                                     target: nexus_common::log::DELIVERY_TIMELINE_TARGET,
                                     stage = "receipt",
+                                    trace_id = %batch_trace_id,
+                                    agent = %agent_label,
                                     session = %session,
+                                    session_id = %session,
+                                    client_message_id = head_message_id,
                                     message_ids = %timeline_ids,
+                                    duration_ms = inject_duration_ms,
                                     outcome = "delivered",
                                     detail = "turn_injected",
                                     "delivery timeline: receipt"
@@ -652,12 +732,6 @@ async fn run(session: SessionId, deps: LoopDeps) {
                                     matched_words = "-",
                                     "delivery timeline: gate decision"
                                 );
-                                deferred_loop.record_and_warn(
-                                    &session,
-                                    deps.registry.get(&session),
-                                    &reason,
-                                    batch.message_ids.first(),
-                                );
                                 if operator_action_hold.active {
                                     operator_action_hold.clear_all();
                                     deps.registry.compare_and_set(
@@ -669,6 +743,12 @@ async fn run(session: SessionId, deps: LoopDeps) {
                                 let failed_restore_ids =
                                     restore_deferred_batch(&session, &inbox, &batch).await;
                                 pending_pre_entry_restores.record(failed_restore_ids);
+                                deferred_loop.record_and_warn(
+                                    &session,
+                                    &deps,
+                                    &reason,
+                                    batch.message_ids.first(),
+                                ).await;
                                 deferred_recheck_delay = Some(
                                     retry_after_ms
                                         .map(std::time::Duration::from_millis)
@@ -795,14 +875,22 @@ async fn run(session: SessionId, deps: LoopDeps) {
                             } else {
                                 operator_action_hold.clear_all();
                             }
+                        } else if let Some((reason, failed_batch)) = outcome.claim_failure {
+                            let delay = claim_failure_backoff.record_failure(
+                                &session,
+                                &failed_batch,
+                                &reason,
+                                false,
+                            );
+                            deferred_recheck_delay = deferred_recheck_delay.or(Some(delay));
                         } else if let Some(delay) = outcome.deferred_recheck_delay {
                             if let Some((reason, head_id)) = outcome.deferred_info {
                                 deferred_loop.record_and_warn(
                                     &session,
-                                    deps.registry.get(&session),
+                                    &deps,
                                     &reason,
                                     head_id.as_ref(),
-                                );
+                                ).await;
                             }
                             deferred_recheck_delay = deferred_recheck_delay.or(Some(delay));
                         }
@@ -854,6 +942,7 @@ struct MidTurnHandoffOutcome {
     deferred_recheck_delay: Option<std::time::Duration>,
     deferred_info: Option<(String, Option<MessageId>)>,
     operator_action_hold: Option<(std::time::Duration, String, NexusBatch)>,
+    claim_failure: Option<(String, NexusBatch)>,
 }
 
 /// Rate-limited `WARN` tracker for non-`Busy` `Hold` wakes (`Paused`, `Offline`, `ProviderLimited`)
@@ -885,6 +974,9 @@ impl HoldWarnTracker {
             self.last_warned_at = Some(now);
             tracing::warn!(
                 target: "nexus_dispatch::loop",
+                event = "delivery.queue.held",
+                outcome = "held",
+                session_id = %session,
                 session = %session,
                 agent_state = ?state,
                 reason,
@@ -896,6 +988,9 @@ impl HoldWarnTracker {
             self.suppressed_wakes = self.suppressed_wakes.saturating_add(1);
             tracing::debug!(
                 target: "nexus_dispatch::loop",
+                event = "delivery.queue.held",
+                outcome = "held",
+                session_id = %session,
                 session = %session,
                 agent_state = ?state,
                 reason,
@@ -921,13 +1016,14 @@ impl DeferredLoopTracker {
         self.last_warned_at = None;
     }
 
-    fn record_and_warn(
+    async fn record_and_warn(
         &mut self,
         session: &SessionId,
-        agent_state: AgentState,
+        deps: &LoopDeps,
         reason: &str,
         head_message_id: Option<&MessageId>,
     ) {
+        let agent_state = deps.registry.get(session);
         let message_id = head_message_id.map(|id| id.0.as_str()).unwrap_or("none");
         if self.head_message_id.as_deref() == Some(message_id) {
             self.consecutive_deferrals = self.consecutive_deferrals.saturating_add(1);
@@ -937,7 +1033,54 @@ impl DeferredLoopTracker {
             self.last_warned_at = None;
         }
         let now = tokio::time::Instant::now();
-        if self.consecutive_deferrals >= REPEATED_DEFERRED_WARN_THRESHOLD
+        if self.consecutive_deferrals == DEFERRED_ESCALATION_THRESHOLD {
+            // Keep the obligation retryable. Neither a successful paste nor a terminal
+            // failure occurred, so neither a delivery receipt nor a dead letter is valid.
+            let action =
+                "Inspect the harness input gate and queued messages before retrying manually";
+            tracing::error!(
+                target: "nexus_dispatch::loop",
+                event = "delivery.queue.deferred",
+                outcome = "escalated",
+                session_id = %session,
+                session = %session,
+                client_message_id = message_id,
+                ?agent_state,
+                %reason,
+                message_id,
+                consecutive_deferrals = self.consecutive_deferrals,
+                action,
+                "delivery stalled before entry; automatic retries continue"
+            );
+            let data = serde_json::json!({
+                "message_id": message_id,
+                "reason": reason,
+                "consecutive_deferrals": self.consecutive_deferrals,
+                "action": action,
+                "status": "retrying",
+            })
+            .to_string();
+            let name = Sessions::new(&deps.store)
+                .find_by_session_id(session)
+                .await
+                .ok()
+                .flatten()
+                .map(|row| row.display_name().to_string())
+                .unwrap_or_else(|| session.0.clone());
+            if let Err(error) = DeveloperEvents::new(&deps.store)
+                .append_agent_lifecycle_with_data(
+                    &name,
+                    session,
+                    "delivery_stalled",
+                    Some(action),
+                    Some(&data),
+                    nexus_common::now(),
+                )
+                .await
+            {
+                tracing::warn!(%session, message_id, %error, "failed to append delivery_stalled lifecycle event");
+            }
+        } else if self.consecutive_deferrals >= REPEATED_DEFERRED_WARN_THRESHOLD
             && self
                 .last_warned_at
                 .is_none_or(|t| now.duration_since(t) >= STALL_WARN_RATE_LIMIT)
@@ -945,12 +1088,30 @@ impl DeferredLoopTracker {
             self.last_warned_at = Some(now);
             tracing::warn!(
                 target: "nexus_dispatch::loop",
+                event = "delivery.queue.deferred",
+                outcome = "held",
+                session_id = %session,
                 session = %session,
+                client_message_id = message_id,
                 ?agent_state,
                 %reason,
                 message_id,
                 consecutive_deferrals = self.consecutive_deferrals,
                 "repeated pre-entry delivery deferral loop; head-of-line obligation stalled"
+            );
+        } else {
+            tracing::info!(
+                target: "nexus_dispatch::loop",
+                event = "delivery.queue.deferred",
+                outcome = "held",
+                session_id = %session,
+                session = %session,
+                client_message_id = message_id,
+                ?agent_state,
+                %reason,
+                message_id,
+                consecutive_deferrals = self.consecutive_deferrals,
+                "pre-entry delivery deferred with explicit reason"
             );
         }
     }
@@ -1043,6 +1204,62 @@ impl PendingOperatorActionStorageRetry {
 }
 
 #[derive(Default)]
+struct ClaimFailureBackoff {
+    step: usize,
+    attempts: u32,
+    last_logged_step: Option<usize>,
+}
+
+impl ClaimFailureBackoff {
+    fn clear(&mut self) {
+        self.step = 0;
+        self.attempts = 0;
+        self.last_logged_step = None;
+    }
+
+    fn record_failure(
+        &mut self,
+        session: &SessionId,
+        batch: &NexusBatch,
+        reason: &str,
+        held: bool,
+    ) -> std::time::Duration {
+        let schedule = if held {
+            OPERATOR_ACTION_STORAGE_RETRY_BACKOFFS
+        } else {
+            CLAIM_FAILURE_RETRY_BACKOFFS
+        };
+        let current_step = self.step.min(schedule.len() - 1);
+        let delay = schedule[current_step];
+        self.attempts = self.attempts.saturating_add(1);
+        let head_message_id = batch
+            .message_ids
+            .first()
+            .map(|id| id.0.as_str())
+            .unwrap_or("none");
+        if self.last_logged_step != Some(current_step) {
+            self.last_logged_step = Some(current_step);
+            tracing::warn!(
+                target: "nexus_dispatch::loop",
+                event = "delivery.claim.backoff",
+                outcome = "backoff",
+                session_id = %session,
+                session = %session,
+                message_id = head_message_id,
+                batch_size = batch.message_ids.len(),
+                backoff_step = current_step + 1,
+                attempts = self.attempts,
+                retry_in_ms = delay.as_millis() as u64,
+                reason,
+                "delivery batch claim failed; backing off before retry"
+            );
+        }
+        self.step = (current_step + 1).min(schedule.len() - 1);
+        delay
+    }
+}
+
+#[derive(Default)]
 struct PendingPreEntryRestores {
     message_ids: BTreeSet<String>,
     backoff_step: usize,
@@ -1100,26 +1317,21 @@ fn has_active_turn(session: &SessionId, deps: &LoopDeps) -> bool {
         .any(|active| active == session)
 }
 
-async fn claim_batch(session: &SessionId, inbox: &Inbox<'_>, batch: &NexusBatch) -> bool {
+async fn claim_batch(
+    session: &SessionId,
+    inbox: &Inbox<'_>,
+    batch: &NexusBatch,
+) -> Result<(), String> {
     let expected = batch.message_ids.len() as u64;
     match inbox
         .mark_batch_injecting(&batch.message_ids, session)
         .await
     {
-        Ok(affected) if affected == expected => true,
-        Ok(affected) => {
-            tracing::error!(
-                %session,
-                expected,
-                affected,
-                "delivery batch claim was incomplete; no rows claimed and no harness injection attempted"
-            );
-            false
-        }
-        Err(error) => {
-            tracing::error!(%error, %session, "atomic delivery batch claim failed");
-            false
-        }
+        Ok(affected) if affected == expected => Ok(()),
+        Ok(affected) => Err(format!(
+            "delivery batch claim was incomplete (expected {expected}, affected {affected})"
+        )),
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -1234,9 +1446,12 @@ async fn handle_pending_during_active_turn(
     };
     match delivery_action_with_native_queue(timing, true, steer_capability, accepts_queue) {
         DeliveryAction::NativeQueue | DeliveryAction::NativeSteer => {
-            if !claim_batch(session, inbox, &batch).await {
-                deps.bell.ring(session);
-                return MidTurnHandoffOutcome::default();
+            if let Err(reason) = claim_batch(session, inbox, &batch).await {
+                return MidTurnHandoffOutcome {
+                    redrive_at_boundary: true,
+                    claim_failure: Some((reason, batch)),
+                    ..Default::default()
+                };
             }
             match queue_claimed_batch(session, deps, inbox, &batch).await {
                 QueueBatchOutcome::Delivered => MidTurnHandoffOutcome::default(),
@@ -1542,9 +1757,19 @@ fn settle_natively_queued_batch(
             // A delivery that held after its paste ended with the paste taken back and nothing
             // submitted: never dead-letter it; it goes back to the notified boundary for retry.
             Err(message) if message.starts_with("headed_pre_entry_deferred:") => {
+                let head = batch
+                    .message_ids
+                    .first()
+                    .map(|id| id.0.as_str())
+                    .unwrap_or("none");
                 tracing::info!(
                     target: "nexus_dispatch::loop",
+                    event = "delivery.queue.deferred",
+                    outcome = "held",
+                    session_id = %session,
                     session = %session,
+                    client_message_id = head,
+                    message_id = head,
                     reason = %message,
                     count = batch.counts.total,
                     "held delivery ended unsubmitted; restoring the batch for retry"
@@ -1996,6 +2221,7 @@ async fn emit_sender_delivery_notices_with_ports(
             },
             created_at: nexus_common::now(),
             auto_reply: false,
+            relay: None,
         };
         let to_agent_id = sender_row.as_ref().and_then(|row| row.agent_id.as_deref());
         if let Err(error) = messages

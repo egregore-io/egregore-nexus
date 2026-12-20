@@ -126,6 +126,65 @@ class HookCodecTests(unittest.TestCase):
             with self.subTest(invalid=doc), self.assertRaises(RecorderError):
                 self.codec.validate_event(event("compaction-bad", doc), BINDING)
 
+    def test_created_at_ns_u64_decodes_and_normalizes_to_wire_safe_fields(self):
+        from nexus_pact_recorder.pipeline_codec import normalize_wire_row
+
+        stamp_ns = 1_797_552_352_586_952_924  # ~1.8e18 (> 2**53 - 1)
+        expected_ms = 1_797_552_352_586
+
+        # 1. Small and chunked hook records stamped with u64 created_at_ns decode cleanly.
+        for label, value in (
+            ("small", event("ns-small", {"kind": "text", "data": {"text": "hello"}})),
+            ("chunked", event("ns-chunked", {"kind": "plan", "data": {"text": "x" * 600_000, "entries": []}})),
+        ):
+            with self.subTest(case=label):
+                records = self.codec.encode_records(BINDING, value, GENERATION)
+                stamped = [{**row, "created_at_ns": stamp_ns} for row in records]
+                self.assertEqual(self.codec.decode_records(stamped, BINDING), value)
+
+                none_stamped = [{**row, "created_at_ns": None} for row in records]
+                self.assertEqual(self.codec.decode_records(none_stamped, BINDING), value)
+
+        # 2. Wire normalization converts u64 created_at_ns to decimal string + safe int created_at_ms.
+        base_record = self.codec.encode_records(BINDING, event("ns-wire"), GENERATION)[0]
+        row = {
+            "branch_id": "main",
+            "revision": 1,
+            "ordinal": 0,
+            "transaction_id": "tx_1",
+            "created_at_ns": stamp_ns,
+            "record": {**base_record, "created_at_ns": stamp_ns},
+        }
+        wire = normalize_wire_row(row)
+        self.assertEqual(wire["created_at_ns"], str(stamp_ns))
+        self.assertEqual(wire["created_at_ms"], expected_ms)
+        self.assertEqual(wire["record"]["created_at_ns"], str(stamp_ns))
+        self.assertEqual(wire["record"]["created_at_ms"], expected_ms)
+        self.assertIs(type(wire["record"]["created_at_ms"]), int)
+        self.assertLessEqual(wire["record"]["created_at_ms"], 2**53 - 1)
+        wire_json = encode_response(wire).decode("utf-8")
+        self.assertIn(f'"created_at_ns":"{stamp_ns}"', wire_json)
+        self.assertNotIn(f'"created_at_ns":{stamp_ns}', wire_json)
+
+        wire_none = normalize_wire_row({**row, "created_at_ns": None, "record": {**base_record, "created_at_ns": None}})
+        self.assertIsNone(wire_none["created_at_ns"])
+        self.assertNotIn("created_at_ms", wire_none)
+        self.assertIsNone(wire_none["record"]["created_at_ns"])
+        self.assertNotIn("created_at_ms", wire_none["record"])
+
+        # 3. Invalid outer created_at_ns values fail closed.
+        for bad_ts in (-1, 2**64, True, 1.5, str(stamp_ns)):
+            with self.subTest(bad_ts=bad_ts), self.assertRaises(RecorderError) as ctx:
+                self.codec.decode_records([{**base_record, "created_at_ns": bad_ts}], BINDING)
+            self.assertEqual(ctx.exception.code, "corrupt_evidence")
+
+        # 4. Payload integers STILL enforce the strict 2**53 - 1 JS safe-integer limit.
+        unsafe_payload = copy.deepcopy(base_record)
+        unsafe_payload["payload"]["event"]["document"]["data"]["unsafeInt"] = stamp_ns
+        with self.assertRaises(RecorderError) as ctx:
+            self.codec.decode_records([unsafe_payload], BINDING)
+        self.assertEqual(ctx.exception.code, "invalid_request")
+
 
 if __name__ == "__main__":
     unittest.main()

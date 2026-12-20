@@ -452,6 +452,7 @@ async fn graceful_shutdown_cancels_delivery_loops_before_killing_adapters() {
         },
         created_at: nexus_common::now(),
         auto_reply: false,
+        relay: None,
     };
     nexus_store::repos::Messages::new(&store)
         .insert(&message)
@@ -1206,6 +1207,7 @@ async fn daemon_boot_replays_one_unsettled_delivery_and_auto_wakes_its_target() 
             },
             created_at: 10,
             auto_reply: false,
+            relay: None,
         };
         DeliveryObligations::new(&store)
             .insert(NewDeliveryObligation {
@@ -2181,6 +2183,7 @@ fn external_ttl_recovery_preserves_owner_timing_and_rejects_invalid_capsules() {
                     },
                     created_at: 17,
                     auto_reply: false,
+                    relay: None,
                 };
                 let payload_json = if timing == "bad" {
                     "{".into()
@@ -2385,6 +2388,268 @@ fn external_ttl_recovery_preserves_owner_timing_and_rejects_invalid_capsules() {
     if let Err(error) = result {
         std::panic::resume_unwind(error);
     }
+}
+
+#[tokio::test]
+async fn daemon_ipc_thread_history_and_read_work_without_gateway() {
+    use nexus::daemon::daemon_ipc;
+    use nexus_contracts::{
+        DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, Kind, ThreadId, Tier,
+        DAEMON_IPC_PROTOCOL_VERSION,
+    };
+    use nexus_store::repos::routing_threads::RoutingThreads;
+    use nexus_store::repos::thread_history::flush;
+    use nexus_store::repos::{Agents, NewAgent, NewSession, Sessions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nexus.db");
+    let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
+    let store = Arc::new(daemon.compatibility_store());
+    let mut cfg = Config::default();
+    cfg.db_path = path.to_string_lossy().into_owned();
+    let state = AppState::wire(store.clone(), &cfg);
+
+    // Register two agents (member + outsider) and a thread; commit one message then purge transport.
+    for (aid, sid, name, ck) in [
+        ("a_member", "s_member", "member", "ck_member"),
+        ("a_outsider", "s_outsider", "outsider", "ck_outsider"),
+    ] {
+        Agents::new(&store)
+            .create(NewAgent {
+                agent_id: aid.into(),
+                project: "default".into(),
+                name: Some(name.into()),
+                default_harness: Some("claude".into()),
+                role: None,
+                tier: Some("agent".into()),
+                owner: None,
+            })
+            .await
+            .unwrap();
+        Sessions::new(&store)
+            .create(NewSession {
+                session_id: SessionId(sid.into()),
+                name: Some(name.into()),
+                agent: Some("claude".into()),
+                kind: "local.agent".into(),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: None,
+                client_key: Some(ck.into()),
+                cwd: None,
+                project: "default".into(),
+                transport: None,
+            })
+            .await
+            .unwrap();
+        Sessions::new(&store)
+            .set_agent_id(&SessionId(sid.into()), aid)
+            .await
+            .unwrap();
+    }
+
+    let tid = ThreadId("th_no_gw".into());
+    RoutingThreads::new(&store)
+        .upsert_thread(&tid, "core-room", "thread-proj", Some("a_member"), Some(10))
+        .await
+        .unwrap();
+    RoutingThreads::new(&store)
+        .add_member(&tid, "member", Some("a_member"))
+        .await
+        .unwrap();
+    let valid_prov = serde_json::json!({
+        "from": "owner",
+        "kind": "human",
+        "locality": "trusted",
+        "thread": "core-room"
+    })
+    .to_string();
+    store
+        .conn
+        .execute(
+            "INSERT INTO messages(message_id,kind,thread_id,from_name,from_agent_id,body,provenance,created_at,project)
+             VALUES('m_core_1','thread','th_no_gw','owner','a_member','survives without gateway',?1,1234,NULL)",
+            libsql::params![valid_prov.as_str()],
+        )
+        .await
+        .unwrap();
+    // Seed malformed/empty provenance rows directly in core_thread_messages (imported/corrupt case)
+    // plus an orphan thread row with empty project so we verify fail-closed errors instead of
+    // silently fabricating Local Agent provenance or caller.project!
+    store
+        .conn
+        .execute_batch("DELETE FROM messages;")
+        .await
+        .unwrap();
+    flush(&store).await;
+    daemon
+        .identity()
+        .conn
+        .execute_batch(
+            "INSERT INTO core_thread_messages
+               (message_id,kind,from_name,from_agent_id,thread_id,body,provenance_json,created_at,project)
+             VALUES
+               ('m_bad_prov','thread','member','a_member','th_no_gw','bad prov','{}',1235,'thread-proj'),
+               ('m_garb_prov','thread','member','a_member','th_no_gw','garb prov','not-json',1236,'thread-proj'),
+               ('m_no_proj','thread','owner','a_member','th_orphan','no proj','{\"from\":\"owner\",\"kind\":\"human\",\"locality\":\"local\"}',1237,NULL);
+             INSERT INTO routing_thread_members(thread_id,session_name,agent_id,joined_at,left_at)
+             VALUES('th_orphan','member','a_member',10,NULL);",
+        )
+        .await
+        .unwrap();
+
+    let agent_caller = |aid: &str, sid: &str, name: &str, ck: &str| DaemonIpcCaller {
+        name: Some(name.into()),
+        project: "default".into(),
+        session_id: Some(sid.into()),
+        agent_id: Some(aid.into()),
+        runtime_id: Some(sid.into()),
+        client_key: Some(ck.into()),
+        kind: Kind::Agent,
+        locality: Default::default(),
+        access: None,
+        principal_id: None,
+        tier: Tier::Agent,
+        device_authority: None,
+    };
+
+    // 1. Active member reads thread history & full message via daemon IPC with Gateway stopped.
+    //    Verifies actual provenance (human/trusted) and thread project ('thread-proj', NOT caller's
+    //    'default') are preserved verbatim!
+    let hist = daemon_ipc::handle_request(
+        &state,
+        "boot",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot".into(),
+            request_id: "r1".into(),
+            caller: Some(agent_caller("a_member", "s_member", "member", "ck_member")),
+            call: DaemonIpcCall::Query {
+                method: "history".into(),
+                params: serde_json::json!({ "thread": "core-room", "limit": 10 }),
+            },
+        },
+    )
+    .await;
+    assert!(hist.error.is_none(), "{:?}", hist.error);
+    assert_eq!(
+        hist.result.as_ref().unwrap()["entries"][0]["body"],
+        "survives without gateway"
+    );
+
+    let read = daemon_ipc::handle_request(
+        &state,
+        "boot",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot".into(),
+            request_id: "r2".into(),
+            caller: Some(agent_caller("a_member", "s_member", "member", "ck_member")),
+            call: DaemonIpcCall::Query {
+                method: "read".into(),
+                params: serde_json::json!({ "id": "m_core_1" }),
+            },
+        },
+    )
+    .await;
+    assert!(read.error.is_none(), "{:?}", read.error);
+    let read_val = read.result.as_ref().unwrap();
+    assert_eq!(read_val["body"], "survives without gateway");
+    assert_eq!(read_val["project"], "thread-proj");
+    assert_eq!(read_val["provenance"]["kind"], "human");
+    assert_eq!(read_val["provenance"]["locality"], "trusted");
+
+    // 1b. Malformed/empty provenance and missing project (no routing_threads.project) MUST fail
+    //     explicitly rather than fabricating Local Agent provenance or assigning caller.project!
+    for (req_id, mid, expected_fragment) in [
+        ("r2b", "m_bad_prov", "provenance"),
+        ("r2c", "m_garb_prov", "provenance"),
+        ("r2d", "m_no_proj", "project"),
+    ] {
+        let bad = daemon_ipc::handle_request(
+            &state,
+            "boot",
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: "boot".into(),
+                request_id: req_id.into(),
+                caller: Some(agent_caller("a_member", "s_member", "member", "ck_member")),
+                call: DaemonIpcCall::Query {
+                    method: "read".into(),
+                    params: serde_json::json!({ "id": mid }),
+                },
+            },
+        )
+        .await;
+        let err = bad
+            .error
+            .unwrap_or_else(|| panic!("unrepresentable row {mid} must fail explicitly"));
+        assert!(
+            err.message.contains(expected_fragment),
+            "expected '{expected_fragment}' error for {mid}, got: {}",
+            err.message
+        );
+    }
+
+    // 2. Non-member is refused fail-closed on both history and read.
+    for (req_id, method, params) in [
+        (
+            "r3",
+            "history",
+            serde_json::json!({ "thread": "core-room", "limit": 10 }),
+        ),
+        ("r4", "read", serde_json::json!({ "id": "m_core_1" })),
+    ] {
+        let denied = daemon_ipc::handle_request(
+            &state,
+            "boot",
+            DaemonIpcRequest {
+                version: DAEMON_IPC_PROTOCOL_VERSION,
+                token: "boot".into(),
+                request_id: req_id.into(),
+                caller: Some(agent_caller(
+                    "a_outsider",
+                    "s_outsider",
+                    "outsider",
+                    "ck_outsider",
+                )),
+                call: DaemonIpcCall::Query {
+                    method: method.into(),
+                    params,
+                },
+            },
+        )
+        .await;
+        assert_eq!(
+            denied.error.expect("outsider must be refused").code,
+            nexus_contracts::codes::UNAUTHORIZED
+        );
+    }
+
+    // 3. Soft-leaving immediately revokes daemon IPC history & read access for that member.
+    RoutingThreads::new(&store)
+        .remove_member(&tid, "member", Some("a_member"))
+        .await
+        .unwrap();
+    let departed = daemon_ipc::handle_request(
+        &state,
+        "boot",
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: "boot".into(),
+            request_id: "r5".into(),
+            caller: Some(agent_caller("a_member", "s_member", "member", "ck_member")),
+            call: DaemonIpcCall::Query {
+                method: "history".into(),
+                params: serde_json::json!({ "thread": "core-room", "limit": 10 }),
+            },
+        },
+    )
+    .await;
+    assert_eq!(
+        departed.error.expect("departed member must be refused").code,
+        nexus_contracts::codes::UNAUTHORIZED
+    );
 }
 
 /// A validated [`HarnessId`] from a literal (panics on invalid — test-only).

@@ -70,6 +70,10 @@ impl AppState {
                             "failed to backfill Claude resume ids during daemon boot"
                         );
                     }
+                    // Wait (bounded) for the proxy supervisor to settle on boot before adopting
+                    // surviving headed sessions so route restoration hits a ready proxy (T-1683).
+                    st.wait_for_proxy_boot_ready(std::time::Duration::from_secs(6))
+                        .await;
                     st.adopt_active_pty_runtimes().await;
                     // Membership was frozen after directory restoration, before ingress. Adoption
                     // and managed reconnects can still win: each candidate is checked again under
@@ -103,7 +107,15 @@ impl AppState {
                 guard,
                 st.model_reporting.initialize(),
                 async {
+                    st.reconcile_purged_agent_orphans_once().await?;
                     st.restore_runtime_identity_sessions_once().await?;
+                    if let Err(err) = st.plugin_manager.boot_reconcile_without_migrations().await {
+                        tracing::warn!(
+                            target: "nexus::boot",
+                            error = %err.message,
+                            "plugin manager pre-IPC boot reconciliation encountered an error"
+                        );
+                    }
                     // Store open, model init, and identity restoration remain strictly fatal.
                     // If ONLY startup-revive plan capture fails, start narrowly degraded with
                     // all recovery witnesses preserved and automatic recovery disabled.
@@ -126,6 +138,24 @@ impl AppState {
                     if st.is_startup_revive_degraded() {
                         return;
                     }
+                    // Always wait for post-IPC plugin storage migrations to finish before
+                    // launching or reviving any agent (independent of NEXUS_PROXY_ENABLED).
+                    // If the barrier times out while migrations are still pending, skip startup
+                    // revive/respawn rather than racing unmigrated capabilities.
+                    if !st
+                        .plugin_manager
+                        .wait_for_boot_migrations(std::time::Duration::from_secs(30))
+                        .await
+                    {
+                        tracing::error!(
+                            target: nexus_common::STRUCTURED_EVENT_TARGET,
+                            event = "plugin.lifecycle.boot_migration_wait_timeout_skip_revive",
+                            "boot plugin storage migrations timed out; skipping startup revive/respawn to avoid bypassing unmigrated capabilities"
+                        );
+                        return;
+                    }
+                    st.wait_for_proxy_boot_ready(std::time::Duration::from_secs(6))
+                        .await;
                     st.start_startup_revive_coordinator().await;
                     st.respawn_pending_agents_before(boot_pending_cutoff).await;
                 },
@@ -217,6 +247,15 @@ impl AppState {
                 break;
             }
             if supervisor.bound_harness_alive(&sid) == Some(false) {
+                tracing::warn!(
+                    target: "nexus::presence",
+                    event = "session.dead_probe",
+                    outcome = "error",
+                    session_id = %sid,
+                    agent = %row.name.as_deref().unwrap_or(""),
+                    prior_presence = %row.presence.as_deref().unwrap_or("unknown"),
+                    "bound harness process is no longer alive"
+                );
                 if row.presence.as_deref() == Some("not_responding") {
                     // Preserve `not_responding` set by periodic health / startup-revive; only
                     // reap the exited backend handle without overwriting presence to `offline`.
@@ -627,6 +666,11 @@ impl AppState {
             // pass independent of the slower durable presence/mail cadence.
             let mut reap_tick = tokio::time::interval(std::time::Duration::from_secs(1));
             reap_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Shared 5-second activity-based liveness pass across all harnesses (T-1147).
+            let mut activity_tick = tokio::time::interval(
+                crate::daemon::activity_liveness::DEFAULT_ACTIVITY_CHECK_INTERVAL,
+            );
+            activity_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     biased;
@@ -634,6 +678,11 @@ impl AppState {
                     _ = reap_tick.tick() => {
                         if st.presence.is_background_offline_fenced() { break; }
                         if let Some(supervisor) = &st.pty { supervisor.reap_exited_owned_children(); }
+                        continue;
+                    }
+                    _ = activity_tick.tick() => {
+                        if st.presence.is_background_offline_fenced() { break; }
+                        st.reconcile_activity_liveness_once().await;
                         continue;
                     }
                     _ = tick.tick() => {}
@@ -660,6 +709,145 @@ impl AppState {
             .presence_reconciler
             .lock()
             .expect("presence reconciler handle poisoned") = Some(handle);
+    }
+
+    /// Run one 4-step activity-based liveness reconciliation pass across all active online/busy
+    /// agent sessions (T-1147), plus the separate evidence-backed wedge check for long-silent busy
+    /// sessions. `needs_setup` and `offline` sessions are preserved untouched.
+    pub async fn reconcile_activity_liveness_once(&self) {
+        use crate::daemon::activity_liveness::{
+            evaluate_activity_liveness, is_activity_managed_presence,
+        };
+        use crate::daemon::idle::split_live_background_work;
+        use crate::daemon::wedge_check::{
+            evaluate_wedge_check, WedgeCheckOutcome, WedgeEvidence,
+            DEFAULT_WEDGE_CHECK_THRESHOLD_SECS,
+        };
+        use nexus_contracts::Presence;
+
+        let now_ms = nexus_common::now();
+        let sessions = match Sessions::new(&self.store).list_all().await {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(
+                    target: "nexus::presence",
+                    error = %error,
+                    "T-1147 activity liveness pass failed to list sessions"
+                );
+                return;
+            }
+        };
+        let runtimes = AgentRuntimes::new(&self.store);
+        for row in sessions {
+            if !row.is_agent() || !is_activity_managed_presence(row.presence.as_deref()) {
+                continue;
+            }
+            let sid = &row.session_id;
+            let os_pid = runtimes
+                .find_by_runtime_id(&sid.0)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|rt| rt.os_pid)
+                .and_then(|p| u32::try_from(p).ok())
+                .filter(|p| *p > 0);
+            let subagent_entries = if let Some(pid) = os_pid {
+                let roots = vec![(sid.0.clone(), pid)];
+                self.subagents.snapshot_for_runtime(&sid.0, &roots)
+            } else {
+                self.subagents.snapshot_for_runtime(&sid.0, &[])
+            };
+            let (live_subagents, live_background_tasks) =
+                split_live_background_work(&subagent_entries);
+            let is_direct_non_proxy = !self.has_attached_proxy_route(sid)
+                && !self.activity_liveness.has_seen_proxy_traffic(&sid.0);
+            let native_turn_open =
+                self.agent.observe_turn(sid).state == nexus_contracts::TurnState::NativeOpen;
+            let snapshot = self.activity_liveness.snapshot_for_session(
+                &sid.0,
+                now_ms,
+                is_direct_non_proxy,
+                native_turn_open,
+                live_background_tasks,
+                live_subagents,
+            );
+            let status = evaluate_activity_liveness(&snapshot);
+            let target_presence = status.as_presence();
+            let current_token = row.presence.as_deref();
+            let target_token = match target_presence {
+                Presence::Busy => "busy",
+                Presence::Online => "online",
+                _ => continue,
+            };
+            if current_token != Some(target_token)
+                && self
+                    .ws
+                    .sync_activity_presence(&self.store, sid, target_presence)
+                    .await
+            {
+                tracing::debug!(
+                    target: "nexus::presence",
+                    session_id = %sid.0,
+                    from = current_token.unwrap_or("unknown"),
+                    to = target_token,
+                    activity_reason = status.reason(),
+                    "T-1147 activity liveness transition"
+                );
+            }
+
+            // Separate evidence-backed wedge check for sessions sitting busy with no recent
+            // activity past the silence threshold. Never diagnoses "wedged" on threshold alone.
+            if target_presence == Presence::Busy || current_token == Some("busy") {
+                if let Some(last_ms) = self.activity_liveness.last_activity_ms(&sid.0) {
+                    let elapsed_secs =
+                        u64::try_from(now_ms.saturating_sub(last_ms).max(0) / 1000).unwrap_or(0);
+                    if elapsed_secs >= DEFAULT_WEDGE_CHECK_THRESHOLD_SECS {
+                        let process_alive = self
+                            .agent
+                            .is_harness_alive(sid)
+                            .unwrap_or_else(|| os_pid.is_some_and(os_pid_is_alive));
+                        let accepting_input =
+                            self.agent.check_harness_input_health(sid).map(|health| {
+                                matches!(health, nexus_contracts::InputHealth::Healthy)
+                            });
+                        let evidence = WedgeEvidence {
+                            no_activity_secs: elapsed_secs,
+                            threshold_secs: DEFAULT_WEDGE_CHECK_THRESHOLD_SECS,
+                            process_alive,
+                            accepting_input,
+                            transcript_or_proxy_progressing: self
+                                .activity_liveness
+                                .has_recent_progress(&sid.0, now_ms),
+                            background_task_running: live_background_tasks > 0,
+                            subagent_running: live_subagents > 0,
+                        };
+                        match evaluate_wedge_check(evidence) {
+                            WedgeCheckOutcome::Active => {}
+                            WedgeCheckOutcome::NoActivityObserved { summary, .. } => {
+                                tracing::info!(
+                                    target: "nexus::presence",
+                                    session_id = %sid.0,
+                                    %summary,
+                                    "T-1147 silence observation (no diagnosis)"
+                                );
+                            }
+                            WedgeCheckOutcome::ConfirmedWedged {
+                                summary, evidence, ..
+                            } => {
+                                tracing::warn!(
+                                    target: "nexus::presence",
+                                    session_id = %sid.0,
+                                    %summary,
+                                    process_alive = evidence.process_alive,
+                                    accepting_input = ?evidence.accepting_input,
+                                    "T-1147 evidence-confirmed wedged session"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Periodically inspect bound headed screen models for onboarding/sign-in/trust setup screens
@@ -777,6 +965,31 @@ impl AppState {
                         "failed to transition session to needs_setup"
                     );
                 }
+                let screen_text = screen.contents();
+                let harness_name = match kind {
+                    crate::daemon::pty_supervisor::SetupScreenKind::AppServerTerminal => "codex",
+                    crate::daemon::pty_supervisor::SetupScreenKind::Tui(
+                        nexus_pty::TuiSubmitStrategy::Claude,
+                    ) => "claude",
+                    crate::daemon::pty_supervisor::SetupScreenKind::Tui(
+                        nexus_pty::TuiSubmitStrategy::Antigravity,
+                    ) => "agy",
+                    crate::daemon::pty_supervisor::SetupScreenKind::OpenCode => "opencode",
+                    crate::daemon::pty_supervisor::SetupScreenKind::Hermes => "hermes",
+                    crate::daemon::pty_supervisor::SetupScreenKind::Pi => "pi",
+                    crate::daemon::pty_supervisor::SetupScreenKind::None => "unknown",
+                };
+                if let Some(req) = crate::daemon::auth_sign_in::detect_sign_in_required(
+                    harness_name,
+                    &session,
+                    None,
+                    None,
+                    Some(&screen_text),
+                    None,
+                    None,
+                ) {
+                    crate::daemon::auth_sign_in::report_sign_in_required(self, req).await;
+                }
             } else if normal_prompt_confirmed {
                 let tracked_active = self
                     .setup_screen_active
@@ -802,6 +1015,12 @@ impl AppState {
                     self.setup_wake_context()
                         .on_setup_cleared(&session, Some(&screen))
                         .await;
+                    crate::daemon::auth_sign_in::clear_sign_in_if_active(
+                        self,
+                        &session,
+                        "Sign-in screen cleared",
+                    )
+                    .await;
                 } else if screen.delivery_stuck_reason().is_none()
                     && self
                         .delivery_stuck_active
@@ -885,28 +1104,170 @@ fn inspect_setup_screen(
     kind: crate::daemon::pty_supervisor::SetupScreenKind,
 ) -> Option<(bool, bool)> {
     use crate::daemon::pty_supervisor::SetupScreenKind;
-    use nexus_pty::{codex_prompt_rendered, detect_codex_setup_screen};
 
     if kind == SetupScreenKind::None || !screen.input_screen_available() {
         return None;
     }
     let contents = screen.contents();
-    let result = match kind {
+    Some(inspect_headed_setup_screen_text(kind, &contents))
+}
+
+fn is_transient_auth_loading(lower: &str) -> bool {
+    [
+        "signing in",
+        "logging in",
+        "authenticating",
+        "connecting...",
+        "loading...",
+        "verifying...",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
+fn has_interactive_prompt_line(contents: &str) -> bool {
+    contents.lines().rev().take(12).any(|line| {
+        let trimmed = line.trim();
+        // Match only bare/idle composer prompts — never TUI menu selection cursors like
+        // `❯ Anthropic` or `> OpenAI` on a provider/auth picker screen.
+        matches!(trimmed, "❯" | "›" | ">")
+    })
+}
+
+fn detect_opencode_setup_screen(lower: &str) -> bool {
+    [
+        "opencode auth",
+        "connect a provider",
+        "select a provider",
+        "choose a provider",
+        "enter api key",
+        "enter your api key",
+        "authentication required",
+        "login required",
+        "please sign in",
+        "sign in to",
+        "not logged in",
+        "oauth token expired",
+        "token expired",
+        "enter code",
+        "device code",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
+fn opencode_prompt_rendered(contents: &str, lower: &str) -> bool {
+    if contents.trim().is_empty() || is_transient_auth_loading(lower) {
+        return false;
+    }
+    has_interactive_prompt_line(contents)
+        || lower.contains("ask anything")
+        || (lower.contains("ctrl+p") && (lower.contains("commands") || lower.contains("tab")))
+}
+
+fn detect_hermes_setup_screen(lower: &str) -> bool {
+    [
+        "hermes login",
+        "hermes setup",
+        "select provider",
+        "select a provider",
+        "enter api key",
+        "enter your api key",
+        "authentication required",
+        "login required",
+        "please sign in",
+        "sign in to",
+        "not logged in",
+        "oauth token expired",
+        "token expired",
+        "enter code",
+        "device code",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
+fn hermes_prompt_rendered(contents: &str, lower: &str) -> bool {
+    if contents.trim().is_empty() || is_transient_auth_loading(lower) {
+        return false;
+    }
+    has_interactive_prompt_line(contents)
+        || lower.contains("type a message")
+        || lower.contains("ask hermes")
+}
+
+fn detect_pi_setup_screen(lower: &str) -> bool {
+    [
+        "pi login",
+        "please run /login",
+        "run /login",
+        "select provider",
+        "select a provider",
+        "enter api key",
+        "enter your api key",
+        "authentication required",
+        "login required",
+        "please sign in",
+        "sign in to",
+        "not logged in",
+        "oauth token expired",
+        "token expired",
+        "enter code",
+        "device code",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
+fn pi_prompt_rendered(contents: &str, lower: &str) -> bool {
+    if contents.trim().is_empty() || is_transient_auth_loading(lower) {
+        return false;
+    }
+    has_interactive_prompt_line(contents) || lower.contains("enter to send")
+}
+
+/// Pure text inspection for headed setup screens across all 6 harnesses (T-1737).
+/// Returns `(detected_setup_screen, normal_prompt_confirmed)`.
+pub fn inspect_headed_setup_screen_text(
+    kind: crate::daemon::pty_supervisor::SetupScreenKind,
+    contents: &str,
+) -> (bool, bool) {
+    use crate::daemon::pty_supervisor::SetupScreenKind;
+    use nexus_pty::{codex_prompt_rendered, detect_codex_setup_screen};
+
+    match kind {
         SetupScreenKind::Tui(strategy) => {
-            let setup = strategy.detect_operator_action(&contents).is_some();
+            let setup = strategy.detect_operator_action(contents).is_some();
             let ready = !setup
-                && strategy.prompt_rendered(&contents)
-                && strategy.blocking_dialog(&contents).is_none();
+                && strategy.prompt_rendered(contents)
+                && strategy.blocking_dialog(contents).is_none();
             (setup, ready)
         }
         SetupScreenKind::AppServerTerminal => {
-            let setup = detect_codex_setup_screen(&contents).is_some();
-            let ready = !setup && codex_prompt_rendered(&contents);
+            let setup = detect_codex_setup_screen(contents).is_some();
+            let ready = !setup && codex_prompt_rendered(contents);
             (setup, ready)
         }
-        SetupScreenKind::None => return None,
-    };
-    Some(result)
+        SetupScreenKind::OpenCode => {
+            let lower = contents.to_ascii_lowercase();
+            let prompt = opencode_prompt_rendered(contents, &lower);
+            let setup = !prompt && detect_opencode_setup_screen(&lower);
+            (setup, !setup && prompt)
+        }
+        SetupScreenKind::Hermes => {
+            let lower = contents.to_ascii_lowercase();
+            let prompt = hermes_prompt_rendered(contents, &lower);
+            let setup = !prompt && detect_hermes_setup_screen(&lower);
+            (setup, !setup && prompt)
+        }
+        SetupScreenKind::Pi => {
+            let lower = contents.to_ascii_lowercase();
+            let prompt = pi_prompt_rendered(contents, &lower);
+            let setup = !prompt && detect_pi_setup_screen(&lower);
+            (setup, !setup && prompt)
+        }
+        SetupScreenKind::None => (false, false),
+    }
 }
 
 #[derive(Clone)]
@@ -1051,4 +1412,28 @@ impl crate::daemon::routing_turn_exec::CodexSetupStateHook for SetupWakeContext 
         }
         self.on_setup_cleared(session, None).await;
     }
+}
+
+/// Probe actual OS process liveness for a positive PID (`kill(pid, 0)`).
+/// Returns `true` if the process exists (including `EPERM` for cross-owner), `false` on `ESRCH`.
+#[cfg(unix)]
+fn os_pid_is_alive(pid: u32) -> bool {
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if raw_pid <= 0 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` sends no signal; it only checks process existence.
+    let rc = unsafe { libc::kill(raw_pid, 0) };
+    if rc == 0 {
+        true
+    } else {
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
+#[cfg(not(unix))]
+fn os_pid_is_alive(pid: u32) -> bool {
+    pid > 0
 }

@@ -43,7 +43,7 @@ export async function addImPolicyRule(
   const resource = requiredText(input.resource, "resource");
   if (!resource.startsWith("im:")) throw new Error(`unsupported IM policy resource ${resource}`);
   await db.execute({
-    sql: `INSERT INTO im_policy (rule_id, account_id, subject, resource, action, effect, created_at)
+    sql: `INSERT INTO gateway_im_policy (rule_id, account_id, subject, resource, action, effect, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?)`,
     args: [ruleId, input.accountId?.trim() || null, subject, resource, input.action, input.effect, now],
   });
@@ -52,12 +52,12 @@ export async function addImPolicyRule(
 }
 
 export async function listImPolicyRules(db: SqlExecutor): Promise<ImPolicyRule[]> {
-  const rows = await db.execute("SELECT * FROM im_policy ORDER BY created_at, rule_id");
+  const rows = await db.execute("SELECT * FROM gateway_im_policy ORDER BY created_at, rule_id");
   return rows.rows.map(mapRule);
 }
 
 export async function removeImPolicyRule(db: SqlExecutor, ruleId: string): Promise<boolean> {
-  const result = await db.execute({ sql: "DELETE FROM im_policy WHERE rule_id = ?", args: [ruleId] });
+  const result = await db.execute({ sql: "DELETE FROM gateway_im_policy WHERE rule_id = ?", args: [ruleId] });
   return result.rowsAffected > 0;
 }
 
@@ -75,7 +75,7 @@ export async function evaluateImPolicy(
   query: ImPolicyQuery,
 ): Promise<ImPolicyDecision | undefined> {
   const rows = await db.execute({
-    sql: `SELECT * FROM im_policy
+    sql: `SELECT * FROM gateway_im_policy
           WHERE action = ? AND (account_id IS NULL OR account_id = ?)`,
     args: [query.action, query.accountId ?? ""],
   });

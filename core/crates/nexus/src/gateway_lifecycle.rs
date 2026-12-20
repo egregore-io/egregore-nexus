@@ -12,15 +12,16 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::cli::plugin_registry::{self, GatewayCheckoutLauncher};
 use crate::daemon::lifecycle::{self, DaemonPaths};
-use crate::lifecycle_process::{self, BoundedProcessError};
+use crate::lifecycle_process;
 
 pub const GATEWAY_INSTALL_HINT: &str = "Install it with npm install -g @egregore/nexus-gateway";
 const GATEWAY_READY_TIMEOUT: Duration = Duration::from_secs(60);
 const GATEWAY_HEALTH_IO_TIMEOUT: Duration = Duration::from_secs(3);
-const GATEWAY_MIGRATION_TIMEOUT: Duration = Duration::from_secs(120);
 #[cfg(windows)]
 const OS_HELPER_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(windows)]
 const HELPER_OUTPUT_LIMIT: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,7 +245,7 @@ impl GatewayPaths {
     pub fn resolve() -> Self {
         let home = DaemonPaths::resolve().home;
         Self {
-            discovery: home.join("gateway.json"),
+            discovery: plugin_registry::gateway_discovery_path(&home),
             log: home.join("gateway.log"),
             home,
         }
@@ -262,10 +263,6 @@ struct GatewayDiscovery {
 trait GatewayBackend: Send + Sync {
     fn resolve(&self) -> Result<GatewayInstallation, GatewayLifecycleError>;
     async fn ensure_daemon(&self) -> Result<(), GatewayLifecycleError>;
-    fn prepare_store(
-        &self,
-        installation: &GatewayInstallation,
-    ) -> Result<(), GatewayLifecycleError>;
     fn status(&self) -> GatewayRuntimeStatus;
     fn clear_stale(&self) -> Result<(), GatewayLifecycleError>;
     fn spawn(&self, installation: &GatewayInstallation) -> Result<(), GatewayLifecycleError>;
@@ -278,7 +275,6 @@ async fn start_with<B: GatewayBackend>(
 ) -> Result<GatewayRuntimeStatus, GatewayLifecycleError> {
     let installation = backend.resolve()?;
     backend.ensure_daemon().await?;
-    backend.prepare_store(&installation)?;
     match backend.status() {
         live @ GatewayRuntimeStatus::Live { .. } => return Ok(live),
         // A stale discovery PID can be reused after an OS/container restart. An unhealthy
@@ -299,7 +295,6 @@ async fn restart_with<B: GatewayBackend>(
 ) -> Result<GatewayRuntimeStatus, GatewayLifecycleError> {
     let installation = backend.resolve()?;
     backend.ensure_daemon().await?;
-    backend.prepare_store(&installation)?;
     match backend.status() {
         GatewayRuntimeStatus::Live { .. } => backend.stop(force)?,
         GatewayRuntimeStatus::Degraded { reason } => {
@@ -360,19 +355,6 @@ impl GatewayBackend for SystemGatewayBackend {
 
     async fn ensure_daemon(&self) -> Result<(), GatewayLifecycleError> {
         lifecycle::ensure_running().await.map_err(Into::into)
-    }
-
-    fn prepare_store(
-        &self,
-        installation: &GatewayInstallation,
-    ) -> Result<(), GatewayLifecycleError> {
-        fs::create_dir_all(&self.paths.home)?;
-        let mut command = gateway_command(installation);
-        command
-            .arg("--migrate-only")
-            .env("NEXUS_HOME", &self.paths.home)
-            .stdin(Stdio::null());
-        run_gateway_store_migration(&mut command, GATEWAY_MIGRATION_TIMEOUT)
     }
 
     fn status(&self) -> GatewayRuntimeStatus {
@@ -620,29 +602,6 @@ fn gateway_command(installation: &GatewayInstallation) -> Command {
     command
 }
 
-fn run_gateway_store_migration(
-    command: &mut Command,
-    timeout: Duration,
-) -> Result<(), GatewayLifecycleError> {
-    match lifecycle_process::run_bounded(
-        command,
-        "Gateway store migration",
-        timeout,
-        HELPER_OUTPUT_LIMIT,
-    ) {
-        Ok(_) => Ok(()),
-        Err(BoundedProcessError::Exit { status, stderr, .. }) => {
-            let stderr = String::from_utf8_lossy(&stderr).trim().to_string();
-            Err(GatewayLifecycleError::lifecycle(if stderr.is_empty() {
-                format!("Gateway store migration failed with {status}")
-            } else {
-                format!("Gateway store migration failed: {stderr}")
-            }))
-        }
-        Err(error) => Err(GatewayLifecycleError::lifecycle(error.to_string())),
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GatewayHealthProbe {
     storage: Option<GatewayStorageDiagnostics>,
@@ -661,21 +620,15 @@ struct GatewayHealthPayload {
     projection: Option<GatewayProjectionHealth>,
 }
 
+/// Core never reads Gateway-owned database or WAL files directly (T-1866).
+/// Storage diagnostics are reported by Gateway itself over `/api/v1/health` while live.
 pub(crate) fn read_offline_gateway_storage(
-    home: &Path,
+    _home: &Path,
 ) -> (
     Option<GatewayStorageDiagnostics>,
     Option<GatewayRetentionDiagnostics>,
 ) {
-    let (db_bytes, wal_bytes) = read_gateway_db_file_sizes(home);
-    let storage = db_bytes.map(|db_bytes| GatewayStorageDiagnostics {
-        db_bytes,
-        wal_bytes,
-        freelist_bytes: None,
-        auto_vacuum: None,
-        reclaim_needs_vacuum: false,
-    });
-    (storage, None)
+    (None, None)
 }
 
 pub(crate) fn probe_gateway_health_storage(
@@ -696,48 +649,18 @@ pub(crate) fn probe_gateway_health_projection(base_url: &str) -> Option<GatewayP
 }
 
 fn merge_gateway_storage(
-    home: &Path,
+    _home: &Path,
     probe: Option<GatewayHealthProbe>,
 ) -> (
     Option<GatewayStorageDiagnostics>,
     Option<GatewayRetentionDiagnostics>,
 ) {
-    let (db_file_bytes, wal_bytes) = read_gateway_db_file_sizes(home);
     match probe {
         Some(GatewayHealthProbe {
-            storage: Some(mut storage),
-            retention,
-            ..
-        }) => {
-            if storage.wal_bytes.is_none() {
-                storage.wal_bytes = wal_bytes;
-            }
-            (Some(storage), retention)
-        }
-        Some(GatewayHealthProbe {
-            storage: None,
-            retention,
-            ..
-        }) => {
-            let storage = db_file_bytes.map(|db_bytes| GatewayStorageDiagnostics {
-                db_bytes,
-                wal_bytes,
-                freelist_bytes: None,
-                auto_vacuum: None,
-                reclaim_needs_vacuum: false,
-            });
-            (storage, retention)
-        }
-        None => read_offline_gateway_storage(home),
+            storage, retention, ..
+        }) => (storage, retention),
+        None => (None, None),
     }
-}
-
-fn read_gateway_db_file_sizes(home: &Path) -> (Option<u64>, Option<u64>) {
-    let db_bytes = fs::metadata(home.join("gateway.db")).ok().map(|m| m.len());
-    let wal_bytes = fs::metadata(home.join("gateway.db-wal"))
-        .ok()
-        .map(|m| m.len());
-    (db_bytes, wal_bytes)
 }
 
 #[allow(dead_code)]
@@ -1264,8 +1187,8 @@ pub fn resolve_gateway_installation_with_exe(
     }
     searched.push(describe_path_search("nexus-gateway", path.as_deref()));
 
-    match find_repo_checkout_gateway_script(current_exe) {
-        RepoCheckoutGateway::Found(script) => {
+    match plugin_registry::resolve_gateway_checkout_launcher(current_exe) {
+        GatewayCheckoutLauncher::Found(script) => {
             let node_names: &[&str] = if windows {
                 &["node.exe", "node.cmd", "node.bat", "node"]
             } else {
@@ -1283,10 +1206,10 @@ pub fn resolve_gateway_installation_with_exe(
                 describe_path_search("node", path.as_deref())
             ));
         }
-        RepoCheckoutGateway::MissingScript(expected_script) => {
+        GatewayCheckoutLauncher::MissingScript(expected_script) => {
             searched.push(format!("repo checkout {}", expected_script.display()));
         }
-        RepoCheckoutGateway::NotInCheckout => {
+        GatewayCheckoutLauncher::NotInCheckout => {
             let exe_desc = current_exe
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "unknown".into());
@@ -1295,44 +1218,6 @@ pub fn resolve_gateway_installation_with_exe(
     }
 
     Err(GatewayLifecycleError::not_installed_searched(&searched))
-}
-
-enum RepoCheckoutGateway {
-    Found(PathBuf),
-    MissingScript(PathBuf),
-    NotInCheckout,
-}
-
-fn find_repo_checkout_gateway_script(current_exe: Option<&Path>) -> RepoCheckoutGateway {
-    let Some(current_exe) = current_exe else {
-        return RepoCheckoutGateway::NotInCheckout;
-    };
-    let mut missing_candidate = None;
-    let candidates = [
-        Some(current_exe.to_path_buf()),
-        fs::canonicalize(current_exe).ok(),
-    ];
-    for exe in candidates.into_iter().flatten() {
-        for ancestor in exe.ancestors() {
-            if ancestor.file_name() == Some(OsStr::new("target"))
-                && ancestor
-                    .parent()
-                    .is_some_and(|parent| parent.file_name() == Some(OsStr::new("core")))
-            {
-                if let Some(repo_root) = ancestor.parent().and_then(Path::parent) {
-                    let script = repo_root.join("gateway/scripts/nexus-gateway.mjs");
-                    if script.is_file() {
-                        return RepoCheckoutGateway::Found(absolutize_path(script));
-                    }
-                    missing_candidate.get_or_insert_with(|| absolutize_path(script));
-                }
-            }
-        }
-    }
-    match missing_candidate {
-        Some(script) => RepoCheckoutGateway::MissingScript(script),
-        None => RepoCheckoutGateway::NotInCheckout,
-    }
 }
 
 fn find_in_path(names: &[&str], path: Option<&OsStr>, windows: bool) -> Option<PathBuf> {

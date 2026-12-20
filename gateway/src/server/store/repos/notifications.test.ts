@@ -2,6 +2,7 @@ import { createClient, type Client } from "@libsql/client";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { migrateGatewayStore } from "../migrations";
+import { applyGatewayDurableTestSchema } from "../tests/durableTestSchema";
 import { getNotification, insertNotification } from "./notifications";
 
 describe("Gateway notification repository", () => {
@@ -9,6 +10,7 @@ describe("Gateway notification repository", () => {
   beforeEach(async () => {
     db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
   });
 
   it("round-trips explicit targets and optional source without registration", async () => {

@@ -41,7 +41,7 @@ use nexus_store::repos::sessions::{
 use nexus_store::repos::{
     agent_metadata_is_system_identity, AgentAccessGrants, AgentCredentials, AgentRef,
     AgentRuntimes, Agents, DeveloperEvents, IdentitySessions, NewAgent, NewAgentRuntime,
-    NewDeveloperEvent, NewSession, Sessions, AGENT_LIFECYCLE_TOPIC,
+    NewDeveloperEvent, NewIdentitySession, NewSession, Sessions, AGENT_LIFECYCLE_TOPIC,
 };
 use nexus_store::types::{AgentRow, SessionRow};
 use nexus_store::Store;
@@ -1853,6 +1853,29 @@ impl IdentityPort for Identity {
                     )
                         .await?;
                 }
+                // T-1656: Persist durable continuity capsules for externally drained service
+                // agents (`harness=other`, `transport=None`, e.g. build-queue / box-outbox) so
+                // their registered client_key survives daemon restarts on split-authority stores.
+                if self.store.has_split_authority()
+                    && row.agent.as_deref() == Some("other")
+                    && row.transport.is_none()
+                {
+                    if let Some(client_key) = row.client_key.clone() {
+                        IdentitySessions::new(&self.store)
+                            .upsert(NewIdentitySession {
+                                runtime_id: row.session_id.0.clone(),
+                                agent_id: agent_id.0.clone(),
+                                project: row.project.clone(),
+                                harness: "other".to_string(),
+                                mode: "external".to_string(),
+                                backend: None,
+                                cwd: row.cwd.clone(),
+                                native_resume_key: None,
+                                client_key: Some(client_key),
+                            })
+                            .await?;
+                    }
+                }
                 (Some(agent_id), credential_id)
             } else {
                 (None, None)
@@ -2209,6 +2232,8 @@ impl IdentityPort for Identity {
                     lifecycle_state,
                     dead_reason,
                     subagents: Vec::new(),
+                    turn_active: None,
+                    background_tasks: None,
                 });
             }
             Ok(MemberListResponse { members })

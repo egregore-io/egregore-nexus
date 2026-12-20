@@ -3105,7 +3105,11 @@ impl HookDecisionBroker {
                 ..
             } => {
                 let bytes = detector.answer_bytes_for_decision(&prompt_kind, &decision_outcome);
-                if bytes.is_empty() || surface.write_terminal_bytes(&bytes).is_err() {
+                if prompt_kind == "generic_needs_you" && bytes.is_empty() {
+                    // Generic "⚑ N needs you" attention cards intentionally send zero PTY
+                    // keystrokes; dismissing in Lens settles cleanly without mutating the terminal.
+                    active.responder.confirm_local_write();
+                } else if bytes.is_empty() || surface.write_terminal_bytes(&bytes).is_err() {
                     active.responder.mark_delivery_unknown();
                     delivery_failed = true;
                 } else {
@@ -4093,19 +4097,34 @@ fn nexus_bus_mcp_auto_allow_option_id(request: &PermissionRequestRecord) -> Opti
         .map(|opt| opt.option_id.clone())
 }
 
-fn agy_permission_allow_option_id(
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AgySettingsPermissionDecision {
+    None,
+    Allow(String),
+    Deny,
+}
+
+fn agy_permission_settings_decision(
     state_dir: Option<&Path>,
     request: &PermissionRequestRecord,
-) -> Option<String> {
-    if request.harness != "agy" || request.tool_call_id.starts_with("interaction_") {
-        return None;
+) -> AgySettingsPermissionDecision {
+    if request.harness != "agy"
+        || request.tool_call_id.starts_with("interaction_")
+        || request.tool_call_id.starts_with("agy-needs-you-")
+    {
+        return AgySettingsPermissionDecision::None;
     }
-    let allow_once = request
+    let Some(allow_once) = request
         .options
         .iter()
         .find(|opt| opt.kind == PermissionOptionKindSpec::AllowOnce)
-        .map(|opt| opt.option_id.clone())?;
-    let map = request.raw_input.as_ref()?.as_object()?;
+        .map(|opt| opt.option_id.clone())
+    else {
+        return AgySettingsPermissionDecision::None;
+    };
+    let Some(map) = request.raw_input.as_ref().and_then(Value::as_object) else {
+        return AgySettingsPermissionDecision::None;
+    };
 
     let mut allow_rules: Vec<String> = Vec::new();
     let mut deny_rules: Vec<String> = Vec::new();
@@ -4148,8 +4167,8 @@ fn agy_permission_allow_option_id(
     {
         collect_from_settings(&user_settings);
     }
-    if allow_rules.is_empty() {
-        return None;
+    if allow_rules.is_empty() && deny_rules.is_empty() {
+        return AgySettingsPermissionDecision::None;
     }
 
     let matches_mcp_rule = |rule: &str, server: &str, tool: &str| -> bool {
@@ -4211,26 +4230,26 @@ fn agy_permission_allow_option_id(
         raw_input_string_field(map, &["ToolName", "toolName", "tool_name"]),
     ) {
         if deny_rules.iter().any(|r| matches_mcp_rule(r, server, tool)) {
-            return None;
+            return AgySettingsPermissionDecision::Deny;
         }
         if allow_rules.iter().any(|r| matches_mcp_rule(r, server, tool)) {
-            return Some(allow_once);
+            return AgySettingsPermissionDecision::Allow(allow_once);
         }
-        return None;
+        return AgySettingsPermissionDecision::None;
     }
 
     if let Some(cmd) =
         raw_input_string_field(map, &["CommandLine", "commandLine", "command", "cmd"])
     {
         if deny_rules.iter().any(|r| matches_command_rule(r, cmd)) {
-            return None;
+            return AgySettingsPermissionDecision::Deny;
         }
         if allow_rules.iter().any(|r| matches_command_rule(r, cmd)) {
-            return Some(allow_once);
+            return AgySettingsPermissionDecision::Allow(allow_once);
         }
     }
 
-    None
+    AgySettingsPermissionDecision::None
 }
 
 /// [`HookDecisionPort`] for daemon-owned headless ACP runtimes (T-663 / T-771 / T-1178).
@@ -4319,11 +4338,18 @@ impl HookDecisionBroker {
         agent_id: &str,
         request: &PermissionRequestRecord,
     ) -> Option<(String, String)> {
+        if request.tool_call_id.starts_with("agy-needs-you-") {
+            return None;
+        }
+        let state_dir = self.records_path.parent().and_then(Path::parent);
+        let agy_settings_decision = agy_permission_settings_decision(state_dir, request);
+        if agy_settings_decision == AgySettingsPermissionDecision::Deny {
+            return None;
+        }
         if let Some(option_id) = nexus_bus_mcp_auto_allow_option_id(request) {
             return Some((option_id, "policy:nexus-bus-mcp".to_string()));
         }
-        let state_dir = self.records_path.parent().and_then(Path::parent);
-        if let Some(option_id) = agy_permission_allow_option_id(state_dir, request) {
+        if let AgySettingsPermissionDecision::Allow(option_id) = agy_settings_decision {
             return Some((option_id, "policy:agy-settings".to_string()));
         }
         if !request.tool_call_id.starts_with("interaction_") {
@@ -5353,10 +5379,14 @@ where
             match res {
                 Ok(outcome) => {
                     if let Some(wrapped) = format(&outcome) {
-                        let hso = wrapped.get("hookSpecificOutput").cloned().unwrap_or(Value::Null);
+                        let wire = if let Some(hso) = wrapped.get("hookSpecificOutput") {
+                            json!({ "requestId": request_id, "hookSpecificOutput": hso })
+                        } else {
+                            json!({ "requestId": request_id, "hookOutput": wrapped })
+                        };
                         write_line_bounded(
                             write_half,
-                            &json!({ "requestId": request_id, "hookSpecificOutput": hso }),
+                            &wire,
                             shutdown,
                             write_timeout,
                         )

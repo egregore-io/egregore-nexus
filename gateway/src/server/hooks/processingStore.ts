@@ -112,6 +112,8 @@ export class ProcessingStore {
   readonly limits: ProcessingLimits;
   private tail = Promise.resolve();
   private queued = 0;
+  private lastJobSequence = 0;
+  private lastSideSequence = 0;
   constructor(private readonly db: Client, limits: Partial<ProcessingLimits> = {}) { this.limits = processingLimits(limits); }
   private run<T>(operation: (tx: Transaction) => Promise<T>): Promise<T> {
     // Control transactions have a separate small bound; side settlement cannot consume a
@@ -127,16 +129,16 @@ export class ProcessingStore {
   }
   private async jobs(tx: Transaction): Promise<StoredProcessingJob[]> {
     await this.validateBudget(tx, false);
-    const rows = (await tx.execute("SELECT * FROM processing_jobs ORDER BY sequence")).rows;
+    const rows = (await tx.execute("SELECT * FROM gateway_processing_jobs ORDER BY sequence")).rows;
     if (rows.length > this.limits.mainItems) integrity(); return rows.map(row => read<StoredProcessingJob>(row, false));
   }
   private async sides(tx: Transaction): Promise<StoredProcessingSideWork[]> {
     await this.validateBudget(tx, true);
-    const rows = (await tx.execute("SELECT * FROM processing_handoffs ORDER BY sequence")).rows;
+    const rows = (await tx.execute("SELECT * FROM gateway_processing_handoffs ORDER BY sequence")).rows;
     if (rows.length > this.limits.optionalItems) integrity(); return rows.map(row => read<StoredProcessingSideWork>(row, true));
   }
   private async validateBudget(tx: Transaction, side: boolean): Promise<void> {
-    const table = side ? "processing_handoffs" : "processing_jobs"; const l = this.limits;
+    const table = side ? "gateway_processing_handoffs" : "gateway_processing_jobs"; const l = this.limits;
     // Inspect counts/UTF8 sizes in SQLite before materializing potentially corrupt large JSON.
     const global = (await tx.execute(`SELECT COUNT(*) AS items,
       COALESCE(SUM(MAX(byte_count,length(CAST(record_json AS BLOB)))),0) AS bytes FROM ${table}`)).rows[0]!;
@@ -168,12 +170,23 @@ export class ProcessingStore {
     if (!(await this.budget(tx, record, replacing, side))) throw new ProcessingAdapterError("backpressure");
     const id = side ? (record as ProcessingSideWork).payload.handoffId : (record as ProcessingJob).request.invocationId;
     const lane = side ? `${destinationKey((record as ProcessingSideWork).payload.destination)}:${processingLane((record as ProcessingSideWork).payload)}` : processingLane((record as ProcessingJob).request);
-    const table = side ? "processing_handoffs" : "processing_jobs"; const idColumn = side ? "handoff_id" : "invocation_id";
+    const table = side ? "gateway_processing_handoffs" : "gateway_processing_jobs"; const idColumn = side ? "handoff_id" : "invocation_id";
     const json = processingJson(record);
+    let nextSequence = 0;
+    if (!replacing) {
+      const seqRow = (await tx.execute(`SELECT COALESCE(MAX(sequence), 0) AS max_seq FROM ${table}`)).rows[0];
+      const maxSeq = Number(seqRow?.max_seq ?? 0);
+      const prev = side ? this.lastSideSequence : this.lastJobSequence;
+      nextSequence = Math.max(maxSeq, prev) + 1;
+    }
     const result = await tx.execute({ sql: replacing ? `UPDATE ${table} SET record_json=?,record_digest=?,byte_count=? WHERE ${idColumn}=?`
-      : `INSERT INTO ${table}(record_json,record_digest,byte_count,${idColumn},lane) VALUES(?,?,?,?,?)`,
-      args: replacing ? [json, digest(json), bytes(record, id, lane), id] : [json, digest(json), bytes(record, id, lane), id, lane] });
+      : `INSERT INTO ${table}(sequence,record_json,record_digest,byte_count,${idColumn},lane) VALUES(?,?,?,?,?,?)`,
+      args: replacing ? [json, digest(json), bytes(record, id, lane), id] : [nextSequence, json, digest(json), bytes(record, id, lane), id, lane] });
     if (result.rowsAffected !== 1) integrity();
+    if (!replacing) {
+      if (side) this.lastSideSequence = nextSequence;
+      else this.lastJobSequence = nextSequence;
+    }
   }
   admit(raw: unknown): Promise<StoredProcessingJob> {
     const request = parseProcessingRequest(raw);
@@ -242,7 +255,7 @@ export class ProcessingStore {
       if (row.request.generation !== raw.generation || (row.prepared
         ? raw.preparedDigest !== row.prepared.preparedDigest || Object.hasOwn(raw, "workDigest")
         : raw.workDigest !== row.workDigest || Object.hasOwn(raw, "preparedDigest"))) throw new ProcessingAdapterError("identity_mismatch");
-      await tx.execute({ sql: "DELETE FROM processing_jobs WHERE invocation_id=?", args: [raw.invocationId] });
+      await tx.execute({ sql: "DELETE FROM gateway_processing_jobs WHERE invocation_id=?", args: [raw.invocationId] });
     });
   }
   updateHandoff(id: string, change: Pick<ProcessingSideWork, "attempts" | "nextRetry" | "state" | "error">): Promise<void> {
@@ -257,7 +270,7 @@ export class ProcessingStore {
     return this.run(async tx => {
       const row = (await this.sides(tx)).find(side => side.payload.handoffId === id);
       if (!row || row.state === "pending") throw new ProcessingAdapterError("invalid_request");
-      await tx.execute({ sql: "DELETE FROM processing_handoffs WHERE handoff_id=?", args: [id] });
+      await tx.execute({ sql: "DELETE FROM gateway_processing_handoffs WHERE handoff_id=?", args: [id] });
     });
   }
 }

@@ -84,6 +84,9 @@ struct ReadCaller {
 pub struct AttachRevivePlan {
     /// The compatibility session row being revived.
     pub session_id: SessionId,
+    /// Stable agent identity id when this runtime belongs to a registered agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     /// Addressable agent name to reuse for the revived runtime.
     pub name: String,
     /// Project that owns the revived runtime.
@@ -421,6 +424,8 @@ impl ReadClient {
                 lifecycle_state,
                 dead_reason,
                 subagents: Vec::new(),
+                turn_active: None,
+                background_tasks: None,
             });
         }
         Ok(MemberListResponse { members })
@@ -728,10 +733,54 @@ impl ReadClient {
         };
         Ok(AttachRevivePlan {
             session_id: row.session_id,
+            agent_id: row.agent_id,
             name: row_name,
             project: row.project,
             spawn,
         })
+    }
+
+    /// Return the Nexus home path associated with this read client.
+    pub fn nexus_home_path(&self) -> PathBuf {
+        match &self.backend {
+            ReadClientBackend::Daemon(home) => home.clone(),
+            ReadClientBackend::DirectStore(_) => crate::daemon::lifecycle::nexus_home(),
+        }
+    }
+
+    /// Return `true` when `(agent_id, harness)` already has a row in `account_bindings`.
+    pub async fn has_account_binding(
+        &self,
+        agent_id: &str,
+        harness: &str,
+    ) -> Result<bool, ContractError> {
+        let Ok(canonical) = nexus_store::repos::canonical_harness_name(harness) else {
+            return Ok(true);
+        };
+        match &self.backend {
+            ReadClientBackend::Daemon(_) => {
+                let value: serde_json::Value = self
+                    .daemon_query(
+                        "account_binding.get",
+                        &serde_json::json!({
+                            "agentId": agent_id,
+                            "harness": canonical,
+                        }),
+                    )
+                    .await?;
+                Ok(value
+                    .get("bindings")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|arr| !arr.is_empty()))
+            }
+            ReadClientBackend::DirectStore(store) => {
+                let row = nexus_store::repos::AccountBindings::new(store)
+                    .get_one(agent_id, canonical)
+                    .await
+                    .map_err(store_err)?;
+                Ok(row.is_some())
+            }
+        }
     }
 
     fn attach_revive_backend(kind: &HarnessId) -> Option<String> {
@@ -1469,6 +1518,12 @@ impl ReadCaller {
     }
 }
 
+/// Resolve the ambient CLI caller identity in `DaemonIpcCaller` wire format (for CLI commands
+/// invoking operator-gated daemon IPC such as `plugin.enable` / `plugin.upgrade`).
+pub(crate) fn ambient_daemon_ipc_caller() -> Result<DaemonIpcCaller, ContractError> {
+    Ok(ReadCaller::from_env()?.to_ipc())
+}
+
 fn tier_from_store(value: &str) -> Tier {
     Tier::from_stored(value)
 }
@@ -1520,6 +1575,8 @@ fn runtime_summary_from_row(row: AgentRuntimeRow) -> AgentRuntimeSummary {
         model_report: row.model_report,
         supervision_report: None,
         subagents: Vec::new(),
+        turn_active: None,
+        background_tasks: None,
     }
 }
 

@@ -769,6 +769,7 @@ async fn thread_and_multi_origin_batch_send_one_reply_per_distinct_origin() {
         },
         created_at: now_ms,
         auto_reply: false,
+        relay: None,
     };
     let design_tid = Threads::new(&store)
         .find_active_by_name("default", "design")
@@ -796,6 +797,7 @@ async fn thread_and_multi_origin_batch_send_one_reply_per_distinct_origin() {
         },
         created_at: now_ms,
         auto_reply: false,
+        relay: None,
     };
     let operator_aid = operator_case.agent_id.as_ref().map(|id| id.0.as_str());
     let alice_aid = alice.agent_id.as_ref().map(|id| id.0.as_str());
@@ -829,6 +831,7 @@ async fn thread_and_multi_origin_batch_send_one_reply_per_distinct_origin() {
                 body: "ping 1".into(),
                 truncated: false,
                 auto_reply: false,
+                relay: None,
             },
             BatchMessage {
                 id: MessageId("m_e2".into()),
@@ -840,6 +843,7 @@ async fn thread_and_multi_origin_batch_send_one_reply_per_distinct_origin() {
                 body: "ping 2".into(),
                 truncated: false,
                 auto_reply: false,
+                relay: None,
             },
             BatchMessage {
                 id: MessageId("m_a1".into()),
@@ -851,6 +855,7 @@ async fn thread_and_multi_origin_batch_send_one_reply_per_distinct_origin() {
                 body: "ping alice".into(),
                 truncated: false,
                 auto_reply: false,
+                relay: None,
             },
         ],
         threads: vec![BatchMessage {
@@ -863,6 +868,7 @@ async fn thread_and_multi_origin_batch_send_one_reply_per_distinct_origin() {
             body: "thread question".into(),
             truncated: false,
             auto_reply: false,
+            relay: None,
         }],
         dm_message_ids: vec![
             MessageId("m_e1".into()),
@@ -1071,6 +1077,7 @@ async fn mode_off_humans_all_and_loop_guard_and_provenance() {
             body: "ping".into(),
             truncated: false,
             auto_reply: true,
+            relay: None,
         }],
         threads: vec![],
         dm_message_ids: vec![MessageId("m_ar".into())],
@@ -1374,6 +1381,7 @@ async fn async_acp_tool_call_reset_and_remote_human_dm_gateway_routing() {
         },
         created_at: now_ms,
         auto_reply: false,
+        relay: None,
     };
     Messages::new(&store).insert(&msg).await.unwrap();
     let batch = NexusBatch {
@@ -1392,6 +1400,7 @@ async fn async_acp_tool_call_reset_and_remote_human_dm_gateway_routing() {
             body: "check my PR".into(),
             truncated: false,
             auto_reply: false,
+            relay: None,
         }],
         threads: vec![],
         dm_message_ids: vec![MessageId("m_in_remote".into())],
@@ -2380,6 +2389,7 @@ async fn policy_read_errors_fail_closed() {
         },
         created_at: nexus_common::now(),
         auto_reply: false,
+        relay: None,
     };
     Messages::new(&store).insert(&inbound_msg).await.unwrap();
     let batch = NexusBatch {
@@ -2398,6 +2408,7 @@ async fn policy_read_errors_fail_closed() {
             body: "hello".into(),
             truncated: false,
             auto_reply: false,
+            relay: None,
         }],
         threads: vec![],
         dm_message_ids: vec![inbound_msg.id.clone()],
@@ -2494,6 +2505,7 @@ async fn duplicate_check_fail_closed_pagination_and_overlap() {
                 },
                 created_at: nexus_common::now(),
                 auto_reply: false,
+                relay: None,
             })
             .await
             .unwrap();
@@ -2540,6 +2552,7 @@ async fn duplicate_check_fail_closed_pagination_and_overlap() {
                         body: "hello".into(),
                         truncated: false,
                         auto_reply: false,
+                        relay: None,
                     }],
                     threads: vec![],
                     dm_message_ids: vec![msg_id.clone()],
@@ -2702,6 +2715,7 @@ async fn duplicate_check_fail_closed_pagination_and_overlap() {
             },
             created_at: nexus_common::now(),
             auto_reply: false,
+            relay: None,
         })
         .await
         .unwrap();
@@ -2721,6 +2735,7 @@ async fn duplicate_check_fail_closed_pagination_and_overlap() {
             body: "remote question".into(),
             truncated: false,
             auto_reply: false,
+            relay: None,
         }],
         threads: vec![],
         dm_message_ids: vec![in_id.clone()],
@@ -3990,6 +4005,7 @@ async fn witness_overflow_and_turn_isolation() {
                 },
                 created_at: nexus_common::now(),
                 auto_reply: false,
+                relay: None,
             })
             .await
             .unwrap();
@@ -4011,6 +4027,7 @@ async fn witness_overflow_and_turn_isolation() {
             body: body.into(),
             truncated: false,
             auto_reply: false,
+            relay: None,
         }],
         threads: vec![],
         dm_message_ids: vec![msg_id.clone()],
@@ -4356,6 +4373,7 @@ async fn same_session_held_a_and_queued_b_preserves_witness_ownership() {
             },
             created_at: nexus_common::now(),
             auto_reply: false,
+            relay: None,
         };
         Messages::new(&store)
             .insert_with_agents(&b_msg, Some(&aid_b), Some(&aid_a))
@@ -4377,6 +4395,7 @@ async fn same_session_held_a_and_queued_b_preserves_witness_ownership() {
                 body: "trigger B".into(),
                 truncated: false,
                 auto_reply: false,
+                relay: None,
             }],
             threads: vec![],
             dm_message_ids: vec![b_msg.id.clone()],
@@ -4542,6 +4561,7 @@ async fn same_session_held_a_and_dropped_queued_b_preserves_a_witness() {
         },
         created_at: nexus_common::now(),
         auto_reply: false,
+        relay: None,
     };
     Messages::new(&store)
         .insert_with_agents(&b_msg, Some(&aid_b), Some(&aid_a))
@@ -4563,6 +4583,7 @@ async fn same_session_held_a_and_dropped_queued_b_preserves_a_witness() {
             body: "trigger B drop".into(),
             truncated: false,
             auto_reply: false,
+            relay: None,
         }],
         threads: vec![],
         dm_message_ids: vec![b_msg.id.clone()],
@@ -4734,6 +4755,7 @@ async fn real_engine_same_session_held_a_queued_and_dropped_b() {
             },
             created_at: nexus_common::now(),
             auto_reply: false,
+            relay: None,
         };
         let batch = NexusBatch {
             counts: BatchCounts {
@@ -4751,6 +4773,7 @@ async fn real_engine_same_session_held_a_queued_and_dropped_b() {
                 body: body.into(),
                 truncated: false,
                 auto_reply: false,
+                relay: None,
             }],
             threads: vec![],
             dm_message_ids: vec![msg.id.clone()],
@@ -4903,6 +4926,7 @@ async fn late_old_completion_and_abort_after_replacement() {
             },
             created_at: nexus_common::now(),
             auto_reply: false,
+            relay: None,
         };
         let batch = NexusBatch {
             counts: BatchCounts {
@@ -4920,6 +4944,7 @@ async fn late_old_completion_and_abort_after_replacement() {
                 body: body.into(),
                 truncated: false,
                 auto_reply: false,
+                relay: None,
             }],
             threads: vec![],
             dm_message_ids: vec![msg.id.clone()],
@@ -5082,6 +5107,7 @@ async fn cap_loss_and_missing_witness_fail_closed() {
                 body: "cap test".into(),
                 truncated: false,
                 auto_reply: false,
+                relay: None,
             }],
             threads: vec![],
             dm_message_ids: vec![id.clone()],

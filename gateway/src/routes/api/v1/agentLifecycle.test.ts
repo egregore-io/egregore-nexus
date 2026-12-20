@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { makeDispatch } from "./$";
 import { resolveGatewayCaller } from "@server/auth/requestIdentity";
-import { seedDb } from "@drizzle/__mocks__/seedDb";
+import { seedDb } from "@drizzle/fixtures/seedDb";
 import type { ReadDb } from "@drizzle/client";
 import { Kind, Locality, Tier } from "@shared/types";
 import type { CommandIntentSender, GatewayCallerIdentity } from "@server/api/http";

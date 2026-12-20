@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { createClient } from "@libsql/client";
 import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -27,6 +28,7 @@ import {
 } from "../recording/hotCacheSqlite";
 import { createGatewayStore } from "../store/client";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyDurableHooksTestSchema } from "./test-fixtures/durableHooksSchema";
 import { GatewayHotCacheCursorRepo } from "../store/repos/hotCacheCursors";
 import { GatewayHookVerdictRepo, sha256Hex } from "../store/repos/hookVerdicts";
 
@@ -78,6 +80,7 @@ describe("BlockingOutboundGate + OutOfProcessBlockingHookRunner + hook_verdicts"
     const rootDir = makePrivateDir("nexus-s3-verdict-");
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
+    await applyDurableHooksTestSchema(db);
     const cursorRepo = new GatewayHotCacheCursorRepo(db);
     const verdictRepo = new GatewayHookVerdictRepo(db);
     const store = new HotCacheStore({ rootDir, cursorStore: cursorRepo });
@@ -290,6 +293,7 @@ process.stdin.on("end", () => {
       await (async () => {
         const db = createClient({ url: ":memory:" });
         await migrateGatewayStore(db);
+    await applyDurableHooksTestSchema(db);
         return db;
       })(),
     );
@@ -434,6 +438,7 @@ process.stdin.on("end", () => {
     const rootDir = makePrivateDir("nexus-s3-lane-iso-");
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
+    await applyDurableHooksTestSchema(db);
     const cursorRepo = new GatewayHotCacheCursorRepo(db);
     const store = new HotCacheStore({ rootDir, cursorStore: cursorRepo });
 
@@ -726,6 +731,7 @@ process.stdin.on("end", () => {
     const nexusHome = join(dir, "nexus-home");
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
+    await applyDurableHooksTestSchema(db);
     const cursorRepo = new GatewayHotCacheCursorRepo(db);
     const verdictRepo = new GatewayHookVerdictRepo(db);
     const store = new HotCacheStore({ rootDir: hotCacheDir, cursorStore: cursorRepo });
@@ -834,6 +840,7 @@ process.stdin.on("end", () => {
     const rootDir = makePrivateDir("nexus-s3-fanout-");
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
+    await applyDurableHooksTestSchema(db);
     const cursorRepo = new GatewayHotCacheCursorRepo(db);
     const verdictRepo = new GatewayHookVerdictRepo(db);
     const store = new HotCacheStore({ rootDir, cursorStore: cursorRepo });
@@ -989,6 +996,7 @@ process.stdin.on("end", () => {
   it("shares one HotCacheStore across disjoint gate:, fanout:, projection, and PACT lanes without cross-lane interference and recovers backlog cleanly", async () => {
     const dir = makePrivateDir("nexus-gate-shared-");
     const db = await createGatewayStore({ url: `file:${join(dir, "gateway.db")}` });
+    await applyDurableHooksTestSchema(db);
     const cursorRepo = new GatewayHotCacheCursorRepo(db);
     const verdictRepo = new GatewayHookVerdictRepo(db);
     const store = new HotCacheStore({ rootDir: join(dir, "hotcache"), cursorStore: cursorRepo });
@@ -1062,6 +1070,7 @@ process.stdin.on("end", () => {
   it("retains durable inactive floor on aborted close with uncommitted closed chunks so sibling consumers cannot prune them before restart", async () => {
     const dir = makePrivateDir("nexus-gate-abort-");
     const db = await createGatewayStore({ url: `file:${join(dir, "gateway.db")}` });
+    await applyDurableHooksTestSchema(db);
     const cursorRepo = new GatewayHotCacheCursorRepo(db);
     const store = new HotCacheStore({
       rootDir: join(dir, "hotcache"),

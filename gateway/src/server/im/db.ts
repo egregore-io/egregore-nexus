@@ -1,4 +1,5 @@
 import type { Client, Transaction } from "@libsql/client";
+import { emitGatewayLog } from "../logging/nexusLogsDb";
 
 /** Anything that can run one statement: a client or an open transaction. */
 export type SqlExecutor = Pick<Client, "execute"> | Pick<Transaction, "execute">;
@@ -17,18 +18,21 @@ export function optionalText(value: unknown): string | undefined {
  * IM display names, so a log export cannot leak conversation content.
  */
 export async function logImEvent(
-  db: SqlExecutor,
+  _db: SqlExecutor,
   level: "debug" | "info" | "warn",
   code: string,
   data: Record<string, string | number | boolean | undefined>,
-  now = Date.now(),
+  _now = Date.now(),
 ): Promise<void> {
   const conversation = typeof data.provider === "string" && typeof data.chatId === "string"
     ? `${data.provider}:${data.chatId}`
     : null;
-  await db.execute({
-    sql: `INSERT INTO logs (ts, level, scope, conversation_id, message, data)
-          VALUES (?, ?, 'im', ?, ?, ?)`,
-    args: [now, level, conversation, code, JSON.stringify({ code, ...data })],
+  emitGatewayLog({
+    level,
+    component: "gateway",
+    event: "gateway.im.event",
+    summary: `${code}${conversation ? ` (${conversation})` : ""}`,
+    client_message_id: typeof data.messageId === "string" ? data.messageId : undefined,
+    data: { code, ...data },
   });
 }

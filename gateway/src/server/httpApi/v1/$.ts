@@ -11,6 +11,7 @@
 // behavior (no caller) for routes that require one.
 
 import { randomUUID } from "node:crypto";
+import { readLiveCgroupAgentMemoryBytes } from "@server/api/adminMemoryUsage";
 import { handle } from "@server/api/router";
 import { canonicalApiPath } from "@server/api/canonicalPath";
 import type { ApiRequest, ReadDbGetter } from "@server/api/router";
@@ -84,6 +85,12 @@ import { makeAcpContextOwnerResolver } from "@server/acp/contextOwner";
 export { identityFromBearer, bearerFromAuthorization } from "@server/auth/requestIdentity";
 import { handleSessionEvents, type SessionEventsDeps } from "@server/stream/sessionEvents";
 import { handleMemberEvents } from "@server/stream/memberEvents";
+import {
+  handleLogsCatalogHttp,
+  handleLogsHttpIngest,
+  handleLogsHttpQuery,
+  handleLogsSseStream,
+} from "@server/logging/nexusLogsDb";
 import type { GatewayChangeBus } from "@server/store/changeBus";
 import { createDaemonSourceRegistry } from "@server/source/daemonRegistry";
 import {
@@ -137,6 +144,7 @@ import {
   acpInitialization,
   acpError,
   ACP_READ_METHODS,
+  NEXUS_SESSION_BACKGROUND_TASKS_LIST,
   type SessionAcpBackend,
 } from "@server/acp/session";
 import { gatewayPushEvents } from "@server/agui/pushEventsBus.mjs";
@@ -206,6 +214,19 @@ function isAcpRequestRespondPath(path: string, method: string): boolean {
     method.toUpperCase() === "POST" &&
     /^\/api\/v1\/sessions\/[^/]+\/acp-requests\/[^/]+\/respond$/.test(path)
   );
+}
+
+/** Operator auto-approve toggle; reads bounded body via readBoundedUtf8Body after auth checks. */
+function isAgentAutoApprovePutPath(path: string, method: string): boolean {
+  return (
+    method.toUpperCase() === "PUT" &&
+    /^\/api\/v1\/agents\/[^/]+\/permissions\/auto-approve$/.test(path.replace(/\/+$/, ""))
+  );
+}
+
+/** Local-only structured log ingest; reads bounded body inside handleLogsHttpIngest after auth checks. */
+function isLogsIngestPostPath(path: string, method: string): boolean {
+  return method.toUpperCase() === "POST" && path.replace(/\/+$/, "") === "/api/v1/logs";
 }
 
 /** Adapt the framework `Request` → the router's plain `ApiRequest`. */
@@ -291,8 +312,15 @@ const dbGetter: ReadDbGetter = () => getReadDbLazy();
 
 export interface DispatchDeps {
   sendNowAvailable?: () => Promise<boolean>;
+  agentAvatarAvailable?: () => Promise<boolean>;
   /** Best-effort daemon query returning live subagents keyed by runtimeId. */
   fetchRuntimeSubagents?: () => Promise<Record<string, RuntimeSubagentSummary[]>>;
+  /** Best-effort daemon query returning recently finished subagents (T-1523). */
+  fetchRecentSubagents?: (opts?: {
+    agentId?: string;
+    runtimeId?: string;
+    limit?: number;
+  }) => Promise<import("../api/http").RecentSubagentSummary[]>;
   /** Typed daemon query seam for settings and authenticated canonical metadata backfill. */
   daemonQuery?: <T = unknown>(
     method: string,
@@ -401,6 +429,9 @@ export interface DispatchDeps {
   tunnelClient?: () => TunnelClient | undefined;
   /** Gateway-primary RAM NowStore for synchronous Class A reads. */
   nowStore?: GatewayNowStore;
+  fetchAgentMemoryBytes?: () => Promise<Record<string, number>>;
+  proxyNexusHome?: string;
+  proxyEnv?: NodeJS.ProcessEnv;
 }
 
 // ── lazy real webconsole DB (mirrors the lazy read-DB pattern) ────────────────
@@ -418,6 +449,10 @@ const realDispatchDeps: DispatchDeps = {
     (await callDaemonQuery<{ available?: unknown }>(
       "local.daemon.sendNowCapability", {}, { timeoutMs: 500, caller: GATEWAY_SERVICE_IPC_CALLER },
     ))?.available === true,
+  agentAvatarAvailable: async () =>
+    (await callDaemonQuery<{ available?: unknown }>(
+      "local.daemon.agentAvatarCapability", {}, { timeoutMs: 500, caller: GATEWAY_SERVICE_IPC_CALLER },
+    ))?.available === true,
   fetchRuntimeSubagents: async () => {
     try {
       const result = await callDaemonQuery<{
@@ -428,6 +463,24 @@ const realDispatchDeps: DispatchDeps = {
         : {};
     } catch {
       return {};
+    }
+  },
+  fetchRecentSubagents: async (opts) => {
+    try {
+      const result = await callDaemonQuery<{
+        subagents?: import("../api/http").RecentSubagentSummary[];
+      }>(
+        "local.runtime.subagentsRecent",
+        {
+          ...(opts?.agentId ? { agentId: opts.agentId } : {}),
+          ...(opts?.runtimeId ? { runtimeId: opts.runtimeId } : {}),
+          ...(opts?.limit !== undefined ? { limit: opts.limit } : {}),
+        },
+        { timeoutMs: 250, caller: GATEWAY_SERVICE_IPC_CALLER },
+      );
+      return Array.isArray(result?.subagents) ? result.subagents : [];
+    } catch {
+      return [];
     }
   },
   daemonQuery: async <T = unknown>(
@@ -457,6 +510,14 @@ const realDispatchDeps: DispatchDeps = {
   recording: gatewayRecordingReader,
   tunnelClient: gatewayTunnelClient,
   nowStore: gatewayNowStore,
+  fetchAgentMemoryBytes: async () => {
+    const sessionToAgentId = new Map<string, string>();
+    for (const m of gatewayNowStore.getMembers({ includeOffline: true })) {
+      if (m.remote || !m.agentId) continue;
+      if (m.sessionId) sessionToAgentId.set(m.sessionId, m.agentId);
+    }
+    return readLiveCgroupAgentMemoryBytes({ sessionToAgentId });
+  },
   requireLocalSocket: true,
 };
 
@@ -554,7 +615,9 @@ export function makeDispatch(deps: DispatchDeps) {
       if (csrfFailure) return csrfFailure;
     }
     const skipBody = isAcpRequestRespondPath(canonicalPath, request.method)
-      || isAgentLifecyclePath(canonicalPath);
+      || isAgentLifecyclePath(canonicalPath)
+      || isAgentAutoApprovePutPath(canonicalPath, request.method)
+      || isLogsIngestPostPath(canonicalPath, request.method);
     const apiReq = await toApiRequest(request, { skipBody });
     apiReq.path = canonicalPath;
 
@@ -819,7 +882,7 @@ export function makeDispatch(deps: DispatchDeps) {
           const canonicalDb = await Promise.resolve().then(() => deps.canonicalDb!());
           const rows = await canonicalDb
             .execute({
-              sql: "SELECT metadata_json FROM identities WHERE agent_id = ? LIMIT 1",
+              sql: "SELECT metadata_json FROM identities_metadata_v1 WHERE agent_id = ? LIMIT 1",
               args: [targetAgentId],
             })
             .catch(() => ({ rows: [] as any[] }));
@@ -1296,7 +1359,10 @@ export function makeDispatch(deps: DispatchDeps) {
       const target = await canonicalAgentSessionTarget(canonicalDb, { agentId, sessionId, exact: true }).catch(() => undefined);
       if (!target?.sessionId) return json({ error: { code: "not_found", message: "exact agent session not found" } }, 404);
       const binding = { agentId, sessionId };
-      const write = apiReq.method === "POST" && !ACP_READ_METHODS.includes((recordBody(apiReq)?.method ?? "") as any);
+      const rpcMethodForWrite = typeof recordBody(apiReq)?.method === "string" ? String(recordBody(apiReq)?.method) : "";
+      const write = apiReq.method === "POST"
+        && !ACP_READ_METHODS.includes(rpcMethodForWrite as any)
+        && rpcMethodForWrite !== NEXUS_SESSION_BACKGROUND_TASKS_LIST;
       const rawObservedRuntimeId = await canonicalSessionRuntimeId(
         canonicalDb,
         agentId,
@@ -2225,6 +2291,51 @@ export function makeDispatch(deps: DispatchDeps) {
       });
     }
 
+    if (apiReq.method.toUpperCase() === "POST" && apiReq.path === "/api/v1/logs") {
+      if (!apiReq.caller) {
+        return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
+      }
+      if (!isLocalLogsIngestRequest(request, apiReq.caller, deps, mode)) {
+        return json({ error: { code: "forbidden", message: "local operator access required for logs ingest" } }, 403);
+      }
+      return handleLogsHttpIngest(request, { nexusHome: deps.commandIngress?.nexusHome });
+    }
+
+    if (
+      apiReq.method.toUpperCase() === "GET"
+      && (
+        apiReq.path === "/api/v1/logs"
+        || apiReq.path === "/api/v1/logs/stream"
+        || apiReq.path === "/api/v1/logs/catalog"
+      )
+    ) {
+      if (!apiReq.caller) {
+        return json({ error: { code: "unauthorized", message: "not logged in" } }, 401);
+      }
+      if (!isOperatorControlCaller(apiReq.caller) && !isOwnerPasskeyCaller(apiReq.caller)) {
+        return json({ error: { code: "forbidden", message: "operator access required for logs" } }, 403);
+      }
+      if (apiReq.path === "/api/v1/logs/catalog") {
+        return handleLogsCatalogHttp();
+      }
+      if (apiReq.path === "/api/v1/logs/stream") {
+        const logDb = deps.canonicalDb
+          ? await Promise.resolve().then(() => deps.canonicalDb!())
+          : await deps.db();
+        const boundRequest = await bindDeviceSseStream(
+          request,
+          apiReq.caller,
+          deps.deviceSessionHub ?? sharedDeviceSessionHub,
+          { db: logDb, now: deps.now },
+        );
+        if (boundRequest.signal.aborted && !request.signal.aborted) {
+          return json({ error: { code: "device_revoked", message: "device session is no longer active" } }, 403);
+        }
+        return handleLogsSseStream(boundRequest);
+      }
+      return handleLogsHttpQuery(request);
+    }
+
     const res = await handle(apiReq, {
       db: deps.readDb ?? dbGetter,
       canonicalDb: deps.canonicalDb,
@@ -2239,7 +2350,9 @@ export function makeDispatch(deps: DispatchDeps) {
       projectionStatus: deps.projectionStatus,
       storageStatus: deps.storageStatus,
       sendNowAvailable: isLocalOperatorWebAuthMode(mode) ? deps.sendNowAvailable : undefined,
+      agentAvatarAvailable: deps.agentAvatarAvailable,
       fetchRuntimeSubagents: deps.fetchRuntimeSubagents,
+      fetchRecentSubagents: deps.fetchRecentSubagents,
       transportStates: deps.transportStates,
       peerLinks: deps.peerLinks,
       peerBus: deps.peerBus,
@@ -2253,6 +2366,9 @@ export function makeDispatch(deps: DispatchDeps) {
       mcpAcl,
       mcpRoles,
       nowStore: deps.nowStore,
+      fetchAgentMemoryBytes: deps.fetchAgentMemoryBytes,
+      proxyNexusHome: deps.proxyNexusHome,
+      proxyEnv: deps.proxyEnv,
     });
     // Null-body statuses (204 from the MCP provider proxy) must not carry a body.
     if (res.status === 204) return new Response(null, { status: 204, headers: res.headers ?? {} });
@@ -2444,6 +2560,49 @@ function isLocalLinkAdminRequest(
   return caller.credentialFacet === "machine";
 }
 
+/**
+ * Local-only gate for `POST /api/v1/logs`. Unlike `isLocalLinkAdminRequest`, this never admits
+ * `isOwnerPasskeyCaller` (reachable remotely via relay/tunnel); callers must be local human admin
+ * on a direct loopback request without forwarded proxy headers.
+ */
+function isLocalLogsIngestRequest(
+  request: Request,
+  caller: GatewayCallerIdentity | undefined,
+  deps: Pick<DispatchDeps, "remoteAddress" | "requireLocalSocket">,
+  mode?: WebAuthMode,
+): boolean {
+  if (!caller) return false;
+  if (isOwnerPasskeyCaller(caller)) return false;
+  if (caller.credentialFacet === "device" || caller.devicePrincipal) return false;
+  if (caller.kind !== Kind.Human || caller.tier !== Tier.Admin) return false;
+  if (caller.locality !== Locality.Local) return false;
+  if (caller.agentId) return false;
+
+  if (hasForwardedProxyHeaders(request.headers)) return false;
+  if (!isLoopbackRequestUrl(request.url)) return false;
+
+  const socketCtx =
+    deps.remoteAddress !== undefined
+      ? { remoteAddress: deps.remoteAddress, forwarded: false }
+      : currentSocketLocality();
+
+  if (socketCtx) {
+    if (socketCtx.forwarded || !isLoopbackSocketAddress(socketCtx.remoteAddress)) {
+      return false;
+    }
+  } else if (deps.requireLocalSocket || caller.credentialFacet === "human") {
+    return false;
+  }
+
+  if (caller.credentialFacet === "human") {
+    return !isLocalOperatorWebAuthMode(mode) && caller.sessionLocality === "local";
+  }
+  if (isLocalOperatorCaller(caller)) {
+    return true;
+  }
+  return caller.credentialFacet === "machine";
+}
+
 function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
   const method = apiReq.method.toUpperCase();
   const path = apiReq.path.replace(/\/+$/, "") || "/";
@@ -2452,6 +2611,9 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
     // Consumer registration binds a queue, not a process or runtime.
     return { action: /\/(receive|subscribe|ack|nack|dlq)$/.test(path) ? "message.read" : "message.send" };
   }
+  if (path === "/api/v1/plugins" || /^\/api\/v1\/plugins\/[^/]+\/(enable|disable|upgrade|remove)$/.test(path)) {
+    return { action: "agent.admin" };
+  }
 
   if (method === "GET" && path === "/api/v1/permissions") return { action: "agent.read" };
   if (method === "GET" && /^\/api\/v1\/agents\/[^/]+\/permissions\/auto-approve$/.test(path)) return { action: "agent.read" };
@@ -2459,7 +2621,8 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
   if (method === "GET" && /^\/api\/v1\/sessions\/[^/]+\/(config|models|acp-requests|hitl-status)$/.test(path)) return { action: "agent.read" };
   if (method === "POST" && /^\/api\/v1\/sessions\/[^/]+\/acp-requests\/[^/]+\/respond$/.test(path)) return { action: "agent.configure" };
   if (method === "POST" && /^\/api\/v1\/sessions\/[^/]+\/acp$/.test(path)) {
-    const read = ACP_READ_METHODS.includes((recordBody(apiReq)?.method ?? "") as any);
+    const rpcMethod = typeof recordBody(apiReq)?.method === "string" ? String(recordBody(apiReq)?.method) : "";
+    const read = ACP_READ_METHODS.includes(rpcMethod as any) || rpcMethod === NEXUS_SESSION_BACKGROUND_TASKS_LIST;
     return { action: read ? "agent.read" : "agent.configure" };
   }
 
@@ -2481,9 +2644,12 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
     return {};
   }
   if (method === "GET" && (
+    /^\/api\/v1\/agents\/[^/]+\/activity$/.test(path) ||
     /^\/api\/v1\/agents\/[^/]+$/.test(path) ||
     /^\/api\/v1\/agents\/[^/]+\/runtimes$/.test(path) ||
-    path === "/api/v1/runtimes"
+    /^\/api\/v1\/sessions\/[^/]+\/subagents$/.test(path) ||
+    path === "/api/v1/runtimes" ||
+    path === "/api/v1/subagents/recent"
   )) {
     return { action: "agent.read" };
   }
@@ -2534,10 +2700,19 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
   if (method === "POST" && path === "/api/v1/notifications") {
     return { action: "message.send" };
   }
+  if (method === "POST" && path === "/api/v1/notifications/read") {
+    return { action: "message.read" };
+  }
   if (method === "POST" && path === "/api/v1/notify") {
     return {};
   }
   if (method === "GET" && path === "/api/v1/members/events") {
+    return { action: "message.read" };
+  }
+  if (
+    method === "GET"
+    && (path === "/api/v1/logs" || path === "/api/v1/logs/stream" || path === "/api/v1/logs/catalog")
+  ) {
     return { action: "message.read" };
   }
   if (
@@ -2563,13 +2738,13 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
   if (path === "/api/v1/relay" || path.startsWith("/api/v1/relay/")) {
     return { action: "peer.link" };
   }
-  if (path.startsWith("/api/v1/admin/settings/")) {
+  if (path.startsWith("/api/v1/admin/")) {
     return { action: "admin" };
   }
   if (method === "GET") {
     return { action: "message.read" };
   }
-  if (path.startsWith("/api/v1/admin/") || path.startsWith("/api/v1/agents")) {
+  if (path.startsWith("/api/v1/agents")) {
     return { action: "admin" };
   }
   if (path.startsWith("/api/v1/sources") && !path.endsWith("/push")) {

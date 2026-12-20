@@ -960,6 +960,7 @@ mod tests {
             body: "hello from dm".into(),
             truncated: false,
             auto_reply: false,
+            relay: None,
         };
         let notif = channel::channel_notification_for_message(&dm);
         assert_eq!(notif["jsonrpc"], json!("2.0"));
@@ -984,6 +985,7 @@ mod tests {
             body: "preview...".into(),
             truncated: true,
             auto_reply: false,
+            relay: None,
         };
         let notif2 = channel::channel_notification_for_message(&thread_msg);
         let meta2 = notif2["params"]["meta"].as_object().unwrap();

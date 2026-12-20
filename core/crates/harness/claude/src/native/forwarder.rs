@@ -41,7 +41,7 @@ use crate::native::transcript::{
     parse_hook_record, parse_transcript_value, transcript_queue_operation,
     transcript_root_user_branch_row, transcript_user_input_row, AssistantText, ClaudeHookRecord,
     ClaudeToolUpdate, CompactionPhase, RootUserBranchRow, TranscriptQueueOperation,
-    TranscriptRecord, TranscriptUserInputRow,
+    TranscriptRecord, TranscriptUserInputRow, TurnBoundary,
 };
 use crate::storage::{
     ClaudeChildCursor, ClaudeChildStreamsRepo, ClaudeRuntimeInitialCursors, ClaudeRuntimeLaunch,
@@ -59,6 +59,13 @@ const MAX_CHILD_BYTES_PER_FILE_PASS: u64 = 256 * 1024;
 const MAX_CHILD_RECORDS_PER_FILE_PASS: usize = 256;
 /// Bytes of a subagent file's first line read to establish its source generation.
 const MAX_CHILD_META_LINE_BYTES: u64 = 64 * 1024;
+/// Minimum age since a subagent file's last modification before an idle pass may trust an
+/// unchanged `(dev, ino, len, mtime, ctime)` stat match instead of re-reading the file.
+const CHILD_IDLE_SETTLE_AGE: Duration = Duration::from_secs(2);
+/// Periodic full-continuity re-verification interval for settled, unchanged subagent files.
+const CHILD_IDLE_REVERIFY_INTERVAL: Duration = Duration::from_secs(60);
+/// Maximum cached stat entries across sessions for subagent files.
+const MAX_CHILD_STAT_ENTRIES: usize = 2048;
 /// Maximum forwarder polls to hold a gapped `MessageDisplay` message waiting for missing lower
 /// indices before flushing buffered chunks in index order (~2s at the default 250ms poll cadence).
 const MAX_MESSAGE_REORDER_WAIT_POLLS: usize = 8;
@@ -1150,32 +1157,12 @@ async fn forward_pass(
     let state_ref = state.as_ref();
     let producer_ids = ProducerIdentities::new(&store);
 
-    let delta_start = cursor(state_ref, CursorKind::MessageDelta);
-    let stored_delta_file_id = state_ref.and_then(|s| s.message_delta_file_id.clone());
-    let delta_path = paths.message_delta_log_path.clone();
-    let delta_read = tokio::task::spawn_blocking(move || {
-        read_json_records_bounded(
-            &delta_path,
-            delta_start,
-            stored_delta_file_id.as_deref(),
-            BridgeJsonLog::MessageDisplay,
-        )
-    })
-    .await
-    .map_err(|e| NexusError::Internal(format!("join claude message_delta read: {e}")))??;
-    let message_cursor = delta_read.cursor;
-    let message_reset = delta_read.reset;
-    let message_file_id = delta_read.file_id;
-    let message_values: Vec<_> = delta_read
-        .values
-        .into_iter()
-        .map(|(value, _, _)| value)
-        .collect();
-
     let hook_start = cursor(state_ref, CursorKind::Hook);
     let stored_hook_file_id = state_ref.and_then(|s| s.hook_file_id.clone());
     let hook_path = paths.hook_log_path.clone();
     let hook_probe = probe.clone();
+    // T-1318: Read `hooks.jsonl` BEFORE `message_display.jsonl` so a single pass never snapshots a
+    // `Stop` hook while missing a `MessageDisplay` delta already written before that `Stop`.
     let (hook_read, horizon_candidate) = match tokio::task::spawn_blocking(move || {
         let horizon_candidate = hook_probe
             .as_ref()
@@ -1221,6 +1208,29 @@ async fn forward_pass(
         hook_starts.push(start_offset);
     }
 
+    let delta_start = cursor(state_ref, CursorKind::MessageDelta);
+    let stored_delta_file_id = state_ref.and_then(|s| s.message_delta_file_id.clone());
+    let delta_path = paths.message_delta_log_path.clone();
+    let delta_read = tokio::task::spawn_blocking(move || {
+        read_json_records_bounded(
+            &delta_path,
+            delta_start,
+            stored_delta_file_id.as_deref(),
+            BridgeJsonLog::MessageDisplay,
+        )
+    })
+    .await
+    .map_err(|e| NexusError::Internal(format!("join claude message_delta read: {e}")))??;
+    let message_cursor = delta_read.cursor;
+    let message_reset = delta_read.reset;
+    let message_file_id = delta_read.file_id;
+    let has_delta_backlog = message_file_id.is_some() && !delta_read.complete;
+    let message_values: Vec<_> = delta_read
+        .values
+        .into_iter()
+        .map(|(value, _, _)| value)
+        .collect();
+
     let ResolvedTail {
         transcript_path,
         start_cursor: transcript_start_cursor,
@@ -1259,6 +1269,16 @@ async fn forward_pass(
             sink.reset_tool_call_dedupe(&session);
         }
     } else if message_reset {
+        drain_pending_turn_ends(
+            &session,
+            &paths.message_delta_log_path,
+            events.as_ref(),
+            &producer_ids,
+            false,
+            true,
+            &mut stats,
+        )
+        .await?;
         clear_message_reorder_state(&session, &paths.message_delta_log_path);
     }
     if hook_reset {
@@ -1542,6 +1562,7 @@ async fn forward_pass(
         && transcript_values.is_empty()
         && !has_transcript_backlog
         && !had_prior_deferred
+        && !has_pending_turn_ends(&session, &paths.message_delta_log_path)
         && !combined_values[..combined_split - 1].iter().any(|value| {
             parse_transcript_value(value)
                 .is_some_and(|record| record.user_prompt.is_some() || record.boundary.is_some())
@@ -1550,13 +1571,15 @@ async fn forward_pass(
         emit_hook_prefix(
             &session,
             &transcript_path,
+            &paths.message_delta_log_path,
             events.as_ref(),
+            &producer_ids,
             &combined_values[..combined_split],
             &combined_records[..combined_split],
             hooks.as_deref(),
             &mut stats,
         )
-        .await;
+        .await?;
     }
 
     let StreamedMessages {
@@ -1622,10 +1645,22 @@ async fn forward_pass(
         };
         (start < end).then_some((start, end))
     } else {
+        drain_pending_turn_ends(
+            &session,
+            &paths.message_delta_log_path,
+            events.as_ref(),
+            &producer_ids,
+            has_delta_backlog,
+            false,
+            &mut stats,
+        )
+        .await?;
         emit_hook_lifecycle_records(
             &session,
+            &paths.message_delta_log_path,
             events.as_ref(),
             &combined_values[combined_split..],
+            has_delta_backlog,
             &mut stats,
         )
         .await;
@@ -2056,6 +2091,15 @@ struct SessionBufferKey {
 }
 
 const MAX_FALLBACK_TEXTS_PER_SESSION: usize = 64;
+const MAX_PENDING_TURN_ENDS_PER_SESSION: usize = 64;
+
+struct PendingTurnEnd {
+    boundary: TurnBoundary,
+    waiting_for_ids: HashSet<String>,
+    wait_for_delta_complete: bool,
+    wait_polls: usize,
+    wait_started: Instant,
+}
 
 struct PendingMessage {
     first_seen_seq: u64,
@@ -2091,6 +2135,10 @@ struct SessionMessageBuffer {
     /// Unsuppressed non-empty assistant transcript texts rendered while at least one
     /// `MessageDisplay` message was held waiting for a missing lower chunk.
     fallback_texts: VecDeque<TranscriptFallbackOccurrence>,
+    /// Turn boundaries (`Stop` / `StopFailure`) held while one or more `MessageDisplay` items
+    /// from the same turn are still open (`!final_seen` or buffered out-of-order chunks) or while
+    /// `message_display.jsonl` still has unread deltas (T-1318).
+    pending_turn_ends: VecDeque<PendingTurnEnd>,
 }
 
 impl SessionMessageBuffer {
@@ -2214,11 +2262,14 @@ fn collect_ordered_message_deltas(
         session_buf.last_touched_seq = session_seq;
 
         // Advance the bounded wait counter for any message that was already waiting on a gap
-        // from an earlier poll.
+        // from an earlier poll, and for any deferred turn_end waiting on open items (T-1318).
         for msg in session_buf.messages.values_mut() {
             if !msg.chunks.is_empty() {
                 msg.wait_polls = msg.wait_polls.saturating_add(1);
             }
+        }
+        for pending in &mut session_buf.pending_turn_ends {
+            pending.wait_polls = pending.wait_polls.saturating_add(1);
         }
 
         for delta in values.iter().filter_map(parse_message_display_value) {
@@ -2409,10 +2460,11 @@ fn collect_ordered_message_deltas(
     }
 
     // Clean up empty session entries and bound total tracked sessions.
-    let is_empty = registry
-        .sessions
-        .get(key)
-        .is_some_and(|buf| buf.messages.is_empty() && buf.completed_set.is_empty());
+    let is_empty = registry.sessions.get(key).is_some_and(|buf| {
+        buf.messages.is_empty()
+            && buf.completed_set.is_empty()
+            && buf.pending_turn_ends.is_empty()
+    });
     if is_empty {
         registry.sessions.remove(key);
     }
@@ -2420,8 +2472,15 @@ fn collect_ordered_message_deltas(
         let Some(oldest_key) = registry
             .sessions
             .iter()
-            .filter(|(k, _)| *k != key)
+            .filter(|(k, buf)| *k != key && buf.pending_turn_ends.is_empty())
             .min_by_key(|(_, buf)| buf.last_touched_seq)
+            .or_else(|| {
+                registry
+                    .sessions
+                    .iter()
+                    .filter(|(k, _)| *k != key)
+                    .min_by_key(|(_, buf)| buf.last_touched_seq)
+            })
             .map(|(k, _)| k.clone())
         else {
             break;
@@ -2431,6 +2490,194 @@ fn collect_ordered_message_deltas(
 
     unresolved_pairings.sort_by_key(|pairing| pairing.seq);
     (grouped_chunks, completed_message_ids, unresolved_pairings)
+}
+
+fn has_pending_turn_ends(session: &SessionId, message_delta_log_path: &Path) -> bool {
+    let key = SessionBufferKey {
+        session_id: session.0.clone(),
+        log_path: message_delta_log_path.to_path_buf(),
+    };
+    let registry = message_reorder_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry
+        .sessions
+        .get(&key)
+        .is_some_and(|buf| !buf.pending_turn_ends.is_empty())
+}
+
+struct ReadyTurnEnd {
+    flushed_chunks: Vec<(Option<String>, String)>,
+    completed_ids: Vec<String>,
+    boundary: TurnBoundary,
+}
+
+fn take_ready_pending_turn_ends(
+    key: &SessionBufferKey,
+    has_delta_backlog: bool,
+    force_flush: bool,
+    now: Instant,
+) -> Vec<ReadyTurnEnd> {
+    let mut registry = message_reorder_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let Some(session_buf) = registry.sessions.get_mut(key) else {
+        return Vec::new();
+    };
+    let mut ready = Vec::new();
+    while let Some(front) = session_buf.pending_turn_ends.front() {
+        let items_finished = front
+            .waiting_for_ids
+            .iter()
+            .all(|id| !session_buf.messages.contains_key(id));
+        let backlog_clear = !front.wait_for_delta_complete || !has_delta_backlog;
+        let wait_elapsed = front.wait_polls >= MAX_MESSAGE_REORDER_WAIT_POLLS
+            || now.saturating_duration_since(front.wait_started) >= MAX_MESSAGE_REORDER_WAIT;
+        if !(force_flush || (items_finished && backlog_clear) || wait_elapsed) {
+            break;
+        }
+        let pending = session_buf
+            .pending_turn_ends
+            .pop_front()
+            .expect("front existed");
+        let mut expired_items: Vec<(u64, String, PendingMessage)> = Vec::new();
+        for id in &pending.waiting_for_ids {
+            if let Some(msg) = session_buf.messages.remove(id) {
+                expired_items.push((msg.first_seen_seq, id.clone(), msg));
+            }
+        }
+        expired_items.sort_by_key(|(seq, _, _)| *seq);
+        let mut flushed_chunks = Vec::new();
+        let mut completed_ids = Vec::new();
+        for (_, id, msg) in expired_items {
+            let mut text = String::new();
+            for (_, piece) in msg.chunks {
+                text.push_str(&piece);
+            }
+            if !text.is_empty() {
+                let item_id = Some(id.clone()).filter(|s| !s.trim().is_empty());
+                flushed_chunks.push((item_id, text));
+            }
+            if msg.final_seen {
+                session_buf.mark_completed(id.clone());
+                completed_ids.push(id);
+            }
+        }
+        ready.push(ReadyTurnEnd {
+            flushed_chunks,
+            completed_ids,
+            boundary: pending.boundary,
+        });
+    }
+    if session_buf.messages.is_empty() {
+        session_buf.fallback_texts.clear();
+    }
+    let is_empty = session_buf.messages.is_empty()
+        && session_buf.completed_set.is_empty()
+        && session_buf.pending_turn_ends.is_empty();
+    if is_empty {
+        registry.sessions.remove(key);
+    }
+    ready
+}
+
+async fn drain_pending_turn_ends(
+    session: &SessionId,
+    message_delta_log_path: &Path,
+    events: &dyn EventSink,
+    producer_ids: &ProducerIdentities<'_>,
+    has_delta_backlog: bool,
+    force_flush: bool,
+    stats: &mut ClaudeForwarderStats,
+) -> Result<(), NexusError> {
+    let key = SessionBufferKey {
+        session_id: session.0.clone(),
+        log_path: message_delta_log_path.to_path_buf(),
+    };
+    let ready = take_ready_pending_turn_ends(&key, has_delta_backlog, force_flush, Instant::now());
+    for item in ready {
+        for (item_id, chunk_text) in item.flushed_chunks {
+            note_user_branch_response(session);
+            emit_claude_event(
+                session,
+                events,
+                text_event_with_item_id(chunk_text, item_id.as_deref()),
+            )
+            .await;
+            stats.text_events += 1;
+        }
+        for id in item.completed_ids {
+            producer_ids.admit_streamed(&session.0, &id).await?;
+        }
+        note_user_branch_response(session);
+        emit_claude_event(session, events, turn_boundary_event(&item.boundary)).await;
+        stats.turn_end_events += 1;
+    }
+    Ok(())
+}
+
+/// Defer a turn boundary until every open `MessageDisplay` item (and any unread delta backlog)
+/// from the current turn has emitted its final delta (T-1318). Returns any boundary that can be
+/// emitted immediately (either because nothing is in flight or because the bounded queue evicted
+/// an older entry).
+fn defer_or_ready_turn_boundary(
+    session: &SessionId,
+    message_delta_log_path: &Path,
+    boundary: &TurnBoundary,
+    has_delta_backlog: bool,
+    only_if_actively_streaming: bool,
+    now: Instant,
+) -> Vec<TurnBoundary> {
+    let key = SessionBufferKey {
+        session_id: session.0.clone(),
+        log_path: message_delta_log_path.to_path_buf(),
+    };
+    let mut registry = message_reorder_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let waiting_for_ids: HashSet<String> = registry
+        .sessions
+        .get(&key)
+        .map(|buf| {
+            buf.messages
+                .iter()
+                .filter(|(_, msg)| {
+                    if only_if_actively_streaming {
+                        msg.emitted_any && !msg.final_seen
+                    } else {
+                        true
+                    }
+                })
+                .map(|(id, _)| id.clone())
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_queued_prior = registry
+        .sessions
+        .get(&key)
+        .is_some_and(|buf| !buf.pending_turn_ends.is_empty());
+    let wait_for_delta_complete = !only_if_actively_streaming && has_delta_backlog;
+    if waiting_for_ids.is_empty() && !wait_for_delta_complete && !has_queued_prior {
+        return vec![boundary.clone()];
+    }
+    registry.next_session_seq = registry.next_session_seq.saturating_add(1);
+    let session_seq = registry.next_session_seq;
+    let session_buf = registry.sessions.entry(key).or_default();
+    session_buf.last_touched_seq = session_seq;
+    session_buf.pending_turn_ends.push_back(PendingTurnEnd {
+        boundary: boundary.clone(),
+        waiting_for_ids,
+        wait_for_delta_complete,
+        wait_polls: 0,
+        wait_started: now,
+    });
+    let mut overflow = Vec::new();
+    while session_buf.pending_turn_ends.len() > MAX_PENDING_TURN_ENDS_PER_SESSION {
+        if let Some(evicted) = session_buf.pending_turn_ends.pop_front() {
+            overflow.push(evicted.boundary);
+        }
+    }
+    overflow
 }
 
 async fn emit_message_deltas(
@@ -2644,13 +2891,15 @@ async fn emit_transcript_records(
                     emit_hook_prefix(
                         session,
                         transcript_path,
+                        message_delta_log_path,
                         events,
+                        producer_ids,
                         &hook_prefix_values[emitted_hook_end..end],
                         &hook_prefix_records[emitted_hook_end..end],
                         hooks,
                         stats,
                     )
-                    .await;
+                    .await?;
                     emitted_hook_end = end;
                 }
             }
@@ -2700,13 +2949,15 @@ async fn emit_transcript_records(
         emit_hook_prefix(
             session,
             transcript_path,
+            message_delta_log_path,
             events,
+            producer_ids,
             &hook_prefix_values[emitted_hook_end..],
             &hook_prefix_records[emitted_hook_end..],
             hooks,
             stats,
         )
-        .await;
+        .await?;
         emitted_hook_end = hook_prefix_values.len();
     }
     Ok(emitted_hook_end)
@@ -2827,8 +3078,17 @@ async fn emit_transcript_record_slice(
         // completions, while unmatched transcript-only text retains one fallback boundary.
         if !suppressed && (!text.is_empty() || message_id.is_none()) {
             if let Some(boundary) = group.iter().find_map(|(record, _)| record.boundary.as_ref()) {
-                emit_claude_event(session, events, turn_boundary_event(boundary)).await;
-                stats.turn_end_events += 1;
+                for ready in defer_or_ready_turn_boundary(
+                    session,
+                    message_delta_log_path,
+                    boundary,
+                    false,
+                    true,
+                    Instant::now(),
+                ) {
+                    emit_claude_event(session, events, turn_boundary_event(&ready)).await;
+                    stats.turn_end_events += 1;
+                }
             }
         }
         index = end;
@@ -2836,20 +3096,35 @@ async fn emit_transcript_record_slice(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn emit_hook_prefix(
     session: &SessionId,
     transcript_path: &Path,
+    message_delta_log_path: &Path,
     events: &dyn EventSink,
+    producer_ids: &ProducerIdentities<'_>,
     values: &[Value],
     records: &[ClaudeHookRecord],
     hooks: Option<&dyn ClaudeHookObservationSink>,
     stats: &mut ClaudeForwarderStats,
-) {
+) -> Result<(), NexusError> {
     for (value, provenance) in values.iter().zip(records) {
         let Some(record) = parse_transcript_value(value) else {
             continue;
         };
         if let Some(prompt) = &record.user_prompt {
+            // T-1318: Flush any deferred turn_end from the previous turn before emitting the next
+            // turn's prompt so turn boundaries stay strictly ordered across turns.
+            drain_pending_turn_ends(
+                session,
+                message_delta_log_path,
+                events,
+                producer_ids,
+                false,
+                true,
+                stats,
+            )
+            .await?;
             if is_user_branch_superseded_in_transcript(
                 session,
                 transcript_path,
@@ -2903,16 +3178,32 @@ async fn emit_hook_prefix(
         }
         emit_record_lifecycle(session, events, &record, stats).await;
     }
+    Ok(())
 }
 
 async fn emit_hook_lifecycle_records(
     session: &SessionId,
+    message_delta_log_path: &Path,
     events: &dyn EventSink,
     values: &[Value],
+    has_delta_backlog: bool,
     stats: &mut ClaudeForwarderStats,
 ) {
     for record in values.iter().filter_map(parse_transcript_value) {
-        emit_record_lifecycle(session, events, &record, stats).await;
+        if let Some(boundary) = &record.boundary {
+            for ready in defer_or_ready_turn_boundary(
+                session,
+                message_delta_log_path,
+                boundary,
+                has_delta_backlog,
+                false,
+                Instant::now(),
+            ) {
+                note_user_branch_response(session);
+                emit_claude_event(session, events, turn_boundary_event(&ready)).await;
+                stats.turn_end_events += 1;
+            }
+        }
     }
 }
 
@@ -3175,13 +3466,25 @@ enum Generation {
 /// the one the caller keeps for the rest of the pass, so the line comes from the same inode
 /// the read will use.
 fn first_record_generation(file: &mut std::fs::File) -> Result<Generation, NexusError> {
+    first_record_generation_counted(file, None)
+}
+
+fn first_record_generation_counted(
+    file: &mut std::fs::File,
+    counters: Option<&TranscriptReadCounters>,
+) -> Result<Generation, NexusError> {
     use std::io::{BufRead, Read, Seek, SeekFrom};
     file.seek(SeekFrom::Start(0))
         .map_err(|e| NexusError::Internal(format!("seek claude child file: {e}")))?;
     let mut first = String::new();
-    std::io::BufReader::new(file.by_ref().take(MAX_CHILD_META_LINE_BYTES))
+    let n = std::io::BufReader::new(file.by_ref().take(MAX_CHILD_META_LINE_BYTES))
         .read_line(&mut first)
         .map_err(|e| NexusError::Internal(format!("read claude child file: {e}")))?;
+    if let Some(counters) = counters {
+        counters
+            .bytes_read
+            .fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     if !first.ends_with('\n') {
         if first.len() as u64 >= MAX_CHILD_META_LINE_BYTES {
             return Ok(Generation::Unverifiable);
@@ -3211,7 +3514,11 @@ fn first_record_uuid(path: &Path) -> String {
 /// `cursor`, and carries `anchor_uuid`. This is bounded detection of a changed anchor record
 /// (it catches a file truncated and regrown past the cursor), not proof that every earlier
 /// byte is unchanged.
-fn anchor_intact(file: &mut std::fs::File, cursor: &ClaudeChildCursor) -> Result<bool, NexusError> {
+fn anchor_intact(
+    file: &mut std::fs::File,
+    cursor: &ClaudeChildCursor,
+    counters: Option<&TranscriptReadCounters>,
+) -> Result<bool, NexusError> {
     if cursor.cursor <= 0 {
         return Ok(true);
     }
@@ -3220,6 +3527,7 @@ fn anchor_intact(file: &mut std::fs::File, cursor: &ClaudeChildCursor) -> Result
         cursor.anchor_offset,
         (cursor.cursor - cursor.anchor_offset).max(0) as u64,
         1,
+        counters,
     )?;
     let Some((value, _)) = read.records.first() else {
         return Ok(false);
@@ -3250,16 +3558,23 @@ fn read_child_records(
     cursor: i64,
     max_bytes: u64,
     max_records: usize,
+    counters: Option<&TranscriptReadCounters>,
 ) -> Result<ChildRead, NexusError> {
     use std::io::{Read, Seek, SeekFrom};
     let start = u64::try_from(cursor.max(0)).unwrap_or(0);
     file.seek(SeekFrom::Start(start))
         .map_err(|e| NexusError::Internal(format!("seek claude child file: {e}")))?;
-    let mut buf = Vec::new();
+    let prealloc = usize::try_from(max_bytes).unwrap_or(64 * 1024).min(64 * 1024);
+    let mut buf = Vec::with_capacity(prealloc);
     file.by_ref()
         .take(max_bytes)
         .read_to_end(&mut buf)
         .map_err(|e| NexusError::Internal(format!("read claude child file: {e}")))?;
+    if let Some(counters) = counters {
+        counters
+            .bytes_read
+            .fetch_add(buf.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     let mut records = Vec::new();
     let mut consumed = 0usize;
     let mut malformed_at = None;
@@ -3440,40 +3755,51 @@ async fn forward_child_streams(
     // window, remember where the next pass continues.
     for native in owned_sessions {
         let dir = project_dir.join(native).join("subagents");
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let skip = repo.discovery_skip(session, native).await?;
+        let dir_for_scan = dir.clone();
+        let Some((found, next_skip)) = tokio::task::spawn_blocking(move || {
+            let Ok(entries) = std::fs::read_dir(&dir_for_scan) else {
+                return None;
+            };
+            let mut inspected = 0usize;
+            let mut exhausted = true;
+            let mut found: Vec<(String, PathBuf)> = Vec::new();
+            for entry in entries.skip(skip) {
+                if inspected == MAX_CHILD_DIR_ENTRIES {
+                    exhausted = false;
+                    break;
+                }
+                inspected += 1;
+                let Ok(entry) = entry else {
+                    continue;
+                };
+                if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                    continue;
+                }
+                let path = entry.path();
+                let Some(agent_id) = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .and_then(|n| n.strip_prefix("agent-"))
+                    .and_then(|n| n.strip_suffix(".jsonl"))
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                found.push((agent_id, path));
+            }
+            let next_skip = if exhausted { 0 } else { skip + inspected };
+            Some((found, next_skip))
+        })
+        .await
+        .map_err(|e| NexusError::Internal(format!("join claude child dir scan: {e}")))?
+        else {
             continue;
         };
-        let skip = repo.discovery_skip(session, native).await?;
-        let mut inspected = 0usize;
-        let mut exhausted = true;
-        let mut found: Vec<(String, PathBuf)> = Vec::new();
-        for entry in entries.skip(skip) {
-            if inspected == MAX_CHILD_DIR_ENTRIES {
-                exhausted = false;
-                break;
-            }
-            inspected += 1;
-            let Ok(entry) = entry else {
-                continue;
-            };
-            if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
-                continue;
-            }
-            let path = entry.path();
-            let Some(agent_id) = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .and_then(|n| n.strip_prefix("agent-"))
-                .and_then(|n| n.strip_suffix(".jsonl"))
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-            else {
-                continue;
-            };
-            found.push((agent_id, path));
+        if next_skip != skip {
+            repo.set_discovery_skip(session, native, next_skip).await?;
         }
-        let next_skip = if exhausted { 0 } else { skip + inspected };
-        repo.set_discovery_skip(session, native, next_skip).await?;
         let ids: Vec<String> = found.iter().map(|(id, _)| id.clone()).collect();
         let known = repo.known_agent_ids(session, native, &ids).await?;
         for (agent_id, path) in found {
@@ -3533,6 +3859,291 @@ async fn forward_child_streams(
     Ok(())
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ChildFileStat {
+    file_id: String,
+    file_len: u64,
+    modified: Option<std::time::SystemTime>,
+    ctime_ns: Option<i128>,
+}
+
+#[derive(Clone)]
+struct ChildStatEntry {
+    stat: ChildFileStat,
+    epoch: String,
+    cursor: i64,
+    verified_at: std::time::Instant,
+}
+
+#[derive(Default)]
+struct ChildStatRegistry {
+    entries: HashMap<(SessionId, PathBuf), ChildStatEntry>,
+    order: VecDeque<(SessionId, PathBuf)>,
+    counters: HashMap<SessionId, Arc<TranscriptReadCounters>>,
+    counters_order: VecDeque<SessionId>,
+}
+
+impl ChildStatRegistry {
+    fn counters_for(&mut self, session: &SessionId) -> Arc<TranscriptReadCounters> {
+        if let Some(existing) = self.counters.get(session) {
+            return Arc::clone(existing);
+        }
+        let fresh = Arc::new(TranscriptReadCounters::default());
+        self.counters.insert(session.clone(), Arc::clone(&fresh));
+        self.counters_order.push_back(session.clone());
+        while self.counters.len() > MAX_TOOL_DEDUPE_SESSIONS {
+            let Some(oldest) = self.counters_order.pop_front() else {
+                break;
+            };
+            self.counters.remove(&oldest);
+        }
+        fresh
+    }
+
+    fn metrics_for(&self, session: &SessionId) -> TranscriptReadMetrics {
+        self.counters
+            .get(session)
+            .map_or_else(TranscriptReadMetrics::default, |c| c.snapshot())
+    }
+
+    fn get(&self, session: &SessionId, path: &Path) -> Option<ChildStatEntry> {
+        self.entries
+            .get(&(session.clone(), path.to_path_buf()))
+            .cloned()
+    }
+
+    fn record(&mut self, session: &SessionId, path: &Path, entry: ChildStatEntry) {
+        let key = (session.clone(), path.to_path_buf());
+        if !self.entries.contains_key(&key) {
+            self.order.push_back(key.clone());
+        }
+        self.entries.insert(key, entry);
+        while self.entries.len() > MAX_CHILD_STAT_ENTRIES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+    }
+
+    fn remove(&mut self, session: &SessionId, path: &Path) {
+        let key = (session.clone(), path.to_path_buf());
+        if self.entries.remove(&key).is_some() {
+            self.order.retain(|candidate| candidate != &key);
+        }
+    }
+}
+
+fn child_stat_registry() -> &'static Mutex<ChildStatRegistry> {
+    static REGISTRY: OnceLock<Mutex<ChildStatRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(ChildStatRegistry::default()))
+}
+
+#[doc(hidden)]
+pub fn child_read_metrics(session: &SessionId) -> TranscriptReadMetrics {
+    child_stat_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .metrics_for(session)
+}
+
+fn child_stat_from_metadata(meta: &std::fs::Metadata) -> Option<ChildFileStat> {
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let file_id = file_identity(meta);
+    if file_id.is_empty() {
+        return None;
+    }
+    let modified = meta.modified().ok();
+    #[cfg(unix)]
+    let ctime_ns = {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.ctime() as i128) * 1_000_000_000 + (meta.ctime_nsec() as i128))
+    };
+    #[cfg(not(unix))]
+    let ctime_ns: Option<i128> = None;
+    Some(ChildFileStat {
+        file_id,
+        file_len: meta.len(),
+        modified,
+        ctime_ns,
+    })
+}
+
+fn is_settled_unchanged(entry: &ChildStatEntry, stat: &ChildFileStat, epoch: &str, cursor: i64) -> bool {
+    if entry.epoch != epoch || entry.cursor != cursor || entry.stat != *stat {
+        return false;
+    }
+    if entry.verified_at.elapsed() >= CHILD_IDLE_REVERIFY_INTERVAL {
+        return false;
+    }
+    let Some(modified) = stat.modified else {
+        return false;
+    };
+    std::time::SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age >= CHILD_IDLE_SETTLE_AGE)
+}
+
+enum ChildFileInspection {
+    UnchangedIdle,
+    NotRegular(&'static str),
+    PendingFirstLine,
+    Halt {
+        reason: &'static str,
+        extra: Value,
+    },
+    RecordExceedsBudget,
+    ChangedDuringRead,
+    Ready {
+        generation: Option<String>,
+        read: ChildRead,
+        post_stat: Option<ChildFileStat>,
+    },
+}
+
+fn inspect_and_read_child_file_blocking(
+    session: &SessionId,
+    epoch: &str,
+    cursor: &ClaudeChildCursor,
+) -> Result<ChildFileInspection, NexusError> {
+    let path = &cursor.path;
+    let consumed = cursor.cursor > 0 || !cursor.generation.is_empty();
+
+    if consumed && cursor.epoch == epoch {
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if let Some(stat) = child_stat_from_metadata(&meta) {
+                let cached = child_stat_registry()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(session, path);
+                if cached
+                    .as_ref()
+                    .is_some_and(|entry| is_settled_unchanged(entry, &stat, epoch, cursor.cursor))
+                {
+                    return Ok(ChildFileInspection::UnchangedIdle);
+                }
+            }
+        }
+    }
+
+    let counters = child_stat_registry()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .counters_for(session);
+    counters
+        .file_opens
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    // The handle used for every check and for the read: a replacement of the path after this
+    // point is not seen until the next pass opens the new file.
+    let mut file = match open_regular_child_file(path)? {
+        ChildOpen::Regular(file) => file,
+        ChildOpen::NotRegular(kind) => {
+            child_stat_registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(session, path);
+            return Ok(ChildFileInspection::NotRegular(kind));
+        }
+    };
+    let meta = file.metadata().map_err(|e| {
+        NexusError::Internal(format!("stat claude child file {}: {e}", path.display()))
+    })?;
+    let file_len = meta.len() as i64;
+
+    // Continuity, in this order: a consumed cursor from another epoch, a consumed file that got
+    // shorter, then the first record, then the anchor. A pending first line only defers a
+    // cursor that never consumed anything.
+    let generation = first_record_generation_counted(&mut file, Some(&counters))?;
+    let halt: Option<(&'static str, Value)> = if consumed && cursor.epoch != epoch {
+        Some(("daemon_restart_policy_undecided", json!({})))
+    } else if consumed && file_len < cursor.cursor {
+        Some(("source_truncated", json!({ "current_len": file_len })))
+    } else {
+        match &generation {
+            Generation::Pending if !consumed => {
+                return Ok(ChildFileInspection::PendingFirstLine);
+            }
+            Generation::Pending => Some((
+                "source_rewritten",
+                json!({ "first_line": "incomplete", "current_len": file_len }),
+            )),
+            Generation::Unverifiable => Some(("generation_unverifiable", json!({}))),
+            Generation::Ready(current) if consumed && &cursor.generation != current => Some((
+                "source_replaced",
+                json!({ "previous_generation": cursor.generation, "current_generation": current }),
+            )),
+            Generation::Ready(_) if consumed && !anchor_intact(&mut file, cursor, Some(&counters))? => {
+                Some((
+                    "source_rewritten",
+                    json!({ "anchor_offset": cursor.anchor_offset, "anchor_uuid": cursor.anchor_uuid }),
+                ))
+            }
+            Generation::Ready(_) => None,
+        }
+    };
+    if let Some((reason, extra)) = halt {
+        child_stat_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session, path);
+        return Ok(ChildFileInspection::Halt { reason, extra });
+    }
+
+    let read = read_child_records(
+        &mut file,
+        cursor.cursor,
+        MAX_CHILD_BYTES_PER_FILE_PASS,
+        MAX_CHILD_RECORDS_PER_FILE_PASS,
+        Some(&counters),
+    )?;
+    if read.records.is_empty()
+        && read.malformed_at.is_none()
+        && file_len - cursor.cursor >= MAX_CHILD_BYTES_PER_FILE_PASS as i64
+    {
+        child_stat_registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session, path);
+        return Ok(ChildFileInspection::RecordExceedsBudget);
+    }
+
+    // When new records or a malformed byte were observed, re-verify generation, anchor, and
+    // length on the same handle to catch an in-place rewrite between checks and the read.
+    // When nothing was read at EOF, the pre-read check just ran on this exact open handle.
+    let post_meta = if !read.records.is_empty() || read.malformed_at.is_some() {
+        let meta_after = file.metadata().ok();
+        let still_same = first_record_generation_counted(&mut file, Some(&counters))? == generation
+            && anchor_intact(&mut file, cursor, Some(&counters))?
+            && meta_after
+                .as_ref()
+                .map(|m| m.len() as i64 >= read.end)
+                .unwrap_or(false);
+        if !still_same {
+            child_stat_registry()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(session, path);
+            return Ok(ChildFileInspection::ChangedDuringRead);
+        }
+        meta_after
+    } else {
+        Some(meta)
+    };
+    let post_stat = post_meta.as_ref().and_then(child_stat_from_metadata);
+    let gen_ready = match generation {
+        Generation::Ready(current) => Some(current),
+        _ => None,
+    };
+    Ok(ChildFileInspection::Ready {
+        generation: gen_ready,
+        read,
+        post_stat,
+    })
+}
+
 /// One subagent file's share of a pass: re-declare a halted cursor under a new epoch, judge
 /// continuity on one opened handle, then forward a bounded slice of records from that same
 /// handle and persist the cursor.
@@ -3557,17 +4168,32 @@ async fn serve_child_file(
                 == LaneMutation::Applied
             {
                 cursor.epoch = epoch.to_string();
+                repo.upsert(&cursor).await?;
             }
         }
-        repo.upsert(&cursor).await?;
         return Ok(());
     }
 
-    // The handle used for every check and for the read: a replacement of the path after this
-    // point is not seen until the next pass opens the new file.
-    let mut file = match open_regular_child_file(&path)? {
-        ChildOpen::Regular(file) => file,
-        ChildOpen::NotRegular(kind) => {
+    let initial_cursor = cursor.clone();
+    let consumed = cursor.cursor > 0 || !cursor.generation.is_empty();
+    // A cursor that never consumed anything has nothing behind it to replay or skip: it simply
+    // continues under the current epoch.
+    if !consumed && cursor.epoch != epoch {
+        cursor.epoch = epoch.to_string();
+    }
+
+    let session_for_read = session.clone();
+    let epoch_for_read = epoch.to_string();
+    let cursor_for_read = cursor.clone();
+    let inspection = tokio::task::spawn_blocking(move || {
+        inspect_and_read_child_file_blocking(&session_for_read, &epoch_for_read, &cursor_for_read)
+    })
+    .await
+    .map_err(|e| NexusError::Internal(format!("join claude child file read: {e}")))??;
+
+    let (gen_ready, read, post_stat) = match inspection {
+        ChildFileInspection::UnchangedIdle => return Ok(()),
+        ChildFileInspection::NotRegular(kind) => {
             // The registered path no longer names a regular file (a FIFO, a symlink, a
             // directory): rejected at the open boundary without blocking, and declared.
             let reason = "source_not_regular";
@@ -3586,120 +4212,76 @@ async fn serve_child_file(
                 cursor.halted = true;
                 cursor.halt_reason = reason.to_string();
             }
-            repo.upsert(&cursor).await?;
+            if cursor != initial_cursor {
+                repo.upsert(&cursor).await?;
+            }
             return Ok(());
         }
-    };
-    let file_len = file
-        .metadata()
-        .map_err(|e| {
-            NexusError::Internal(format!("stat claude child file {}: {e}", path.display()))
-        })?
-        .len() as i64;
-    let consumed = cursor.cursor > 0 || !cursor.generation.is_empty();
-
-    // A cursor that never consumed anything has nothing behind it to replay or skip: it simply
-    // continues under the current epoch.
-    if !consumed && cursor.epoch != epoch {
-        cursor.epoch = epoch.to_string();
-    }
-
-    // Continuity, in this order: a consumed cursor from another epoch, a consumed file that got
-    // shorter, then the first record, then the anchor. A pending first line only defers a
-    // cursor that never consumed anything.
-    let generation = first_record_generation(&mut file)?;
-    let halt: Option<(&str, Value)> = if consumed && cursor.epoch != epoch {
-        Some(("daemon_restart_policy_undecided", json!({})))
-    } else if consumed && file_len < cursor.cursor {
-        Some(("source_truncated", json!({ "current_len": file_len })))
-    } else {
-        match &generation {
-            Generation::Pending if !consumed => {
-                // Empty, or the first line is still being written: nothing to judge yet.
+        ChildFileInspection::PendingFirstLine => {
+            if cursor != initial_cursor {
                 repo.upsert(&cursor).await?;
-                return Ok(());
             }
-            Generation::Pending => Some((
-                "source_rewritten",
-                json!({ "first_line": "incomplete", "current_len": file_len }),
-            )),
-            Generation::Unverifiable => Some(("generation_unverifiable", json!({}))),
-            Generation::Ready(current) if consumed && &cursor.generation != current => Some((
-                "source_replaced",
-                json!({ "previous_generation": cursor.generation, "current_generation": current }),
-            )),
-            Generation::Ready(_) if consumed && !anchor_intact(&mut file, &cursor)? => Some((
-                "source_rewritten",
-                json!({ "anchor_offset": cursor.anchor_offset, "anchor_uuid": cursor.anchor_uuid }),
-            )),
-            Generation::Ready(_) => None,
+            return Ok(());
         }
+        ChildFileInspection::Halt { reason, extra } => {
+            if declare_child_coverage(store, session, epoch, &cursor, reason, extra).await?
+                == LaneMutation::Applied
+            {
+                cursor.epoch = epoch.to_string();
+                cursor.halted = true;
+                cursor.halt_reason = reason.to_string();
+            } else {
+                tracing::warn!(
+                    target: "nexus::claude_child_streams",
+                    session = %session, agent_id = %agent_id, reason,
+                    "child coverage declaration refused by the lane bounds; retried next pass"
+                );
+            }
+            if cursor != initial_cursor {
+                repo.upsert(&cursor).await?;
+            }
+            return Ok(());
+        }
+        ChildFileInspection::RecordExceedsBudget => {
+            // A single record larger than one pass's read budget can never be forwarded; say so
+            // instead of stalling silently.
+            let reason = "record_exceeds_pass_budget";
+            if declare_child_coverage(
+                store,
+                session,
+                epoch,
+                &cursor,
+                reason,
+                json!({ "budget": MAX_CHILD_BYTES_PER_FILE_PASS }),
+            )
+            .await?
+                == LaneMutation::Applied
+            {
+                cursor.halted = true;
+                cursor.halt_reason = reason.to_string();
+            }
+            if cursor != initial_cursor {
+                repo.upsert(&cursor).await?;
+            }
+            return Ok(());
+        }
+        ChildFileInspection::ChangedDuringRead => {
+            if cursor != initial_cursor {
+                repo.upsert(&cursor).await?;
+            }
+            return Ok(());
+        }
+        ChildFileInspection::Ready {
+            generation,
+            read,
+            post_stat,
+        } => (generation, read, post_stat),
     };
-    if let Some((reason, extra)) = halt {
-        if declare_child_coverage(store, session, epoch, &cursor, reason, extra).await?
-            == LaneMutation::Applied
-        {
-            cursor.epoch = epoch.to_string();
-            cursor.halted = true;
-            cursor.halt_reason = reason.to_string();
-        } else {
-            tracing::warn!(
-                target: "nexus::claude_child_streams",
-                session = %session, agent_id = %agent_id, reason,
-                "child coverage declaration refused by the lane bounds; retried next pass"
-            );
-        }
-        repo.upsert(&cursor).await?;
-        return Ok(());
-    }
-    if let Generation::Ready(current) = &generation {
-        if cursor.generation.is_empty() {
-            cursor.generation = current.clone();
-        }
-    }
 
-    let read = read_child_records(
-        &mut file,
-        cursor.cursor,
-        MAX_CHILD_BYTES_PER_FILE_PASS,
-        MAX_CHILD_RECORDS_PER_FILE_PASS,
-    )?;
-    if read.records.is_empty()
-        && read.malformed_at.is_none()
-        && file_len - cursor.cursor >= MAX_CHILD_BYTES_PER_FILE_PASS as i64
-    {
-        // A single record larger than one pass's read budget can never be forwarded; say so
-        // instead of stalling silently.
-        let reason = "record_exceeds_pass_budget";
-        if declare_child_coverage(
-            store,
-            session,
-            epoch,
-            &cursor,
-            reason,
-            json!({ "budget": MAX_CHILD_BYTES_PER_FILE_PASS }),
-        )
-        .await?
-            == LaneMutation::Applied
-        {
-            cursor.halted = true;
-            cursor.halt_reason = reason.to_string();
+    if let Some(current) = gen_ready {
+        if cursor.generation.is_empty() {
+            cursor.generation = current;
         }
-        repo.upsert(&cursor).await?;
-        return Ok(());
-    }
-    // Bounded detection of an in-place change between the checks and the read on the same
-    // handle: the generation and the anchor must still agree, and the file must still reach
-    // the end of what was read. Otherwise nothing is emitted and the next pass judges it.
-    let still_same = first_record_generation(&mut file)? == generation
-        && anchor_intact(&mut file, &cursor)?
-        && file
-            .metadata()
-            .map(|m| m.len() as i64 >= read.end)
-            .unwrap_or(false);
-    if !still_same {
-        repo.upsert(&cursor).await?;
-        return Ok(());
     }
 
     let mut record_start = cursor.cursor;
@@ -3770,7 +4352,31 @@ async fn serve_child_file(
             cursor.halt_reason = reason.to_string();
         }
     }
-    repo.upsert(&cursor).await?;
+    if !cursor.halted && cursor.cursor > 0 && !cursor.generation.is_empty() && read.malformed_at.is_none() {
+        if let Some(stat) = post_stat {
+            let reached_eof = read.records.len() < MAX_CHILD_RECORDS_PER_FILE_PASS
+                && stat.file_len.saturating_sub(u64::try_from(initial_cursor.cursor.max(0)).unwrap_or(0))
+                    < MAX_CHILD_BYTES_PER_FILE_PASS;
+            if reached_eof {
+                child_stat_registry()
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .record(
+                        session,
+                        &path,
+                        ChildStatEntry {
+                            stat,
+                            epoch: cursor.epoch.clone(),
+                            cursor: cursor.cursor,
+                            verified_at: std::time::Instant::now(),
+                        },
+                    );
+            }
+        }
+    }
+    if cursor != initial_cursor {
+        repo.upsert(&cursor).await?;
+    }
     Ok(())
 }
 

@@ -54,6 +54,24 @@ impl TuiSubmitStrategy {
         }
     }
 
+    /// Structural evidence only. Never put composer contents in a delivery reason.
+    pub fn prompt_diagnostic(self, pane: &str) -> &'static str {
+        if pane.trim().is_empty() {
+            return "empty_screen";
+        }
+        if self.prompt_rendered(pane) {
+            return "rendered";
+        }
+        match self.locate_composer_region(pane) {
+            None => "missing_composer_anchor",
+            Some(region) if !region.closed => "open_or_clipped_composer",
+            Some(region) if self == Self::Antigravity => agy_task_tray_below(pane, region.end_idx)
+                .err()
+                .unwrap_or("rendered"),
+            Some(_) => "unrecognized_composer_tail",
+        }
+    }
+
     /// Whether the interactive composer prompt is rendered in the visible tail of `pane`.
     pub fn prompt_rendered(self, pane: &str) -> bool {
         match self {
@@ -74,6 +92,7 @@ impl TuiSubmitStrategy {
                     .filter(|line| !line.trim().is_empty())
                     .count()
                     < PROMPT_SCAN_TAIL_LINES
+                    || (composer.closed && agy_task_tray_below(pane, composer.end_idx).is_ok())
             }
         }
     }
@@ -431,11 +450,13 @@ impl TuiSubmitStrategy {
             true // The locator verifies the opening rule and prompt.
         };
         if !has_borders
-            || lines[composer.end_idx + 1..]
+            || (lines[composer.end_idx + 1..]
                 .iter()
                 .filter(|line| !line.trim().is_empty())
                 .count()
                 >= PROMPT_SCAN_TAIL_LINES
+                && !(self == Self::Antigravity
+                    && agy_task_tray_below(&pane, composer.end_idx).is_ok()))
         {
             return false;
         }
@@ -1291,8 +1312,57 @@ fn is_agy_pure_rule_border(line: &str) -> bool {
     trimmed.starts_with("────────") && trimmed.chars().all(|ch| ch == '─')
 }
 
+// A long task tray can outlive the active turn. Both states need an anchored
+// footer and a bounded set of timestamped rows. Log structural labels only.
+const AGY_MAX_TASK_ROWS: usize = 32;
+
+fn agy_task_tray_below(pane: &str, bottom: usize) -> Result<(), &'static str> {
+    let tail: Vec<_> = pane.trim_end().lines().skip(bottom + 1).collect();
+    let (footer, above) = tail.split_last().ok_or("agy_missing_footer")?;
+    let (divider, tasks) = above.split_last().ok_or("agy_missing_divider")?;
+    let footer = footer.trim_start();
+    if !agy_footer_prefix(footer) {
+        return Err("agy_unknown_footer");
+    }
+    if !is_agy_pure_rule_border(divider) {
+        return Err("agy_missing_divider");
+    }
+    if tasks.len() > AGY_MAX_TASK_ROWS {
+        return Err("agy_tray_over_limit");
+    }
+    if !agy_task_rows(tasks) {
+        return Err("agy_unrecognized_task_rows");
+    }
+    if agy_dialog_marker(&tail.join("\n")).is_some() {
+        return Err("agy_dialog_visible");
+    }
+    if footer.starts_with("? for shortcuts")
+        && !footer.ends_with(&format!(" {} task(s) · /tasks", tasks.len()))
+    {
+        return Err("agy_shortcuts_task_count_unverified");
+    }
+    Ok(())
+}
+
+fn agy_task_rows<S: AsRef<str>>(rows: &[S]) -> bool {
+    (1..=AGY_MAX_TASK_ROWS).contains(&rows.len())
+        && rows.iter().all(|row| {
+            let Some(time) = row.as_ref().trim_start().strip_prefix("● [") else {
+                return false;
+            };
+            time.as_bytes().get(..10).is_some_and(|prefix| {
+                prefix.iter().enumerate().all(|(i, byte)| match i {
+                    2 | 5 => *byte == b':',
+                    8 => *byte == b']',
+                    9 => *byte == b' ',
+                    _ => byte.is_ascii_digit(),
+                })
+            })
+        })
+}
+
 fn is_valid_agy_tray<S: AsRef<str>>(tray_lines: &[S]) -> bool {
-    if !(1..PROMPT_SCAN_TAIL_LINES).contains(&tray_lines.len()) {
+    if !(1..PROMPT_SCAN_TAIL_LINES).contains(&tray_lines.len()) && !agy_task_rows(tray_lines) {
         return false;
     }
     if tray_lines
@@ -1319,7 +1389,7 @@ fn agy_composer_hint_span(
     }
     let prev_border = (0..last_border).rfind(|r| is_border(screen.row_text(*r)))?;
     let tray_rows = usize::from(last_border - prev_border - 1);
-    if !(1..PROMPT_SCAN_TAIL_LINES).contains(&tray_rows) {
+    if !(1..=AGY_MAX_TASK_ROWS).contains(&tray_rows) {
         return None;
     }
     let mut tray_lines = Vec::with_capacity(tray_rows);

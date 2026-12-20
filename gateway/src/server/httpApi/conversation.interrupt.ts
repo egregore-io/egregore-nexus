@@ -167,7 +167,7 @@ export async function handleConversationInterruptPost(
         ?? (await getWriteDb().catch(() => undefined));
       if (!targetAgentId && lookupDb) {
         const res = await lookupDb.execute({
-          sql: "SELECT agent_id FROM identities WHERE agent_id = ? OR name = ? LIMIT 1",
+          sql: "SELECT agent_id FROM identities_directory_v1 WHERE agent_id = ? OR name = ? LIMIT 1",
           args: [targetName, targetName],
         }).catch(() => null);
         const found = res?.rows[0]?.agent_id;

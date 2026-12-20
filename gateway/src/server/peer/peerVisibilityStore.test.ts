@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { mkdtemp, rm } from "node:fs/promises";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -41,6 +42,7 @@ async function fixture() {
   const directory = await mkdtemp(join(tmpdir(), "nexus-peer-policy-store-"));
   const url = pathToFileURL(join(directory, "gateway.sqlite")).href;
   let db = await createGatewayStore({ url });
+  await applyGatewayDurableTestSchema(db);
   cleanups.push(async () => {
     db.close();
     await rm(directory, { recursive: true, force: true });
@@ -50,6 +52,7 @@ async function fixture() {
     async reopen() {
       db.close();
       db = await createGatewayStore({ url });
+      await applyGatewayDurableTestSchema(db);
       return db;
     },
   };
@@ -81,7 +84,7 @@ describe("durable peer protocol floor and visibility", () => {
     const token = "nxlink_legacy-store-test-secret";
     const inviteToken = "nxinv_legacy-store-test-secret";
     await store.db.execute({
-      sql: `INSERT INTO peer_links
+      sql: `INSERT INTO gateway_peer_links
             (node_name, link_id, direction, mode, approval_state, generation, token_hash,
              status, roster_synced, roster_revision, created_at, updated_at)
             VALUES ('legacy', 'lnk_retained', 'inbound', 'talk', 'pending', 7, ?,
@@ -89,13 +92,13 @@ describe("durable peer protocol floor and visibility", () => {
       args: [hashPeerToken(token)],
     });
     await store.db.execute({
-      sql: `INSERT INTO peer_invites
+      sql: `INSERT INTO gateway_peer_invites
             (invite_id, node_name, mode, token_hash, expires_at, created_at)
             VALUES ('inv_retained', '*', 'talk', ?, 100000, 10)`,
       args: [hashPeerToken(inviteToken)],
     });
     await store.db.execute({
-      sql: `INSERT INTO peer_invites
+      sql: `INSERT INTO gateway_peer_invites
             (invite_id, node_name, mode, token_hash, expires_at, consumed_at, created_at)
             VALUES ('inv_consumed', 'legacy', 'talk', ?, 100000, 10, 9)`,
       args: [hashPeerToken(token)],
@@ -155,7 +158,7 @@ describe("durable peer protocol floor and visibility", () => {
     expect(await getPeerVisibility(store.db, "missing")).toEqual({ mode: "none", agentIds: [] });
     await expect(setPeerVisibility(store.db, "one", { mode: "selected", agentIds: ["bad\nidentity"] })).rejects.toThrow("immutable");
     expect(await getPeerVisibility(store.db, "one")).toEqual(canonicalSelected);
-    await store.db.execute("UPDATE peer_links SET visibility_json = 'broken' WHERE node_name = 'one'");
+    await store.db.execute("UPDATE gateway_peer_links SET visibility_json = 'broken' WHERE node_name = 'one'");
     expect(await getPeerVisibility(store.db, "one")).toEqual({ mode: "none", agentIds: [] });
     expect(await setPeerVisibility(store.db, "one", { mode: "none", agentIds: [] }, 3)).toMatchObject({
       visibility: { mode: "none", agentIds: [] },
@@ -200,9 +203,9 @@ describe("durable peer protocol floor and visibility", () => {
         token: node === "refused" || node === "outbound" ? `nxlink_${node}-excluded-secret` : legacyToken,
       });
     }
-    await db.execute("UPDATE peer_links SET protocol_version = NULL WHERE node_name <> 'current'");
+    await db.execute("UPDATE gateway_peer_links SET protocol_version = NULL WHERE node_name <> 'current'");
     const { token: inviteToken } = await createPeerInvite(db, { now: 10 });
-    await db.execute("UPDATE peer_invites SET protocol_version = 1");
+    await db.execute("UPDATE gateway_peer_invites SET protocol_version = 1");
     expect((await listInboundPeerCandidatePsks(db, 20)).map((psk) => psk.toString("hex")))
       .toEqual([hashPeerToken(currentToken)]);
     const rejectionPsks = await listLegacyPeerRejectionPsks(db);
@@ -221,7 +224,7 @@ describe("durable peer protocol floor and visibility", () => {
     const { db } = await fixture();
     const hash = hashPeerToken("nxlink_legacy-bounded-lookup-secret");
     const rows = Array.from({ length: 513 }, (_, index) => ({
-      sql: `INSERT INTO peer_links
+      sql: `INSERT INTO gateway_peer_links
             (node_name, link_id, direction, token_hash, created_at, updated_at)
             VALUES (?, ?, 'inbound', ?, 1, 1)`,
       args: [`legacy-${index}`, `lnk_legacy-${index}`, hash],

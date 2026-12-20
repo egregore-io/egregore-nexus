@@ -61,6 +61,7 @@ describe("gateway serve discovery", () => {
         authMode: "remote",
         pid: 456,
         boundAt: 222,
+        permissionsVersion: 1,
       });
       await expect(readGatewayDiscovery(home)).resolves.toEqual(second);
       await expect(

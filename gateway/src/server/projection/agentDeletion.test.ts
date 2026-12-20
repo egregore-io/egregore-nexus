@@ -5,10 +5,20 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { handleWs } from "../agui/ws.mjs";
+import { createGatewayNowStore } from "../now/nowStore.mjs";
 import { canonicalMembers, canonicalRuntimes } from "../read/canonical";
+import {
+  bootstrapGatewayCutoverTestDb,
+  seedSharedIdentity,
+  seedSharedMessage,
+  seedSharedRuntime,
+} from "../read/tests/sharedViewTestSchema";
 import { gatewayChangeBus } from "../store/changeBus";
-import { migrateGatewayStore } from "../store/migrations";
-import { applyCanonicalProjection, type CanonicalProjectionEvent } from "./apply";
+import {
+  applyCanonicalProjection,
+  getInMemoryProjectionCursor,
+  type CanonicalProjectionEvent,
+} from "./apply";
 import { GatewayProjectionService } from "./service";
 import type { ProjectionFrame } from "./consumer";
 
@@ -18,23 +28,20 @@ const deletion = (seq = 2): CanonicalProjectionEvent => ({
 });
 
 async function seed(db: Client) {
-  await migrateGatewayStore(db);
-  await db.batch([
-    `INSERT INTO identities VALUES ('a_deleted','same-name',NULL,'agent','agent','{}',1),
-      ('a_kept','same-name',NULL,'agent','agent','{}',1)`,
-    `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,status,updated_at)
-      VALUES ('r_deleted','a_deleted','s_deleted','claude','headed','online',1),
-      ('r_kept','a_kept','s_kept','claude','headed','online',1)`,
-    `INSERT INTO bus_messages (message_id,kind,from_name,from_agent_id,body,provenance_json,created_at)
-      VALUES ('m_history','dm','same-name','a_deleted','retained history','{}',1)`,
-  ], "write");
+  await bootstrapGatewayCutoverTestDb(db);
+  await seedSharedIdentity(db, { agentId: "a_deleted", name: "same-name" });
+  await seedSharedIdentity(db, { agentId: "a_kept", name: "same-name" });
+  await seedSharedRuntime(db, { runtimeId: "r_deleted", agentId: "a_deleted", sessionId: "s_deleted", harness: "claude", mode: "headed", status: "online", updatedAt: 1 });
+  await seedSharedRuntime(db, { runtimeId: "r_kept", agentId: "a_kept", sessionId: "s_kept", harness: "claude", mode: "headed", status: "online", updatedAt: 1 });
+  await seedSharedMessage(db, { messageId: "m_history", kind: "thread", threadId: "t_history", fromName: "same-name", fromAgentId: "a_deleted", toName: "t_history", body: "retained history", createdAt: 1 });
 }
 
-describe("agent deletion projection", () => {
-  it("removes the exact roster/runtime, wakes mounted Lens after commit, and survives Gateway restart", async () => {
+describe("agent deletion projection (shared-view + nowStore cutover)", () => {
+  it("removes the exact roster/runtime in live nowStore, wakes mounted Lens after commit, and retains message history", async () => {
     const root = await mkdtemp(join(tmpdir(), "nexus-t601-"));
     const url = `file:${join(root, "gateway.db")}`;
-    let db = createClient({ url });
+    const db = createClient({ url });
+    const nowStore = createGatewayNowStore();
     let receive!: (frame: ProjectionFrame) => void;
     const ack = vi.fn();
     class Socket extends EventEmitter {
@@ -50,19 +57,26 @@ describe("agent deletion projection", () => {
       ready: Promise.resolve(), close() {},
       subscribeProjections(handlers) { receive = handlers.onFrame; return () => {}; },
       ackProjection: ack,
-    }, gatewayChangeBus);
+    }, gatewayChangeBus, { nowStore });
     try {
       await seed(db);
+      // Seed live RAM store (matches production hydration before live delta events).
+      nowStore.upsertIdentity({ agentId: "a_deleted", name: "same-name" }, 1, false);
+      nowStore.upsertIdentity({ agentId: "a_kept", name: "same-name" }, 1, false);
+      nowStore.upsertRuntime({ runtimeId: "r_deleted", agentId: "a_deleted", sessionId: "s_deleted", harness: "claude", mode: "headed", presence: "online", active: true, startedAt: 1, updatedAt: 1 }, 1, false);
+      nowStore.upsertRuntime({ runtimeId: "r_kept", agentId: "a_kept", sessionId: "s_kept", harness: "claude", mode: "headed", presence: "online", active: true, startedAt: 1, updatedAt: 1 }, 1, false);
+      nowStore.markHydrated(true);
+
       socket.emit("message", JSON.stringify({ t: "subscribe", topic: "sys.fleet.status", afterSeq: 7 }));
       await service.start();
       receive({ t: "projection", event: { ...deletion(1), eventId: "stop:r_deleted", kind: "runtime.stopped", payload: { runtimeId: "r_deleted" } } });
       await vi.waitFor(() => expect(ack).toHaveBeenCalledTimes(1));
-      expect((await canonicalMembers(db, { includeOffline: true })).map(row => row.agentId)).toContain("a_deleted");
+      expect((await canonicalMembers(db, { includeOffline: true, nowStore })).map(row => row.agentId)).toContain("a_deleted");
       expect(socket.sent.map(value => JSON.parse(value)).filter(frame => frame.type === "developer.event")).toHaveLength(0);
       receive({ t: "projection", event: deletion() });
       await vi.waitFor(() => expect(ack).toHaveBeenCalledTimes(2));
-      expect((await canonicalMembers(db, { includeOffline: true })).map(row => row.agentId)).toEqual(["a_kept"]);
-      expect((await canonicalRuntimes(db, { includeStopped: true })).map(row => row.agentId)).toEqual(["a_kept"]);
+      expect((await canonicalMembers(db, { includeOffline: true, nowStore })).map(row => row.agentId)).toEqual(["a_kept"]);
+      expect((await canonicalRuntimes(db, { includeStopped: true, nowStore })).map(row => row.agentId)).toEqual(["a_kept"]);
       expect(socket.sent.map(value => JSON.parse(value)).filter(frame => frame.type === "developer.event")).toEqual([
         expect.objectContaining({ event: expect.objectContaining({ lifecycle: "resync", seq: 7, data: { reason: "identity_removed", source: "members" } }) }),
       ]);
@@ -72,11 +86,7 @@ describe("agent deletion projection", () => {
       const sent = socket.sent.length;
       gatewayChangeBus.publish("fleet-roster");
       expect(socket.sent).toHaveLength(sent);
-      db.close();
-      db = createClient({ url });
-      expect((await canonicalMembers(db, { includeOffline: true })).map(row => row.agentId)).toEqual(["a_kept"]);
-      expect((await canonicalRuntimes(db, { includeStopped: true })).map(row => row.agentId)).toEqual(["a_kept"]);
-      expect((await db.execute("SELECT body FROM bus_messages WHERE message_id='m_history'")).rows[0]?.body).toBe("retained history");
+      expect((await db.execute("SELECT body FROM core_shared_thread_messages_v1 WHERE message_id='m_history'")).rows[0]?.body).toBe("retained history");
       expect(await applyCanonicalProjection(db, { ...deletion(), daemonEpoch: "boot-two", seq: 1 })).toBe("duplicate");
     } finally {
       await service.close(); control.close(); await control.closed;
@@ -84,16 +94,19 @@ describe("agent deletion projection", () => {
     }
   });
 
-  it("rolls runtime cleanup back with a rejected identity deletion", async () => {
-    const root = await mkdtemp(join(tmpdir(), "nexus-t601-rollback-"));
-    const db = createClient({ url: `file:${join(root, "gateway.db")}` });
+  it("refuses malformed identity deletion fail-closed without advancing the projection cursor", async () => {
+    const db = createClient({ url: ":memory:" });
     try {
       await seed(db);
-      await db.executeMultiple("CREATE TRIGGER reject_delete BEFORE DELETE ON identities BEGIN SELECT RAISE(ABORT,'injected rejection'); END;");
-      await expect(applyCanonicalProjection(db, deletion(1))).rejects.toThrow("injected rejection");
+      await expect(applyCanonicalProjection(db, {
+        ...deletion(1),
+        payload: {},
+      })).rejects.toThrow(/agentId/);
+      expect(getInMemoryProjectionCursor(db, "daemon")).toBeUndefined();
       expect(await canonicalMembers(db, { includeOffline: true })).toHaveLength(2);
       expect(await canonicalRuntimes(db, { includeStopped: true })).toHaveLength(2);
-      expect((await db.execute("SELECT * FROM projection_cursors")).rows).toHaveLength(0);
-    } finally { db.close(); await rm(root, { recursive: true, force: true }); }
+    } finally {
+      db.close();
+    }
   });
 });

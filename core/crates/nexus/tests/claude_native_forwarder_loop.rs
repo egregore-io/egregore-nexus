@@ -563,6 +563,7 @@ async fn boot_adoption_restarts_drain_loop_for_active_claude_pty_runtime() {
             },
             created_at: nexus_common::now(),
             auto_reply: false,
+            relay: None,
         })
         .await
         .unwrap();
@@ -867,6 +868,7 @@ async fn user_prompt_submit_hook_absorbs_echo_but_only_transcript_confirms_and_b
     for (text, observed) in [
         (IMAGE_PROMPT, format!("{IMAGE_PROMPT}\n")),
         ("typed once", "typed once".to_string()),
+        ("hello\tworld", "hello    world".to_string()),
         ("line1\r\nline2", "line1\nline2".to_string()),
     ] {
         let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
@@ -897,14 +899,14 @@ async fn user_prompt_submit_hook_absorbs_echo_but_only_transcript_confirms_and_b
 }
 
 #[tokio::test]
-async fn rewritten_or_whitespace_collapsed_prompts_never_confirm_untagged_lens_prompt() {
+async fn rewritten_images_or_merged_lines_never_confirm_untagged_lens_prompt() {
     for (text, observed) in [
         (
             IMAGE_PROMPT,
             "[Image #1] [Image #2]describe this".to_string(),
         ),
         ("typed once", "[Image #1]typed once".to_string()),
-        ("hello\tworld", "hello    world".to_string()),
+        ("hello\nworld", "hello    world".to_string()),
         ("typed once", "typed once extra".to_string()),
     ] {
         let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
@@ -972,9 +974,6 @@ async fn prompt_with_native_receipt(observed: String) -> (PortResult<()>, WsEven
     let accepted = WsEvent::AgentUpdate {
         session_id: session.clone(),
         kind: AgentUpdateKind::UserInput,
-        source: None,
-        trigger: None,
-        custom_instructions: None,
         data: serde_json::json!({
             "text": IMAGE_PROMPT,
             "clientMessageId": "cm_lens_image",
@@ -2251,8 +2250,7 @@ async fn claude_transcript_rotation_rejects_copied_old_coarse_same_second_and_re
 }
 
 #[tokio::test]
-async fn legacy_nkfekm(
-) {
+async fn claude_rejects_edited_quoted_body_and_preserves_line_boundaries() {
     let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
     let observer = Arc::new(RecordAcceptance::default());
 
@@ -2286,14 +2284,14 @@ async fn legacy_nkfekm(
     let padded = "  keep spaces  \n\nline2  ";
     let padded_reg = completion.register_accepted_input(padded, observer.clone());
     completion
-        .accept_transcript_inputs(&[transcript_input("keep spaces\nline2", 400)])
+        .accept_transcript_inputs(&[transcript_input("keep spaces line2", 400)])
         .await;
     assert!(
         !padded_reg.was_accepted(),
-        "leading/trailing spaces and blank lines must not be trimmed"
+        "normalization must never merge distinct nonblank lines"
     );
     completion
-        .accept_transcript_inputs(&[transcript_input("  keep spaces  \r\n\r\nline2  \n", 500)])
+        .accept_transcript_inputs(&[transcript_input("keep spaces\r\nline2\n", 500)])
         .await;
     assert!(padded_reg.was_accepted());
     assert_eq!(observer.calls().len(), 3);

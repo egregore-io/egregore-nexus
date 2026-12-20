@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import type { Client, Row, Transaction } from "@libsql/client";
 
 import { logImEvent } from "@server/im/db";
+import { currentTraceId, emitGatewayLog, mintTraceId } from "@server/logging/nexusLogsDb";
 import { mirrorAccountsForThread } from "@server/im/mirror";
 import { messageRoutingFacts, resolveSendingAccount } from "@server/im/outboundRouting";
 
@@ -69,7 +70,7 @@ export async function enqueueObligationsForMessage(
   if (!lane) return 0;
   const chats = await db.execute({
     sql: `SELECT provider, external_chat_id, account_id
-          FROM transport_lane_bindings
+          FROM gateway_transport_lane_bindings
           WHERE lane_kind = ? AND lane_name = ?
           ORDER BY provider, external_chat_id, account_id`,
     args: [lane.kind, lane.name],
@@ -80,15 +81,20 @@ export async function enqueueObligationsForMessage(
     ? await mirrorAccountsForThread(db, lane.name, new Set(chats.rows.map((row) => String(row.provider))))
     : [];
   if (chats.rows.length === 0 && mirrors.length === 0) {
-    await db.execute({
-      sql: `INSERT INTO logs (ts, level, scope, conversation_id, message, data)
-            VALUES (?, 'warn', 'transport', ?, 'transport.no_route', ?)`,
-      args: [message.createdAt, `${lane.kind}:${lane.name}`, JSON.stringify({
+    emitGatewayLog({
+      level: "debug",
+      component: "gateway",
+      event: "gateway.transport.no_route",
+      summary: `transport.no_route for ${lane.kind}:${lane.name}`,
+      outcome: "skip",
+      trace_id: currentTraceId() ?? mintTraceId(),
+      client_message_id: message.messageId,
+      data: {
         code: "transport.no_route",
         messageId: message.messageId,
         laneKind: lane.kind,
         laneName: lane.name,
-      })],
+      },
     });
     return 0;
   }
@@ -119,7 +125,7 @@ export async function enqueueObligationsForMessage(
       continue;
     }
     const result = await db.execute({
-      sql: `INSERT OR IGNORE INTO transport_outbox
+      sql: `INSERT OR IGNORE INTO gateway_transport_outbox
             (obligation_id, message_id, provider, external_chat_id, lane_kind,
              lane_name, text, state, created_at, account_id)
             VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
@@ -141,7 +147,7 @@ export async function enqueueObligationsForMessage(
     // An IM message is never echoed back to its own provider (its thread already has a room).
     if (facts.origin && facts.origin.provider === account.provider) continue;
     const result = await db.execute({
-      sql: `INSERT OR IGNORE INTO transport_outbox
+      sql: `INSERT OR IGNORE INTO gateway_transport_outbox
             (obligation_id, message_id, provider, external_chat_id, lane_kind,
              lane_name, text, state, created_at, account_id)
             VALUES (?, ?, ?, '', 'thread', ?, ?, 'pending', ?, ?)`,
@@ -169,7 +175,7 @@ export async function listPendingObligations(
 ): Promise<TransportObligation[]> {
   const bounded = Math.max(1, Math.min(256, Math.trunc(limit)));
   const rows = await db.execute({
-    sql: `SELECT * FROM transport_outbox
+    sql: `SELECT * FROM gateway_transport_outbox
           WHERE provider = ? AND account_id = ? AND state = 'pending'
           ORDER BY created_at, obligation_id LIMIT ?`,
     args: [provider, accountId, bounded],
@@ -184,7 +190,7 @@ export async function settleObligation(
   settledAt = Date.now(),
 ): Promise<boolean> {
   const result = await db.execute({
-    sql: `UPDATE transport_outbox
+    sql: `UPDATE gateway_transport_outbox
           SET state = 'delivered', external_message_id = ?, settled_at = ?
           WHERE obligation_id = ? AND state = 'pending'`,
     args: [externalMessageId, settledAt, obligationId],
@@ -199,7 +205,7 @@ export async function rejectObligation(
   settledAt = Date.now(),
 ): Promise<boolean> {
   const result = await db.execute({
-    sql: `UPDATE transport_outbox SET state = 'rejected', settled_at = ?
+    sql: `UPDATE gateway_transport_outbox SET state = 'rejected', settled_at = ?
           WHERE obligation_id = ? AND state = 'pending'`,
     args: [settledAt, obligationId],
   });
@@ -213,7 +219,7 @@ export async function markObligationAttempted(
   attemptedAt = Date.now(),
 ): Promise<boolean> {
   const result = await db.execute({
-    sql: `UPDATE transport_outbox SET attempted_at = ?
+    sql: `UPDATE gateway_transport_outbox SET attempted_at = ?
           WHERE obligation_id = ? AND state = 'pending' AND attempted_at IS NULL`,
     args: [attemptedAt, obligationId],
   });
@@ -223,7 +229,7 @@ export async function markObligationAttempted(
 /** The adapter proved the attempt had no effect (explicit retryable rejection): retry later. */
 export async function clearObligationAttempt(db: SqlExecutor, obligationId: string): Promise<boolean> {
   const result = await db.execute({
-    sql: `UPDATE transport_outbox SET attempted_at = NULL
+    sql: `UPDATE gateway_transport_outbox SET attempted_at = NULL
           WHERE obligation_id = ? AND state = 'pending'`,
     args: [obligationId],
   });
@@ -240,7 +246,7 @@ export async function settleObligationUncertain(
   settledAt = Date.now(),
 ): Promise<boolean> {
   const result = await db.execute({
-    sql: `UPDATE transport_outbox SET state = 'uncertain', settled_at = ?
+    sql: `UPDATE gateway_transport_outbox SET state = 'uncertain', settled_at = ?
           WHERE obligation_id = ? AND state = 'pending'`,
     args: [settledAt, obligationId],
   });
@@ -255,7 +261,7 @@ async function outboundLane(
     let name = message.toName?.trim();
     if (!name && message.threadId) {
       const thread = await db.execute({
-        sql: "SELECT name FROM threads WHERE thread_id = ? LIMIT 1",
+        sql: "SELECT name FROM core_shared_threads_v1 WHERE thread_id = ? LIMIT 1",
         args: [message.threadId],
       });
       if (thread.rows[0]?.name) name = String(thread.rows[0].name);

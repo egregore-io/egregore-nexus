@@ -13,6 +13,7 @@
 #   scripts/check release-identity              # v0.1 license/version/internal naming contract
 #   scripts/check architecture                  # daemon/Gateway/WebUI ownership boundary
 #   scripts/check boundaries                    # harness isolation boundary (shrink-only)
+#   scripts/check silent-failures               # fail on unannotated swallowed errors in proxy_control/Gateway
 #   scripts/check gateway      # gateway only
 #   scripts/check model-reporting              # eight native/adapter modes -> Gateway snapshots
 #   scripts/check hooks-practical             # live Gateway message-hook boundary
@@ -21,7 +22,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/check [all|rust|rust-workspace|acceptance|core-test-layout|cargo-targets|release-identity|architecture|boundaries|load|hooks-practical|gateway|model-reporting] [extra args]
+Usage: scripts/check [all|rust|rust-workspace|acceptance|core-test-layout|cargo-targets|release-identity|architecture|boundaries|silent-failures|load|hooks-practical|gateway|model-reporting] [extra args]
 EOF
 }
 
@@ -76,6 +77,11 @@ boundary_gate() {
   scripts/nexus-boundary-gate
 }
 
+silent_failure_gate() {
+  echo "── dependability: silent-failure gate ─────"
+  python3 scripts/nexus-silent-failure-gate
+}
+
 gateway_gate() {
   echo "── gateway: typecheck ────────────────────"
   pnpm --dir gateway typecheck
@@ -122,13 +128,14 @@ case "$MODE" in
   release-identity) release_identity_gate ;;
   architecture)    architecture_ownership_gate ;;
   boundaries)      boundary_gate ;;
+  silent-failures) silent_failure_gate ;;
   model-reporting) model_reporting_gate ;;
   # Load-regression gate: full incident-replay run in the isolated docker env (phases 1-6,
   # ~10-15 min). NOT part of `all` — run before every deploy: scripts/check load
   load) python3 scripts/test-nexus-load-gate && exec python3 -u scripts/nexus-load-gate run --skip-docker-build "$@" ;;
   hooks-practical) scripts/test-nexus-hooks-practical-gate && exec scripts/nexus-hooks-practical-gate "$@" ;;
   gateway|front)  gateway_gate "$@" ;;
-  all)            architecture_ownership_gate; boundary_gate; cargo_target_name_gate; rust_gate; gateway_gate ;;
+  all)            architecture_ownership_gate; boundary_gate; cargo_target_name_gate; silent_failure_gate; rust_gate; gateway_gate ;;
   *) usage >&2; exit 64 ;;
 esac
 echo "── check: GREEN ──────────────────────────"

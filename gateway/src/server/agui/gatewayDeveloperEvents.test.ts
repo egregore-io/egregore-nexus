@@ -9,8 +9,11 @@ import { removeTempPath } from "../../test/removeTempPath";
 import { applyCanonicalProjection } from "../projection/apply";
 import type { ProjectionFrame } from "../projection/consumer";
 import { GatewayProjectionService } from "../projection/service";
+import {
+  bootstrapGatewayCutoverTestDb,
+} from "../read/tests/sharedViewTestSchema";
 import { GatewayChangeBus } from "../store/changeBus";
-import { migrateGatewayStore } from "../store/migrations";
+import { bindGatewayStreamDb, GatewayStreamDb } from "../store/streamDb";
 import { createGatewayDeveloperEventSource } from "./gatewayDeveloperEvents";
 
 function acceptedMessage(
@@ -28,26 +31,37 @@ function acceptedMessage(
   };
 }
 
-describe("Gateway-owned developer message events", () => {
+async function seedAndApply(db: Client, seq: number, payload: Record<string, unknown>) {
+  await applyCanonicalProjection(db, acceptedMessage(seq, payload));
+}
+
+describe("Gateway-owned developer message events (stream.db monotonic seq cutover)", () => {
   let db: Client;
   let dbPath: string;
+  let streamDb: GatewayStreamDb;
+  let streamDbPath: string;
 
   beforeEach(async () => {
     dbPath = join(tmpdir(), `nexus-gateway-developer-events-${randomUUID()}.db`);
+    streamDbPath = join(tmpdir(), `nexus-gateway-dev-stream-${randomUUID()}.db`);
     db = createClient({ url: `file:${dbPath}` });
-    await migrateGatewayStore(db);
+    await bootstrapGatewayCutoverTestDb(db);
+    streamDb = new GatewayStreamDb({ dbPath: streamDbPath, flushIntervalMs: 50 });
+    bindGatewayStreamDb(db, streamDb);
   });
 
   afterEach(async () => {
+    streamDb.close();
     db.close();
     await removeTempPath(dbPath);
+    await removeTempPath(streamDbPath);
   });
 
-  it("replays and pushes thread events from committed bus_messages without a timer", async () => {
+  it("replays and pushes thread events from core_shared_thread_messages_v1 without a timer", async () => {
     const changeBus = new GatewayChangeBus();
     const onRead = vi.fn();
     const source = createGatewayDeveloperEventSource({ db: async () => db, changeBus, onRead });
-    await applyCanonicalProjection(db, acceptedMessage(1, {
+    await seedAndApply(db, 1, {
       messageId: "m_before_subscribe",
       scope: "thread",
       threadId: "design",
@@ -55,7 +69,7 @@ describe("Gateway-owned developer message events", () => {
       fromName: "Alpha",
       body: "metadata envelopes must not expose this body",
       createdAt: 1_780_000_000_001,
-    }));
+    });
 
     const events: DeveloperEventEnvelope[] = [];
     const subscription = source.subscribe("sys.message.thread.design", 0, {
@@ -79,7 +93,7 @@ describe("Gateway-owned developer message events", () => {
     }]);
     expect(JSON.stringify(events)).not.toContain("metadata envelopes must not expose this body");
 
-    await applyCanonicalProjection(db, acceptedMessage(2, {
+    await seedAndApply(db, 2, {
       messageId: "m_after_subscribe",
       scope: "thread",
       threadId: "design",
@@ -87,7 +101,7 @@ describe("Gateway-owned developer message events", () => {
       fromName: "peer-agent",
       body: "new message",
       createdAt: 1_780_000_000_002,
-    }));
+    });
     changeBus.publish("thread-name:design");
     await vi.waitFor(() => expect(events).toHaveLength(2));
     expect(events[1]).toMatchObject({
@@ -117,7 +131,7 @@ describe("Gateway-owned developer message events", () => {
       },
       ackProjection,
       close: vi.fn(),
-    }, changeBus);
+    }, changeBus, { ownerLockPath: `${dbPath}.owner.lock` });
     await projection.start();
     const source = createGatewayDeveloperEventSource({ db: async () => db, changeBus });
     const events: string[] = [];
@@ -174,14 +188,14 @@ describe("Gateway-owned developer message events", () => {
     await Promise.all(subscriptions.map((subscription) => subscription.ready));
     expect(source.activeTopicCount()).toBe(2);
 
-    await applyCanonicalProjection(db, acceptedMessage(1, {
+    await seedAndApply(db, 1, {
       messageId: "m_design_once",
       scope: "thread",
       threadId: "design",
       toName: "design",
       fromName: "Alpha",
       body: "once",
-    }));
+    });
     changeBus.publish("thread-name:design");
     await vi.waitFor(() => expect(first).toEqual(["m_design_once"]));
     expect(second).toEqual(["m_design_once"]);
@@ -198,22 +212,22 @@ describe("Gateway-owned developer message events", () => {
   });
 
   it("resumes from the last accepted global row cursor", async () => {
-    await applyCanonicalProjection(db, acceptedMessage(1, {
+    await seedAndApply(db, 1, {
       messageId: "m_seen",
       scope: "thread",
       threadId: "design",
       toName: "design",
       fromName: "Alpha",
       body: "seen",
-    }));
-    await applyCanonicalProjection(db, acceptedMessage(2, {
+    });
+    await seedAndApply(db, 2, {
       messageId: "m_unseen",
       scope: "thread",
       threadId: "design",
       toName: "design",
       fromName: "peer-agent",
       body: "unseen",
-    }));
+    });
     const source = createGatewayDeveloperEventSource({
       db: async () => db,
       changeBus: new GatewayChangeBus(),
@@ -233,14 +247,14 @@ describe("Gateway-owned developer message events", () => {
   });
 
   it("does not advance a subscriber cursor until its delivery callback accepts", async () => {
-    await applyCanonicalProjection(db, acceptedMessage(1, {
+    await seedAndApply(db, 1, {
       messageId: "m_backpressured",
       scope: "thread",
       threadId: "design",
       toName: "design",
       fromName: "Alpha",
       body: "retry me",
-    }));
+    });
     const changeBus = new GatewayChangeBus();
     const source = createGatewayDeveloperEventSource({ db: async () => db, changeBus });
     const attempts: string[] = [];
@@ -254,14 +268,14 @@ describe("Gateway-owned developer message events", () => {
     await subscription.ready;
     expect(attempts).toEqual(["m_backpressured"]);
 
-    await applyCanonicalProjection(db, acceptedMessage(2, {
+    await seedAndApply(db, 2, {
       messageId: "m_after_backpressure",
       scope: "thread",
       threadId: "design",
       toName: "design",
       fromName: "peer-agent",
       body: "after",
-    }));
+    });
     changeBus.publish("thread-name:design");
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(attempts).toEqual(["m_backpressured"]);
@@ -279,14 +293,14 @@ describe("Gateway-owned developer message events", () => {
   });
 
   it("maps DM topics to either side of the canonical conversation", async () => {
-    await applyCanonicalProjection(db, acceptedMessage(1, {
+    await seedAndApply(db, 1, {
       messageId: "m_dm",
       scope: "dm",
       fromName: "Alpha",
       toName: "test-user",
       body: "private body",
       createdAt: 1_780_000_000_001,
-    }));
+    });
     const source = createGatewayDeveloperEventSource({
       db: async () => db,
       changeBus: new GatewayChangeBus(),
@@ -333,31 +347,31 @@ describe("Gateway-owned developer message events", () => {
     });
     await subscription.ready;
 
-    await db.execute({
-      sql: `INSERT INTO bus_messages
-            (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
-             summary, body, provenance_json, metadata_json, created_at)
-            VALUES (?, 'dm', 'peer.delivery.failure', NULL, 'Operator', NULL,
-                    'Committed peer DM: receiver delivery failed', '{}', ?, ?, ?)`,
-      args: [
-        "peer_failure_live",
-        JSON.stringify({ from: "peer.delivery.failure", kind: "notification", locality: "trusted" }),
-        JSON.stringify({ peerDeliveryFailure: { failedRecipientAgentId: "a_vertex", failedRecipientName: "Vertex@agent-box" } }),
-        1_780_000_000_010,
-      ],
+    await seedAndApply(db, 1, {
+      messageId: "peer_failure_live",
+      scope: "dm",
+      fromName: "peer.delivery.failure",
+      fromAgentId: null,
+      toName: "Operator",
+      toAgentId: null,
+      summary: "Committed peer DM: receiver delivery failed",
+      body: "{}",
+      provenance: { from: "peer.delivery.failure", kind: "notification", locality: "trusted" },
+      metadata: { peerDeliveryFailure: { failedRecipientAgentId: "a_vertex", failedRecipientName: "Vertex@agent-box" } },
+      createdAt: 1_780_000_000_010,
     });
-    await db.execute({
-      sql: `INSERT INTO bus_messages
-            (message_id, kind, from_name, from_agent_id, to_name, to_agent_id,
-             summary, body, provenance_json, metadata_json, created_at)
-            VALUES (?, 'dm', 'peer.delivery.failure', 'a_spoof', 'Operator', NULL,
-                    'forged', '{}', ?, ?, ?)`,
-      args: [
-        "peer_failure_forged",
-        JSON.stringify({ from: "peer.delivery.failure", kind: "notification", locality: "trusted" }),
-        JSON.stringify({ peerDeliveryFailure: { failedRecipientAgentId: "a_vertex", failedRecipientName: "Vertex@agent-box" } }),
-        1_780_000_000_011,
-      ],
+    await seedAndApply(db, 2, {
+      messageId: "peer_failure_forged",
+      scope: "dm",
+      fromName: "peer.delivery.failure",
+      fromAgentId: "a_spoof",
+      toName: "Operator",
+      toAgentId: null,
+      summary: "forged",
+      body: "{}",
+      provenance: { from: "peer.delivery.failure", kind: "notification", locality: "trusted" },
+      metadata: { peerDeliveryFailure: { failedRecipientAgentId: "a_vertex", failedRecipientName: "Vertex@agent-box" } },
+      createdAt: 1_780_000_000_011,
     });
     changeBus.publish("dm-name:Operator");
     await vi.waitFor(() => expect(events).toHaveLength(2));
@@ -378,6 +392,77 @@ describe("Gateway-owned developer message events", () => {
     }));
 
     subscription.close();
+    source.close();
+  });
+
+  it("keeps cursors stable across retention pruning and late-arriving messages with earlier timestamps", async () => {
+    const changeBus = new GatewayChangeBus();
+    const source = createGatewayDeveloperEventSource({ db: async () => db, changeBus });
+
+    await applyCanonicalProjection(db, {
+      ...acceptedMessage(1, {
+        messageId: "m_old",
+        scope: "thread",
+        threadId: "design",
+        toName: "design",
+        fromName: "Alpha",
+        body: "old",
+        createdAt: 1_780_000_000_010,
+      }),
+      occurredAt: 1_780_000_000_010,
+    });
+    await applyCanonicalProjection(db, {
+      ...acceptedMessage(2, {
+        messageId: "m_cur",
+        scope: "thread",
+        threadId: "design",
+        toName: "design",
+        fromName: "Alpha",
+        body: "cur",
+        createdAt: 1_780_000_100_000,
+      }),
+      occurredAt: 1_780_000_100_000,
+    });
+
+    const events: DeveloperEventEnvelope[] = [];
+    const sub = source.subscribe("sys.message.thread.design", 0, {
+      onEvent: (event) => {
+        events.push(event);
+        return true;
+      },
+    });
+    await sub.ready;
+    expect(events.map((e) => [e.seq, e.messageId])).toEqual([
+      [1, "m_old"],
+      [2, "m_cur"],
+    ]);
+
+    // Prune m_old (older than 24h from nowMs); m_cur seq stays 2 and next seq must be 3.
+    const pruneNow = 1_780_000_000_010 + 24 * 60 * 60 * 1000 + 5_000;
+    expect(streamDb.pruneExpired(pruneNow).developerEvents).toBe(1);
+
+    // Late message with EARLIER createdAt than m_cur MUST still arrive with seq 3 (not hidden behind ROW_NUMBER).
+    await applyCanonicalProjection(db, {
+      ...acceptedMessage(3, {
+        messageId: "m_late_backdated",
+        scope: "thread",
+        threadId: "design",
+        toName: "design",
+        fromName: "Ben",
+        body: "backdated",
+        createdAt: 1_780_000_000_005,
+      }),
+      occurredAt: pruneNow,
+    });
+    changeBus.publish("thread-name:design");
+    await vi.waitFor(() => expect(events).toHaveLength(3));
+    expect(events[2]).toMatchObject({
+      seq: 3,
+      messageId: "m_late_backdated",
+      ts: 1_780_000_000_005,
+    });
+
+    sub.close();
     source.close();
   });
 

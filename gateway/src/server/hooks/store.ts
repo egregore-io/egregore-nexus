@@ -61,7 +61,7 @@ export class HookAuditStore {
 
   async beginEvaluation(input: HookEvaluationInput): Promise<HookEvaluationRecord> {
     await this.db.execute({
-      sql: `INSERT INTO hook_pipeline_evaluations (
+      sql: `INSERT INTO gateway_hook_pipeline_evaluations (
               evaluation_id, message_id, event, registry_generation,
               original_message_json, state, started_at
             ) VALUES (?, ?, ?, ?, ?, 'running', ?)
@@ -78,7 +78,7 @@ export class HookAuditStore {
     const result = await this.db.execute({
       sql: `SELECT evaluation_id, message_id, event, registry_generation,
                    original_message_json, state, started_at, completed_at, result_json
-            FROM hook_pipeline_evaluations
+            FROM gateway_hook_pipeline_evaluations
             WHERE message_id = ? AND event = ?`,
       args: [input.messageId, input.event],
     });
@@ -89,7 +89,7 @@ export class HookAuditStore {
     const record = evaluationRecord(row);
     if (record.state === "failed") {
       await this.db.execute({
-        sql: `UPDATE hook_pipeline_evaluations
+        sql: `UPDATE gateway_hook_pipeline_evaluations
               SET state = 'running', completed_at = NULL, result_json = NULL
               WHERE evaluation_id = ? AND state = 'failed'`,
         args: [record.evaluationId],
@@ -106,7 +106,7 @@ export class HookAuditStore {
     result: unknown,
   ): Promise<void> {
     await this.db.execute({
-      sql: `UPDATE hook_pipeline_evaluations
+      sql: `UPDATE gateway_hook_pipeline_evaluations
             SET state = 'completed', completed_at = ?, result_json = ?
             WHERE evaluation_id = ?`,
       args: [completedAt, JSON.stringify(result), evaluationId],
@@ -115,7 +115,7 @@ export class HookAuditStore {
 
   async failEvaluation(evaluationId: string, completedAt: number): Promise<void> {
     await this.db.execute({
-      sql: `UPDATE hook_pipeline_evaluations
+      sql: `UPDATE gateway_hook_pipeline_evaluations
             SET state = 'failed', completed_at = ?
             WHERE evaluation_id = ?`,
       args: [completedAt, evaluationId],
@@ -126,7 +126,7 @@ export class HookAuditStore {
     const result = await this.db.execute({
       sql: `SELECT evaluation_id, message_id, event, registry_generation,
                    original_message_json, state, started_at, completed_at, result_json
-            FROM hook_pipeline_evaluations WHERE message_id = ? AND event = ?`,
+            FROM gateway_hook_pipeline_evaluations WHERE message_id = ? AND event = ?`,
       args: [messageId, event],
     });
     const row = result.rows[0];
@@ -143,7 +143,7 @@ export class HookAuditStore {
         return;
       }
       await this.db.execute({
-        sql: `UPDATE hook_handler_executions
+        sql: `UPDATE gateway_hook_handler_executions
               SET artifact_digest = ?, started_at = ?, completed_at = ?, outcome = ?,
                   executed_by_json = ?, result_json = ?
               WHERE invocation_id = ?`,
@@ -160,7 +160,7 @@ export class HookAuditStore {
       return;
     }
     await this.db.execute({
-      sql: `INSERT INTO hook_handler_executions (
+      sql: `INSERT INTO gateway_hook_handler_executions (
               invocation_id, evaluation_id, hook_id, event, artifact_digest,
               started_at, completed_at, outcome, executed_by_json, result_json
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -187,7 +187,7 @@ export class HookAuditStore {
         throw new Error(`hook invocation ${input.invocationId} is already ${existing.outcome}`);
       }
       await this.db.execute({
-        sql: `UPDATE hook_handler_executions
+        sql: `UPDATE gateway_hook_handler_executions
               SET artifact_digest = ?, started_at = ?, completed_at = ?, outcome = 'running',
                   executed_by_json = '{}', result_json = NULL
               WHERE invocation_id = ? AND outcome IN ('failed', 'continued_failure')`,
@@ -196,7 +196,7 @@ export class HookAuditStore {
       return;
     }
     await this.db.execute({
-      sql: `INSERT INTO hook_handler_executions (
+      sql: `INSERT INTO gateway_hook_handler_executions (
               invocation_id, evaluation_id, hook_id, event, artifact_digest,
               started_at, completed_at, outcome, executed_by_json, result_json
             ) VALUES (?, ?, ?, ?, ?, ?, ?, 'running', '{}', NULL)`,
@@ -216,7 +216,7 @@ export class HookAuditStore {
     const result = await this.db.execute({
       sql: `SELECT invocation_id, evaluation_id, hook_id, event, artifact_digest,
                    started_at, completed_at, outcome, executed_by_json, result_json
-            FROM hook_handler_executions WHERE invocation_id = ?`,
+            FROM gateway_hook_handler_executions WHERE invocation_id = ?`,
       args: [invocationId],
     });
     return result.rows[0] ? executionRecord(result.rows[0]) : undefined;
@@ -226,7 +226,7 @@ export class HookAuditStore {
     const result = await this.db.execute({
       sql: `SELECT invocation_id, evaluation_id, hook_id, event, artifact_digest,
                    started_at, completed_at, outcome, executed_by_json, result_json
-            FROM hook_handler_executions
+            FROM gateway_hook_handler_executions
             ORDER BY started_at DESC, invocation_id DESC
             LIMIT ?`,
       args: [boundedLimit(limit)],
@@ -236,7 +236,7 @@ export class HookAuditStore {
 
   async claimReceipt(messageId: string, invocationId: string, claimedAt: number): Promise<boolean> {
     const result = await this.db.execute({
-      sql: `INSERT INTO hook_receipt_completion (message_id, invocation_id, claimed_at)
+      sql: `INSERT INTO gateway_hook_receipt_completion (message_id, invocation_id, claimed_at)
             VALUES (?, ?, ?)
             ON CONFLICT(message_id) DO NOTHING`,
       args: [messageId, invocationId, claimedAt],
@@ -249,7 +249,7 @@ export class HookAuditStore {
       sql: `SELECT message_id, invocation_id, state, claimed_at, completed_at,
                    metadata_patch_json, executed_by_json, merge_acked_at,
                    last_error, attempts, merge_attempts
-            FROM hook_receipt_completion WHERE message_id = ?`,
+            FROM gateway_hook_receipt_completion WHERE message_id = ?`,
       args: [messageId],
     });
     return result.rows[0] ? receiptRecord(result.rows[0]) : undefined;
@@ -260,7 +260,7 @@ export class HookAuditStore {
       `SELECT message_id, invocation_id, state, claimed_at, completed_at,
               metadata_patch_json, executed_by_json, merge_acked_at,
               last_error, attempts, merge_attempts
-       FROM hook_receipt_completion WHERE state NOT IN ('completed', 'abandoned')
+       FROM gateway_hook_receipt_completion WHERE state NOT IN ('completed', 'abandoned')
        ORDER BY claimed_at, message_id`,
     );
     return result.rows.map(receiptRecord);
@@ -268,24 +268,24 @@ export class HookAuditStore {
 
   async abandonedReceiptCount(): Promise<number> {
     const result = await this.db.execute(
-      "SELECT COUNT(*) AS count FROM hook_receipt_completion WHERE state = 'abandoned'",
+      "SELECT COUNT(*) AS count FROM gateway_hook_receipt_completion WHERE state = 'abandoned'",
     );
     return Number(result.rows[0]?.count ?? 0);
   }
 
   async startReceiptAttempt(messageId: string): Promise<void> {
     await this.db.execute({
-      sql: `UPDATE hook_receipt_completion
+      sql: `UPDATE gateway_hook_receipt_completion
             SET state = 'running', attempts = attempts + 1, last_error = NULL
-            WHERE message_id = ?`,
+            WHERE message_id = ? AND state IN ('claimed', 'running', 'failed')`,
       args: [messageId],
     });
   }
 
   async failReceipt(messageId: string, error: string): Promise<void> {
     await this.db.execute({
-      sql: `UPDATE hook_receipt_completion SET state = 'failed', last_error = ?
-            WHERE message_id = ?`,
+      sql: `UPDATE gateway_hook_receipt_completion SET state = 'failed', last_error = ?
+            WHERE message_id = ? AND state NOT IN ('completed', 'abandoned', 'merge_pending')`,
       args: [error, messageId],
     });
   }
@@ -297,61 +297,93 @@ export class HookAuditStore {
     executedBy: readonly unknown[],
   ): Promise<void> {
     await this.db.execute({
-      sql: `UPDATE hook_receipt_completion
+      sql: `UPDATE gateway_hook_receipt_completion
             SET state = 'merge_pending', completed_at = ?, metadata_patch_json = ?,
                 executed_by_json = ?, last_error = NULL
-            WHERE message_id = ?`,
+            WHERE message_id = ? AND state IN ('claimed', 'running', 'failed')`,
       args: [completedAt, JSON.stringify(metadataPatch), JSON.stringify(executedBy), messageId],
     });
   }
 
   /**
-   * Atomically reserve one merge-attempt slot in SQLite BEFORE dispatching the native
-   * daemon merge RPC. Increments `merge_attempts` only while `state = 'merge_pending'`
-   * and `merge_attempts < maxMergeAttempts`, leaving `merge_acked_at` untouched so the
-   * audit record strictly distinguishes durable attempt admission from merge success.
+   * Atomically reserve one merge-attempt slot BEFORE dispatching the native daemon merge RPC.
+   * Uses a portable compare-and-swap UPDATE against exact `merge_attempts` and
+   * `state = 'merge_pending'` (matching `GatewayHookVerdictsRepo.reserveReceiptMergeAttempt`),
+   * leaving `merge_acked_at` untouched so the audit record strictly distinguishes durable
+   * attempt admission from merge success.
    */
   async reserveReceiptMergeAttempt(
     messageId: string,
     maxMergeAttempts: number,
   ): Promise<MergeAttemptReservation> {
-    const result = await this.db.execute({
-      sql: `UPDATE hook_receipt_completion
-            SET merge_attempts = merge_attempts + 1
-            WHERE message_id = ?
-              AND state = 'merge_pending'
-              AND merge_attempts < ?
-            RETURNING merge_attempts`,
-      args: [messageId, maxMergeAttempts],
-    });
-    const row = result.rows[0];
-    if (row) {
+    if (!Number.isSafeInteger(maxMergeAttempts) || maxMergeAttempts <= 0) {
+      const current = await this.receipt(messageId);
       return {
-        admitted: true,
-        mergeAttempts: Number(row.merge_attempts),
-        state: "merge_pending",
+        admitted: false,
+        mergeAttempts: current?.mergeAttempts ?? 0,
+        state: current?.state ?? null,
       };
     }
-    const current = await this.receipt(messageId);
+
+    const maxCasSteps = Math.max(4, maxMergeAttempts + 4);
+    for (let step = 0; step < maxCasSteps; step += 1) {
+      const current = await this.receipt(messageId);
+      if (
+        !current ||
+        current.state !== "merge_pending" ||
+        current.mergeAttempts >= maxMergeAttempts
+      ) {
+        return {
+          admitted: false,
+          mergeAttempts: current?.mergeAttempts ?? 0,
+          state: current?.state ?? null,
+        };
+      }
+      const expected = current.mergeAttempts;
+      const nextAttempt = expected + 1;
+      const result = await this.db.execute({
+        sql: `UPDATE gateway_hook_receipt_completion
+              SET merge_attempts = ?
+              WHERE message_id = ?
+                AND state = 'merge_pending'
+                AND merge_attempts = ?
+                AND merge_attempts < ?`,
+        args: [nextAttempt, messageId, expected, maxMergeAttempts],
+      });
+      if (result.rowsAffected === 1) {
+        return {
+          admitted: true,
+          mergeAttempts: nextAttempt,
+          state: "merge_pending",
+        };
+      }
+    }
+
+    const latest = await this.receipt(messageId);
     return {
       admitted: false,
-      mergeAttempts: current?.mergeAttempts ?? 0,
-      state: current?.state ?? null,
+      mergeAttempts: latest?.mergeAttempts ?? 0,
+      state: latest?.state ?? null,
     };
   }
 
   async failReceiptMerge(messageId: string, error: string, mergeAttempts?: number): Promise<void> {
     if (mergeAttempts !== undefined) {
       await this.db.execute({
-        sql: `UPDATE hook_receipt_completion
-              SET state = 'merge_pending', last_error = ?, merge_attempts = ? WHERE message_id = ?`,
-        args: [error, mergeAttempts, messageId],
+        sql: `UPDATE gateway_hook_receipt_completion
+              SET state = 'merge_pending', last_error = ?,
+                  merge_attempts = CASE WHEN merge_attempts < ? THEN ? ELSE merge_attempts END
+              WHERE message_id = ?
+                AND state = 'merge_pending'
+                AND merge_attempts <= ?`,
+        args: [error, mergeAttempts, mergeAttempts, messageId, mergeAttempts],
       });
       return;
     }
     await this.db.execute({
-      sql: `UPDATE hook_receipt_completion
-            SET state = 'merge_pending', last_error = ? WHERE message_id = ?`,
+      sql: `UPDATE gateway_hook_receipt_completion
+            SET state = 'merge_pending', last_error = ?
+            WHERE message_id = ? AND state = 'merge_pending'`,
       args: [error, messageId],
     });
   }
@@ -359,15 +391,21 @@ export class HookAuditStore {
   async abandonReceiptMerge(messageId: string, reason: string, mergeAttempts?: number): Promise<void> {
     if (mergeAttempts !== undefined) {
       await this.db.execute({
-        sql: `UPDATE hook_receipt_completion
-              SET state = 'abandoned', last_error = ?, merge_attempts = ? WHERE message_id = ?`,
-        args: [reason, mergeAttempts, messageId],
+        sql: `UPDATE gateway_hook_receipt_completion
+              SET state = 'abandoned',
+                  last_error = ?,
+                  merge_attempts = CASE WHEN merge_attempts < ? THEN ? ELSE merge_attempts END
+              WHERE message_id = ?
+                AND state = 'merge_pending'
+                AND merge_attempts <= ?`,
+        args: [reason, mergeAttempts, mergeAttempts, messageId, mergeAttempts],
       });
       return;
     }
     await this.db.execute({
-      sql: `UPDATE hook_receipt_completion
-            SET state = 'abandoned', last_error = ? WHERE message_id = ?`,
+      sql: `UPDATE gateway_hook_receipt_completion
+            SET state = 'abandoned', last_error = ?
+            WHERE message_id = ? AND state = 'merge_pending'`,
       args: [reason, messageId],
     });
   }
@@ -379,17 +417,18 @@ export class HookAuditStore {
   ): Promise<void> {
     if (mergeAttempts !== undefined) {
       await this.db.execute({
-        sql: `UPDATE hook_receipt_completion
-              SET state = 'completed', merge_acked_at = ?, last_error = NULL, merge_attempts = ?
-              WHERE message_id = ?`,
-        args: [acknowledgedAt, mergeAttempts, messageId],
+        sql: `UPDATE gateway_hook_receipt_completion
+              SET state = 'completed', merge_acked_at = ?, last_error = NULL,
+                  merge_attempts = CASE WHEN merge_attempts < ? THEN ? ELSE merge_attempts END
+              WHERE message_id = ? AND state = 'merge_pending'`,
+        args: [acknowledgedAt, mergeAttempts, mergeAttempts, messageId],
       });
       return;
     }
     await this.db.execute({
-      sql: `UPDATE hook_receipt_completion
+      sql: `UPDATE gateway_hook_receipt_completion
             SET state = 'completed', merge_acked_at = ?, last_error = NULL
-            WHERE message_id = ?`,
+            WHERE message_id = ? AND state = 'merge_pending'`,
       args: [acknowledgedAt, messageId],
     });
   }

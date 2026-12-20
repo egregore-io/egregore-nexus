@@ -2,6 +2,7 @@
 import { afterEach, expect, it } from "vitest";
 import { createClient, type Client } from "@libsql/client";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
 import { issueBearerToken } from "../identity/bearer";
 import { registerHuman } from "../identity/human";
 import type { CommandIntentSender } from "../api/http";
@@ -13,7 +14,7 @@ afterEach(() => { for (const db of databases.splice(0)) db.close(); });
 const scopes = ["agent:read", "message:send", "agent:configure"];
 const selector = { agentId: "a_target", sessionId: "s_target" };
 async function fixture() {
-  const db = createClient({ url: ":memory:" }); databases.push(db); await migrateGatewayStore(db);
+  const db = createClient({ url: ":memory:" }); databases.push(db); await migrateGatewayStore(db); await applyDomain2DurableTestSchema(db);
   await db.batch([
     `INSERT INTO identities(agent_id,name,role,tier,metadata_json,updated_at) VALUES('a_target','target','default','agent','{"ownerAgentId":"a_owner"}',1)`,
     `INSERT INTO runtime_descriptors(runtime_id,agent_id,session_id,harness,mode,status,updated_at) VALUES('r_target','a_target','s_target','claude','headless','online',1)`,
@@ -45,11 +46,11 @@ it("bootstrap needs canonical admin plus all control scopes and explicit creatio
   }
   const admitted=await f.authorize(await request(all),selector,'bootstrap-create');
   expect(admitted.caller.tier).toBe(Tier.Admin);
-  await f.db.execute("UPDATE credentials SET scopes_json='[\"agent:read\",\"message:send\",\"agent:configure\",\"agent:attach\"]' WHERE kind='bearer'");
+  await f.db.execute("UPDATE gateway_credentials SET scopes_json='[\"agent:read\",\"message:send\",\"agent:configure\",\"agent:attach\"]' WHERE kind='bearer'");
   // Every check rereads the current token row, not the earlier admitted caller object.
   const current=await request(all);
   await f.authorize(current,selector,'bootstrap');
-  await f.db.execute("UPDATE credentials SET scopes_json='[\"agent:read\"]' WHERE kind='bearer'");
+  await f.db.execute("UPDATE gateway_credentials SET scopes_json='[\"agent:read\"]' WHERE kind='bearer'");
   await expect(f.authorize(current,selector,'bootstrap')).rejects.toMatchObject({status:403});
 });
 
@@ -107,7 +108,7 @@ it("pins credential identity so a later successful fallback is not the same conn
   } });
   const before = await f.authorize(request, selector, "connect");
   expect(sameAcpPrincipal(before.caller, before.caller)).toBe(true);
-  await f.db.execute("DELETE FROM human_session");
+  await f.db.execute("DELETE FROM gateway_human_session");
   const after = await f.authorize(request, selector, "connect");
   expect(sameAcpPrincipal(before.caller, after.caller)).toBe(false);
 });
@@ -125,7 +126,7 @@ it("requires real browser origin/CSRF proof rather than an arbitrary header", as
   }
 });
 
-it("does not resolve ambient local operator from explicit rejected credentials", async () => {
+it("does not resolve ambient local operator from explicit rejected gateway_credentials", async () => {
   const f = await fixture(); const authorize = makeAcpAuthorizer({ ...f.deps, authMode: "local" });
   await expect(authorize(new Request("http://localhost/api/v1/agents/a_target/acp", { headers: { cookie: "nexus_human=invalid" } }), selector, "connect")).rejects.toMatchObject({ status: 401 });
   const signal = AbortSignal.abort();

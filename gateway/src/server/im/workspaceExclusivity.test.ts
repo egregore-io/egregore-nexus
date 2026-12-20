@@ -7,6 +7,7 @@ import type { Client } from "@libsql/client";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { createGatewayStore } from "@server/store/client";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { addImPolicyRule } from "./policy";
 import { createImAccount, pinImAccountWorkspace } from "./accounts";
 
@@ -17,6 +18,7 @@ async function store(): Promise<Client> {
   const root = await mkdtemp(join(tmpdir(), "nexus-im-ws-"));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   const db = await createGatewayStore({ url: `file:${join(root, "gateway.db")}` });
+  await applyGatewayDurableTestSchema(db);
   cleanups.push(() => db.close());
   return db;
 }
@@ -42,7 +44,7 @@ describe("provider workspace exclusivity", () => {
     const pins = await Promise.all([pinImAccountWorkspace(db, "a", "T1"), pinImAccountWorkspace(db, "b", "T2")]);
     expect(pins.filter((pin) => pin.ok)).toHaveLength(1);
     expect(pins.filter((pin) => !pin.ok)).toEqual([{ ok: false, reason: "workspace_conflict" }]);
-    const rows = (await db.execute("SELECT workspace FROM im_accounts WHERE workspace != ''")).rows;
+    const rows = (await db.execute("SELECT workspace FROM gateway_im_accounts WHERE workspace != ''")).rows;
     expect(rows).toHaveLength(1);
   });
 
@@ -53,7 +55,7 @@ describe("provider workspace exclusivity", () => {
     const pinOk = pin.status === "fulfilled" && pin.value.ok;
     const createOk = created.status === "fulfilled";
     expect(Number(pinOk) + Number(createOk)).toBe(1);
-    const workspaces = (await db.execute("SELECT DISTINCT workspace FROM im_accounts WHERE workspace != ''")).rows;
+    const workspaces = (await db.execute("SELECT DISTINCT workspace FROM gateway_im_accounts WHERE workspace != ''")).rows;
     expect(workspaces).toHaveLength(1);
   });
 
@@ -70,7 +72,7 @@ describe("provider workspace exclusivity", () => {
     const db = await store();
     for (const [id, ws] of [["a", "T1"], ["b", "T2"]] as const) {
       await db.execute({
-        sql: `INSERT INTO im_accounts (account_id, adapter, provider, workspace, agent_id, agent_name, mode,
+        sql: `INSERT INTO gateway_im_accounts (account_id, adapter, provider, workspace, agent_id, agent_name, mode,
                 secret_key, config_json, enabled, state, created_at, updated_at)
               VALUES (?, 'slack', 'slack', ?, ?, ?, 'relay', ?, '{}', 1, 'stopped', 1, 1)`,
         args: [id, ws, `a_${id}`, id, `im/${id}/session`],
@@ -88,11 +90,11 @@ describe("send policy subjects", () => {
       .rejects.toThrow(/for action send/);
     await expect(addImPolicyRule(db, { subject: "im:slack:U1", resource: "im:slack/*", action: "send", effect: "deny" }))
       .rejects.toThrow(/for action send/);
-    expect((await db.execute("SELECT COUNT(*) AS n FROM im_policy")).rows[0]!.n).toBe(0);
+    expect((await db.execute("SELECT COUNT(*) AS n FROM gateway_im_policy")).rows[0]!.n).toBe(0);
     await addImPolicyRule(db, { subject: "principal:p_x", resource: "im:slack/*", action: "deliver", effect: "deny" });
     await addImPolicyRule(db, { subject: "im:slack:U1", resource: "im:slack/*", action: "deliver", effect: "allow" });
     await addImPolicyRule(db, { subject: "agent:nimbus", resource: "im:slack/*", action: "send", effect: "deny" });
     await addImPolicyRule(db, { subject: "*", resource: "im:slack/C1", action: "send", effect: "deny" });
-    expect((await db.execute("SELECT COUNT(*) AS n FROM im_policy")).rows[0]!.n).toBe(4);
+    expect((await db.execute("SELECT COUNT(*) AS n FROM gateway_im_policy")).rows[0]!.n).toBe(4);
   });
 });

@@ -7,12 +7,13 @@ import type { AddressInfo } from "node:net";
 import { promisify } from "node:util";
 import { expect, vi } from "vitest";
 import { Kind, Locality, Tier } from "@shared/types";
-import { makeDispatch } from "../../routes/api/v1/$";
-import { createRuntimeSnapshotSource, type RuntimeSnapshotFrame } from "../agui/runtimeSnapshots";
+import { makeDispatch } from "../../../routes/api/v1/$";
+import { createRuntimeSnapshotSource, type RuntimeSnapshotFrame } from "../../agui/runtimeSnapshots";
 // The production Node upgrade adapter intentionally remains plain JavaScript.
-import { attachAguiWsUpgrade } from "../agui/ws.mjs";
-import { issueBearerToken, revokeBearerToken } from "../identity/bearer";
-import type { GatewayChangeBus } from "../store/changeBus";
+import { attachAguiWsUpgrade } from "../../agui/ws.mjs";
+import { issueBearerToken, revokeBearerToken } from "../../identity/bearer";
+import type { GatewayChangeBus } from "../../store/changeBus";
+import { seedSharedIdentity } from "../../read/tests/sharedViewTestSchema";
 
 interface Socket extends EventEmitter {
   send(data: string): void;
@@ -58,10 +59,7 @@ export async function openRuntimeModelSocket(db: Client, bus: GatewayChangeBus, 
       server.close(error => error ? reject(error) : resolve()));
   };
   try {
-    await db.execute({
-      sql: "INSERT INTO identities (agent_id,name,role,tier,metadata_json,updated_at) VALUES (?,?,'agent','agent','{}',1)",
-      args: [agentId, `fixture-${agentId}`],
-    });
+    await seedSharedIdentity(db, { agentId, name: `fixture-${agentId}` });
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
     const port = (server.address() as AddressInfo).port;

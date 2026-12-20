@@ -63,9 +63,11 @@ const DEVICE_ALLOWED_GET_PATHS = new Set([
   "/api/v1/members",
   "/api/v1/members/events",
   "/api/v1/runtimes",
+  "/api/v1/subagents/recent",
   "/api/v1/threads",
   "/api/v1/topics",
   "/api/v1/notifications",
+  "/api/v1/notifications/feed",
   "/api/v1/permissions",
   "/api/v1/projects",
 ]);
@@ -75,10 +77,11 @@ const DEVICE_ALLOWED_GET_PATTERNS: readonly RegExp[] = [
   /^\/api\/v1\/dms\/[^/]+\/history$/,
   /^\/api\/v1\/messages\/[^/]+$/,
   /^\/api\/v1\/agents\/[^/]+$/,
+  /^\/api\/v1\/agents\/[^/]+\/activity$/,
   /^\/api\/v1\/agents\/[^/]+\/runtimes$/,
   /^\/api\/v1\/agents\/[^/]+\/permissions\/auto-approve$/,
   /^\/api\/v1\/agent-sessions\/[^/]+\/(events|presence)$/,
-  /^\/api\/v1\/sessions\/[^/]+\/(config|models|hitl-status|presence)$/,
+  /^\/api\/v1\/sessions\/[^/]+\/(config|models|hitl-status|presence|subagents)$/,
 ];
 
 export type TunnelHttpRouteClass = "static" | "public" | "device_auth" | "owner_auth" | "lens_entry" | "denied";
@@ -332,6 +335,7 @@ export function isDevicePrincipalAllowedApiRoute(
   if (upper === "POST") {
     return (
       canonicalPath === "/api/v1/messages" ||
+      canonicalPath === "/api/v1/notifications/read" ||
       /^\/api\/v1\/sessions\/[^/]+\/acp$/.test(canonicalPath) ||
       /^\/api\/v1\/sessions\/[^/]+\/acp-requests\/[^/]+\/respond$/.test(canonicalPath)
     );

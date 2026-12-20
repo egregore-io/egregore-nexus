@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { createServer, type Server } from "node:http";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -65,7 +66,9 @@ async function createNode(
 ): Promise<McpNodeHarness> {
   const folder = await mkdtemp(join(tmpdir(), `nexus-mcp-dm-${name}-`));
   const db = await createGatewayStore({ url: pathToFileURL(join(folder, "gateway.sqlite")).href });
+  await applyGatewayDurableTestSchema(db);
   const authDb = await createGatewayStore({ url: pathToFileURL(join(folder, "auth.sqlite")).href });
+  await applyGatewayDurableTestSchema(authDb);
   await initConversationSchema(authDb);
   const bus = new GatewayChangeBus();
   const ipcToken = `ipc-boot-${name}-secret`;
@@ -596,7 +599,7 @@ describe("Agent-to-agent name@node DM over local-IPC Gateway border", () => {
     });
     await seedLocalAgent(box2, "a_box2_claude_v2", "claude", "ck_box2_claude_v2");
     await desk.db.execute({
-      sql: `UPDATE peer_remote_agents
+      sql: `UPDATE gateway_peer_remote_agents
             SET agent_id = ?, session_id = ?, runtime_id = ?
             WHERE node_name = 'box2' AND agent_id = ?`,
       args: ["a_box2_claude_v2", "s_a_box2_claude_v2", "s_a_box2_claude_v2", "a_box2_claude"],
@@ -636,7 +639,7 @@ describe("Agent-to-agent name@node DM over local-IPC Gateway border", () => {
     await waitFor(async () => desk.manager.isPeerConnected("box2") && box2.manager.isPeerConnected("desk"));
     await waitFor(async () => {
       const rows = await desk.db.execute(
-        "SELECT 1 FROM peer_remote_agents WHERE node_name = 'box2' AND agent_id = 'a_box2_claude'",
+        "SELECT 1 FROM gateway_peer_remote_agents WHERE node_name = 'box2' AND agent_id = 'a_box2_claude'",
       );
       return rows.rows.length === 1;
     });
@@ -659,7 +662,7 @@ describe("Agent-to-agent name@node DM over local-IPC Gateway border", () => {
     );
     expect(unprojectedRes.status).toBe(404);
     expect(box2.receivedDms).toHaveLength(0);
-    expect((await desk.db.execute("SELECT 1 FROM peer_dm_deliveries")).rows).toHaveLength(0);
+    expect((await desk.db.execute("SELECT 1 FROM gateway_peer_dm_deliveries")).rows).toHaveLength(0);
 
     // 2. Uncertain retry (bound to a_box2_claude with remote_message_id = NULL) refuses 409 after replacement.
     await desk.dispatch(
@@ -738,7 +741,7 @@ describe("Agent-to-agent name@node DM over local-IPC Gateway border", () => {
       await box2.db.execute("DELETE FROM identities WHERE agent_id = 'a_box2_claude'");
       await seedLocalAgent(box2, "a_box2_claude_v2", "claude", "ck_box2_claude_v2");
       await desk.db.execute({
-        sql: `UPDATE peer_remote_agents
+        sql: `UPDATE gateway_peer_remote_agents
               SET agent_id = ?, session_id = ?, runtime_id = ?
               WHERE node_name = 'box2' AND agent_id = ?`,
         args: ["a_box2_claude_v2", "s_a_box2_claude_v2", "s_a_box2_claude_v2", "a_box2_claude"],

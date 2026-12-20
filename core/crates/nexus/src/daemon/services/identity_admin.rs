@@ -52,6 +52,7 @@ pub(crate) struct IdentityAdminService {
     events: Arc<dyn EventSink>,
     admin: Arc<dyn AdminPort>,
     subagents: Option<Arc<RuntimeSubagentRegistry>>,
+    turn_active_probe: Option<Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>>,
 }
 
 impl IdentityAdminService {
@@ -65,11 +66,20 @@ impl IdentityAdminService {
             events,
             admin,
             subagents: None,
+            turn_active_probe: None,
         }
     }
 
     pub(crate) fn with_subagents(mut self, subagents: Arc<RuntimeSubagentRegistry>) -> Self {
         self.subagents = Some(subagents);
+        self
+    }
+
+    pub(crate) fn with_turn_active_probe(
+        mut self,
+        probe: Arc<dyn Fn(&str) -> Option<bool> + Send + Sync>,
+    ) -> Self {
+        self.turn_active_probe = Some(probe);
         self
     }
 
@@ -150,6 +160,7 @@ impl IdentityAdminService {
     }
 
     fn row_to_runtime_summary_with_subagents(
+        &self,
         row: AgentRuntimeRow,
         subagents_by_runtime: &HashMap<String, Vec<RuntimeSubagentSummary>>,
         supervision_by_owner: &HashMap<(String, String), RuntimeSupervisionReport>,
@@ -165,13 +176,28 @@ impl IdentityAdminService {
         } else {
             Vec::new()
         };
+        let has_live_bg = live_subagents.iter().any(|s| s.live);
+        let background_tasks = crate::daemon::idle::background_tasks_wire_count(&live_subagents);
+        let stored_presence = Self::presence_from_store(row.presence.as_deref(), row.active);
+        let presence = if stored_presence == Presence::Online && has_live_bg {
+            Presence::Busy
+        } else {
+            stored_presence
+        };
+        let turn_active = if row.active && row.stopped_at.is_none() {
+            self.turn_active_probe
+                .as_ref()
+                .and_then(|probe| probe(&row.runtime_id))
+        } else {
+            None
+        };
         AgentRuntimeSummary {
             runtime_id: SessionId(row.runtime_id),
             agent_id: AgentId(row.agent_id),
             harness: Self::harness_from_store(&row.harness),
             cwd: row.cwd,
             transport: row.transport,
-            presence: Self::presence_from_store(row.presence.as_deref(), row.active),
+            presence,
             active: row.active,
             started_at: row.started_at,
             stopped_at: row.stopped_at,
@@ -179,14 +205,17 @@ impl IdentityAdminService {
             model_report: row.model_report,
             supervision_report,
             subagents: live_subagents,
+            turn_active,
+            background_tasks,
         }
     }
 
     fn row_to_agent_summary(
+        &self,
         row: AgentRow,
         active_runtime: Option<AgentRuntimeRow>,
     ) -> AgentSummary {
-        Self::row_to_agent_summary_with_subagents(
+        self.row_to_agent_summary_with_subagents(
             row,
             active_runtime,
             &HashMap::new(),
@@ -195,6 +224,7 @@ impl IdentityAdminService {
     }
 
     fn row_to_agent_summary_with_subagents(
+        &self,
         row: AgentRow,
         active_runtime: Option<AgentRuntimeRow>,
         subagents_by_runtime: &HashMap<String, Vec<RuntimeSubagentSummary>>,
@@ -220,7 +250,7 @@ impl IdentityAdminService {
             auto_reply,
             default_mode,
             active_runtime: active_runtime.map(|rt| {
-                Self::row_to_runtime_summary_with_subagents(
+                self.row_to_runtime_summary_with_subagents(
                     rt,
                     subagents_by_runtime,
                     supervision_by_owner,
@@ -1015,7 +1045,7 @@ impl IdentityAdminService {
             .map_err(|e| e.to_contract_error())?
             .ok_or_else(|| Self::agent_not_found(row_id))?;
         Ok(AgentCreateResponse {
-            agent: Self::row_to_agent_summary(row, None),
+            agent: self.row_to_agent_summary(row, None),
             credential: None,
         })
     }
@@ -1046,7 +1076,7 @@ impl IdentityAdminService {
                 .active_for_agent(&row.agent_id)
                 .await
                 .map_err(|e| e.to_contract_error())?;
-            agents.push(Self::row_to_agent_summary_with_subagents(
+            agents.push(self.row_to_agent_summary_with_subagents(
                 row,
                 active,
                 &subagents,
@@ -1077,10 +1107,10 @@ impl IdentityAdminService {
             .await
             .map_err(|e| e.to_contract_error())?
             .into_iter()
-            .map(|rt| Self::row_to_runtime_summary_with_subagents(rt, &subagents, &supervision))
+            .map(|rt| self.row_to_runtime_summary_with_subagents(rt, &subagents, &supervision))
             .collect();
         Ok(AgentShowResponse {
-            agent: Self::row_to_agent_summary_with_subagents(row, active, &subagents, &supervision),
+            agent: self.row_to_agent_summary_with_subagents(row, active, &subagents, &supervision),
             runtimes,
         })
     }
@@ -1353,7 +1383,7 @@ impl IdentityAdminService {
             .await
             .map_err(|e| e.to_contract_error())?
             .into_iter()
-            .map(|rt| Self::row_to_runtime_summary_with_subagents(rt, &subagents, &supervision))
+            .map(|rt| self.row_to_runtime_summary_with_subagents(rt, &subagents, &supervision))
             .collect();
         Ok(AgentRuntimeListResponse {
             agent_id: AgentId(row.agent_id),

@@ -162,6 +162,25 @@ class PipelineCodecTests(unittest.TestCase):
             with self.subTest(bad_data=bad_data), self.assertRaises(RecorderError):
                 codec.validate_handoff(handoff(kind="compaction", data=bad_data), BINDING, DESTINATION)
 
+    def test_created_at_ns_u64_decodes_and_payload_keeps_safe_int_bound(self):
+        stamp_ns = 1_797_552_352_586_952_924  # ~1.8e18 (> 2**53 - 1)
+        value = handoff(kind="text", data={"text": "pipeline ok"})
+        frozen = codec.validate_handoff(value, BINDING, DESTINATION)
+        records = codec.encode_records(BINDING, frozen)
+        stamped = [{**row, "created_at_ns": stamp_ns} for row in records]
+        self.assertEqual(codec.decode_records(stamped, BINDING), value)
+
+        for bad_ts in (-1, 2**64, False, 12.5, str(stamp_ns)):
+            with self.subTest(bad_ts=bad_ts), self.assertRaises(RecorderError) as ctx:
+                codec.decode_records([{**records[0], "created_at_ns": bad_ts}], BINDING)
+            self.assertEqual(ctx.exception.code, "corrupt_evidence")
+
+        unsafe_payload = copy.deepcopy(records[0])
+        unsafe_payload["payload"]["handoff"]["prepared"]["originalDocument"]["data"]["unsafeInt"] = stamp_ns
+        with self.assertRaises(RecorderError) as ctx:
+            codec.decode_records([unsafe_payload], BINDING)
+        self.assertEqual(ctx.exception.code, "invalid_request")
+
 
 if __name__ == "__main__":
     unittest.main()

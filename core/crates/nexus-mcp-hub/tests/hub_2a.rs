@@ -1894,3 +1894,22 @@ fn zero_client_specific_baking_in_mcp_hub_crate() {
         }
     }
 }
+
+#[test]
+fn manifest_template_declares_display_summary_and_commands() {
+    let manifest_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("nexus-plugin.json.template");
+    let parsed: Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    assert_eq!(parsed["schemaVersion"], json!(2));
+    assert_eq!(parsed["id"], json!("mcp-hub"));
+    assert_eq!(parsed["displayName"], json!("MCP Hub"));
+    assert!(
+        parsed["summary"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()),
+        "manifest must declare non-empty summary"
+    );
+    assert_eq!(parsed["commands"], json!([]));
+    assert!(parsed["cliSubcommand"].is_null());
+}

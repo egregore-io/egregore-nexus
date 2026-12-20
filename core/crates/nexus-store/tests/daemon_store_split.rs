@@ -636,6 +636,7 @@ async fn routing_repositories_resolve_identity_without_cross_database_sql() {
         },
         created_at: 100,
         auto_reply: false,
+        relay: None,
     };
     Messages::new(&store)
         .insert(&message)
@@ -751,4 +752,798 @@ async fn routing_repositories_resolve_identity_without_cross_database_sql() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(path.with_extension("db-wal"));
     let _ = std::fs::remove_file(path.with_extension("db-shm"));
+}
+
+#[tokio::test]
+async fn restore_deferred_and_not_submitted_preserve_recipient_runtime_id() {
+    let daemon = DaemonStore::open(":memory:")
+        .await
+        .expect("open in-memory split daemon store");
+    let store = daemon.compatibility_store();
+    let recipient = SessionId("s_t1898_runtime".into());
+    let agent_id = "a_t1898_agent";
+    let message = Message {
+        id: MessageId("m_t1898_defer".into()),
+        project: ProjectId("default".into()),
+        from: "triage".into(),
+        scope: Scope::Dm,
+        thread: None,
+        topic: None,
+        body: "preserve runtime id on deferral".into(),
+        summary: None,
+        provenance: Provenance {
+            from: "triage".into(),
+            kind: Kind::Agent,
+            locality: Default::default(),
+            access: None,
+            thread: None,
+            topic: None,
+            stamp: None,
+        },
+        created_at: 1,
+        auto_reply: false,
+        relay: None,
+    };
+
+    Messages::new(&store)
+        .insert(&message)
+        .await
+        .expect("insert message");
+    DeliveryObligations::new(&store)
+        .insert(NewDeliveryObligation {
+            message_id: message.id.0.clone(),
+            recipient_agent_id: agent_id.into(),
+            recipient_runtime_id: Some(recipient.0.clone()),
+            payload_json: "{}".into(),
+            dedupe_key: format!("delivery:{}:{agent_id}", message.id.0),
+            attempt: 0,
+            state: "pending".into(),
+            created_at: 1,
+        })
+        .await
+        .expect("insert obligation");
+
+    let inbox = Inbox::new(&store);
+    inbox
+        .enqueue(&message.id, &recipient)
+        .await
+        .expect("enqueue");
+    inbox.mark_notified(&recipient).await.expect("mark notified");
+
+    // 1. Pre-entry deferral preserves recipient_runtime_id and undoes attempt.
+    assert_eq!(
+        inbox
+            .mark_injecting(&message.id, &recipient)
+            .await
+            .expect("mark injecting"),
+        1
+    );
+    assert_eq!(
+        inbox
+            .restore_deferred_pre_entry(&message.id, &recipient)
+            .await
+            .expect("restore deferred"),
+        1
+    );
+    let pending = DeliveryObligations::new(&store)
+        .pending()
+        .await
+        .expect("pending after deferral");
+    let ob = pending
+        .iter()
+        .find(|row| row.message_id == message.id.0)
+        .expect("deferred obligation remains pending");
+    assert_eq!(ob.state, "pending");
+    assert_eq!(ob.attempt, 0);
+    assert_eq!(
+        ob.recipient_runtime_id.as_deref(),
+        Some(recipient.0.as_str()),
+        "restore_deferred_pre_entry must keep recipient_runtime_id"
+    );
+
+    // 2. Rejected steer (restore_not_submitted) also preserves recipient_runtime_id.
+    assert_eq!(
+        inbox
+            .mark_injecting(&message.id, &recipient)
+            .await
+            .expect("mark injecting 2"),
+        1
+    );
+    assert_eq!(
+        inbox
+            .restore_rejected_steer(&message.id, &recipient)
+            .await
+            .expect("restore rejected steer"),
+        1
+    );
+    let pending = DeliveryObligations::new(&store)
+        .pending()
+        .await
+        .expect("pending after rejected steer");
+    let ob = pending
+        .iter()
+        .find(|row| row.message_id == message.id.0)
+        .expect("rejected steer obligation remains pending");
+    assert_eq!(ob.state, "pending");
+    assert_eq!(ob.attempt, 1);
+    assert_eq!(
+        ob.recipient_runtime_id.as_deref(),
+        Some(recipient.0.as_str()),
+        "restore_not_submitted must keep recipient_runtime_id"
+    );
+}
+
+#[tokio::test]
+async fn history_survives_transport_retirement_and_replays_once_after_crash() {
+    let path = unique_store_path("history");
+    let file = path.to_str().unwrap();
+    {
+        let daemon = DaemonStore::open(file).await.unwrap();
+        let store = daemon.compatibility_store();
+        assert!(!table_exists(daemon.transport(), "core_thread_messages").await);
+        assert!(!table_exists(daemon.identity(), "history_outbox").await);
+        store.conn.execute_batch(
+            "INSERT INTO messages(message_id,kind,thread_id,body,created_at)
+               VALUES('m','thread','t','hello',1), ('d','dm',NULL,'private',2);
+             INSERT INTO in_flight(in_flight_id,message_id,recipient_session,recipient_agent_id,state)
+               VALUES('i','d','r','a','pending');"
+        ).await.unwrap();
+        let changed = Inbox::new(&store)
+            .mark_human_read_delivered("r", &[MessageId("d".into())], 42)
+            .await
+            .unwrap();
+        assert_eq!(changed, 1);
+        let mut rows = daemon
+            .identity()
+            .conn
+            .query(
+                "SELECT delivered_at FROM core_shared_delivery_receipts_v1
+             WHERE message_id='d' AND recipient_agent_id='a' AND stage='delivered'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+            42
+        );
+        drop(rows);
+        // Simulate a replay after the persistent commit but before outbox retirement
+        // and a fresh message whose outbox was never drained.
+        store
+            .conn
+            .execute_batch(
+                "DELETE FROM in_flight;
+             DELETE FROM messages;
+             INSERT INTO messages(message_id,kind,thread_id,body,created_at)
+               VALUES('m','thread','t','hello',1), ('n','thread','t','second',2);
+             DELETE FROM messages;",
+            )
+            .await
+            .unwrap();
+    }
+    let daemon = DaemonStore::open(file).await.unwrap();
+    let mut rows = daemon
+        .identity()
+        .conn
+        .query(
+            "SELECT body FROM core_shared_thread_messages_v1 ORDER BY created_at,message_id",
+            (),
+        )
+        .await
+        .unwrap();
+    for expected in ["hello", "second"] {
+        assert_eq!(
+            rows.next()
+                .await
+                .unwrap()
+                .unwrap()
+                .get::<String>(0)
+                .unwrap(),
+            expected
+        );
+    }
+    assert!(rows.next().await.unwrap().is_none());
+    let mut remaining = daemon
+        .transport()
+        .conn
+        .query("SELECT 1 FROM history_outbox", ())
+        .await
+        .unwrap();
+    assert!(remaining.next().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn outbox_survives_failed_receipt_and_pins_unfinished_channels() {
+    use nexus_store::repos::thread_history::{flush, prune};
+    let daemon = DaemonStore::open(":memory:").await.unwrap();
+    let store = daemon.compatibility_store();
+    let persistent = &daemon.identity().conn;
+    persistent.execute_batch(
+        "INSERT INTO delivery_obligations(message_id,recipient_agent_id,recipient_runtime_id,payload_json,dedupe_key,state,created_at,updated_at)
+         VALUES ('m','a','r','{}','one','injecting',1,1), ('m','b','s','{}','two','pending',1,1);
+         CREATE TRIGGER fail_receipt BEFORE INSERT ON core_delivery_receipts
+         BEGIN SELECT RAISE(ABORT,'fault'); END;"
+    ).await.unwrap();
+    store
+        .conn
+        .execute_batch(
+            "INSERT INTO messages(message_id,kind,thread_id,body,created_at)
+           VALUES('m','thread','t','hello',1);
+         INSERT INTO in_flight(in_flight_id,message_id,recipient_session,state)
+           VALUES('i','m','r','injecting');
+         UPDATE in_flight SET state='delivered', delivered_at=10;
+         DELETE FROM in_flight;
+         DELETE FROM messages;",
+        )
+        .await
+        .unwrap();
+    flush(&store).await;
+    let mut rows = store
+        .conn
+        .query("SELECT COUNT(*) FROM history_outbox", ())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        2
+    );
+    drop(rows);
+    persistent
+        .execute_batch("DROP TRIGGER fail_receipt")
+        .await
+        .unwrap();
+    flush(&store).await;
+    let mut rows = persistent
+        .query(
+            "SELECT recipient_agent_id FROM core_delivery_receipts WHERE message_id='m'",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<String>(0)
+            .unwrap(),
+        "a"
+    );
+    drop(rows);
+    assert_eq!(
+        prune(&store, Some(100), Some(100), 10).await.unwrap(),
+        (0, 0)
+    );
+    persistent
+        .execute(
+            "DELETE FROM delivery_obligations WHERE recipient_agent_id='b'",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(prune(&store, None, Some(100), 10).await.unwrap(), (0,0));
+    let pending = nexus_store::repos::thread_history::inbox_pending(&store).await.unwrap();
+    assert!(!pending.is_empty());
+    nexus_store::repos::thread_history::inbox_confirm(&store, &pending).await.unwrap();
+    assert_eq!(prune(&store, None, None, 10).await.unwrap(), (0, 0));
+    assert_eq!(
+        prune(&store, Some(100), Some(100), 1).await.unwrap(),
+        (1, 1)
+    );
+}
+
+#[tokio::test]
+async fn membership_checked_thread_reads_and_outbox_poison_guard_and_portable_pull_settle() {
+    use nexus_contracts::ids::ThreadId;
+    use nexus_store::repos::routing_threads::RoutingThreads;
+    use nexus_store::repos::thread_history::{flush, read_thread_page};
+
+    let daemon = DaemonStore::open(":memory:").await.unwrap();
+    let store = daemon.compatibility_store();
+    let tid = ThreadId("th_perm".into());
+    let empty_tid = ThreadId("th_empty".into());
+    RoutingThreads::new(&store)
+        .upsert_thread(&tid, "ops", "default", Some("ag_member"), Some(1))
+        .await
+        .unwrap();
+    RoutingThreads::new(&store)
+        .add_member(&tid, "member", Some("ag_member"))
+        .await
+        .unwrap();
+    RoutingThreads::new(&store)
+        .upsert_thread(&empty_tid, "empty", "default", Some("ag_member"), Some(1))
+        .await
+        .unwrap();
+    RoutingThreads::new(&store)
+        .add_member(&empty_tid, "member", Some("ag_member"))
+        .await
+        .unwrap();
+
+    // 1. Runtime-only delivery crash-replay test:
+    //    obligation resolves runtime 'rt_crash' -> 'ag_canonical' and deletes obligation in commit 1;
+    //    simulated crash before outbox retire replays the exact runtime-only outbox row ->
+    //    must reuse core_delivery_receipt_resolutions and NEVER write a second receipt under 'rt_crash'.
+    daemon
+        .identity()
+        .conn
+        .execute_batch(
+            "INSERT INTO delivery_obligations(message_id,recipient_agent_id,recipient_runtime_id,payload_json,dedupe_key,state,created_at,updated_at) VALUES
+               ('m_rt','ag_canonical','rt_crash','{}','k_rt','injecting',10,10),
+               ('m_ambig','ag_one','rt_shared','{}','k_a1','injecting',10,10),
+               ('m_ambig','ag_two','rt_shared','{}','k_a2','injecting',10,10);",
+        )
+        .await
+        .unwrap();
+    store
+        .conn
+        .execute_batch(
+            "INSERT INTO history_outbox(message_id,recipient,runtime_id,payload,settled_at)
+               VALUES('m_rt',NULL,'rt_crash',NULL,100);",
+        )
+        .await
+        .unwrap();
+    flush(&store).await;
+    // Replay the exact same runtime-only outbox row as if crash happened before DELETE history_outbox.
+    store
+        .conn
+        .execute_batch(
+            "INSERT INTO history_outbox(message_id,recipient,runtime_id,payload,settled_at)
+               VALUES('m_rt',NULL,'rt_crash',NULL,100);",
+        )
+        .await
+        .unwrap();
+    flush(&store).await;
+    let mut rt_receipts = daemon
+        .identity()
+        .conn
+        .query(
+            "SELECT recipient_agent_id FROM core_delivery_receipts WHERE message_id='m_rt' ORDER BY recipient_agent_id",
+            (),
+        )
+        .await
+        .unwrap();
+    let mut found_recipients = Vec::new();
+    while let Some(r) = rt_receipts.next().await.unwrap() {
+        found_recipients.push(r.get::<String>(0).unwrap());
+    }
+    assert_eq!(
+        found_recipients,
+        vec!["ag_canonical".to_string()],
+        "crash-replayed runtime-only outbox row must never create a second receipt under runtime_id"
+    );
+
+    // 2. Poison (unresolved AND ambiguous) outbox rows followed by valid thread & DM delivery rows:
+    //    poison rows must be quarantined (keeping cleanup held ONLY for their message_ids), while
+    //    subsequent valid rows commit normally and release cleanup!
+    store
+        .conn
+        .execute_batch(
+            "INSERT INTO messages(message_id,kind,thread_id,from_agent_id,body,created_at) VALUES
+               ('m_orphan','dm',NULL,'ag_member','orphan-body',50),
+               ('m_ambig','dm',NULL,'ag_member','ambig-body',60),
+               ('m_ok_dm','dm',NULL,'ag_member','valid-dm',70);
+             INSERT INTO in_flight(in_flight_id,message_id,recipient_session,recipient_agent_id,state,delivered_at) VALUES
+               ('if_orphan','m_orphan','rt_x',NULL,'delivered',55),
+               ('if_ambig','m_ambig','rt_shared',NULL,'delivered',65),
+               ('if_ok','m_ok_dm','rt_ok','ag_member','delivered',75);
+             INSERT INTO history_outbox(message_id,recipient,runtime_id,payload,settled_at) VALUES
+               ('m_orphan',NULL,NULL,NULL,55),
+               ('m_ambig',NULL,'rt_shared',NULL,65),
+               ('m_ok_dm','ag_member','rt_ok',NULL,75);
+             INSERT INTO messages(message_id,kind,thread_id,from_agent_id,body,created_at) VALUES
+               ('m1','thread','th_perm','ag_member','first',100),
+               ('m2','thread','th_perm','ag_member','second-a',200),
+               ('m3','thread','th_perm','ag_member','second-b',200);",
+        )
+        .await
+        .unwrap();
+
+    flush(&store).await;
+    let remaining_outbox: i64 = store
+        .conn
+        .query("SELECT COUNT(*) FROM history_outbox", ())
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(remaining_outbox, 0);
+
+    // Quarantined poison rows preserve evidence (including original settled_at 55/65) and hold
+    // inbox cleanup strictly for their messages.
+    let mut q_rows = store
+        .conn
+        .query(
+            "SELECT message_id, reason, settled_at FROM history_outbox_quarantine ORDER BY message_id",
+            (),
+        )
+        .await
+        .unwrap();
+    let mut quarantined = Vec::new();
+    while let Some(r) = q_rows.next().await.unwrap() {
+        quarantined.push((
+            r.get::<String>(0).unwrap(),
+            r.get::<String>(1).unwrap(),
+            r.get::<Option<i64>>(2).unwrap(),
+        ));
+    }
+    assert_eq!(
+        quarantined,
+        vec![
+            ("m_ambig".to_string(), "ambiguous_recipient".to_string(), Some(65)),
+            ("m_orphan".to_string(), "unresolved_recipient".to_string(), Some(55)),
+        ]
+    );
+    assert!(
+        !Inbox::new(&store)
+            .discard_settled_message_if_complete(&MessageId("m_orphan".into()))
+            .await
+            .unwrap(),
+        "quarantined unresolved message must keep transport cleanup held"
+    );
+    assert!(
+        !Inbox::new(&store)
+            .discard_settled_message_if_complete(&MessageId("m_ambig".into()))
+            .await
+            .unwrap(),
+        "quarantined ambiguous message must keep transport cleanup held"
+    );
+    assert!(
+        Inbox::new(&store)
+            .discard_settled_message_if_complete(&MessageId("m_ok_dm".into()))
+            .await
+            .unwrap(),
+        "subsequent valid DM must commit receipt and release transport cleanup"
+    );
+
+    // Delete transport messages table rows to verify core_thread_messages permanence.
+    store
+        .conn
+        .execute_batch("DELETE FROM messages WHERE kind='thread';")
+        .await
+        .unwrap();
+
+    // 3. Single-snapshot membership-checked read_thread_page:
+    //    - Active member of empty thread => Ok(vec![]).
+    //    - Non-member / anonymous => Err(Unauthorized).
+    assert_eq!(
+        read_thread_page(&store, "th_empty", Some("ag_member"), false, None, 10)
+            .await
+            .unwrap(),
+        Vec::new()
+    );
+    assert!(matches!(
+        read_thread_page(&store, "th_perm", Some("ag_intruder"), false, None, 10).await,
+        Err(nexus_common::NexusError::Unauthorized)
+    ));
+    assert!(matches!(
+        read_thread_page(&store, "th_perm", None, false, None, 10).await,
+        Err(nexus_common::NexusError::Unauthorized)
+    ));
+
+    // Member reads latest 2 in chronological order, then pages backwards across equal timestamps.
+    let page1 = read_thread_page(&store, "th_perm", Some("ag_member"), false, None, 2)
+        .await
+        .unwrap();
+    let ids1: Vec<&str> = page1.iter().map(|m| m.message_id.as_str()).collect();
+    assert_eq!(ids1, vec!["m2", "m3"]);
+
+    let page2 = read_thread_page(
+        &store,
+        "th_perm",
+        Some("ag_member"),
+        false,
+        Some((page1[0].created_at, Some(page1[0].message_id.as_str()))),
+        2,
+    )
+    .await
+    .unwrap();
+    let ids2: Vec<&str> = page2.iter().map(|m| m.message_id.as_str()).collect();
+    assert_eq!(ids2, vec!["m1"]);
+
+    // Revoking membership immediately denies reads in the single-snapshot query.
+    RoutingThreads::new(&store)
+        .remove_member(&tid, "member", Some("ag_member"))
+        .await
+        .unwrap();
+    assert!(matches!(
+        read_thread_page(&store, "th_perm", Some("ag_member"), false, None, 10).await,
+        Err(nexus_common::NexusError::Unauthorized)
+    ));
+
+    // Operator can still read all 3 without membership row.
+    let op_page = read_thread_page(&store, "th_perm", None, true, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(op_page.len(), 3);
+
+    // 4. Portable parameterized settle_pull_batch_for_runtime writes receipts without json_each.
+    daemon
+        .identity()
+        .conn
+        .execute_batch(
+            "INSERT INTO delivery_obligations(message_id,recipient_agent_id,recipient_runtime_id,payload_json,dedupe_key,state,created_at,updated_at) VALUES
+               ('pull1','ag_member','rt_1','{}','k1','pending',10,10),
+               ('pull2','ag_member','rt_1','{}','k2','pending',11,11);",
+        )
+        .await
+        .unwrap();
+    let settled = DeliveryObligations::new(&store)
+        .settle_pull_batch_for_runtime(
+            &[MessageId("pull1".into()), MessageId("pull2".into())],
+            "rt_1",
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled, 2);
+    let receipt_count: i64 = daemon
+        .identity()
+        .conn
+        .query(
+            "SELECT COUNT(*) FROM core_delivery_receipts WHERE message_id IN ('pull1','pull2') AND delivered_at IS NOT NULL",
+            (),
+        )
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(receipt_count, 2);
+}
+
+#[tokio::test]
+async fn core_shared_views_soft_leave_and_single_message_read() {
+    use nexus_contracts::ids::ThreadId;
+    use nexus_store::repos::routing_threads::RoutingThreads;
+    use nexus_store::repos::thread_history::{flush, read_thread_message_by_id, read_thread_page};
+    use nexus_store::repos::Topics;
+
+    let daemon = DaemonStore::open(":memory:").await.unwrap();
+    let store = daemon.compatibility_store();
+    let id_conn = &daemon.identity().conn;
+
+    // 1. All 9 CORE_SHARED_READ_VIEWS exist and query cleanly in nexus.db.
+    for view in nexus_store::daemon_store::CORE_SHARED_READ_VIEWS {
+        let mut rows = id_conn
+            .query(&format!("SELECT * FROM \"{view}\" LIMIT 0"), ())
+            .await
+            .unwrap_or_else(|e| panic!("shared view {view} failed: {e}"));
+        assert!(rows.next().await.unwrap().is_none());
+    }
+
+    // 2. Soft-leave membership preserves left_at in core_shared_thread_members_v1, blocks departed
+    //    reads, and rename-safe rejoin reactivates cleanly without UNIQUE collision.
+    let tid = ThreadId("th_views".into());
+    RoutingThreads::new(&store)
+        .upsert_thread(&tid, "views-room", "default", Some("ag_1"), Some(10))
+        .await
+        .unwrap();
+    RoutingThreads::new(&store)
+        .add_member(&tid, "alpha", Some("ag_1"))
+        .await
+        .unwrap();
+    store
+        .conn
+        .execute_batch(
+            "INSERT INTO messages(message_id,kind,thread_id,from_name,from_agent_id,body,created_at)
+             VALUES('m_v1','thread','th_views','alpha','ag_1','hello views',100);
+             DELETE FROM messages;",
+        )
+        .await
+        .unwrap();
+    flush(&store).await;
+
+    // Active member reads via read_thread_message_by_id; non-member is refused fail-closed.
+    assert_eq!(
+        read_thread_message_by_id(&store, "m_v1", Some("ag_1"), false)
+            .await
+            .unwrap()
+            .expect("member read")
+            .body,
+        "hello views"
+    );
+    assert!(matches!(
+        read_thread_message_by_id(&store, "m_v1", Some("ag_other"), false).await,
+        Err(nexus_common::NexusError::Unauthorized)
+    ));
+    assert_eq!(
+        read_thread_message_by_id(&store, "m_missing", Some("ag_1"), false)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Depart -> left_at populated in core_shared_thread_members_v1, active members empty, reads denied.
+    RoutingThreads::new(&store)
+        .remove_member(&tid, "alpha", Some("ag_1"))
+        .await
+        .unwrap();
+    assert!(RoutingThreads::new(&store).members(&tid).await.unwrap().is_empty());
+    assert!(matches!(
+        read_thread_page(&store, "th_views", Some("ag_1"), false, None, 10).await,
+        Err(nexus_common::NexusError::Unauthorized)
+    ));
+    assert!(matches!(
+        read_thread_message_by_id(&store, "m_v1", Some("ag_1"), false).await,
+        Err(nexus_common::NexusError::Unauthorized)
+    ));
+    let left_at: Option<i64> = id_conn
+        .query(
+            "SELECT left_at FROM core_shared_thread_members_v1 WHERE thread_id='th_views' AND agent_id='ag_1'",
+            (),
+        )
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert!(left_at.is_some(), "soft-leave must preserve left_at timestamp");
+
+    // T-1868 1b r2 HOLD: unresolved name-only add_member(tid, "alpha", None) MUST NEVER
+    // reactivate the departed stable agent 'ag_1' or grant it page/read access again!
+    RoutingThreads::new(&store)
+        .add_member(&tid, "alpha", None)
+        .await
+        .unwrap();
+    let still_left: Option<i64> = id_conn
+        .query(
+            "SELECT left_at FROM core_shared_thread_members_v1 WHERE thread_id='th_views' AND agent_id='ag_1'",
+            (),
+        )
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert!(
+        still_left.is_some(),
+        "unresolved name-only add must never clear left_at of a departed stable agent"
+    );
+    assert!(matches!(
+        read_thread_page(&store, "th_views", Some("ag_1"), false, None, 10).await,
+        Err(nexus_common::NexusError::Unauthorized)
+    ));
+    assert!(matches!(
+        read_thread_message_by_id(&store, "m_v1", Some("ag_1"), false).await,
+        Err(nexus_common::NexusError::Unauthorized)
+    ));
+
+    // Rename-safe rejoin with explicit stable agent_id clears left_at and restores read access.
+    RoutingThreads::new(&store)
+        .add_member(&tid, "alpha-renamed", Some("ag_1"))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_thread_page(&store, "th_views", Some("ag_1"), false, None, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 3. Topics & subscriptions shared views.
+    Topics::new(&store).ensure("alerts", "default").await.unwrap();
+    Topics::new(&store)
+        .subscribe("alerts", "ag_1", Some("ops"))
+        .await
+        .unwrap();
+    let topic_row: (String, i64) = {
+        let mut rows = id_conn
+            .query(
+                "SELECT topic, updated_at FROM core_shared_topics_v1 WHERE topic='alerts'",
+                (),
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        (row.get(0).unwrap(), row.get(1).unwrap())
+    };
+    assert_eq!(topic_row.0, "alerts");
+    assert!(topic_row.1 > 0);
+    let sub_row: (String, String, Option<String>) = {
+        let mut rows = id_conn
+            .query(
+                "SELECT topic, agent_id, group_name FROM core_shared_topic_subscriptions_v1 WHERE topic='alerts'",
+                (),
+            )
+            .await
+            .unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        (row.get(0).unwrap(), row.get(1).unwrap(), row.get(2).unwrap())
+    };
+    assert_eq!(sub_row, ("alerts".into(), "ag_1".into(), Some("ops".into())));
+
+    // 4. core_shared_runtime_status_v1 keeps runtime_id distinct from session_id and preserves
+    //    launch_account_ref independently of mutable account_bindings.
+    id_conn
+        .execute_batch(
+            "INSERT INTO agent_runtimes(runtime_id,agent_id,harness,transport,presence,active,started_at,model_report_revision,supervision_revision,launch_account_ref,model_report_json,supervision_report_json)
+             VALUES('rt_live','ag_1','claude','pty','online',1,1000,3,5,'acct_launch','{\"model\":\"claude-opus\"}','{\"state\":\"supervised\"}');
+             INSERT INTO account_bindings(agent_id,harness,account_id,updated_at)
+             VALUES('ag_1','claude','acct_changed',2000);",
+        )
+        .await
+        .unwrap();
+    let mut rt_rows = id_conn
+        .query(
+            "SELECT runtime_id, session_id, account_ref, model_report_revision, supervision_revision, model_report_json, supervision_report_json
+             FROM core_shared_runtime_status_v1 WHERE runtime_id='rt_live'",
+            (),
+        )
+        .await
+        .unwrap();
+    let rt = rt_rows.next().await.unwrap().unwrap();
+    assert_eq!(rt.get::<String>(0).unwrap(), "rt_live");
+    assert_eq!(
+        rt.get::<Option<String>>(1).unwrap(),
+        None,
+        "session_id must stay NULL when no session_bindings row points to runtime_id"
+    );
+    assert_eq!(
+        rt.get::<Option<String>>(2).unwrap().as_deref(),
+        Some("acct_launch"),
+        "changed account_bindings must not relabel a running runtime's launch_account_ref"
+    );
+    assert_eq!(rt.get::<i64>(3).unwrap(), 3);
+    assert_eq!(rt.get::<i64>(4).unwrap(), 5);
+    assert_eq!(
+        rt.get::<Option<String>>(5).unwrap().as_deref(),
+        Some("{\"model\":\"claude-opus\"}")
+    );
+    assert_eq!(
+        rt.get::<Option<String>>(6).unwrap().as_deref(),
+        Some("{\"state\":\"supervised\"}")
+    );
+
+    // 5. settle_pull_batch_for_runtime preserves distinct session_id != runtime_id via authoritative
+    //    SessionBindings without cross-boundary SQL in delivery_obligations.rs.
+    id_conn
+        .execute_batch(
+            "INSERT INTO session_bindings(agent_id,active_session_id,status,updated_at)
+             VALUES('ag_1','s_distinct_pull','active',2500);
+             INSERT INTO delivery_obligations
+               (message_id,recipient_agent_id,recipient_runtime_id,payload_json,dedupe_key,attempt,state,created_at,updated_at)
+             VALUES
+               ('m_distinct_sess','ag_1','rt_live','{}','dk_distinct_sess',1,'notified',2500,2500);",
+        )
+        .await
+        .unwrap();
+    let settled = nexus_store::repos::DeliveryObligations::new(&store)
+        .settle_pull_batch_for_runtime(
+            &[nexus_contracts::MessageId("m_distinct_sess".into())],
+            "s_distinct_pull",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        settled, 1,
+        "pull settlement must resolve distinct active_session_id != runtime_id via SessionBindings"
+    );
+    let receipt_count: i64 = id_conn
+        .query(
+            "SELECT COUNT(*) FROM core_delivery_receipts WHERE message_id='m_distinct_sess' AND recipient_agent_id='ag_1'",
+            (),
+        )
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(receipt_count, 1);
 }

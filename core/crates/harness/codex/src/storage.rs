@@ -38,6 +38,7 @@ pub struct CodexRuntimeState {
     pub tmux_session: Option<String>,
     pub rollout_path: Option<PathBuf>,
     pub launch_config_digest: Option<String>,
+    pub explicit_model: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -86,6 +87,8 @@ impl<'a> CodexRuntimeStateRepo<'a> {
         self.ensure_column("codex_runtime_state", "mcp_sidecar_pids_json", "TEXT")
             .await?;
         self.ensure_column("codex_runtime_state", "launch_config_digest", "TEXT")
+            .await?;
+        self.ensure_column("codex_runtime_state", "explicit_model", "TEXT")
             .await?;
         Ok(())
     }
@@ -286,6 +289,62 @@ impl<'a> CodexRuntimeStateRepo<'a> {
         Ok(())
     }
 
+    /// Persist an explicit user-selected model for this Codex runtime (e.g. via ACP
+    /// `session/set_config_option` or `session/set_model`) so it survives resume without
+    /// pinning passively observed harness defaults (T-536).
+    pub async fn set_explicit_model(
+        &self,
+        runtime_id: &SessionId,
+        model_id: Option<&str>,
+    ) -> Result<(), NexusError> {
+        self.ensure_schema().await?;
+        let normalized = model_id
+            .map(str::trim)
+            .map(|id| id.split_once('[').map_or(id, |(base, _)| base).trim())
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let ts = now();
+        self.store
+            .conn
+            .execute(
+                "INSERT INTO codex_runtime_state (
+                    runtime_id, app_server_adopted, explicit_model, created_at, updated_at
+                ) VALUES (?1, 0, ?2, ?3, ?3)
+                ON CONFLICT(runtime_id) DO UPDATE SET
+                    explicit_model = excluded.explicit_model,
+                    updated_at = excluded.updated_at",
+                params![runtime_id.0.clone(), normalized, ts],
+            )
+            .await
+            .map_err(store_err)?;
+        Ok(())
+    }
+
+    /// Read the explicit user-selected model for this Codex runtime, if any (T-536).
+    pub async fn find_explicit_model(
+        &self,
+        runtime_id: &SessionId,
+    ) -> Result<Option<String>, NexusError> {
+        self.ensure_schema().await?;
+        let mut rows = self
+            .store
+            .conn
+            .query(
+                "SELECT explicit_model
+                 FROM codex_runtime_state
+                 WHERE runtime_id = ?1",
+                params![runtime_id.0.clone()],
+            )
+            .await
+            .map_err(store_err)?;
+        let Some(row) = rows.next().await.map_err(store_err)? else {
+            return Ok(None);
+        };
+        Ok(get_opt_text(&row, 0)?
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()))
+    }
+
     pub async fn find_by_runtime_id(
         &self,
         runtime_id: &SessionId,
@@ -297,7 +356,7 @@ impl<'a> CodexRuntimeStateRepo<'a> {
             .query(
                 "SELECT runtime_id, codex_thread_id, codex_home, app_server_sock,
                     app_server_pid, mcp_sidecar_pids_json, app_server_adopted, tmux_socket, tmux_session,
-                    rollout_path, launch_config_digest, created_at, updated_at
+                    rollout_path, launch_config_digest, explicit_model, created_at, updated_at
                  FROM codex_runtime_state
                  WHERE runtime_id = ?1",
                 params![runtime_id.0.clone()],
@@ -322,7 +381,7 @@ impl<'a> CodexRuntimeStateRepo<'a> {
             .query(
                 "SELECT runtime_id, codex_thread_id, codex_home, app_server_sock,
                     app_server_pid, mcp_sidecar_pids_json, app_server_adopted, tmux_socket, tmux_session,
-                    rollout_path, launch_config_digest, created_at, updated_at
+                    rollout_path, launch_config_digest, explicit_model, created_at, updated_at
                  FROM codex_runtime_state
                  WHERE codex_thread_id = ?1
                  ORDER BY created_at",
@@ -368,8 +427,9 @@ fn row_to_state(row: &libsql::Row) -> Result<CodexRuntimeState, NexusError> {
         tmux_session: get_opt_text(row, 8)?,
         rollout_path: get_opt_text(row, 9)?.map(PathBuf::from),
         launch_config_digest: get_opt_text(row, 10)?,
-        created_at: get_opt_int(row, 11)?.unwrap_or(0),
-        updated_at: get_opt_int(row, 12)?.unwrap_or(0),
+        explicit_model: get_opt_text(row, 11)?,
+        created_at: get_opt_int(row, 12)?.unwrap_or(0),
+        updated_at: get_opt_int(row, 13)?.unwrap_or(0),
     })
 }
 

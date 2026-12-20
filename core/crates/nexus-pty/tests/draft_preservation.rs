@@ -1572,3 +1572,71 @@ fn claude_dim_contextual_suggestion_is_empty_without_clobbering_real_draft() {
         nexus_pty::ComposerInk::Unclear
     );
 }
+
+#[test]
+fn busy_agy_tall_task_tray_keeps_the_editable_queue_target() {
+    let agy = TuiSubmitStrategy::Antigravity;
+    let rule = "─".repeat(80);
+    let tray = "  ● [15:38:27] compiling\n".repeat(14);
+    let pane = format!("{rule}\n> \n{rule}\n{tray}{rule}\nesc to cancel   auto · 14 task(s)\n");
+    assert!(agy.prompt_rendered(&pane));
+    assert_eq!(agy.prompt_diagnostic(&pane), "rendered");
+    assert_eq!(agy.prompt_diagnostic(""), "empty_screen");
+    assert_eq!(agy.prompt_diagnostic("working"), "missing_composer_anchor");
+    assert_eq!(
+        agy.prompt_diagnostic(&pane.replace("●", "quoted")),
+        "agy_unrecognized_task_rows"
+    );
+    assert_eq!(
+        agy.inspect_composer_draft(&pane, &pane),
+        ComposerDraftState::Empty
+    );
+    let draft = pane.replace("> ", "> operator text");
+    assert_eq!(
+        agy.inspect_composer_draft(&draft, &draft),
+        ComposerDraftState::Readable("operator text".into())
+    );
+    for stale in [
+        pane.replace("esc to cancel", "transcript"),
+        pane.replace("compiling", "Allow this command?"),
+        pane.replace("●", "quoted"),
+        pane.replace(&tray, &tray.repeat(3)),
+        format!("{pane}new output"),
+    ] {
+        assert!(!agy.prompt_rendered(&stale));
+    }
+}
+
+#[test]
+fn agy_tall_task_tray_after_turn_requires_matching_shortcuts_footer() {
+    let agy = TuiSubmitStrategy::Antigravity;
+    let rule = "─".repeat(100);
+    let tray = "  ● [15:38:27] compiling\n".repeat(14);
+    let footer = "? for shortcuts   auto · Gemini 4 Neon · high   14 task(s) · /tasks";
+    let pane = format!("{rule}\n> draft\n{rule}\n{tray}{rule}\n{footer}\n");
+    assert!(agy.prompt_rendered(&pane));
+    assert_eq!(
+        agy.inspect_composer_draft(&pane, &pane),
+        ComposerDraftState::Readable("draft".into())
+    );
+    for (invalid, reason) in [
+        (
+            pane.replace("14 task", "114 task"),
+            "agy_shortcuts_task_count_unverified",
+        ),
+        (pane.replace(footer, "private text"), "agy_unknown_footer"),
+        (
+            pane.replace("compiling", "Allow this command?"),
+            "agy_dialog_visible",
+        ),
+        (pane.replace(&tray, &tray.repeat(3)), "agy_tray_over_limit"),
+        (pane.replace("●", "quoted"), "agy_unrecognized_task_rows"),
+        (
+            pane.replace(&format!("{rule}\n{footer}"), &format!("text\n{footer}")),
+            "agy_missing_divider",
+        ),
+    ] {
+        assert!(!agy.prompt_rendered(&invalid));
+        assert_eq!(agy.prompt_diagnostic(&invalid), reason);
+    }
+}

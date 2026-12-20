@@ -1,4 +1,5 @@
 import { generateKeyPairSync } from "node:crypto";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { createServer, type Server } from "node:http";
 import { createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
@@ -54,6 +55,7 @@ afterEach(async () => {
 async function createNode(name: string, opts?: { allowTalkMode?: boolean }): Promise<ParityNode> {
   const folder = await mkdtemp(join(tmpdir(), `nexus-t1084-${name}-`));
   const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
+  await applyGatewayDurableTestSchema(db);
   const bus = new GatewayChangeBus();
   const manager = new PeerLinkManager({
     db: () => db,

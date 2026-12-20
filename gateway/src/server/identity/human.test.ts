@@ -6,6 +6,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { createClient, type Client } from "@libsql/client";
 
 import { initSchema } from "@server/conversation/store";
+import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
 import {
   registerHuman,
   currentHuman,
@@ -15,9 +16,11 @@ import type { CommandIntentSender } from "@server/api/http";
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
-function makeDb(): Promise<Client> {
+async function makeDb(): Promise<Client> {
   const db = createClient({ url: ":memory:" });
-  return initSchema(db).then(() => db);
+  await initSchema(db);
+  await applyDomain2DurableTestSchema(db);
+  return db;
 }
 
 function makeCommandMock(): {
@@ -119,11 +122,11 @@ describe("registerHuman + currentHuman", () => {
     };
     await expect(registerHuman({ name: "alex", password: "pw" }, makeDeps(db, commands))).rejects.toThrow(/sessionId/);
     // nothing was persisted
-    const rows = await db.execute("SELECT COUNT(*) AS n FROM human_session");
+    const rows = await db.execute("SELECT COUNT(*) AS n FROM gateway_human_session");
     expect(Number(rows.rows[0]!.n)).toBe(0);
-    const users = await db.execute("SELECT COUNT(*) AS n FROM human_user");
+    const users = await db.execute("SELECT COUNT(*) AS n FROM gateway_human_user");
     expect(Number(users.rows[0]!.n)).toBe(0);
-    const principals = await db.execute("SELECT COUNT(*) AS n FROM principals");
+    const principals = await db.execute("SELECT COUNT(*) AS n FROM gateway_principals");
     expect(Number(principals.rows[0]!.n)).toBe(0);
   });
 
@@ -177,7 +180,7 @@ describe("registerHuman + currentHuman", () => {
     expect(calls[0]?.caller).toMatchObject({ principalId: firstIdentity?.principalId });
 
     await db.execute({
-      sql: "UPDATE human_user SET name_key = ?, name = ? WHERE human_user_id = ?",
+      sql: "UPDATE gateway_human_user SET name_key = ?, name = ? WHERE human_user_id = ?",
       args: ["alex-renamed", "Alex Renamed", firstIdentity!.humanUserId],
     });
     const second = await registerHuman({ name: "alex-renamed", password: "pw" }, deps);
@@ -185,7 +188,7 @@ describe("registerHuman + currentHuman", () => {
 
     expect(secondIdentity?.humanUserId).toBe(firstIdentity?.humanUserId);
     expect(secondIdentity?.principalId).toBe(firstIdentity?.principalId);
-    const principals = await db.execute("SELECT COUNT(*) AS n FROM principals");
+    const principals = await db.execute("SELECT COUNT(*) AS n FROM gateway_principals");
     expect(Number(principals.rows[0]!.n)).toBe(1);
   });
 

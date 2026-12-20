@@ -93,6 +93,37 @@ pub fn find_codex_rollout_path(codex_home: &Path, thread_id: &str) -> Option<Pat
     best.map(|(_, p)| p)
 }
 
+/// Maximum bytes read from line 1 (`session_meta`) when inspecting rollout metadata.
+const SESSION_META_LINE_MAX_BYTES: usize = 1024 * 1024;
+
+/// Read `payload.model_provider` from line 1 (`type == "session_meta"`) of a Codex rollout JSONL.
+///
+/// Returns `None` if the file cannot be read, line 1 exceeds the bounded cap, or `model_provider`
+/// is absent/empty.
+pub fn rollout_session_meta_model_provider(rollout_path: &Path) -> Option<String> {
+    let file = File::open(rollout_path).ok()?;
+    let mut reader = BufReader::new(file.take(SESSION_META_LINE_MAX_BYTES as u64));
+    let mut first_line = String::new();
+    let bytes = reader.read_line(&mut first_line).ok()?;
+    if bytes == 0 {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(first_line.trim()).ok()?;
+    if parsed.get("type").and_then(|v| v.as_str()) != Some("session_meta") {
+        return None;
+    }
+    let provider = parsed
+        .get("payload")
+        .and_then(|p| p.get("model_provider"))
+        .and_then(|v| v.as_str())?
+        .trim();
+    if provider.is_empty() {
+        None
+    } else {
+        Some(provider.to_string())
+    }
+}
+
 /// Read the latest non-empty `turn_context.payload.model` from `rollout_path` by scanning
 /// backwards from EOF.
 pub fn latest_rollout_turn_context_model(rollout_path: &Path) -> Option<String> {

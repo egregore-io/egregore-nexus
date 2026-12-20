@@ -412,6 +412,8 @@ mod agents {
             model_report: None,
             supervision_report: None,
             subagents: Vec::new(),
+            turn_active: None,
+            background_tasks: None,
         }
     }
 
@@ -557,6 +559,7 @@ mod batch {
                     body: "take the auth refactor today?".into(),
                     truncated: false,
                     auto_reply: false,
+                    relay: None,
                 },
                 BatchMessage {
                     id: MessageId("m_02".into()),
@@ -568,6 +571,7 @@ mod batch {
                     body: "rebase before you start.".into(),
                     truncated: false,
                     auto_reply: false,
+                    relay: None,
                 },
             ],
             threads: vec![BatchMessage {
@@ -580,6 +584,7 @@ mod batch {
                 body: "migration plan ... [truncated]".into(),
                 truncated: true,
                 auto_reply: false,
+                relay: None,
             }],
             dm_message_ids: vec![MessageId("m_01".into()), MessageId("m_02".into())],
             thread_message_ids: vec![MessageId("m_03".into())],
@@ -1038,6 +1043,7 @@ mod message {
             },
             created_at: 1_700_000_001,
             auto_reply: false,
+            relay: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert_eq!(json["id"], "m_03");
@@ -1075,6 +1081,7 @@ mod message {
             },
             created_at: 1_700_000_000,
             auto_reply: false,
+            relay: None,
         };
         let json = serde_json::to_value(&msg).unwrap();
         assert!(json.get("thread").is_none());
@@ -1299,6 +1306,8 @@ mod register {
                 lifecycle_state: None,
                 dead_reason: None,
                 subagents: Vec::new(),
+                turn_active: None,
+                background_tasks: None,
             }],
         };
         let json = serde_json::to_value(&list).unwrap();

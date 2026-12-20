@@ -13,9 +13,10 @@ transport; the WebUI talks only to the Gateway.
 
 ## Prerequisites
 
-- Linux x64 or arm64 with glibc 2.35 or newer, Windows x64, or WSL; the packaged targets follow the
-  status in [Distribution](distribution.md);
-- one or more supported harnesses: Claude Code, Codex, OpenCode, or Hermes;
+- Linux x64 or arm64 with glibc 2.35 or newer, macOS Apple Silicon (`darwin-arm64`) or Intel (`darwin-x64`), Windows x64, or WSL; see [Distribution](distribution.md);
+- Node.js 20+ (Node 24 recommended);
+- Python 3.11+ (optional, used to provision the offline PACT recording worker environment);
+- one or more supported harnesses: Claude Code, Codex, Antigravity (`agy`), OpenCode, or Hermes;
 - `tmux` only when selecting the optional tmux headed backend.
 
 Building from source additionally requires Rust, Node.js, and `pnpm`.
@@ -82,8 +83,9 @@ nexus webconsole install    # if installed; requires healthy Gateway service
 nexus daemon status
 ```
 
-`nexus daemon install` starts the daemon immediately and registers it with the current user's
+`nexus daemon install` starts the daemon immediately and registers `nexus-daemon`, `nexus-mcp-hub`, `nexus-pact-memory-mcp` (when installed), and `nexus-gateway` with the current user's
 native service manager: systemd on Linux and WSL, launchd on macOS, or Task Scheduler on Windows.
+Local clients (Electron Lens, local CLI tools, and loopback Webconsole sessions) authenticate with zero manual password setup via daemon-issued operator tokens; see [Local operator authentication](local-operator-auth.md).
 It waits for the daemon to become healthy before reporting success; a failed start exits nonzero
 and points to `nexus daemon logs`. Use `nexus daemon uninstall` to stop and remove that
 registration. The generated service preserves the executable search path present during

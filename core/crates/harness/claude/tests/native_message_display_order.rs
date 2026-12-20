@@ -1024,3 +1024,280 @@ async fn compaction_request_snapshot_does_not_resend_the_last_reply() {
         vec![reply.to_string(), "Scan finished.".to_string()]
     );
 }
+
+fn stop_hook_record(session_id: &str) -> String {
+    json!({
+        "event": "Stop",
+        "payload": {
+            "session_id": session_id,
+            "hook_event_name": "Stop",
+            "stop_hook_active": false,
+            "reason": "end_turn"
+        }
+    })
+    .to_string()
+}
+
+fn user_prompt_hook_record(session_id: &str, prompt_id: &str, prompt: &str) -> String {
+    json!({
+        "event": "UserPromptSubmit",
+        "payload": {
+            "session_id": session_id,
+            "hook_event_name": "UserPromptSubmit",
+            "prompt_id": prompt_id,
+            "prompt": prompt
+        }
+    })
+    .to_string()
+}
+
+fn emitted_kinds_and_text_lens(sink: &CaptureSink) -> Vec<(AgentUpdateKind, Option<String>, usize)> {
+    sink.events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            WsEvent::AgentUpdate { kind, data, .. } => {
+                let item_id = data
+                    .get("itemId")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+                let len = data
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .map_or(0, str::len);
+                Some((*kind, item_id, len))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn stop_waits_for_final_message_display_delta_before_turn_end() {
+    let (store, sid, paths, sink) = setup("t1318-207-turn-end-745").await;
+    let transcript = paths.bridge_dir.join("transcript.jsonl");
+    let item_id = "cc81189d-0000-4000-8000-000000001318";
+    let first_delta = "a".repeat(205) + "\n\n"; // 207 chars
+    let last_delta = "b".repeat(745); // 745 chars
+    assert_eq!(first_delta.len(), 207);
+    assert_eq!(last_delta.len(), 745);
+
+    // Poll 1: 207-char first chunk (final: false) AND Stop hook arrive before final 745-char chunk.
+    append_lines(
+        &paths.message_delta_log_path,
+        &[message_display_record("claude-t1318", item_id, 0, false, &first_delta)],
+    );
+    append_lines(&paths.hook_log_path, &[stop_hook_record("claude-t1318")]);
+
+    let poll1 = forward_once(
+        store.clone(),
+        sid.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(poll1.text_events, 1);
+    assert_eq!(
+        poll1.turn_end_events, 0,
+        "Stop must NOT emit turn_end while MessageDisplay item is still open (final: false)"
+    );
+    assert_eq!(
+        emitted_kinds_and_text_lens(&sink),
+        vec![(AgentUpdateKind::Text, Some(item_id.to_string()), 207)]
+    );
+
+    // Poll 2: remaining 745 chars under the SAME itemId (final: true) + matching transcript twin.
+    append_lines(
+        &paths.message_delta_log_path,
+        &[message_display_record("claude-t1318", item_id, 1, true, &last_delta)],
+    );
+    append_lines(
+        &transcript,
+        &[transcript_assistant_row(
+            "msg-model-t1318",
+            &format!("{first_delta}{last_delta}"),
+        )],
+    );
+
+    let poll2 = forward_once(
+        store.clone(),
+        sid.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(poll2.text_events, 1);
+    assert_eq!(poll2.turn_end_events, 1);
+    assert_eq!(
+        emitted_kinds_and_text_lens(&sink),
+        vec![
+            (AgentUpdateKind::Text, Some(item_id.to_string()), 207),
+            (AgentUpdateKind::Text, Some(item_id.to_string()), 745),
+            (AgentUpdateKind::TurnEnd, None, 0),
+        ],
+        "turn_end must be emitted strictly AFTER the final 745-char delta of the same item"
+    );
+
+    // Idle poll 3 must not emit duplicate turn_end or duplicate text.
+    let poll3 = forward_once(
+        store.clone(),
+        sid.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(poll3.text_events, 0);
+    assert_eq!(poll3.turn_end_events, 0);
+}
+
+#[tokio::test]
+async fn stop_waits_for_out_of_order_held_chunks_before_turn_end() {
+    let (store, sid, paths, sink) = setup("t1318-ooo-stop").await;
+    let item_id = "cc81189d-0000-4000-8000-000000000002";
+    let first_delta = "a".repeat(207);
+    let last_delta = "b".repeat(745);
+
+    // Poll 1: index 1 (final: true) arrives before index 0, alongside Stop hook.
+    append_lines(
+        &paths.message_delta_log_path,
+        &[message_display_record("claude-t1318-ooo", item_id, 1, true, &last_delta)],
+    );
+    append_lines(&paths.hook_log_path, &[stop_hook_record("claude-t1318-ooo")]);
+
+    let poll1 = forward_once(
+        store.clone(),
+        sid.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(poll1.text_events, 0);
+    assert_eq!(poll1.turn_end_events, 0);
+
+    // Poll 2: index 0 arrives -> emits complete 952-char text first, then turn_end.
+    append_lines(
+        &paths.message_delta_log_path,
+        &[message_display_record("claude-t1318-ooo", item_id, 0, false, &first_delta)],
+    );
+    let poll2 = forward_once(
+        store.clone(),
+        sid.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(poll2.text_events, 1);
+    assert_eq!(poll2.turn_end_events, 1);
+    assert_eq!(
+        emitted_kinds_and_text_lens(&sink),
+        vec![
+            (AgentUpdateKind::Text, Some(item_id.to_string()), 952),
+            (AgentUpdateKind::TurnEnd, None, 0),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn deferred_stop_flushes_on_bounded_wait_if_final_chunk_never_arrives() {
+    let (store, sid, paths, sink) = setup("t1318-bounded-stop").await;
+    let item_id = "cc81189d-0000-4000-8000-000000000003";
+
+    // Poll 1: non-final chunk + Stop, but final chunk is lost.
+    append_lines(
+        &paths.message_delta_log_path,
+        &[message_display_record("claude-t1318-bound", item_id, 0, false, "partial")],
+    );
+    append_lines(&paths.hook_log_path, &[stop_hook_record("claude-t1318-bound")]);
+
+    let poll1 = forward_once(
+        store.clone(),
+        sid.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(poll1.text_events, 1);
+    assert_eq!(poll1.turn_end_events, 0);
+
+    let mut total_turn_ends = 0usize;
+    for _ in 0..16 {
+        let stats = forward_once(
+            store.clone(),
+            sid.clone(),
+            paths.clone(),
+            Arc::new(sink.clone()),
+        )
+        .await
+        .unwrap();
+        total_turn_ends += stats.turn_end_events;
+    }
+    assert_eq!(
+        total_turn_ends, 1,
+        "deferred Stop must flush exactly once after bounded wait so turns never hang"
+    );
+    assert_eq!(
+        emitted_kinds_and_text_lens(&sink),
+        vec![
+            (AgentUpdateKind::Text, Some(item_id.to_string()), 7),
+            (AgentUpdateKind::TurnEnd, None, 0),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn deferred_stop_flushes_before_next_turn_user_prompt() {
+    let (store, sid, paths, sink) = setup("t1318-next-prompt").await;
+    let item_id = "cc81189d-0000-4000-8000-000000000004";
+
+    // Poll 1: non-final chunk + Stop (deferred).
+    append_lines(
+        &paths.message_delta_log_path,
+        &[message_display_record("claude-t1318-next", item_id, 0, false, "turn 1")],
+    );
+    append_lines(&paths.hook_log_path, &[stop_hook_record("claude-t1318-next")]);
+    let poll1 = forward_once(
+        store.clone(),
+        sid.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(poll1.turn_end_events, 0);
+
+    // Poll 2: UserPromptSubmit for turn 2 arrives before a missing final chunk.
+    append_lines(
+        &paths.hook_log_path,
+        &[user_prompt_hook_record(
+            "claude-t1318-next",
+            "prompt-turn-2",
+            "next question",
+        )],
+    );
+    let poll2 = forward_once(
+        store.clone(),
+        sid.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(poll2.turn_end_events, 1);
+    assert_eq!(poll2.user_input_events, 1);
+    assert_eq!(
+        emitted_kinds_and_text_lens(&sink),
+        vec![
+            (AgentUpdateKind::Text, Some(item_id.to_string()), 6),
+            (AgentUpdateKind::TurnEnd, None, 0),
+            (AgentUpdateKind::UserInput, None, 13),
+        ],
+        "deferred turn_end from turn 1 must precede turn 2's UserPromptSubmit"
+    );
+}

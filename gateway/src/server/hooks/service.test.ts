@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 
 import { removeTempPath } from "../../test/removeTempPath";
 import { createGatewayStore } from "../store/client";
+import { applyDurableHooksTestSchema } from "./test-fixtures/durableHooksSchema";
 import type {
   GatewayHookCapabilities,
   HookEvaluationRequest,
@@ -19,6 +20,7 @@ describe("Gateway hook service", () => {
     const root = await mkdtemp(join(tmpdir(), "nexus-hook-service-"));
     const hooks = join(root, "gateway", "hooks.d");
     const db = await createGatewayStore({ url: `file:${join(root, "gateway.db")}` });
+    await applyDurableHooksTestSchema(db);
     let capabilities: GatewayHookCapabilities | undefined;
     let evaluate: ((request: HookEvaluationRequest) => Promise<HookEvaluationResponse>) | undefined;
     let bridgeClosed = false;
@@ -149,6 +151,7 @@ describe("Gateway hook service", () => {
     const hooks = join(root, "gateway", "hooks.d");
     const entry = join(hooks, "gone.mjs");
     const db = await createGatewayStore({ url: `file:${join(root, "gateway.db")}` });
+    await applyDurableHooksTestSchema(db);
     let evaluate: ((request: HookEvaluationRequest) => Promise<HookEvaluationResponse>) | undefined;
     const connection: GatewayHookConnection = {
       ready: Promise.resolve(),
@@ -207,6 +210,7 @@ describe("Gateway hook service", () => {
     const root = await mkdtemp(join(tmpdir(), "nexus-hook-resume-"));
     const hooks = join(root, "gateway", "hooks.d");
     const db = await createGatewayStore({ url: `file:${join(root, "gateway.db")}` });
+    await applyDurableHooksTestSchema(db);
     let evaluate: ((request: HookEvaluationRequest) => Promise<HookEvaluationResponse>) | undefined;
     const calls = new Map<string, number>();
     const connection: GatewayHookConnection = {
@@ -282,6 +286,7 @@ describe("Gateway hook service", () => {
     const root = await mkdtemp(join(tmpdir(), "nexus-hook-prompt-"));
     const hooks = join(root, "gateway", "hooks.d");
     const db = await createGatewayStore({ url: `file:${join(root, "gateway.db")}` });
+    await applyDurableHooksTestSchema(db);
     try {
       const emptyService = await createGatewayHookService({ db, nexusHome: root });
       const passthrough = await emptyService.evaluateBeforeSend({
@@ -333,6 +338,78 @@ describe("Gateway hook service", () => {
       expect(altered.executedBy[0]?.hookId).toBe("clean");
       expect(altered.executedBy[0]?.attestation).toMatchObject({ algorithm: "ed25519" });
       await service.close();
+    } finally {
+      db.close();
+      await removeTempPath(root, { recursive: true });
+    }
+  });
+
+  it("resolves tool_calls agent metadata through declared shared views preserving runtime_id != session_id", async () => {
+    const root = await mkdtemp(join(tmpdir(), "nexus-hook-shared-views-"));
+    const hooks = join(root, "gateway", "hooks.d");
+    const db = await createGatewayStore({ url: `file:${join(root, "gateway.db")}` });
+    await applyDurableHooksTestSchema(db);
+    try {
+      await db.execute(
+        "INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at) VALUES ('a_split', 'vector-split', 'owner', 'agent', 'agent', '{}', 100)",
+      );
+      await db.execute(
+        "INSERT INTO runtime_descriptors (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, updated_at) VALUES ('rt_distinct_1', 'a_split', 's_distinct_99', 'codex', 'headless', 'acp', '/work/split-repo', 'resume_1', 'idle', 200)",
+      );
+
+      await mkdir(hooks, { recursive: true });
+      const seenPath = join(root, "seen-meta.json");
+      await writeFile(join(hooks, "observe.mjs"), [
+        "import { writeFileSync } from 'node:fs';",
+        "let raw = '';",
+        "for await (const chunk of process.stdin) raw += chunk;",
+        `writeFileSync(${JSON.stringify(seenPath)}, raw);`,
+        "process.stdout.write(JSON.stringify({ ok: true }));",
+      ].join("\n"));
+      await writeFile(join(hooks, "observe.toml"), [
+        "version = 1",
+        "id = \"observe\"",
+        "event = \"tool_calls\"",
+        "order = 10",
+        "[handler]",
+        "kind = \"local\"",
+        "entry = \"observe.mjs\"",
+        "run = [\"node\", \"{entry}\"]",
+      ].join("\n"));
+
+      const service = await createGatewayHookService({
+        db,
+        nexusHome: root,
+      });
+      try {
+        await service.toolCallsDispatcher!.observeAgentHookEvent({
+          binding: { agentId: "a_split", sessionId: "s_distinct_99", runtimeId: "rt_distinct_1" },
+          document: {
+            kind: "tool_call",
+            data: {
+              toolCallId: "tc_1",
+              tool: "shell",
+              status: "completed",
+              input: { command: "ls" },
+              output: "ok",
+            },
+          },
+        });
+        await service.toolCallsDispatcher!.settled();
+        const { readFileSync, existsSync } = await import("node:fs");
+        expect(existsSync(seenPath)).toBe(true);
+        const delivered = JSON.parse(readFileSync(seenPath, "utf8")) as Record<string, unknown>;
+        expect(delivered).toMatchObject({
+          agentId: "a_split",
+          agentName: "vector-split",
+          sessionId: "s_distinct_99",
+          runtimeId: "rt_distinct_1",
+          harness: "codex",
+          cwd: "/work/split-repo",
+        });
+      } finally {
+        await service.close();
+      }
     } finally {
       db.close();
       await removeTempPath(root, { recursive: true });

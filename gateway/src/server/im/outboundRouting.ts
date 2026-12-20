@@ -27,7 +27,7 @@ export interface MessageRoutingFacts {
 /** Read the sender and IM origin of a projected message (same transaction as the enqueue). */
 export async function messageRoutingFacts(db: SqlExecutor, messageId: string): Promise<MessageRoutingFacts> {
   const rows = await db.execute({
-    sql: `SELECT from_agent_id, provenance_json, metadata_json FROM bus_messages
+    sql: `SELECT from_agent_id, provenance_json, metadata_json FROM core_shared_thread_messages_v1
           WHERE message_id = ? LIMIT 1`,
     args: [messageId],
   });

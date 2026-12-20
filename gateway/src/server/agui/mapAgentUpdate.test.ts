@@ -464,6 +464,68 @@ describe("acpToAguiEvents (agent.update → AG-UI BaseEvent[])", () => {
     expect(secondContents).toBe(" should have worked out of the box");
   });
 
+  it("keeps a single assistant text bubble when updates for an already-open tool call interleave", () => {
+    const { events, bracket } = run([
+      upd("tool_call", {
+        id: "exec_1",
+        tool: "shell",
+        status: "in_progress",
+        input: { command: "node /tmp/diff.cjs" },
+      }),
+      upd("text", {
+        text: "All 24 captures fit their pane width, including the",
+        itemId: "acp_msg_t1330",
+      }),
+      upd("tool_call", {
+        id: "exec_1",
+        status: "in_progress",
+      }),
+      upd("text", {
+        text: " live Board's filters",
+        itemId: "acp_msg_t1330",
+      }),
+      upd("tool_call", {
+        id: "exec_1",
+        status: "completed",
+        output: { exit_code: 0, formatted_output: "ok" },
+      }),
+      upd("text", {
+        text: " and empty drop targets.",
+        itemId: "acp_msg_t1330",
+      }),
+    ]);
+
+    const assistantStarts = events.filter(
+      (ev) => ev.type === EventType.TEXT_MESSAGE_START && (ev as Record<string, unknown>).role === "assistant",
+    ) as Array<BaseEvent & { messageId: string }>;
+    const assistantEndsBeforeClose = events.filter(
+      (ev) => ev.type === EventType.TEXT_MESSAGE_END,
+    );
+    expect(assistantStarts).toHaveLength(1);
+    expect(assistantStarts[0]!.messageId).toBe("acp_msg_t1330");
+    expect(assistantEndsBeforeClose).toHaveLength(0);
+
+    const deltas = events
+      .filter((ev) => ev.type === EventType.TEXT_MESSAGE_CONTENT)
+      .map((ev) => ({
+        messageId: (ev as Record<string, unknown>).messageId,
+        delta: (ev as Record<string, unknown>).delta,
+      }));
+    expect(deltas.every((d) => d.messageId === "acp_msg_t1330")).toBe(true);
+    expect(deltas.map((d) => d.delta).join("")).toBe(
+      "All 24 captures fit their pane width, including the live Board's filters and empty drop targets.",
+    );
+
+    const toolStarts = events.filter((ev) => ev.type === EventType.TOOL_CALL_START);
+    const toolResults = events.filter((ev) => ev.type === EventType.TOOL_CALL_RESULT);
+    expect(toolStarts).toHaveLength(1);
+    expect(toolResults).toHaveLength(1);
+
+    const closed = closeRun(bracket);
+    expect(types(closed)).toEqual([EventType.TEXT_MESSAGE_END]);
+    expect((closed[0] as Record<string, unknown>).messageId).toBe("acp_msg_t1330");
+  });
+
   it("closeRun on an empty bracket emits nothing", () => {
     expect(closeRun(newBracket())).toEqual([]);
   });

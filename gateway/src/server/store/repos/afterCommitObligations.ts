@@ -54,10 +54,11 @@ export async function enqueueAfterCommitObligation(
   createdAt = event.occurredAt,
 ): Promise<void> {
   await tx.execute({
-    sql: `INSERT OR IGNORE INTO projection_after_commit_obligations (
+    sql: `INSERT INTO gateway_after_commit_obligations (
             event_id, daemon_epoch, seq, kind, message_id, event_json,
             state, attempts, last_error, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, NULL, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, NULL, ?, ?)
+          ON CONFLICT(event_id) DO NOTHING`,
     args: [
       event.eventId,
       event.daemonEpoch,
@@ -78,7 +79,7 @@ export async function getAfterCommitObligation(
   const result = await db.execute({
     sql: `SELECT event_id, daemon_epoch, seq, kind, message_id, event_json,
                  state, attempts, last_error, created_at, updated_at
-          FROM projection_after_commit_obligations
+          FROM gateway_after_commit_obligations
           WHERE event_id = ? LIMIT 1`,
     args: [eventId],
   });
@@ -97,7 +98,7 @@ export async function listAfterCommitObligations(
   const result = await db.execute({
     sql: `SELECT event_id, daemon_epoch, seq, kind, message_id, event_json,
                  state, attempts, last_error, created_at, updated_at
-          FROM projection_after_commit_obligations
+          FROM gateway_after_commit_obligations
           ${where}
           ORDER BY created_at, seq, event_id
           LIMIT ?`,
@@ -116,7 +117,7 @@ export async function listAfterCommitObligationEventIds(
 
   const result = await db.execute({
     sql: `SELECT event_id
-          FROM projection_after_commit_obligations
+          FROM gateway_after_commit_obligations
           ${where}
           ORDER BY created_at, seq, event_id
           LIMIT ?`,
@@ -140,7 +141,7 @@ export async function summarizeAfterCommitObligations(
     sql: `SELECT
             COALESCE(SUM(CASE WHEN state = 'pending' THEN 1 ELSE 0 END), 0) AS pending_count,
             COALESCE(SUM(CASE WHEN state = 'failed' THEN 1 ELSE 0 END), 0) AS failed_count
-          FROM projection_after_commit_obligations
+          FROM gateway_after_commit_obligations
           ${where}`,
     args,
   });
@@ -164,7 +165,7 @@ export async function summarizeAfterCommitObligations(
   }
   const latestFailedResult = await db.execute({
     sql: `SELECT last_error, updated_at
-          FROM projection_after_commit_obligations
+          FROM gateway_after_commit_obligations
           WHERE ${failedClauses.join(" AND ")}
           ORDER BY updated_at DESC, created_at DESC, seq DESC, event_id DESC
           LIMIT 1`,
@@ -202,7 +203,7 @@ export async function countAfterCommitObligations(
   }
   const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
   const result = await db.execute({
-    sql: `SELECT COUNT(*) AS count FROM projection_after_commit_obligations ${where}`,
+    sql: `SELECT COUNT(*) AS count FROM gateway_after_commit_obligations ${where}`,
     args,
   });
   return Number(result.rows[0]?.count ?? 0);
@@ -220,7 +221,7 @@ export async function recordAfterCommitObligationFailure(
   updatedAt: number,
 ): Promise<void> {
   await db.execute({
-    sql: `UPDATE projection_after_commit_obligations
+    sql: `UPDATE gateway_after_commit_obligations
           SET state = ?, attempts = attempts + 1, last_error = ?, updated_at = ?
           WHERE event_id = ?`,
     args: [state, errorClass, updatedAt, eventId],
@@ -232,7 +233,7 @@ export async function settleAfterCommitObligation(
   eventId: string,
 ): Promise<boolean> {
   const result = await db.execute({
-    sql: "DELETE FROM projection_after_commit_obligations WHERE event_id = ?",
+    sql: "DELETE FROM gateway_after_commit_obligations WHERE event_id = ?",
     args: [eventId],
   });
   return result.rowsAffected > 0;
@@ -243,7 +244,7 @@ export async function settleAfterCommitObligationByMessageId(
   messageId: string,
 ): Promise<boolean> {
   const result = await db.execute({
-    sql: "DELETE FROM projection_after_commit_obligations WHERE message_id = ?",
+    sql: "DELETE FROM gateway_after_commit_obligations WHERE message_id = ?",
     args: [messageId],
   });
   return result.rowsAffected > 0;

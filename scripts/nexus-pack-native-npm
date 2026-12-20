@@ -26,6 +26,11 @@ OUTPUT=
 VERSION_OUTPUT=
 EXPECTED_SHA256=
 PLATFORM_PACKAGE=0
+PROXY_DIR=
+ACCOUNTS_BINARY=
+ACCOUNTS_MANIFEST=
+MEMORY_BINARY=
+NO_RECORDING_WORKER=0
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 "$ROOT/scripts/nexus-version" check >/dev/null
 VERSION=$(tr -d '\r\n' < "$ROOT/VERSION")
@@ -38,6 +43,11 @@ while [ "$#" -gt 0 ]; do
     --platform-package) PLATFORM_PACKAGE=1; shift ;;
     --version-output) VERSION_OUTPUT=${2:?missing value for --version-output}; shift 2 ;;
     --expected-sha256) EXPECTED_SHA256=${2:?missing value for --expected-sha256}; shift 2 ;;
+    --proxy-dir) PROXY_DIR=${2:?missing value for --proxy-dir}; shift 2 ;;
+    --accounts-binary) ACCOUNTS_BINARY=${2:?missing value for --accounts-binary}; shift 2 ;;
+    --accounts-manifest) ACCOUNTS_MANIFEST=${2:?missing value for --accounts-manifest}; shift 2 ;;
+    --memory-binary) MEMORY_BINARY=${2:?missing value for --memory-binary}; shift 2 ;;
+    --no-recording-worker) NO_RECORDING_WORKER=1; shift ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
@@ -223,13 +233,18 @@ fi
 
 if [ "$PLATFORM_PACKAGE" -eq 1 ]; then
   node --input-type=module - "$ROOT/packages/nexus-cli-$TARGET" "$TMP/$EXECUTABLE" \
-    "$OUTPUT" "$EXECUTABLE" "$TARGET" "$VERSION" "$ROOT/scripts/stage-acp.mjs" <<'JS'
+    "$OUTPUT" "$EXECUTABLE" "$TARGET" "$VERSION" "$ROOT/scripts/stage-acp.mjs" \
+    "$ROOT/scripts/stage-runtime-subsystems.mjs" "$PROXY_DIR" "$ACCOUNTS_BINARY" \
+    "$ACCOUNTS_MANIFEST" "$MEMORY_BINARY" "$NO_RECORDING_WORKER" <<'JS'
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, chmodSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-const [template, binary, output, executable, target, version, stageAcp] = process.argv.slice(2);
+const [
+  template, binary, output, executable, target, version, stageAcp,
+  stageSubsystems, proxyDir, accountsBinary, accountsManifest, memoryBinary, noRecordingWorker,
+] = process.argv.slice(2);
 try {
   const manifest = JSON.parse(readFileSync(join(template, "package.json"), "utf8"));
   const [os, cpu] = target.split("-");
@@ -238,7 +253,7 @@ try {
       || JSON.stringify(manifest.os) !== JSON.stringify([os])
       || JSON.stringify(manifest.cpu) !== JSON.stringify([cpu])
       || (os === "linux" ? JSON.stringify(manifest.libc) !== '["glibc"]' : manifest.libc !== undefined)
-      || JSON.stringify(manifest.files) !== JSON.stringify([`bin/${executable}`, "acp", "integrity.json"])
+      || JSON.stringify(manifest.files) !== JSON.stringify(["bin", "acp", "share", "integrity.json"])
       || ["scripts", "bin", "dependencies", "optionalDependencies", "devDependencies", "peerDependencies"].some(key => Object.hasOwn(manifest, key))) {
     throw new Error("platform package template does not match the exact target/version/runtime contract");
   }
@@ -261,6 +276,17 @@ try {
   copyFileSync(binary, destination);
   chmodSync(destination, 0o755);
   writeFileSync(join(output, "integrity.json"), JSON.stringify(integrity, null, 2) + "\n", { flag: "wx" });
+
+  // Stage runtime subsystems (nexus-proxy, nexus-accounts, pact-memory-mcp, recording-worker) into bin/ + share/.
+  const subArgs = [stageSubsystems, "--dest", resolve(output), "--target", target];
+  if (proxyDir) subArgs.push("--proxy-dir", proxyDir);
+  if (accountsBinary) subArgs.push("--accounts-binary", accountsBinary);
+  if (accountsManifest) subArgs.push("--accounts-manifest", accountsManifest);
+  if (memoryBinary) subArgs.push("--memory-binary", memoryBinary);
+  if (noRecordingWorker === "1") subArgs.push("--no-recording-worker");
+  execFileSync(process.execPath, subArgs);
+  execFileSync(process.execPath, [stageSubsystems, "--dest", resolve(output), "--verify"]);
+
   process.stdout.write(resolve(destination) + "\n");
 } catch (error) {
   console.error(`native platform package staging failed: ${error.message}`);

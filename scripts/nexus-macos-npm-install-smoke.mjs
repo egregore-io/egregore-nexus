@@ -184,10 +184,12 @@ function smokeRuntime(io, command, env, wrapper, native, receipt, mode) {
   // macOS has a short sockaddr_un path limit. Keep the runtime independent of
   // the npm cache and the runner's launchd services.
   const home = io.mkdtempSync('/tmp/nx-mac-');
+  const nexusHome = join(home, '.nexus');
+  io.mkdirSync(nexusHome, { recursive: true, mode: 0o700 });
   receipt.runtime = { status: 'failed' };
   const runtimeEnv = {
     ...env,
-    HOME: home, NEXUS_HOME: home, TMPDIR: home, XDG_RUNTIME_DIR: home,
+    HOME: home, NEXUS_HOME: nexusHome, TMPDIR: home, XDG_RUNTIME_DIR: home,
     NEXUS_NO_SETUP: '1', NEXUS_REVIVE_ON_STARTUP: 'false',
     NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL: '1', NEXUS_SKIP_AGENT_HOOK_INSTALL: '1',
     NEXUS_GATEWAY_BIND: '127.0.0.1',
@@ -212,17 +214,17 @@ function smokeRuntime(io, command, env, wrapper, native, receipt, mode) {
       }
       // launchd supplies its own HOME. Keep the store in the same private
       // runtime directory even when the service expands paths independently.
-      io.writeFileSync(join(home, 'nexus.toml'), `db_path = ${JSON.stringify(join(home, 'nexus.db'))}\n`, { mode: 0o600 });
+      io.writeFileSync(join(nexusHome, 'nexus.toml'), `db_path = ${JSON.stringify(join(nexusHome, 'nexus.db'))}\n`, { mode: 0o600 });
       daemonAttempted = true;
       // The native executable installs just the daemon. The npm umbrella
       // launcher would also install a Gateway service as a side effect.
       invoke(native, ['daemon', 'install']);
       if (!io.existsSync(plist)) throw new Error('Nexus did not install its LaunchAgent in the temporary home');
-      const installedPid = waitForDaemon(io, invoke, home, target);
+      const installedPid = waitForDaemon(io, invoke, nexusHome, target);
       invoke(wrapper, ['daemon', 'stop']);
       invoke('/bin/launchctl', ['print', target], [113]);
       invoke(wrapper, ['daemon', 'start']);
-      const startedPid = waitForDaemon(io, invoke, home, target);
+      const startedPid = waitForDaemon(io, invoke, nexusHome, target);
       if (installedPid === startedPid) throw new Error('daemon start did not produce a new LaunchAgent PID');
       receipt.runtime.launchd = { target, installedPid, startedPid };
     } else {
@@ -253,7 +255,7 @@ function smokeRuntime(io, command, env, wrapper, native, receipt, mode) {
     } else {
       invoke(wrapper, ['gateway', 'start']);
     }
-    const { url } = readJSON(io, join(home, 'gateway.json'));
+    const { url } = readJSON(io, join(nexusHome, 'gateway.json'));
     if (typeof url !== 'string' || !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/.test(url)) {
       throw new Error('Gateway discovery did not report a loopback address');
     }

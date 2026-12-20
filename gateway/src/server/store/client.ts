@@ -1,5 +1,5 @@
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { mkdir, stat } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 
@@ -23,10 +23,12 @@ import {
   type GatewayStoreConfig,
   type ParsedLocalGatewayStoreUrl,
 } from "./config";
-import { migrateGatewayStore } from "./migrations";
+import { migrateGatewayPluginDb, migrateGatewayStore } from "./migrations";
+import { GatewayPluginDbClient, hasGatewayPluginDbToken } from "./pluginDbClient";
+import { createPluginDbClientAdapter } from "./pluginDbClientAdapter";
 import { ThreadClient } from "./threadClient";
 
-let sharedStore: Promise<SerializedGatewayClient> | undefined;
+let sharedStore: Promise<SerializedGatewayClient | Client> | undefined;
 
 export interface GatewayStoreDeps {
   operatorHome?: string;
@@ -227,6 +229,7 @@ export interface SqliteStorageMetrics {
   pageSize: number;
   freelistCount: number;
   dbBytes: number;
+  walBytes?: number | null;
   freelistBytes: number;
   autoVacuumCode: number;
   autoVacuum: SqliteAutoVacuumMode;
@@ -253,21 +256,40 @@ function readPragmaInt(result: ResultSet, column: string): number {
 export async function readSqliteStorageMetrics(
   db: Pick<Client, "execute">,
 ): Promise<SqliteStorageMetrics> {
-  const [pageCountRes, pageSizeRes, freelistRes, autoVacuumRes] = await Promise.all([
+  const [pageCountRes, pageSizeRes, freelistRes, autoVacuumRes, dbListRes] = await Promise.all([
     db.execute("PRAGMA page_count"),
     db.execute("PRAGMA page_size"),
     db.execute("PRAGMA freelist_count"),
     db.execute("PRAGMA auto_vacuum"),
+    db.execute("PRAGMA database_list").catch(() => null),
   ]);
   const pageCount = Math.max(0, readPragmaInt(pageCountRes, "page_count"));
   const pageSize = Math.max(0, readPragmaInt(pageSizeRes, "page_size"));
   const freelistCount = Math.max(0, readPragmaInt(freelistRes, "freelist_count"));
   const autoVacuumCode = readPragmaInt(autoVacuumRes, "auto_vacuum");
+  let walBytes: number | null = null;
+  if (dbListRes?.rows) {
+    for (const row of dbListRes.rows) {
+      const rec = row as Record<string, unknown>;
+      const name = String(rec.name ?? row[1] ?? "");
+      const file = String(rec.file ?? row[2] ?? "").trim();
+      if (name === "main" && file) {
+        try {
+          const st = await stat(`${file}-wal`);
+          if (st.isFile()) walBytes = st.size;
+        } catch {
+          walBytes = null;
+        }
+        break;
+      }
+    }
+  }
   return {
     pageCount,
     pageSize,
     freelistCount,
     dbBytes: pageCount * pageSize,
+    walBytes,
     freelistBytes: freelistCount * pageSize,
     autoVacuumCode,
     autoVacuum: autoVacuumModeFromCode(autoVacuumCode),
@@ -320,10 +342,25 @@ export function getGatewayStore(
   deps?: GatewayStoreDeps & { open?: (config: GatewayStoreConfig) => Client },
 ): Promise<Client> {
   if (!sharedStore) {
-    const config = gatewayStoreConfig(env);
-    resolveAndGuardStoreUrl(config.url, process.env, deps?.operatorHome);
-    const open = deps?.open ?? ((c: GatewayStoreConfig) => new ThreadClient(c));
-    sharedStore = createGatewayStore(config, open, deps);
+    if (!deps?.open && hasGatewayPluginDbToken(env)) {
+      const pluginDb = new GatewayPluginDbClient({
+        pluginToken: env.NEXUS_PLUGIN_DB_TOKEN,
+        nexusHome: env.NEXUS_HOME,
+      });
+      const pending = (async (): Promise<Client> => {
+        await migrateGatewayPluginDb(pluginDb);
+        return createPluginDbClientAdapter(pluginDb);
+      })();
+      pending.catch(() => {
+        if (sharedStore === pending) sharedStore = undefined;
+      });
+      sharedStore = pending;
+    } else {
+      const config = gatewayStoreConfig(env);
+      resolveAndGuardStoreUrl(config.url, process.env, deps?.operatorHome);
+      const open = deps?.open ?? ((c: GatewayStoreConfig) => new ThreadClient(c));
+      sharedStore = createGatewayStore(config, open, deps);
+    }
   }
   return sharedStore;
 }
@@ -334,7 +371,11 @@ export async function closeGatewayStore(): Promise<void> {
   sharedStore = undefined;
   if (!pending) return;
   const db = await pending;
-  await db.closeAndJoin();
+  if (db instanceof SerializedGatewayClient) {
+    await db.closeAndJoin();
+  } else {
+    db.close();
+  }
 }
 
 async function ensureParentDirectory(
@@ -475,7 +516,11 @@ class SerializedGatewayClient implements Client {
   }
 }
 
-class AsyncSerialGate {
+export function isSerializedGatewayClient(client: unknown): boolean {
+  return client instanceof SerializedGatewayClient;
+}
+
+export class AsyncSerialGate {
   #tail = Promise.resolve();
 
   async acquire(): Promise<() => void> {

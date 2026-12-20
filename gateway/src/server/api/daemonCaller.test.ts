@@ -1,7 +1,7 @@
 // T-1234 (ACL step 2c, Owner): a Gateway -> daemon query always carries the request's caller.
 // There is no admin stand-in for a missing caller.
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { seedDb } from "@drizzle/__mocks__/seedDb";
+import { seedDb } from "@drizzle/fixtures/seedDb";
 import type { ReadDb } from "@drizzle/client";
 import { localOperatorCaller } from "@server/auth/webAuthMode";
 import { handle, type ApiDeps, type ApiRequest } from "./router";

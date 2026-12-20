@@ -870,4 +870,82 @@ describe("GET /api/login — session check", () => {
       scopes: expect.arrayContaining(["message:send", "message:read"]),
     });
   });
+
+  it("allows passwordless loopback POST /api/login with a verified daemon operator token and rejects remote or invalid tokens", async () => {
+    let seq = 0;
+    const handler = makeLoginHandler({
+      db: async () => db,
+      commands,
+      genId: () => `id_t1707_${++seq}`,
+      now: () => 1_700_000_000_000,
+      remoteAddress: "127.0.0.1",
+      verifyLocalOperatorToken: async (token) => token === "nx_op_valid_local",
+    });
+
+    const okRes = await handler(
+      new Request("http://127.0.0.1:4101/api/login", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": "nx_op_valid_local",
+        },
+        body: JSON.stringify({}),
+      }),
+    );
+    expect(okRes.status).toBe(200);
+    const okBody = (await okRes.json()) as { ok: boolean; csrfToken: string; mode?: string };
+    expect(okBody.ok).toBe(true);
+    expect(okBody.mode).toBe("local-operator");
+    expect(okBody.csrfToken).toBeTruthy();
+    expect(okRes.headers.get("set-cookie")).toContain("nexus_human=");
+
+    // Second passwordless loopback bootstrap (e.g. new browser tab / cleared cookies) must also succeed.
+    const secondOkRes = await handler(
+      new Request("http://127.0.0.1:4101/api/login", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": "nx_op_valid_local",
+        },
+        body: JSON.stringify({}),
+      }),
+    );
+    expect(secondOkRes.status).toBe(200);
+    const secondBody = (await secondOkRes.json()) as { ok: boolean; csrfToken: string; mode?: string };
+    expect(secondBody.ok).toBe(true);
+    expect(secondBody.mode).toBe("local-operator");
+    expect(secondOkRes.headers.get("set-cookie")).toContain("nexus_human=");
+
+    const badTokRes = await handler(
+      new Request("http://127.0.0.1:4101/api/login", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": "nx_op_invalid",
+        },
+        body: JSON.stringify({}),
+      }),
+    );
+    expect(badTokRes.status).toBe(401);
+
+    const remoteHandler = makeLoginHandler({
+      db: async () => db,
+      commands,
+      genId: () => `id_t1707_rem_${++seq}`,
+      now: () => 1_700_000_000_000,
+      remoteAddress: "203.0.113.42",
+      verifyLocalOperatorToken: async (token) => token === "nx_op_valid_local",
+    });
+    const remoteRes = await remoteHandler(
+      new Request("https://node.egregorelabs.io/api/login", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-nexus-operator-token": "nx_op_valid_local",
+        },
+        body: JSON.stringify({ name: "remote-attacker" }),
+      }),
+    );
+    expect(remoteRes.status).toBe(400);
+  });
 });

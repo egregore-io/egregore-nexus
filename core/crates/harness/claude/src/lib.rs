@@ -94,6 +94,13 @@ impl Harness for ClaudeHarness {
         "--resume session id"
     }
 
+    fn detect_held_conversation(
+        &self,
+        output: &str,
+    ) -> Option<nexus_harness_core::HeldConversationConflict> {
+        detect_claude_background_session_conflict(output)
+    }
+
     fn resolve_tail(
         &self,
         tail: &[String],
@@ -218,6 +225,63 @@ impl Harness for ClaudeHarness {
     ) -> Option<Arc<dyn nexus_harness_core::SynchronousHookTranslator>> {
         Some(native::hook_adapter::claude_synchronous_hook_translator())
     }
+}
+
+/// Detect Claude Code's "conversation held by another background session" error output (`T-1520`),
+/// e.g. `"That session is running in the background (a7656123) ... Run claude stop a7656123 first"`.
+pub fn detect_claude_background_session_conflict(
+    output: &str,
+) -> Option<nexus_harness_core::HeldConversationConflict> {
+    let id = extract_claude_bg_session_id(output)?;
+    Some(nexus_harness_core::HeldConversationConflict {
+        external_session_id: id.clone(),
+        stop_program: "claude".into(),
+        stop_args: vec!["stop".into(), id.clone()],
+        summary: format!(
+            "This conversation is already open in a separate Claude background session ({id}) outside Nexus. \
+             Nexus cannot open it while that copy is running."
+        ),
+    })
+}
+
+fn is_valid_claude_bg_session_id(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() >= 6
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes.iter().any(u8::is_ascii_digit)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn extract_claude_bg_session_id(output: &str) -> Option<String> {
+    let lower = output.to_ascii_lowercase();
+    if let Some(pos) = lower.find("running in the background") {
+        let rest = &output[pos + "running in the background".len()..];
+        if let Some(open) = rest.find('(') {
+            let after_open = &rest[open + 1..];
+            if let Some(close) = after_open.find(')') {
+                let candidate = after_open[..close].trim();
+                if is_valid_claude_bg_session_id(candidate) {
+                    return Some(candidate.to_string());
+                }
+            }
+        }
+    }
+    let has_bg_context = lower.contains("background") || lower.contains("session");
+    if has_bg_context {
+        if let Some(pos) = lower.find("claude stop ") {
+            let rest = output[pos + "claude stop ".len()..].trim_start();
+            let raw_token = rest.split_whitespace().next().unwrap_or("");
+            let candidate =
+                raw_token.trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | ',' | ')' | '.'));
+            if is_valid_claude_bg_session_id(candidate) {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Install the real Claude adapter factory into a registry.

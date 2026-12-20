@@ -683,7 +683,7 @@ fn open_regular_hook_file(path: &Path) -> std::io::Result<std::fs::File> {
 pub fn profile() -> NativeModelReportingProfile {
     NativeModelReportingProfile::new(
         ModelReportBackend::new("antigravity.transcript").unwrap(),
-        ModelEvidenceCapability::Unverified,
+        ModelEvidenceCapability::Supported,
         ModelEvidenceCapability::Unverified,
         ModelEvidenceCapability::Supported,
     )

@@ -8,6 +8,7 @@
 import {
   getConversationStore,
   appendLogs,
+  getLatestLogSeq,
   getLogs,
   type StoredLog,
 } from "@server/conversation/store";
@@ -27,7 +28,7 @@ async function handleGet(request: Request): Promise<Response> {
     limit: Number(u.get("limit") ?? 300) || 300,
     conversationId: u.get("conversation") ?? undefined,
   });
-  return json({ logs });
+  return json({ logs, headSeq: getLatestLogSeq(db) });
 }
 
 async function handlePost(request: Request): Promise<Response> {

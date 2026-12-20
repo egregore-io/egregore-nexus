@@ -79,7 +79,7 @@ export async function revokeScriptCredentials(
   now: number,
 ): Promise<number> {
   const res = await db.execute({
-    sql: `UPDATE credentials SET revoked_at = ?
+    sql: `UPDATE gateway_credentials SET revoked_at = ?
           WHERE kind = 'script' AND principal_id = ? AND revoked_at IS NULL`,
     args: [now, agentId],
   });
@@ -101,7 +101,7 @@ export async function latestScriptBinding(
     ? ""
     : "AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)";
   const res = await db.execute({
-    sql: `SELECT metadata_json FROM credentials
+    sql: `SELECT metadata_json FROM gateway_credentials
           WHERE kind = 'script' AND principal_id = ? ${live}
           ORDER BY created_at DESC, rowid DESC LIMIT 1`,
     args: opts.includeRevoked ? [agentId] : [agentId, now],

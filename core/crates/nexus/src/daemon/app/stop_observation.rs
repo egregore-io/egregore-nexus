@@ -8,9 +8,14 @@ use tokio_util::sync::CancellationToken;
 
 use super::AppState;
 use crate::daemon::gateway_stream_socket::GatewayStreamPublisher;
+use crate::WsSink;
 
-pub(crate) const STOP_OBSERVATION_WINDOW: Duration = Duration::from_secs(2);
+pub(crate) const STOP_OBSERVATION_WINDOW: Duration = Duration::from_secs(10);
+pub(crate) const STOP_ERROR_SETTLE_WINDOW: Duration = Duration::from_secs(2);
+pub(crate) const STOP_ERROR_SETTLE_POLL: Duration = Duration::from_millis(20);
+const STOP_OBSERVATION_FAST_PHASE: Duration = Duration::from_secs(2);
 const STOP_OBSERVATION_POLL: Duration = Duration::from_millis(10);
+const STOP_OBSERVATION_SLOW_POLL: Duration = Duration::from_millis(50);
 
 /// Correlation metadata only. Untrusted client identifiers are hashed before logging.
 #[derive(Clone)]
@@ -45,18 +50,43 @@ pub(crate) fn record_interrupt_write() {
     let _ = STOP_DIAGNOSTIC.try_with(|diagnostic| diagnostic.record("stop.interrupt_written"));
 }
 
+struct PendingStopObservationGuard {
+    pending: Arc<std::sync::Mutex<std::collections::HashMap<String, u64>>>,
+    session_id: String,
+    token: u64,
+}
+
+impl Drop for PendingStopObservationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.pending.lock() {
+            if map.get(&self.session_id).copied() == Some(self.token) {
+                map.remove(&self.session_id);
+            }
+        }
+    }
+}
+
 /// Dropping before interrupt admission cancels this watch; successful Stop retains a bounded task.
-pub(crate) struct FastStopObservation(Option<JoinHandle<()>>);
+pub(crate) struct FastStopObservation {
+    task: Option<JoinHandle<()>>,
+    early_guard: Option<PendingStopObservationGuard>,
+}
 impl FastStopObservation {
     pub(crate) fn retain(mut self) {
-        self.0.take();
+        self.task.take();
+        // Ownership of cleanup stays with the spawned task's own guard; disarm the early guard
+        // by detaching its token before drop so we don't clear the active entry.
+        if let Some(mut guard) = self.early_guard.take() {
+            guard.token = 0;
+        }
     }
 }
 impl Drop for FastStopObservation {
     fn drop(&mut self) {
-        if let Some(task) = self.0.take() {
+        if let Some(task) = self.task.take() {
             task.abort();
         }
+        // `early_guard` drops here and removes the session token synchronously if not retained.
     }
 }
 
@@ -65,6 +95,23 @@ impl AppState {
     pub fn with_prompt_execution_timeout(mut self, timeout: Duration) -> Self {
         self.prompt_execution_timeout = Some(timeout);
         self
+    }
+
+    /// Override the bounded settle wait after an explicit Stop adapter error (used by tests).
+    pub fn with_stop_error_settle_window(mut self, window: Duration) -> Self {
+        self.stop_error_settle_window = Some(window);
+        self
+    }
+
+    pub(crate) fn stop_error_settle_window(&self) -> Duration {
+        self.stop_error_settle_window
+            .unwrap_or(STOP_ERROR_SETTLE_WINDOW)
+    }
+
+    pub(crate) fn has_pending_stop_observation(&self, session: &SessionId) -> bool {
+        self.pending_stop_observations
+            .lock()
+            .is_ok_and(|map| map.contains_key(&session.0))
     }
 
     pub(crate) fn begin_fast_stop_observation(
@@ -76,14 +123,35 @@ impl AppState {
         self.agent.request_fast_turn_observation(session);
         let publisher = self.ws.gateway_stream_publisher();
         if before.stamp.is_none() {
-            return FastStopObservation(None);
+            return FastStopObservation {
+                task: None,
+                early_guard: None,
+            };
         }
+        let token = self
+            .pending_stop_observation_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if let Ok(mut map) = self.pending_stop_observations.lock() {
+            map.insert(session.0.clone(), token);
+        }
+        let task_guard = PendingStopObservationGuard {
+            pending: self.pending_stop_observations.clone(),
+            session_id: session.0.clone(),
+            token,
+        };
+        let early_guard = PendingStopObservationGuard {
+            pending: self.pending_stop_observations.clone(),
+            session_id: session.0.clone(),
+            token,
+        };
         let agent = self.agent.clone();
         let session = session.clone();
         let before = before.clone();
         let shutdown = self.acp_channel_shutdown.clone();
         let store = self.store.clone();
         let wiring = self.loop_wiring.clone();
+        let ws = self.ws.clone();
+        let diagnostic = diagnostic.clone();
         let queue_wake: StopQueueWake = Arc::new(move |session| {
             // Wake the existing authoritative queues; never copy or re-enqueue input.
             store.notify_command_intent_inserted();
@@ -91,15 +159,23 @@ impl AppState {
                 wiring.ring(session);
             }
         });
-        FastStopObservation(Some(tokio::spawn(watch_stop_observation(
-            agent,
-            session,
-            before,
-            publisher,
-            shutdown,
-            Some(diagnostic.clone()),
-            Some(queue_wake),
-        ))))
+        FastStopObservation {
+            task: Some(tokio::spawn(async move {
+                let _pending_guard = task_guard;
+                watch_stop_observation_with_sink(
+                    agent,
+                    session,
+                    before,
+                    publisher,
+                    shutdown,
+                    Some(diagnostic),
+                    Some(queue_wake),
+                    Some(ws),
+                )
+                .await;
+            })),
+            early_guard: Some(early_guard),
+        }
     }
 }
 
@@ -114,13 +190,38 @@ pub(crate) async fn watch_stop_observation(
     diagnostic: Option<StopDiagnostic>,
     queue_wake: Option<StopQueueWake>,
 ) {
+    watch_stop_observation_with_sink(
+        agent,
+        session,
+        before,
+        publisher,
+        shutdown,
+        diagnostic,
+        queue_wake,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn watch_stop_observation_with_sink(
+    agent: Arc<dyn AgentTurnExecutionPort>,
+    session: SessionId,
+    before: TurnObservation,
+    publisher: Option<GatewayStreamPublisher>,
+    shutdown: CancellationToken,
+    diagnostic: Option<StopDiagnostic>,
+    queue_wake: Option<StopQueueWake>,
+    ws: Option<WsSink>,
+) {
     let Some(expected) = before.stamp else {
         return;
     };
     if expected.owner.is_empty() || expected.revision > 9_007_199_254_740_991 {
         return;
     }
-    let deadline = tokio::time::Instant::now() + STOP_OBSERVATION_WINDOW;
+    let started = tokio::time::Instant::now();
+    let deadline = started + STOP_OBSERVATION_WINDOW;
     loop {
         if shutdown.is_cancelled() {
             return;
@@ -137,9 +238,17 @@ pub(crate) async fn watch_stop_observation(
         {
             return;
         }
-        if stamp.revision > expected.revision && current.state == TurnState::VerifiedIdle {
+        if (stamp.revision > expected.revision || before.state != TurnState::VerifiedIdle)
+            && current.state == TurnState::VerifiedIdle
+        {
             if let Some(diagnostic) = &diagnostic {
                 diagnostic.record("stop.native_idle_observed");
+            }
+            if let Some(ws) = &ws {
+                // Guarantee a definite TurnEnd (if none was emitted yet) and immediate
+                // Presence::Busy -> Presence::Online sync (preserving T-1184 background work).
+                ws.confirm_foreground_turn_idle(&session, Some("interrupted"))
+                    .await;
             }
             if let Some(publisher) = &publisher {
                 publisher.publish_turn_observation_with_stop_id(
@@ -159,13 +268,18 @@ pub(crate) async fn watch_stop_observation(
             }
             return;
         }
+        let poll_interval = if started.elapsed() < STOP_OBSERVATION_FAST_PHASE {
+            STOP_OBSERVATION_POLL
+        } else {
+            STOP_OBSERVATION_SLOW_POLL
+        };
         tokio::select! {
             _ = shutdown.cancelled() => return,
             _ = tokio::time::sleep_until(deadline) => {
                 if let Some(diagnostic) = &diagnostic { diagnostic.record("stop.native_idle_timeout"); }
                 return;
             },
-            _ = tokio::time::sleep(STOP_OBSERVATION_POLL) => {},
+            _ = tokio::time::sleep(poll_interval) => {},
         }
     }
 }

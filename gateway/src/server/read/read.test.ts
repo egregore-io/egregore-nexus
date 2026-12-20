@@ -11,7 +11,7 @@ import { readFileSync, readdirSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
 
-import { seedDb } from "@drizzle/__mocks__/seedDb";
+import { seedDb } from "@drizzle/fixtures/seedDb";
 import type { ReadDb } from "@drizzle/client";
 import {
   listMembers,
@@ -206,6 +206,12 @@ describe("read-view queries (seeded in-memory libSQL)", () => {
   it("legacy agent metadata prefers exact ids and rejects duplicate names across projects", async () => {
     const localDb = await seedDb();
     await localDb.$client.batch([
+      `CREATE VIEW IF NOT EXISTS identities_directory_v1 AS
+       SELECT agent_id, name, tier, 'active' AS status, NULL AS active_session_id, CAST(created_at AS TEXT) AS updated_at
+       FROM agents`,
+      `CREATE VIEW IF NOT EXISTS identities_metadata_v1 AS
+       SELECT agent_id, COALESCE(metadata_json, '{}') AS metadata_json, 1 AS revision, created_at AS updated_at
+       FROM agents`,
       "DROP INDEX idx_agents_name_unique",
       `INSERT INTO agents
         (agent_id, project, name, tier, metadata_json, created_at) VALUES

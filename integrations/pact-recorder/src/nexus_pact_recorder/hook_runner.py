@@ -22,6 +22,10 @@ import time
 from typing import Any
 
 # Absolute imports also support the SDK's runpy-loaded packaged callback script.
+from nexus_pact_recorder.delivery_notify import (
+    PactDeliveryNotifier,
+    extract_user_input_notifications,
+)
 from nexus_pact_recorder.gap_codec import validate_gap
 from nexus_pact_recorder.hook_codec import (
     PROTOCOL, agent_recording_identity, validate_event,
@@ -42,11 +46,12 @@ MIN_CLI_OPEN_LANES = 16
 MAX_CLI_OPEN_LANES = 32
 
 DEFAULT_MAINTENANCE_ENABLED = True
-DEFAULT_MAINTENANCE_MIN_COMMITS = 16
-DEFAULT_MAINTENANCE_IDLE_SECS = 5.0
+DEFAULT_MAINTENANCE_MIN_COMMITS = 64
+DEFAULT_MAINTENANCE_IDLE_SECS = 30.0
 DEFAULT_MAINTENANCE_MIN_INTERVAL_SECS = 60.0
 DEFAULT_MAINTENANCE_TIMEOUT_SECS = 300.0
 DEFAULT_MAINTENANCE_POLL_INTERVAL_SECS = 1.0
+DEFAULT_MAINTENANCE_PREEMPT_WAIT_SECS = 0.25
 _MAX_TRACKED_MAINTENANCE_AGENTS = 4096
 _MAX_MAINTENANCE_STDOUT_BYTES = 65_536
 
@@ -277,6 +282,44 @@ class OffPathMaintenanceManager:
         )
         return agent_id
 
+    def preempt(
+        self,
+        agent_id: str,
+        *,
+        wait_secs: float = DEFAULT_MAINTENANCE_PREEMPT_WAIT_SECS,
+    ) -> dict[str, str] | None:
+        """Yield an in-flight off-path maintenance child when live writes resume for `agent_id`.
+
+        Gives a nearly-finished child a brief bounded wait so completed work is not
+        wasted, then terminates and reaps it cleanly so `ownership.sqlite3` is
+        released without failing the live write. Preserves the agent's commit
+        counter and updates `last_run_ts` so maintenance retries later when idle.
+        """
+        self.poll()
+        active = self._active
+        if active is None or active.agent_id != agent_id:
+            return None
+        if wait_secs > 0:
+            try:
+                active.proc.wait(timeout=wait_secs)
+            except subprocess.TimeoutExpired:
+                pass
+            except OSError:
+                pass
+            else:
+                outcome = self.poll()
+                if outcome is not None:
+                    return outcome
+        active = self._active
+        if active is None or active.agent_id != agent_id:
+            return None
+        _terminate_and_wait(active.proc)
+        state = self._states.get(active.agent_id)
+        if state is not None:
+            state.last_run_ts = self._clock()
+        self._active = None
+        return {"agent_id": active.agent_id, "status": "preempted"}
+
     def close(self) -> None:
         self._closed = True
         active, self._active = self._active, None
@@ -303,6 +346,7 @@ class HookLaneRecorder:
         maintenance_timeout_secs: float = DEFAULT_MAINTENANCE_TIMEOUT_SECS,
         maintenance_clock: Callable[[], float] = time.monotonic,
         maintenance_spawn: Callable[[list[str]], Any] = _default_spawn_maintenance,
+        delivery_notifier: PactDeliveryNotifier | None = None,
     ):
         require(root.is_absolute() and ".." not in root.parts, "unsafe_path")
         validate_binding({"gateway": gateway, "agentId": "configuration", "sessionId": "configuration"})
@@ -326,6 +370,9 @@ class HookLaneRecorder:
             clock=maintenance_clock,
             spawn=maintenance_spawn,
         )
+        self._delivery_notifier = (
+            delivery_notifier if delivery_notifier is not None else PactDeliveryNotifier()
+        )
         self.closed = False
 
     @property
@@ -346,6 +393,16 @@ class HookLaneRecorder:
         if self.closed:
             return None
         return self._maintenance.maybe_schedule(self.release_agent)
+
+    def preempt_maintenance(
+        self,
+        agent_id: str,
+        *,
+        wait_secs: float = DEFAULT_MAINTENANCE_PREEMPT_WAIT_SECS,
+    ) -> dict[str, str] | None:
+        if self.closed:
+            return None
+        return self._maintenance.preempt(agent_id, wait_secs=wait_secs)
 
     def _lane_key(self, binding: dict) -> str:
         return binding["agentId"]
@@ -420,6 +477,15 @@ class HookLaneRecorder:
         observed = validate_event(observed, binding)
         return binding, observed
 
+    def _notify_committed_user_inputs(self, binding: dict, observed_events: list[dict]) -> None:
+        try:
+            notifications = extract_user_input_notifications(binding, observed_events)
+            for payload in notifications:
+                self._delivery_notifier.notify(payload)
+        except BaseException:
+            # Delivery confirmation notification is best-effort and must never affect recording.
+            pass
+
     def observe(self, hook):
         require(not self.closed, "closed")
         binding, observed = self._observed_from_hook(hook)
@@ -432,6 +498,7 @@ class HookLaneRecorder:
         except BaseException:
             self._release_lane(key)
             raise  # SDK returns a bounded failure, never an implicit continue.
+        self._notify_committed_user_inputs(binding, [observed])
         if result["status"] == "committed":
             self._maintenance.note_commit(key)
         else:
@@ -461,6 +528,7 @@ class HookLaneRecorder:
         except BaseException:
             self._release_lane(key)
             raise
+        self._notify_committed_user_inputs(binding, observed_events)
         if result["status"] == "committed":
             self._maintenance.note_commit(key)
         else:
@@ -559,6 +627,10 @@ class HookLaneRecorder:
         self.closed = True
         maint_error: BaseException | None = None
         try:
+            self._delivery_notifier.close()
+        except BaseException:
+            pass
+        try:
             self._maintenance.close()
         except BaseException as error:
             maint_error = error
@@ -585,6 +657,20 @@ def _write_all(protocol_fd: int, output: bytes) -> None:
         view = view[written:]
 
 
+def _emit_stderr_cause(op: str, mapped_code: str, error: BaseException) -> None:
+    """Emit one bounded, secret-free diagnostic line on stderr for Gateway logs.db."""
+    exc_name = type(error).__name__
+    recorder_code = error.code if isinstance(error, RecorderError) and isinstance(error.code, str) else None
+    code_part = f" recorder_code={recorder_code}" if recorder_code else ""
+    try:
+        sys.stderr.write(
+            f"nexus_pact_recorder.hook_runner: op={op} mapped={mapped_code}{code_part} exc={exc_name}\n"
+        )
+        sys.stderr.flush()
+    except OSError:
+        return
+
+
 def _handle_single(request: dict, generation: str, owner: HookLaneRecorder) -> dict:
     from egregore.nexus.hooks.events import HookEvent, encode_frame, parse_request
     from egregore.nexus.hooks.runner import _validate_result
@@ -599,7 +685,28 @@ def _handle_single(request: dict, generation: str, owner: HookLaneRecorder) -> d
     event = HookEvent.from_request(request)
     try:
         result = owner.observe(event)
-    except BaseException:
+    except RecorderError as error:
+        if error.code == "recording_locked":
+            preempt = getattr(owner, "preempt_maintenance", None)
+            agent_id = event.binding.get("agentId") if isinstance(event.binding, Mapping) else None
+            if callable(preempt) and isinstance(agent_id, str) and preempt(agent_id) is not None:
+                try:
+                    result = owner.observe(event)
+                except RecorderError as retry_error:
+                    if retry_error.code == "recording_locked":
+                        return {**identity, "error": {"code": "backpressure"}}
+                    _emit_stderr_cause("single", "unavailable", retry_error)
+                    return {**identity, "error": {"code": "unavailable"}}
+                except BaseException as retry_error:
+                    _emit_stderr_cause("single", "unavailable", retry_error)
+                    return {**identity, "error": {"code": "unavailable"}}
+            else:
+                return {**identity, "error": {"code": "backpressure"}}
+        else:
+            _emit_stderr_cause("single", "unavailable", error)
+            return {**identity, "error": {"code": "unavailable"}}
+    except BaseException as error:
+        _emit_stderr_cause("single", "unavailable", error)
         return {**identity, "error": {"code": "unavailable"}}
     try:
         value = _validate_result(event, result)
@@ -648,7 +755,29 @@ def _handle_batch(request: dict, generation: str, owner: HookLaneRecorder) -> di
         hook_events.append(HookEvent.from_request(item))
     try:
         result = owner.observe_batch(hook_events, checkpoint=checkpoint)
-    except BaseException:
+    except RecorderError as error:
+        if error.code == "recording_locked":
+            preempt = getattr(owner, "preempt_maintenance", None)
+            first_binding = hook_events[0].binding if hook_events else None
+            agent_id = first_binding.get("agentId") if isinstance(first_binding, Mapping) else None
+            if callable(preempt) and isinstance(agent_id, str) and preempt(agent_id) is not None:
+                try:
+                    result = owner.observe_batch(hook_events, checkpoint=checkpoint)
+                except RecorderError as retry_error:
+                    if retry_error.code == "recording_locked":
+                        return {**identity, "error": {"code": "backpressure"}}
+                    _emit_stderr_cause("batch", "unavailable", retry_error)
+                    return {**identity, "error": {"code": "unavailable"}}
+                except BaseException as retry_error:
+                    _emit_stderr_cause("batch", "unavailable", retry_error)
+                    return {**identity, "error": {"code": "unavailable"}}
+            else:
+                return {**identity, "error": {"code": "backpressure"}}
+        else:
+            _emit_stderr_cause("batch", "unavailable", error)
+            return {**identity, "error": {"code": "unavailable"}}
+    except BaseException as error:
+        _emit_stderr_cause("batch", "unavailable", error)
         return {**identity, "error": {"code": "unavailable"}}
     response = {**identity, "result": result}
     try:
@@ -677,10 +806,24 @@ def _handle_gap(request: dict, generation: str, owner: HookLaneRecorder) -> dict
     checkpoint = request.get("checkpoint")
     try:
         validate_checkpoint(checkpoint)
-        result = owner.record_gap(request["binding"], request["gap"], checkpoint=checkpoint)
+        try:
+            result = owner.record_gap(request["binding"], request["gap"], checkpoint=checkpoint)
+        except RecorderError as error:
+            if error.code == "recording_locked":
+                preempt = getattr(owner, "preempt_maintenance", None)
+                binding = request.get("binding")
+                agent_id = binding.get("agentId") if isinstance(binding, Mapping) else None
+                if callable(preempt) and isinstance(agent_id, str) and preempt(agent_id) is not None:
+                    result = owner.record_gap(request["binding"], request["gap"], checkpoint=checkpoint)
+                else:
+                    raise
+            else:
+                raise
     except RecorderError as error:
+        _emit_stderr_cause("gap", error.code, error)
         return {**identity, "error": {"code": error.code}}
-    except BaseException:
+    except BaseException as error:
+        _emit_stderr_cause("gap", "unavailable", error)
         return {**identity, "error": {"code": "unavailable"}}
     response = {**identity, "result": result}
     try:
@@ -713,17 +856,38 @@ def _handle_gap_refill(request: dict, generation: str, owner: HookLaneRecorder) 
     checkpoint = request.get("checkpoint")
     try:
         validate_checkpoint(checkpoint)
-        result = owner.refill_gap(
-            request["binding"],
-            request["gapId"],
-            harness=request["harness"],
-            transcript_path=transcript_path,
-            native_session_id=native_session_id,
-            checkpoint=checkpoint,
-        )
+        try:
+            result = owner.refill_gap(
+                request["binding"],
+                request["gapId"],
+                harness=request["harness"],
+                transcript_path=transcript_path,
+                native_session_id=native_session_id,
+                checkpoint=checkpoint,
+            )
+        except RecorderError as error:
+            if error.code == "recording_locked":
+                preempt = getattr(owner, "preempt_maintenance", None)
+                binding = request.get("binding")
+                agent_id = binding.get("agentId") if isinstance(binding, Mapping) else None
+                if callable(preempt) and isinstance(agent_id, str) and preempt(agent_id) is not None:
+                    result = owner.refill_gap(
+                        request["binding"],
+                        request["gapId"],
+                        harness=request["harness"],
+                        transcript_path=transcript_path,
+                        native_session_id=native_session_id,
+                        checkpoint=checkpoint,
+                    )
+                else:
+                    raise
+            else:
+                raise
     except RecorderError as error:
+        _emit_stderr_cause("gap_refill", error.code, error)
         return {**identity, "error": {"code": error.code}}
-    except BaseException:
+    except BaseException as error:
+        _emit_stderr_cause("gap_refill", "unavailable", error)
         return {**identity, "error": {"code": "unavailable"}}
     response = {**identity, "result": result}
     try:

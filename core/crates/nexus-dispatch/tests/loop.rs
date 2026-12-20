@@ -884,6 +884,7 @@ fn message(id: &str, from: &str, body: &str, kind: Kind) -> Message {
         },
         created_at: 0,
         auto_reply: false,
+        relay: None,
     }
 }
 
@@ -5073,7 +5074,7 @@ async fn repeated_pre_entry_deferred_and_hold_wakes_emit_rate_limited_warn() {
             }
         }
         fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-            metadata.target() == "nexus_dispatch::loop" && *metadata.level() <= tracing::Level::WARN
+            metadata.target() == "nexus_dispatch::loop" && *metadata.level() <= tracing::Level::INFO
         }
         fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
             tracing::span::Id::from_u64(1)
@@ -5163,12 +5164,12 @@ async fn repeated_pre_entry_deferred_and_hold_wakes_emit_rate_limited_warn() {
     );
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while exec.calls.load(Ordering::SeqCst) < 5 && tokio::time::Instant::now() < deadline {
+    while exec.calls.load(Ordering::SeqCst) < 7 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert!(
-        exec.calls.load(Ordering::SeqCst) >= 5,
-        "expected >= 5 consecutive deferrals"
+        exec.calls.load(Ordering::SeqCst) >= 7,
+        "expected >= 7 consecutive deferrals"
     );
 
     // Trigger non-Busy Hold wakes while Paused.
@@ -5201,6 +5202,52 @@ async fn repeated_pre_entry_deferred_and_hold_wakes_emit_rate_limited_warn() {
         1,
         "repeated Deferred loop must emit a rate-limited WARN once within the rate-limit window; events={events:?}"
     );
+
+    let deferrals: Vec<_> = events
+        .iter()
+        .filter(|(_, _, fields)| {
+            fields
+                .iter()
+                .any(|(k, v)| k == "event" && v == "delivery.queue.deferred")
+                && fields
+                    .iter()
+                    .any(|(k, v)| k == "client_message_id" && v == "m_deferred_warn")
+                && fields
+                    .iter()
+                    .any(|(k, v)| k == "reason" && v.contains("composer draft uncertain"))
+        })
+        .collect();
+    assert!(deferrals.len() >= 7);
+    for (i, (level, _, fields)) in deferrals.iter().enumerate() {
+        assert!(fields
+            .iter()
+            .any(|(k, v)| k == "consecutive_deferrals" && v == &(i + 1).to_string()));
+        assert_eq!(*level == tracing::Level::ERROR, i == 4);
+        assert_eq!(
+            fields
+                .iter()
+                .any(|(k, v)| k == "outcome" && v == "escalated"),
+            i == 4
+        );
+    }
+    let mut rows = store.conn.query(
+        "SELECT data_json FROM developer_events WHERE session_id = ?1 AND lifecycle = 'delivery_stalled'",
+        [session.0.as_str()],
+    ).await.unwrap();
+    let data: serde_json::Value = serde_json::from_str(
+        &rows
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<String>(0)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(data["message_id"], "m_deferred_warn");
+    assert_eq!(data["status"], "retrying");
+    assert_eq!(data["consecutive_deferrals"], 5);
+    assert!(rows.next().await.unwrap().is_none());
 
     let hold_warns: Vec<_> = events
         .iter()
@@ -5780,4 +5827,192 @@ async fn deferred_pre_entry_retries_do_not_inflate_attempt_count() {
         "6 pre-entry deferrals followed by 1 delivery must record attempt_count=1, not 7"
     );
     task.abort();
+}
+
+#[tokio::test]
+async fn failed_claim_backs_off_instead_of_hot_looping() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingDeliverExec {
+        calls: AtomicUsize,
+        drain_probes: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AgentTurnExecutionPort for CountingDeliverExec {
+        fn bus_delivery_held(&self, _: &SessionId) -> bool {
+            self.drain_probes.fetch_add(1, Ordering::SeqCst);
+            false
+        }
+
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> Result<(), ContractError> {
+            unreachable!()
+        }
+
+        async fn inject_turn_observed(
+            &self,
+            _: &SessionId,
+            _: &NexusBatch,
+            events: Arc<dyn EventSink>,
+            accepted_event: WsEvent,
+        ) -> InjectResult<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            events.emit(accepted_event).await;
+            Ok(())
+        }
+
+        async fn launch(&self, _: SpawnRequest) -> Result<SpawnResponse, ContractError> {
+            unreachable!()
+        }
+
+        async fn remove(&self, _: RemoveRequest) -> Result<RemoveResponse, ContractError> {
+            unreachable!()
+        }
+    }
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_t1898_null_claim".into());
+    let agent_id = "a_t1898_null_claim";
+
+    store.conn.execute(
+        "INSERT INTO session_bindings(agent_id, active_session_id, updated_at) VALUES (?1, ?2, 1)",
+        [agent_id, session.0.as_str()],
+    )
+        .await
+        .unwrap();
+    insert(
+        &store,
+        &dm("m_t1898_null_session", "triage", "stuck null session"),
+    )
+    .await;
+    // Simulate a failing claim trigger on in_flight -> 'injecting' so every claim attempt fails
+    // and exercises the bounded backoff schedule (T-1898).
+    store
+        .conn
+        .execute(
+            "CREATE TRIGGER t1898_fail_claim_for_test \
+             BEFORE UPDATE OF state ON in_flight \
+             WHEN NEW.state = 'injecting' \
+             BEGIN SELECT RAISE(ABORT, 'simulated claim failure'); END",
+            (),
+        )
+        .await
+        .unwrap();
+    Inbox::new(&store)
+        .enqueue_for_agent(&MessageId("m_t1898_null_session".into()), agent_id)
+        .await
+        .unwrap();
+
+    let exec = Arc::new(CountingDeliverExec {
+        calls: AtomicUsize::new(0),
+        drain_probes: AtomicUsize::new(0),
+    });
+    let bell = Bell::new();
+    let registry = AgentRegistry::new();
+    let cfg = Config::default();
+    let task = EventLoop::spawn(
+        session.clone(),
+        LoopDeps {
+            store: store.clone(),
+            bell: bell.clone(),
+            registry: registry.clone(),
+            turn_exec: exec.clone(),
+            events: Arc::new(RecordingSink::default()),
+            project: PROJECT.into(),
+            drain_limit: cfg.drain_limit,
+            preview_chars: cfg.msg_preview_chars,
+            completion_timeout: Duration::from_secs(5),
+            provider_limit_default_cooldown: Duration::from_secs(300),
+        },
+    );
+
+    // Wait across the first two backoff steps (100ms + 250ms) while also ringing extra bells.
+    // Backoff must bound claim attempts (no hot loop) and leave the session Idle between retries.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    for _ in 0..5 {
+        bell.ring(&session);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+    let probes = exec.drain_probes.load(Ordering::SeqCst);
+    assert!(
+        (2..=5).contains(&probes),
+        "expected bounded backoff claim probes in [2, 5] over ~420ms, got {probes}"
+    );
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(registry.get(&session), AgentState::Idle);
+    let mut rows = store
+        .conn
+        .query(
+            "SELECT state, attempt_count FROM in_flight WHERE message_id = 'm_t1898_null_session'",
+            (),
+        )
+        .await
+        .unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), "notified");
+    assert_eq!(row.get::<i64>(1).unwrap(), 0);
+
+    // Now clear the simulated claim failure WITHOUT ringing the bell: the scheduled
+    // backoff timer must automatically retry and deliver cleanly.
+    store
+        .conn
+        .execute("DROP TRIGGER t1898_fail_claim_for_test", ())
+        .await
+        .unwrap();
+
+    wait_for_delivery_state(&store, "m_t1898_null_session", "delivered").await;
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+    task.abort();
+}
+
+#[tokio::test]
+async fn mark_batch_injecting_backfills_null_recipient_session_for_reply_contexts() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_takeover_claim".into());
+    let agent_id = "a_takeover_claim";
+    store
+        .conn
+        .execute(
+            "INSERT INTO session_bindings(agent_id, active_session_id, updated_at) VALUES (?1, ?2, 1)",
+            [agent_id, session.0.as_str()],
+        )
+        .await
+        .unwrap();
+    let msg_id = MessageId("m_t1898_null_session_backfill".into());
+    insert(&store, &dm(&msg_id.0, "triage", "queued while offline")).await;
+    let inbox = Inbox::new(&store);
+    inbox.enqueue_for_agent(&msg_id, agent_id).await.unwrap();
+    inbox.mark_notified(&session).await.unwrap();
+
+    assert_eq!(
+        inbox.mark_injecting(&msg_id, &session).await.unwrap(),
+        1,
+        "claiming a NULL-session agent-queued row must backfill recipient_session instead of violating reply_contexts NOT NULL"
+    );
+
+    let mut rows = store
+        .conn
+        .query(
+            "SELECT state, recipient_session FROM in_flight WHERE message_id = ?1",
+            [msg_id.0.as_str()],
+        )
+        .await
+        .unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(row.get::<String>(0).unwrap(), "injecting");
+    assert_eq!(row.get::<String>(1).unwrap(), session.0);
+
+    let mut rc_rows = store
+        .conn
+        .query(
+            "SELECT recipient_session, message_id FROM reply_contexts WHERE recipient_key = ?1",
+            [agent_id],
+        )
+        .await
+        .unwrap();
+    let rc = rc_rows.next().await.unwrap().unwrap();
+    assert_eq!(rc.get::<String>(0).unwrap(), session.0);
+    assert_eq!(rc.get::<String>(1).unwrap(), msg_id.0);
 }

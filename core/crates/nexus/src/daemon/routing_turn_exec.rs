@@ -11,19 +11,24 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use nexus_contracts::ids::SessionId;
+use nexus_common::render_identified_input_for;
+use nexus_contracts::ids::{AgentId, SessionId};
 use nexus_contracts::ports::{
-    AgentTurnExecutionPort, ContractError, EventSink, InjectError, InjectResult, InputHealth,
-    PortResult,
+    AgentTurnExecutionPort, ContractError, EventSink, IdentityPort, InjectError, InjectResult,
+    InputHealth, PortResult,
 };
 use nexus_contracts::{
-    NexusBatch, RemoveRequest, RemoveResponse, SpawnRequest, SpawnResponse, SteerCapability,
-    SteerResponse, WsEvent,
+    AcpSessionPort, NexusBatch, RemoveRequest, RemoveResponse, SpawnRequest, SpawnResponse,
+    SteerCapability, SteerResponse, WsEvent,
 };
 use nexus_harness_codex::CodexAppServerTransport;
 
+use crate::daemon::acp_turn_dispatch;
+use crate::daemon::gateway_stream_socket::GatewayStreamPublisher;
+use crate::daemon::headed_acp::{HeadedAcpPolicy, HeadedRequestPort};
 use crate::daemon::pty_supervisor::PtySupervisor;
 use crate::daemon::pty_transport::{configuration_outcome_unknown, PtyTransport};
+use crate::daemon::routed_acp_sessions::RoutedAcpSessionPort;
 
 /// Daemon hook for app-server auth/setup state transitions observed during turn delivery.
 #[async_trait]
@@ -40,14 +45,23 @@ pub(crate) trait CodexSetupStateHook: Send + Sync {
     );
 }
 
+#[async_trait]
+pub(crate) trait TurnSignInHook: Send + Sync {
+    async fn on_turn_result(&self, session: &SessionId, result: &Result<(), InjectError>);
+    async fn on_prompt_result(&self, session: &SessionId, result: &PortResult<()>);
+}
+
 /// Text delivery and per-method configuration share existing runtime bindings. Live protocol
 /// attachment is routed independently; configuration never launches a replacement backend.
 pub struct RoutingTurnExec {
     codex: CodexAppServerTransport,
     pty: PtyTransport,
     acp: Arc<dyn AgentTurnExecutionPort>,
+    acp_sessions: Option<Arc<dyn AcpSessionPort>>,
+    identity: Option<Arc<dyn IdentityPort>>,
     supervisor: Option<Arc<PtySupervisor>>,
     codex_setup_hook: Arc<std::sync::OnceLock<Arc<dyn CodexSetupStateHook>>>,
+    sign_in_hook: Arc<std::sync::OnceLock<Arc<dyn TurnSignInHook>>>,
 }
 
 impl RoutingTurnExec {
@@ -60,9 +74,81 @@ impl RoutingTurnExec {
             codex,
             pty,
             acp,
+            acp_sessions: None,
+            identity: None,
             supervisor: None,
             codex_setup_hook: Arc::new(std::sync::OnceLock::new()),
+            sign_in_hook: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    /// Mount an explicit [`AcpSessionPort`] so bound headed/priority sessions dispatch prompts
+    /// and bus batches strictly through the ACP session port (refusing non-ACP owners with no
+    /// raw PTY fallback).
+    pub fn with_acp_session_port(mut self, acp_sessions: Arc<dyn AcpSessionPort>) -> Self {
+        self.acp_sessions = Some(acp_sessions);
+        self
+    }
+
+    pub fn with_identity(mut self, identity: Arc<dyn IdentityPort>) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    /// Build and mount the daemon-internal [`RoutedAcpSessionPort`] for production dispatch.
+    /// Serves headed Claude, headed agy, headed Hermes, headed OpenCode, headed Codex app-server,
+    /// and headless ACP through the single ACP session port, while refusing owners without an ACP
+    /// adapter with zero fallback.
+    pub(crate) fn with_daemon_acp_sessions(
+        self,
+        headless: Arc<dyn AcpSessionPort>,
+        gateway_stream: Option<GatewayStreamPublisher>,
+        headed_requests: Arc<std::sync::OnceLock<Arc<dyn HeadedRequestPort>>>,
+    ) -> Self {
+        let priority = self.codex.clone();
+        let codex_acp = self
+            .codex
+            .acp_session_port_from_setting(Some("existing-unattended"))
+            .expect("valid daemon-internal codex ACP setting");
+        let updates = gateway_stream.unwrap_or_else(|| GatewayStreamPublisher::new(256));
+        let port = Arc::new(
+            RoutedAcpSessionPort::new(
+                self.pty.clone(),
+                headless,
+                move |session| priority.is_bound(session) || priority.is_app_server_live(session),
+            )
+            .with_priority_port(codex_acp)
+            .with_headed_terminal(HeadedAcpPolicy::ExistingNativePolicy, Some(updates))
+            .with_headed_requests_slot(headed_requests)
+            .with_internal_headed_dispatch(),
+        );
+        self.with_acp_session_port(port)
+    }
+
+    /// Returns the daemon-internal `AcpSessionPort` for PTY-bound sessions whose ACP adapter
+    /// exposes admission-level settlement (`headed_acp`: Claude, agy, Hermes) AND for non-ACP
+    /// PTY owners (so they are refused with `Unsupported` and zero raw PTY fallback).
+    ///
+    /// Structured JSON-RPC / HTTP plugin transports that already bypass raw PTY writes and whose
+    /// external ACP lane settles only on full turn completion (`CodexAppServerTransport` and
+    /// `OpenCodePluginBridge`) stay on their structured transports in Slice 1 so busy-session
+    /// queuing and admission-level settlement remain intact.
+    fn bound_acp_port(&self, recipient: &SessionId) -> Option<&Arc<dyn AcpSessionPort>> {
+        let port = self.acp_sessions.as_ref()?;
+        if self.codex.is_bound(recipient) || self.codex.is_app_server_live(recipient) {
+            return None;
+        }
+        (self.pty.is_bound(recipient) && !self.pty.uses_native_plugin_bridge(recipient))
+            .then_some(port)
+    }
+
+    async fn resolve_agent_id(&self, recipient: &SessionId) -> Option<AgentId> {
+        let identity = self.identity.as_ref()?;
+        identity
+            .resolve("", &recipient.0)
+            .await
+            .ok()
+            .and_then(|caller| caller.agent_id)
     }
 
     pub(crate) fn with_supervisor(mut self, supervisor: Arc<PtySupervisor>) -> Self {
@@ -74,6 +160,12 @@ impl RoutingTurnExec {
         &self,
     ) -> Arc<std::sync::OnceLock<Arc<dyn CodexSetupStateHook>>> {
         self.codex_setup_hook.clone()
+    }
+
+    pub(crate) fn sign_in_hook_slot(
+        &self,
+    ) -> Arc<std::sync::OnceLock<Arc<dyn TurnSignInHook>>> {
+        self.sign_in_hook.clone()
     }
 
     fn turn_backend(&self, recipient: &SessionId) -> &dyn AgentTurnExecutionPort {
@@ -181,6 +273,24 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                     .await
                     .map_err(Into::into);
             }
+            if matches!(
+                method,
+                nexus_contracts::history_ops::SESSION_FORK
+                    | nexus_contracts::history_ops::NEXUS_SESSION_FORK
+            ) && backend.is_bound(recipient)
+            {
+                let last_turn_id = params
+                    .get("lastTurnId")
+                    .or_else(|| params.get("nativeTurnId"))
+                    .and_then(serde_json::Value::as_str);
+                let forked_thread_id = backend
+                    .thread_fork(recipient, last_turn_id)
+                    .await?;
+                return Ok(serde_json::json!({
+                    "sessionId": forked_thread_id,
+                    "threadId": forked_thread_id,
+                }));
+            }
             return Err(ContractError {
                 code: nexus_contracts::codes::METHOD_NOT_FOUND,
                 message: "headed transport has no native ACP configuration API".into(),
@@ -232,10 +342,29 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                 });
             }
         }
-        let result = self
-            .turn_backend(recipient)
-            .inject_turn(recipient, batch)
-            .await;
+        let result = if let Some(port) = self.bound_acp_port(recipient) {
+            let agent_id = self.resolve_agent_id(recipient).await;
+            let text = render_identified_input_for(batch, &recipient.0);
+            let trace_ids: Vec<String> = batch.message_ids.iter().map(|id| id.0.clone()).collect();
+            crate::daemon::delivery_timeline::with_delivery_trace(
+                recipient.0.clone(),
+                trace_ids,
+                acp_turn_dispatch::dispatch_prompt(
+                    port.as_ref(),
+                    recipient,
+                    agent_id,
+                    &text,
+                    "bus",
+                    None,
+                ),
+            )
+            .await
+            .map_err(acp_turn_dispatch::AcpDispatchError::into_contract_error)
+        } else {
+            self.turn_backend(recipient)
+                .inject_turn(recipient, batch)
+                .await
+        };
         if let Some(binding) = &codex_binding {
             if binding.is_current() {
                 if let Some(hook) = self.codex_setup_hook.get() {
@@ -280,10 +409,28 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                 });
             }
         }
-        let result = self
-            .turn_backend(recipient)
-            .inject_turn_observed(recipient, batch, events, accepted_event)
-            .await;
+        let result = if let Some(port) = self.bound_acp_port(recipient) {
+            let agent_id = self.resolve_agent_id(recipient).await;
+            let text = render_identified_input_for(batch, &recipient.0);
+            let trace_ids: Vec<String> = batch.message_ids.iter().map(|id| id.0.clone()).collect();
+            crate::daemon::delivery_timeline::with_delivery_trace(
+                recipient.0.clone(),
+                trace_ids,
+                acp_turn_dispatch::inject_turn_observed(
+                    port.as_ref(),
+                    recipient,
+                    agent_id,
+                    &text,
+                    events,
+                    accepted_event,
+                ),
+            )
+            .await
+        } else {
+            self.turn_backend(recipient)
+                .inject_turn_observed(recipient, batch, events, accepted_event)
+                .await
+        };
         if let Some(binding) = &codex_binding {
             if binding.is_current() {
                 if let Some(hook) = self.codex_setup_hook.get() {
@@ -298,6 +445,9 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                     }
                 }
             }
+        }
+        if let Some(hook) = self.sign_in_hook.get() {
+            hook.on_turn_result(recipient, &result).await;
         }
         result
     }
@@ -317,7 +467,24 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                 });
             }
         }
-        let result = self.turn_backend(recipient).prompt(recipient, text).await;
+        let result = if let Some(port) = self.bound_acp_port(recipient) {
+            let agent_id = self.resolve_agent_id(recipient).await;
+            acp_turn_dispatch::dispatch_prompt(
+                port.as_ref(),
+                recipient,
+                agent_id,
+                &text,
+                "operator",
+                None,
+            )
+            .await
+            .map_err(acp_turn_dispatch::AcpDispatchError::into_contract_error)
+        } else {
+            self.turn_backend(recipient).prompt(recipient, text).await
+        };
+        if let Some(hook) = self.sign_in_hook.get() {
+            hook.on_prompt_result(recipient, &result).await;
+        }
         if let Some(binding) = &codex_binding {
             if binding.is_current() {
                 if let Some(hook) = self.codex_setup_hook.get() {
@@ -355,10 +522,23 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                 });
             }
         }
-        let result = self
-            .turn_backend(recipient)
-            .prompt_observed(recipient, text, events, accepted_event)
-            .await;
+        let result = if let Some(port) = self.bound_acp_port(recipient) {
+            let agent_id = self.resolve_agent_id(recipient).await;
+            acp_turn_dispatch::dispatch_prompt(
+                port.as_ref(),
+                recipient,
+                agent_id,
+                &text,
+                "operator",
+                Some((events, accepted_event)),
+            )
+            .await
+            .map_err(acp_turn_dispatch::AcpDispatchError::into_contract_error)
+        } else {
+            self.turn_backend(recipient)
+                .prompt_observed(recipient, text, events, accepted_event)
+                .await
+        };
         if let Some(binding) = &codex_binding {
             if binding.is_current() {
                 if let Some(hook) = self.codex_setup_hook.get() {
@@ -396,10 +576,22 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                 });
             }
         }
-        let result = self
-            .turn_backend(recipient)
-            .queue_prompt_observed(recipient, text, events, accepted_event)
-            .await;
+        let result = if let Some(port) = self.bound_acp_port(recipient) {
+            let agent_id = self.resolve_agent_id(recipient).await;
+            acp_turn_dispatch::queue_prompt_observed(
+                port.as_ref(),
+                recipient,
+                agent_id,
+                &text,
+                events,
+                accepted_event,
+            )
+            .await
+        } else {
+            self.turn_backend(recipient)
+                .queue_prompt_observed(recipient, text, events, accepted_event)
+                .await
+        };
         if let Some(binding) = &codex_binding {
             if binding.is_current() {
                 if let Some(hook) = self.codex_setup_hook.get() {
@@ -437,10 +629,22 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
                 });
             }
         }
-        let result = self
-            .turn_backend(recipient)
-            .admit_operator_prompt(recipient, text, events, accepted_event)
-            .await;
+        let result = if let Some(port) = self.bound_acp_port(recipient) {
+            let agent_id = self.resolve_agent_id(recipient).await;
+            acp_turn_dispatch::admit_operator_prompt(
+                port.as_ref(),
+                recipient,
+                agent_id,
+                &text,
+                events,
+                accepted_event,
+            )
+            .await
+        } else {
+            self.turn_backend(recipient)
+                .admit_operator_prompt(recipient, text, events, accepted_event)
+                .await
+        };
         if let Some(binding) = &codex_binding {
             if binding.is_current() {
                 if let Some(hook) = self.codex_setup_hook.get() {
@@ -464,6 +668,18 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
         events: Arc<dyn EventSink>,
         accepted_event: WsEvent,
     ) -> PortResult<SteerResponse> {
+        if let Some(port) = self.bound_acp_port(recipient) {
+            let agent_id = self.resolve_agent_id(recipient).await;
+            return acp_turn_dispatch::steer_observed(
+                port.as_ref(),
+                recipient,
+                agent_id,
+                &text,
+                events,
+                accepted_event,
+            )
+            .await;
+        }
         self.turn_backend(recipient)
             .steer_observed(recipient, text, events, accepted_event)
             .await
@@ -499,6 +715,11 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
 
     fn observe_turn(&self, recipient: &SessionId) -> nexus_contracts::TurnObservation {
         self.observation_backend(recipient).observe_turn(recipient)
+    }
+
+    fn is_idle_for_queue(&self, recipient: &SessionId) -> bool {
+        self.observation_backend(recipient)
+            .is_idle_for_queue(recipient)
     }
 
     fn observe_native_queue(
@@ -765,6 +986,7 @@ mod tests {
         inject_sessions: Vec<SessionId>,
         prompt_sessions: Vec<SessionId>,
         interrupt_sessions: Vec<SessionId>,
+        idle_sessions: Vec<SessionId>,
         liveness: Option<bool>,
     }
 
@@ -773,6 +995,9 @@ mod tests {
             let fake = FakeAcp::default();
             fake.inner.lock().unwrap().liveness = alive;
             fake
+        }
+        fn mark_idle(&self, sid: SessionId) {
+            self.inner.lock().unwrap().idle_sessions.push(sid);
         }
         fn inject_sessions(&self) -> Vec<SessionId> {
             self.inner.lock().unwrap().inject_sessions.clone()
@@ -794,6 +1019,10 @@ mod tests {
                 .inject_sessions
                 .push(recipient.clone());
             Ok(())
+        }
+
+        fn is_idle_for_queue(&self, recipient: &SessionId) -> bool {
+            self.inner.lock().unwrap().idle_sessions.contains(recipient)
         }
         async fn launch(&self, _req: SpawnRequest) -> PortResult<SpawnResponse> {
             unimplemented!("not called in routing tests")
@@ -1289,6 +1518,27 @@ mod tests {
             router.is_harness_alive(&session_a),
             Some(true),
             "is_harness_alive(A) must return Some(true) via the codex path (not PTY)"
+        );
+    }
+
+    #[test]
+    fn is_idle_for_queue_delegates_to_acp_backend() {
+        let idle_sid = SessionId("s_agy_idle".into());
+        let busy_sid = SessionId("s_agy_busy".into());
+        let fake_acp = FakeAcp::default();
+        fake_acp.mark_idle(idle_sid.clone());
+        let router = RoutingTurnExec::new(
+            CodexAppServerTransport::new(),
+            PtyTransport::default(),
+            Arc::new(fake_acp),
+        );
+        assert!(
+            router.is_idle_for_queue(&idle_sid),
+            "RoutingTurnExec must delegate is_idle_for_queue to ACP backend"
+        );
+        assert!(
+            !router.is_idle_for_queue(&busy_sid),
+            "non-idle ACP session must remain false"
         );
     }
 }

@@ -237,6 +237,7 @@ fn dm(id: &str, from: &str, body: &str) -> Message {
         },
         created_at: 0,
         auto_reply: false,
+        relay: None,
     }
 }
 

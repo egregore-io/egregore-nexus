@@ -44,11 +44,19 @@ export function LogDrawer(): React.ReactElement {
       try {
         const res = await gatewayFetch(`/api/conversation/logs?afterSeq=${seqRef.current}&limit=200`);
         if (!res.ok) return;
-        const body = (await res.json()) as { logs?: LogRow[] };
+        const body = (await res.json()) as { logs?: LogRow[]; headSeq?: number };
         const fresh = body.logs ?? [];
         if (fresh.length && alive) {
           seqRef.current = fresh[fresh.length - 1]!.seq;
           setRows((prev) => [...prev, ...fresh].slice(-500));
+        } else if (
+          alive &&
+          typeof body.headSeq === "number" &&
+          Number.isFinite(body.headSeq) &&
+          body.headSeq < seqRef.current
+        ) {
+          // Recover automatically if a server restart/clock step ever lowered headSeq below our cursor.
+          seqRef.current = 0;
         }
       } catch {
         /* transient — next tick retries */

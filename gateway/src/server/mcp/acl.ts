@@ -17,6 +17,7 @@
 import type { Client, InStatement, ResultSet } from "@libsql/client";
 
 import type { GatewayCallerIdentity } from "@server/api/http";
+import { allocateDurableSequenceId } from "@server/store/durableSequences";
 import {
   MCP_ACL_ROLE_ID_PATTERN,
   mcpAclDocumentSchema,
@@ -565,9 +566,11 @@ export function createMemoryMcpAclStore(options: {
 }
 
 /**
- * Gateway-DB store over `mcp_acl` (single row), `mcp_acl_audit` and `mcp_access_denials`
- * (created by store/migrations.ts). The compare-and-set and its audit row commit in one batch
- * transaction: a failed audit write leaves the ACL unchanged.
+ * T-1868 boundary-clean MCP ACL store over Gateway-owned `gateway_mcp_acl` (singleton row),
+ * `gateway_mcp_acl_audit`, and `gateway_mcp_access_denials` tables (portable SQL, zero
+ * `AUTOINCREMENT`, zero SQLite-only `changes()`, atomic `db.batch` compatible with both
+ * `PluginDbClientAdapter` and libsql). Agent directory/metadata reads strictly use declared
+ * `identities_directory_v1` and `identities_metadata_v1` read-only views.
  */
 export function createDbMcpAclStore(
   getDb: () => Promise<Client> | Client,
@@ -576,7 +579,9 @@ export function createDbMcpAclStore(
   const now = options.now ?? Date.now;
 
   async function read(db: Client): Promise<McpAclState> {
-    const res = await db.execute("SELECT revision, doc_json, updated_at, updated_by FROM mcp_acl WHERE id = 1");
+    const res = await db.execute(
+      "SELECT revision, doc_json, updated_at, updated_by FROM gateway_mcp_acl WHERE id = 1",
+    );
     const row = res.rows[0];
     if (!row) return defaultMcpAclState();
     return {
@@ -596,40 +601,57 @@ export function createDbMcpAclStore(
     async put(acl, expectedRevision, actor) {
       const db = await getDb();
       const previous = await read(db);
-      if (previous.revision !== expectedRevision) return { ok: false, currentRevision: previous.revision };
-      // The CAS below re-checks the revision, so `previous` is the document being replaced.
+      if (previous.revision !== expectedRevision) {
+        return { ok: false, currentRevision: previous.revision };
+      }
       const changes = diffMcpAcl(previous.acl, acl);
       const revision = expectedRevision + 1;
       const docJson = JSON.stringify(acl);
       const changesJson = JSON.stringify(changes);
       const at = now();
-      // `changes()` reads the row count of the statement just before it, so each audit insert
-      // fires only when its preceding ACL write applied. The no-row insert is allowed only at
-      // expectedRevision 0 (the seeded default).
-      const audit = {
-        sql: `INSERT INTO mcp_acl_audit (revision, actor, at, doc_json, changes_json)
-              SELECT ?, ?, ?, ?, ? WHERE changes() = 1`,
-        args: [revision, actor, at, docJson, changesJson],
+
+      // Atomic compare-and-set + audit insert in one write batch (portable ANSI SQL, zero
+      // `changes()` and zero `AUTOINCREMENT`, works identically on PluginDbClientAdapter and libsql).
+      const aclWrite: InStatement =
+        expectedRevision === 0
+          ? {
+              sql: `INSERT INTO gateway_mcp_acl (id, revision, doc_json, updated_at, updated_by)
+                    SELECT 1, ?, ?, ?, ?
+                    WHERE NOT EXISTS (SELECT 1 FROM gateway_mcp_acl WHERE id = 1)`,
+              args: [revision, docJson, at, actor],
+            }
+          : {
+              sql: `UPDATE gateway_mcp_acl
+                    SET revision = ?, doc_json = ?, updated_at = ?, updated_by = ?
+                    WHERE id = 1 AND revision = ?`,
+              args: [revision, docJson, at, actor, expectedRevision],
+            };
+      const auditId = await allocateDurableSequenceId(db, "gateway_mcp_acl_audit");
+      const auditWrite: InStatement = {
+        sql: `INSERT INTO gateway_mcp_acl_audit (id, revision, actor, at, doc_json, changes_json)
+              SELECT ?, ?, ?, ?, ?, ?
+              WHERE EXISTS (SELECT 1 FROM gateway_mcp_acl WHERE id = 1 AND revision = ?)
+                AND NOT EXISTS (
+                  SELECT 1 FROM gateway_mcp_acl_audit
+                  WHERE revision = ? AND changes_json NOT LIKE '[{"op":"role"%'
+                )`,
+        args: [auditId, revision, actor, at, docJson, changesJson, revision, revision],
       };
-      const results = await db.batch([
-        {
-          sql: `UPDATE mcp_acl SET revision = ?, doc_json = ?, updated_at = ?, updated_by = ?
-                WHERE id = 1 AND revision = ?`,
-          args: [revision, docJson, at, actor, expectedRevision],
-        },
-        audit,
-        {
-          sql: `INSERT INTO mcp_acl (id, revision, doc_json, updated_at, updated_by)
-                SELECT 1, ?, ?, ?, ? WHERE ? = 0 AND NOT EXISTS (SELECT 1 FROM mcp_acl WHERE id = 1)`,
-          args: [revision, docJson, at, actor, expectedRevision],
-        },
-        audit,
-      ], "write");
-      const applied = results[0]!.rowsAffected + results[2]!.rowsAffected;
-      if (applied !== 1) return { ok: false, currentRevision: (await read(db)).revision };
+
+      const results = await db.batch([aclWrite, auditWrite], "write");
+      const applied = results[0]?.rowsAffected ?? 0;
+      if (applied !== 1) {
+        return { ok: false, currentRevision: (await read(db)).revision };
+      }
       return {
         ok: true,
-        state: { revision, acl: cloneDoc(acl), isDefault: false, updatedAt: at, updatedBy: actor },
+        state: {
+          revision,
+          acl: cloneDoc(acl),
+          isDefault: false,
+          updatedAt: at,
+          updatedBy: actor,
+        },
         changes,
       };
     },
@@ -637,7 +659,7 @@ export function createDbMcpAclStore(
     async audit(limit) {
       const db = await getDb();
       const res = await db.execute({
-        sql: "SELECT id, revision, actor, at, doc_json, changes_json FROM mcp_acl_audit ORDER BY id DESC LIMIT ?",
+        sql: "SELECT id, revision, actor, at, doc_json, changes_json FROM gateway_mcp_acl_audit ORDER BY id DESC LIMIT ?",
         args: [limit],
       });
       return res.rows.map((row) => ({
@@ -652,31 +674,43 @@ export function createDbMcpAclStore(
 
     async recordDenial(denial) {
       const db = await getDb();
-      await db.batch([
-        {
-          sql: `INSERT INTO mcp_access_denials (at, subject, resource, action, reason, decided_by_json)
-                VALUES (?, ?, ?, ?, ?, ?)`,
-          args: [now(), denial.subject, denial.resource, denial.action, denial.reason,
-            denial.decidedBy ? JSON.stringify(denial.decidedBy) : null],
-        },
-        {
-          sql: `DELETE FROM mcp_access_denials
-                WHERE id <= (SELECT MAX(id) FROM mcp_access_denials) - ?`,
-          args: [MCP_ACCESS_DENIALS_RETENTION],
-        },
-      ], "write");
+      const denialId = await allocateDurableSequenceId(db, "gateway_mcp_access_denials");
+      await db.batch(
+        [
+          {
+            sql: `INSERT INTO gateway_mcp_access_denials
+                    (id, at, subject, resource, action, reason, decided_by_json)
+                  VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            args: [
+              denialId,
+              now(),
+              denial.subject,
+              denial.resource,
+              denial.action,
+              denial.reason,
+              denial.decidedBy ? JSON.stringify(denial.decidedBy) : null,
+            ],
+          },
+          {
+            sql: `DELETE FROM gateway_mcp_access_denials
+                  WHERE id <= ? - ?`,
+            args: [denialId, MCP_ACCESS_DENIALS_RETENTION],
+          },
+        ],
+        "write",
+      );
     },
 
     async denials({ limit, subject }) {
       const db = await getDb();
       const res = await db.execute(subject
         ? {
-            sql: `SELECT at, subject, resource, action, reason, decided_by_json FROM mcp_access_denials
+            sql: `SELECT at, subject, resource, action, reason, decided_by_json FROM gateway_mcp_access_denials
                   WHERE subject = ? ORDER BY id DESC LIMIT ?`,
             args: [subject, limit],
           }
         : {
-            sql: `SELECT at, subject, resource, action, reason, decided_by_json FROM mcp_access_denials
+            sql: `SELECT at, subject, resource, action, reason, decided_by_json FROM gateway_mcp_access_denials
                   ORDER BY id DESC LIMIT ?`,
             args: [limit],
           });
@@ -694,7 +728,7 @@ export function createDbMcpAclStore(
       const db = await getDb();
       const res = await db.execute({
         sql: `SELECT i.agent_id, i.name, i.tier, m.metadata_json
-              FROM identities AS i LEFT JOIN agent_metadata AS m ON m.agent_id = i.agent_id
+              FROM identities_directory_v1 AS i LEFT JOIN identities_metadata_v1 AS m ON m.agent_id = i.agent_id
               ORDER BY i.agent_id LIMIT ?`,
         args: [limit],
       });
@@ -742,29 +776,58 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+interface DaemonRoleChangeEvent {
+  actor: string;
+  from?: string | null;
+  to?: string | null;
+  hasFrom: boolean;
+  hasTo: boolean;
+}
+
 /**
- * Actor of the daemon's own audit event for this exact role change, if the metadata carries
- * one: the daemon appends `{ kind: "role", actorId, revision, ... }` to `nexusAclAudit` in the
- * same revision that changes the role.
+ * Daemon-recorded role-change audit event for this exact metadata revision, if present in
+ * `nexusAclAudit.last` or `nexusAclAudit.events`.
  */
-function daemonRoleChangeActor(metadata: Record<string, unknown>, revision: number): string | undefined {
-  const last = asRecord(asRecord(metadata[AGENT_ACL_AUDIT_METADATA_KEY])?.last);
-  if (!last || (last.kind !== "role" && last.op !== "role") || last.revision !== revision) return undefined;
-  if (typeof last.actorId === "string" && last.actorId.length > 0) return last.actorId;
-  if (typeof last.actor === "string" && last.actor.length > 0) return last.actor;
+function daemonRoleChangeEvent(
+  metadata: Record<string, unknown>,
+  revision: number,
+): DaemonRoleChangeEvent | undefined {
+  const audit = asRecord(metadata[AGENT_ACL_AUDIT_METADATA_KEY]);
+  if (!audit) return undefined;
+  const candidates: Array<Record<string, unknown>> = [];
+  const last = asRecord(audit.last);
+  if (last) candidates.push(last);
+  if (Array.isArray(audit.events)) {
+    for (let i = audit.events.length - 1; i >= 0; i -= 1) {
+      const ev = asRecord(audit.events[i]);
+      if (ev) candidates.push(ev);
+    }
+  }
+  for (const ev of candidates) {
+    if ((ev.kind !== "role" && ev.op !== "role") || ev.revision !== revision) continue;
+    const actor =
+      typeof ev.actorId === "string" && ev.actorId.length > 0
+        ? ev.actorId
+        : typeof ev.actor === "string" && ev.actor.length > 0
+          ? ev.actor
+          : undefined;
+    if (!actor) continue;
+    return {
+      actor,
+      from: Object.hasOwn(ev, "from") ? roleLabel(ev.from) : undefined,
+      to: Object.hasOwn(ev, "to") ? roleLabel(ev.to) : undefined,
+      hasFrom: Object.hasOwn(ev, "from"),
+      hasTo: Object.hasOwn(ev, "to"),
+    };
+  }
   return undefined;
 }
 
 /**
- * The `mcp_acl_audit` insert for an agent_metadata upsert that is about to change the agent's
- * role, or null when there is nothing to record. Reads the stored row through `exec`; run the
- * returned statement in the same transaction or batch as the upsert, before it. The insert is
- * guarded on the stored row still being the one read here, and a revision the Gateway has
- * already applied (or a stale one) records nothing, so the projection and the PATCH handler
- * never double-record one change. The first sighting of an agent's metadata is recorded only
- * when the daemon's own role event for that revision is present (otherwise it is an initial
- * load, not an observed change). The actor is the daemon event's actor, else `fallbackActor`,
- * else "unknown".
+ * The `gateway_mcp_acl_audit` insert for an agent role change, supporting both pre-commit stale
+ * views (`storedRevision < revision`) and post-commit authoritative views (`storedRevision >= revision`,
+ * e.g. `api/handlers.ts` after `metadataSet` commits to `nexus.db`), with SQL-level idempotent
+ * deduplication so same-revision post-commit and replay produce exactly one audit row.
  */
 export async function agentRoleChangeAuditStatement(
   exec: SqlExecutor,
@@ -775,44 +838,85 @@ export async function agentRoleChangeAuditStatement(
   fallbackActor?: string,
 ): Promise<InStatement | null> {
   const stored = await exec.execute({
-    sql: "SELECT metadata_json, revision FROM agent_metadata WHERE agent_id = ? LIMIT 1",
+    sql: "SELECT metadata_json, revision FROM identities_metadata_v1 WHERE agent_id = ? LIMIT 1",
     args: [agentId],
   });
   const row = stored.rows[0];
   const storedRevision = row ? Number(row.revision ?? 0) : -1;
-  if (row && storedRevision >= revision) return null;
-  let before: Record<string, unknown> = {};
-  if (row) {
+  const daemonEvent = daemonRoleChangeEvent(metadata, revision);
+
+  let from: string | null;
+  let to: string | null;
+  if (daemonEvent) {
+    // Always prefer the daemon's authoritative `nexusAclAudit` `{ from, to }` for this exact
+    // revision so a stale view (e.g. `worker` at rev 1 while daemon recorded `lead -> reviewer`
+    // at rev 3) produces the exact same transition as post-commit / caught-up replay.
+    from = daemonEvent.hasFrom ? (daemonEvent.from ?? null) : null;
+    to = daemonEvent.hasTo ? (daemonEvent.to ?? null) : roleLabel(metadata[MCP_ROLE_METADATA_KEY]);
+    if (from === to) return null;
+  } else {
+    if (row && storedRevision >= revision) return null;
+    if (!row) return null;
+    let before: Record<string, unknown> = {};
     try {
       before = asRecord(JSON.parse(String(row.metadata_json))) ?? {};
     } catch {
       before = {};
     }
+    from = roleLabel(before[MCP_ROLE_METADATA_KEY]);
+    to = roleLabel(metadata[MCP_ROLE_METADATA_KEY]);
+    if (from === to) return null;
   }
-  const from = roleLabel(before[MCP_ROLE_METADATA_KEY]);
-  const to = roleLabel(metadata[MCP_ROLE_METADATA_KEY]);
-  if (from === to) return null;
-  const daemonActor = daemonRoleChangeActor(metadata, revision);
-  if (!row && !daemonActor) return null;
+
   const change: McpAclChange = { op: "role", agentId, role: { from, to }, metadataRevision: revision };
+  const changesJson = JSON.stringify([change]);
+  const auditId = await allocateDurableSequenceId(exec, "gateway_mcp_acl_audit");
   return {
-    sql: `INSERT INTO mcp_acl_audit (revision, actor, at, doc_json, changes_json)
-          SELECT COALESCE((SELECT revision FROM mcp_acl WHERE id = 1), 0), ?, ?,
-                 COALESCE((SELECT doc_json FROM mcp_acl WHERE id = 1), ?), ?
-          WHERE COALESCE((SELECT revision FROM agent_metadata WHERE agent_id = ?), -1) = ?`,
+    sql: `INSERT INTO gateway_mcp_acl_audit (id, revision, actor, at, doc_json, changes_json)
+          SELECT ?,
+                 COALESCE((SELECT revision FROM gateway_mcp_acl WHERE id = 1), 0),
+                 ?, ?,
+                 COALESCE((SELECT doc_json FROM gateway_mcp_acl WHERE id = 1), ?), ?
+          WHERE NOT EXISTS (
+            SELECT 1 FROM gateway_mcp_acl_audit
+            WHERE json_extract(changes_json, '$[0].op') = 'role'
+              AND json_extract(changes_json, '$[0].agentId') = ?
+              AND json_extract(changes_json, '$[0].metadataRevision') = ?
+          )`,
     args: [
-      daemonActor ?? fallbackActor ?? "unknown",
+      auditId,
+      daemonEvent?.actor ?? fallbackActor ?? "unknown",
       at,
       JSON.stringify(DEFAULT_MCP_ACL),
-      JSON.stringify([change]),
+      changesJson,
       agentId,
-      storedRevision,
+      revision,
     ],
   };
 }
 
 /**
- * Production role resolver: `agent_metadata.metadata_json[MCP_ROLE_METADATA_KEY]` for the
+ * Adapter-safe standalone role-change audit recorder for post-commit (`api/handlers.ts`) and
+ * projection replay (`projection/apply.ts`) callers. Executes outside any buffered write
+ * transaction so `allocateDurableSequenceId` never interleaves a `SELECT` after buffered writes
+ * on `PluginDbClientAdapter`, and deduplicates strictly by `(agentId, metadataRevision)`.
+ */
+export async function recordAgentRoleChangeAudit(
+  db: SqlExecutor,
+  agentId: string,
+  metadata: Record<string, unknown>,
+  revision: number,
+  at: number,
+  fallbackActor?: string,
+): Promise<boolean> {
+  const stmt = await agentRoleChangeAuditStatement(db, agentId, metadata, revision, at, fallbackActor);
+  if (!stmt) return false;
+  const res = await db.execute(stmt);
+  return res.rowsAffected === 1;
+}
+
+/**
+ * Production role resolver: `identities_metadata_v1.metadata_json[MCP_ROLE_METADATA_KEY]` for the
  * caller's stable agent id. Only local agents have a role; anything else resolves to none.
  */
 export function createDbMcpRoleResolver(getDb: () => Promise<Client> | Client): McpRoleResolver {
@@ -820,7 +924,7 @@ export function createDbMcpRoleResolver(getDb: () => Promise<Client> | Client): 
     if (!caller.agentId || !isLocalAgent(mcpAclFactsFor(caller))) return undefined;
     const db = await getDb();
     const res = await db.execute({
-      sql: "SELECT metadata_json FROM agent_metadata WHERE agent_id = ? LIMIT 1",
+      sql: "SELECT metadata_json FROM identities_metadata_v1 WHERE agent_id = ? LIMIT 1",
       args: [caller.agentId],
     });
     return roleFromMetadataJson(res.rows[0]?.metadata_json);

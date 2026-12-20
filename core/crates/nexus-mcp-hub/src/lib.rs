@@ -110,6 +110,8 @@ pub struct McpHub {
     removed_dynamic: std::sync::Mutex<std::collections::VecDeque<(String, std::time::Instant)>>,
     /// Optional neutral tool-call admission seam (T-976). Default `None` (existing behavior).
     admission_hook: RwLock<Option<Arc<dyn types::ToolAdmissionHook>>>,
+    /// Optional bridge to Nexus Core's `plugin.mcp.*` double-gating IPC (T-1866 Slice 8).
+    plugin_tools: RwLock<Option<Arc<dyn types::PluginToolsBridge>>>,
 }
 
 /// How many removed dynamic provider ids are remembered, and for how long (T-896).
@@ -187,6 +189,7 @@ impl McpHub {
             dynamic_providers: RwLock::new(BTreeMap::new()),
             removed_dynamic: std::sync::Mutex::new(std::collections::VecDeque::new()),
             admission_hook: RwLock::new(None),
+            plugin_tools: RwLock::new(None),
         });
         let bus_provider: Arc<dyn McpProvider> = Arc::new(NexusBusProvider::new(broker));
         hub.register_provider(bus_provider)?;
@@ -553,6 +556,39 @@ impl McpHub {
         tombstones.iter().any(|(id, _)| id == provider_id)
     }
 
+    /// Attach or replace the bridge to Nexus Core's `plugin.mcp.*` double-gating IPC (T-1866 Slice 8).
+    pub fn set_plugin_tools_bridge(&self, bridge: Option<Arc<dyn types::PluginToolsBridge>>) {
+        *self
+            .plugin_tools
+            .write()
+            .expect("plugin_tools lock poisoned") = bridge;
+    }
+
+    pub fn plugin_tools_bridge(&self) -> Option<Arc<dyn types::PluginToolsBridge>> {
+        self.plugin_tools
+            .read()
+            .expect("plugin_tools lock poisoned")
+            .clone()
+    }
+
+    /// True when `provider_id` is registered as a built-in, static, or dynamic Hub provider.
+    pub fn has_registered_provider(&self, provider_id: &str) -> bool {
+        self.providers
+            .read()
+            .expect("providers lock poisoned")
+            .contains_key(provider_id)
+    }
+
+    /// Execute one MCP `tools/call` for `caller` through the Hub's exact routing & double-gating path.
+    pub async fn call_tool_for_caller(
+        &self,
+        caller: &VerifiedCaller,
+        wire_name: &str,
+        arguments: serde_json::Value,
+    ) -> Result<types::ToolCallOutcome, HubError> {
+        http::dispatch_tool_call(self, caller, wire_name, arguments, None, None).await
+    }
+
     /// List all tools visible to `caller` after enforcing Nexus-owned access grants and then
     /// applying the caller's soft focus toggle.
     pub async fn list_tools_for_caller(&self, caller: &VerifiedCaller) -> Vec<ToolSpec> {
@@ -586,6 +622,9 @@ impl McpHub {
                 continue;
             };
             for tool in tools {
+                if caller.tier == "restricted" && tool.effect != crate::types::ToolEffect::Read {
+                    continue;
+                }
                 let decision = self.grants.evaluate(caller, &tool.provider_id, &tool.id);
                 if !decision.allowed {
                     continue;
@@ -606,7 +645,84 @@ impl McpHub {
                 }
             }
         }
+        // T-1866 Slice 8: surface tools registered by enabled Nexus plugins via `mcp.tools`,
+        // already double-gated by Nexus Core (`plugin enabled` AND `McpToolGrantEngine::is_granted`).
+        if let Some(bridge) = self.plugin_tools_bridge() {
+            if let Ok(plugin_tools) = bridge.list_granted_plugin_tools(caller).await {
+                for tool in plugin_tools {
+                    if seen_wire_names.insert(tool.wire_name.clone()) {
+                        out.push(tool);
+                    }
+                }
+            }
+        }
         out
+    }
+
+    /// Non-blocking/bounded catalog snapshot across registered providers for control-plane
+    /// endpoints (`/grants/effective`, `/health`, `/providers`):
+    /// - Skips offline and `is_lazy_unstarted()` providers (zero unintended cold spawns).
+    /// - Uses each provider's lock-free `cached_tools()` fast-path whenever available so active
+    ///   upstream calls (e.g. Chrome DevTools transactions) NEVER block operator grant queries.
+    /// - Queries any remaining uncached providers concurrently with a tight 500ms cap so one slow
+    ///   upstream can never stall `/grants/effective` past the daemon's 4s control timeout.
+    async fn control_plane_provider_catalog(
+        providers: Vec<Arc<dyn McpProvider>>,
+    ) -> Vec<(String, String, ProviderKind, bool, Vec<ToolSpec>)> {
+        const CONTROL_PLANE_LIST_TOOLS_TIMEOUT: std::time::Duration =
+            std::time::Duration::from_millis(500);
+
+        let mut results: Vec<Option<(String, String, ProviderKind, bool, Vec<ToolSpec>)>> =
+            vec![None; providers.len()];
+        let mut pending = tokio::task::JoinSet::new();
+
+        for (idx, provider) in providers.into_iter().enumerate() {
+            let pid = provider.id().to_string();
+            let display_name = provider.display_name().to_string();
+            let kind = provider.kind();
+            let online = provider.online();
+            if !online || provider.is_lazy_unstarted() {
+                results[idx] = Some((pid, display_name, kind, online, Vec::new()));
+                continue;
+            }
+            if let Some(cached) = provider.cached_tools() {
+                results[idx] = Some((pid, display_name, kind, online, cached));
+                continue;
+            }
+            pending.spawn(async move {
+                let started = std::time::Instant::now();
+                let tools = match tokio::time::timeout(
+                    CONTROL_PLANE_LIST_TOOLS_TIMEOUT,
+                    provider.list_tools(),
+                )
+                .await
+                {
+                    Ok(Ok(list)) => list,
+                    Ok(Err(_)) => Vec::new(),
+                    Err(_) => {
+                        let duration_ms = started.elapsed().as_millis() as u64;
+                        tracing::warn!(
+                            event = "mcp_hub.catalog.timeout",
+                            provider = %pid,
+                            provider_id = %pid,
+                            duration_ms,
+                            timeout_ms = CONTROL_PLANE_LIST_TOOLS_TIMEOUT.as_millis() as u64,
+                            "MCP hub control-plane provider catalog timed out; returning empty tool list"
+                        );
+                        Vec::new()
+                    }
+                };
+                (idx, pid, display_name, kind, online, tools)
+            });
+        }
+
+        while let Some(joined) = pending.join_next().await {
+            if let Ok((idx, pid, display_name, kind, online, tools)) = joined {
+                results[idx] = Some((pid, display_name, kind, online, tools));
+            }
+        }
+
+        results.into_iter().flatten().collect()
     }
 
     /// Explain effective MCP access for `agent_id` across every currently registered provider
@@ -625,27 +741,12 @@ impl McpHub {
             .values()
             .cloned()
             .collect();
-        let mut catalog: Vec<(String, String, bool, Vec<ToolSpec>)> =
-            Vec::with_capacity(providers.len());
-        for provider in providers {
-            let online = provider.online();
-            let tools = if online && !provider.is_lazy_unstarted() {
-                provider.list_tools().await.unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            catalog.push((
-                provider.id().to_string(),
-                provider.display_name().to_string(),
-                online,
-                tools,
-            ));
-        }
+        let catalog = Self::control_plane_provider_catalog(providers).await;
         // Snapshot the policy ONCE after async catalog reads so revision, overrides, and every
         // provider/tool decision are guaranteed to come from the exact same policy revision.
         let policy = self.grants.snapshot();
         let mut out = Vec::with_capacity(catalog.len());
-        for (pid, display_name, online, list) in catalog {
+        for (pid, display_name, _kind, online, list) in catalog {
             let p_dec = policy.evaluate_provider(&agent_id, origin, &pid);
             let tools = list
                 .into_iter()
@@ -693,22 +794,17 @@ impl McpHub {
             .values()
             .cloned()
             .collect();
-        let mut summaries = Vec::with_capacity(providers.len());
-        for provider in providers {
-            let tool_count = if provider.online() && !provider.is_lazy_unstarted() {
-                provider.list_tools().await.map(|t| t.len()).unwrap_or(0)
-            } else {
-                0
-            };
-            summaries.push(ProviderSummary {
-                id: provider.id().to_string(),
-                display_name: provider.display_name().to_string(),
-                kind: provider.kind(),
-                online: provider.online(),
-                tool_count,
-            });
-        }
-        summaries
+        Self::control_plane_provider_catalog(providers)
+            .await
+            .into_iter()
+            .map(|(id, display_name, kind, online, tools)| ProviderSummary {
+                id,
+                display_name,
+                kind,
+                online,
+                tool_count: tools.len(),
+            })
+            .collect()
     }
 
     /// Notify all registered providers that a caller's MCP session closed.

@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { createServer, type Server } from "node:http";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -39,6 +40,7 @@ afterEach(async () => {
 async function createPeerNode(name: string): Promise<NodeFixture> {
   const folder = await mkdtemp(join(tmpdir(), `nexus-member-events-${name}-`));
   const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
+  await applyGatewayDurableTestSchema(db);
   const bus = new GatewayChangeBus();
   const manager = new PeerLinkManager({
     db: () => db,
@@ -90,6 +92,7 @@ async function createPeerNode(name: string): Promise<NodeFixture> {
 async function createSqliteFixture(): Promise<{ db: Client; bus: GatewayChangeBus }> {
   const folder = await mkdtemp(join(tmpdir(), "nexus-member-events-db-"));
   const db = await createGatewayStore({ url: pathToFileURL(join(folder, "gw.sqlite")).href });
+  await applyGatewayDurableTestSchema(db);
   const bus = new GatewayChangeBus();
   cleanups.push(async () => {
     db.close();
@@ -240,7 +243,7 @@ describe("GET /api/v1/members/events (SSE roster & presence push)", () => {
     expect(res1.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
     expect(res1.headers.get("cache-control")).toBe("no-cache, no-transform");
     expect(res1.headers.get("x-accel-buffering")).toBe("no");
-    expect(activeUnsubscribes.size).toBe(4);
+    expect(activeUnsubscribes.size).toBe(7);
 
     const sse1 = new SseChunkReader(res1.body!);
     const readyFrame = await sse1.nextFrame();
@@ -271,7 +274,7 @@ describe("GET /api/v1/members/events (SSE roster & presence push)", () => {
       new Request("http://localhost/api/v1/members/events", { signal: abortController.signal }),
     );
     expect(res2.status).toBe(200);
-    expect(activeUnsubscribes.size).toBe(4);
+    expect(activeUnsubscribes.size).toBe(7);
     const sse2 = new SseChunkReader(res2.body!);
     expect(await sse2.nextDataEvent()).toEqual({ type: "roster.ready", ts: 123_456 });
 
@@ -349,6 +352,103 @@ describe("GET /api/v1/members/events (SSE roster & presence push)", () => {
         sawUnreachable = members.some((m) => m.name === "claude@box2" && m.presence === "unreachable");
       }
       expect(sawUnreachable).toBe(true);
+    } finally {
+      await sse.cancel();
+    }
+  });
+
+  it("forwards agent-metadata and accounts keys over /api/v1/members/events without polluting presence echoes", async () => {
+    const { db, bus } = await createSqliteFixture();
+    const dispatch = asLocalOperator(makeDispatch({
+      ...testLocalOperatorDeps,
+      db: async () => db,
+      canonicalDb: () => db,
+      changeBus: bus,
+      authMode: "local-operator",
+      memberEventsHeartbeatMs: 60_000,
+      memberEventsDebounceMs: 10,
+      now: () => 555_000,
+    }));
+
+    const res = await dispatch(new Request("http://localhost/api/v1/members/events"));
+    expect(res.status).toBe(200);
+    const sse = new SseChunkReader(res.body!);
+    try {
+      expect(await sse.nextDataEvent()).toEqual({ type: "roster.ready", ts: 555_000 });
+
+      // Presence echo only emits fleet-roster + runtimes (no agent-metadata/accounts).
+      bus.publish("fleet-roster");
+      bus.publish("runtimes");
+      const echo = await sse.nextDataEvent<{ type: string; keys: string[] }>();
+      expect(echo.type).toBe("roster.changed");
+      expect(echo.keys).toEqual(["fleet-roster", "runtimes"]);
+
+      // Agent metadata update publishes agent-metadata alongside fleet-roster.
+      bus.publish("agent-metadata");
+      bus.publish("fleet-roster");
+      const meta = await sse.nextDataEvent<{ type: string; keys: string[] }>();
+      expect(meta.type).toBe("roster.changed");
+      expect(meta.keys).toEqual(["agent-metadata", "fleet-roster"]);
+
+      // Account mutation publishes account-roster key cleanly.
+      bus.publish("account-roster");
+      const acct = await sse.nextDataEvent<{ type: string; keys: string[] }>();
+      expect(acct.type).toBe("roster.changed");
+      expect(acct.keys).toEqual(["account-roster"]);
+    } finally {
+      await sse.cancel();
+    }
+  });
+
+  it("accounts mutation handler publishes accounts key to /api/v1/members/events", async () => {
+    const { gatewayChangeBus } = await import("@server/store/changeBus");
+    const { renameAccountLabel } = await import("@server/api/accountsHandlers");
+    const { Kind, Tier } = await import("@shared/types");
+    const { db } = await createSqliteFixture();
+
+    const dispatch = asLocalOperator(makeDispatch({
+      ...testLocalOperatorDeps,
+      db: async () => db,
+      canonicalDb: () => db,
+      changeBus: gatewayChangeBus,
+      authMode: "local-operator",
+      memberEventsHeartbeatMs: 60_000,
+      memberEventsDebounceMs: 10,
+      now: () => 555_001,
+    }));
+
+    const res = await dispatch(new Request("http://localhost/api/v1/members/events"));
+    expect(res.status).toBe(200);
+    const sse = new SseChunkReader(res.body!);
+    try {
+      expect(await sse.nextDataEvent()).toEqual({ type: "roster.ready", ts: 555_001 });
+
+      const revBefore = gatewayChangeBus.revision("account-roster");
+      await renameAccountLabel({
+        req: {
+          method: "PATCH",
+          path: "/api/v1/accounts/acc_1/label",
+          body: { label: "renamed-work" },
+          caller: {
+            kind: Kind.Human,
+            tier: Tier.Admin,
+            name: "Owner",
+            scopes: ["admin:*"],
+            isHumanOperator: true,
+          },
+        },
+        params: { id: "acc_1" },
+        deps: {
+          accountsProvider: {
+            renameAccount: async (id: string, label: string) => ({ id, label }),
+          },
+        },
+      } as unknown as Parameters<typeof renameAccountLabel>[0]);
+
+      expect(gatewayChangeBus.revision("account-roster")).toBeGreaterThan(revBefore);
+      const evt = await sse.nextDataEvent<{ type: string; keys: string[] }>();
+      expect(evt.type).toBe("roster.changed");
+      expect(evt.keys).toContain("account-roster");
     } finally {
       await sse.cancel();
     }

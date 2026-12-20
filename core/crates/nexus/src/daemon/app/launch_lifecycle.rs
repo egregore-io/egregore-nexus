@@ -17,8 +17,82 @@ impl AppState {
         caller_project: &str,
         owner: Option<&Caller>,
     ) -> Result<SpawnResponse, ContractError> {
+        let started = std::time::Instant::now();
+        let launch_trace_id = nexus_common::new_trace_id();
+        let req_agent = req.name.clone().unwrap_or_default();
+        let req_harness = format!("{:?}", req.kind);
+        let req_mode = if req.headless { "headless" } else { "headed" };
+        tracing::info!(
+            target: "nexus::launch",
+            event = "agent.launch.start",
+            trace_id = %launch_trace_id,
+            agent = %req_agent,
+            harness = %req_harness,
+            mode = req_mode,
+            project = %caller_project,
+            "starting agent launch"
+        );
         let auto_reply = req.auto_reply;
-        let response = Box::pin(self.launch_agent_inner(req, caller_project, owner)).await?;
+        let response = match Box::pin(self.launch_agent_inner(req, caller_project, owner)).await {
+            Ok(resp) => {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                tracing::info!(
+                    target: "nexus::launch",
+                    event = "agent.launch.ok",
+                    outcome = "ok",
+                    trace_id = %launch_trace_id,
+                    agent = %req_agent,
+                    session_id = %resp.session_id,
+                    harness = %req_harness,
+                    mode = req_mode,
+                    duration_ms = elapsed_ms,
+                    "agent launch succeeded"
+                );
+                tracing::info!(
+                    target: "nexus::launch",
+                    event = "launch.ok",
+                    outcome = "ok",
+                    trace_id = %launch_trace_id,
+                    agent = %req_agent,
+                    session_id = %resp.session_id,
+                    harness = %req_harness,
+                    mode = req_mode,
+                    duration_ms = elapsed_ms,
+                    "launch succeeded"
+                );
+                resp
+            }
+            Err(err) => {
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                tracing::error!(
+                    target: "nexus::launch",
+                    event = "agent.launch.fail",
+                    outcome = "fail",
+                    trace_id = %launch_trace_id,
+                    agent = %req_agent,
+                    harness = %req_harness,
+                    mode = req_mode,
+                    duration_ms = elapsed_ms,
+                    error = %err.message,
+                    error_code = %err.code,
+                    "agent launch failed"
+                );
+                tracing::error!(
+                    target: "nexus::launch",
+                    event = "launch.fail",
+                    outcome = "fail",
+                    trace_id = %launch_trace_id,
+                    agent = %req_agent,
+                    harness = %req_harness,
+                    mode = req_mode,
+                    duration_ms = elapsed_ms,
+                    error = %err.message,
+                    error_code = %err.code,
+                    "launch failed"
+                );
+                return Err(err);
+            }
+        };
         if let Some(mode) = auto_reply {
             if let Ok(Some(row)) = Sessions::new(&self.store)
                 .find_by_session_id(&response.session_id)
@@ -485,11 +559,64 @@ impl AppState {
             }
             return Ok(session);
         }
+        let resume_started = std::time::Instant::now();
+        let resume_trace_id = nexus_common::new_trace_id();
+        let resume_agent = row.display_name();
+        let resume_harness = row.agent.as_deref().unwrap_or("unknown").to_string();
+        let resume_mode = if row.transport.as_deref() == Some("pty") {
+            "headed"
+        } else {
+            "headless"
+        };
+        tracing::info!(
+            target: "nexus::launch",
+            event = "agent.resume.start",
+            trace_id = %resume_trace_id,
+            agent = %resume_agent,
+            session_id = %session,
+            harness = %resume_harness,
+            mode = resume_mode,
+            authority = ?authority,
+            "starting agent resume"
+        );
         let durable_needs_recovery =
             matches!(row.presence.as_deref(), Some("offline" | "not_responding"));
-        let (sid, outcome) = self
-            .ensure_via_two_stage(row.clone(), requested_key, authority)
-            .await?;
+        let queue_wait_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let (sid, outcome) = match self
+            .ensure_via_two_stage_with_queue_wait(
+                row.clone(),
+                requested_key,
+                authority,
+                Some(queue_wait_ms.clone()),
+            )
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                let total_ms = resume_started.elapsed().as_millis() as u64;
+                let waited_ms = queue_wait_ms
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    .min(total_ms);
+                let work_ms = total_ms.saturating_sub(waited_ms);
+                tracing::error!(
+                    target: "nexus::launch",
+                    event = "agent.resume.fail",
+                    outcome = "fail",
+                    trace_id = %resume_trace_id,
+                    agent = %resume_agent,
+                    session_id = %session,
+                    harness = %resume_harness,
+                    mode = resume_mode,
+                    duration_ms = total_ms,
+                    queue_wait_ms = waited_ms,
+                    work_ms = work_ms,
+                    error = %err.message,
+                    error_code = %err.code,
+                    "agent resume failed"
+                );
+                return Err(err);
+            }
+        };
         if row.is_agent() && matches!(outcome, EnsureOutcome::AlreadyLive) {
             if durable_needs_recovery {
                 self.mark_rebound_agent_live(&sid).await?;
@@ -497,6 +624,31 @@ impl AppState {
             self.make_live_agent_wakeable(&sid, &row.project, row.paused)
                 .await;
         }
+        let resume_outcome_label = if matches!(outcome, EnsureOutcome::AlreadyLive) {
+            "already_live"
+        } else {
+            "revived"
+        };
+        let total_ms = resume_started.elapsed().as_millis() as u64;
+        let waited_ms = queue_wait_ms
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .min(total_ms);
+        let work_ms = total_ms.saturating_sub(waited_ms);
+        tracing::info!(
+            target: "nexus::launch",
+            event = "agent.resume.ok",
+            outcome = "ok",
+            trace_id = %resume_trace_id,
+            agent = %resume_agent,
+            session_id = %sid,
+            harness = %resume_harness,
+            mode = resume_mode,
+            resume_outcome = resume_outcome_label,
+            duration_ms = total_ms,
+            queue_wait_ms = waited_ms,
+            work_ms = work_ms,
+            "agent resume ready"
+        );
         Ok(sid)
     }
 

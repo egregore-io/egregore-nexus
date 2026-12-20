@@ -194,6 +194,21 @@ impl ModelCatalog {
             .cloned()
     }
 
+    /// Match the live `agy` terminal footer line (e.g. `auto · Gemini 4 Neon · medium`) against
+    /// the discovered model catalog. Returns `Some` only on a unique match.
+    pub fn match_footer(&self, pane: &str) -> Option<&Selection> {
+        let mut matched: Option<&Selection> = None;
+        for entry in &self.0 {
+            if entry.matches_footer(pane) {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(entry);
+            }
+        }
+        matched
+    }
+
     pub fn json(&self) -> Value {
         let mut options = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -243,4 +258,26 @@ pub async fn discover() -> Option<ModelCatalog> {
         return None;
     }
     ModelCatalog::parse(std::str::from_utf8(&output.stdout).ok()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn match_footer_reads_live_selected_model_and_effort() {
+        let catalog = ModelCatalog::parse(
+            "gemini-4-neon-medium\tGemini 4 Neon (Medium)\n\
+             gemini-4-neon-high\tGemini 4 Neon (High)\n\
+             gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)\n",
+        )
+        .expect("catalog should parse");
+        let pane = "some output\n  auto · Gemini 4 Neon · medium\n";
+        let matched = catalog
+            .match_footer(pane)
+            .expect("footer should match selected model");
+        assert_eq!(matched.model_id, "gemini-4-neon");
+        assert_eq!(matched.effort, "medium");
+        assert!(catalog.match_footer("unrelated terminal text").is_none());
+    }
 }

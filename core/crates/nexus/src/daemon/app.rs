@@ -46,6 +46,7 @@ mod observed_adapter;
 mod observed_native;
 mod port_launch;
 mod presence_lifecycle;
+pub use presence_lifecycle::inspect_headed_setup_screen_text;
 mod revive;
 mod revive_headed;
 mod routing_recovery;
@@ -406,8 +407,12 @@ pub struct AppState {
     /// directory. Command workers must not reject a valid surviving bridge credential while its
     /// persistent identity capsule is still being materialized.
     boot_readiness: BootReadiness,
+    /// Boot barrier coordinating proxy supervisor readiness before boot adoption and startup
+    /// revive (`T-1683`). Defaults to `true` (settled) for tests and when proxy routing is
+    /// disabled; armed to `false` on daemon boot until `spawn_proxy_supervisor` settles.
+    proxy_boot_ready: Arc<tokio::sync::watch::Sender<bool>>,
     /// One coordinator per wiring. Construction is synchronous and does not enable observers.
-    model_reporting: Arc<ModelReporting>,
+    pub(crate) model_reporting: Arc<ModelReporting>,
     /// Live tracked subagents and `/proc` worker scanner registry.
     pub subagents: Arc<RuntimeSubagentRegistry>,
     /// One-way fence for graceful daemon shutdown. Once raised, command lanes finish only the
@@ -430,6 +435,18 @@ pub struct AppState {
     delivery_stuck_active: Arc<Mutex<HashSet<SessionId>>>,
     /// Per-session Stop epoch and in-flight Stop count fencing `command_worker` claims against Stop.
     stop_fence: Arc<SessionStopFence>,
+    /// Unified delivery-confirmation tracker (proxy first, else harness transcript JSON, T-1786).
+    pub delivery_confirmation: Arc<crate::daemon::delivery_confirmation::DeliveryConfirmationTracker>,
+    /// Shared activity-based liveness tracker across all harnesses (T-1147).
+    pub activity_liveness: Arc<crate::daemon::activity_liveness::ActivityLivenessTracker>,
+    /// Per-session active fast stop observation generation (T-1789): makes Repeat/Retry Stop
+    /// idempotent while a cancel is actively pending settlement.
+    pub(crate) pending_stop_observations: Arc<Mutex<HashMap<String, u64>>>,
+    /// Monotonic token generator for `pending_stop_observations`.
+    pub(crate) pending_stop_observation_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// Optional per-state override for how long `route_interrupt` waits for a turn to reach
+    /// `VerifiedIdle` after an adapter cancel error (used by tests; defaults to 2s).
+    pub(crate) stop_error_settle_window: Option<std::time::Duration>,
     /// Optional per-state override for prompt execution budget (used by integration tests).
     pub(crate) prompt_execution_timeout: Option<std::time::Duration>,
     /// The concrete agent service (present only on the [`AppState::wire`] path). The daemon's launch
@@ -457,11 +474,31 @@ pub struct AppState {
     auto_reply: Option<Arc<crate::daemon::auto_reply::AutoReplyEngine>>,
     /// Live operator-configurable per-agent / per-harness memory limits and launch env (`T-661`).
     pub(crate) agent_memory: Arc<std::sync::RwLock<nexus_common::AgentMemorySettings>>,
+    /// Allowlist of `nexus.db` tables explicitly registered for bounded 14-day retention pruning
+    /// (`T-1866`). Undeclared tables default to `Keep` and are never auto-pruned.
+    pub retention_registry: Arc<std::sync::RwLock<nexus_store::RetentionRegistry>>,
+    /// Dedicated `nexus.db` plugin storage engine (writer queue + SQLite authorizer, `T-1866`).
+    pub plugin_db: Option<Arc<nexus_store::PluginDbEngine>>,
+    /// Daemon-resident hot plugin lifecycle manager (`T-1866` Slice 3).
+    pub plugin_manager: Arc<crate::daemon::plugin_manager::PluginManager>,
+    /// Extension point runtime dispatcher + core `mcp.tools` grant engine (`T-1866` Slice 4).
+    pub plugin_runtime: Arc<crate::daemon::plugin_runtime::PluginRuntime>,
+    /// Shared live slot mirroring `plugin_runtime` into `DaemonAcpHost` and `PtySupervisor`.
+    shared_plugin_runtime:
+        Arc<std::sync::RwLock<Option<Arc<crate::daemon::plugin_runtime::PluginRuntime>>>>,
 }
 
 impl AppState {
     pub(crate) fn nexus_home(&self) -> &str {
         &self.nexus_home
+    }
+
+    /// True when the daemon's supervisor currently holds an attached `nexus-proxy` route for
+    /// `session` across any harness (`claude`, `codex`, `agy`, `opencode`, `hermes`, `pi`).
+    pub fn has_attached_proxy_route(&self, session: &SessionId) -> bool {
+        self.pty
+            .as_ref()
+            .is_some_and(|pty| pty.has_proxy_route(session))
     }
 
     /// Assemble `AppState` from pre-built port `Arc`s and the shared store + sink. The
@@ -519,14 +556,39 @@ impl AppState {
                 ws.gateway_stream_publisher(),
             ))
         });
+        ws.attach_subagents(subagents.clone());
+        let activity_liveness = Arc::new(
+            crate::daemon::activity_liveness::ActivityLivenessTracker::new(),
+        );
+        ws.attach_activity_liveness(activity_liveness.clone());
+        subagents.attach_activity_liveness(activity_liveness.clone());
+        let ws_bg_presence = ws.clone();
+        subagents.set_live_change_hook(move |runtime_id, has_live| {
+            ws_bg_presence.spawn_sync_background_work_presence(runtime_id, has_live);
+        });
         let identity_admin =
             IdentityAdminService::new(store.clone(), Arc::new(ws.clone()), admin.clone())
-                .with_subagents(subagents.clone());
+                .with_subagents(subagents.clone())
+                .with_turn_active_probe(ws.turn_active_probe());
         let transport_registry = TransportRegistry::new();
         let presence = PresenceWriter::new(
             store.clone(),
             Arc::new(ws.clone()),
             transport_registry.clone(),
+        );
+        let retention_registry = Arc::new(std::sync::RwLock::new(
+            nexus_store::RetentionRegistry::new(),
+        ));
+        let default_nexus_home = crate::daemon::lifecycle::nexus_home();
+        let plugin_manager = crate::daemon::plugin_manager::PluginManager::new(
+            default_nexus_home.clone(),
+            None,
+            retention_registry.clone(),
+        );
+        let plugin_runtime = crate::daemon::plugin_runtime::PluginRuntime::new(
+            plugin_manager.clone(),
+            plugin_manager.worker_pool().clone(),
+            crate::daemon::plugin_runtime::McpToolGrantEngine::new(),
         );
         AppState {
             acp_channel_registry: Arc::new(super::services::acp_channel::ChannelRegistry::default()),
@@ -547,9 +609,7 @@ impl AppState {
             identity_admin,
             presence,
             project,
-            nexus_home: crate::daemon::lifecycle::nexus_home()
-                .to_string_lossy()
-                .into_owned(),
+            nexus_home: default_nexus_home.to_string_lossy().into_owned(),
             heartbeat_ttl_ms: Config::default().heartbeat_ttl_ms,
             command_intent_retention_ms: Config::default().command_intent_retention_ms,
             reap_size_threshold_mb: Config::default().reap_size_threshold_mb,
@@ -567,6 +627,7 @@ impl AppState {
             compact_retry_not_before: Arc::new(Mutex::new(HashMap::new())),
             runtime_revive_gate: RuntimeReviveGate::default(),
             boot_readiness: BootReadiness::unmanaged(),
+            proxy_boot_ready: Arc::new(tokio::sync::watch::channel(true).0),
             command_worker_shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_requested: Arc::new(tokio::sync::Notify::new()),
             presence_reconciler_shutdown: tokio_util::sync::CancellationToken::new(),
@@ -577,6 +638,13 @@ impl AppState {
             setup_screen_active: Arc::new(Mutex::new(HashSet::new())),
             delivery_stuck_active: Arc::new(Mutex::new(HashSet::new())),
             stop_fence: Arc::default(),
+            delivery_confirmation: Arc::new(
+                crate::daemon::delivery_confirmation::DeliveryConfirmationTracker::new(),
+            ),
+            activity_liveness,
+            pending_stop_observations: Arc::new(Mutex::new(HashMap::new())),
+            pending_stop_observation_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            stop_error_settle_window: None,
             prompt_execution_timeout: None,
             agent_concrete: None,
             pty: None,
@@ -585,7 +653,34 @@ impl AppState {
             headed_acp_requests: None,
             auto_reply: None,
             agent_memory: Arc::new(std::sync::RwLock::new(Config::default().agent_memory)),
+            retention_registry,
+            plugin_db: None,
+            plugin_manager,
+            shared_plugin_runtime: Arc::new(std::sync::RwLock::new(Some(plugin_runtime.clone()))),
+            plugin_runtime,
         }
+    }
+
+    /// Attach a [`nexus_store::PluginDbEngine`] explicitly (mainly for tests).
+    pub fn with_plugin_db(mut self, engine: Arc<nexus_store::PluginDbEngine>) -> Self {
+        self.plugin_db = Some(engine.clone());
+        self.plugin_manager = crate::daemon::plugin_manager::PluginManager::new(
+            std::path::PathBuf::from(&self.nexus_home),
+            Some(engine),
+            self.retention_registry.clone(),
+        );
+        self.plugin_runtime = crate::daemon::plugin_runtime::PluginRuntime::new(
+            self.plugin_manager.clone(),
+            self.plugin_manager.worker_pool().clone(),
+            self.plugin_runtime.mcp_grants().clone(),
+        );
+        if let Ok(mut guard) = self.shared_plugin_runtime.write() {
+            *guard = Some(self.plugin_runtime.clone());
+        }
+        if let Some(pty) = &self.pty {
+            pty.attach_plugin_runtime(self.plugin_runtime.clone());
+        }
+        self
     }
 
     /// Attach the daemon-owned durable hook decision broker (`T-118` / `T-341`).
@@ -597,9 +692,13 @@ impl AppState {
             agent.attach_acp_host(Arc::new(acp_host::DaemonAcpHost {
                 store: self.store.clone(),
                 broker: broker.clone(),
+                nexus_home: std::path::PathBuf::from(self.nexus_home()),
+                plugin_runtime: self.shared_plugin_runtime.clone(),
+                pty: self.pty.clone(),
             }));
         }
         if let Some(pty) = &self.pty {
+            pty.attach_plugin_runtime(self.plugin_runtime.clone());
             if let Some(wiring) = &self.loop_wiring {
                 broker.attach_delivery_bell(wiring.bell.clone());
             }
@@ -1159,7 +1258,7 @@ impl AppState {
         config: &Config,
         registry: nexus_agent::AdapterRegistry,
     ) -> Self {
-        Self::wire_pty_inner(store, config, None, registry, None)
+        Self::wire_pty_inner(store, config, None, registry, None, false)
     }
 
     /// Production PTY-native wiring with an optional daemon-to-gateway stream publisher. Tests and
@@ -1185,12 +1284,35 @@ impl AppState {
         gateway_stream: Option<crate::daemon::gateway_stream_socket::GatewayStreamPublisher>,
         hook_decisions: Option<Arc<crate::daemon::hook_decisions::HookDecisionBroker>>,
     ) -> Self {
+        Self::wire_pty_for_daemon_boot(store, config, gateway_stream, hook_decisions, false)
+    }
+
+    /// Production daemon boot wiring with an optional proxy-boot readiness gate (`T-1683`).
+    ///
+    /// When `wait_for_proxy_boot` is `true`, boot adoption and startup revive wait (bounded)
+    /// until [`Self::mark_proxy_boot_settled`] is called after the proxy supervisor completes its
+    /// initial readiness check, while [`Self::wait_for_runtime_identity_ready`] still unblocks
+    /// immediately once directory restoration finishes.
+    pub fn wire_pty_for_daemon_boot(
+        store: Arc<Store>,
+        config: &Config,
+        gateway_stream: Option<crate::daemon::gateway_stream_socket::GatewayStreamPublisher>,
+        hook_decisions: Option<Arc<crate::daemon::hook_decisions::HookDecisionBroker>>,
+        wait_for_proxy_boot: bool,
+    ) -> Self {
         let mut registry = nexus_agent::AdapterRegistry::with_builtins();
         nexus_harness_antigravity::register(&mut registry);
         nexus_harness_claude::register(&mut registry);
         nexus_harness_codex::register(&mut registry);
         crate::spawn_spec::install_spawn_specs(&mut registry);
-        Self::wire_pty_inner(store, config, gateway_stream, registry, hook_decisions)
+        Self::wire_pty_inner(
+            store,
+            config,
+            gateway_stream,
+            registry,
+            hook_decisions,
+            wait_for_proxy_boot,
+        )
     }
 
     fn wire_pty_inner(
@@ -1199,6 +1321,7 @@ impl AppState {
         gateway_stream: Option<crate::daemon::gateway_stream_socket::GatewayStreamPublisher>,
         registry: nexus_agent::AdapterRegistry,
         hook_decisions: Option<Arc<crate::daemon::hook_decisions::HookDecisionBroker>>,
+        wait_for_proxy_boot: bool,
     ) -> Self {
         use nexus_agent::Agent;
         use nexus_identity::Identity;
@@ -1256,24 +1379,38 @@ impl AppState {
                 store.clone(),
                 gateway_stream_publisher.clone(),
             )
-            .with_agent_memory(agent_memory),
+            .with_agent_memory(agent_memory)
+            .with_nexus_home(
+                std::path::Path::new(&config.db_path)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_else(nexus_common::resolve_nexus_home),
+            ),
         );
         let subagents = supervisor.subagents();
 
-        // (4) Wrap all three backends in a RoutingTurnExec (priority: codex → PTY → ACP):
-        //   - codex app-server sessions (`turn/start` RPC)
-        //   - PTY/tmux sessions (bracketed-paste write)
-        //   - headless ACP sessions (default)
-        // This is the daemon's single turn-executor.
+        // (4) Wrap all three backends in a RoutingTurnExec routed through the daemon-internal
+        // ACP session port (headed Claude/agy/Hermes via headed_acp, headed OpenCode via its
+        // native bridge, headed Codex via CodexAcpSessionPort, headless via native ACP; owners
+        // without ACP are refused with no raw PTY fallback).
+        let headed_acp_requests = Arc::new(std::sync::OnceLock::new());
         let routing_turn_exec = Arc::new(
             crate::daemon::routing_turn_exec::RoutingTurnExec::new(
                 supervisor.codex_transport(),
                 supervisor.transport(),
                 agent_svc.clone(),
             )
-            .with_supervisor(supervisor.clone()),
+            .with_supervisor(supervisor.clone())
+            .with_identity(identity.clone())
+            .with_daemon_acp_sessions(
+                agent_svc.clone(),
+                gateway_stream_publisher.clone(),
+                headed_acp_requests.clone(),
+            ),
         );
         let codex_setup_hook_slot = routing_turn_exec.codex_setup_hook_slot();
+        let sign_in_hook_slot = routing_turn_exec.sign_in_hook_slot();
         let turn_exec: Arc<dyn AgentTurnExecutionPort> = routing_turn_exec;
         // Live protocol attachment follows the same existing headed ownership, independently of
         // legacy text delivery. Bound-but-unsupported never starts a hidden headless backend.
@@ -1284,7 +1421,6 @@ impl AppState {
             .codex_transport()
             .acp_session_port_from_setting(headed_acp_setting.as_deref())
             .expect("invalid trusted headed ACP startup setting");
-        let headed_acp_requests = Arc::new(std::sync::OnceLock::new());
         let acp_sessions = Arc::new(
             super::routed_acp_sessions::RoutedAcpSessionPort::new(
                 supervisor.transport(),
@@ -1325,8 +1461,68 @@ impl AppState {
             ),
         ));
         state.install_codex_setup_hooks(&supervisor, &codex_setup_hook_slot);
+        crate::daemon::auth_sign_in::install_headless_sign_in_observers(&state, &sign_in_hook_slot);
+        // Always arm the independent plugin storage-migration readiness barrier before
+        // `spawn_boot_respawn()` runs (even when `NEXUS_PROXY_ENABLED=0`) so no launch, restore,
+        // revive, or plugin dispatch can race ahead of post-IPC `boot_reconcile()`.
+        state.plugin_manager.arm_boot_migration_barrier();
+        if wait_for_proxy_boot {
+            state.proxy_boot_ready.send_replace(false);
+        }
+        // Post-commit retry lane. Do not keep a stopped daemon or disabled
+        // worker alive. A lost ACK remains pending across process restarts.
+        let weak_store = Arc::downgrade(&state.store);
+        let weak_runtime = Arc::downgrade(&state.plugin_runtime);
+        tokio::spawn(async move {
+            let mut delay = 250;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                let (Some(store), Some(runtime)) = (weak_store.upgrade(), weak_runtime.upgrade()) else { break; };
+                delay = match runtime.apply_inbox_receipts(&store).await {
+                    Ok(32) => 5,
+                    Ok(_) => 250,
+                    Err(error) => {
+                        tracing::warn!(target:"nexus::delivery", event="delivery.inbox.retry", %error);
+                        (delay * 2).clamp(1000, 30000)
+                    }
+                };
+            }
+        });
         state.spawn_boot_respawn();
         state
+    }
+
+    /// Signal that initial proxy supervisor startup has settled (ready, unavailable, or disabled)
+    /// so boot adoption and startup revive can proceed (`T-1683`).
+    pub fn mark_proxy_boot_settled(&self) {
+        self.proxy_boot_ready.send_replace(true);
+    }
+
+    /// Whether the boot-time proxy readiness barrier has settled.
+    pub fn is_proxy_boot_settled(&self) -> bool {
+        *self.proxy_boot_ready.borrow()
+    }
+
+    /// Wait up to `budget` for initial proxy supervisor startup to settle before reviving or
+    /// adopting agents (`T-1683`). Returns `true` when settled, `false` on timeout or shutdown.
+    pub async fn wait_for_proxy_boot_ready(&self, budget: std::time::Duration) -> bool {
+        let mut rx = self.proxy_boot_ready.subscribe();
+        if *rx.borrow_and_update() {
+            return true;
+        }
+        tokio::select! {
+            res = rx.wait_for(|ready| *ready) => res.is_ok(),
+            _ = self.startup_revive.shutdown.cancelled() => false,
+            _ = tokio::time::sleep(budget) => {
+                tracing::warn!(
+                    target: "nexus::proxy",
+                    event = "proxy.boot_wait_timeout",
+                    budget_ms = budget.as_millis() as u64,
+                    "timed out waiting for proxy supervisor readiness on boot; proceeding with startup revive"
+                );
+                false
+            }
+        }
     }
 
     /// The shared assembly of [`AppState::wire_with_registry`] and [`AppState::wire_with_turn_exec`]:
@@ -1423,6 +1619,37 @@ impl AppState {
             subagents,
         );
         state.boot_readiness = BootReadiness::pending();
+        if let Some(persistent_path) = state.store.persistent_db_path() {
+            if let Some(parent) = persistent_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                state.nexus_home = parent.to_string_lossy().into_owned();
+            }
+            match nexus_store::PluginDbEngine::open(persistent_path) {
+                Ok(engine) => state.plugin_db = Some(engine),
+                Err(err) => {
+                    tracing::warn!(
+                        path = %persistent_path.display(),
+                        error = %err,
+                        "failed to open nexus.db plugin storage engine"
+                    );
+                }
+            }
+            state.plugin_manager = crate::daemon::plugin_manager::PluginManager::new(
+                std::path::PathBuf::from(&state.nexus_home),
+                state.plugin_db.clone(),
+                state.retention_registry.clone(),
+            );
+            state.plugin_runtime = crate::daemon::plugin_runtime::PluginRuntime::new(
+                state.plugin_manager.clone(),
+                state.plugin_manager.worker_pool().clone(),
+                state.plugin_runtime.mcp_grants().clone(),
+            );
+            if let Ok(mut guard) = state.shared_plugin_runtime.write() {
+                *guard = Some(state.plugin_runtime.clone());
+            }
+            if let Some(pty) = &state.pty {
+                pty.attach_plugin_runtime(state.plugin_runtime.clone());
+            }
+        }
         state.wire_auto_reply(&bus_svc, agent_concrete.as_ref(), message_hooks);
         state.presence = state
             .presence
@@ -1489,6 +1716,12 @@ impl AppState {
                     .and_then(|agent| agent.agent_memory())
             })
             .unwrap_or_else(|| Arc::new(std::sync::RwLock::new(config.agent_memory.clone())));
+        if let Some(parent) = std::path::Path::new(&config.db_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            state.nexus_home = parent.to_string_lossy().into_owned();
+        }
         state.agent_concrete = agent_concrete;
         state.pty = pty;
         // Native health is reported with the actual transport handles mounted. The detector
@@ -1785,6 +2018,15 @@ impl AppState {
         }
         state["version"] = serde_json::json!(1);
         state["binding"] = before;
+        super::services::session_history::enrich_acp_state(self, &req.agent_id, &session, &mut state)
+            .await;
+        super::services::session_background::enrich_acp_state(
+            self,
+            &req.agent_id,
+            &session,
+            &mut state,
+        )
+        .await;
         Ok(state)
     }
 
@@ -1800,13 +2042,17 @@ impl AppState {
             .runtime_revive_gate
             .acquire_for_runtime(Some(&req.agent_id), &session)
             .await;
-        let required_action = (req.method == "session/cancel").then_some("stop");
+        let is_read_only =
+            super::services::session_background::is_read_only_background_method(&req.method);
+        let required_action = (req.method == "session/cancel"
+            || req.method == nexus_contracts::background_ops::NEXUS_SESSION_BACKGROUND_TASKS_STOP)
+            .then_some("stop");
         let grant = authorized_grant_for_action(
             &self.store,
             caller,
             &req.agent_id,
             &session,
-            true,
+            !is_read_only,
             required_action,
         )
         .await?;
@@ -1828,8 +2074,42 @@ impl AppState {
                 message: "expected sessionId, modelId and optional effort".into(),
             })?;
         }
-        let call = self.agent.acp_call(&session, &req.method, req.params);
-        let response = if req.method == nexus_contracts::headed_models::QUEUE_MODEL_SWITCH {
+        let explicit_model_pick_candidate = match req.method.as_str() {
+            "session/set_model" => req
+                .params
+                .get("modelId")
+                .and_then(|v| v.as_str())
+                .map(|m| (None, m.to_owned())),
+            "session/set_config_option" => {
+                let config_id = req.params.get("configId").and_then(|v| v.as_str());
+                let value = req.params.get("value").and_then(|v| v.as_str());
+                match (config_id, value) {
+                    (Some(cid), Some(val)) => Some((Some(cid.to_owned()), val.to_owned())),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let response = if super::services::session_history::is_history_method(&req.method) {
+            super::services::session_history::execute_history_call(
+                self,
+                caller,
+                &req.agent_id,
+                &session,
+                &req.method,
+                req.params,
+            )
+            .await?
+        } else if super::services::session_background::is_background_method(&req.method) {
+            super::services::session_background::execute_background_call(
+                self,
+                &req.agent_id,
+                &session,
+                &req.method,
+                req.params,
+            )
+            .await?
+        } else if req.method == nexus_contracts::headed_models::QUEUE_MODEL_SWITCH {
             use super::services::acp_session::{configure_check, MODEL_SWITCH_CHECK};
             let check = configure_check(
                 self,
@@ -1838,9 +2118,10 @@ impl AppState {
                 session.clone(),
                 grant,
             );
+            let call = self.agent.acp_call(&session, &req.method, req.params);
             MODEL_SWITCH_CHECK.scope(check, call).await?
         } else {
-            call.await?
+            self.agent.acp_call(&session, &req.method, req.params).await?
         };
         let after = binding(&self.store, &req.agent_id, &session).await?;
         if before != after {
@@ -1850,8 +2131,43 @@ impl AppState {
             }
             .into());
         }
+        let acp_state = self.agent.acp_state(&session).await.ok();
+        if let Some((config_id, value)) = explicit_model_pick_candidate {
+            let is_model_pick = match config_id.as_deref() {
+                None => true,
+                Some("model") => true,
+                Some(cid) => acp_state
+                    .as_ref()
+                    .and_then(|state| state["session"]["configOptions"].as_array())
+                    .is_some_and(|opts| {
+                        opts.iter().any(|opt| {
+                            opt["id"].as_str() == Some(cid)
+                                && opt["category"].as_str() == Some("model")
+                        })
+                    }),
+            };
+            if is_model_pick {
+                if let Ok(Some(row)) = Sessions::new(&self.store).find_by_session_id(&session).await
+                {
+                    if row.agent.as_deref() == Some("codex") {
+                        if let Err(err) =
+                            nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&self.store)
+                                .set_explicit_model(&session, Some(&value))
+                                .await
+                        {
+                            tracing::warn!(
+                                target: "nexus::acp_session",
+                                session = %session,
+                                error = %err,
+                                "failed to persist explicit Codex model pick"
+                            );
+                        }
+                    }
+                }
+            }
+        }
         if let Some(publisher) = self.ws.gateway_stream_publisher() {
-            if let Ok(mut state) = self.agent.acp_state(&session).await {
+            if let Some(mut state) = acp_state {
                 state["version"] = serde_json::json!(1);
                 state["binding"] = after;
                 publisher.publish_session_model_state(&session.0, Some(&req.agent_id), state);

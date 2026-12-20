@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS bus_consumers(
 );
 CREATE TABLE IF NOT EXISTS bus_channels(
   channel TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('normal','ephemeral')),
-  owner TEXT NOT NULL, project TEXT, created_at INTEGER
+  owner TEXT NOT NULL, project TEXT, created_at INTEGER, updated_at INTEGER
 );
 INSERT OR IGNORE INTO bus_channels(channel,kind,owner) VALUES
  ('sys.delivery.expired','ephemeral','system'),
@@ -16,6 +16,7 @@ INSERT OR IGNORE INTO bus_channels(channel,kind,owner) VALUES
  ('sys.permissions','ephemeral','system');
 CREATE TABLE IF NOT EXISTS bus_subscribers(
   channel TEXT NOT NULL, consumer TEXT NOT NULL, team TEXT, subscribed_at INTEGER,
+  updated_at INTEGER,
   PRIMARY KEY(channel,consumer)
 );
 CREATE TABLE IF NOT EXISTS bus_positions(
@@ -105,4 +106,4 @@ END;
 -- Existing unacknowledged work survives an in-place upgrade.
 INSERT OR IGNORE INTO bus_positions(id,message_id,consumer,expires)
  SELECT lower(hex(randomblob(16))),message_id,recipient_agent_id,created_at+1800000
- FROM delivery_obligations ORDER BY created_at,message_id;
+ FROM delivery_obligations WHERE state <> 'delivered' ORDER BY created_at,message_id;

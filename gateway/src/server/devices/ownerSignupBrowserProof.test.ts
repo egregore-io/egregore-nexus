@@ -12,6 +12,7 @@ import { signUpOwnerPasskey } from "../../app/deviceAuth";
 import { initSchema } from "@server/conversation/store";
 import { loadOrCreateNodeSigningIdentity } from "@server/peer/nodeIdentity";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
 import { makeDispatch } from "../../routes/api/v1/$";
 import { sha256Buffer } from "./crypto";
 import { DeviceSessionHub } from "./sessionHub";
@@ -40,6 +41,7 @@ async function makeTestGateway() {
   });
   await initSchema(db);
   await migrateGatewayStore(db);
+  await applyDomain2DurableTestSchema(db);
   const signing = loadOrCreateNodeSigningIdentity({
     nexusHome: dir,
     readMachineId: () => `t1230-${dir}`,

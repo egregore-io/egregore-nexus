@@ -12,6 +12,7 @@
     "#gateway-sqlite-worker": "./scripts/sqlite-worker.mjs"
   },
   "files": [
+    "config/relays.json",
     "dist-gateway/headless.mjs",
     "dist-gateway/sqlite-worker.mjs",
     "dist-gateway/THIRD_PARTY_NOTICES.txt",

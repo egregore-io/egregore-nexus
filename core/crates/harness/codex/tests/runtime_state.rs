@@ -33,6 +33,7 @@ fn revive_seed_prefers_persisted_codex_thread_and_home() {
         tmux_session: None,
         rollout_path: None,
         launch_config_digest: None,
+        explicit_model: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -69,6 +70,7 @@ fn revive_seed_ignores_loopback_endpoint_as_a_filesystem_path() {
         tmux_session: None,
         rollout_path: None,
         launch_config_digest: None,
+        explicit_model: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -116,6 +118,7 @@ fn revive_seed_extracts_state_dir_from_shared_codex_app_server_socket() {
         tmux_session: None,
         rollout_path: None,
         launch_config_digest: None,
+        explicit_model: None,
         created_at: 1,
         updated_at: 1,
     };
@@ -140,6 +143,7 @@ fn revive_viewer_backend_preserves_the_persisted_spawn_mode() {
         tmux_session: None,
         rollout_path: None,
         launch_config_digest: None,
+        explicit_model: None,
         created_at: 1,
         updated_at: 1,
     };

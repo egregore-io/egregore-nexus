@@ -418,6 +418,9 @@ impl AcpSender {
     pub fn revoke(&self) {
         self.scope.revoke();
     }
+    pub fn is_revoked(&self) -> bool {
+        self.scope.revoked.load(Ordering::Acquire)
+    }
 }
 
 /// Owned live read side plus cloneable, scope-bound sender. Drop is synchronous

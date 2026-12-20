@@ -225,6 +225,10 @@ pub struct LaunchArgs {
     /// Per-agent auto-reply setting (`off`|`humans`|`all`; defaults to `humans` headless, `off` headed).
     #[arg(long = "auto-reply", value_parser = parse::auto_reply)]
     pub auto_reply: Option<AutoReplyMode>,
+    /// Optional path to a JSON file containing a bounded LaunchConfig v1 payload
+    /// (settings, non-Hub MCP servers, Hub grants, skills, and standing instructions).
+    #[arg(long = "launch-config-file", value_name = "path")]
+    pub launch_config_file: Option<std::path::PathBuf>,
 }
 
 /// `nexus register` — bind an ALREADY-RUNNING harness process to the bus (register-once;
@@ -419,6 +423,16 @@ pub async fn launch(store: &StoreClient, read: &ReadClient, a: LaunchArgs, json:
                 return ExitCode::from(2);
             }
         };
+    let launch_config = match a.launch_config_file.as_ref() {
+        Some(path) => match read_launch_config_file(path) {
+            Ok(cfg) => Some(cfg),
+            Err(message) => {
+                eprintln!("error: {message}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
     let spawn_req = SpawnRequest {
         kind: a.kind.clone(),
         name: request_name.clone(),
@@ -432,7 +446,7 @@ pub async fn launch(store: &StoreClient, read: &ReadClient, a: LaunchArgs, json:
         headless: matches!(mode, Mode::Headless),
         backend: Some(a.backend.clone()),
         auto_reply: a.auto_reply,
-        launch_config: None,
+        launch_config,
     };
     let session_id = match store
         .command::<_, SpawnResponse>(nexus_store::command_kinds::harness::LAUNCH, &spawn_req)
@@ -927,6 +941,19 @@ pub fn build_spawn_request(
         auto_reply: None,
         launch_config: None,
     }
+}
+
+/// Read and validate a `LaunchConfig` JSON file passed via `--launch-config-file`.
+pub(crate) fn read_launch_config_file(
+    path: &std::path::Path,
+) -> Result<nexus_contracts::LaunchConfig, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|err| format!("failed to read --launch-config-file {}: {err}", path.display()))?;
+    let cfg: nexus_contracts::LaunchConfig = serde_json::from_str(&raw)
+        .map_err(|err| format!("invalid JSON in --launch-config-file {}: {err}", path.display()))?;
+    cfg.validate(&[])
+        .map_err(|err| format!("invalid launchConfig in {}: {err}", path.display()))?;
+    Ok(cfg)
 }
 
 // ── launch_mode unit tests ────────────────────────────────────────────────────────────────────────

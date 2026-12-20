@@ -237,12 +237,12 @@ fn hook_script_never_approves_pre_tool_use_and_outputs_empty_stdout() {
 
     let script = render_hook_script(&paths);
     assert!(
-        !script.contains("\"decision\""),
-        "PreToolUse observer must never emit a permission decision: {script}"
+        script.contains("hook-decisions"),
+        "T-1918 PreToolUse hook must route decisions through Nexus HookDecisionBroker: {script}"
     );
     assert!(
-        !script.contains("allow"),
-        "PreToolUse observer must never blanket-approve tool calls: {script}"
+        script.contains("\"plan\""),
+        "T-1918 PreToolUse hook must preserve --mode plan by skipping broker approval: {script}"
     );
 
     #[cfg(unix)]
@@ -267,6 +267,9 @@ fn hook_script_never_approves_pre_tool_use_and_outputs_empty_stdout() {
 
         let mut child = Command::new(&paths.hook_script_path)
             .arg("PreToolUse")
+            .env_remove("NEXUS_HOOK_DECISIONS_ENDPOINT")
+            .env_remove("NEXUS_STATE_DIR")
+            .env_remove("NEXUS_HOME")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -6267,6 +6270,7 @@ fn sample_mcp_hub_config() -> nexus_common::McpHubLaunchConfig {
         hub_url: "http://127.0.0.1:41999/mcp".to_string(),
         token: "nxmcp_test_t1135_r1".to_string(),
         suppressed_servers: vec![],
+        auto_approve_tools: Vec::new(),
     }
 }
 

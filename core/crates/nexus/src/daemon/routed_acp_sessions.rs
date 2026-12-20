@@ -16,6 +16,7 @@ pub struct RoutedAcpSessionPort {
     priority: Option<Arc<dyn AcpSessionPort>>,
     headed_updates: Option<super::gateway_stream_socket::GatewayStreamPublisher>,
     headed_requests: Option<Arc<OnceLock<Arc<dyn super::headed_acp::HeadedRequestPort>>>>,
+    internal_headed_dispatch: bool,
 }
 
 impl RoutedAcpSessionPort {
@@ -31,7 +32,16 @@ impl RoutedAcpSessionPort {
             priority: None,
             headed_updates: None,
             headed_requests: None,
+            internal_headed_dispatch: false,
         }
+    }
+
+    /// Trusted daemon-internal dispatch mode: uses internal attachment ownership (so daemon bus
+    /// delivery never evicts an external client's live ACP attachment) and internal native bridge
+    /// hooks. Never enabled on external client-facing `acp_sessions`.
+    pub fn with_internal_headed_dispatch(mut self) -> Self {
+        self.internal_headed_dispatch = true;
+        self
     }
 
     /// Trusted startup grant for the harness-neutral headed bridge. A headed binding whose own
@@ -133,17 +143,31 @@ impl AcpSessionPort for RoutedAcpSessionPort {
                         .headed_requests
                         .as_ref()
                         .and_then(|slot| slot.get().cloned());
-                    let attachment = super::headed_acp::attach_with_requests(
-                        port,
-                        target,
-                        super::headed_acp::HeadedUpdateSource::from_publisher(
-                            updates,
-                            &target.session_id.0,
-                        ),
-                        requests,
-                    )?;
+                    let updates_src = super::headed_acp::HeadedUpdateSource::from_publisher(
+                        updates,
+                        &target.session_id.0,
+                    );
+                    let attachment = if self.internal_headed_dispatch {
+                        super::headed_acp::attach_internal_with_requests(
+                            port,
+                            target,
+                            updates_src,
+                            requests,
+                        )?
+                    } else {
+                        super::headed_acp::attach_with_requests(
+                            port,
+                            target,
+                            updates_src,
+                            requests,
+                        )?
+                    };
                     // Ownership has been acquired; retirement of this registration revokes it.
-                    input.own_attachment(&attachment);
+                    if self.internal_headed_dispatch {
+                        input.own_internal_attachment(&attachment);
+                    } else {
+                        input.own_attachment(&attachment);
+                    }
                     attachment
                 }
                 other => other?,

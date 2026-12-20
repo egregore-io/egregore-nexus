@@ -14593,3 +14593,52 @@ async fn busy_headed_agy_main_composer_types_without_escape_or_turn_stop() {
         assert!(!recorded.iter().any(|bytes| bytes.as_slice() == b"\x03"));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn desktop_cli_follows_verified_current_across_swaps() {
+    use std::os::unix::fs::symlink;
+    let home = tempfile::tempdir().unwrap();
+    let base = home.path().canonicalize().unwrap();
+    let current = base.join("current");
+    let active = base.join("desktop-057-next-demo");
+    let next = base.join("desktop-058-next-demo");
+    let binary = active.join("runtime/bin/nexus");
+    let alias = current.join("runtime/bin/nexus");
+    for release in [&active, &next] {
+        std::fs::create_dir_all(release.join("runtime/bin")).unwrap();
+        std::fs::write(release.join("runtime/bin/nexus"), b"fixture").unwrap();
+    }
+    let exe = binary.to_str().unwrap();
+    assert_eq!(launch_cli(exe), exe);
+    symlink(&active, &current).unwrap();
+    let env = with_nexus_cli_path(Vec::new(), exe);
+    let captured = Path::new(&env.iter().find(|(key, _)| key == "NEXUS_CLI").unwrap().1);
+    assert_eq!(captured, alias);
+    let bus = codex_appserver_bus_mcp(exe, "demo", "sample", "test");
+    assert_eq!(Path::new(&bus.command), alias);
+    let path = &env.iter().find(|(key, _)| key == "PATH").unwrap().1;
+    assert_eq!(
+        std::env::split_paths(path).next(),
+        alias.parent().map(Path::to_owned)
+    );
+    let stable = alias.parent().unwrap().display();
+    let raw = binary.parent().unwrap().display();
+    let inherited = format!("{stable}:/usr/bin:{raw}:{stable}:/bin");
+    assert_eq!(
+        launch_path(alias.to_str().unwrap(), exe, &inherited).unwrap(),
+        format!("{stable}:/usr/bin:/bin")
+    );
+    for target in [&next, &active] {
+        symlink(target, base.join("stage")).unwrap();
+        std::fs::rename(base.join("stage"), &current).unwrap();
+        assert_eq!(
+            captured.canonicalize().unwrap(),
+            target.join("runtime/bin/nexus")
+        );
+        if target == &next {
+            assert_eq!(launch_cli(exe), exe);
+        }
+    }
+    assert_eq!(launch_cli("/opt/nexus/bin/nexus"), "/opt/nexus/bin/nexus");
+}

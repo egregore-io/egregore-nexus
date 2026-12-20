@@ -1,7 +1,7 @@
 // T-898 slice 2: operator-only Gateway routes that are thin proxies to the slice-1 daemon IPC
 // `local.system.*` query methods.
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { seedDb } from "@drizzle/__mocks__/seedDb";
+import { seedDb } from "@drizzle/fixtures/seedDb";
 import type { ReadDb } from "@drizzle/client";
 import { Kind, Tier } from "@shared/types";
 import { localOperatorCaller } from "@server/auth/webAuthMode";

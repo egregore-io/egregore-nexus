@@ -65,34 +65,118 @@ pub(crate) struct StatuslineActiveModel {
 pub(super) struct ClaudeTurnAncestry {
     pub(super) prompt_id: Option<String>,
     pub(super) nodes: HashMap<String, ClaudeTurnAncestor>,
+    pub(super) seen_message_ids: HashSet<String>,
+    pub(super) parents_with_children: HashSet<String>,
     pub(super) bytes: usize,
     pub(super) exhausted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClaudeTurnAncestorKind {
+    Input,
+    Assistant,
+    Link,
 }
 
 pub(super) struct ClaudeTurnAncestor {
     pub(super) at_ms: u64,
     pub(super) message_id: Option<String>,
+    pub(super) kind: ClaudeTurnAncestorKind,
 }
 
 impl ClaudeTurnAncestry {
-    pub(super) fn insert(&mut self, record: &ClaudeNativeTurnRecord, message_id: Option<&str>) {
+    pub(super) fn insert(
+        &mut self,
+        record: &ClaudeNativeTurnRecord,
+        message_id: Option<&str>,
+        kind: ClaudeTurnAncestorKind,
+    ) {
         if self.nodes.contains_key(&record.record_id) {
             self.exhausted = true;
             return;
         }
-        let bytes = record.record_id.len() + message_id.map_or(0, str::len);
+        let parent_bytes = record
+            .parent_record_id
+            .as_deref()
+            .filter(|p| !self.parents_with_children.contains(*p))
+            .map_or(0, str::len);
+        let msg_set_bytes = message_id
+            .filter(|m| !self.seen_message_ids.contains(*m))
+            .map_or(0, str::len);
+        let bytes = record.record_id.len()
+            + message_id.map_or(0, str::len)
+            + parent_bytes
+            + msg_set_bytes;
         if self.nodes.len() >= 4096 || bytes > 262_144usize.saturating_sub(self.bytes) {
             self.exhausted = true;
             return;
         }
         self.bytes += bytes;
+        if let Some(parent_id) = record.parent_record_id.as_ref() {
+            self.parents_with_children.insert(parent_id.clone());
+        }
+        if let Some(mid) = message_id {
+            self.seen_message_ids.insert(mid.to_owned());
+        }
         self.nodes.insert(
             record.record_id.clone(),
             ClaudeTurnAncestor {
                 at_ms: record.at_ms,
                 message_id: message_id.map(str::to_owned),
+                kind,
             },
         );
+    }
+
+    pub(super) fn observe_pre_hook_record(&mut self, record: &ClaudeNativeTurnRecord) {
+        match &record.kind {
+            ClaudeNativeTurnRecordKind::Input { prompt_id } => {
+                if self.prompt_id.as_deref() != Some(prompt_id.as_str()) {
+                    *self = ClaudeTurnAncestry {
+                        prompt_id: Some(prompt_id.clone()),
+                        ..Default::default()
+                    };
+                } else if !self.nodes.contains_key(&record.record_id) {
+                    // Two distinct native roots for one pending prompt ID are ambiguous.
+                    self.exhausted = true;
+                }
+                self.insert(record, None, ClaudeTurnAncestorKind::Input);
+            }
+            ClaudeNativeTurnRecordKind::Assistant { message_id } => {
+                if self.exhausted || self.prompt_id.is_none() {
+                    return;
+                }
+                if self.nodes.contains_key(&record.record_id) {
+                    self.exhausted = true;
+                    return;
+                }
+                let has_parent = record
+                    .parent_record_id
+                    .as_ref()
+                    .is_some_and(|parent| self.nodes.contains_key(parent));
+                if has_parent {
+                    self.insert(record, Some(message_id), ClaudeTurnAncestorKind::Assistant);
+                }
+            }
+            ClaudeNativeTurnRecordKind::Link => {
+                if self.exhausted || self.prompt_id.is_none() {
+                    return;
+                }
+                if self.nodes.contains_key(&record.record_id) {
+                    self.exhausted = true;
+                    return;
+                }
+                let inherited = record
+                    .parent_record_id
+                    .as_ref()
+                    .and_then(|parent| self.nodes.get(parent))
+                    .map(|parent| parent.message_id.clone());
+                if let Some(inherited) = inherited {
+                    self.insert(record, inherited.as_deref(), ClaudeTurnAncestorKind::Link);
+                }
+            }
+            ClaudeNativeTurnRecordKind::Interrupted { .. } => {}
+        }
     }
 }
 
@@ -105,6 +189,7 @@ pub(super) struct TurnAncestryView<'a> {
     pub(super) ambiguous: &'a mut bool,
     pub(super) revision: &'a mut u64,
     pub(super) transcript_turn: &'a mut ClaudeTurnAncestry,
+    pub(super) pending_transcript_turn: &'a mut ClaudeTurnAncestry,
     pub(super) transcript_input_at_ms: &'a mut Option<u64>,
     pub(super) transcript_input_seq: &'a mut u64,
 }
@@ -137,14 +222,17 @@ pub(super) fn observe_native_turn_records(
         }
         let Some(open) = view.open.as_ref() else {
             if matches!(record.kind, ClaudeNativeTurnRecordKind::Input { .. }) {
-                // A new native input can precede its submit hook. An older interruption must
-                // not leave a verified-idle projection across that newly accepted prompt.
+                // A new native input can precede its submit hook by ~20-30 ms. Keep the
+                // projection unknown until the hook lands, and preserve the root in
+                // `pending_transcript_turn` so it is not lost when the hook arrives (T-1781).
                 *view.unknown = true;
                 *view.revision = view.revision.saturating_add(1);
             }
+            view.pending_transcript_turn.observe_pre_hook_record(record);
             continue;
         };
         let Some(prompt_id) = open.prompt_id.as_deref() else {
+            view.pending_transcript_turn.observe_pre_hook_record(record);
             continue;
         };
         match &record.kind {
@@ -153,11 +241,13 @@ pub(super) fn observe_native_turn_records(
             } => {
                 if input_prompt != prompt_id {
                     // The native input is ahead of hook ingestion. Drop old ancestry rather
-                    // than letting its later interruption close work accepted for a new prompt.
+                    // than letting its later interruption close work accepted for a new prompt,
+                    // and buffer the new prompt's root for promotion when its hook arrives.
                     *view.transcript_turn = ClaudeTurnAncestry {
                         exhausted: view.transcript_turn.exhausted,
                         ..Default::default()
                     };
+                    view.pending_transcript_turn.observe_pre_hook_record(record);
                     *view.unknown = true;
                     continue;
                 }
@@ -171,58 +261,90 @@ pub(super) fn observe_native_turn_records(
                     // Two distinct native roots for one prompt ID are ambiguous, not a reset.
                     view.transcript_turn.exhausted = true;
                 }
-                view.transcript_turn.insert(record, None);
+                view.transcript_turn
+                    .insert(record, None, ClaudeTurnAncestorKind::Input);
             }
             ClaudeNativeTurnRecordKind::Assistant { .. }
             | ClaudeNativeTurnRecordKind::Link
             | ClaudeNativeTurnRecordKind::Interrupted { .. } => {
                 let ancestry = &mut *view.transcript_turn;
-                if ancestry.exhausted || ancestry.prompt_id.as_deref() != Some(prompt_id) {
+                let parent_in_current = !ancestry.exhausted
+                    && ancestry.prompt_id.as_deref() == Some(prompt_id)
+                    && record
+                        .parent_record_id
+                        .as_ref()
+                        .is_some_and(|parent| ancestry.nodes.contains_key(parent));
+                if !parent_in_current {
+                    view.pending_transcript_turn.observe_pre_hook_record(record);
                     continue;
                 }
                 if ancestry.nodes.contains_key(&record.record_id) {
                     ancestry.exhausted = true;
                     continue;
                 }
-                let Some(parent) = record
-                    .parent_record_id
-                    .as_ref()
-                    .and_then(|parent| ancestry.nodes.get(parent))
-                else {
+                let Some(parent_id) = record.parent_record_id.as_deref() else {
+                    continue;
+                };
+                let Some(parent) = ancestry.nodes.get(parent_id) else {
                     continue;
                 };
                 match &record.kind {
                     ClaudeNativeTurnRecordKind::Interrupted {
                         prompt_id: interrupted_prompt,
                         message_id,
-                    } if terminal_tail_complete
-                        && record.at_ms >= parent.at_ms
-                        && interrupted_prompt == prompt_id
-                        && parent.message_id.as_ref() == Some(message_id)
-                        && open.hook_at_ms.is_some_and(|at| record.at_ms >= at) =>
-                    {
-                        ended.push(open.clone());
-                        *view.open = None;
-                        *view.unknown = false;
-                        *view.ambiguous = false;
-                        *view.transcript_turn = ClaudeTurnAncestry::default();
-                        *view.revision = view.revision.saturating_add(1);
-                        tracing::info!(target: "nexus::stop_timing",
-                            phase="stop.claude_native_interruption", at_ms=nexus_common::now(),
-                            native_at_ms=record.at_ms, observation_owner=%observation_owner,
-                            observation_revision=*view.revision,
-                            "matched structured native interruption ended current foreground turn");
+                    } => {
+                        let message_matches = match parent.kind {
+                            // Interrupting an already-flushed assistant row must name that
+                            // exact assistant message_id.
+                            ClaudeTurnAncestorKind::Assistant => {
+                                parent.message_id.as_ref() == Some(message_id)
+                            }
+                            // Interrupting after a Link (e.g. tool_result) names either the
+                            // preceding assistant message OR a fresh in-flight API message_id
+                            // started after the tool_result before any assistant block flushed
+                            // (T-1781).
+                            ClaudeTurnAncestorKind::Link => {
+                                parent.message_id.as_ref() == Some(message_id)
+                                    || (!ancestry.seen_message_ids.contains(message_id)
+                                        && !ancestry.parents_with_children.contains(parent_id))
+                            }
+                            // Interrupting on the first API call right after the user Input
+                            // (before any assistant block flushed) carries a fresh unseen
+                            // message_id and is directly parented to the childless Input root.
+                            ClaudeTurnAncestorKind::Input => {
+                                !ancestry.seen_message_ids.contains(message_id)
+                                    && !ancestry.parents_with_children.contains(parent_id)
+                            }
+                        };
+                        if terminal_tail_complete
+                            && record.at_ms >= parent.at_ms
+                            && interrupted_prompt == prompt_id
+                            && message_matches
+                            && open.hook_at_ms.is_some_and(|at| record.at_ms >= at)
+                        {
+                            ended.push(open.clone());
+                            *view.open = None;
+                            *view.unknown = false;
+                            *view.ambiguous = false;
+                            *view.transcript_turn = ClaudeTurnAncestry::default();
+                            *view.revision = view.revision.saturating_add(1);
+                            tracing::info!(target: "nexus::stop_timing",
+                                phase="stop.claude_native_interruption", at_ms=nexus_common::now(),
+                                native_at_ms=record.at_ms, observation_owner=%observation_owner,
+                                observation_revision=*view.revision,
+                                "matched structured native interruption ended current foreground turn");
+                        }
                     }
                     ClaudeNativeTurnRecordKind::Assistant { message_id } => {
-                        ancestry.insert(record, Some(message_id))
+                        ancestry.insert(record, Some(message_id), ClaudeTurnAncestorKind::Assistant)
                     }
                     ClaudeNativeTurnRecordKind::Link => {
                         // Preserve the nearest Assistant ancestor's message_id through intermediate
-                        // Link records (`attachment`, `tool_result`, `system`) so tool-use
+                        // Link records (`attachment`, `tool_result`, `system`, `isMeta`) so tool-use
                         // interruptions parented to a `tool_result` still match their exact
                         // assistant message without weakening wrong-message or pre-assistant checks.
                         let inherited = parent.message_id.clone();
-                        ancestry.insert(record, inherited.as_deref())
+                        ancestry.insert(record, inherited.as_deref(), ClaudeTurnAncestorKind::Link)
                     }
                     _ => {}
                 }

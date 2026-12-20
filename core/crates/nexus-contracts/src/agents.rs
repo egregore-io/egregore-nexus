@@ -283,6 +283,15 @@ pub enum RuntimeSubagentKind {
     AgySubagent,
     #[serde(rename = "opencode_subagent")]
     OpenCodeSubagent,
+    BackgroundProcess,
+}
+
+impl RuntimeSubagentKind {
+    /// True when this entry represents a non-subagent background process/task
+    /// (background shell, monitor, pending tool, or detached exec worker) (T-1184).
+    pub const fn is_background_process(self) -> bool {
+        matches!(self, Self::BackgroundProcess | Self::CodexExec)
+    }
 }
 
 /// Live subagent or spawned worker currently attached to a runtime.
@@ -299,6 +308,40 @@ pub struct RuntimeSubagentSummary {
     pub started_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    pub live: bool,
+}
+
+/// Terminal disposition of a recently finished delegated task / subagent (T-1523).
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecentSubagentStatus {
+    Completed,
+    Stopped,
+}
+
+/// Recently finished subagent or spawned worker retained in the daemon's bounded ring buffer.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentSubagentSummary {
+    pub id: String,
+    pub who: String,
+    pub kind: RuntimeSubagentKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub runtime_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[typeshare(serialized_as = "number")]
+    pub started_at: i64,
+    #[typeshare(serialized_as = "number")]
+    pub finished_at: i64,
+    #[typeshare(serialized_as = "number")]
+    pub duration_ms: i64,
+    pub status: RecentSubagentStatus,
     pub live: bool,
 }
 
@@ -461,6 +504,13 @@ pub struct AgentRuntimeSummary {
     /// Live subagents and worker processes attributed to this active runtime.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagents: Vec<RuntimeSubagentSummary>,
+    /// Whether a foreground turn is currently running on this runtime (T-1184).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_active: Option<bool>,
+    /// Number of live non-subagent background processes/tasks running on this runtime (T-1184).
+    #[typeshare(serialized_as = "Option<number>")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_tasks: Option<u32>,
 }
 
 /// List runtimes for one durable agent.

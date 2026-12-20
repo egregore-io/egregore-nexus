@@ -5,6 +5,7 @@
 //! `agents`, `agent_credentials`, and `agent_runtimes` are the generic identity/runtime repos.
 //! Harness-specific runtime state belongs in the harness crates, not in this store layer.
 
+pub mod account_bindings;
 pub mod agent_access_grants;
 pub mod agent_credentials;
 pub mod agent_groups;
@@ -28,18 +29,29 @@ pub mod messages;
 pub mod metadata;
 pub mod native_thread_bindings;
 pub mod notifications;
+pub mod pact_sampling;
 pub mod producer_identities;
 pub mod proxy_state;
 pub mod remote_devices;
 pub mod routing_threads;
+pub mod session_bindings;
 pub mod sessions;
 pub mod sources;
 pub mod stream_events;
 pub mod stream_raw;
+pub mod thread_history;
+pub mod thread_import;
 pub mod threads;
 pub mod topics;
 pub mod transcript_archive;
 
+pub use account_bindings::{
+    canonical_account_attachments_message, canonical_harness_name, validate_account_env_rules,
+    validate_account_ref, validate_provider_id, validate_proxy_url,
+    verify_signed_account_attachments, AccountBindingRow, AccountBindingStatus, AccountBindings,
+    AccountProfileMode, ResolvedHarnessAccountInput, SignedAccountAttachmentsPayload,
+    ALLOWED_ISOLATED_ENV_KEYS, SIGNED_ACCOUNTS_DOMAIN, SUPPORTED_HARNESSES,
+};
 pub use agent_access_grants::{AgentAccessGrants, NewAgentAccessGrant, ROLE_CO_OWNER, ROLE_VIEWER};
 pub use agent_credentials::{AgentCredentials, NewAgentCredential};
 pub use agent_groups::AgentGroups;
@@ -65,7 +77,11 @@ pub use daemon_state::{
     StartupReviveOperatorStopped, StartupReviveState, STARTUP_REVIVE_OPERATOR_STOPPED_KEY,
     STARTUP_REVIVE_STATE_KEY,
 };
-pub use delivery_obligations::{DeliveryObligationRow, DeliveryObligations, NewDeliveryObligation};
+pub use delivery_obligations::{
+    DeliveryObligationRow, DeliveryObligations, NewDeliveryObligation, OrphanPurgeCleanupReport,
+    PurgedDeliveryObligation, PURGED_AGENT_ORPHAN_MIGRATION_KEY, RECIPIENT_PURGED_ERROR_CODE,
+    RECIPIENT_PURGED_ERROR_REASON,
+};
 pub use developer_events::{
     DeveloperEventRow, DeveloperEvents, NewDeveloperEvent, AGENT_LIFECYCLE_TOPIC,
 };
@@ -84,7 +100,8 @@ pub use initial_prompts::{
 pub use live_sessions::{LiveSessionRow, LiveSessions, NewLiveSession};
 pub use messages::Messages;
 pub use metadata::{
-    agent_acl_audit_with_event, agent_metadata_is_system_identity, json_merge_patch, message_metadata_is_auto_reply,
+    agent_acl_audit_with_event, agent_metadata_is_system_identity, json_merge_patch,
+    message_metadata_is_auto_reply, message_metadata_relay,
     parse_agent_auto_approve_permissions, parse_agent_auto_reply, parse_agent_default_mode,
     resolve_agent_auto_approve_permissions, resolve_agent_auto_reply,
     try_resolve_agent_auto_reply, AGENT_AUTO_APPROVE_PERMISSIONS_METADATA_KEY,
@@ -92,7 +109,7 @@ pub use metadata::{
     AgentMetadataWriter, EntityMetadataRow, Metadata, MetadataEntity, AGENT_ACL_AUDIT_MAX_EVENTS,
     AGENT_ACL_AUDIT_METADATA_KEY, AGENT_AUTO_REPLY_METADATA_KEY, AGENT_ROLE_METADATA_KEY,
     AGENT_SYSTEM_IDENTITY_METADATA_KEY, AGENT_SYSTEM_ROLE,
-    MESSAGE_AUTO_REPLY_METADATA_KEY,
+    MESSAGE_AUTO_REPLY_METADATA_KEY, MESSAGE_RELAY_METADATA_KEY,
 };
 pub use native_thread_bindings::{NativeThreadBindings, NewNativeThreadBinding};
 pub use notifications::Notifications;
@@ -101,6 +118,13 @@ pub use producer_identities::{
 };
 pub use remote_devices::{RemoteDevicePolicyRow, RemoteDeviceResources, RemoteDeviceRow};
 pub use routing_threads::{RoutingThreadMemberRow, RoutingThreadRow, RoutingThreads};
+pub use session_bindings::{
+    canonical_tier_message, decode_ed25519_public_key_b64url,
+    load_pinned_operator_public_key_in_dir,
+    operator_key_fingerprint, validate_binding_agent_id, verify_signed_tier, IdentityTierLevel,
+    SessionBindingRow, SessionBindingStatus, SessionBindings, SignedTierPayload,
+    UpdateAuthOutcome, UpdateSessionBindingAuth, SIGNED_TIER_DOMAIN,
+};
 pub use sessions::{NewSession, Sessions};
 pub use sources::{SourceRow, Sources};
 pub use stream_events::{

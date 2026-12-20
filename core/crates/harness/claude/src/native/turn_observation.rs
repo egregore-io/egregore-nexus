@@ -100,8 +100,9 @@ pub fn parse_native_turn_record(value: &Value) -> Option<ClaudeNativeTurnRecord>
                         .iter()
                         .any(|item| item.get("type") == Some(&Value::String("tool_result".into())))
                 });
+            let is_meta = value.get("isMeta").and_then(Value::as_bool) == Some(true);
             match exact_alias(value, &["promptId", "prompt_id"]) {
-                Some(prompt_id) if !tool_result && value.get("rowSource").is_none() => {
+                Some(prompt_id) if !tool_result && !is_meta && value.get("rowSource").is_none() => {
                     ClaudeNativeTurnRecordKind::Input { prompt_id }
                 }
                 _ => ClaudeNativeTurnRecordKind::Link,

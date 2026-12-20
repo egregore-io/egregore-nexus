@@ -6,6 +6,7 @@ import { createClient, type Client } from "@libsql/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { migrateGatewayStore } from "../migrations";
+import { applyGatewayDurableTestSchema } from "../tests/durableTestSchema";
 import { collectClosedSqliteHandles } from "../../../../test-fixtures/closedSqliteHandles";
 import {
   bindLane,
@@ -20,6 +21,7 @@ describe("Gateway transport lane bindings", () => {
   beforeEach(async () => {
     db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
   });
 
   afterEach(() => db.close());
@@ -66,6 +68,7 @@ describe("Gateway transport lane bindings", () => {
     try {
       db = createClient({ url });
       await migrateGatewayStore(db);
+      await applyGatewayDurableTestSchema(db);
       await bindLane(db, {
         provider: "telegram",
         externalChatId: "chat-reopen",
@@ -75,6 +78,7 @@ describe("Gateway transport lane bindings", () => {
       db.close();
       db = createClient({ url });
       await migrateGatewayStore(db);
+      await applyGatewayDurableTestSchema(db);
       await expect(laneForChat(db, "telegram", "chat-reopen")).resolves.toEqual({
         provider: "telegram",
         externalChatId: "chat-reopen",

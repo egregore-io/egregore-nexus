@@ -245,3 +245,108 @@ fn block_id_tracker_stamps_stable_ids_and_rotates_on_channel_tool_and_reset() {
     let msg3_id = m4.data["itemId"].as_str().expect("msg3 itemId");
     assert_ne!(msg3_id, msg2_id);
 }
+
+#[test]
+fn fieldless_tool_call_update_is_dropped() {
+    let update = ToolCallUpdate::new("exec_1", ToolCallUpdateFields::new());
+    assert!(
+        translate(&SessionUpdate::ToolCallUpdate(update)).is_none(),
+        "id-only ToolCallUpdate carries no renderable patch and must be dropped"
+    );
+}
+
+#[test]
+fn block_id_tracker_keeps_active_text_id_across_updates_for_already_seen_tool_call() {
+    let mut tracker = AcpBlockIdTracker::new();
+
+    // Tool call starts before the assistant reply streams.
+    let mut tc_start = translate(&SessionUpdate::ToolCall(
+        ToolCall::new("exec_1", "node /tmp/diff.cjs")
+            .kind(ToolKind::Execute)
+            .status(ToolCallStatus::InProgress),
+    ))
+    .expect("tool start is renderable");
+    tracker.stamp(&mut tc_start);
+
+    // Assistant begins streaming a single reply.
+    let mut chunk1 = StreamEvent::text("All 24 captures fit their pane width, including the");
+    tracker.stamp(&mut chunk1);
+    let reply_id = chunk1.data["itemId"]
+        .as_str()
+        .expect("chunk1 itemId")
+        .to_string();
+
+    // Interleaved progress and completion updates for the ALREADY-SEEN tool call must NOT rotate itemId.
+    let mut tc_progress = translate(&SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        "exec_1",
+        ToolCallUpdateFields::new().status(ToolCallStatus::InProgress),
+    )))
+    .expect("status update is renderable");
+    tracker.stamp(&mut tc_progress);
+
+    let mut chunk2 = StreamEvent::text(" live Board's filters");
+    tracker.stamp(&mut chunk2);
+    assert_eq!(chunk2.data["itemId"].as_str(), Some(reply_id.as_str()));
+
+    let mut tc_done = translate(&SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+        "exec_1",
+        ToolCallUpdateFields::new()
+            .status(ToolCallStatus::Completed)
+            .raw_output(serde_json::json!({ "exit_code": 0 })),
+    )))
+    .expect("completion update is renderable");
+    tracker.stamp(&mut tc_done);
+
+    let mut chunk3 = StreamEvent::text(" and empty drop targets.");
+    tracker.stamp(&mut chunk3);
+    assert_eq!(chunk3.data["itemId"].as_str(), Some(reply_id.as_str()));
+
+    // A genuinely NEW, unseen tool call DOES rotate the active text block.
+    let mut tc_new = translate(&SessionUpdate::ToolCall(
+        ToolCall::new("exec_2", "montage /tmp/out.png")
+            .kind(ToolKind::Execute)
+            .status(ToolCallStatus::InProgress),
+    ))
+    .expect("new tool start is renderable");
+    tracker.stamp(&mut tc_new);
+
+    let mut post_new_tool = StreamEvent::text("Next step after second tool.");
+    tracker.stamp(&mut post_new_tool);
+    let next_reply_id = post_new_tool.data["itemId"]
+        .as_str()
+        .expect("post_new_tool itemId");
+    assert_ne!(next_reply_id, reply_id);
+}
+
+#[test]
+fn block_id_tracker_clears_seen_tool_ids_on_turn_end() {
+    let mut tracker = AcpBlockIdTracker::new();
+
+    let mut tc1 = StreamEvent {
+        kind: AgentUpdateKind::ToolCall,
+        data: serde_json::json!({ "id": "tc_reused", "tool": "shell" }),
+    };
+    tracker.stamp(&mut tc1);
+
+    let mut turn_end = StreamEvent {
+        kind: AgentUpdateKind::TurnEnd,
+        data: serde_json::json!({}),
+    };
+    tracker.stamp(&mut turn_end);
+
+    let mut m1 = StreamEvent::text("before tool in next turn");
+    let mut tc2 = StreamEvent {
+        kind: AgentUpdateKind::ToolCall,
+        data: serde_json::json!({ "id": "tc_reused", "tool": "shell" }),
+    };
+    let mut m2 = StreamEvent::text("after tool in next turn");
+    tracker.stamp(&mut m1);
+    tracker.stamp(&mut tc2);
+    tracker.stamp(&mut m2);
+
+    assert_ne!(
+        m1.data["itemId"].as_str(),
+        m2.data["itemId"].as_str(),
+        "TurnEnd clears seen_tool_ids so a reused id in a later turn still rotates"
+    );
+}

@@ -4,11 +4,25 @@
 // `agent_session_turns` + `agent_session_messages`. This module hydrates a bounded finalized
 // history from that compact projection, then lets the raw stream relay tail only rows after the
 // last finalized turn. That keeps refresh/reconnect from replaying the entire raw token log.
-import type { BaseEvent } from "@ag-ui/client";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { EventType, type BaseEvent } from "@ag-ui/client";
 import type { Client, Row } from "@libsql/client";
 
-import { getReadDb } from "@drizzle/client";
 import type { AgentUpdateEvent, AguiBracket } from "@server/agui/mapAgentUpdate";
+import {
+  createDaemonPushAgentSessionRelay,
+  sharedDaemonPushConnector,
+  type DaemonPushConnector,
+} from "@server/agui/daemonPushRelay.mjs";
+import {
+  GatewayStreamDb,
+  getSharedGatewayStreamDb,
+  resolveGatewayStreamDbPath,
+  type StreamLiveSnapshot,
+} from "@server/store/streamDb";
+import type { WsEvent } from "@shared/types";
 import {
   acpToAguiEvents,
   closeRun,
@@ -405,108 +419,271 @@ function mapRows(sessionName: string, rows: MaterializedRow[]): BaseEvent[] {
  * the global cursor may sit inside an active turn. Starting after the last finalized turn lets an
  * in-flight turn replay from its beginning and then continue correctly.
  */
+function defaultStreamDbPath(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env.NEXUS_STREAM_DB_PATH?.trim();
+  if (explicit) return explicit.startsWith("file:") ? explicit.slice("file:".length) : explicit;
+  const nexusHome = env.NEXUS_HOME?.trim() || join(homedir(), ".nexus");
+  return resolveGatewayStreamDbPath(nexusHome);
+}
+
+function readStreamSnapshot(
+  sessionId: string,
+  deps: { streamDb?: GatewayStreamDb; storePath?: string },
+): StreamLiveSnapshot | null {
+  if (deps.streamDb) {
+    try {
+      return deps.streamDb.getLatestSnapshot(sessionId);
+    } catch {
+      return null;
+    }
+  }
+  const dbPath = deps.storePath ?? defaultStreamDbPath();
+  if (!existsSync(dbPath)) return null;
+  let opened: GatewayStreamDb | undefined;
+  try {
+    opened = new GatewayStreamDb({ dbPath });
+    return opened.getLatestSnapshot(sessionId);
+  } catch {
+    return null;
+  } finally {
+    opened?.close();
+  }
+}
+
+function parseSnapshotEvents(
+  sessionName: string,
+  snapshot: StreamLiveSnapshot,
+  historyTurns?: number,
+): BaseEvent[] {
+  if (historyTurns === 0) return [];
+  let parsed: Record<string, unknown> | null = null;
+  try {
+    const raw = JSON.parse(snapshot.snapshotJson) as unknown;
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      parsed = raw as Record<string, unknown>;
+    }
+  } catch {
+    return [];
+  }
+  if (!parsed) return [];
+  let events: BaseEvent[] = [];
+  if (Array.isArray(parsed.events)) {
+    events = parsed.events.filter(
+      (item): item is BaseEvent => Boolean(item && typeof item === "object" && "type" in item),
+    );
+  } else if (Array.isArray(parsed.rows)) {
+    const rows = parsed.rows.filter(
+      (item): item is MaterializedRow =>
+        Boolean(item && typeof item === "object" && typeof (item as MaterializedRow).turnId === "string"),
+    );
+    events = mapRows(sessionName, rows);
+  }
+  if (historyTurns !== undefined && historyTurns > 0 && events.length > historyTurns) {
+    return events.slice(events.length - historyTurns);
+  }
+  return events;
+}
+
+function parseSnapshotWsEvents(sessionId: string, snapshot: StreamLiveSnapshot): WsEvent[] {
+  try {
+    const raw = JSON.parse(snapshot.snapshotJson) as Record<string, unknown> | null;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+    if (Array.isArray(raw.wsEvents)) {
+      return raw.wsEvents.filter(
+        (ev): ev is WsEvent => Boolean(ev && typeof ev === "object" && "type" in ev),
+      );
+    }
+    if (typeof raw.text === "string" && raw.text.length > 0) {
+      return [
+        {
+          type: "agent.update",
+          sessionId,
+          kind: "text",
+          data: { text: raw.text, streamEventId: snapshot.lastSeq },
+        } as WsEvent,
+        {
+          type: "agent.update",
+          sessionId,
+          kind: "turn_end",
+          data: { streamEventId: snapshot.lastSeq },
+        } as WsEvent,
+      ];
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+const MAX_ACCUMULATED_TURN_TEXT_CHARS = 16_384;
+const liveTurnBuffers = new Map<string, { text: string; lastSeq: number; daemonEpoch: string }>();
+
+/**
+ * Production coalesced turn-snapshot writer into Gateway-owned `stream.db` (`stream_live_snapshots`).
+ * Accumulates live text in RAM and enqueues ONE coalesced latest snapshot via `streamDb.enqueueSnapshot`
+ * at finalized `turn_end` boundaries (never persisting wholesale token deltas).
+ */
+export function recordAgentSessionLiveEventSnapshot(
+  sessionId: string,
+  event: WsEvent,
+  deps: {
+    streamDb?: GatewayStreamDb;
+    storePath?: string;
+    agentId?: string | null;
+    now?: () => number;
+  } = {},
+): boolean {
+  if (event.type !== "agent.update") return false;
+  const data = (event.data && typeof event.data === "object"
+    ? event.data
+    : {}) as Record<string, unknown>;
+  const rawSeq = data.streamEventId ?? data.stream_event_id ?? data.seq;
+  const seqNum = typeof rawSeq === "number" ? rawSeq : Number(rawSeq);
+  const seq = Number.isFinite(seqNum) && seqNum > 0 ? Math.floor(seqNum) : 0;
+  const epoch = typeof data.daemonEpoch === "string" && data.daemonEpoch.length > 0
+    ? data.daemonEpoch
+    : typeof data.epoch === "string" && data.epoch.length > 0
+      ? data.epoch
+      : "live";
+
+  const buf = liveTurnBuffers.get(sessionId) ?? { text: "", lastSeq: 0, daemonEpoch: epoch };
+  if (seq > buf.lastSeq) buf.lastSeq = seq;
+  if (epoch !== "live") buf.daemonEpoch = epoch;
+
+  if (event.kind === "text") {
+    const chunk = typeof data.text === "string"
+      ? data.text
+      : typeof data.content === "string"
+        ? data.content
+        : "";
+    if (chunk.length > 0 && buf.text.length < MAX_ACCUMULATED_TURN_TEXT_CHARS) {
+      const remaining = MAX_ACCUMULATED_TURN_TEXT_CHARS - buf.text.length;
+      buf.text += chunk.length > remaining ? chunk.slice(0, remaining) : chunk;
+    }
+    liveTurnBuffers.set(sessionId, buf);
+    return false;
+  }
+
+  if (event.kind !== "turn_end") return false;
+
+  const finalText = typeof data.text === "string" && data.text.length > 0
+    ? data.text.slice(0, MAX_ACCUMULATED_TURN_TEXT_CHARS)
+    : buf.text;
+  const finalSeq = Math.max(seq, buf.lastSeq);
+  const finalEpoch = buf.daemonEpoch;
+  liveTurnBuffers.delete(sessionId);
+
+  const now = Math.max(0, Math.floor((deps.now ?? Date.now)()));
+  const wsEvents: WsEvent[] = [];
+  const aguiEvents: BaseEvent[] = [];
+  if (finalText.length > 0) {
+    wsEvents.push({
+      type: "agent.update",
+      sessionId,
+      kind: "text",
+      data: { text: finalText, ...(finalSeq > 0 ? { streamEventId: finalSeq } : {}) },
+    } as WsEvent);
+    aguiEvents.push({
+      type: EventType.TEXT_MESSAGE_CONTENT,
+      messageId: `snap-${sessionId}-${finalSeq}`,
+      delta: finalText,
+    } as BaseEvent);
+  }
+  wsEvents.push({
+    type: "agent.update",
+    sessionId,
+    kind: "turn_end",
+    data: finalSeq > 0 ? { streamEventId: finalSeq } : {},
+  } as WsEvent);
+
+  const snapshotJson = JSON.stringify({
+    ...(finalText.length > 0 ? { text: finalText } : {}),
+    events: aguiEvents,
+    wsEvents,
+  });
+
+  let opened: GatewayStreamDb | undefined;
+  try {
+    const targetDb = deps.streamDb
+      ?? (deps.storePath ? (opened = new GatewayStreamDb({ dbPath: deps.storePath })) : getSharedGatewayStreamDb());
+    targetDb.enqueueSnapshot({
+      sessionId,
+      agentId: deps.agentId ?? null,
+      daemonEpoch: finalEpoch,
+      lastSeq: finalSeq,
+      snapshotJson,
+      updatedAt: now,
+    });
+    if (opened) {
+      opened.flushNow();
+    }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    opened?.close();
+  }
+}
+
+/**
+ * Load bounded `/agent` snapshot history and resume cursor from Gateway-owned `stream.db`.
+ *
+ * Daemon-internal `agent_session_turns` and `agent_session_messages` tables are retired
+ * from Gateway direct SQL reads; live streaming uses daemon push events (`daemonPushRelay`)
+ * and disposable `stream.db` latest snapshots (`GatewayStreamDb`).
+ */
 export async function loadAgentSessionSnapshot(
   sessionId: string,
   sessionName: string,
-  deps: { client?: Client; historyTurns?: number } = {},
+  deps: {
+    client?: Client;
+    historyTurns?: number;
+    streamDb?: GatewayStreamDb;
+    storePath?: string;
+  } = {},
 ): Promise<AgentSessionSnapshot> {
-  const client = deps.client ?? getReadDb().$client;
-  const historyTurns = deps.historyTurns ?? DEFAULT_HISTORY_TURNS;
-  // The tail cursor is the (finalized_at, rowid) pair of the LAST-finalized turn —
-  // both columns from the same row, so the compound comparison in the relay never
-  // skips a same-millisecond tie.
-  const cursorResult = await client.execute({
-    sql:
-      "SELECT COALESCE(last_stream_event_id, 0) AS tail_after_id, " +
-      "COALESCE(finalized_at, 0) AS tail_finalized_at, " +
-      "COALESCE(rowid, 0) AS tail_rowid " +
-      "FROM agent_session_turns WHERE session_id = ? AND finalized_at IS NOT NULL " +
-      "ORDER BY finalized_at DESC, rowid DESC LIMIT 1",
-    args: [sessionId],
-  });
-  const tailAfterId = asNumber(cursorResult.rows[0]?.tail_after_id);
-  const tailCursor: TurnCursor = {
-    finalizedAt: asNumber(cursorResult.rows[0]?.tail_finalized_at),
-    rowid: asNumber(cursorResult.rows[0]?.tail_rowid),
-  };
-
-  if (historyTurns <= 0) return { events: [], tailAfterId, tailCursor };
-
-  const result = await client.execute({
-    sql:
-      "SELECT m.id, m.session_id, m.turn_id, m.ordinal, m.role, m.author, m.content_json, m.first_stream_event_id, " +
-      "t.first_stream_event_id AS turn_first_stream_event_id, t.last_stream_event_id AS turn_last_stream_event_id " +
-      "FROM agent_session_messages m " +
-      "JOIN agent_session_turns t ON t.id = m.turn_id " +
-      "WHERE m.session_id = ? AND t.finalized_at IS NOT NULL AND t.id IN (" +
-      "  SELECT id FROM agent_session_turns WHERE session_id = ? AND finalized_at IS NOT NULL " +
-      "  ORDER BY started_at DESC, id DESC LIMIT ?" +
-      ") ORDER BY t.started_at ASC, m.ordinal ASC",
-    args: [sessionId, sessionId, historyTurns],
-  });
-
-  const rows = result.rows.map(rowFromDb);
+  const snapshot = readStreamSnapshot(sessionId, deps);
+  if (!snapshot) {
+    return {
+      events: [],
+      tailAfterId: 0,
+      tailCursor: { finalizedAt: 0, rowid: 0 },
+    };
+  }
+  const events = parseSnapshotEvents(sessionName, snapshot, deps.historyTurns);
   return {
-    events: mapRows(sessionName, rows),
-    tailAfterId,
-    tailCursor,
+    events,
+    tailAfterId: snapshot.lastSeq,
+    tailCursor: { finalizedAt: snapshot.updatedAt, rowid: snapshot.lastSeq },
   };
 }
 
 /**
- * Find the finalized-turn cursor that is safe for a reconnect carrying a raw
- * stream id. If the id sits inside a finalized turn, return the previous
- * finalized turn so the materialized relay replays and repairs that turn.
+ * Resolve reconnect cursor from Gateway-owned `stream.db` while preserving positive `afterId`.
  */
 export async function materializedCursorForStreamAfter(
   sessionId: string,
   afterId: number,
-  deps: { client?: Client } = {},
+  deps: {
+    client?: Client;
+    streamDb?: GatewayStreamDb;
+    storePath?: string;
+  } = {},
 ): Promise<TurnCursor> {
-  if (!Number.isFinite(afterId) || afterId <= 0) return { finalizedAt: 0, rowid: 0 };
-  const client = deps.client ?? getReadDb().$client;
-  const result = await client.execute({
-    sql:
-      "SELECT COALESCE(finalized_at, 0) AS finalized_at, COALESCE(rowid, 0) AS turn_rowid " +
-      "FROM agent_session_turns " +
-      "WHERE session_id = ? AND finalized_at IS NOT NULL AND last_stream_event_id <= ? " +
-      "ORDER BY last_stream_event_id DESC, finalized_at DESC, rowid DESC LIMIT 1",
-    args: [sessionId, Math.floor(afterId)],
-  });
+  const normalizedAfterId = Number.isFinite(afterId) && afterId > 0 ? Math.floor(afterId) : 0;
+  const snapshot = readStreamSnapshot(sessionId, deps);
+  if (!snapshot) {
+    return { finalizedAt: 0, rowid: normalizedAfterId };
+  }
   return {
-    finalizedAt: asNumber(result.rows[0]?.finalized_at),
-    rowid: asNumber(result.rows[0]?.turn_rowid),
+    finalizedAt: snapshot.updatedAt,
+    rowid: normalizedAfterId > 0 ? normalizedAfterId : snapshot.lastSeq,
   };
 }
 
-// --- live tail: materialized-turn relay --------------------------------------
-//
-// The daemon holds raw token frames in its PRIVATE in-memory `mem.stream_events`
-// (the ephemeral-stream migration drops `main.stream_events` from the file DB),
-// so a cross-process gateway can never tail raw frames. What IS durable and
-// continuously updated in the file DB is the finalized-turn projection
-// (`agent_session_turns` + `agent_session_messages`) — so the live lane tails
-// finalize-order turns and emits each one's `agent.update` events followed by a
-// `turn_end` marker. `observeAgentSession` brackets each turn into its own
-// RUN_STARTED…RUN_FINISHED. Turn-level (not token-level) liveness: token
-// streaming needs a daemon-served feed (#28 native_forwarder territory).
-
-/** Poll cadence for newly finalized turns. */
-const DEFAULT_TURN_POLL_MS = 500;
-
-function turnEndEvent(sessionId: string, streamEventId?: number): AgentUpdateEvent {
-  return update(
-    sessionId,
-    "turn_end",
-    streamEventId !== undefined && streamEventId > 0 ? { streamEventId } : {},
-  );
-}
-
 /**
- * Build a `RelayFactory` that tails newly FINALIZED turns for one session from
- * the materialized projection, in finalize order, starting after `afterCursor`
- * (the snapshot's `tailCursor`). Emits the same per-block `agent.update` events
- * the snapshot mapper derives, plus a `turn_end` per turn.
+ * Event-driven agent session relay backed by `daemonPushRelay` and `stream.db` snapshot recovery.
+ * Replaces the retired 500ms SQLite poll over daemon-internal `agent_session_turns`.
  */
 export function createMaterializedTurnRelay(
   sessionId: string,
@@ -516,119 +693,76 @@ export function createMaterializedTurnRelay(
     afterCursor?: TurnCursor;
     shouldSkipTurn?: (turn: MaterializedTurnInfo) => boolean;
     onTurnEmitted?: (cursor: TurnCursor, turn: MaterializedTurnInfo) => void;
+    streamDb?: GatewayStreamDb;
+    storePath?: string;
+    daemonPushConnector?: DaemonPushConnector;
+    /**
+     * When false (used as silence fallback under `createStoreBackedAgentSessionRelay`, which
+     * already owns the primary `daemonPushRelay`), only inspect `stream.db` snapshots and
+     * never attach a duplicate `createDaemonPushAgentSessionRelay`.
+     */
+    includeLivePush?: boolean;
   } = {},
 ): RelayFactory {
-  const pollMs = deps.pollMs ?? DEFAULT_TURN_POLL_MS;
-  return ({ onEvent, onError = () => {} }) => {
-    const client = deps.client ?? getReadDb().$client;
-    let cursor: TurnCursor = deps.afterCursor ?? { finalizedAt: 0, rowid: 0 };
+  return (opts) => {
     let closed = false;
-    let polling = false;
     let paused = false;
-    let pending: {
-      events: AgentUpdateEvent[];
-      index: number;
-      turn: MaterializedTurnInfo;
-    } | undefined;
+    const afterSeq = deps.afterCursor?.rowid ?? 0;
 
-    const emitPending = (): boolean => {
-      if (!pending) return true;
-      while (pending.index < pending.events.length) {
-        if (onEvent(pending.events[pending.index]!) === false) {
+    // Emit any newer latest snapshot from stream.db before live daemon push resumes.
+    const emitSnapshotIfNewer = (): boolean => {
+      if (closed || paused) return true;
+      const snapshot = readStreamSnapshot(sessionId, deps);
+      if (!snapshot || snapshot.lastSeq <= afterSeq) return true;
+      const turnInfo: MaterializedTurnInfo = {
+        id: `snapshot:${snapshot.daemonEpoch}:${snapshot.lastSeq}`,
+        finalizedAt: snapshot.updatedAt,
+        rowid: snapshot.lastSeq,
+        firstStreamEventId: snapshot.lastSeq,
+        lastStreamEventId: snapshot.lastSeq,
+      };
+      if (deps.shouldSkipTurn?.(turnInfo)) return true;
+      const wsEvents = parseSnapshotWsEvents(sessionId, snapshot);
+      for (const ev of wsEvents) {
+        if (closed || paused) return false;
+        if (opts.onEvent(ev) === false) {
           paused = true;
           return false;
         }
-        pending.index += 1;
       }
-      const completed = pending.turn;
-      cursor = { finalizedAt: completed.finalizedAt, rowid: completed.rowid };
-      deps.onTurnEmitted?.(cursor, completed);
-      pending = undefined;
+      if (wsEvents.length > 0) {
+        deps.onTurnEmitted?.({ finalizedAt: snapshot.updatedAt, rowid: snapshot.lastSeq }, turnInfo);
+      }
       return true;
     };
 
-    const drainNew = async (): Promise<void> => {
-      if (!emitPending()) return;
-      const turns = await client.execute({
-        sql:
-          "SELECT id, rowid AS turn_rowid, finalized_at, first_stream_event_id, last_stream_event_id " +
-          "FROM agent_session_turns " +
-          "WHERE session_id = ? AND finalized_at IS NOT NULL " +
-          "AND (finalized_at > ? OR (finalized_at = ? AND rowid > ?)) " +
-          "ORDER BY finalized_at ASC, rowid ASC",
-        args: [sessionId, cursor.finalizedAt, cursor.finalizedAt, cursor.rowid],
-      });
-      for (const turn of turns.rows) {
-        if (closed) return;
-        const turnInfo: MaterializedTurnInfo = {
-          id: asString(cell(turn, "id")),
-          finalizedAt: asNumber(cell(turn, "finalized_at")),
-          rowid: asNumber(cell(turn, "turn_rowid")),
-          firstStreamEventId: asNumber(cell(turn, "first_stream_event_id")),
-          lastStreamEventId: asNumber(cell(turn, "last_stream_event_id")),
-        };
-        if (deps.shouldSkipTurn?.(turnInfo)) {
-          cursor = { finalizedAt: turnInfo.finalizedAt, rowid: turnInfo.rowid };
-          continue;
-        }
-        const rows = await client.execute({
-          sql:
-            "SELECT id, session_id, turn_id, ordinal, role, author, content_json, first_stream_event_id " +
-            "FROM agent_session_messages WHERE turn_id = ? ORDER BY ordinal ASC",
-          args: [turnInfo.id],
-        });
-        const turnProvenance = {
-          turnId: turnInfo.id,
-          ...(turnInfo.firstStreamEventId > 0 ? { firstStreamEventId: turnInfo.firstStreamEventId } : {}),
-        };
-        const rowEvents = rows.rows
-          .map(rowFromDb)
-          .flatMap(rowToAgentUpdates)
-          .map((ev) => withMaterializedTurn(ev, turnProvenance));
-        const hasExplicitTurnEnd = rowEvents.some((ev) => ev.kind === "turn_end");
-        pending = {
-          events: hasExplicitTurnEnd
-            ? rowEvents
-            : [
-                ...rowEvents,
-                withMaterializedTurn(turnEndEvent(sessionId, turnInfo.lastStreamEventId), turnProvenance),
-              ],
-          index: 0,
-          turn: turnInfo,
-        };
-        if (!emitPending()) return;
-      }
-    };
-
-    const tick = async (): Promise<void> => {
-      if (closed || paused || polling) return;
-      polling = true;
-      try {
-        await drainNew();
-      } catch (err) {
-        onError(err); // transient read error — next tick retries (durable projection, no loss)
-      } finally {
-        polling = false;
-      }
-    };
-
-    void tick();
-    const timer = setInterval(() => void tick(), pollMs);
+    let snapshotDelivered = emitSnapshotIfNewer();
+    const attachLivePush = deps.includeLivePush !== false;
+    const connector = attachLivePush ? (deps.daemonPushConnector ?? sharedDaemonPushConnector) : undefined;
+    const pushRelay = connector
+      ? createDaemonPushAgentSessionRelay(sessionId, {
+          connector,
+          afterId: afterSeq,
+        })(opts)
+      : undefined;
 
     return {
-      ready: Promise.resolve(),
+      ready: pushRelay?.ready ?? Promise.resolve(),
       pause() {
         paused = true;
+        pushRelay?.pause?.();
       },
       resume() {
-        if (closed || !paused) return;
+        if (closed) return;
         paused = false;
-        void tick();
+        if (!snapshotDelivered) {
+          snapshotDelivered = emitSnapshotIfNewer();
+        }
+        pushRelay?.resume?.();
       },
       close() {
-        if (closed) return;
         closed = true;
-        clearInterval(timer);
+        pushRelay?.close();
       },
     };
   };

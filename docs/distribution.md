@@ -2,7 +2,7 @@
 
 [← Nexus docs](README.md)
 
-This source tree targets Nexus 0.2.4 (see `VERSION`); the npm registry carries whichever release was
+This source tree targets Nexus 0.2.5 (see `VERSION`); the npm registry carries whichever release was
 last published, so check it for what is installable today. Nexus has three runtime facets and three
 public npm entry packages plus five platform implementation packages, and npm packages, native binaries, and release evidence share one canonical
 version. The Cargo crates are not published to crates.io today; the CLI and daemon are distributed
@@ -27,7 +27,7 @@ uses exact-version optional dependencies, and npm selects the package for the cu
 | macOS Apple Silicon | `@egregore/nexus-cli-darwin-arm64` |
 | Windows x64 | `@egregore/nexus-cli-win32-x64-msvc` |
 
-Each implementation contains the Nexus executable, its matched `acp/` tree and
+Each implementation contains the Nexus executable, its matched `acp/` tree, `share/` runtime subsystems (`nexus-proxy`, `nexus-accounts`, `recording-worker`, and `pact-memory-mcp` when bundled), and
 `integrity.json` with the exact version, target, binary SHA-256 and ACP inventory
 SHA-256. The launcher verifies both against the installed files. A missing,
 mismatched or damaged optional package produces a reinstall error; it does not run a different
@@ -221,7 +221,7 @@ native Windows runner.
 
 Every published package must:
 
-- report the version in `VERSION` (`0.2.4` for this source tree) and license `Apache-2.0`;
+- report the version in `VERSION` (`0.2.5` for this source tree) and license `Apache-2.0`;
 - contain no source-checkout or operator-local path dependency;
 - contain no credentials, OAuth state, runtime database, logs, screenshots, or captured model
   output;

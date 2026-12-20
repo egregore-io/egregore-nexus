@@ -1,6 +1,6 @@
 import { afterEach, describe, it, expect, vi } from "vitest";
 
-import { seedDb } from "@drizzle/__mocks__/seedDb";
+import { seedDb } from "@drizzle/fixtures/seedDb";
 import type { ReadDb } from "@drizzle/client";
 import { GatewayChangeBus } from "@server/store/changeBus";
 import {

@@ -2,6 +2,7 @@ import { createClient, type Client } from "@libsql/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { migrateGatewayStore } from "../migrations";
+import { applyGatewayDurableTestSchema } from "../tests/durableTestSchema";
 import {
   bindHumanPrincipal,
   principalByAlias,
@@ -15,6 +16,7 @@ describe("Gateway principal repository", () => {
   beforeEach(async () => {
     db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
   });
 
   afterEach(() => db.close());
@@ -29,7 +31,7 @@ describe("Gateway principal repository", () => {
     expect(first.principalId).toMatch(/^h_[a-f0-9]{24}$/);
     await expect(principalById(db, first.principalId)).resolves.toEqual(first);
     await expect(principalByAlias(db, `human:${humanUserId}`)).resolves.toEqual(first);
-    const count = await db.execute("SELECT COUNT(*) AS n FROM principals");
+    const count = await db.execute("SELECT COUNT(*) AS n FROM gateway_principals");
     expect(Number(count.rows[0]!.n)).toBe(1);
   });
 
@@ -57,7 +59,7 @@ describe("Gateway principal repository", () => {
     expect(other.principalId).not.toBe(first.principalId);
     expect(first.kind).toBe("external.human");
     const rows = await db.execute(
-      "SELECT external_user_id, display_name FROM subject_bindings ORDER BY external_user_id",
+      "SELECT external_user_id, display_name FROM gateway_subject_bindings ORDER BY external_user_id",
     );
     expect(rows.rows).toMatchObject([
       { external_user_id: "100", display_name: "Renamed" },
@@ -75,7 +77,7 @@ describe("Gateway principal repository", () => {
     const rows = await Promise.all(inputs);
     expect(new Set(rows.map((row) => row.principalId)).size).toBe(1);
     const bindings = await db.execute(
-      "SELECT COUNT(*) AS n FROM subject_bindings WHERE provider = 'telegram' AND external_user_id = 'concurrent'",
+      "SELECT COUNT(*) AS n FROM gateway_subject_bindings WHERE provider = 'telegram' AND external_user_id = 'concurrent'",
     );
     expect(Number(bindings.rows[0]!.n)).toBe(1);
   });

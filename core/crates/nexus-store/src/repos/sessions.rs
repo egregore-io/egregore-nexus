@@ -80,6 +80,7 @@ pub struct IdentityPurgeReceipt {
     project: String,
     name: Option<String>,
     runtime_pairs: Vec<(String, String)>,
+    settled_obligations: Vec<crate::repos::PurgedDeliveryObligation>,
 }
 
 impl IdentityPurgeReceipt {
@@ -101,6 +102,10 @@ impl IdentityPurgeReceipt {
     /// Sorted bindings whose IDs were verified absent before the confirmed identity commit.
     pub fn runtime_pairs(&self) -> &[(String, String)] {
         &self.runtime_pairs
+    }
+    /// Undelivered `delivery_obligations` settled as `recipient_purged` inside this purge commit.
+    pub fn settled_obligations(&self) -> &[crate::repos::PurgedDeliveryObligation] {
+        &self.settled_obligations
     }
 }
 
@@ -1050,6 +1055,7 @@ impl<'a> Sessions<'a> {
             agent_id.as_deref(),
         )
         .await
+        .map(|_| ())
     }
 
     /// Purge using an already-selected session row.
@@ -1058,6 +1064,13 @@ impl<'a> Sessions<'a> {
     /// `agent_id`, project, name, and session id remain the deletion keys, so a stale request name
     /// cannot cause the purge to delete a different durable identity that now owns that name.
     pub async fn purge_selected(&self, row: &SessionRow) -> Result<(), NexusError> {
+        self.purge_selected_with_settlement(row).await.map(|_| ())
+    }
+
+    pub async fn purge_selected_with_settlement(
+        &self,
+        row: &SessionRow,
+    ) -> Result<Vec<crate::repos::PurgedDeliveryObligation>, NexusError> {
         let agent_id = match row.agent_id.as_deref() {
             Some(agent_id) => Some(agent_id.to_string()),
             None => match row.name.as_deref() {
@@ -1224,6 +1237,56 @@ impl<'a> Sessions<'a> {
                 params![agent_id],
             )
             .await?;
+            // Resolve the target agent_id for legacy name-only purges so continuity rows
+            // (`identity_sessions`, `delivery_obligations`) are never orphaned on delete.
+            let effective_agent_id: Option<String> = match agent_id {
+                Some(id) => Some(id.to_owned()),
+                None if expected_pairs.is_none() => match name {
+                    Some(agent_name) => {
+                        let mut lookup = tx
+                            .query(
+                                "SELECT agent_id FROM agents WHERE project = ?1 AND name = ?2 LIMIT 1",
+                                params![project, agent_name],
+                            )
+                            .await?;
+                        match lookup.next().await.map_err(store_err)? {
+                            Some(row) => Some(get_text(&row, 0)?),
+                            None => None,
+                        }
+                    }
+                    None => None,
+                },
+                None => None,
+            };
+
+            let has_identity_sessions =
+                crate::repos::delivery_obligations::table_exists_in_txn(&tx, "identity_sessions")
+                    .await?;
+            if has_identity_sessions {
+                tx.execute(
+                    "DELETE FROM identity_sessions \
+                     WHERE (?1 IS NOT NULL AND agent_id = ?1) OR runtime_id = ?2",
+                    params![effective_agent_id.as_deref(), session.0.as_str()],
+                )
+                .await?;
+                for (runtime_id, _) in &actual {
+                    tx.execute(
+                        "DELETE FROM identity_sessions WHERE runtime_id = ?1",
+                        params![runtime_id.as_str()],
+                    )
+                    .await?;
+                }
+            }
+            let settled_obligations =
+                crate::repos::delivery_obligations::settle_purged_obligations_in_txn(
+                    &tx,
+                    self.store.has_split_authority(),
+                    effective_agent_id.as_deref(),
+                    Some(session.0.as_str()),
+                    now(),
+                )
+                .await?;
+
             let deleted = tx.execute(
                 "DELETE FROM agent_runtimes WHERE (?1 IS NOT NULL AND agent_id = ?1) \
                  OR runtime_id = ?2",
@@ -1273,10 +1336,43 @@ impl<'a> Sessions<'a> {
                 if remaining.next().await.map_err(store_err)?.is_some() {
                     return Err(NexusError::Store("selected purge identity deletion left rows".into()));
                 }
+                drop(remaining);
+                if has_identity_sessions {
+                    let mut remaining = tx.query(
+                        "SELECT 1 FROM identity_sessions WHERE (?1 IS NOT NULL AND agent_id=?1) OR runtime_id=?2 LIMIT 1",
+                        params![effective_agent_id.as_deref(), session.0.as_str()],
+                    ).await?;
+                    if remaining.next().await.map_err(store_err)?.is_some() {
+                        return Err(NexusError::Store("selected purge identity_sessions deletion left rows".into()));
+                    }
+                    drop(remaining);
+                    for (runtime_id, _) in &actual {
+                        let mut remaining = tx.query(
+                            "SELECT 1 FROM identity_sessions WHERE runtime_id=?1 LIMIT 1",
+                            params![runtime_id.as_str()],
+                        ).await?;
+                        if remaining.next().await.map_err(store_err)?.is_some() {
+                            return Err(NexusError::Store("selected purge identity_sessions deletion left rows".into()));
+                        }
+                    }
+                }
+                if crate::repos::delivery_obligations::table_exists_in_txn(&tx, "delivery_obligations").await? {
+                    let mut remaining = tx.query(
+                        "SELECT 1 FROM delivery_obligations
+                         WHERE state NOT IN ('delivered', 'rejected')
+                           AND ((?1 IS NOT NULL AND recipient_agent_id=?1) OR recipient_runtime_id=?2)
+                         LIMIT 1",
+                        params![effective_agent_id.as_deref(), session.0.as_str()],
+                    ).await?;
+                    if remaining.next().await.map_err(store_err)?.is_some() {
+                        return Err(NexusError::Store("selected purge delivery_obligations settlement left rows".into()));
+                    }
+                }
             }
             Ok(SelectedIdentityPurge::Purged(IdentityPurgeReceipt {
                 session_id: session.clone(), agent_id: agent_id.map(str::to_owned), runtime_pairs: actual,
                 project: project.to_owned(), name: name.map(str::to_owned),
+                settled_obligations,
             }))
         }
         .await;
@@ -1366,10 +1462,15 @@ impl<'a> Sessions<'a> {
         project: &str,
         name: Option<&str>,
         agent_id: Option<&str>,
-    ) -> Result<(), NexusError> {
-        self.purge_identity(session, project, name, agent_id, None)
+    ) -> Result<Vec<crate::repos::PurgedDeliveryObligation>, NexusError> {
+        let settled = match self
+            .purge_identity(session, project, name, agent_id, None)
             .await
-            .map_err(|failure| failure.cause)?;
+            .map_err(|failure| failure.cause)?
+        {
+            SelectedIdentityPurge::Purged(receipt) => receipt.settled_obligations,
+            SelectedIdentityPurge::SelectionChanged => Vec::new(),
+        };
         let conn = &self.store.conn;
         // Transport has a separate authority in split stores; do not imply cross-DB rollback.
         let _ = conn
@@ -1404,7 +1505,7 @@ impl<'a> Sessions<'a> {
                 .await?;
         }
         self.store.events().session_lifecycle_changed().signal();
-        Ok(())
+        Ok(settled)
     }
 
     /// Set (or clear) the paused hold + its source (self vs admin).

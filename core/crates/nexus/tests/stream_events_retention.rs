@@ -139,6 +139,7 @@ async fn gateway_stream_catchup_after_pruning_handles_fresh_window_and_gap_curso
             resume: "store".to_string(),
             catchup_boundary: true,
             turn_observation: true,
+            queue_events: true,
         }
     );
     for expected_id in [3_i64, 4, 5] {

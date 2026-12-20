@@ -144,7 +144,7 @@ export async function exportOwnerDevicesSnapshot(db: Client): Promise<OwnerDevic
  * Monotonic CRDT merge of replicated owner credentials & revocations from an Owner-linked Gateway:
  * - New `deviceId`: inserts verbatim so Owner's single passkey enrolment works across all owned Gateways.
  * - Existing `deviceId`: higher `(keyEpoch, grantRevision)` wins; `"revoked"` is strictly sticky
- *   against equal or lower revisions and immediately revokes all active local `device_sessions`.
+ *   against equal or lower revisions and immediately revokes all active local `gateway_device_sessions`.
  */
 export async function mergeReplicatedOwnerDevices(
   db: Client,
@@ -166,7 +166,7 @@ export async function mergeReplicatedOwnerDevices(
       await db.batch(
         [
           {
-            sql: `INSERT OR IGNORE INTO owner_devices (
+            sql: `INSERT OR IGNORE INTO gateway_owner_devices (
               device_id, label, role, owner_name, device_kind, auth_kind, public_key_spki_b64,
               credential_id, key_epoch, grant_revision,
               status, resources_json, operate_expires_at,
@@ -194,7 +194,7 @@ export async function mergeReplicatedOwnerDevices(
             ],
           },
           ...rec.scopes.map((scope) => ({
-            sql: `INSERT OR REPLACE INTO device_grants (device_id, scope, granted_at, updated_at) VALUES (?, ?, ?, ?)`,
+            sql: `INSERT OR REPLACE INTO gateway_device_grants (device_id, scope, granted_at, updated_at) VALUES (?, ?, ?, ?)`,
             args: [rec.deviceId, scope, rec.approvedAt, nowMs] as Array<string | number | null>,
           })),
         ],
@@ -235,7 +235,7 @@ export async function mergeReplicatedOwnerDevices(
 
     const batchStatements: Array<{ sql: string; args: Array<string | number | null> }> = [
       {
-        sql: `UPDATE owner_devices
+        sql: `UPDATE gateway_owner_devices
               SET label = ?,
                   role = ?,
                   owner_name = ?,
@@ -266,19 +266,28 @@ export async function mergeReplicatedOwnerDevices(
         ],
       },
       {
-        sql: `DELETE FROM device_grants WHERE device_id = ?`,
+        sql: `DELETE FROM gateway_device_grants WHERE device_id = ?`,
         args: [rec.deviceId],
       },
       ...rec.scopes.map((scope) => ({
-        sql: `INSERT OR REPLACE INTO device_grants (device_id, scope, granted_at, updated_at) VALUES (?, ?, ?, ?)`,
+        sql: `INSERT OR REPLACE INTO gateway_device_grants (device_id, scope, granted_at, updated_at) VALUES (?, ?, ?, ?)`,
         args: [rec.deviceId, scope, rec.approvedAt, nowMs] as Array<string | number | null>,
       })),
     ];
     if (nextStatus === "revoked") {
       batchStatements.push({
-        sql: `UPDATE device_sessions
+        sql: `UPDATE gateway_device_sessions
               SET revoked_at = COALESCE(revoked_at, ?)
               WHERE device_id = ? AND revoked_at IS NULL`,
+        args: [nowMs, rec.deviceId],
+      });
+      batchStatements.push({
+        sql: `UPDATE gateway_credentials
+              SET revoked_at = COALESCE(revoked_at, ?)
+              WHERE kind = 'device'
+                AND credential_id IN (
+                  SELECT session_id FROM gateway_device_sessions WHERE device_id = ?
+                )`,
         args: [nowMs, rec.deviceId],
       });
     }

@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { canonicalExactSessionBinding } from "../read/canonical";
 import { HotCacheStore } from "../recording/hotCacheSqlite";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyDurableHooksTestSchema } from "./test-fixtures/durableHooksSchema";
 import { GatewayHotCacheCursorRepo } from "../store/repos/hotCacheCursors";
 import { GatewayHookVerdictRepo } from "../store/repos/hookVerdicts";
 import { SessionFanoutHub, encodeCursor, type SessionFanoutFrame } from "../stream/sessionFanout";
@@ -28,6 +29,7 @@ const textFrame = (id: number, data: unknown = { text: "private" }): SessionFano
 async function canonicalDb() {
   const db = createClient({ url: ":memory:" });
   await migrateGatewayStore(db);
+  await applyDurableHooksTestSchema(db);
   await db.execute("INSERT INTO identities VALUES ('a_real','real',NULL,'agent','agent','{}',1)");
   await db.execute(`INSERT INTO runtime_descriptors
     (runtime_id,agent_id,session_id,harness,mode,backend,status,updated_at)

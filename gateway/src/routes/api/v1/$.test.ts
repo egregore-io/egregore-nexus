@@ -9,7 +9,7 @@ import { createClient, type Client } from "@libsql/client";
 
 import { initSchema } from "@server/conversation/store";
 import { hashClientKey } from "@server/identity/clientKeyHandle";
-import { seedDb } from "@drizzle/__mocks__/seedDb";
+import { seedDb } from "@drizzle/fixtures/seedDb";
 import { registerHuman } from "@server/identity/human";
 import { currentBearer, issueBearerToken } from "@server/identity/bearer";
 import type { CommandIntentSender, MessagePostSender } from "@server/api/http";

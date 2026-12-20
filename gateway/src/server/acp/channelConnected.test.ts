@@ -8,11 +8,12 @@ import { WebSocket } from "ws";
 import { createHeadlessGatewayServer } from "../gateway/headless";
 import { makeAcpAuthorizer } from "./authority";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
 import { issueBearerToken } from "../identity/bearer";
 import { Kind, Locality, Tier } from "@shared/types";
 import { parseAcpWire } from "./wire";
 
-// Opt-in native test binary; no system daemon, provider account or host credentials.
+// Opt-in native test binary; no system daemon, provider account or host gateway_credentials.
 const binary = process.env.ACP_CHANNEL_CORE_FIXTURE;
 const nativePermissionId = /"permission_response":\{"id":9007199254740993(?=[,}])/;
 it("does not mistake an unrelated extension's numeric prefix for the native permission ID", () => {
@@ -57,6 +58,7 @@ async function fixture() {
     if (process.platform !== "win32") expect((await stat(join(home, "proof-ready.json"))).mode & 0o777).toBe(0o600);
     const { binding, caller } = ready!;
     await migrateGatewayStore(db);
+    await applyDomain2DurableTestSchema(db);
     await db.batch([
       { sql: "INSERT INTO identities(agent_id,name,role,tier,metadata_json,updated_at) VALUES(?,?,'default','agent','{}',1)", args: [binding.agentId, caller.name] },
       { sql: "INSERT INTO runtime_descriptors(runtime_id,agent_id,session_id,harness,mode,status,updated_at) VALUES(?,?,?,'fixture','headless','online',1)", args: [binding.runtimeId, binding.agentId, binding.sessionId] },
@@ -123,7 +125,7 @@ describe.skipIf(!binary)("native Core → Gateway ACP permission proof", () => {
       ws.send('{"jsonrpc":"2.0","id":"pending","method":"session/prompt","params":{"sessionId":"primary","prompt":[]}}');
       await vi.waitFor(() => expect(frames.some(raw => parseAcpWire(raw).method === "session/request_permission")).toBe(true));
       const callback = JSON.parse(frames.find(raw => parseAcpWire(raw).method === "session/request_permission")!);
-      if (mode === "revoked") await f.db.execute("UPDATE credentials SET revoked_at=1 WHERE kind='bearer'");
+      if (mode === "revoked") await f.db.execute("UPDATE gateway_credentials SET revoked_at=1 WHERE kind='bearer'");
       ws.send(JSON.stringify({ jsonrpc: "2.0", id: callback.id, result: { outcome: { outcome: "selected", optionId: mode === "not-offered" ? "unoffered-approval" : "allow-once" } } }));
       await vi.waitFor(() => expect(ws.readyState).toBe(WebSocket.CLOSED));
       expect(frames.filter(raw => parseAcpWire(raw).kind === "response").some(raw => JSON.parse(raw).result?.stopReason === "end_turn")).toBe(false);

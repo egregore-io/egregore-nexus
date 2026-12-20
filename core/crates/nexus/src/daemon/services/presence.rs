@@ -26,7 +26,7 @@ use crate::daemon::model_reporting::{ModelPurgeError, ModelReporting};
 use nexus_store::repos::sessions::SelectedIdentityPurge;
 
 pub(crate) enum PresencePurgeOutcome {
-    Legacy,
+    Legacy(Vec<nexus_store::repos::PurgedDeliveryObligation>),
     Managed(SelectedIdentityPurge),
 }
 
@@ -349,9 +349,9 @@ impl PresenceWriter {
                 // managed captured-agent contract. No receipt is fabricated for this route.
                 let _transition = transition;
                 Sessions::new(&self.store)
-                    .purge_selected(&selected)
+                    .purge_selected_with_settlement(&selected)
                     .await
-                    .map(|()| PresencePurgeOutcome::Legacy)
+                    .map(PresencePurgeOutcome::Legacy)
                     .map_err(PresencePurgeError::Legacy)
             }
         }

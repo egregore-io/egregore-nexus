@@ -2031,6 +2031,11 @@ describe("Gateway projection service", () => {
       close: vi.fn(),
     }, undefined, {
       now: () => nowMs,
+      afterReceipt: async (event) => {
+        if (event.eventId.startsWith("pin-")) {
+          throw new Error("pinned obligation remains unsettled");
+        }
+      },
       enableRetention: true,
       startupPruneDelayMs: 60_000,
       retention: {
@@ -2049,17 +2054,28 @@ describe("Gateway projection service", () => {
 
     // Seed 12 oldest pinned rows (occurredAt 100..111) + 6 eligible expired rows (200..205) + cursor head (seq=19).
     for (let seq = 1; seq <= 12; seq += 1) {
+      const eventId = `pin-${seq}`;
+      const occurredAt = 100 + seq;
+      const pinnedEventJson = JSON.stringify({
+        eventId,
+        daemonEpoch: "boot-1",
+        seq,
+        occurredAt,
+        kind: "message.accepted",
+        version: 1,
+        payload: { messageId: `mpin-${seq}`, scope: "dm", body: `pinned ${seq}` },
+      });
       await db.execute({
         sql: `INSERT INTO projection_events
               (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
               VALUES (?, 'boot-1', ?, 'message.accepted', ?, '{}')`,
-        args: [`pin-${seq}`, seq, 100 + seq],
+        args: [eventId, seq, occurredAt],
       });
       await db.execute({
         sql: `INSERT INTO projection_after_commit_obligations
               (event_id, daemon_epoch, seq, kind, message_id, event_json, state, attempts, created_at, updated_at)
-              VALUES (?, 'boot-1', ?, 'message.accepted', ?, '{}', 'failed', 1, ?, ?)`,
-        args: [`pin-${seq}`, seq, `mpin-${seq}`, 100 + seq, 100 + seq],
+              VALUES (?, 'boot-1', ?, 'message.accepted', ?, ?, 'failed', 1, ?, ?)`,
+        args: [eventId, seq, `mpin-${seq}`, pinnedEventJson, occurredAt, occurredAt],
       });
     }
     for (let seq = 13; seq <= 18; seq += 1) {
@@ -2088,6 +2104,7 @@ describe("Gateway projection service", () => {
     await waitFor(() => acked.includes(20));
     await prunePromise;
 
+    expect(service.storageStatus().retention.lastPruneError).toBeNull();
     expect(service.storageStatus().retention.prunedRowsTotal).toBe(6);
     const remainingIds = (
       await db.execute("SELECT event_id FROM projection_events ORDER BY seq")
@@ -2215,6 +2232,11 @@ describe("Gateway projection service", () => {
       close: vi.fn(),
     }, undefined, {
       now: () => nowMs,
+      afterReceipt: async (event) => {
+        if (event.eventId.startsWith("pin-")) {
+          throw new Error("pinned obligation remains unsettled");
+        }
+      },
       enableRetention: true,
       startupPruneDelayMs: 60_000,
       retention: {
@@ -2233,17 +2255,28 @@ describe("Gateway projection service", () => {
 
     // Seed 15 oldest pinned rows + 6 eligible expired rows + cursor head (seq=22).
     for (let seq = 1; seq <= 15; seq += 1) {
+      const eventId = `pin-${seq}`;
+      const occurredAt = 100 + seq;
+      const pinnedEventJson = JSON.stringify({
+        eventId,
+        daemonEpoch: "boot-1",
+        seq,
+        occurredAt,
+        kind: "message.accepted",
+        version: 1,
+        payload: { messageId: `mpin-${seq}`, scope: "dm", body: `pinned ${seq}` },
+      });
       await db.execute({
         sql: `INSERT INTO projection_events
               (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
               VALUES (?, 'boot-1', ?, 'message.accepted', ?, '{}')`,
-        args: [`pin-${seq}`, seq, 100 + seq],
+        args: [eventId, seq, occurredAt],
       });
       await db.execute({
         sql: `INSERT INTO projection_after_commit_obligations
               (event_id, daemon_epoch, seq, kind, message_id, event_json, state, attempts, created_at, updated_at)
-              VALUES (?, 'boot-1', ?, 'message.accepted', ?, '{}', 'failed', 1, ?, ?)`,
-        args: [`pin-${seq}`, seq, `mpin-${seq}`, 100 + seq, 100 + seq],
+              VALUES (?, 'boot-1', ?, 'message.accepted', ?, ?, 'failed', 1, ?, ?)`,
+        args: [eventId, seq, `mpin-${seq}`, pinnedEventJson, occurredAt, occurredAt],
       });
     }
     for (let seq = 16; seq <= 21; seq += 1) {
@@ -2303,6 +2336,7 @@ describe("Gateway projection service", () => {
 
     expect(queries.some((sql) => /\bOFFSET\b/i.test(sql))).toBe(false);
     expect(queries.some((sql) => /\bCOUNT\s*\(/i.test(sql))).toBe(false);
+    expect(service.storageStatus().retention.lastPruneError).toBeNull();
     expect(service.storageStatus().retention.prunedRowsTotal).toBe(6);
     expect(await getProjectionEventsRowCount(db)).toBe(17);
     await service.close();
@@ -2640,5 +2674,93 @@ describe("Gateway projection service", () => {
     expect(service.status().throughSeq).toBe(batchSize);
     expect((await db.execute("SELECT count(*) AS n FROM projection_gaps")).rows[0]?.n).toBe(0);
     await service.close();
+  });
+
+  it("serializes concurrent retention passes and live projection writes with zero SQLITE_BUSY on both raw clients and SerializedGatewayClient", async () => {
+    const nowMs = 10_000_000;
+    const storePath = join(tmpdir(), `nexus-gateway-t1187-${randomUUID()}.db`);
+    paths.push(storePath);
+    const storeDb = await createGatewayStore(
+      { url: `file:${storePath}` },
+      (config) => new ThreadClient(config),
+    );
+    const rawDb = await testDb();
+
+    const runScenario = async (db: Client) => {
+      let onFrame: ((frame: ProjectionFrame) => void) | undefined;
+      const acked: number[] = [];
+      const service = trackService(new GatewayProjectionService(db, {
+        ready: Promise.resolve(),
+        subscribeProjections: (handlers) => {
+          onFrame = handlers.onFrame;
+          return () => undefined;
+        },
+        ackProjection: async (ack) => {
+          acked.push(ack.throughSeq);
+        },
+        close: vi.fn(),
+      }, undefined, {
+        now: () => nowMs,
+        enableRetention: true,
+        startupPruneDelayMs: 60_000,
+        retention: {
+          retentionDays: 1,
+          retentionMs: 1_000,
+          maxRows: 100,
+          maxBytes: 256 * 1024 * 1024,
+          pruneIntervalMs: 60_000,
+          pruneBatchSize: 3,
+          pruneBatchYieldMs: 5,
+          pruneMaxBatchesPerPass: 20,
+          vacuumBatchPages: 16,
+          vacuumMaxBatchesPerPass: 4,
+        },
+      }));
+
+      for (let seq = 1; seq <= 15; seq += 1) {
+        await db.execute({
+          sql: `INSERT INTO projection_events
+                (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
+                VALUES (?, 'boot-1', ?, 'message.accepted', ?, '{}')`,
+          args: [`old-${seq}`, seq, 100 + seq],
+        });
+      }
+      await db.execute({
+        sql: `INSERT INTO projection_events
+              (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
+              VALUES ('head-16', 'boot-1', 16, 'message.accepted', ?, '{}')`,
+        args: [nowMs - 10],
+      });
+      await db.execute(
+        `INSERT INTO projection_cursors (source, daemon_epoch, through_seq, updated_at)
+         VALUES ('daemon', 'boot-1', 16, 9999999)`,
+      );
+
+      await service.start();
+      const prunePromise = service.runRetentionPass();
+      for (let seq = 17; seq <= 24; seq += 1) {
+        onFrame?.(messageFrame(seq, { occurredAt: nowMs + seq }));
+      }
+      await waitFor(() => acked.includes(24), 5_000);
+      await prunePromise;
+
+      expect(service.status()).toMatchObject({
+        status: "ok",
+        lastError: null,
+        throughSeq: 24,
+        consecutiveFailures: 0,
+      });
+      expect(service.storageStatus().retention.lastPruneError).toBeNull();
+      expect(service.storageStatus().retention.prunedRowsTotal).toBe(15);
+      expect(await getProjectionEventsRowCount(db)).toBe(9); // head-16 + live 17..24
+      await service.close();
+    };
+
+    try {
+      await runScenario(rawDb);
+      await runScenario(storeDb);
+    } finally {
+      await storeDb.closeAndJoin();
+    }
   });
 });

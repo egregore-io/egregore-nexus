@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { createClient, type Client } from "@libsql/client";
 import type {
   HookAfterReceiptRequest,
@@ -12,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { removeTempPath } from "../../test/removeTempPath";
 import { DaemonIpcError } from "../daemon/ipc";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyDurableHooksTestSchema } from "./test-fixtures/durableHooksSchema";
 import { countAfterCommitObligations } from "../store/repos/afterCommitObligations";
 import { applyCanonicalProjection, type CanonicalProjectionEvent } from "../projection/apply";
 import { AfterReceiptProcessor } from "./afterReceipt";
@@ -58,6 +60,22 @@ describe("after_receipt processing", () => {
     dbPath = join(tmpdir(), `nexus-after-receipt-${randomUUID()}.db`);
     db = createClient({ url: `file:${dbPath}` });
     await migrateGatewayStore(db);
+    await applyDurableHooksTestSchema(db);
+    await db.execute({
+      sql: `INSERT OR REPLACE INTO core_shared_thread_messages_v1
+            (message_id, kind, from_name, from_agent_id, thread_id, body, created_at, metadata_json, mention_json)
+            VALUES (?, 'thread', ?, ?, ?, ?, ?, ?, ?)`,
+      args: [
+        "m_after",
+        "fixture-sender",
+        "a_fixture_sender",
+        "t_release",
+        "ship it",
+        10,
+        JSON.stringify({ nested: { before: true }, _nexus: { hooks: { executedBy: [] } } }),
+        JSON.stringify(["fable"]),
+      ],
+    });
     await applyCanonicalProjection(db, accepted);
   });
 
@@ -97,16 +115,26 @@ describe("after_receipt processing", () => {
       receipt: { messageId: "m_after" },
     });
 
+    // Gateway must NOT SQL-write Core's thread messages directly; daemon `hook.metadata.merge`
+    // is the sole authoritative writer of message metadata.
     const canonical = await db.execute(
-      "SELECT metadata_json FROM bus_messages WHERE message_id = 'm_after'",
+      "SELECT metadata_json FROM core_shared_thread_messages_v1 WHERE message_id = 'm_after'",
     );
     expect(JSON.parse(String(canonical.rows[0]?.metadata_json))).toEqual({
-      nested: { before: true, after: true },
-      indexed: true,
-      _nexus: { hooks: { executedBy: [execution] } },
+      nested: { before: true },
+      _nexus: { hooks: { executedBy: [] } },
+    });
+    expect(mergeDaemon).toHaveBeenCalledWith({
+      messageId: "m_after",
+      invocationId: requests[0]?.invocationId,
+      metadata: {
+        nested: { after: true },
+        indexed: true,
+        _nexus: { hooks: { executedBy: [execution] } },
+      },
     });
     expect((await db.execute(
-      "SELECT state, last_error FROM hook_receipt_completion WHERE message_id = 'm_after'",
+      "SELECT state, last_error FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
     )).rows[0]).toMatchObject({ state: "merge_pending", last_error: "daemon unavailable" });
 
     const reconnected = new AfterReceiptProcessor(db, {
@@ -119,12 +147,12 @@ describe("after_receipt processing", () => {
     expect(mergeDaemon).toHaveBeenCalledTimes(2);
     expect(mergeDaemon.mock.calls[0]?.[0]).toEqual(mergeDaemon.mock.calls[1]?.[0]);
     expect((await db.execute(
-      "SELECT state, merge_acked_at FROM hook_receipt_completion WHERE message_id = 'm_after'",
+      "SELECT state, merge_acked_at, metadata_patch_json FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
     )).rows[0]).toMatchObject({ state: "completed", merge_acked_at: 20 });
-    const replayed = JSON.parse(String((await db.execute(
-      "SELECT metadata_json FROM bus_messages WHERE message_id = 'm_after'",
-    )).rows[0]?.metadata_json));
-    expect(replayed._nexus.hooks.executedBy).toHaveLength(1);
+    const persistedPatch = JSON.parse(String((await db.execute(
+      "SELECT metadata_patch_json FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
+    )).rows[0]?.metadata_patch_json));
+    expect(persistedPatch._nexus.hooks.executedBy).toHaveLength(1);
   });
 
   it("keeps a failed side effect visible and retries with the same invocation identity", async () => {
@@ -143,7 +171,7 @@ describe("after_receipt processing", () => {
 
     await expect(processor.accept(accepted)).resolves.toBe("pending");
     expect((await db.execute(
-      "SELECT state, last_error FROM hook_receipt_completion WHERE message_id = 'm_after'",
+      "SELECT state, last_error FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
     )).rows[0]).toMatchObject({ state: "failed", last_error: "hook process exited 1" });
 
     await expect(processor.retryPending()).resolves.toBe(1);
@@ -165,9 +193,15 @@ describe("after_receipt processing", () => {
 
   it("retries pending receipts at runtime with capped backoff after transient SQLITE_FULL and recovers to ok without leaking raw error text", async () => {
     let remainingWriteFailures = 2;
-    const origTx = db.transaction.bind(db);
-    vi.spyOn(db, "transaction").mockImplementation((async (mode?: "write" | "read" | "deferred") => {
-      if (mode === "write" && remainingWriteFailures > 0) {
+    const origExecute = db.execute.bind(db);
+    vi.spyOn(db, "execute").mockImplementation((async (...args: Parameters<Client["execute"]>) => {
+      const first = args[0] as string | { sql?: string } | undefined;
+      const sql = typeof first === "string" ? first : (first?.sql ?? "");
+      if (
+        remainingWriteFailures > 0
+        && sql.includes("UPDATE gateway_hook_receipt_completion")
+        && sql.includes("SET state = 'merge_pending'")
+      ) {
         remainingWriteFailures -= 1;
         throw Object.assign(
           new Error(
@@ -176,8 +210,8 @@ describe("after_receipt processing", () => {
           { code: "SQLITE_FULL" },
         );
       }
-      return origTx(mode);
-    }) as typeof db.transaction);
+      return origExecute(...args);
+    }) as typeof db.execute);
 
     const mergeDaemon = vi.fn(async () => undefined);
     const execute = vi.fn(async (request: HookAfterReceiptRequest): Promise<HookAfterReceiptResult> => ({
@@ -308,7 +342,7 @@ describe("after_receipt processing", () => {
       execute: vi.fn(async () => {
         throw Object.assign(
           new Error(
-            `SQLITE_FULL at /home/op/.nexus/gateway.db during UPDATE hook_receipt_completion SET last_error = '${bodySentinel}' ${credSentinel} ${"y".repeat(2500)}`,
+            `SQLITE_FULL at /home/op/.nexus/gateway.db during UPDATE gateway_hook_receipt_completion SET last_error = '${bodySentinel}' ${credSentinel} ${"y".repeat(2500)}`,
           ),
           { code: "SQLITE_FULL" },
         );
@@ -350,7 +384,7 @@ describe("after_receipt processing", () => {
           return async (...args: Parameters<Client["execute"]>) => {
             const first = args[0] as string | { sql?: string } | undefined;
             const sql = typeof first === "string" ? first : (first?.sql ?? "");
-            if (sql.includes("INSERT INTO hook_pipeline_evaluations")) {
+            if (sql.includes("INSERT INTO gateway_hook_pipeline_evaluations")) {
               insertStarted();
               await insertHeld;
             }
@@ -400,7 +434,7 @@ describe("after_receipt processing", () => {
     for (let i = 0; i < 52; i += 1) {
       const msgId = `m_vanished_${i}`;
       await db.execute({
-        sql: `INSERT INTO hook_receipt_completion
+        sql: `INSERT INTO gateway_hook_receipt_completion
               (message_id, invocation_id, state, claimed_at, completed_at, metadata_patch_json, executed_by_json, last_error, attempts)
               VALUES (?, ?, 'merge_pending', ?, ?, ?, '[]', ?, 1)`,
         args: [
@@ -448,7 +482,7 @@ describe("after_receipt processing", () => {
 
       // Rows remain persisted with terminal disposition and audit evidence (never deleted).
       const abandonedRows = await db.execute(
-        "SELECT message_id, state, claimed_at, merge_acked_at, last_error, attempts, merge_attempts FROM hook_receipt_completion WHERE message_id LIKE 'm_vanished_%' ORDER BY claimed_at",
+        "SELECT message_id, state, claimed_at, merge_acked_at, last_error, attempts, merge_attempts FROM gateway_hook_receipt_completion WHERE message_id LIKE 'm_vanished_%' ORDER BY claimed_at",
       );
       expect(abandonedRows.rows).toHaveLength(52);
       expect(abandonedRows.rows[0]).toMatchObject({
@@ -494,8 +528,8 @@ describe("after_receipt processing", () => {
     ];
 
     for (const testCase of cases) {
-      await db.execute("DELETE FROM hook_receipt_completion");
-      await db.execute("DELETE FROM hook_pipeline_evaluations");
+      await db.execute("DELETE FROM gateway_hook_receipt_completion");
+      await db.execute("DELETE FROM gateway_hook_pipeline_evaluations");
 
       const mergeDaemon = vi.fn(async () => {
         throw testCase.error;
@@ -519,7 +553,7 @@ describe("after_receipt processing", () => {
         expect(processor.status().pendingCount).toBe(1);
         expect(processor.status().abandonedCount).toBe(0);
         const row1 = (await db.execute(
-          "SELECT state, attempts, merge_attempts FROM hook_receipt_completion WHERE message_id = 'm_after'",
+          "SELECT state, attempts, merge_attempts FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
         )).rows[0];
         expect(row1).toMatchObject({ state: "merge_pending", attempts: 1, merge_attempts: 1 });
 
@@ -528,7 +562,7 @@ describe("after_receipt processing", () => {
         expect(processor.status().status).toBe("degraded");
         await expect(processor.retryPending()).resolves.toBe(0);
         const row3 = (await db.execute(
-          "SELECT state, attempts, merge_attempts, last_error FROM hook_receipt_completion WHERE message_id = 'm_after'",
+          "SELECT state, attempts, merge_attempts, last_error FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
         )).rows[0];
         expect(row3).toMatchObject({ state: "abandoned", attempts: 1, merge_attempts: 3 });
         expect(String(row3?.last_error)).toMatch(/^merge_retry_exhausted: /);
@@ -585,7 +619,7 @@ describe("after_receipt processing", () => {
       });
 
       const row = (await db.execute(
-        "SELECT state, last_error, attempts, merge_attempts, merge_acked_at FROM hook_receipt_completion WHERE message_id = 'm_after'",
+        "SELECT state, last_error, attempts, merge_attempts, merge_acked_at FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
       )).rows[0];
       expect(row).toMatchObject({
         state: "abandoned",
@@ -643,7 +677,7 @@ describe("after_receipt processing", () => {
         abandonedCount: 0,
       });
       const row = (await db.execute(
-        "SELECT state, attempts, merge_attempts, merge_acked_at FROM hook_receipt_completion WHERE message_id = 'm_after'",
+        "SELECT state, attempts, merge_attempts, merge_acked_at FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
       )).rows[0];
       expect(row).toMatchObject({
         state: "completed",
@@ -658,7 +692,7 @@ describe("after_receipt processing", () => {
 
   it("keeps hooks status degraded on genuine hook execution failures even when historical abandoned rows exist", async () => {
     await db.execute({
-      sql: `INSERT INTO hook_receipt_completion
+      sql: `INSERT INTO gateway_hook_receipt_completion
             (message_id, invocation_id, state, claimed_at, completed_at, metadata_patch_json, executed_by_json, last_error, attempts)
             VALUES ('m_old_abandoned', 'hr_old', 'abandoned', 1000, 1001, '{}', '[]', 'message_not_found: message:m_old_abandoned', 2)`,
       args: [],
@@ -724,7 +758,7 @@ describe("after_receipt processing", () => {
       expect(execute).toHaveBeenCalledTimes(3);
       expect(mergeDaemon).toHaveBeenCalledTimes(1);
       const afterMerge1 = (await db.execute(
-        "SELECT * FROM hook_receipt_completion WHERE message_id = 'm_after'",
+        "SELECT * FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
       )).rows[0];
       expect(afterMerge1?.state).toBe("merge_pending");
       expect(afterMerge1?.attempts).toBe(3);
@@ -735,7 +769,7 @@ describe("after_receipt processing", () => {
       expect(execute).toHaveBeenCalledTimes(3);
       expect(mergeDaemon).toHaveBeenCalledTimes(2);
       const afterMerge2 = (await db.execute(
-        "SELECT * FROM hook_receipt_completion WHERE message_id = 'm_after'",
+        "SELECT * FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
       )).rows[0];
       expect(afterMerge2?.state).toBe("merge_pending");
       expect(afterMerge2?.attempts).toBe(3);
@@ -746,7 +780,7 @@ describe("after_receipt processing", () => {
       expect(execute).toHaveBeenCalledTimes(3);
       expect(mergeDaemon).toHaveBeenCalledTimes(3);
       const afterMerge3 = (await db.execute(
-        "SELECT * FROM hook_receipt_completion WHERE message_id = 'm_after'",
+        "SELECT * FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
       )).rows[0];
       expect(afterMerge3).toMatchObject({
         state: "abandoned",
@@ -759,8 +793,8 @@ describe("after_receipt processing", () => {
     }
 
     // Part B (positive mirror): 2 prior hook failures + 2 transient merge failures + 3rd merge succeeds -> completed!
-    await db.execute("DELETE FROM hook_receipt_completion");
-    await db.execute("DELETE FROM hook_pipeline_evaluations");
+    await db.execute("DELETE FROM gateway_hook_receipt_completion");
+    await db.execute("DELETE FROM gateway_hook_pipeline_evaluations");
     let mirrorRuns = 0;
     const mirrorExecute = vi.fn(async (request: HookAfterReceiptRequest): Promise<HookAfterReceiptResult> => {
       mirrorRuns += 1;
@@ -803,7 +837,7 @@ describe("after_receipt processing", () => {
         abandonedCount: 0,
       });
       const row = (await db.execute(
-        "SELECT * FROM hook_receipt_completion WHERE message_id = 'm_after'",
+        "SELECT * FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
       )).rows[0];
       expect(row).toMatchObject({
         state: "completed",
@@ -886,7 +920,7 @@ describe("after_receipt processing", () => {
       });
 
       const row = (await db.execute(
-        "SELECT * FROM hook_receipt_completion WHERE message_id = 'm_after'",
+        "SELECT * FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
       )).rows[0];
       expect(row).toMatchObject({
         state: "abandoned",
@@ -949,7 +983,7 @@ describe("after_receipt processing", () => {
 
       // Durable merge_attempts is ALREADY 3 in SQLite (with merge_acked_at = NULL — never invented success).
       const preReplaceRow = (await db.execute(
-        "SELECT state, attempts, merge_attempts, merge_acked_at FROM hook_receipt_completion WHERE message_id = 'm_after'",
+        "SELECT state, attempts, merge_attempts, merge_acked_at FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
       )).rows[0];
       expect(preReplaceRow).toMatchObject({
         state: "merge_pending",
@@ -976,7 +1010,7 @@ describe("after_receipt processing", () => {
         abandonedCount: 1,
       });
       const finalRow = (await db.execute(
-        "SELECT state, attempts, merge_attempts, merge_acked_at, last_error FROM hook_receipt_completion WHERE message_id = 'm_after'",
+        "SELECT state, attempts, merge_attempts, merge_acked_at, last_error FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
       )).rows[0];
       expect(finalRow).toMatchObject({
         state: "abandoned",
@@ -1045,7 +1079,7 @@ describe("after_receipt processing", () => {
       await expect(processor.retryPending()).resolves.toBe(1);
       expect(mergeDaemon).toHaveBeenCalledTimes(1);
       const row = (await db.execute(
-        "SELECT state, attempts, merge_attempts, merge_acked_at FROM hook_receipt_completion WHERE message_id = 'm_after'",
+        "SELECT state, attempts, merge_attempts, merge_acked_at FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
       )).rows[0];
       expect(row).toMatchObject({
         state: "completed",
@@ -1150,6 +1184,7 @@ describe("after_receipt processing", () => {
     const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     try {
       await migrateGatewayStore(scaleDb);
+      await applyDurableHooksTestSchema(scaleDb);
       await scaleDb.execute("PRAGMA journal_mode = WAL");
       await scaleDb.execute("PRAGMA synchronous = OFF");
       const total = 501;
@@ -1176,10 +1211,10 @@ describe("after_receipt processing", () => {
         );
       }
       await scaleDb.execute(
-        "UPDATE projection_after_commit_obligations SET state = 'failed', last_error = 'projection_error'",
+        "UPDATE gateway_after_commit_obligations SET state = 'failed', last_error = 'projection_error'",
       );
       await scaleDb.execute(
-        "CREATE TRIGGER block_first_500 BEFORE INSERT ON hook_pipeline_evaluations WHEN NEW.message_id != 'n1_501' BEGIN SELECT RAISE(ABORT, 'persistent constraint'); END",
+        "CREATE TRIGGER block_first_500 BEFORE INSERT ON gateway_hook_pipeline_evaluations WHEN NEW.message_id != 'n1_501' BEGIN SELECT RAISE(ABORT, 'persistent constraint'); END",
       );
 
       const execute = vi.fn(async (request: HookAfterReceiptRequest) => ({
@@ -1206,7 +1241,7 @@ describe("after_receipt processing", () => {
         expect(mergeDaemon).toHaveBeenCalledTimes(1);
 
         const tailRow = (await scaleDb.execute({
-          sql: "SELECT state FROM hook_receipt_completion WHERE message_id = ?",
+          sql: "SELECT state FROM gateway_hook_receipt_completion WHERE message_id = ?",
           args: ["n1_501"],
         })).rows;
         expect(tailRow).toEqual([{ state: "completed" }]);
@@ -1254,7 +1289,7 @@ describe("after_receipt processing", () => {
       await applyCanonicalProjection(db, notifEvent, { recordAfterCommitObligation: true });
       await expect(processor.accept(notifEvent)).resolves.toBe("completed");
       expect(await countAfterCommitObligations(db)).toBe(0);
-      expect((await db.execute("SELECT * FROM hook_receipt_completion")).rows).toHaveLength(0);
+      expect((await db.execute("SELECT * FROM gateway_hook_receipt_completion")).rows).toHaveLength(0);
       expect(processor.status()).toMatchObject({ status: "ok", lastError: null, pendingCount: 0 });
 
       const failedNotifEvent: CanonicalProjectionEvent = {
@@ -1274,13 +1309,13 @@ describe("after_receipt processing", () => {
       };
       await applyCanonicalProjection(db, failedNotifEvent, { recordAfterCommitObligation: true });
       await db.execute(
-        `UPDATE projection_after_commit_obligations
+        `UPDATE gateway_after_commit_obligations
          SET state = 'failed', attempts = 49, last_error = 'projection_error'
          WHERE event_id = 'message:m_notif_2'`,
       );
       await expect(processor.retryPending()).resolves.toBe(1);
       expect(await countAfterCommitObligations(db)).toBe(0);
-      expect((await db.execute("SELECT * FROM hook_receipt_completion")).rows).toHaveLength(0);
+      expect((await db.execute("SELECT * FROM gateway_hook_receipt_completion")).rows).toHaveLength(0);
       expect(processor.status()).toMatchObject({ status: "ok", lastError: null, pendingCount: 0 });
 
       expect(() =>
@@ -1300,6 +1335,395 @@ describe("after_receipt processing", () => {
       expect(mergeDaemon).not.toHaveBeenCalled();
     } finally {
       await processor.close();
+    }
+  });
+
+  it("enforces per-message single-flight across concurrent dispatchers sharing a DB client", async () => {
+    let releaseFinalMerge!: () => void;
+    let finalMergeStarted!: () => void;
+    const finalMergeReady = new Promise<void>((resolve) => {
+      finalMergeStarted = resolve;
+    });
+    let calls = 0;
+    const mergeDaemon = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("transient_attempt_1");
+      finalMergeStarted();
+      await new Promise<void>((resolve) => {
+        releaseFinalMerge = resolve;
+      });
+    });
+
+    const options = {
+      execute: vi.fn(async (request: HookAfterReceiptRequest) => ({
+        invocationId: request.invocationId,
+        metadata: { singleFlight: true },
+        executedBy: [],
+      })),
+      mergeDaemon,
+      now: () => 1_700_000_090_000,
+      retryInitialDelayMs: 60_000,
+      retryMaxDelayMs: 60_000,
+      maxMergeAttempts: 2,
+    };
+
+    const p1 = new AfterReceiptProcessor(db, options);
+    const p2 = new AfterReceiptProcessor(db, options);
+    try {
+      // Attempt 1 fails transiently -> state=merge_pending, merge_attempts=1.
+      await expect(p1.accept(accepted)).resolves.toBe("pending");
+      expect(mergeDaemon).toHaveBeenCalledTimes(1);
+
+      // Start attempt 2 on p1 (final attempt); hold mergeDaemon open.
+      const retry1 = p1.retryPending();
+      await finalMergeReady;
+
+      // While p1's final merge RPC is in flight, p2 attempts to retry the SAME message.
+      // Single-flight joins p1's in-flight promise without abandoning or sending a 3rd RPC.
+      const retry2 = p2.retryPending();
+
+      const midRow = (await db.execute(
+        "SELECT state, merge_attempts, merge_acked_at FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
+      )).rows[0];
+      expect(midRow).toMatchObject({
+        state: "merge_pending",
+        merge_attempts: 2,
+        merge_acked_at: null,
+      });
+
+      releaseFinalMerge();
+      await expect(retry1).resolves.toBe(1);
+      await expect(retry2).resolves.toBe(1);
+      expect(mergeDaemon).toHaveBeenCalledTimes(2);
+
+      const finalRow = (await db.execute(
+        "SELECT state, merge_attempts, merge_acked_at FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
+      )).rows[0];
+      expect(finalRow).toMatchObject({
+        state: "completed",
+        merge_attempts: 2,
+        merge_acked_at: 1_700_000_090_000,
+      });
+    } finally {
+      await Promise.all([p1.close(), p2.close()]);
+    }
+  });
+
+  it("losing dispatcher on distinct client never abandons an exhausted receipt while final merge RPC is in flight", async () => {
+    const wrapDistinctClient = (inner: Client): Client =>
+      new Proxy(inner, {
+        get(target, prop, receiver) {
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+
+    // Coordinate both distinct clients so both read merge_attempts=1 before either reserves attempt 2.
+    let receiptReadsAtOne = 0;
+    let releaseBothReads!: () => void;
+    const bothRead = new Promise<void>((resolve) => {
+      releaseBothReads = resolve;
+    });
+    let barrierArmed = false;
+
+    const wrapBarrierClient = (inner: Client): Client =>
+      new Proxy(inner, {
+        get(target, prop, receiver) {
+          if (prop === "execute") {
+            return async (...args: Parameters<Client["execute"]>) => {
+              const res = await target.execute(...args);
+              const arg = args[0] as string | { sql?: string };
+              const sql = typeof arg === "string" ? arg : arg.sql ?? "";
+              if (
+                barrierArmed
+                && sql.includes("FROM gateway_hook_receipt_completion")
+                && sql.includes("WHERE message_id = ?")
+              ) {
+                receiptReadsAtOne += 1;
+                if (receiptReadsAtOne >= 2) releaseBothReads();
+                await bothRead;
+              }
+              return res;
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+
+    const clientA = wrapBarrierClient(wrapDistinctClient(db));
+    const clientB = wrapBarrierClient(wrapDistinctClient(db));
+
+    let releaseFinalMerge!: () => void;
+    let finalMergeStarted!: () => void;
+    const finalMergeReady = new Promise<void>((resolve) => {
+      finalMergeStarted = resolve;
+    });
+    let calls = 0;
+    const mergeDaemon = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("transient_attempt_1");
+      finalMergeStarted();
+      await new Promise<void>((resolve) => {
+        releaseFinalMerge = resolve;
+      });
+    });
+
+    const baseOptions = {
+      execute: vi.fn(async (request: HookAfterReceiptRequest) => ({
+        invocationId: request.invocationId,
+        metadata: { distinctClientRace: true },
+        executedBy: [],
+      })),
+      mergeDaemon,
+      now: () => 1_700_000_095_000,
+      retryInitialDelayMs: 60_000,
+      retryMaxDelayMs: 60_000,
+      maxMergeAttempts: 2,
+    };
+
+    const procA = new AfterReceiptProcessor(clientA, baseOptions);
+    const procB = new AfterReceiptProcessor(clientB, baseOptions);
+    try {
+      // Attempt 1 fails transiently -> merge_attempts=1, state=merge_pending.
+      await expect(procA.accept(accepted)).resolves.toBe("pending");
+      expect(mergeDaemon).toHaveBeenCalledTimes(1);
+
+      // Arm barrier so procA and procB both read receipt with merge_attempts=1 simultaneously,
+      // then race on the durable in-flight lease / reserveReceiptMergeAttempt(m_after, 2).
+      barrierArmed = true;
+      const runA = procA.retryPending();
+      const runB = procB.retryPending();
+      await finalMergeReady;
+
+      // Give the losing dispatcher time to hit the lease check and join the winner (never abandon).
+      await new Promise((r) => setTimeout(r, 20));
+
+      const midRow = (await db.execute(
+        "SELECT state, merge_attempts, merge_acked_at, last_error FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
+      )).rows[0];
+      expect(midRow).toMatchObject({
+        state: "merge_pending",
+        merge_attempts: 2,
+        merge_acked_at: null,
+      });
+
+      // Now release the winning dispatcher's final merge RPC -> both winner and joined loser complete cleanly!
+      releaseFinalMerge();
+      const [resA, resB] = await Promise.all([runA, runB]);
+      expect(resA).toBe(1);
+      expect(resB).toBe(1);
+      expect(mergeDaemon).toHaveBeenCalledTimes(2);
+
+      const finalRow = (await db.execute(
+        "SELECT state, merge_attempts, merge_acked_at FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
+      )).rows[0];
+      expect(finalRow).toMatchObject({
+        state: "completed",
+        merge_attempts: 2,
+        merge_acked_at: 1_700_000_095_000,
+      });
+    } finally {
+      await Promise.all([procA.close(), procB.close()]);
+    }
+  });
+
+  it("staggered distinct client entering AFTER winner reserves final attempt joins winner instead of abandoning, while dead-owner stale lease still recovers", async () => {
+    const wrapDistinctClient = (inner: Client): Client =>
+      new Proxy(inner, {
+        get(target, prop, receiver) {
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+
+    const clientA = wrapDistinctClient(db);
+    const clientB = wrapDistinctClient(db);
+
+    let releaseFinalMerge!: () => void;
+    let finalMergeStarted!: () => void;
+    const finalMergeReady = new Promise<void>((resolve) => {
+      finalMergeStarted = resolve;
+    });
+    let calls = 0;
+    const mergeDaemon = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("transient_attempt_1");
+      finalMergeStarted();
+      await new Promise<void>((resolve) => {
+        releaseFinalMerge = resolve;
+      });
+    });
+
+    const baseOptions = {
+      execute: vi.fn(async (request: HookAfterReceiptRequest) => ({
+        invocationId: request.invocationId,
+        metadata: { staggeredTwoClient: true },
+        executedBy: [],
+      })),
+      mergeDaemon,
+      now: () => 1_700_000_099_000,
+      retryInitialDelayMs: 60_000,
+      retryMaxDelayMs: 60_000,
+      maxMergeAttempts: 2,
+    };
+
+    const procA = new AfterReceiptProcessor(clientA, baseOptions);
+    const procB = new AfterReceiptProcessor(clientB, baseOptions);
+    try {
+      // Attempt 1 fails transiently -> merge_attempts=1, state=merge_pending.
+      await expect(procA.accept(accepted)).resolves.toBe("pending");
+      expect(mergeDaemon).toHaveBeenCalledTimes(1);
+
+      // procA enters FIRST, reserves final attempt (merge_attempts=2), and holds mergeDaemon open.
+      const runA = procA.retryPending();
+      await finalMergeReady;
+
+      // Verify durable merge_attempts is ALREADY at cap (2) BEFORE procB even enters!
+      const preB = (await db.execute(
+        "SELECT state, merge_attempts FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
+      )).rows[0];
+      expect(preB).toMatchObject({ state: "merge_pending", merge_attempts: 2 });
+
+      // Staggered procB enters AFTER procA already reserved attempt 2.
+      // procB MUST observe procA's live in-flight lease and join procA's completion (NEVER abandon!).
+      const runB = procB.retryPending();
+      // Give procB a couple microtask ticks to reach the lease check.
+      await new Promise((r) => setTimeout(r, 20));
+
+      const duringRow = (await db.execute(
+        "SELECT state, merge_attempts, merge_acked_at FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
+      )).rows[0];
+      expect(duringRow).toMatchObject({
+        state: "merge_pending",
+        merge_attempts: 2,
+        merge_acked_at: null,
+      });
+
+      // Release procA's final merge RPC -> BOTH procA and staggered procB observe completion!
+      releaseFinalMerge();
+      await expect(runA).resolves.toBe(1);
+      await expect(runB).resolves.toBe(1);
+      expect(mergeDaemon).toHaveBeenCalledTimes(2);
+
+      const finalRow = (await db.execute(
+        "SELECT state, merge_attempts, merge_acked_at FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
+      )).rows[0];
+      expect(finalRow).toMatchObject({
+        state: "completed",
+        merge_attempts: 2,
+        merge_acked_at: 1_700_000_099_000,
+      });
+
+      // Crash recovery: a stale lease row left by a dead owner on an exhausted receipt is reclaimed
+      // cleanly so a surviving processor abandons it with zero extra RPCs.
+      await db.execute({
+        sql: `INSERT INTO gateway_hook_receipt_completion
+              (message_id, invocation_id, state, claimed_at, completed_at, metadata_patch_json, executed_by_json, last_error, attempts, merge_attempts)
+              VALUES ('m_crashed_owner', 'inv_crash', 'merge_pending', 1000, 1001, '{"crashed":true}', '[]', NULL, 1, 2)`,
+        args: [],
+      });
+      await db.execute({
+        sql: `INSERT INTO gateway_hook_receipt_merge_inflight (message_id, owner_id, pid, acquired_at)
+              VALUES ('m_crashed_owner', 'ar_999999_dead_owner', 999999, 1001)`,
+        args: [],
+      });
+      mergeDaemon.mockClear();
+      await expect(procB.retryPending()).resolves.toBe(0);
+      expect(mergeDaemon).not.toHaveBeenCalled();
+
+      const crashedRow = (await db.execute(
+        "SELECT state, merge_attempts FROM gateway_hook_receipt_completion WHERE message_id = 'm_crashed_owner'",
+      )).rows[0];
+      expect(crashedRow).toMatchObject({ state: "abandoned", merge_attempts: 2 });
+    } finally {
+      await Promise.all([procA.close(), procB.close()]);
+    }
+  });
+
+  it("reclaims stale same-process lease after injected release DELETE failure without restart (same owner and distinct handle)", async () => {
+    let failLeaseDelete = true;
+    const flakyClient = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "execute") {
+          return async (...args: Parameters<Client["execute"]>) => {
+            const arg = args[0] as string | { sql?: string };
+            const sql = typeof arg === "string" ? arg : arg.sql ?? "";
+            if (failLeaseDelete && sql.includes("DELETE FROM gateway_hook_receipt_merge_inflight")) {
+              throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+            }
+            return target.execute(...args);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    const distinctClient = new Proxy(db, {
+      get(target, prop, receiver) {
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    let calls = 0;
+    const mergeDaemon = vi.fn(async () => {
+      calls += 1;
+      if (calls <= 2) throw new Error(`transient_attempt_${calls}`);
+    });
+    const opts = {
+      execute: vi.fn(async (request: HookAfterReceiptRequest) => ({
+        invocationId: request.invocationId,
+        metadata: { releaseRetry: true },
+        executedBy: [],
+      })),
+      mergeDaemon,
+      now: () => 1_700_000_110_000,
+      retryInitialDelayMs: 60_000,
+      retryMaxDelayMs: 60_000,
+      maxMergeAttempts: 4,
+    };
+
+    const procA = new AfterReceiptProcessor(flakyClient, opts);
+    const procB = new AfterReceiptProcessor(distinctClient, opts);
+    try {
+      // Attempt 1 fails transiently AND release DELETE fails with SQLITE_BUSY -> stale row remains in table.
+      await expect(procA.accept(accepted)).resolves.toBe("pending");
+      const staleAfter1 = (await db.execute(
+        "SELECT COUNT(*) AS cnt FROM gateway_hook_receipt_merge_inflight WHERE message_id = 'm_after'",
+      )).rows[0];
+      expect(Number(staleAfter1?.cnt ?? 0)).toBe(1);
+
+      // Clear DELETE fault: SAME owner (procA) MUST reclaim its own stale lease without restart!
+      failLeaseDelete = false;
+      await expect(procA.retryPending()).resolves.toBe(0);
+      expect(mergeDaemon).toHaveBeenCalledTimes(2);
+
+      // Re-inject DELETE fault on procA, fail attempt 2, leaving stale row owned by still-alive procA:
+      failLeaseDelete = true;
+      await db.execute({
+        sql: `INSERT OR REPLACE INTO gateway_hook_receipt_merge_inflight (message_id, owner_id, pid, acquired_at)
+              VALUES ('m_after', (SELECT owner_id FROM gateway_hook_receipt_merge_inflight LIMIT 1), ?, 1000)`,
+        args: [process.pid],
+      }).catch(() => undefined);
+      // Force a stale row owned by procA's PID/live owner (no inFlight promise).
+      failLeaseDelete = false;
+      await db.execute({
+        sql: `INSERT OR REPLACE INTO gateway_hook_receipt_merge_inflight (message_id, owner_id, pid, acquired_at)
+              VALUES ('m_after', 'ar_same_pid_stale', ?, 1000)`,
+        args: [process.pid],
+      });
+
+      // Distinct handle (procB) in the SAME process MUST reclaim the stale same-PID lease and complete attempt 3!
+      await expect(procB.retryPending()).resolves.toBe(1);
+      expect(mergeDaemon).toHaveBeenCalledTimes(3);
+
+      const finalRow = (await db.execute(
+        "SELECT state, merge_attempts FROM gateway_hook_receipt_completion WHERE message_id = 'm_after'",
+      )).rows[0];
+      expect(finalRow).toMatchObject({ state: "completed", merge_attempts: 3 });
+    } finally {
+      await Promise.all([procA.close(), procB.close()]);
     }
   });
 });

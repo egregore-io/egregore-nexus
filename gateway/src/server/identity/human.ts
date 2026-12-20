@@ -3,8 +3,8 @@
 // `registerHuman` creates or verifies a web-console human account, enqueues a
 // daemon-owned identity registration command (Kind::Human / Tier::Admin /
 // the open-set `other` harness id),
-// and persists a `human_session` row in the front door's own store
-// (webconsole.db). The durable `human_user.client_key` is stable across browser
+// and persists a `gateway_human_session` row in the front door's own store
+// (webconsole.db). The durable `gateway_human_user.client_key` is stable across browser
 // sessions, so daemon registration resumes the same human identity instead of
 // minting a new one on every login.
 //
@@ -35,10 +35,53 @@ import {
 } from "@server/identity/credentials";
 import { COMMAND_KINDS } from "@server/command/ingress";
 import {
-  bindHumanPrincipal,
   humanUserIdForClientKey,
   principalIdForHumanUserId,
 } from "@server/store/repos/principals";
+
+async function bindGatewayHumanPrincipal(
+  db: Client,
+  humanUserId: string,
+  createdAt: number,
+): Promise<{ principalId: string; kind: string; access: string }> {
+  const principalId = principalIdForHumanUserId(humanUserId);
+  const alias = `human:${humanUserId}`;
+  await db.batch(
+    [
+      {
+        sql: `INSERT INTO gateway_principals
+                (principal_id, kind, access, created_at)
+              VALUES (?, 'local.human', 'admin', ?)
+              ON CONFLICT(principal_id) DO NOTHING`,
+        args: [principalId, createdAt],
+      },
+      {
+        sql: `INSERT INTO gateway_principal_aliases (principal_id, alias)
+              VALUES (?, ?)
+              ON CONFLICT(alias) DO NOTHING`,
+        args: [principalId, alias],
+      },
+    ],
+    "write",
+  );
+  const res = await db.execute({
+    sql: `SELECT p.principal_id, p.kind, p.access
+          FROM gateway_principal_aliases AS a
+          JOIN gateway_principals AS p ON p.principal_id = a.principal_id
+          WHERE a.alias = ? LIMIT 1`,
+    args: [alias],
+  });
+  const row = res.rows[0];
+  if (!row || String(row.principal_id) !== principalId) {
+    throw new Error(`human principal binding conflict for ${humanUserId}`);
+  }
+  const kind = String(row.kind);
+  const access = String(row.access);
+  if (kind !== "local.human" || access !== "admin") {
+    throw new Error(`principal ${principalId} shape mismatch (${kind}/${access})`);
+  }
+  return { principalId, kind, access };
+}
 
 const SCRYPT_N = 16_384;
 const SCRYPT_R = 8;
@@ -131,6 +174,12 @@ export interface HumanDeps {
   allowSignup?: boolean;
   /** Session creation locality (`"local"` only for direct loopback without proxy headers). */
   sessionLocality?: "local" | "remote";
+  /**
+   * Server-only flag set ONLY after verifying a daemon-issued `X-Nexus-Operator-Token` on
+   * direct loopback. Allows passwordless session re-bootstrap for an existing local human user
+   * without storing an empty password or weakening remote password verification.
+   */
+  verifiedLocalOperator?: boolean;
 }
 
 /** Deps for read-only `currentHuman` (no RPC needed). */
@@ -200,7 +249,7 @@ export async function registerHuman(
 
   const existing = await db.execute({
     sql: `SELECT name, password_hash, client_key, project, daemon_session_id, human_user_id
-          FROM human_user
+          FROM gateway_human_user
           WHERE name_key = ?
           LIMIT 1`,
     args: [nameKey],
@@ -215,7 +264,8 @@ export async function registerHuman(
 
   const existingUser = existing.rows[0];
   if (existingUser) {
-    const ok = await verifyPassword(input.password, String(existingUser.password_hash));
+    const skipPassword = deps.verifiedLocalOperator === true && deps.sessionLocality === "local";
+    const ok = skipPassword || (await verifyPassword(input.password, String(existingUser.password_hash)));
     if (!ok) {
       if (!allowSignup) {
         throw new HumanAuthError(
@@ -300,15 +350,15 @@ export async function registerHuman(
     );
   }
 
-  const principal = await bindHumanPrincipal(db, { humanUserId });
+  const at = now();
+  const principal = await bindGatewayHumanPrincipal(db, humanUserId, at);
   if (principal.principalId !== principalId) {
     throw new Error(`registerHuman: principal binding changed for ${humanUserId}`);
   }
 
-  const at = now();
   if (newUserPasswordHash) {
     await db.execute({
-      sql: `INSERT INTO human_user
+      sql: `INSERT INTO gateway_human_user
               (name_key, name, password_hash, client_key, project, daemon_session_id,
                created_at, updated_at, human_user_id)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -326,7 +376,7 @@ export async function registerHuman(
     });
   } else {
     await db.execute({
-      sql: `UPDATE human_user
+      sql: `UPDATE gateway_human_user
             SET daemon_session_id = ?, updated_at = ?
             WHERE human_user_id = ?`,
       args: [sessionId, at, humanUserId],
@@ -334,7 +384,7 @@ export async function registerHuman(
   }
 
   // Persist the session: one `human` credential (hashed, expiring, revocable) plus the
-  // human_session row that carries the daemon session binding. The row is keyed by the credential
+  // gateway_human_session row that carries the daemon session binding. The row is keyed by the credential
   // id; neither the cookie nor the client key is stored in it.
   const minted = await mintCredential(db, {
     kind: "human",
@@ -347,7 +397,7 @@ export async function registerHuman(
   const credentialId = minted.credential.credentialId;
   try {
     await db.execute({
-      sql: `INSERT INTO human_session
+      sql: `INSERT INTO gateway_human_session
               (cookie_token, name, client_key, project, daemon_session_id, created_at,
                human_user_id, principal_id, session_locality)
             VALUES (?, ?, '', ?, ?, ?, ?, ?, ?)`,
@@ -365,7 +415,7 @@ export async function registerHuman(
   } catch (err) {
     if (!isMissingSessionLocalityColumnError(err)) throw err;
     await db.execute({
-      sql: `INSERT INTO human_session
+      sql: `INSERT INTO gateway_human_session
               (cookie_token, name, client_key, project, daemon_session_id, created_at,
                human_user_id, principal_id)
             VALUES (?, ?, '', ?, ?, ?, ?, ?)`,
@@ -412,8 +462,8 @@ export async function currentHuman(
     res = await db.execute({
       sql: `SELECT s.name, s.project, s.daemon_session_id, u.client_key,
                    s.human_user_id, s.principal_id, s.session_locality
-            FROM human_session AS s
-            JOIN human_user AS u ON u.human_user_id = s.human_user_id
+            FROM gateway_human_session AS s
+            JOIN gateway_human_user AS u ON u.human_user_id = s.human_user_id
             WHERE s.cookie_token = ?
             LIMIT 1`,
       args: [credential.credentialId],
@@ -424,8 +474,8 @@ export async function currentHuman(
     res = await db.execute({
       sql: `SELECT s.name, s.project, s.daemon_session_id, u.client_key,
                    s.human_user_id, s.principal_id
-            FROM human_session AS s
-            JOIN human_user AS u ON u.human_user_id = s.human_user_id
+            FROM gateway_human_session AS s
+            JOIN gateway_human_user AS u ON u.human_user_id = s.human_user_id
             WHERE s.cookie_token = ?
             LIMIT 1`,
       args: [credential.credentialId],

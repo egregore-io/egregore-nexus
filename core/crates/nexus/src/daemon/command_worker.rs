@@ -1167,6 +1167,25 @@ async fn complete_claimed_row_with_fence(
             outcome,
             PromptAttemptOutcome::Completed(_) | PromptAttemptOutcome::AcceptedByTransport(_)
         );
+        let receipt_identity = match &outcome {
+            PromptAttemptOutcome::Completed(result)
+            | PromptAttemptOutcome::AcceptedByTransport(result)
+                if result.get("receipt").is_some() =>
+            {
+                result["sessionId"]
+                    .as_str()
+                    .zip(result["clientMessageId"].as_str())
+                    .map(|(sid, id)| (sid.to_owned(), id.to_owned()))
+            }
+            _ => None,
+        };
+        if receipt_identity.is_none() {
+            state.delivery_confirmation.retire_dispatch(
+                &row.command_id,
+                row.attempts,
+                "terminal_or_deferred",
+            );
+        }
         let settled = match outcome {
             PromptAttemptOutcome::Completed(result) => {
                 repo.settle_prompt_claim(
@@ -1259,6 +1278,22 @@ async fn complete_claimed_row_with_fence(
         if settled && settled_delivery_track {
             // Close the race where the harness confirmed delivery after routing returned
             // `native_queued`/`transport_written` but before `settle_prompt_claim` committed.
+            if let Some((sid, id)) = receipt_identity {
+                if state.delivery_confirmation.was_confirmed(&sid, &id) {
+                    let delivered =
+                        serde_json::json!({"delivered":true,"sessionId":sid,"clientMessageId":id});
+                    let updated = repo
+                        .confirm_prompt_delivered(
+                            &row.command_id,
+                            row.attempts,
+                            &delivered.to_string(),
+                        )
+                        .await?;
+                    tracing::info!(target:"nexus::delivery", event="delivery.dispatch.early_receipt",
+                        trace_id=%row.command_id, session_id=%sid, client_message_id=%id, updated,
+                        "rechecked receipt after claim settlement");
+                }
+            }
             if let Some(tracked) = tracked_delivery.filter(|tracked| tracked.was_delivered()) {
                 tracked.confirm_delivered().await;
             }

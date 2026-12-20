@@ -872,6 +872,64 @@ impl GatewayServiceBackend for SystemGatewayServiceBackend {
     }
 }
 
+/// Auto-discover a sibling bundled `recording-worker/bin/python` next to the installed Gateway
+/// runtime (or under `<NEXUS_HOME>/runtime/recording-worker/bin/python`) so fresh-install
+/// Gateway services enable PACT recording out of the box without manual env configuration (`T-1701`).
+pub fn discover_bundled_recording_env(spec: &GatewayServiceSpec) -> Option<(PathBuf, PathBuf)> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    };
+    for arg in &spec.args {
+        let p = PathBuf::from(arg);
+        if p.is_absolute() {
+            let mut cur = p.parent();
+            for _ in 0..4 {
+                if let Some(dir) = cur {
+                    push_unique(dir.to_path_buf());
+                    cur = dir.parent();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    if spec.executable.is_absolute() {
+        let mut cur = spec.executable.parent();
+        for _ in 0..3 {
+            if let Some(dir) = cur {
+                push_unique(dir.to_path_buf());
+                cur = dir.parent();
+            } else {
+                break;
+            }
+        }
+    }
+    push_unique(spec.home.join("runtime"));
+    for root in roots {
+        let candidate = root.join("recording-worker").join("bin").join("python");
+        if candidate.exists() {
+            #[cfg(unix)]
+            {
+                if let Ok(meta) = fs::metadata(&candidate) {
+                    if meta.is_file() && (meta.mode() & 0o111) != 0 {
+                        return Some((candidate, spec.home.join("recordings")));
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if candidate.is_file() {
+                    return Some((candidate, spec.home.join("recordings")));
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn systemd_unit(spec: &GatewayServiceSpec) -> String {
     let exec_start = std::iter::once(systemd_quote(&spec.executable))
         .chain(
@@ -886,11 +944,21 @@ pub fn systemd_unit(spec: &GatewayServiceSpec) -> String {
     } else {
         ""
     };
+    let recording_env = if let Some((python, root)) = discover_bundled_recording_env(spec) {
+        format!(
+            "Environment={}\nEnvironment={}\n",
+            systemd_quote_value(&format!("NEXUS_RECORDING_PYTHON={}", python.display())),
+            systemd_quote_value(&format!("NEXUS_RECORDING_ROOT={}", root.display())),
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "[Unit]\nDescription=Egregore Nexus Gateway\nRequires=nexus-daemon.service\nAfter=nexus-daemon.service\nPartOf=nexus-daemon.service\n\n[Service]\nType=simple\nExecStart={}\nEnvironment={}\nEnvironment=NEXUS_GATEWAY_DISCOVERY=write\n{}Restart=on-failure\nRestartSec=2\nStandardOutput={}\nStandardError={}\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Egregore Nexus Gateway\nRequires=nexus-daemon.service\nAfter=nexus-daemon.service\nPartOf=nexus-daemon.service\n\n[Service]\nType=simple\nExecStart={}\nEnvironment={}\nEnvironment=NEXUS_GATEWAY_DISCOVERY=write\n{}{}Restart=on-failure\nRestartSec=2\nStandardOutput={}\nStandardError={}\n\n[Install]\nWantedBy=default.target\n",
         exec_start,
         systemd_quote_value(&format!("NEXUS_HOME={}", spec.home.display())),
         talk_env,
+        recording_env,
         systemd_quote_value(&format!("append:{}", spec.log.display())),
         systemd_quote_value(&format!("append:{}", spec.log.display())),
     )
@@ -910,12 +978,22 @@ pub fn launchd_plist(spec: &GatewayServiceSpec) -> String {
     } else {
         ""
     };
+    let recording_env = if let Some((python, root)) = discover_bundled_recording_env(spec) {
+        format!(
+            "<key>NEXUS_RECORDING_PYTHON</key><string>{}</string><key>NEXUS_RECORDING_ROOT</key><string>{}</string>",
+            xml_escape(&python.to_string_lossy()),
+            xml_escape(&root.to_string_lossy()),
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array>{}</array>\n<key>EnvironmentVariables</key><dict><key>NEXUS_HOME</key><string>{}</string><key>NEXUS_GATEWAY_DISCOVERY</key><string>write</string>{}</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>StandardOutPath</key><string>{}</string>\n<key>StandardErrorPath</key><string>{}</string>\n</dict></plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array>{}</array>\n<key>EnvironmentVariables</key><dict><key>NEXUS_HOME</key><string>{}</string><key>NEXUS_GATEWAY_DISCOVERY</key><string>write</string>{}{}</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>StandardOutPath</key><string>{}</string>\n<key>StandardErrorPath</key><string>{}</string>\n</dict></plist>\n",
         LAUNCHD_LABEL,
         program_arguments,
         xml_escape(&spec.home.to_string_lossy()),
         talk_env,
+        recording_env,
         xml_escape(&spec.log.to_string_lossy()),
         xml_escape(&spec.log.to_string_lossy()),
     )

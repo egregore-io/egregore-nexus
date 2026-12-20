@@ -55,7 +55,7 @@ use nexus_harness_core::{
     resolve_opencode_executable_in_context, Harness as HarnessContract,
     HarnessIdentity as ContractHarnessIdentity, HeadedRuntimeKind, NativeProcessPlatform,
 };
-use nexus_harness_hermes::gateway_profile::write_hermes_gateway_profile_with_approval_mode;
+use nexus_harness_hermes::gateway_profile::write_hermes_gateway_profile_with_launch_config;
 use nexus_pty::command::{harness_command_with_identity, HarnessIdentity};
 use nexus_pty::{
     bracketed_paste, HarnessInput, MuxHarness, PtyError, RepaintWitness, ScreenModelBackend,
@@ -305,7 +305,32 @@ fn claude_native_resume_id_from_tail(args: &[String]) -> Option<&str> {
 pub enum SetupScreenKind {
     Tui(TuiSubmitStrategy),
     AppServerTerminal,
+    OpenCode,
+    Hermes,
+    Pi,
     None,
+}
+
+/// Resolve the headed setup-screen detector for a runtime + harness token.
+pub fn setup_screen_kind_for_headed(
+    runtime: HeadedRuntimeKind,
+    harness_kind: Option<&str>,
+) -> SetupScreenKind {
+    match runtime {
+        HeadedRuntimeKind::ClaudeNative => SetupScreenKind::Tui(TuiSubmitStrategy::Claude),
+        HeadedRuntimeKind::AntigravityNative => {
+            SetupScreenKind::Tui(TuiSubmitStrategy::Antigravity)
+        }
+        HeadedRuntimeKind::CodexAppServer => SetupScreenKind::AppServerTerminal,
+        HeadedRuntimeKind::OpenCodePlugin => SetupScreenKind::OpenCode,
+        HeadedRuntimeKind::HermesGateway => SetupScreenKind::Hermes,
+        HeadedRuntimeKind::Screen => match harness_kind.map(|s| s.trim().to_ascii_lowercase()) {
+            Some(ref k) if k == "pi" => SetupScreenKind::Pi,
+            Some(ref k) if k == "opencode" => SetupScreenKind::OpenCode,
+            Some(ref k) if k == "hermes" => SetupScreenKind::Hermes,
+            _ => SetupScreenKind::None,
+        },
+    }
 }
 
 fn detect_headed_setup_screen(
@@ -329,6 +354,7 @@ pub struct PtySupervisor {
     opencode_plugins: Arc<Mutex<HashMap<SessionId, Arc<OpenCodePluginBridge>>>>,
     native_gateways: Arc<Mutex<HashMap<SessionId, Arc<HermesGatewayBridge>>>>,
     runtime_store: Option<Arc<Store>>,
+    nexus_home: Option<PathBuf>,
     /// Optional daemon-to-gateway publisher used for Codex app-server tool-call observations.
     gateway_stream: Option<GatewayStreamPublisher>,
     /// Shared per-runtime subagent and worker registry.
@@ -337,6 +363,10 @@ pub struct PtySupervisor {
     /// once after daemon wiring; launches before it is attached decline approvals fail-closed.
     hook_decisions:
         Arc<std::sync::OnceLock<Arc<crate::daemon::hook_decisions::HookDecisionBroker>>>,
+    /// Shared handle to the daemon's [`PluginRuntime`] for `session.credentials` dispatch during
+    /// headed launches (`T-1866` / `T-1858`).
+    plugin_runtime:
+        Arc<std::sync::RwLock<Option<Arc<crate::daemon::plugin_runtime::PluginRuntime>>>>,
     pty_backends: Arc<Mutex<HashMap<SessionId, Arc<dyn PtyBackend>>>>,
     /// Serialize only synchronous viewer map publication and exact captured-viewer cleanup.
     viewer_bindings: Arc<Mutex<()>>,
@@ -1519,6 +1549,18 @@ async fn write_headed_raw_prompt_with_recovery_inner(
                 ));
             }
             if !input.is_alive() {
+                if terminal.input_screen_available() {
+                    let (full_screen, _) = terminal.draft_panes_for(profile.strategy);
+                    if let Some(conflict) =
+                        crate::harness_registry::detect_held_conversation_in_output(&full_screen)
+                    {
+                        return Err(format!(
+                            "{} Run `{}` to stop the other copy, then retry.",
+                            conflict.summary,
+                            conflict.stop_command_display()
+                        ));
+                    }
+                }
                 return Err(format!(
                     "{} exited before its input prompt rendered",
                     profile.label
@@ -1820,6 +1862,20 @@ async fn write_headed_raw_prompt_with_recovery_inner(
                 }
                 if !saw_prompt {
                     if !input.is_alive() {
+                        if terminal.input_screen_available() {
+                            let (full_screen, _) = terminal.draft_panes_for(profile.strategy);
+                            if let Some(conflict) =
+                                crate::harness_registry::detect_held_conversation_in_output(
+                                    &full_screen,
+                                )
+                            {
+                                return Err(format!(
+                                    "{} Run `{}` to stop the other copy, then retry.",
+                                    conflict.summary,
+                                    conflict.stop_command_display()
+                                ));
+                            }
+                        }
                         return Err(format!(
                             "{} exited before its input prompt rendered",
                             profile.label
@@ -4975,10 +5031,38 @@ impl HarnessInput for ClaudeNativeHarness {
         params: serde_json::Value,
     ) -> Result<serde_json::Value, nexus_contracts::RpcError> {
         use nexus_contracts::{
+            background_ops::{BackgroundTaskParams, NEXUS_SESSION_BACKGROUND_TASK},
             codes,
             headed_models::{QueuedModelSwitchParams, QUEUE_MODEL_SWITCH},
             ContractError,
         };
+        if method == NEXUS_SESSION_BACKGROUND_TASK {
+            if !self.supports_background_active_task() {
+                return Err(ContractError {
+                    code: codes::METHOD_NOT_FOUND,
+                    message: "this terminal backend does not support backgrounding active tasks"
+                        .into(),
+                }
+                .into());
+            }
+            let _request: BackgroundTaskParams =
+                serde_json::from_value(params).map_err(|error| ContractError {
+                    code: codes::INVALID_PARAMS,
+                    message: error.to_string(),
+                })?;
+            return match self.background_active_task().await {
+                Ok(true) => Ok(serde_json::json!({ "outcome": "sent" })),
+                Ok(false) => Ok(serde_json::json!({
+                    "outcome": "not_sent",
+                    "reason": "no active turn is running",
+                })),
+                Err(reason) => Err(ContractError {
+                    code: codes::INVALID_PARAMS,
+                    message: reason,
+                }
+                .into()),
+            };
+        }
         if method != QUEUE_MODEL_SWITCH {
             return Err(ContractError {
                 code: codes::METHOD_NOT_FOUND,
@@ -5336,6 +5420,15 @@ impl HarnessInput for AntigravityRawPtyInput {
     async fn send_queued_now(&self) -> Result<bool, String> {
         wait_daemon_keys_quiet(&self.terminal).await;
         antigravity_send_queued_now_async(&self.terminal, self.completion.as_ref()).await
+    }
+
+    fn supports_background_active_task(&self) -> bool {
+        true
+    }
+
+    async fn background_active_task(&self) -> Result<bool, String> {
+        wait_daemon_keys_quiet(&self.terminal).await;
+        fenced_background_task_key(&self.terminal, self.completion.as_ref()).await
     }
 
     fn operator_prompt_screen(&self) -> Option<&ScreenModelBackend> {
@@ -5948,8 +6041,8 @@ impl AntigravityNativeHarness {
 
     /// Bus input: written holding the lane through agy's receipt or queue row.
     ///
-    /// Per T-1095, a bus batch confirmed in agy's native queue tray counts as DELIVERED
-    /// immediately (send -> tray), while staying retained in `completion` so:
+    /// A tray row releases the input lane but remains dispatching until native acceptance.
+    /// Keep the registration so:
     /// 1. the 16-item tray cap still protects agy and holds #17+ in Nexus's FIFO overflow queue;
     /// 2. reaching 10 waiting messages in the tray automatically presses `Alt+M` under full
     ///    composer/dialog safety fences;
@@ -5975,32 +6068,38 @@ impl AntigravityNativeHarness {
             match admission {
                 Ok(_) => {
                     if !receipt() {
-                        let _ = accepted.retain_bus_after_queue_admission();
+                        let settlement = accepted.queued_settlement();
+                        accepted.retain_bus_after_queue_admission();
                         try_auto_send_now_holding_lane(&input, &completion, receipt.as_ref()).await;
                         completion.notify_queue_state_changed();
                         drop(lane);
-                        Ok(())
+                        Ok(Some(settlement))
                     } else {
                         drop(lane);
                         Self::settle_written(&accepted, false).await?;
                         completion.notify_queue_state_changed();
-                        Ok(())
+                        Ok(None)
                     }
                 }
                 Err(error) => {
-                    let result: Result<(), String> = Err(error);
+                    let result = Err(error);
                     park.park_if_unsubmitted(lane, &result);
                     result
                 }
             }
         });
         match delivery.await {
-            HeldDelivery::Finished(admission) => {
-                admission?;
-                Ok(ObservedAdmission::Submitted)
-            }
+            HeldDelivery::Finished(admission) => Ok(match admission? {
+                Some(settlement) => ObservedAdmission::Queued(settlement),
+                None => ObservedAdmission::Submitted,
+            }),
             HeldDelivery::Held(delivery) => Ok(ObservedAdmission::Queued(
-                parked.keep_until_dropped(Box::pin(async move { delivery.finish().await })),
+                parked.keep_until_dropped(Box::pin(async move {
+                    match delivery.finish().await? {
+                        Some(settlement) => settlement.await,
+                        None => Ok(()),
+                    }
+                })),
             )),
         }
     }
@@ -6037,6 +6136,54 @@ async fn finish_held_agy_operator_prompt(
     }
 }
 
+struct PtyScreenRewindDriver {
+    completion: Arc<AntigravityTurnCompletion>,
+    screen: Arc<ScreenModelBackend>,
+    handle: tokio::runtime::Handle,
+}
+
+impl nexus_harness_antigravity::native::rewind::TerminalRewindDriver for PtyScreenRewindDriver {
+    fn is_prompt_idle(&self) -> Result<bool, String> {
+        if self.completion.has_open_turn() {
+            return Ok(false);
+        }
+        let strategy = AntigravityRawPtyInput::COMPOSER_PROFILE.strategy;
+        Ok(self
+            .screen
+            .with_input_frame(strategy, |frame| strategy.prompt_rendered(&frame.full))
+            .unwrap_or(false))
+    }
+
+    fn has_human_draft(&self) -> Result<bool, String> {
+        if !TerminalBackend::saved_drafts(self.screen.as_ref()).is_empty() {
+            return Ok(true);
+        }
+        let strategy = AntigravityRawPtyInput::COMPOSER_PROFILE.strategy;
+        Ok(self
+            .screen
+            .with_input_frame(strategy, |frame| {
+                matches!(
+                    strategy.inspect_composer_draft(&frame.full, &frame.non_dim),
+                    nexus_pty::ComposerDraftState::Readable(_)
+                )
+            })
+            .unwrap_or(false))
+    }
+
+    fn capture_pane(&self) -> Result<String, String> {
+        self.screen
+            .contents_for_input()
+            .ok_or_else(|| "headed Antigravity terminal pane is unavailable".to_string())
+    }
+
+    fn write_bytes(&self, bytes: &[u8]) -> Result<(), String> {
+        let mux_viewer_seq = self.screen.human_input_snapshot().mux_viewer_seq;
+        self.handle
+            .block_on(self.screen.write_automated_fenced(bytes, mux_viewer_seq))
+            .map_err(|err| err.to_string())
+    }
+}
+
 #[async_trait]
 impl HarnessInput for AntigravityNativeHarness {
     /// Acceptance is the harness's own submit record and its records project a native turn end.
@@ -6044,38 +6191,44 @@ impl HarnessInput for AntigravityNativeHarness {
         true
     }
     fn acp_config_methods(&self) -> std::collections::BTreeSet<&'static str> {
-        [nexus_contracts::headed_models::QUEUE_MODEL_SWITCH]
-            .into_iter()
-            .collect()
+        [
+            nexus_contracts::headed_models::QUEUE_MODEL_SWITCH,
+            nexus_contracts::history_ops::NEXUS_SESSION_REWIND,
+        ]
+        .into_iter()
+        .collect()
     }
 
     async fn acp_state(&self) -> nexus_contracts::PortResult<serde_json::Value> {
         let root = self.completion.model_binding();
-        let catalog = if root.is_some() && self.terminal.is_some() {
-            self.model_choice
-                .catalog()
-                .await
-                .map(|catalog| catalog.json())
+        let catalog_ref = if root.is_some() && self.terminal.is_some() {
+            self.model_choice.catalog().await
         } else {
             None
         };
+        let catalog = catalog_ref.map(|catalog| catalog.json());
         let root = self
             .completion
             .model_binding()
             .filter(|current| root.as_ref() == Some(current));
         let available = root.is_some() && catalog.is_some();
-        let methods = if available {
-            self.acp_config_methods()
+        let mut methods: std::collections::BTreeSet<&'static str> = if available {
+            [nexus_contracts::headed_models::QUEUE_MODEL_SWITCH]
+                .into_iter()
+                .collect()
         } else {
             Default::default()
         };
+        if self.terminal.is_some() {
+            methods.insert(nexus_contracts::history_ops::NEXUS_SESSION_REWIND);
+        }
         let (revision, switch) = self
             .model_choice
             .snapshot(&self.completion.owner_id().to_string());
         let reported_active = root
             .as_deref()
             .zip(self.terminal.as_ref())
-            .and_then(|(root, terminal)| self.model_choice.configured(root, terminal));
+            .and_then(|(root, terminal)| self.model_choice.configured(root, terminal, catalog_ref));
         Ok(serde_json::json!({
             "backend":"headed", "revision":revision, "initialize":null, "session":null, "methods":methods,
             "reason":(!available).then_some("native_model_catalog_unavailable"),
@@ -6089,10 +6242,96 @@ impl HarnessInput for AntigravityNativeHarness {
         params: serde_json::Value,
     ) -> Result<serde_json::Value, nexus_contracts::RpcError> {
         use nexus_contracts::{
+            background_ops::{BackgroundTaskParams, NEXUS_SESSION_BACKGROUND_TASK},
             codes,
             headed_models::{QueuedModelSwitchParams, QUEUE_MODEL_SWITCH},
+            history_ops::{SessionRewindParams, NEXUS_SESSION_REWIND},
             ContractError,
         };
+        if method == NEXUS_SESSION_BACKGROUND_TASK {
+            if !self.supports_background_active_task() {
+                return Err(ContractError {
+                    code: codes::METHOD_NOT_FOUND,
+                    message: "this terminal backend does not support backgrounding active tasks"
+                        .into(),
+                }
+                .into());
+            }
+            let _request: BackgroundTaskParams =
+                serde_json::from_value(params).map_err(|error| ContractError {
+                    code: codes::INVALID_PARAMS,
+                    message: error.to_string(),
+                })?;
+            return match self.background_active_task().await {
+                Ok(true) => Ok(serde_json::json!({ "outcome": "sent" })),
+                Ok(false) => Ok(serde_json::json!({
+                    "outcome": "not_sent",
+                    "reason": "no active turn is running",
+                })),
+                Err(reason) => Err(ContractError {
+                    code: codes::INVALID_PARAMS,
+                    message: reason,
+                }
+                .into()),
+            };
+        }
+        if method == NEXUS_SESSION_REWIND {
+            let request: SessionRewindParams =
+                serde_json::from_value(params).map_err(|error| ContractError {
+                    code: codes::INVALID_PARAMS,
+                    message: error.to_string(),
+                })?;
+            let screen = self.terminal.clone().ok_or_else(|| ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "headed Antigravity terminal is unavailable for rewind".into(),
+            })?;
+            let completion = self.completion.clone();
+            let handle = tokio::runtime::Handle::current();
+            let snippet = request
+                .target_prompt_text
+                .as_deref()
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(60)
+                .collect::<String>();
+            let steps = request.steps_from_newest.unwrap_or(0) as usize;
+            let outcome = tokio::task::spawn_blocking(move || {
+                let _raw = completion.raw_write_lane.lock().unwrap();
+                let driver = PtyScreenRewindDriver {
+                    completion: completion.clone(),
+                    screen,
+                    handle,
+                };
+                let rewind_req = nexus_harness_antigravity::native::rewind::AgyRewindRequest {
+                    target_prompt_snippet: snippet,
+                    steps_from_newest: steps,
+                    max_polls: 30,
+                    poll_interval: Duration::from_millis(100),
+                };
+                nexus_harness_antigravity::native::rewind::ScreenRewindDriver::execute(
+                    &driver,
+                    &rewind_req,
+                )
+            })
+            .await
+            .map_err(|err| ContractError {
+                code: codes::INTERNAL_ERROR,
+                message: format!("Antigravity rewind task failed: {err}"),
+            })?
+            .map_err(|err| ContractError {
+                code: codes::INVALID_PARAMS,
+                message: err.to_string(),
+            })?;
+            return Ok(serde_json::json!({
+                "inPlace": true,
+                "stepsMoved": outcome.steps_moved,
+                "conversationOnly": outcome.conversation_only,
+            }));
+        }
         if method != QUEUE_MODEL_SWITCH {
             return Err(ContractError {
                 code: codes::METHOD_NOT_FOUND,
@@ -6457,6 +6696,10 @@ impl HarnessInput for OpenCodeHeadedHarness {
         self.bridge.attach_acp(target).await
     }
 
+    fn uses_native_plugin_bridge(&self) -> bool {
+        true
+    }
+
     async fn send_bus_turn(
         &self,
         text: &str,
@@ -6655,7 +6898,19 @@ impl HarnessInput for HermesMuxHarness {
     }
 }
 
-struct RegistryCodexChildObserver(HarnessSubagentSink);
+struct RegistryCodexChildObserver {
+    threads: HarnessSubagentSink,
+    background: HarnessSubagentSink,
+}
+
+impl RegistryCodexChildObserver {
+    fn new(subagents: Arc<RuntimeSubagentRegistry>) -> Self {
+        Self {
+            threads: HarnessSubagentSink::codex(subagents.clone()),
+            background: HarnessSubagentSink::background_process(subagents, "codex_bg"),
+        }
+    }
+}
 
 impl CodexChildObserver for RegistryCodexChildObserver {
     fn observe_child(&self, session: &SessionId, event: CodexChildEvent) {
@@ -6667,7 +6922,7 @@ impl CodexChildObserver for RegistryCodexChildObserver {
                 model,
                 started_at_ms,
             } => {
-                self.0.upsert_live(
+                self.threads.upsert_live(
                     &session.0,
                     None,
                     RuntimeSubagentSummary {
@@ -6682,14 +6937,38 @@ impl CodexChildObserver for RegistryCodexChildObserver {
                 );
             }
             CodexChildEvent::Ended { thread_id } => {
-                self.0
+                self.threads
                     .remove_live(&session.0, &format!("codex-thread-{thread_id}"));
+            }
+            CodexChildEvent::BackgroundTaskStarted {
+                item_id,
+                title,
+                started_at_ms,
+            } => {
+                self.background.upsert_live(
+                    &session.0,
+                    None,
+                    RuntimeSubagentSummary {
+                        id: format!("codex-bg-{item_id}"),
+                        who: "codex command".to_string(),
+                        kind: RuntimeSubagentKind::BackgroundProcess,
+                        task: title,
+                        started_at: started_at_ms.unwrap_or_else(nexus_common::now),
+                        model: None,
+                        live: true,
+                    },
+                );
+            }
+            CodexChildEvent::BackgroundTaskEnded { item_id } => {
+                self.background
+                    .remove_live(&session.0, &format!("codex-bg-{item_id}"));
             }
         }
     }
 
     fn clear_children(&self, session: &SessionId) {
-        self.0.clear_all(&session.0);
+        self.threads.clear_all(&session.0);
+        self.background.clear_all(&session.0);
     }
 }
 
@@ -6698,8 +6977,8 @@ impl Default for PtySupervisor {
         let transport = PtyTransport::default();
         let codex_bridge = CodexBridge::new();
         let subagents = Arc::new(RuntimeSubagentRegistry::new());
-        codex_bridge.set_child_observer(Arc::new(RegistryCodexChildObserver(
-            HarnessSubagentSink::codex(subagents.clone()),
+        codex_bridge.set_child_observer(Arc::new(RegistryCodexChildObserver::new(
+            subagents.clone(),
         )));
         let ctrl_c_guard = Arc::new(PtySupervisorCtrlCGuard::new(
             transport.clone(),
@@ -6712,9 +6991,11 @@ impl Default for PtySupervisor {
             opencode_plugins: Arc::new(Mutex::new(HashMap::new())),
             native_gateways: Arc::new(Mutex::new(HashMap::new())),
             runtime_store: None,
+            nexus_home: None,
             gateway_stream: None,
             subagents,
             hook_decisions: Arc::new(std::sync::OnceLock::new()),
+            plugin_runtime: Arc::new(std::sync::RwLock::new(None)),
             pty_backends: Arc::new(Mutex::new(HashMap::new())),
             viewer_bindings: Arc::new(Mutex::new(())),
             terminal_screens: Arc::new(Mutex::new(HashMap::new())),
@@ -6780,6 +7061,7 @@ struct PreparedHeadedLaunch {
     memory_limits: nexus_common::ScopeMemoryLimits,
     memory_env_remove: Vec<String>,
     runtime: HeadedRuntimeKind,
+    harness_kind: String,
     hermes_bridge: Option<(Arc<HermesGatewayBridge>, PathBuf)>,
     claude_completion: Option<Arc<ClaudeTurnCompletion>>,
     antigravity_completion: Option<Arc<AntigravityTurnCompletion>>,
@@ -6789,6 +7071,7 @@ struct PreparedHeadedLaunch {
 pub(crate) struct UnpublishedMux {
     session: SessionId,
     runtime: HeadedRuntimeKind,
+    harness_kind: String,
     cwd: String,
     mux: Arc<MuxHarness>,
     hermes_bridge: Option<(Arc<HermesGatewayBridge>, PathBuf)>,
@@ -6829,6 +7112,7 @@ impl Drop for UnpublishedMux {
 pub(crate) struct UnpublishedAdoptedMux {
     session: SessionId,
     runtime: HeadedRuntimeKind,
+    harness_kind: Option<String>,
     harness: Arc<MuxHarness>,
     claude_launch_cwd: Option<PathBuf>,
 }
@@ -7175,6 +7459,36 @@ impl PtySupervisor {
         self.pi_proxy_routes.lock().unwrap().insert(session, route);
     }
 
+    pub fn pi_proxy_base_url(&self, session: &SessionId) -> Option<String> {
+        self.pi_proxy_routes
+            .lock()
+            .unwrap()
+            .get(session)
+            .map(|r| r.base_url.clone())
+    }
+
+    /// Single source of truth for a session's prepared proxy launch context across BOTH headed
+    /// PTY launches (`prepare_headed_launch`) and headless ACP launches (`DaemonAcpHost::capture`).
+    pub fn prepared_proxy_launch_context(
+        &self,
+        session: &SessionId,
+        harness: &str,
+    ) -> crate::daemon::account_launch::ProxyLaunchContext {
+        let base_url = match harness {
+            "claude" => self.claude_proxy_base_url(session),
+            "codex" => self.codex_proxy_base_url(session),
+            "agy" | "antigravity" => self.agy_proxy_base_url(session),
+            "opencode" => self.opencode_proxy_base_url(session),
+            "hermes" => self.hermes_proxy_route_config(session).map(|(url, _)| url),
+            "pi" => self.pi_proxy_base_url(session),
+            _ => None,
+        };
+        match base_url {
+            Some(base_url) => crate::daemon::account_launch::ProxyLaunchContext::Active { base_url },
+            None => crate::daemon::account_launch::ProxyLaunchContext::Inactive,
+        }
+    }
+
     pub fn pi_proxy_env_overrides(&self, session: &SessionId) -> Option<Vec<(String, String)>> {
         self.pi_proxy_routes
             .lock()
@@ -7188,6 +7502,76 @@ impl PtySupervisor {
         session: &SessionId,
     ) -> Option<crate::daemon::proxy_control::pi_route::PiProxyRoute> {
         self.pi_proxy_routes.lock().unwrap().remove(session)
+    }
+
+    /// True when any of the 6 harness proxy route maps currently holds an attached route for
+    /// `session` (covers Claude, Codex, Antigravity, OpenCode, Hermes, and pi across launch,
+    /// revive, adoption, and refresh; T-1786).
+    pub fn has_proxy_route(&self, session: &SessionId) -> bool {
+        self.claude_proxy_routes.lock().unwrap().contains_key(session)
+            || self.codex_proxy_routes.lock().unwrap().contains_key(session)
+            || self.agy_proxy_routes.lock().unwrap().contains_key(session)
+            || self
+                .opencode_proxy_routes
+                .lock()
+                .unwrap()
+                .contains_key(session)
+            || self.hermes_proxy_routes.lock().unwrap().contains_key(session)
+            || self.pi_proxy_routes.lock().unwrap().contains_key(session)
+    }
+
+    pub fn active_claude_proxy_sessions(&self) -> Vec<SessionId> {
+        self.claude_proxy_routes
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn active_codex_proxy_sessions(&self) -> Vec<SessionId> {
+        self.codex_proxy_routes
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn active_agy_proxy_sessions(&self) -> Vec<SessionId> {
+        self.agy_proxy_routes
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn active_opencode_proxy_sessions(&self) -> Vec<SessionId> {
+        self.opencode_proxy_routes
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn active_hermes_proxy_sessions(&self) -> Vec<SessionId> {
+        self.hermes_proxy_routes
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    pub fn active_pi_proxy_sessions(&self) -> Vec<SessionId> {
+        self.pi_proxy_routes
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
     }
 
     pub fn new() -> Self {
@@ -7220,8 +7604,8 @@ impl PtySupervisor {
     /// Attach a shared [`RuntimeSubagentRegistry`] owned by [`crate::daemon::AppState`].
     pub fn with_subagents(mut self, subagents: Arc<RuntimeSubagentRegistry>) -> Self {
         self.codex_bridge
-            .set_child_observer(Arc::new(RegistryCodexChildObserver(
-                HarnessSubagentSink::codex(subagents.clone()),
+            .set_child_observer(Arc::new(RegistryCodexChildObserver::new(
+                subagents.clone(),
             )));
         self.subagents = subagents;
         self
@@ -7238,6 +7622,22 @@ impl PtySupervisor {
         agent_memory: Arc<std::sync::RwLock<nexus_common::AgentMemorySettings>>,
     ) -> Self {
         self.agent_memory = agent_memory;
+        self
+    }
+
+    /// Attach the shared [`crate::daemon::plugin_runtime::PluginRuntime`] slot used for
+    /// `session.credentials` dispatch during headed launches (`T-1866` / `T-1858`).
+    pub fn attach_plugin_runtime(
+        &self,
+        runtime: Arc<crate::daemon::plugin_runtime::PluginRuntime>,
+    ) {
+        if let Ok(mut guard) = self.plugin_runtime.write() {
+            *guard = Some(runtime);
+        }
+    }
+
+    pub fn with_nexus_home(mut self, nexus_home: PathBuf) -> Self {
+        self.nexus_home = Some(nexus_home);
         self
     }
 
@@ -7457,6 +7857,35 @@ impl PtySupervisor {
         register_completions: bool,
         mcp_hub: Option<McpHubLaunchConfig>,
     ) -> Result<PreparedHeadedLaunch, PtyError> {
+        self.prepare_headed_launch_with_account(
+            t,
+            kind,
+            nexus_exe,
+            harness_args,
+            events,
+            bell,
+            model_reporting,
+            register_completions,
+            mcp_hub,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_headed_launch_with_account(
+        &self,
+        t: SpawnTarget<'_>,
+        kind: &HarnessId,
+        nexus_exe: &str,
+        harness_args: &[String],
+        events: Option<Arc<dyn EventSink>>,
+        bell: Option<Bell>,
+        model_reporting: Option<nexus_agent::adapter::NativeModelReporting>,
+        register_completions: bool,
+        mcp_hub: Option<McpHubLaunchConfig>,
+        explicit_account: Option<&crate::daemon::account_launch::ResolvedLaunchAccount>,
+    ) -> Result<PreparedHeadedLaunch, PtyError> {
         let harness = require_headed_harness(kind)?;
         let launch_label = t.name.unwrap_or(t.agent_id);
         let (program, agent, runtime) = (
@@ -7464,6 +7893,36 @@ impl PtySupervisor {
             harness.agent_token(),
             harness.headed_runtime_kind(),
         );
+        let resolved_account = match explicit_account {
+            Some(acc) => acc.clone(),
+            None => {
+                if let Some(store) = self.runtime_store.as_ref() {
+                    let home = self
+                        .nexus_home
+                        .clone()
+                        .unwrap_or_else(nexus_common::resolve_nexus_home);
+                    let runtime_opt = self
+                        .plugin_runtime
+                        .read()
+                        .ok()
+                        .and_then(|guard| guard.clone());
+                    let proxy_ctx = self.prepared_proxy_launch_context(t.session, agent);
+                    crate::daemon::account_launch::resolve_launch_account_with_proxy_context(
+                        store,
+                        &home,
+                        t.agent_id,
+                        Some(&t.session.0),
+                        agent,
+                        runtime_opt.as_deref(),
+                        proxy_ctx,
+                    )
+                    .await
+                    .map_err(|e| PtyError::Spawn(e.to_string()))?
+                } else {
+                    crate::daemon::account_launch::ResolvedLaunchAccount::default()
+                }
+            }
+        };
         let command = harness
             .headed_pty_command(
                 &ContractHarnessIdentity {
@@ -7472,17 +7931,24 @@ impl PtySupervisor {
                     client_key: t.client_key,
                     agent,
                 },
-                nexus_exe,
+                &launch_cli(nexus_exe),
                 harness_args,
             )
             .map_err(|e| PtyError::Spawn(format!("resolve {program} headed command: {e}")))?;
         let (prog, mut args) = (command.program, command.args);
         let prog = resolve_headed_harness_program(agent, program, &prog, Path::new(t.cwd))?;
         // Check before capture_antigravity_binding can invalidate an existing turn owner.
-        if runtime == HeadedRuntimeKind::AntigravityNative {
-            nexus_harness_antigravity::check_account(&prog, Some(Path::new(t.cwd)), &[], &[])
-                .await
-                .map_err(PtyError::Spawn)?;
+        if resolved_account.expected_handle.is_some() {
+            crate::daemon::account_launch::verify_harness_account_prelaunch(
+                agent,
+                &prog,
+                Some(Path::new(t.cwd)),
+                &resolved_account.env_overrides,
+                &resolved_account.env_unset,
+                resolved_account.expected_handle.as_deref(),
+            )
+            .await
+            .map_err(PtyError::Spawn)?;
         }
         let (claude_completion, antigravity_completion) = if register_completions {
             (
@@ -7552,6 +8018,18 @@ impl PtySupervisor {
             {
                 args.push("--plugin-dir".into());
                 args.push(plugin_dir.to_string_lossy().into_owned());
+            }
+            if let Some(instr_path) =
+                nexus_harness_claude::native::bridge::materialize_standing_instructions(
+                    &paths,
+                    launch_cfg.as_ref().and_then(|c| c.instructions.as_ref()),
+                )
+                .map_err(|e| {
+                    PtyError::Io(format!("materialize claude standing instructions: {e}"))
+                })?
+            {
+                args.push("--append-system-prompt-file".into());
+                args.push(instr_path.to_string_lossy().into_owned());
             }
             if let Some(store) = &self.runtime_store {
                 let model = nexus_harness_claude::headed::model_flag_from_tail(harness_args);
@@ -7628,7 +8106,7 @@ impl PtySupervisor {
             if let Some(base_url) = self.codex_proxy_base_url(t.session) {
                 nexus_harness_codex::headed::append_codex_proxy_args(&mut args, &base_url)
                     .map_err(PtyError::Spawn)?;
-            } else if crate::daemon::proxy_control::codex_route::proxy_codex_enabled() {
+            } else if crate::daemon::proxy_control::policy::is_strict_proxy_route("codex") {
                 return Err(PtyError::Spawn(
                     "proxy_unavailable: headed Codex requires an active proxy route when NEXUS_PROXY_CODEX_ENABLED=1".into(),
                 ));
@@ -7663,7 +8141,7 @@ impl PtySupervisor {
             }
             if let Some(base_url) = self.agy_proxy_base_url(t.session) {
                 env.push(("CLOUD_CODE_URL".into(), base_url));
-            } else if crate::daemon::proxy_control::agy_route::proxy_agy_enabled() {
+            } else if crate::daemon::proxy_control::policy::is_strict_proxy_route("agy") {
                 return Err(PtyError::Spawn(
                     "proxy_unavailable: headed Antigravity requires an active proxy route when NEXUS_PROXY_AGY_ENABLED=1".into(),
                 ));
@@ -7672,7 +8150,7 @@ impl PtySupervisor {
         if agent == "claude" {
             if let Some(base_url) = self.claude_proxy_base_url(t.session) {
                 env.push(("ANTHROPIC_BASE_URL".into(), base_url));
-            } else if crate::daemon::proxy_control::claude_route::proxy_claude_enabled() {
+            } else if crate::daemon::proxy_control::policy::is_strict_proxy_route("claude") {
                 return Err(PtyError::Spawn(
                     "proxy_unavailable: headed Claude requires an active proxy route when NEXUS_PROXY_CLAUDE_ENABLED=1".into(),
                 ));
@@ -7686,7 +8164,7 @@ impl PtySupervisor {
         if agent == "pi" {
             if let Some(proxy_env) = self.pi_proxy_env_overrides(t.session) {
                 env.extend(proxy_env);
-            } else if crate::daemon::proxy_control::pi_route::proxy_pi_enabled() {
+            } else if crate::daemon::proxy_control::policy::is_strict_proxy_route("pi") {
                 return Err(PtyError::Spawn(
                     "proxy_unavailable: headed Pi requires an active proxy route when NEXUS_PROXY_PI_ENABLED=1".into(),
                 ));
@@ -7704,12 +8182,18 @@ impl PtySupervisor {
                 Some(broker) => broker.approval_mode_for_agent(t.agent_id).await,
                 None => None,
             };
-            write_hermes_gateway_profile_with_approval_mode(
+            let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(
+                &default_nexus_state_dir(),
+                t.session,
+            )
+            .map_err(|e| PtyError::Spawn(format!("load Hermes launch config snapshot: {e}")))?;
+            write_hermes_gateway_profile_with_launch_config(
                 &profile,
                 mcp_hub.as_ref(),
-                Some(nexus_exe),
+                Some(&launch_cli(nexus_exe)),
                 hermes_proxy.as_ref().map(|(base, _)| base.as_str()),
                 approval_mode,
+                launch_cfg.as_ref(),
             )
             .map_err(|e| PtyError::Spawn(format!("write Hermes gateway profile: {e}")))?;
             if let Some((_, proxy_env)) = hermes_proxy {
@@ -7768,13 +8252,21 @@ impl PtySupervisor {
         } else {
             None
         };
+        let memory_limits = resolved_memory.scope_limits();
+        let mut memory_env_remove = resolved_memory.unset_env;
+        crate::daemon::account_launch::apply_resolved_account_env(
+            &mut env,
+            &mut memory_env_remove,
+            &resolved_account,
+        );
         Ok(PreparedHeadedLaunch {
             prog,
             args,
             env,
-            memory_limits: resolved_memory.scope_limits(),
-            memory_env_remove: resolved_memory.unset_env,
+            memory_limits,
+            memory_env_remove,
             runtime,
+            harness_kind: agent.to_string(),
             hermes_bridge,
             claude_completion,
             antigravity_completion,
@@ -7932,6 +8424,7 @@ impl PtySupervisor {
         Ok(UnpublishedMux {
             session: t.session.clone(),
             runtime: p.runtime,
+            harness_kind: p.harness_kind,
             cwd: t.cwd.to_string(),
             mux,
             hermes_bridge: p.hermes_bridge,
@@ -7988,6 +8481,10 @@ impl PtySupervisor {
             }) as Arc<dyn PtyBackend>,
             repaint_witness_for(runtime),
         )?;
+        self.set_setup_screen_kind(
+            session,
+            setup_screen_kind_for_headed(runtime, Some(&u.harness_kind)),
+        );
         if let Some((bridge, _)) = u.hermes_bridge.take() {
             if let Some(old) = self
                 .native_gateways
@@ -8097,7 +8594,7 @@ impl PtySupervisor {
             mcp_hub,
             launch_label,
             project,
-            nexus_exe,
+            &launch_cli(nexus_exe),
             client_key,
             "claude",
             Some(Path::new(cwd)),
@@ -8280,13 +8777,37 @@ impl PtySupervisor {
             launch_label,
             Some(session),
             project,
-            nexus_exe,
+            &launch_cli(nexus_exe),
             client_key,
             "agy",
             mcp_hub,
             launch_cfg.as_ref(),
         )
         .map_err(|e| PtyError::Io(format!("write antigravity native bridge files: {e}")))?;
+        nexus_harness_antigravity::native::bridge::write_bridge_identity_with_metadata(
+            &paths,
+            launch_label,
+            session,
+            Some(agent_id),
+            execution_mode,
+        )
+        .map_err(|e| PtyError::Io(format!("write antigravity bridge identity metadata: {e}")))?;
+        if let Some(installed) =
+            nexus_harness_antigravity::native::approval::probe_installed_agy_version()
+        {
+            if let Err(drift) =
+                nexus_harness_antigravity::native::approval::verify_agy_screen_detector_version(
+                    &installed,
+                )
+            {
+                tracing::warn!(
+                    target: "nexus::pty_supervisor",
+                    session = %session.0,
+                    installed_version = %installed,
+                    "{drift}"
+                );
+            }
+        }
         if let Some(store) = &self.runtime_store {
             let repo = AntigravityRuntimeStateRepo::new(store);
             let existing = repo
@@ -9465,6 +9986,7 @@ impl PtySupervisor {
         &self,
         session: &SessionId,
         runtime: HeadedRuntimeKind,
+        harness_kind: Option<&str>,
     ) -> Result<UnpublishedAdoptedMux, PtyError> {
         let nexus_home = default_nexus_state_dir();
         let harness = MuxHarness::adopt(&nexus_home, &session.0)
@@ -9488,6 +10010,7 @@ impl PtySupervisor {
         Ok(UnpublishedAdoptedMux {
             session: session.clone(),
             runtime,
+            harness_kind: harness_kind.map(str::to_string),
             harness,
             claude_launch_cwd,
         })
@@ -9541,6 +10064,10 @@ impl PtySupervisor {
             }) as Arc<dyn PtyBackend>,
             repaint_witness_for(runtime),
         )?;
+        self.set_setup_screen_kind(
+            session,
+            setup_screen_kind_for_headed(runtime, u.harness_kind.as_deref()),
+        );
         let input_backend = harness as Arc<dyn HarnessInput>;
         if let Some(owner) = claude_completion {
             self.bind_claude_input(
@@ -9577,7 +10104,7 @@ impl PtySupervisor {
         if self.pty_backends.lock().unwrap().contains_key(session) {
             return Ok(());
         }
-        let u = self.prepare_adopted_mux(session, runtime).await?;
+        let u = self.prepare_adopted_mux(session, runtime, None).await?;
         self.publish_adopted_mux(u)
     }
 
@@ -10496,8 +11023,8 @@ impl PtySupervisor {
         mcp_hub: Option<McpHubLaunchConfig>,
     ) -> Result<(), PtyError> {
         let launch_label = name.unwrap_or(agent_id);
-        let (codex_exe, opts, env, shared_memory, viewer_memory, launch_config) =
-            self.prepare_codex_opts(
+        let prepared = self
+            .prepare_codex_opts_resolved(
                 SpawnTarget {
                     session,
                     agent_id,
@@ -10512,7 +11039,18 @@ impl PtySupervisor {
                 model,
                 state_dir,
                 mcp_hub,
-            )?;
+                false,
+                None,
+            )
+            .await?;
+        let codex_exe = prepared.codex_exe;
+        let opts = prepared.opts;
+        let env = prepared.viewer_env;
+        let viewer_unset_env = prepared.viewer_unset_env;
+        let shared_memory = prepared.shared_memory;
+        let viewer_memory = prepared.viewer_memory;
+        let launch_config = prepared.launch_config;
+        let codex_proxy_url = prepared.effective_proxy_url;
 
         self.subagents.bind_agent(&session.0, agent_id);
         let mut bridge_options = self.codex_bridge_options(
@@ -10529,9 +11067,8 @@ impl PtySupervisor {
         bridge_options.model_reporting = model_reporting;
         bridge_options.memory_limits = shared_memory.scope_limits();
         bridge_options.launch_config = launch_config;
-        let codex_proxy_url = self.codex_proxy_base_url(session);
         if codex_proxy_url.is_none()
-            && crate::daemon::proxy_control::codex_route::proxy_codex_enabled()
+            && crate::daemon::proxy_control::policy::is_strict_proxy_route("codex")
         {
             return Err(PtyError::Spawn(
                 "proxy_unavailable: headed Codex requires an active proxy route when NEXUS_PROXY_CODEX_ENABLED=1".into(),
@@ -10621,7 +11158,7 @@ impl PtySupervisor {
             size,
             &env,
             &[],
-            &viewer_memory.unset_env,
+            &viewer_unset_env,
             &viewer_limits,
         )
         .await?;
@@ -10779,8 +11316,26 @@ impl PtySupervisor {
     ) -> Result<UnpublishedCodexAppServer, PtyError> {
         let default_codex =
             native_harness_program("codex", NativeProcessPlatform::current()).unwrap_or("codex");
-        let (codex_exe, mut opts, env, shared_memory, viewer_memory, launch_config) =
-            self.prepare_codex_opts(t, nexus_exe, default_codex, None, state_dir, mcp_hub)?;
+        let prepared = self
+            .prepare_codex_opts_resolved(
+                t,
+                nexus_exe,
+                default_codex,
+                None,
+                state_dir,
+                mcp_hub,
+                adopt_existing_mux,
+                None,
+            )
+            .await?;
+        let codex_exe = prepared.codex_exe;
+        let mut opts = prepared.opts;
+        let env = prepared.viewer_env;
+        let viewer_unset_env = prepared.viewer_unset_env;
+        let shared_memory = prepared.shared_memory;
+        let viewer_memory = prepared.viewer_memory;
+        let launch_config = prepared.launch_config;
+        let codex_proxy_url = prepared.effective_proxy_url;
         if adopt_existing_mux {
             if let Some(dir) = adopt_server_dir {
                 opts.session_dir = dir.to_path_buf();
@@ -10830,8 +11385,22 @@ impl PtySupervisor {
                 }
             }
         } else {
+            if codex_proxy_url.is_none()
+                && crate::daemon::proxy_control::policy::is_strict_proxy_route("codex")
+            {
+                return Err(PtyError::Spawn(
+                    "proxy_unavailable: headed Codex revive requires an active proxy route when NEXUS_PROXY_CODEX_ENABLED=1"
+                        .into(),
+                ));
+            }
             self.codex_bridge
-                .spawn_unpublished_revive_with_timeout_base(opts, events, bo, base_timeout)
+                .spawn_unpublished_revive_with_timeout_base_and_proxy(
+                    opts,
+                    events,
+                    bo,
+                    base_timeout,
+                    codex_proxy_url,
+                )
                 .await
                 .map_err(|e| PtyError::Spawn(format!("app-server revive failed: {e}")))?
         };
@@ -10877,7 +11446,7 @@ impl PtySupervisor {
                 t.size,
                 &env,
                 &[],
-                &viewer_memory.unset_env,
+                &viewer_unset_env,
                 &viewer_limits,
             )
             .await
@@ -10961,7 +11530,7 @@ impl PtySupervisor {
         Ok(())
     }
 
-    fn prepare_codex_opts(
+    async fn prepare_codex_opts_resolved(
         &self,
         t: SpawnTarget<'_>,
         nexus_exe: &str,
@@ -10969,17 +11538,115 @@ impl PtySupervisor {
         model: Option<String>,
         state_dir: &str,
         mcp_hub: Option<McpHubLaunchConfig>,
-    ) -> Result<
-        (
-            String,
-            SupervisorOpts,
-            Vec<(String, String)>,
-            nexus_common::ResolvedAgentMemory,
-            nexus_common::ResolvedAgentMemory,
-            Option<nexus_contracts::LaunchConfig>,
-        ),
-        PtyError,
-    > {
+        adopt_only: bool,
+        proxy_ctx_override: Option<crate::daemon::account_launch::ProxyLaunchContext>,
+    ) -> Result<PreparedCodexOpts, PtyError> {
+        let runtime_opt = self
+            .plugin_runtime
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let proxy_ctx = proxy_ctx_override
+            .unwrap_or_else(|| self.prepared_proxy_launch_context(t.session, "codex"));
+        let resolved_account = if let Some(store) = self.runtime_store.as_ref() {
+            let home = self
+                .nexus_home
+                .clone()
+                .unwrap_or_else(nexus_common::resolve_nexus_home);
+            crate::daemon::account_launch::resolve_launch_account_with_proxy_context(
+                store,
+                &home,
+                t.agent_id,
+                Some(&t.session.0),
+                "codex",
+                runtime_opt.as_deref(),
+                proxy_ctx.clone(),
+            )
+            .await
+            .map_err(|e| PtyError::Spawn(e.to_string()))?
+        } else {
+            crate::daemon::account_launch::ResolvedLaunchAccount::default()
+        };
+        let (effective_proxy_url, use_proxy_isolated_auth) = if let Some(rt) = runtime_opt.as_deref()
+        {
+            let decision = crate::daemon::account_launch::resolve_launch_proxy_decision(
+                "codex",
+                rt,
+                &proxy_ctx,
+            );
+            if rt.has_enabled_capability("proxy.routing") {
+                if decision.proxy_routing_enabled {
+                    (decision.proxy_base_url, true)
+                } else {
+                    (None, false)
+                }
+            } else if crate::daemon::proxy_control::policy::should_attempt_proxy_route("codex") {
+                let legacy_url = match &proxy_ctx {
+                    crate::daemon::account_launch::ProxyLaunchContext::Active { base_url }
+                        if !base_url.trim().is_empty() =>
+                    {
+                        Some(base_url.clone())
+                    }
+                    _ => None,
+                };
+                (legacy_url, false)
+            } else {
+                (None, false)
+            }
+        } else if crate::daemon::proxy_control::policy::should_attempt_proxy_route("codex") {
+            let legacy_url = match &proxy_ctx {
+                crate::daemon::account_launch::ProxyLaunchContext::Active { base_url }
+                    if !base_url.trim().is_empty() =>
+                {
+                    Some(base_url.clone())
+                }
+                _ => None,
+            };
+            (legacy_url, false)
+        } else {
+            (None, false)
+        };
+        let prepared = self.prepare_codex_opts_with_account(
+            t,
+            nexus_exe,
+            codex_exe,
+            model,
+            state_dir,
+            mcp_hub,
+            &resolved_account,
+            effective_proxy_url,
+            use_proxy_isolated_auth,
+            adopt_only,
+        )?;
+        if !adopt_only && resolved_account.expected_handle.is_some() {
+            crate::daemon::account_launch::verify_harness_account_prelaunch(
+                "codex",
+                &prepared.codex_exe,
+                Some(Path::new(t.cwd)),
+                &resolved_account.env_overrides,
+                &resolved_account.env_unset,
+                resolved_account.expected_handle.as_deref(),
+            )
+            .await
+            .map_err(PtyError::Spawn)?;
+        }
+        Ok(prepared)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_codex_opts_with_account(
+        &self,
+        t: SpawnTarget<'_>,
+        nexus_exe: &str,
+        codex_exe: &str,
+        model: Option<String>,
+        state_dir: &str,
+        mcp_hub: Option<McpHubLaunchConfig>,
+        resolved_account: &crate::daemon::account_launch::ResolvedLaunchAccount,
+        effective_proxy_url: Option<String>,
+        use_proxy_isolated_auth: bool,
+        adopt_only: bool,
+    ) -> Result<PreparedCodexOpts, PtyError> {
         nexus_harness_codex::skill::install_skill_only(t.cwd);
         let launch_config = nexus_common::load_launch_config_snapshot(Path::new(state_dir), t.session)
             .map_err(|e| PtyError::Spawn(format!("load launch config snapshot: {e}")))?;
@@ -11000,12 +11667,17 @@ impl PtySupervisor {
             .map_err(|e| PtyError::Io(format!("materialize Codex launch skills: {e}")))?;
         let codex_exe = resolve_codex_executable_in_context(codex_exe, Some(Path::new(t.cwd)), &[])
             .map_err(|e| PtyError::Spawn(format!("resolve native Codex executable: {e}")))?;
-        // Codex resolves the MCP bearer variable and per-agent `-c` overrides in its server
-        // process. Give hub-backed or launchConfig-customized runtimes a dedicated process so
-        // other agents cannot inherit scoped tokens or custom settings.
+        let has_account_isolation = !resolved_account.env_overrides.is_empty()
+            || !resolved_account.env_unset.is_empty()
+            || resolved_account.account_ref.is_some();
+        // Codex resolves the MCP bearer variable, per-agent `-c` overrides, proxy routing, and
+        // per-account `CODEX_HOME`/credentials in its server process. Give any hub-backed,
+        // launchConfig-customized, proxied, or account-bound runtime a dedicated server so agents
+        // never cross distinct account or proxy auth boundaries.
         let dedicated_server = mcp_hub.is_some()
             || launch_config.as_ref().is_some_and(|c| !c.is_empty())
-            || self.codex_proxy_base_url(t.session).is_some();
+            || effective_proxy_url.is_some()
+            || has_account_isolation;
         let server_dir = if dedicated_server {
             Path::new(state_dir).join("codex-sessions").join(&t.session.0)
         } else {
@@ -11034,8 +11706,78 @@ impl PtySupervisor {
             t.client_key,
             nexus_exe,
         );
-        let opts_env = merge_agent_memory_env(&shared_memory, base_env.clone());
-        let viewer_env = merge_agent_memory_env(&viewer_memory, base_env);
+        let mut opts_env = merge_agent_memory_env(&shared_memory, base_env.clone());
+        let mut viewer_env = merge_agent_memory_env(&viewer_memory, base_env);
+        let mut viewer_unset_env = viewer_memory.unset_env.clone();
+
+        // Apply resolved account env_unset and env_overrides to BOTH app-server and viewer.
+        apply_codex_account_env(&mut opts_env, &mut Vec::new(), resolved_account);
+        apply_codex_account_env(&mut viewer_env, &mut viewer_unset_env, resolved_account);
+
+        let codex_home = if use_proxy_isolated_auth {
+            let proxy_url = effective_proxy_url.as_deref().unwrap_or("");
+            // Proxy ON: isolate `CODEX_HOME` away from machine `~/.codex/auth.json` using a
+            // placeholder-only `auth.json` while symlinking shared non-auth state (`sessions`,
+            // `config.toml`, etc.) so thread resume continues working with zero real secrets in
+            // the Codex app-server or viewer environment/CODEX_HOME!
+            let placeholder_key = opts_env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "OPENAI_API_KEY")
+                .map(|(_, v)| v.clone())
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| {
+                    format!(
+                        "nx_proxy_placeholder_{}",
+                        resolved_account
+                            .account_ref
+                            .as_deref()
+                            .unwrap_or(t.agent_id)
+                    )
+                });
+            let proxied_home = if adopt_only {
+                let existing = server_dir.join("codex-home-proxied");
+                if existing.is_dir() {
+                    existing
+                } else {
+                    prepare_proxied_codex_home(&server_dir, &placeholder_key)?
+                }
+            } else {
+                prepare_proxied_codex_home(&server_dir, &placeholder_key)?
+            };
+            let proxied_home_str = proxied_home.to_string_lossy().into_owned();
+            for env_vec in [&mut opts_env, &mut viewer_env] {
+                upsert_env_pair(env_vec, "CODEX_HOME", proxied_home_str.clone());
+                upsert_env_pair(env_vec, "OPENAI_API_KEY", placeholder_key.clone());
+                if !proxy_url.is_empty() {
+                    upsert_env_pair(env_vec, "OPENAI_BASE_URL", proxy_url.to_string());
+                }
+            }
+            Some(proxied_home)
+        } else {
+            // Proxy OFF / Inactive route: honor per-account `CODEX_HOME` (if supplied by the
+            // accounts plugin or binding) and ensure no ambient proxy/API vars shadow an OAuth
+            // `CODEX_HOME` shim in the viewer.
+            let account_codex_home = opts_env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "CODEX_HOME")
+                .map(|(_, v)| PathBuf::from(v));
+            if account_codex_home.is_some() {
+                if !opts_env.iter().any(|(k, _)| k == "OPENAI_API_KEY")
+                    && !viewer_unset_env.iter().any(|k| k == "OPENAI_API_KEY")
+                {
+                    viewer_unset_env.push("OPENAI_API_KEY".to_string());
+                }
+                if !opts_env.iter().any(|(k, _)| k == "OPENAI_BASE_URL")
+                    && !viewer_unset_env.iter().any(|k| k == "OPENAI_BASE_URL")
+                {
+                    viewer_unset_env.push("OPENAI_BASE_URL".to_string());
+                }
+            }
+            account_codex_home
+        };
+
         let bus_mcp = if mcp_hub.is_some() {
             None
         } else {
@@ -11049,21 +11791,128 @@ impl PtySupervisor {
         let opts = SupervisorOpts {
             codex_exe: codex_exe.clone(),
             session_dir: server_dir,
-            codex_home: None,
+            codex_home,
             model,
             bus_mcp,
             mcp_hub,
             cwd: Some(PathBuf::from(t.cwd)),
             env: opts_env,
         };
-        Ok((
+        Ok(PreparedCodexOpts {
             codex_exe,
             opts,
             viewer_env,
+            viewer_unset_env,
             shared_memory,
             viewer_memory,
             launch_config,
+            effective_proxy_url,
+        })
+    }
+
+    /// Public async helper for integration tests verifying the exact headed Codex app-server
+    /// `SupervisorOpts` (`codex_home`, `env`, `session_dir`), viewer env/unset, and effective
+    /// proxy URL produced by the canonical resolver across launch and revive (proxy ON and OFF).
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_headed_codex_opts_for_integration_test(
+        &self,
+        session: &SessionId,
+        agent_id: &str,
+        name: Option<&str>,
+        project: &str,
+        client_key: &str,
+        nexus_exe: &str,
+        codex_exe: &str,
+        cwd: &str,
+        state_dir: &str,
+        adopt_only: bool,
+        proxy_ctx_override: Option<crate::daemon::account_launch::ProxyLaunchContext>,
+    ) -> Result<
+        (
+            SupervisorOpts,
+            Vec<(String, String)>,
+            Vec<String>,
+            Option<String>,
+        ),
+        PtyError,
+    > {
+        let prepared = self
+            .prepare_codex_opts_resolved(
+                SpawnTarget {
+                    session,
+                    agent_id,
+                    name,
+                    project,
+                    client_key,
+                    cwd,
+                    size: PtySize {
+                        rows: 24,
+                        cols: 80,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    },
+                },
+                nexus_exe,
+                codex_exe,
+                None,
+                state_dir,
+                None,
+                adopt_only,
+                proxy_ctx_override,
+            )
+            .await?;
+        Ok((
+            prepared.opts,
+            prepared.viewer_env,
+            prepared.viewer_unset_env,
+            prepared.effective_proxy_url,
         ))
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prepare_headed_launch_with_account_for_test(
+        &self,
+        session: &SessionId,
+        kind: &HarnessId,
+        agent_id: &str,
+        name: Option<&str>,
+        project: &str,
+        client_key: &str,
+        nexus_exe: &str,
+        cwd: &str,
+        account: &crate::daemon::account_launch::ResolvedLaunchAccount,
+    ) -> Result<(Vec<(String, String)>, Vec<String>), PtyError> {
+        let prepared = self
+            .prepare_headed_launch_with_account(
+                SpawnTarget {
+                    session,
+                    agent_id,
+                    name,
+                    project,
+                    client_key,
+                    cwd,
+                    size: PtySize {
+                        rows: 24,
+                        cols: 80,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    },
+                },
+                kind,
+                nexus_exe,
+                &[],
+                None,
+                None,
+                None,
+                false,
+                None,
+                Some(account),
+            )
+            .await?;
+        Ok((prepared.env, prepared.memory_env_remove))
     }
 
     #[cfg(feature = "test-support")]
@@ -11190,7 +12039,9 @@ impl PtySupervisor {
         ),
         PtyError,
     > {
-        let (_exe, opts, _viewer_env, shared_memory, viewer_memory, _launch_config) = self.prepare_codex_opts(
+        let default_account = crate::daemon::account_launch::ResolvedLaunchAccount::default();
+        let effective_proxy_url = self.codex_proxy_base_url(session);
+        let prepared = self.prepare_codex_opts_with_account(
             SpawnTarget {
                 session,
                 agent_id,
@@ -11210,11 +12061,15 @@ impl PtySupervisor {
             None,
             state_dir,
             None,
+            &default_account,
+            effective_proxy_url,
+            false,
+            false,
         )?;
         Ok((
-            opts.env,
-            shared_memory.scope_limits(),
-            viewer_memory.scope_limits(),
+            prepared.opts.env,
+            prepared.shared_memory.scope_limits(),
+            prepared.viewer_memory.scope_limits(),
         ))
     }
 
@@ -11549,6 +12404,7 @@ impl PtySupervisor {
             cfg.validate(suppressed_servers)
                 .map_err(|msg| PtyError::Spawn(format!("invalid OpenCode launchConfig: {msg}")))?;
         }
+        nexus_agent::adapter::opencode::skill::install(t.cwd);
         let opencode_skills_root = Path::new(t.cwd).join(".opencode").join("skills");
         let desired_skills = launch_config
             .as_ref()
@@ -11556,6 +12412,12 @@ impl PtySupervisor {
             .unwrap_or(&[]);
         nexus_common::materialize_managed_launch_skills(&opencode_skills_root, desired_skills)
             .map_err(|e| PtyError::Io(format!("materialize OpenCode launch skills: {e}")))?;
+        let opencode_instr_path = nexus_common::materialize_standing_instructions_file(
+            &files.data_dir,
+            "standing-instructions.md",
+            launch_config.as_ref().and_then(|c| c.instructions.as_ref()),
+        )
+        .map_err(|e| PtyError::Io(format!("materialize OpenCode standing instructions: {e}")))?;
         let resolved_memory = self.resolved_agent_memory("opencode", Some(t.agent_id));
         let mut env = merge_agent_memory_env(
             &resolved_memory,
@@ -11574,12 +12436,29 @@ impl PtySupervisor {
             ),
         );
         if let Some(cfg) = launch_config.as_ref() {
-            let content = nexus_agent::adapter::opencode::harness::merge_launch_config_into_opencode_json(
+            let mut content = nexus_agent::adapter::opencode::harness::merge_launch_config_into_opencode_json(
                 serde_json::json!({}),
                 cfg,
                 suppressed_servers,
             )
             .map_err(|msg| PtyError::Spawn(format!("merge OpenCode launchConfig: {msg}")))?;
+            if let Some(instr_path) = opencode_instr_path.as_ref() {
+                let path_str = instr_path.to_string_lossy().into_owned();
+                if let Some(obj) = content.as_object_mut() {
+                    let list = obj
+                        .entry("instructions")
+                        .or_insert_with(|| serde_json::json!([]))
+                        .as_array_mut()
+                        .ok_or_else(|| {
+                            PtyError::Spawn(
+                                "OPENCODE_CONFIG_CONTENT instructions must be an array".into(),
+                            )
+                        })?;
+                    if !list.iter().any(|v| v.as_str() == Some(path_str.as_str())) {
+                        list.push(serde_json::Value::String(path_str));
+                    }
+                }
+            }
             env.retain(|(k, _)| k != "OPENCODE_CONFIG_CONTENT");
             env.push(("OPENCODE_CONFIG_CONTENT".into(), content.to_string()));
         }
@@ -11612,7 +12491,7 @@ impl PtySupervisor {
         ]);
         if let Some(base_url) = self.opencode_proxy_base_url(t.session) {
             env.push(("NEXUS_PROXY_OPENCODE_BASE_URL".into(), base_url));
-        } else if crate::daemon::proxy_control::opencode_route::proxy_opencode_enabled() {
+        } else if crate::daemon::proxy_control::policy::is_strict_proxy_route("opencode") {
             return Err(PtyError::Spawn(
                 "proxy_unavailable: headed OpenCode requires an active proxy route when NEXUS_PROXY_OPENCODE_ENABLED=1".into(),
             ));
@@ -11716,6 +12595,7 @@ impl PtySupervisor {
             session,
             Arc::new(MuxPtyBackend { harness: u.viewer }) as Arc<dyn PtyBackend>,
         )?;
+        self.set_setup_screen_kind(session, SetupScreenKind::OpenCode);
         let mut bridges = self.opencode_plugins.lock().unwrap();
         if let Some(old) = bridges.remove(session) {
             old.shutdown();
@@ -11896,7 +12776,7 @@ fn with_last_screen_output(detail: &str, screen: &str) -> String {
 /// the launched agent, so it must resume the same daemon-owned session key as the agent shell.
 fn codex_appserver_bus_mcp(nexus_exe: &str, name: &str, project: &str, client_key: &str) -> BusMcp {
     BusMcp {
-        command: nexus_exe.to_string(),
+        command: launch_cli(nexus_exe),
         args: vec![
             "mcp".to_string(),
             "--as".to_string(),
@@ -11909,6 +12789,161 @@ fn codex_appserver_bus_mcp(nexus_exe: &str, name: &str, project: &str, client_ke
             "codex".to_string(),
         ],
     }
+}
+
+struct PreparedCodexOpts {
+    codex_exe: String,
+    opts: SupervisorOpts,
+    viewer_env: Vec<(String, String)>,
+    viewer_unset_env: Vec<String>,
+    shared_memory: nexus_common::ResolvedAgentMemory,
+    viewer_memory: nexus_common::ResolvedAgentMemory,
+    launch_config: Option<nexus_contracts::LaunchConfig>,
+    effective_proxy_url: Option<String>,
+}
+
+fn upsert_env_pair(env: &mut Vec<(String, String)>, key: &str, value: String) {
+    env.retain(|(k, _)| k != key);
+    env.push((key.to_string(), value));
+}
+
+fn apply_codex_account_env(
+    env: &mut Vec<(String, String)>,
+    unset_out: &mut Vec<String>,
+    account: &crate::daemon::account_launch::ResolvedLaunchAccount,
+) {
+    for key in &account.env_unset {
+        env.retain(|(k, _)| k != key);
+        if !unset_out.iter().any(|existing| existing == key) {
+            unset_out.push(key.clone());
+        }
+    }
+    for (k, v) in &account.env_overrides {
+        unset_out.retain(|existing| existing != k);
+        upsert_env_pair(env, k, v.clone());
+    }
+}
+
+/// Build an owner-only (`0o700`) proxy-isolated `CODEX_HOME` directory under `server_dir` so
+/// proxied headed Codex app-server and viewer processes NEVER read real machine `~/.codex/auth.json`.
+/// Non-auth shared files (`sessions`, `config.toml`, `AGENTS.md`, `instructions.md`, `rules`,
+/// `skills`, `prompts`) are symlinked from the real host Codex home so thread resume works cleanly,
+/// while `auth.json` (`0o600`) contains strictly the non-secret `nx_proxy_placeholder_*` token.
+fn prepare_proxied_codex_home(
+    server_dir: &Path,
+    placeholder_api_key: &str,
+) -> Result<PathBuf, PtyError> {
+    let proxied_dir = server_dir.join("codex-home-proxied");
+    if let Ok(meta) = std::fs::symlink_metadata(&proxied_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(PtyError::Io(format!(
+                "refusing unsafe proxied CODEX_HOME path {}",
+                proxied_dir.display()
+            )));
+        }
+    } else {
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            b.mode(0o700);
+        }
+        b.create(&proxied_dir).map_err(|e| {
+            PtyError::Io(format!(
+                "create proxied CODEX_HOME {}: {e}",
+                proxied_dir.display()
+            ))
+        })?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&proxied_dir, std::fs::Permissions::from_mode(0o700)).map_err(
+            |e| {
+                PtyError::Io(format!(
+                    "chmod proxied CODEX_HOME {}: {e}",
+                    proxied_dir.display()
+                ))
+            },
+        )?;
+    }
+
+    let real_codex_home = std::env::var_os("NEXUS_ACCOUNTS_HOST_HOME")
+        .filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".codex"))
+        .or_else(|| {
+            nexus_harness_codex::app_server::resolve_machine_codex_home_from_env(server_dir).ok()
+        });
+
+    #[cfg(unix)]
+    if let Some(real_codex) = real_codex_home.as_deref() {
+        if real_codex.parent().is_some_and(Path::is_dir) {
+            let _ = std::fs::create_dir_all(real_codex.join("sessions"));
+        }
+        for shared in [
+            "sessions",
+            "config.toml",
+            "AGENTS.md",
+            "instructions.md",
+            "rules",
+            "skills",
+            "prompts",
+        ] {
+            let src = real_codex.join(shared);
+            let dst = proxied_dir.join(shared);
+            if src.exists() && std::fs::symlink_metadata(&dst).is_err() {
+                let _ = std::os::unix::fs::symlink(&src, &dst);
+            }
+        }
+    }
+
+    // Write placeholder-only `auth.json` atomically (mode 0600); refuse symlinked `auth.json`.
+    let auth_path = proxied_dir.join("auth.json");
+    if let Ok(meta) = std::fs::symlink_metadata(&auth_path) {
+        if meta.file_type().is_symlink() {
+            std::fs::remove_file(&auth_path).map_err(|e| {
+                PtyError::Io(format!(
+                    "remove symlinked auth.json in proxied CODEX_HOME {}: {e}",
+                    auth_path.display()
+                ))
+            })?;
+        }
+    }
+    let tmp_path = proxied_dir.join(format!(".auth.json.tmp.{}", uuid::Uuid::new_v4().simple()));
+    let payload = serde_json::json!({ "OPENAI_API_KEY": placeholder_api_key }).to_string();
+    {
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path).map_err(|e| {
+            PtyError::Io(format!(
+                "create temp proxied auth.json {}: {e}",
+                tmp_path.display()
+            ))
+        })?;
+        file.write_all(payload.as_bytes()).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            PtyError::Io(format!("write temp proxied auth.json: {e}"))
+        })?;
+        file.sync_all().map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            PtyError::Io(format!("sync temp proxied auth.json: {e}"))
+        })?;
+    }
+    std::fs::rename(&tmp_path, &auth_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        PtyError::Io(format!(
+            "rename proxied auth.json into {}: {e}",
+            auth_path.display()
+        ))
+    })?;
+    Ok(proxied_dir)
 }
 
 /// Environment inherited by the Codex app-server process and its shell tool calls. Keep this in
@@ -11960,7 +12995,7 @@ pub fn opencode_plugin_env_with_mcp_hub(
     let mut env = nexus_runtime_env(session, agent_id, name, project, client_key, "opencode");
     // Both raw PTY and tmux receive this captured executable after inherited
     // identity scrubbing. Do not select an ambient agent's CLI or alter PATH.
-    env.push(("NEXUS_CLI".into(), nexus_exe.into()));
+    env.push(("NEXUS_CLI".into(), launch_cli(nexus_exe)));
     // Explicitly restore both captured policies after tmux's NEXUS_* scrub,
     // and exclude conflicting ambient values in the raw child environment.
     for (key, skip) in [
@@ -12015,7 +13050,7 @@ pub(crate) fn nexus_runtime_env_with_home(
     // Launchers first scrub every inherited `NEXUS_*` variable so stale operator identity
     // cannot leak into a harness. Restore only daemon IPC discovery and the operator's explicit
     // Tokio runtime bound; child processes never receive direct durable-store coordinates.
-    for key in ["NEXUS_NO_AUTOSTART", "TOKIO_WORKER_THREADS"] {
+    for key in ["NEXUS_NO_AUTOSTART", "TOKIO_WORKER_THREADS", "NEXUS_TRACE_ID", "NEXUS_BOOT_ID"] {
         if let Ok(value) = std::env::var(key) {
             if !value.is_empty() {
                 env.push((key.to_string(), value));
@@ -12052,26 +13087,65 @@ const INHERITED_NEXUS_IDENTITY_ENV_KEYS: &[&str] = &[
     NEXUS_MCP_SUPPRESSED_SERVERS_ENV,
 ];
 
+// current_exe resolves symlinks. Restore the desktop alias only when it names
+// this exact installation. Never accept an inherited NEXUS_CLI as authority.
+fn desktop_cli(nexus_exe: &Path) -> Option<PathBuf> {
+    let desktop = nexus_exe.ancestors().nth(3)?;
+    if !desktop.is_absolute()
+        || !desktop.file_name()?.to_str()?.starts_with("desktop-")
+        || desktop.join("runtime/bin/nexus") != nexus_exe
+    {
+        return None;
+    }
+    let current = desktop.parent()?.join("current");
+    let cli = current.join("runtime/bin/nexus");
+    if current.is_symlink()
+        && current.canonicalize().ok()? == desktop
+        && cli.canonicalize().ok()? == nexus_exe
+    {
+        Some(cli)
+    } else {
+        None
+    }
+}
+
+fn launch_cli(nexus_exe: &str) -> String {
+    desktop_cli(Path::new(nexus_exe))
+        .and_then(|path| path.into_os_string().into_string().ok())
+        .unwrap_or_else(|| nexus_exe.to_owned())
+}
+
 pub(crate) fn with_nexus_cli_path(
     mut env: Vec<(String, String)>,
     nexus_exe: &str,
 ) -> Vec<(String, String)> {
     // Codex shell snapshots can intentionally replace PATH with a conservative login-shell value.
     // Keep the executable as an explicit launch capability so the bus skill never depends on PATH.
-    env.push(("NEXUS_CLI".to_string(), nexus_exe.to_string()));
-    let Some(exe_dir) = Path::new(nexus_exe)
-        .parent()
-        .and_then(|path| path.to_str())
-        .filter(|path| !path.is_empty())
-    else {
-        return env;
-    };
-    let path = match std::env::var("PATH") {
-        Ok(existing) if !existing.is_empty() => format!("{exe_dir}:{existing}"),
-        _ => exe_dir.to_string(),
-    };
-    env.push(("PATH".to_string(), path));
+    let cli = launch_cli(nexus_exe);
+    let path = launch_path(&cli, nexus_exe, &std::env::var("PATH").unwrap_or_default());
+    env.push(("NEXUS_CLI".to_string(), cli));
+    if let Some(path) = path {
+        env.push(("PATH".to_string(), path));
+    }
     env
+}
+
+fn launch_path(cli: &str, nexus_exe: &str, existing: &str) -> Option<String> {
+    let dir = Path::new(cli).parent()?.to_str().filter(|s| !s.is_empty())?;
+    let mut path = dir.to_owned();
+    if !existing.is_empty() {
+        let physical = Path::new(nexus_exe).parent();
+        for entry in existing.split(':') {
+            if cli != nexus_exe
+                && (Path::new(entry) == Path::new(dir) || Some(Path::new(entry)) == physical)
+            {
+                continue;
+            }
+            path.push(':');
+            path.push_str(entry);
+        }
+    }
+    Some(path)
 }
 
 fn hermes_gateway_profile(

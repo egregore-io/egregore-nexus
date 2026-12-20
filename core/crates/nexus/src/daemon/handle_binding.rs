@@ -107,9 +107,9 @@ fn is_mcp_hub_service_process(pid: u32, probe: &dyn ProcessProvenanceProbe) -> b
         .is_some_and(|cgroup| is_mcp_hub_service_cgroup(&cgroup))
 }
 
-/// Pid of the local Gateway process from `<nexus_home>/gateway.json`, when present.
+/// Pid of the local Gateway process from its registered discovery record, when present.
 pub fn gateway_pid(nexus_home: &std::path::Path) -> Option<u32> {
-    let bytes = std::fs::read(nexus_home.join("gateway.json")).ok()?;
+    let bytes = std::fs::read(crate::cli::plugin_registry::gateway_discovery_path(nexus_home)).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     u32::try_from(value.get("pid")?.as_u64()?).ok()
 }

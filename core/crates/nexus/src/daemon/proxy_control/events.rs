@@ -1,0 +1,1570 @@
+//! Daemon-first ingestion of structured proxy delivery & upstream error events (T-1422 / D-86).
+//!
+//! `nexus-proxy` reports every `input_seen` sighting and upstream `proxy_error`
+//! (`429`/`401`/`403`/`5xx`/`overload`/`timeout`/`network`) to the daemon over the local control
+//! channel. The daemon correlates `agentId`, `sessionId`, and `clientMessageId`, logs the
+//! structured event centrally for T-1414 diagnostics, and fans it out to Gateway/Lens on the
+//! single authoritative `WsEvent::AgentUpdate` (`delivery_status`) stream.
+
+use nexus_contracts::ports::EventSink;
+use nexus_contracts::{AgentUpdateKind, Caller, ContractError, SessionId, WsEvent};
+use nexus_store::repos::Sessions;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::daemon::AppState;
+
+/// Structured body-free event emitted by `nexus-proxy` for delivery confirmation, error
+/// reporting, and passive usage/quota telemetry.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyDeliveryEvent {
+    /// `"input_seen"`, `"proxy_error"`, `"rate_limit_wait"`, `"pact_recorded"`, `"usage_observed"`,
+    /// `"quota_observed"`, or `"credential_retry_after_401"`.
+    pub kind: String,
+    /// Optional priority lane tag (`"recording"`, `"delivery"`, `"analytics"`).
+    #[serde(default)]
+    pub lane: Option<String>,
+    /// Optional tier override; defaults to `"pact"` for `"pact_recorded"`, otherwise `"proxy"`.
+    #[serde(default)]
+    pub tier: Option<String>,
+    /// Durable agent ID if known by the proxy binding.
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    /// Target Nexus session ID.
+    #[serde(default)]
+    pub session_id: Option<String>,
+    /// Client message correlation ID from `x-nexus-client-message-id` when present.
+    #[serde(default)]
+    pub client_message_id: Option<String>,
+    /// Private, ephemeral proof for a direct user input. Never forwarded to clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_text_sha256: Option<String>,
+    /// Model provider (`"anthropic"`, `"openai"`, `"google"`, etc.).
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// Harness identifier (`"claude"`, `"codex"`, `"agy"`, `"opencode"`, `"hermes"`, `"pi"`).
+    #[serde(default)]
+    pub harness: Option<String>,
+    /// Bound immutable account reference (`acc_<ulid>`) when known at launch time.
+    #[serde(default)]
+    pub account_ref: Option<String>,
+    /// Bounded model identifier (e.g. `"claude-opus-4-6"`, `"gpt-5.4"`) for `usage_observed`.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional server-reported model context window size (e.g. from `fetchAvailableModels`).
+    #[serde(default)]
+    pub context_window_tokens: Option<u64>,
+    /// Upstream HTTP status code when an HTTP response was received.
+    #[serde(default)]
+    pub status: Option<u16>,
+    /// Structured error class: `rate_limit` | `auth` | `overload` | `server_error` | `timeout` | `network`.
+    #[serde(default)]
+    pub error_kind: Option<String>,
+    /// Parsed `Retry-After` delay in milliseconds when provided by upstream.
+    #[serde(default)]
+    pub retry_after_ms: Option<u64>,
+    /// Number of rate-limit retries performed so far for this request (T-1924).
+    #[serde(default)]
+    pub retry_count: Option<u32>,
+    /// Wait duration in milliseconds for `rate_limit_wait` or cumulative wait on completion (T-1924).
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
+    /// Parsed `Retry-After` delay in seconds for passive quota observations.
+    #[serde(default)]
+    pub retry_after_sec: Option<f64>,
+    /// Request latency in milliseconds for passive usage observations.
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+    /// Proxy-local added processing overhead in milliseconds (excluding upstream model time).
+    #[serde(default)]
+    pub proxy_overhead_ms: Option<u64>,
+    /// Observed input tokens for `usage_observed`.
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    /// Observed output tokens for `usage_observed`.
+    #[serde(default)]
+    pub output_tokens: Option<u64>,
+    /// Observed cache-read tokens for `usage_observed`.
+    #[serde(default)]
+    pub cache_read_tokens: Option<u64>,
+    /// Observed cache-creation tokens for `usage_observed`.
+    #[serde(default)]
+    pub cache_creation_tokens: Option<u64>,
+    /// Normalized passive rate-limit windows for `quota_observed`.
+    #[serde(default)]
+    pub windows: Option<Vec<serde_json::Value>>,
+    /// Optional concise human-readable reason.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Optional end-to-end correlation ID propagated from Lens/Gateway (`x-nexus-trace-id`).
+    #[serde(default)]
+    pub trace_id: Option<String>,
+    /// Optional proxy-observed position in the model request (`index`, `tsMs`) for T-1803 ordering.
+    #[serde(default, alias = "proxyPosition")]
+    pub native_position: Option<crate::daemon::delivery_confirmation::NativeDeliveryPosition>,
+    /// Credential revision observed during reactive 401 refresh (`credential_retry_after_401`).
+    #[serde(default)]
+    pub revision: Option<u64>,
+    /// Classified refresh failure kind when reactive 401 refresh fails (zero secrets).
+    #[serde(default)]
+    pub refresh_failure_kind: Option<String>,
+    /// Event timestamp (epoch ms); defaults to daemon `now()`.
+    #[serde(default)]
+    pub ts: Option<i64>,
+}
+
+/// Result returned to the proxy event reporter.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyDeliveryEventAck {
+    pub accepted: bool,
+    pub session_id: String,
+    pub state: String,
+    pub confirmed_by: String,
+}
+
+const MAX_MODEL_ID_LEN: usize = 128;
+
+/// Validate a bounded model identifier (`1..=128` ASCII chars, no whitespace or control bytes)
+/// so prompt/body text can never enter structured usage analytics logs.
+pub fn sanitize_model_id(raw: Option<&str>) -> Option<&str> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_MODEL_ID_LEN {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return None;
+    }
+    if bytes.iter().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'/' | b'+' | b'-')
+    }) {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
+fn human_reason(event: &ProxyDeliveryEvent) -> Option<String> {
+    if let Some(reason) = event.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(reason.to_string());
+    }
+    if event.kind == "rate_limit_wait" {
+        let secs = event
+            .wait_ms
+            .or(event.retry_after_ms)
+            .map(|ms| ms.div_ceil(1000).max(1))
+            .unwrap_or(1);
+        return Some(format!("rate limited, waiting {secs}s"));
+    }
+    if event.kind != "proxy_error" {
+        return None;
+    }
+    let provider = event.provider.as_deref().unwrap_or("provider");
+    let base = match event.error_kind.as_deref() {
+        Some("rate_limit") => format!("{provider} rate limited (429)"),
+        Some("auth") => match event.status {
+            Some(code) => format!("{provider} authentication failed ({code})"),
+            None => format!("{provider} authentication failed"),
+        },
+        Some("overload") => match event.status {
+            Some(code) => format!("{provider} overloaded ({code})"),
+            None => format!("{provider} overloaded"),
+        },
+        Some("server_error") => match event.status {
+            Some(code) => format!("{provider} server error ({code})"),
+            None => format!("{provider} server error"),
+        },
+        Some("timeout") => format!("{provider} request timed out"),
+        Some("network") => format!("{provider} connection error"),
+        _ => match event.status {
+            Some(code) => format!("{provider} upstream error ({code})"),
+            None => format!("{provider} upstream error"),
+        },
+    };
+    if let Some(ms) = event.retry_after_ms {
+        let secs = ms.div_ceil(1000).max(1);
+        return Some(format!("{base}; retry in {secs}s"));
+    }
+    Some(base)
+}
+
+/// Compute prompt-occupancy token count from a proxy `usage_observed` event without double-counting
+/// provider-inclusive cached tokens:
+/// - Anthropic Messages reports `input_tokens` EXCLUSIVE of `cache_read_input_tokens` and
+///   `cache_creation_input_tokens`, so total prompt occupancy is their sum.
+/// - OpenAI (Responses/Chat) and Google Gemini/CloudCode report `input_tokens`/`promptTokenCount`
+///   INCLUSIVE of cached tokens, so `cache_read_tokens` is a subset of `input_tokens`.
+pub fn proxy_prompt_occupancy_tokens(
+    provider: Option<&str>,
+    harness: Option<&str>,
+    input_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    cache_creation_tokens: Option<u64>,
+) -> u64 {
+    let input = input_tokens.unwrap_or(0);
+    let cache_read = cache_read_tokens.unwrap_or(0);
+    let cache_creation = cache_creation_tokens.unwrap_or(0);
+    let provider_norm = provider.map(|s| s.trim().to_ascii_lowercase());
+    let harness_norm = harness.map(|s| s.trim().to_ascii_lowercase());
+    let anthropic_exclusive = matches!(provider_norm.as_deref(), Some("anthropic"))
+        || (provider_norm.is_none() && matches!(harness_norm.as_deref(), Some("claude")));
+    if anthropic_exclusive {
+        input
+            .saturating_add(cache_read)
+            .saturating_add(cache_creation)
+    } else {
+        input.max(cache_read)
+    }
+}
+
+/// Ingest a structured proxy delivery/error event in the daemon, correlate session/agent metadata,
+/// log centrally for T-1414, and fan out `WsEvent::AgentUpdate { kind: DeliveryStatus }` to
+/// Gateway and Lens.
+///
+/// Restricted to local human operator / trusted proxy-control callers (`FORBIDDEN` otherwise).
+pub async fn ingest_proxy_event(
+    state: &AppState,
+    caller: &Caller,
+    event: ProxyDeliveryEvent,
+) -> Result<ProxyDeliveryEventAck, ContractError> {
+    crate::daemon::app::mcp_grants::require_local_human_operator(caller)?;
+    let kind = event.kind.trim();
+    if kind != "input_seen"
+        && kind != "proxy_error"
+        && kind != "rate_limit_wait"
+        && kind != "pact_recorded"
+        && kind != "usage_observed"
+        && kind != "quota_observed"
+        && kind != "credential_retry_after_401"
+    {
+        return Err(ContractError {
+            code: nexus_contracts::codes::INVALID_PARAMS,
+            message: "proxy.event kind must be 'input_seen', 'proxy_error', 'rate_limit_wait', 'pact_recorded', 'usage_observed', 'quota_observed', or 'credential_retry_after_401'".into(),
+        });
+    }
+
+    let mut session_id = event
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut agent_id = event
+        .agent_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if let Some(sid) = session_id.as_deref() {
+        if agent_id.is_none() {
+            if let Ok(Some(row)) = Sessions::new(&state.store)
+                .find_by_session_id(&SessionId(sid.to_string()))
+                .await
+            {
+                agent_id = row.agent_id;
+            }
+        }
+    } else if let Some(aid) = agent_id.as_deref() {
+        if let Ok(Some(row)) = Sessions::new(&state.store).find_by_agent_id(aid).await {
+            session_id = Some(row.session_id.0);
+        }
+    }
+
+    let Some(resolved_session_id) = session_id else {
+        return Err(ContractError {
+            code: nexus_contracts::codes::INVALID_PARAMS,
+            message: "proxy.event requires a resolvable sessionId or agentId".into(),
+        });
+    };
+
+    let default_tier = if kind == "pact_recorded" { "pact" } else { "proxy" };
+    let tier = event
+        .tier
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_tier)
+        .to_string();
+
+    if kind == "credential_retry_after_401" {
+        let trace_id = event
+            .trace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(nexus_common::new_trace_id);
+        tracing::info!(
+            target: "nexus::proxy",
+            event = "proxy.credential.retry_after_401",
+            outcome = "ok",
+            trace_id = %trace_id,
+            session_id = %resolved_session_id,
+            agent_id = agent_id.as_deref().unwrap_or(""),
+            harness = event.harness.as_deref().unwrap_or(""),
+            provider = event.provider.as_deref().unwrap_or(""),
+            account_ref = event.account_ref.as_deref().unwrap_or(""),
+            revision = event.revision.unwrap_or(0),
+            refresh_failure_kind = event.refresh_failure_kind.as_deref().unwrap_or(""),
+            "proxy retried request once after 401 credential refresh"
+        );
+        return Ok(ProxyDeliveryEventAck {
+            accepted: true,
+            session_id: resolved_session_id,
+            state: "credential_retry_after_401".to_string(),
+            confirmed_by: tier,
+        });
+    }
+
+    if kind == "usage_observed" {
+        let model = sanitize_model_id(event.model.as_deref());
+        let observed_at = event.ts.unwrap_or_else(nexus_common::now);
+        state
+            .activity_liveness
+            .record_proxy_response_completed(&resolved_session_id, observed_at);
+        let used_tokens = proxy_prompt_occupancy_tokens(
+            event.provider.as_deref(),
+            event.harness.as_deref(),
+            event.input_tokens,
+            event.cache_read_tokens,
+            event.cache_creation_tokens,
+        );
+        if used_tokens > 0 || event.context_window_tokens.is_some() {
+            state.model_reporting.observe_proxy_context(
+                &SessionId(resolved_session_id.clone()),
+                model,
+                used_tokens,
+                event.context_window_tokens,
+                observed_at,
+            );
+        }
+        let trace_id = event
+            .trace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(nexus_common::new_trace_id);
+        tracing::info!(
+            target: "nexus::proxy",
+            event = "proxy.usage.observed",
+            outcome = "ok",
+            trace_id = %trace_id,
+            client_message_id = event.client_message_id.as_deref().unwrap_or(""),
+            session_id = %resolved_session_id,
+            agent_id = agent_id.as_deref().unwrap_or(""),
+            harness = event.harness.as_deref().unwrap_or(""),
+            provider = event.provider.as_deref().unwrap_or(""),
+            account_ref = event.account_ref.as_deref().unwrap_or(""),
+            model = model,
+            context_window_tokens = event.context_window_tokens,
+            status = event.status,
+            duration_ms = event.latency_ms,
+            latency_ms = event.latency_ms,
+            proxy_overhead_ms = event.proxy_overhead_ms,
+            retry_count = event.retry_count.unwrap_or(0),
+            wait_ms = event.wait_ms.unwrap_or(0),
+            input_tokens = event.input_tokens,
+            output_tokens = event.output_tokens,
+            cache_read_tokens = event.cache_read_tokens,
+            cache_creation_tokens = event.cache_creation_tokens,
+            "proxy passive token usage observed"
+        );
+        crate::daemon::auth_sign_in::clear_sign_in_if_active(
+            state,
+            &SessionId(resolved_session_id.clone()),
+            "Authenticated upstream usage observed",
+        )
+        .await;
+        return Ok(ProxyDeliveryEventAck {
+            accepted: true,
+            session_id: resolved_session_id,
+            state: "observed".to_string(),
+            confirmed_by: tier,
+        });
+    }
+
+    if kind == "quota_observed" {
+        let window_count = event.windows.as_ref().map_or(0, Vec::len);
+        let observed_at = event.ts.unwrap_or_else(nexus_common::now);
+        if let Some(windows) = event.windows.as_deref() {
+            state.model_reporting.observe_proxy_quota(
+                &SessionId(resolved_session_id.clone()),
+                event.provider.as_deref(),
+                event.account_ref.as_deref(),
+                windows,
+                observed_at,
+            );
+        }
+        let trace_id = event
+            .trace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(nexus_common::new_trace_id);
+        tracing::info!(
+            target: "nexus::proxy",
+            event = "proxy.quota.observed",
+            outcome = "ok",
+            trace_id = %trace_id,
+            session_id = %resolved_session_id,
+            agent_id = agent_id.as_deref().unwrap_or(""),
+            harness = event.harness.as_deref().unwrap_or(""),
+            provider = event.provider.as_deref().unwrap_or(""),
+            account_ref = event.account_ref.as_deref().unwrap_or(""),
+            window_count,
+            retry_after_sec = ?event.retry_after_sec,
+            "proxy passive quota headers observed"
+        );
+        crate::daemon::auth_sign_in::clear_sign_in_if_active(
+            state,
+            &SessionId(resolved_session_id.clone()),
+            "Authenticated upstream usage observed",
+        )
+        .await;
+        return Ok(ProxyDeliveryEventAck {
+            accepted: true,
+            session_id: resolved_session_id,
+            state: "observed".to_string(),
+            confirmed_by: tier,
+        });
+    }
+
+    let delivery_state = match kind {
+        "input_seen" => "sent",
+        "pact_recorded" => "in_context",
+        "rate_limit_wait" => "waiting",
+        _ => "failed",
+    };
+    let ts = event.ts.unwrap_or_else(nexus_common::now);
+    let reason = human_reason(&event);
+
+    if kind == "input_seen" || kind == "rate_limit_wait" {
+        state
+            .activity_liveness
+            .record_proxy_request_seen(&resolved_session_id, ts);
+    } else if kind == "proxy_error" {
+        state
+            .activity_liveness
+            .record_proxy_response_completed(&resolved_session_id, ts);
+    }
+
+    if kind == "rate_limit_wait" {
+        let trace_id = event
+            .trace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(nexus_common::new_trace_id);
+        let wait_ms = event.wait_ms.or(event.retry_after_ms).unwrap_or(0);
+        tracing::info!(
+            target: "nexus::proxy",
+            event = "proxy.rate_limit.wait",
+            outcome = "waiting",
+            event_kind = kind,
+            delivery_tier = %tier,
+            delivery_state = delivery_state,
+            trace_id = %trace_id,
+            session_id = %resolved_session_id,
+            agent_id = agent_id.as_deref().unwrap_or(""),
+            client_message_id = event.client_message_id.as_deref().unwrap_or(""),
+            provider = event.provider.as_deref().unwrap_or(""),
+            harness = event.harness.as_deref().unwrap_or(""),
+            account_ref = event.account_ref.as_deref().unwrap_or(""),
+            status = ?event.status,
+            retry_count = event.retry_count.unwrap_or(0),
+            wait_ms = wait_ms,
+            reason = reason.as_deref().unwrap_or("rate limited, waiting 1s"),
+            "proxy rate limit wait reported to daemon"
+        );
+    } else if kind == "proxy_error" {
+        tracing::warn!(
+            target: "nexus::delivery",
+            event = "delivery.proxy.error",
+            outcome = "fail",
+            event_kind = kind,
+            delivery_tier = %tier,
+            delivery_state = delivery_state,
+            trace_id = event.trace_id.as_deref().unwrap_or(""),
+            session_id = %resolved_session_id,
+            agent_id = agent_id.as_deref().unwrap_or(""),
+            client_message_id = event.client_message_id.as_deref().unwrap_or(""),
+            provider = event.provider.as_deref().unwrap_or(""),
+            account_ref = event.account_ref.as_deref().unwrap_or(""),
+            status = ?event.status,
+            error_kind = event.error_kind.as_deref().unwrap_or(""),
+            error = reason.as_deref().unwrap_or("upstream proxy error"),
+            retry_after_ms = ?event.retry_after_ms,
+            retry_count = event.retry_count.unwrap_or(0),
+            wait_ms = event.wait_ms.unwrap_or(0),
+            "proxy upstream error reported to daemon"
+        );
+        let err_harness = event
+            .harness
+            .as_deref()
+            .or(event.provider.as_deref())
+            .unwrap_or("unknown");
+        let resolved_account_ref = match event
+            .account_ref
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(acc) => Some(acc.to_string()),
+            None => match agent_id.as_deref() {
+                Some(aid) => {
+                    crate::daemon::account_launch::lookup_account_ref(
+                        &state.store,
+                        aid,
+                        err_harness,
+                    )
+                    .await
+                }
+                None => None,
+            },
+        };
+        if let Some(req) = crate::daemon::auth_sign_in::detect_sign_in_required(
+            err_harness,
+            &SessionId(resolved_session_id.clone()),
+            agent_id.as_deref(),
+            resolved_account_ref.as_deref(),
+            event.reason.as_deref(),
+            event.status,
+            event.error_kind.as_deref(),
+        ) {
+            crate::daemon::auth_sign_in::report_sign_in_required(state, req).await;
+        }
+    } else if kind == "pact_recorded" {
+        let confirm_duration_ms = event.latency_ms.or_else(|| {
+            event
+                .native_position
+                .as_ref()
+                .and_then(|pos| pos.ts_ms)
+                .map(|origin| ts.saturating_sub(origin).max(0) as u64)
+        });
+        tracing::info!(
+            target: "nexus::delivery",
+            event = "delivery.pact.recorded",
+            outcome = "ok",
+            event_kind = kind,
+            delivery_tier = %tier,
+            delivery_state = delivery_state,
+            trace_id = event.trace_id.as_deref().unwrap_or(""),
+            session_id = %resolved_session_id,
+            agent_id = agent_id.as_deref().unwrap_or(""),
+            client_message_id = event.client_message_id.as_deref().unwrap_or(""),
+            duration_ms = confirm_duration_ms,
+            "pact_recorded reported to daemon"
+        );
+        tracing::info!(
+            target: "nexus::delivery",
+            event = "delivery.confirm.tier",
+            outcome = "ok",
+            tier = "pact",
+            trace_id = event.trace_id.as_deref().unwrap_or(""),
+            session_id = %resolved_session_id,
+            agent_id = agent_id.as_deref().unwrap_or(""),
+            client_message_id = event.client_message_id.as_deref().unwrap_or(""),
+            duration_ms = confirm_duration_ms,
+            "delivery confirmed at pact tier"
+        );
+    } else {
+        // Unified delivery-confirmation standard (T-1786): proxy-routed sessions confirm via
+        // `delivery_confirmation::confirm_and_emit` so proxy and transcript confirmations emit
+        // one canonical `DeliveryStatus` shape (`confirmed: true`, `confirmedBy: "proxy"`,
+        // `nativePosition: { tsMs }`).
+        state
+            .delivery_confirmation
+            .set_session_proxy_routed(&resolved_session_id, true);
+        let harness_label = event
+            .harness
+            .as_deref()
+            .or(event.provider.as_deref())
+            .unwrap_or("unknown");
+        let message_id = state
+            .delivery_confirmation
+            .proxy_message_id(state, &resolved_session_id, &event)
+            .await;
+        let proxy_position = state.delivery_confirmation.assign_proxy_position(
+            &resolved_session_id,
+            message_id.as_deref(),
+            event.native_position.clone(),
+            ts,
+        );
+        let confirm_input = crate::daemon::delivery_confirmation::DeliveryConfirmationInput {
+            harness: harness_label,
+            session_id: &resolved_session_id,
+            agent_id: agent_id.as_deref(),
+            client_message_id: message_id.as_deref(),
+            provider: event.provider.as_deref(),
+            proxy_routed: true,
+            headed: false,
+            proxy_input_seen: Some(proxy_position),
+            transcript_seen: None,
+        };
+        let confirm_span = tracing::info_span!(
+            target: "nexus::delivery",
+            "proxy_confirm",
+            trace_id = event.trace_id.as_deref().unwrap_or(""),
+            client_message_id = message_id.as_deref().unwrap_or("")
+        );
+        let confirmed = {
+            use tracing::Instrument as _;
+            state
+                .delivery_confirmation
+                .confirm_with_trace(&state.ws, &confirm_input, event.trace_id.as_deref())
+                .instrument(confirm_span)
+                .await
+        };
+        if confirmed.is_none() {
+            tracing::warn!(
+                target: "nexus::delivery",
+                session_id = %resolved_session_id,
+                "proxy input_seen did not produce a delivery confirmation"
+            );
+        }
+        crate::daemon::auth_sign_in::clear_sign_in_if_active(
+            state,
+            &SessionId(resolved_session_id.clone()),
+            "Authenticated upstream request succeeded",
+        )
+        .await;
+        return Ok(ProxyDeliveryEventAck {
+            accepted: true,
+            session_id: resolved_session_id,
+            state: delivery_state.to_string(),
+            confirmed_by: tier,
+        });
+    }
+
+    let mut data = json!({
+        "kind": kind,
+        "tier": tier,
+        "state": delivery_state,
+        "sessionId": resolved_session_id,
+        "ts": ts,
+    });
+    if let Some(map) = data.as_object_mut() {
+        if let Some(aid) = agent_id.as_ref() {
+            map.insert("agentId".into(), json!(aid));
+        }
+        if let Some(cid) = event.client_message_id.as_deref().filter(|s| !s.is_empty()) {
+            map.insert("clientMessageId".into(), json!(cid));
+        }
+        if let Some(provider) = event.provider.as_deref().filter(|s| !s.is_empty()) {
+            map.insert("provider".into(), json!(provider));
+        }
+        if let Some(harness) = event.harness.as_deref().filter(|s| !s.is_empty()) {
+            map.insert("harness".into(), json!(harness));
+        }
+        if let Some(account_ref) = event.account_ref.as_deref().filter(|s| !s.is_empty()) {
+            map.insert("accountRef".into(), json!(account_ref));
+        }
+        if let Some(trace_id) = event.trace_id.as_deref().filter(|s| !s.is_empty()) {
+            map.insert("traceId".into(), json!(trace_id));
+        }
+        if let Some(status) = event.status {
+            map.insert("status".into(), json!(status));
+        }
+        if let Some(error_kind) = event.error_kind.as_deref().filter(|s| !s.is_empty()) {
+            map.insert("errorKind".into(), json!(error_kind));
+        }
+        if let Some(retry_after_ms) = event.retry_after_ms {
+            map.insert("retryAfterMs".into(), json!(retry_after_ms));
+        }
+        if let Some(retry_count) = event.retry_count {
+            map.insert("retryCount".into(), json!(retry_count));
+        }
+        if let Some(wait_ms) = event.wait_ms {
+            map.insert("waitMs".into(), json!(wait_ms));
+        }
+        if let Some(r) = reason.as_deref() {
+            map.insert("reason".into(), json!(r));
+        }
+    }
+
+    state
+        .ws
+        .emit(WsEvent::AgentUpdate {
+            session_id: SessionId(resolved_session_id.clone()),
+            kind: AgentUpdateKind::DeliveryStatus,
+            data,
+        })
+        .await;
+
+    Ok(ProxyDeliveryEventAck {
+        accepted: true,
+        session_id: resolved_session_id,
+        state: delivery_state.to_string(),
+        confirmed_by: tier,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexus_contracts::{AgentId, Locality, Tier};
+
+    fn sample_event(kind: &str) -> ProxyDeliveryEvent {
+        ProxyDeliveryEvent {
+            kind: kind.into(),
+            tier: Some("proxy".into()),
+            agent_id: Some("a_1".into()),
+            session_id: Some("s_1".into()),
+            client_message_id: Some("cmsg_1".into()),
+            provider: Some("anthropic".into()),
+            status: if kind == "proxy_error" { Some(429) } else { None },
+            error_kind: if kind == "proxy_error" {
+                Some("rate_limit".into())
+            } else {
+                None
+            },
+            retry_after_ms: if kind == "proxy_error" {
+                Some(15_000)
+            } else {
+                None
+            },
+            reason: None,
+            ts: Some(1000),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn human_reason_formats_rate_limit_with_retry_after() {
+        let ev = sample_event("proxy_error");
+        assert_eq!(
+            human_reason(&ev).as_deref(),
+            Some("anthropic rate limited (429); retry in 15s")
+        );
+    }
+
+    #[test]
+    fn human_reason_returns_none_for_input_seen() {
+        let ev = sample_event("input_seen");
+        assert_eq!(human_reason(&ev), None);
+    }
+
+    #[tokio::test]
+    async fn ingest_proxy_event_rejects_non_operator_agent_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let state = AppState::wire(
+            std::sync::Arc::new(store),
+            &nexus_common::Config::default(),
+        );
+        let agent_caller = Caller {
+            agent_id: Some(AgentId("a_rogue".into())),
+            session: SessionId("s_agent".into()),
+            name: "rogue-agent".into(),
+            project: "default".into(),
+            tier: Tier::Agent,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        };
+        let err = ingest_proxy_event(&state, &agent_caller, sample_event("proxy_error"))
+            .await
+            .expect_err("agent caller must be rejected");
+        assert_eq!(err.code, nexus_contracts::codes::FORBIDDEN);
+    }
+
+    include!("../../../tests/unit/proxy_receipt.rs");
+
+    #[tokio::test]
+    async fn ingest_proxy_event_emits_delivery_status_on_ws_bus_for_operator() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let state = AppState::wire(
+            std::sync::Arc::new(store),
+            &nexus_common::Config::default(),
+        );
+        let mut rx = state.ws.subscribe();
+        let operator_caller = Caller {
+            agent_id: None,
+            session: SessionId("s_op".into()),
+            name: "operator".into(),
+            project: "default".into(),
+            tier: Tier::Admin,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        };
+        let ack = ingest_proxy_event(&state, &operator_caller, sample_event("proxy_error"))
+            .await
+            .expect("local human operator should succeed");
+        assert!(ack.accepted);
+        assert_eq!(ack.session_id, "s_1");
+        assert_eq!(ack.state, "failed");
+        let emitted = rx.recv().await.expect("expected Notification on daemon bus");
+        assert_eq!(emitted.method, "agent.update");
+        let params = emitted.params.expect("notification params");
+        assert_eq!(params["sessionId"], "s_1");
+        assert_eq!(params["kind"], "delivery_status");
+        assert_eq!(params["data"]["kind"], "proxy_error");
+        assert_eq!(params["data"]["status"], 429);
+        assert_eq!(params["data"]["retryAfterMs"], 15_000);
+    }
+
+    #[tokio::test]
+    async fn ingest_proxy_event_emits_in_context_for_pact_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let state = AppState::wire(
+            std::sync::Arc::new(store),
+            &nexus_common::Config::default(),
+        );
+        let mut rx = state.ws.subscribe();
+        let operator_caller = Caller {
+            agent_id: None,
+            session: SessionId("s_op".into()),
+            name: "pact-recorder".into(),
+            project: "default".into(),
+            tier: Tier::Admin,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        };
+        let ev = ProxyDeliveryEvent {
+            kind: "pact_recorded".into(),
+            tier: None,
+            agent_id: Some("a_1".into()),
+            session_id: Some("s_1".into()),
+            client_message_id: Some("cmsg_pact_1".into()),
+            provider: None,
+            status: None,
+            error_kind: None,
+            retry_after_ms: None,
+            reason: None,
+            ts: Some(2000),
+            ..Default::default()
+        };
+        let ack = ingest_proxy_event(&state, &operator_caller, ev)
+            .await
+            .expect("pact_recorded should succeed for local operator");
+        assert!(ack.accepted);
+        assert_eq!(ack.session_id, "s_1");
+        assert_eq!(ack.state, "in_context");
+        assert_eq!(ack.confirmed_by, "pact");
+        let emitted = rx.recv().await.expect("expected Notification on daemon bus");
+        assert_eq!(emitted.method, "agent.update");
+        let params = emitted.params.expect("notification params");
+        assert_eq!(params["sessionId"], "s_1");
+        assert_eq!(params["kind"], "delivery_status");
+        assert_eq!(params["data"]["kind"], "pact_recorded");
+        assert_eq!(params["data"]["tier"], "pact");
+        assert_eq!(params["data"]["state"], "in_context");
+        assert_eq!(params["data"]["clientMessageId"], "cmsg_pact_1");
+        assert_eq!(params["data"]["ts"], 2000);
+    }
+
+    #[tokio::test]
+    async fn all_headless_team_proxy_events_populate_context_and_quota_without_terminals() {
+        use nexus_contracts::ModelObservationSink;
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(
+            nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        store.migrate().await.unwrap();
+        let state = AppState::wire(store.clone(), &nexus_common::Config::default());
+        state.model_reporting.initialize().await.unwrap();
+
+        let operator_caller = Caller {
+            agent_id: None,
+            session: SessionId("s_op".into()),
+            name: "nexus-proxy".into(),
+            project: "default".into(),
+            tier: Tier::Admin,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        };
+
+        let cases = [
+            ("a_hl_claude", "s_hl_claude", "claude", "anthropic", "acc_claude_hl", "claude-opus-4-6", 1_000_000u64, 150_000u64, 50_000u64, 20_000u64, 220_000u64, "5h", 35.0, 18_000u64),
+            ("a_hl_agy", "s_hl_agy", "agy", "google", "acc_agy_hl", "gemini-3.1-pro-high", 1_048_576u64, 120_000u64, 30_000u64, 0u64, 120_000u64, "5h", 28.0, 18_000u64),
+            ("a_hl_codex", "s_hl_codex", "codex", "openai", "acc_codex_hl", "gpt-5.4", 272_000u64, 150_000u64, 120_000u64, 0u64, 150_000u64, "primary", 22.0, 18_000u64),
+        ];
+
+        let mut handles = Vec::new();
+        for (aid, sid, harness, provider, acc_ref, model, ctx_win, inp, cache_r, cache_w, expected_used, win_id, used_pct, win_secs) in cases {
+            nexus_store::repos::AgentRuntimes::new(&store)
+                .create(nexus_store::repos::NewAgentRuntime {
+                    runtime_id: sid.into(),
+                    agent_id: aid.into(),
+                    harness: harness.into(),
+                    cwd: None,
+                    transport: Some("acp".into()),
+                    presence: Some("online".into()),
+                    active: true,
+                })
+                .await
+                .unwrap();
+
+            let profile = nexus_harness_antigravity::native::model_reporting::profile();
+            let handle = state
+                .model_reporting
+                .reserve_native(AgentId(aid.into()), SessionId(sid.into()), &profile)
+                .unwrap();
+            assert!(state.model_reporting.commit_claim(&handle).await.unwrap());
+            assert!(handle.bind_native_root(&format!("native_{sid}")));
+            assert!(state.model_reporting.activate(&handle, &format!("native_{sid}")));
+
+            ingest_proxy_event(
+                &state,
+                &operator_caller,
+                ProxyDeliveryEvent {
+                    kind: "usage_observed".into(),
+                    lane: Some("analytics".into()),
+                    agent_id: Some(aid.into()),
+                    session_id: Some(sid.into()),
+                    provider: Some(provider.into()),
+                    harness: Some(harness.into()),
+                    account_ref: Some(acc_ref.into()),
+                    model: Some(model.into()),
+                    context_window_tokens: Some(ctx_win),
+                    status: Some(200),
+                    latency_ms: Some(120),
+                    input_tokens: Some(inp),
+                    output_tokens: Some(1_000),
+                    cache_read_tokens: Some(cache_r),
+                    cache_creation_tokens: Some(cache_w),
+                    ts: Some(1_750_000_000_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+            ingest_proxy_event(
+                &state,
+                &operator_caller,
+                ProxyDeliveryEvent {
+                    kind: "quota_observed".into(),
+                    lane: Some("analytics".into()),
+                    agent_id: Some(aid.into()),
+                    session_id: Some(sid.into()),
+                    provider: Some(provider.into()),
+                    harness: Some(harness.into()),
+                    account_ref: Some(acc_ref.into()),
+                    windows: Some(vec![json!({
+                        "window": win_id,
+                        "usedPercent": used_pct,
+                        "resetsAtUnixSec": 1_800_003_600,
+                        "windowSeconds": win_secs,
+                    })]),
+                    ts: Some(1_750_000_001_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+            let mut report_opt = None;
+            for _ in 0..40 {
+                let row = nexus_store::repos::AgentRuntimes::new(&store)
+                    .find_by_runtime_id(sid)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if let Some(parsed) = row.model_report {
+                    let ctx_ok = parsed
+                        .telemetry
+                        .as_ref()
+                        .is_some_and(|t| t.context.observation.is_some());
+                    let quota_ok = parsed
+                        .telemetry
+                        .as_ref()
+                        .is_some_and(|t| t.quota.observation.is_some());
+                    if ctx_ok && quota_ok {
+                        report_opt = Some(parsed);
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let report = report_opt.expect("expected persisted context + quota telemetry for headless runtime");
+            let telemetry = report.telemetry.as_ref().unwrap();
+            let ctx = telemetry.context.observation.as_ref().unwrap();
+            assert_eq!(ctx.effective_capacity_tokens.as_ref().unwrap().value.get(), ctx_win);
+            assert_eq!(ctx.used_tokens.as_ref().unwrap().value.get(), expected_used);
+            assert!(ctx.remaining_percent.is_some());
+            if harness == "codex" {
+                // 150k / 272k = ~55% used -> 45% remaining (must NOT double-count 120k cached tokens!)
+                assert_eq!(ctx.remaining_percent.as_ref().unwrap().value.get(), 45.0);
+            }
+
+            let quota = telemetry.quota.observation.as_ref().unwrap();
+            assert_eq!(telemetry.quota.account_ref.as_deref(), Some(acc_ref));
+            assert_eq!(quota.windows.len(), 1);
+            assert_eq!(quota.windows[0].window_id.as_str(), win_id);
+
+            // Verify subsequent used-only native update preserves effective_capacity_tokens
+            if harness == "agy" {
+                let planner_usage = nexus_harness_antigravity::native::model_reporting::AntigravityResponseUsage {
+                    input_tokens: 200_000,
+                    output_tokens: 500,
+                    cache_read_tokens: Some(100_000),
+                };
+                let ctx_upd = planner_usage
+                    .context_update(&format!("native_{sid}"), 1_750_000_002_000)
+                    .unwrap();
+                assert!(handle.observe_telemetry(ctx_upd));
+                let mut preserved = false;
+                for _ in 0..40 {
+                    let row = nexus_store::repos::AgentRuntimes::new(&store)
+                        .find_by_runtime_id(sid)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    if let Some(parsed) = row.model_report {
+                        if let Some(c) = parsed.telemetry.as_ref().and_then(|t| t.context.observation.as_ref()) {
+                            if c.used_tokens.as_ref().map(|u| u.value.get()) == Some(300_000) {
+                                assert_eq!(
+                                    c.effective_capacity_tokens.as_ref().unwrap().value.get(),
+                                    1_048_576,
+                                    "PLANNER_RESPONSE must preserve previously observed capacity"
+                                );
+                                assert!(c.remaining_percent.is_some());
+                                preserved = true;
+                                break;
+                            }
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                assert!(preserved, "expected PLANNER_RESPONSE to preserve capacity");
+            }
+
+            handles.push(handle);
+        }
+
+        // Over-full proxy observation clamps remaining_percent to 0% rather than dropping it
+        ingest_proxy_event(
+            &state,
+            &operator_caller,
+            ProxyDeliveryEvent {
+                kind: "usage_observed".into(),
+                lane: Some("analytics".into()),
+                agent_id: Some("a_hl_codex".into()),
+                session_id: Some("s_hl_codex".into()),
+                provider: Some("openai".into()),
+                harness: Some("codex".into()),
+                model: Some("gpt-5.4".into()),
+                context_window_tokens: Some(272_000),
+                input_tokens: Some(300_000),
+                output_tokens: Some(500),
+                ts: Some(1_750_000_005_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut clamped_zero = false;
+        for _ in 0..40 {
+            let row = nexus_store::repos::AgentRuntimes::new(&store)
+                .find_by_runtime_id("s_hl_codex")
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some(parsed) = row.model_report {
+                if let Some(c) = parsed.telemetry.as_ref().and_then(|t| t.context.observation.as_ref()) {
+                    if c.used_tokens.as_ref().map(|u| u.value.get()) == Some(300_000) {
+                        assert_eq!(c.remaining_tokens.as_ref().unwrap().value.get(), 0);
+                        assert_eq!(c.remaining_percent.as_ref().unwrap().value.get(), 0.0);
+                        clamped_zero = true;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(clamped_zero, "expected over-full proxy observation to clamp remaining_percent to 0%");
+        drop(handles);
+    }
+
+    #[tokio::test]
+    async fn proxy_context_never_clobbers_authoritative_native_observation_and_enriches_missing_capacity() {
+        use nexus_contracts::ModelObservationSink;
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(
+            nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        store.migrate().await.unwrap();
+        let state = AppState::wire(store.clone(), &nexus_common::Config::default());
+        state.model_reporting.initialize().await.unwrap();
+
+        let op = Caller {
+            agent_id: None,
+            session: SessionId("s_op".into()),
+            name: "nexus-proxy".into(),
+            project: "default".into(),
+            tier: Tier::Admin,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        };
+
+        // 1) Runtime with authoritative native statusLine context (20% remaining, 180k used)
+        // must NOT be overwritten by a small auxiliary/subagent proxy call (e.g. 1.5k Haiku call).
+        nexus_store::repos::AgentRuntimes::new(&store)
+            .create(nexus_store::repos::NewAgentRuntime {
+                runtime_id: "s_native_guard".into(),
+                agent_id: "a_native_guard".into(),
+                harness: "agy".into(),
+                cwd: None,
+                transport: Some("pty".into()),
+                presence: Some("online".into()),
+                active: true,
+            })
+            .await
+            .unwrap();
+        let profile = nexus_harness_antigravity::native::model_reporting::profile();
+        let h_guard = state
+            .model_reporting
+            .reserve_native(AgentId("a_native_guard".into()), SessionId("s_native_guard".into()), &profile)
+            .unwrap();
+        assert!(state.model_reporting.commit_claim(&h_guard).await.unwrap());
+        assert!(h_guard.bind_native_root("conv_guard"));
+        assert!(state.model_reporting.activate(&h_guard, "conv_guard"));
+
+        let snap = nexus_harness_antigravity::native::statusline::AntigravityStatuslineSnapshot {
+            observed_at: 1_750_000_000_000,
+            payload: json!({
+                "conversation_id": "conv_guard",
+                "context_window": {
+                    "context_window_size": 200_000,
+                    "used_percentage": 80.0,
+                    "remaining_percentage": 20.0,
+                    "current_usage": { "input_tokens": 160_000 }
+                }
+            }),
+        };
+        let obs = nexus_harness_antigravity::native::statusline::decode_context(&snap, "conv_guard")
+            .unwrap()
+            .unwrap();
+        assert!(h_guard.observe_telemetry(
+            nexus_contracts::telemetry::NativeTelemetryUpdate::Context {
+                native_session_id: "conv_guard".into(),
+                value: nexus_contracts::telemetry::NativeTelemetryValue::Observed(obs),
+            }
+        ));
+
+        // Auxiliary 1.5k proxy call arrives on the same session route — must NOT clobber native 20%!
+        ingest_proxy_event(
+            &state,
+            &op,
+            ProxyDeliveryEvent {
+                kind: "usage_observed".into(),
+                lane: Some("analytics".into()),
+                agent_id: Some("a_native_guard".into()),
+                session_id: Some("s_native_guard".into()),
+                provider: Some("anthropic".into()),
+                harness: Some("claude".into()),
+                model: Some("claude-haiku-4-5".into()),
+                context_window_tokens: Some(200_000),
+                input_tokens: Some(1_500),
+                output_tokens: Some(50),
+                ts: Some(1_750_000_001_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut verified_guard = false;
+        for _ in 0..40 {
+            let row = nexus_store::repos::AgentRuntimes::new(&store)
+                .find_by_runtime_id("s_native_guard")
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some(c) = row.model_report.and_then(|r| r.telemetry).and_then(|t| t.context.observation) {
+                assert_eq!(c.used_tokens.as_ref().unwrap().value.get(), 160_000);
+                assert_eq!(c.remaining_percent.as_ref().unwrap().value.get(), 20.0);
+                assert_ne!(c.metadata.source.as_str(), "nexus.proxy.usage");
+                verified_guard = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(verified_guard);
+
+        // 2) Native used-only observation (PLANNER_RESPONSE before fetchAvailableModels) gets
+        // enriched with effective_capacity_tokens + derived remaining_percent without clobbering used_tokens.
+        nexus_store::repos::AgentRuntimes::new(&store)
+            .create(nexus_store::repos::NewAgentRuntime {
+                runtime_id: "s_native_enrich".into(),
+                agent_id: "a_native_enrich".into(),
+                harness: "agy".into(),
+                cwd: None,
+                transport: Some("pty".into()),
+                presence: Some("online".into()),
+                active: true,
+            })
+            .await
+            .unwrap();
+        let h_enrich = state
+            .model_reporting
+            .reserve_native(AgentId("a_native_enrich".into()), SessionId("s_native_enrich".into()), &profile)
+            .unwrap();
+        assert!(state.model_reporting.commit_claim(&h_enrich).await.unwrap());
+        assert!(h_enrich.bind_native_root("conv_enrich"));
+        assert!(state.model_reporting.activate(&h_enrich, "conv_enrich"));
+
+        let planner_usage = nexus_harness_antigravity::native::model_reporting::AntigravityResponseUsage {
+            input_tokens: 200_000,
+            output_tokens: 500,
+            cache_read_tokens: None,
+        };
+        let ctx_upd = planner_usage.context_update("conv_enrich", 1_750_000_002_000).unwrap();
+        assert!(h_enrich.observe_telemetry(ctx_upd));
+
+        // Proxy arrives carrying fetchAvailableModels capacity=1_048_576 alongside a small 2k call:
+        // must enrich capacity to 1_048_576 and keep native used=200_000 (remaining_percent=81.0).
+        ingest_proxy_event(
+            &state,
+            &op,
+            ProxyDeliveryEvent {
+                kind: "usage_observed".into(),
+                lane: Some("analytics".into()),
+                agent_id: Some("a_native_enrich".into()),
+                session_id: Some("s_native_enrich".into()),
+                provider: Some("google".into()),
+                harness: Some("agy".into()),
+                model: Some("gemini-3.1-pro-high".into()),
+                context_window_tokens: Some(1_048_576),
+                input_tokens: Some(2_000),
+                output_tokens: Some(50),
+                ts: Some(1_750_000_003_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut verified_enrich = false;
+        for _ in 0..40 {
+            let row = nexus_store::repos::AgentRuntimes::new(&store)
+                .find_by_runtime_id("s_native_enrich")
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some(c) = row.model_report.and_then(|r| r.telemetry).and_then(|t| t.context.observation) {
+                if c.effective_capacity_tokens.is_some() {
+                    assert_eq!(c.effective_capacity_tokens.as_ref().unwrap().value.get(), 1_048_576);
+                    assert_eq!(c.used_tokens.as_ref().unwrap().value.get(), 200_000);
+                    assert_eq!(c.remaining_percent.as_ref().unwrap().value.get(), 81.0);
+                    assert_eq!(c.metadata.source.as_str(), "antigravity.transcript.planner.context");
+                    verified_enrich = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(verified_enrich, "expected proxy contextWindowTokens to enrich native used-only observation");
+        drop(h_guard);
+        drop(h_enrich);
+    }
+
+    #[test]
+    fn proxy_prompt_occupancy_tokens_respects_provider_cache_inclusivity() {
+        // Anthropic: input excludes cache_read and cache_creation -> additive
+        assert_eq!(
+            proxy_prompt_occupancy_tokens(Some("anthropic"), Some("claude"), Some(100_000), Some(40_000), Some(10_000)),
+            150_000
+        );
+        // OpenAI / Codex: input_tokens already includes cached_tokens -> never double-count
+        assert_eq!(
+            proxy_prompt_occupancy_tokens(Some("openai"), Some("codex"), Some(150_000), Some(120_000), Some(0)),
+            150_000
+        );
+        // Google / Antigravity: promptTokenCount already includes cachedContentTokenCount -> never double-count
+        assert_eq!(
+            proxy_prompt_occupancy_tokens(Some("google"), Some("agy"), Some(120_000), Some(30_000), Some(0)),
+            120_000
+        );
+    }
+
+    #[tokio::test]
+    async fn auxiliary_proxy_model_ignored_for_context_and_never_sets_context_model() {
+        use nexus_contracts::ModelObservationSink;
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(
+            nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        store.migrate().await.unwrap();
+        let state = AppState::wire(store.clone(), &nexus_common::Config::default());
+        state.model_reporting.initialize().await.unwrap();
+
+        let op = Caller {
+            agent_id: None,
+            session: SessionId("s_op".into()),
+            name: "operator".into(),
+            project: "default".into(),
+            tier: Tier::Admin,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        };
+
+        nexus_store::repos::AgentRuntimes::new(&store)
+            .create(nexus_store::repos::NewAgentRuntime {
+                runtime_id: "s_rover_side".into(),
+                agent_id: "a_rover_side".into(),
+                harness: "agy".into(),
+                cwd: None,
+                transport: Some("acp".into()),
+                presence: Some("online".into()),
+                active: true,
+            })
+            .await
+            .unwrap();
+        let profile = nexus_agent::adapter::NativeModelReportingProfile::new(
+            nexus_contracts::ModelReportBackend::new("antigravity.acp").unwrap(),
+            nexus_contracts::ModelEvidenceCapability::Supported,
+            nexus_contracts::ModelEvidenceCapability::Unverified,
+            nexus_contracts::ModelEvidenceCapability::Unverified,
+        )
+        .unwrap();
+        let h_agy = state
+            .model_reporting
+            .reserve_native(AgentId("a_rover_side".into()), SessionId("s_rover_side".into()), &profile)
+            .unwrap();
+        assert!(state.model_reporting.commit_claim(&h_agy).await.unwrap());
+        assert!(h_agy.bind_native_root("conv_rover_side"));
+        assert!(state.model_reporting.activate(&h_agy, "conv_rover_side"));
+        assert!(h_agy.observe(nexus_contracts::model_report::NativeModelUpdate {
+            native_session_id: "conv_rover_side".into(),
+            field: nexus_contracts::model_report::ModelEvidenceField::Configured,
+            value: nexus_contracts::model_report::ModelEvidenceValue::Observed(
+                nexus_contracts::ModelObservation {
+                    model_id: "gemini-4-neon".into(),
+                    provider_id: None,
+                    source: nexus_contracts::ModelObservationSource::new(
+                        "antigravity.acp.config_options",
+                    )
+                    .unwrap(),
+                    observed_at: 1_750_000_000_000,
+                    native_session_id: Some("conv_rover_side".into()),
+                    native_turn_id: None,
+                    native_message_id: None,
+                    native_reported_at: None,
+                },
+            ),
+        }));
+
+        // Main selected-model call updates context occupancy (and never stamps obs.model).
+        ingest_proxy_event(
+            &state,
+            &op,
+            ProxyDeliveryEvent {
+                kind: "usage_observed".into(),
+                lane: Some("analytics".into()),
+                agent_id: Some("a_rover_side".into()),
+                session_id: Some("s_rover_side".into()),
+                provider: Some("google".into()),
+                harness: Some("agy".into()),
+                model: Some("gemini-4-neon".into()),
+                context_window_tokens: Some(1_048_576),
+                input_tokens: Some(418_000),
+                output_tokens: Some(300),
+                cache_read_tokens: Some(415_000),
+                ts: Some(1_750_000_001_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Auxiliary Hydrogen side call (3,854 tokens) MUST be ignored by ModelReporting
+        // so it neither overwrites displayed model nor clobbers the 418k context ring.
+        ingest_proxy_event(
+            &state,
+            &op,
+            ProxyDeliveryEvent {
+                kind: "usage_observed".into(),
+                lane: Some("analytics".into()),
+                agent_id: Some("a_rover_side".into()),
+                session_id: Some("s_rover_side".into()),
+                provider: Some("google".into()),
+                harness: Some("agy".into()),
+                model: Some("gemini-4-hydrogen".into()),
+                context_window_tokens: Some(1_048_576),
+                input_tokens: Some(3_854),
+                output_tokens: Some(200),
+                ts: Some(1_750_000_002_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut verified = false;
+        for _ in 0..40 {
+            let row = nexus_store::repos::AgentRuntimes::new(&store)
+                .find_by_runtime_id("s_rover_side")
+                .await
+                .unwrap()
+                .unwrap();
+            if let Some(report) = row.model_report {
+                if let Some(c) = report.telemetry.and_then(|t| t.context.observation) {
+                    assert!(
+                        c.model.is_none(),
+                        "per-call proxy model must never leak into ContextObservation.model"
+                    );
+                    assert_eq!(c.used_tokens.as_ref().unwrap().value.get(), 418_000);
+                    match report.configured {
+                        nexus_contracts::model_report::ModelEvidenceSlot::Observed {
+                            observation,
+                            ..
+                        } => assert_eq!(observation.model_id, "gemini-4-neon"),
+                        other => panic!("expected configured gemini-4-neon, got {other:?}"),
+                    }
+                    verified = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(verified, "expected Nimbus context preserved and Hydrogen side call ignored");
+
+        // Verify cross-harness model matching helper for agy, Claude, and Codex.
+        use crate::daemon::model_reporting::proxy_model_matches_selected;
+        assert!(proxy_model_matches_selected("gemini-4-neon-medium", "gemini-4-neon"));
+        assert!(!proxy_model_matches_selected("gemini-4-neon-medium", "gemini-4-hydrogen"));
+        assert!(proxy_model_matches_selected("opus", "claude-opus-5-5"));
+        assert!(!proxy_model_matches_selected("claude-opus-5-5", "claude-haiku-4-5"));
+        assert!(!proxy_model_matches_selected("opus", "claude-haiku-4-5"));
+        assert!(proxy_model_matches_selected("gpt-6.3-astra", "openai/gpt-6.3-astra"));
+        assert!(!proxy_model_matches_selected("gpt-6.3-astra", "gpt-5-mini"));
+        assert!(!proxy_model_matches_selected("gpt-5.4", "gpt-5.4-mini"));
+        drop(h_agy);
+    }
+
+    #[test]
+    fn human_reason_formats_rate_limit_wait_seconds() {
+        let ev = ProxyDeliveryEvent {
+            kind: "rate_limit_wait".into(),
+            wait_ms: Some(4_200),
+            ..Default::default()
+        };
+        assert_eq!(
+            human_reason(&ev).as_deref(),
+            Some("rate limited, waiting 5s")
+        );
+    }
+
+    #[tokio::test]
+    async fn ingest_proxy_event_emits_waiting_delivery_status_for_rate_limit_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let state = AppState::wire(
+            std::sync::Arc::new(store),
+            &nexus_common::Config::default(),
+        );
+        let mut rx = state.ws.subscribe();
+        let operator_caller = Caller {
+            agent_id: None,
+            session: SessionId("s_op".into()),
+            name: "operator".into(),
+            project: "default".into(),
+            tier: Tier::Admin,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        };
+        let ev = ProxyDeliveryEvent {
+            kind: "rate_limit_wait".into(),
+            lane: Some("delivery".into()),
+            tier: Some("proxy".into()),
+            agent_id: Some("a_agy_1".into()),
+            session_id: Some("s_agy_1".into()),
+            provider: Some("google".into()),
+            harness: Some("agy".into()),
+            account_ref: Some("acc_shared_agy".into()),
+            status: Some(429),
+            error_kind: Some("rate_limit".into()),
+            retry_after_ms: Some(3_000),
+            retry_count: Some(1),
+            wait_ms: Some(3_000),
+            reason: Some("rate limited, waiting 3s".into()),
+            trace_id: Some("tr_t1924_wait".into()),
+            ts: Some(2_000),
+            ..Default::default()
+        };
+        let ack = ingest_proxy_event(&state, &operator_caller, ev)
+            .await
+            .expect("rate_limit_wait should succeed for local operator");
+        assert!(ack.accepted);
+        assert_eq!(ack.session_id, "s_agy_1");
+        assert_eq!(ack.state, "waiting");
+
+        let emitted = rx.recv().await.expect("expected Notification on daemon bus");
+        assert_eq!(emitted.method, "agent.update");
+        let params = emitted.params.expect("notification params");
+        assert_eq!(params["sessionId"], "s_agy_1");
+        assert_eq!(params["kind"], "delivery_status");
+        assert_eq!(params["data"]["kind"], "rate_limit_wait");
+        assert_eq!(params["data"]["state"], "waiting");
+        assert_eq!(params["data"]["reason"], "rate limited, waiting 3s");
+        assert_eq!(params["data"]["waitMs"], 3_000);
+        assert_eq!(params["data"]["retryCount"], 1);
+        assert_eq!(params["data"]["accountRef"], "acc_shared_agy");
+        assert_eq!(params["data"]["traceId"], "tr_t1924_wait");
+    }
+
+    #[tokio::test]
+    async fn ingest_proxy_event_rejects_non_operator_on_rate_limit_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
+            .await
+            .unwrap();
+        let state = AppState::wire(
+            std::sync::Arc::new(store),
+            &nexus_common::Config::default(),
+        );
+        let agent_caller = Caller {
+            agent_id: Some(AgentId("a_rogue".into())),
+            session: SessionId("s_agent".into()),
+            name: "rogue-agent".into(),
+            project: "default".into(),
+            tier: Tier::Agent,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        };
+        let err = ingest_proxy_event(
+            &state,
+            &agent_caller,
+            ProxyDeliveryEvent {
+                kind: "rate_limit_wait".into(),
+                session_id: Some("s_agy_1".into()),
+                wait_ms: Some(2_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("non-operator must be rejected");
+        assert_eq!(err.code, nexus_contracts::codes::FORBIDDEN);
+    }
+}

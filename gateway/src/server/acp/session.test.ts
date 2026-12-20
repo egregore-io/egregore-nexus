@@ -192,3 +192,51 @@ it("derives headless ACP effortAvailability from thought_level configOptions and
     reportedActive: { kind: "configured", modelId: "m", source: "claude.statusline", observedAt: 1, choiceId: "" },
   }, binding)).toThrow();
 });
+
+it("prefers stored configured model over responseReported for claude.transcript and antigravity.transcript", () => {
+  const binding = { agentId: "a1", runtimeId: "r1", sessionId: "r1" };
+  const baseState = {
+    version: 1 as const,
+    binding,
+    backend: "headed" as const,
+    revision: 1,
+    initialize: null,
+    session: null,
+    methods: [],
+    nativeSessionId: "root-1",
+    reportedActive: null,
+  };
+  const projected = projectSessionModels(parseSessionAcpState(baseState, binding), {
+    report: {
+      backend: "antigravity.transcript",
+      observerActive: true,
+      reportRevision: 2,
+      configured: {
+        status: "observed",
+        capability: "supported",
+        observation: {
+          modelId: "gemini-4-neon",
+          source: "antigravity.statusline",
+          observedAt: 200,
+          nativeSessionId: "root-1",
+        },
+      },
+      turnSelected: { status: "unknown", capability: "unverified" },
+      responseReported: {
+        status: "observed",
+        capability: "supported",
+        observation: {
+          modelId: "gemini-4-hydrogen-low",
+          source: "antigravity.transcript.planner",
+          observedAt: 201,
+          nativeSessionId: "root-1",
+        },
+      },
+    } as never,
+  });
+  expect(projected.reportedActive).toMatchObject({
+    kind: "configured",
+    modelId: "gemini-4-neon",
+    source: "antigravity.statusline",
+  });
+});

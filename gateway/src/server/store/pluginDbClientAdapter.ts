@@ -1,0 +1,280 @@
+/**
+ * T-1868 Path A: `@libsql/client`-compatible adapter over `GatewayPluginDbClient`.
+ *
+ * Bridges Gateway domain modules (which accept `db: Client` / `SqlExecutor`) onto the
+ * authoritative daemon `plugin.db.{query,execute,batch}` IPC surface against `nexus.db`
+ * with zero direct `gateway.db` file opens.
+ */
+
+import type {
+  Client,
+  InArgs,
+  InStatement,
+  ResultSet,
+  Row,
+  Transaction,
+  TransactionMode,
+  Value,
+} from "@libsql/client";
+import type { DaemonIpcCallOptions } from "../daemon/ipc";
+import {
+  GatewayPluginDbClient,
+  type PluginQueryResult,
+  type PluginSqlParam,
+  type PluginSqlStatement,
+} from "./pluginDbClient";
+
+const READ_ONLY_SQL_RE = /^\s*(?:select|with|explain|values)\b/i;
+
+function normalizeStatement(stmt: InStatement, positionalArgs?: InArgs): {
+  sql: string;
+  args: PluginSqlParam[];
+} {
+  const sql = typeof stmt === "string" ? stmt : stmt.sql;
+  const rawArgs = typeof stmt === "string" ? positionalArgs : stmt.args;
+  if (rawArgs === undefined || rawArgs === null) {
+    return { sql, args: [] };
+  }
+  if (!Array.isArray(rawArgs)) {
+    throw new Error("PluginDbClientAdapter requires positional SQL arguments (named parameters are unsupported)");
+  }
+  const args: PluginSqlParam[] = rawArgs.map(toPluginSqlParam);
+  return { sql, args };
+}
+
+function toPluginSqlParam(value: unknown): PluginSqlParam {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "boolean") return value ? 1 : 0;
+  if (typeof value === "number") return value;
+  if (typeof value === "bigint") {
+    if (value < BigInt(Number.MIN_SAFE_INTEGER) || value > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new RangeError(`BigInt SQL parameter ${value.toString()} exceeds safe integer range`);
+    }
+    return Number(value);
+  }
+  if (typeof value === "string") return value;
+  if (value instanceof Uint8Array) return value;
+  if (value instanceof ArrayBuffer) return new Uint8Array(value);
+  if (ArrayBuffer.isView(value)) {
+    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+  }
+  throw new TypeError(`Unsupported SQL parameter type for plugin.db IPC: ${typeof value}`);
+}
+
+function toRow(columns: string[], values: unknown[]): Row {
+  const row: Record<string | number, Value> = {};
+  for (let i = 0; i < columns.length; i += 1) {
+    const val = (values[i] ?? null) as Value;
+    row[i] = val;
+    row[columns[i]!] = val;
+  }
+  Object.defineProperty(row, "length", {
+    value: columns.length,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  return row as unknown as Row;
+}
+
+function queryResultToResultSet(res: PluginQueryResult): ResultSet {
+  const columns = res.columns;
+  const columnTypes = columns.map(() => "");
+  const rows = res.rows.map((values) => toRow(columns, values));
+  return {
+    columns,
+    columnTypes,
+    rows,
+    rowsAffected: 0,
+    lastInsertRowid: undefined,
+    toJSON() {
+      return {
+        columns,
+        columnTypes,
+        rows: res.rows,
+        rowsAffected: 0,
+        lastInsertRowid: null,
+      };
+    },
+  };
+}
+
+function executeResultToResultSet(rowsAffected: number): ResultSet {
+  return {
+    columns: [],
+    columnTypes: [],
+    rows: [],
+    rowsAffected,
+    lastInsertRowid: undefined,
+    toJSON() {
+      return {
+        columns: [],
+        columnTypes: [],
+        rows: [],
+        rowsAffected,
+        lastInsertRowid: null,
+      };
+    },
+  };
+}
+
+export interface PluginDbClientAdapterOptions {
+  callOptions?: DaemonIpcCallOptions;
+  maxRows?: number;
+}
+
+/**
+ * Wraps a `GatewayPluginDbClient` as a `@libsql/client` `Client`.
+ *
+ * - Read statements (`SELECT`/`WITH`) dispatch to `plugin.db.query`.
+ * - Write statements dispatch to `plugin.db.execute`.
+ * - `batch()` dispatches atomically to `plugin.db.batch` (one daemon transaction).
+ * - `transaction()` buffers writes and commits them atomically via `plugin.db.batch`;
+ *   rollback discards buffered writes without touching `nexus.db`.
+ */
+export function createPluginDbClientAdapter(
+  pluginDb: GatewayPluginDbClient,
+  options: PluginDbClientAdapterOptions = {},
+): Client {
+  let closed = false;
+
+  const assertOpen = () => {
+    if (closed) throw new Error("PluginDbClientAdapter is closed");
+  };
+
+  const runExecute = async (stmt: InStatement, positionalArgs?: InArgs): Promise<ResultSet> => {
+    assertOpen();
+    const { sql, args } = normalizeStatement(stmt, positionalArgs);
+    if (READ_ONLY_SQL_RE.test(sql)) {
+      const res = await pluginDb.query(sql, args, {
+        ...options.callOptions,
+        maxRows: options.maxRows,
+      });
+      return queryResultToResultSet(res);
+    }
+    const res = await pluginDb.execute(sql, args, options.callOptions);
+    return executeResultToResultSet(res.totalChanges);
+  };
+
+  const runBatch = async (
+    stmts: Array<InStatement | [string, InArgs?]>,
+    _mode?: TransactionMode,
+  ): Promise<ResultSet[]> => {
+    assertOpen();
+    const normalized = stmts.map((entry) =>
+      Array.isArray(entry)
+        ? normalizeStatement(entry[0], entry[1])
+        : normalizeStatement(entry),
+    );
+    if (normalized.length === 0) return [];
+    const allReads = normalized.every((s) => READ_ONLY_SQL_RE.test(s.sql));
+    if (allReads) {
+      const out: ResultSet[] = [];
+      for (const s of normalized) {
+        const res = await pluginDb.query(s.sql, s.args, {
+          ...options.callOptions,
+          maxRows: options.maxRows,
+        });
+        out.push(queryResultToResultSet(res));
+      }
+      return out;
+    }
+    const steps: PluginSqlStatement[] = normalized.map((s) => ({
+      sql: s.sql,
+      params: s.args,
+    }));
+    const batchRes = await pluginDb.batch(steps, "normal", options.callOptions);
+    return batchRes.statementChanges.map((changes) => executeResultToResultSet(changes));
+  };
+
+  const openTransaction = async (mode: TransactionMode = "deferred"): Promise<Transaction> => {
+    assertOpen();
+    let txClosed = false;
+    const bufferedWrites: PluginSqlStatement[] = [];
+    const assertTxOpen = () => {
+      assertOpen();
+      if (txClosed) throw new Error("PluginDbClientAdapter transaction is already closed");
+    };
+
+    const tx: Transaction = {
+      get closed() {
+        return txClosed || closed;
+      },
+      async execute(stmt: InStatement, positionalArgs?: InArgs): Promise<ResultSet> {
+        assertTxOpen();
+        const { sql, args } = normalizeStatement(stmt, positionalArgs);
+        if (READ_ONLY_SQL_RE.test(sql)) {
+          if (bufferedWrites.length > 0) {
+            throw new Error(
+              "PluginDbClientAdapter transaction cannot interleave SELECT after uncommitted writes; use atomic batch() or commit first",
+            );
+          }
+          const res = await pluginDb.query(sql, args, {
+            ...options.callOptions,
+            maxRows: options.maxRows,
+          });
+          return queryResultToResultSet(res);
+        }
+        if (mode === "read") {
+          throw new Error("PluginDbClientAdapter read transaction refuses write statement");
+        }
+        bufferedWrites.push({ sql, params: args });
+        return executeResultToResultSet(1);
+      },
+      async batch(stmts: InStatement[]): Promise<ResultSet[]> {
+        assertTxOpen();
+        const out: ResultSet[] = [];
+        for (const s of stmts) {
+          out.push(await tx.execute(s));
+        }
+        return out;
+      },
+      async executeMultiple(_sql: string): Promise<void> {
+        throw new Error("PluginDbClientAdapter does not support executeMultiple; use batch()");
+      },
+      async commit(): Promise<void> {
+        assertTxOpen();
+        txClosed = true;
+        if (bufferedWrites.length === 0) return;
+        const steps = bufferedWrites.splice(0, bufferedWrites.length);
+        await pluginDb.batch(steps, "normal", options.callOptions);
+      },
+      async rollback(): Promise<void> {
+        bufferedWrites.length = 0;
+        txClosed = true;
+      },
+      close(): void {
+        bufferedWrites.length = 0;
+        txClosed = true;
+      },
+    };
+    return tx;
+  };
+
+  const client: Client = {
+    protocol: "file",
+    get closed() {
+      return closed;
+    },
+    execute: runExecute as Client["execute"],
+    batch: runBatch as Client["batch"],
+    transaction: openTransaction,
+    async executeMultiple(_sql: string): Promise<void> {
+      throw new Error("PluginDbClientAdapter does not support executeMultiple; use batch()");
+    },
+    async migrate(_stmts: InStatement[]): Promise<ResultSet[]> {
+      throw new Error("PluginDbClientAdapter does not support migrate(); use batch()");
+    },
+    async sync() {
+      return undefined;
+    },
+    async reconnect() {
+      assertOpen();
+    },
+    close() {
+      closed = true;
+    },
+  };
+
+  return client;
+}

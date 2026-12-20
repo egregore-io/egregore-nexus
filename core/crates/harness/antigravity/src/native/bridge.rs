@@ -53,6 +53,8 @@ pub struct AntigravityNativeBridgePaths {
     pub hook_log_path: PathBuf,
     pub hook_script_path: PathBuf,
     pub identity_path: PathBuf,
+    pub statusline_path: PathBuf,
+    pub statusline_script_path: PathBuf,
 }
 
 impl AntigravityNativeBridgePaths {
@@ -69,6 +71,8 @@ impl AntigravityNativeBridgePaths {
             hook_log_path: bridge_dir.join(HOOK_LOG_FILE),
             hook_script_path: bridge_dir.join(HOOK_SCRIPT_FILE),
             identity_path: bridge_dir.join(BRIDGE_IDENTITY_FILE),
+            statusline_path: bridge_dir.join(super::statusline::STATUSLINE_FILE),
+            statusline_script_path: bridge_dir.join(super::statusline::STATUSLINE_SCRIPT_FILE),
             bridge_dir,
         }
     }
@@ -1039,6 +1043,17 @@ enum UserPermissionsLoad {
     UnsafeFailClosed,
 }
 
+fn extract_statusline_command(settings: &Value) -> Option<String> {
+    let sl = settings.get("statusLine")?;
+    if let Some(cmd) = sl.as_str() {
+        let trimmed = cmd.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    let obj = sl.as_object()?;
+    let cmd = obj.get("command").and_then(Value::as_str)?.trim();
+    (!cmd.is_empty()).then(|| cmd.to_string())
+}
+
 fn load_user_settings_root(user_settings_path: Option<&Path>) -> UserSettingsRoot {
     use std::io::Read;
 
@@ -1221,17 +1236,22 @@ pub fn plugin_hooks_json_named(plugin_name: &str, hook_script_path: &Path) -> Va
         );
     }
     for event in TOOL_HOOK_EVENTS {
+        let mut hook_entry = serde_json::Map::new();
+        hook_entry.insert("type".to_string(), Value::String("command".to_string()));
+        hook_entry.insert(
+            "command".to_string(),
+            Value::String(format!("{} {}", shell_quote(&script), event)),
+        );
+        if *event == "PreToolUse" {
+            // Long timeout so interactive human approvals in Lens are never killed by agy's 60s default.
+            hook_entry.insert("timeout".to_string(), json!(3600));
+        }
         spec.insert(
             (*event).to_string(),
             json!([
                 {
                     "matcher": "*",
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": format!("{} {}", shell_quote(&script), event),
-                        }
-                    ]
+                    "hooks": [Value::Object(hook_entry)]
                 }
             ]),
         );
@@ -2567,6 +2587,286 @@ if (line.length >= MAX_LINE) {
 process.stdout.write(line);
 "#;
 
+const AGY_PRETOOL_DECISION_PY: &str = r#"import json, os, select, signal, socket, sys, time
+
+MAX_FRAME_BYTES = 48 * 1024
+MAX_RESPONSE_BYTES = 64 * 1024
+MAX_ARG_STR_CHARS = 2048
+
+def _parse_optional_ms(name):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        v = int(raw)
+        return max(100, min(3_600_000, v)) if v > 0 else None
+    except ValueError:
+        return None
+
+def _parse_setup_ms():
+    raw = os.environ.get("NEXUS_HOOK_SETUP_TIMEOUT_MS", "").strip()
+    if raw:
+        try:
+            v = int(raw)
+            if v > 0:
+                return max(100, min(30_000, v))
+        except ValueError:
+            pass
+    return 1500
+
+setup_timeout_ms = _parse_setup_ms()
+decision_timeout_ms = _parse_optional_ms("NEXUS_HOOK_DECISION_TIMEOUT_MS")
+start_mono = time.monotonic()
+setup_deadline_mono = start_mono + (setup_timeout_ms / 1000.0)
+decision_deadline_mono = (
+    None if decision_timeout_ms is None else start_mono + (decision_timeout_ms / 1000.0)
+)
+
+class _DeadlineExceeded(Exception):
+    pass
+
+def _on_alarm(_signum, _frame):
+    raise _DeadlineExceeded()
+
+def _remaining():
+    r = setup_deadline_mono - time.monotonic()
+    if r <= 0:
+        raise _DeadlineExceeded()
+    return r
+
+def _remaining_reply():
+    if decision_deadline_mono is None:
+        return None
+    r = decision_deadline_mono - time.monotonic()
+    if r <= 0:
+        raise _DeadlineExceeded()
+    return r
+
+def _compact_args(args):
+    if not isinstance(args, dict):
+        return {}
+    out = {}
+    for k, v in args.items():
+        if not isinstance(k, str) or len(k) > 128:
+            continue
+        if isinstance(v, str):
+            if len(v) <= MAX_ARG_STR_CHARS:
+                out[k] = v
+            else:
+                out[k] = {"_truncated": True, "bytes": len(v.encode("utf-8", errors="ignore"))}
+        elif v is None or isinstance(v, (bool, int, float)):
+            out[k] = v
+        else:
+            try:
+                enc = json.dumps(v, separators=(",", ":"), ensure_ascii=True)
+                if len(enc) <= MAX_ARG_STR_CHARS:
+                    out[k] = v
+                else:
+                    out[k] = {"_truncated": True, "bytes": len(enc)}
+            except Exception:
+                out[k] = {"_truncated": True}
+    return out
+
+def _compact_payload(raw_obj):
+    out = {}
+    for k in ("hookEventName", "conversationId", "rootConversationId", "cwd", "modelName"):
+        v = raw_obj.get(k)
+        if isinstance(v, str) and len(v) <= MAX_ARG_STR_CHARS:
+            out[k] = v
+    wps = raw_obj.get("workspacePaths")
+    if isinstance(wps, list):
+        out["workspacePaths"] = [
+            p for p in wps[:32] if isinstance(p, str) and len(p) <= MAX_ARG_STR_CHARS
+        ]
+    tc = raw_obj.get("toolCall")
+    if not isinstance(tc, dict):
+        return None
+    tc_out = {}
+    for k in ("id", "name"):
+        v = tc.get(k)
+        if isinstance(v, str) and len(v) <= 256:
+            tc_out[k] = v
+    if "name" not in tc_out or not tc_out["name"].strip():
+        return None
+    raw_args = tc.get("args") if "args" in tc else tc.get("arguments")
+    tc_out["args"] = _compact_args(raw_args)
+    out["toolCall"] = tc_out
+    return out
+
+def _main():
+    signal.signal(signal.SIGALRM, _on_alarm)
+    signal.setitimer(signal.ITIMER_REAL, max(0.001, setup_timeout_ms / 1000.0))
+
+    bridge_dir = sys.argv[1] if len(sys.argv) > 1 else ""
+    payload_path = sys.argv[2] if len(sys.argv) > 2 else ""
+    if not payload_path or not os.path.isfile(payload_path):
+        return
+
+    candidates = []
+    explicit = os.environ.get("NEXUS_HOOK_DECISIONS_ENDPOINT", "").strip()
+    if explicit:
+        candidates.append(explicit)
+    state_dir = os.environ.get("NEXUS_STATE_DIR", "").strip()
+    if state_dir:
+        candidates.append(os.path.join(state_dir, "hook-decisions", "endpoint.json"))
+    if bridge_dir:
+        derived_root = os.path.abspath(os.path.join(bridge_dir, "..", "..", ".."))
+        candidates.append(os.path.join(derived_root, "hook-decisions", "endpoint.json"))
+    nexus_home = os.environ.get("NEXUS_HOME", "").strip()
+    if nexus_home:
+        candidates.append(os.path.join(nexus_home, "hook-decisions", "endpoint.json"))
+
+    endpoint_path = next((p for p in candidates if os.path.isfile(p)), None)
+    if not endpoint_path:
+        return
+
+    with open(payload_path, "rb") as pf:
+        raw_bytes = pf.read(16 * 1024 * 1024 + 1)
+    if not raw_bytes or len(raw_bytes) > 16 * 1024 * 1024:
+        return
+    try:
+        raw_obj = json.loads(raw_bytes.decode("utf-8"))
+    except Exception:
+        return
+    if not isinstance(raw_obj, dict):
+        return
+    compact = _compact_payload(raw_obj)
+    if compact is None:
+        return
+
+    _remaining()
+    with open(endpoint_path, "r", encoding="utf-8") as ef:
+        ep_raw = ef.read(MAX_FRAME_BYTES + 1)
+    if len(ep_raw) > MAX_FRAME_BYTES:
+        return
+    ep = json.loads(ep_raw)
+    if not isinstance(ep, dict):
+        return
+    sock_path = ep.get("socketPath")
+    token = ep.get("token")
+    if not isinstance(sock_path, str) or not sock_path or not isinstance(token, str) or not token:
+        return
+
+    _remaining()
+    rem_reply = _remaining_reply()
+
+    session_id = (
+        os.environ.get("NEXUS_BRIDGE_SESSION_ID")
+        or os.environ.get("NEXUS_SESSION_ID")
+        or compact.get("conversationId")
+        or "unknown"
+    )
+    runtime_id = (
+        os.environ.get("NEXUS_BRIDGE_SESSION_ID")
+        or os.environ.get("NEXUS_SESSION_ID")
+        or session_id
+    )
+    agent_id = (
+        os.environ.get("NEXUS_BRIDGE_AGENT_ID")
+        or os.environ.get("NEXUS_AGENT_ID")
+        or os.environ.get("NEXUS_BRIDGE_NAME")
+        or os.environ.get("NEXUS_NAME")
+        or runtime_id
+    )
+
+    req = {
+        "token": token,
+        "op": "hook_request",
+        "harness": "agy",
+        "event": "PreToolUse",
+        "agentId": str(agent_id),
+        "sessionId": str(session_id),
+        "runtimeId": str(runtime_id),
+        "payload": compact,
+    }
+    if rem_reply is not None:
+        req["deadlineMs"] = max(1, int(rem_reply * 1000))
+    frame_bytes = (json.dumps(req, separators=(",", ":")) + "\n").encode("utf-8")
+    if len(frame_bytes) > MAX_FRAME_BYTES:
+        return
+
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.settimeout(_remaining())
+        s.connect(sock_path)
+        view = memoryview(frame_bytes)
+        sent = 0
+        while sent < len(frame_bytes):
+            s.settimeout(_remaining())
+            n = s.send(view[sent:])
+            if n <= 0:
+                return
+            sent += n
+
+        buf = bytearray()
+        if decision_deadline_mono is None:
+            signal.setitimer(signal.ITIMER_REAL, 0.0)
+            s.settimeout(None)
+            while b"\n" not in buf:
+                try:
+                    ready, _, _ = select.select([s], [], [])
+                except InterruptedError:
+                    continue
+                if not ready:
+                    continue
+                need = min(4096, (MAX_RESPONSE_BYTES + 1) - len(buf))
+                try:
+                    chunk = s.recv(need)
+                except InterruptedError:
+                    continue
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > MAX_RESPONSE_BYTES:
+                    return
+        else:
+            r = _remaining_reply()
+            signal.setitimer(signal.ITIMER_REAL, max(0.001, r))
+            while b"\n" not in buf:
+                r = _remaining_reply()
+                s.settimeout(r)
+                need = min(4096, (MAX_RESPONSE_BYTES + 1) - len(buf))
+                try:
+                    chunk = s.recv(need)
+                except InterruptedError:
+                    _remaining_reply()
+                    continue
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                if len(buf) > MAX_RESPONSE_BYTES:
+                    return
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+
+    if b"\n" not in buf:
+        return
+    line = bytes(buf).split(b"\n", 1)[0].decode("utf-8").strip()
+    if not line:
+        return
+    resp = json.loads(line)
+    if not isinstance(resp, dict):
+        return
+    hook_out = resp.get("hookOutput")
+    if isinstance(hook_out, dict) and hook_out.get("decision") in ("auto_approve", "allow", "deny"):
+        signal.setitimer(signal.ITIMER_REAL, 0.0)
+        sys.stdout.write(json.dumps(hook_out, separators=(",", ":")) + "\n")
+        sys.stdout.flush()
+
+try:
+    _main()
+except BaseException:
+    pass
+finally:
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0.0)
+    except Exception:
+        pass
+"#;
+
 /// Render the shell hook helper script written to `<bridge_dir>/hook.sh`.
 ///
 /// Serializes concurrent hook writes with `flock` on `hooks.jsonl.lock` and appends one JSON
@@ -2587,17 +2887,19 @@ process.stdout.write(line);
 ///   Hooks exceeding 16 MiB record `"inputCapped":true,"degraded":true,"degradedReason":"capture_ceiling_exceeded"`.
 ///   All paths exit `0` so `agy` is never blocked.
 ///
-/// For `PreToolUse`, emits **empty stdout** and exits `0` (verified on `agy 1.5.14` in
-/// `tests/fixtures/agy-1.5.14/headed_hooks_approved.jsonl` and `headed_hooks_denied.jsonl`):
-/// - `{"decision":"allow"}` would bypass `--mode plan` and operator policy;
-/// - `{}` is parsed as an empty decision and denies every tool call;
-/// - empty stdout with exit `0` acts as a neutral observer that preserves both normal tool
-///   execution and operator `PreToolUse` deny hooks.
+/// For `PreToolUse` (`T-1918`):
+/// - Logs the tool event to `hooks.jsonl` first (preserving listener forwarding and audit).
+/// - When NOT in `--mode plan`, queries Nexus's `HookDecisionBroker` (`hook-decisions/endpoint.json`)
+///   so Nexus applies central policy (auto-approve, `nexus-bus`, `settings.json` allow/deny, or an
+///   interactive Lens card) and returns `{"decision":"auto_approve"}` or `{"decision":"deny",...}`.
+/// - On `--mode plan`, missing broker socket, interactive/read-only bypass, timeout, or any error,
+///   emits **empty stdout** and exits `0` so `agy`'s native TUI/plan-mode policy remains authoritative.
 pub fn render_hook_script(paths: &AntigravityNativeBridgePaths) -> String {
     let bridge_dir = shell_quote(&path_to_text(&paths.bridge_dir));
     let hook_log = shell_quote(&path_to_text(&paths.hook_log_path));
     let compact_py = shell_quote(HOOK_COMPACT_PY);
     let compact_js = shell_quote(HOOK_COMPACT_JS);
+    let pretool_py = shell_quote(AGY_PRETOOL_DECISION_PY);
     format!(
         r#"#!/usr/bin/env sh
 set -eu
@@ -2606,6 +2908,9 @@ BRIDGE_DIR={bridge_dir}
 HOOK_LOG={hook_log}
 if [ -f "$BRIDGE_DIR/identity.env" ]; then
   . "$BRIDGE_DIR/identity.env"
+  export NEXUS_BRIDGE_NAME NEXUS_BRIDGE_SESSION_ID
+  if [ -n "${{NEXUS_BRIDGE_AGENT_ID:-}}" ]; then export NEXUS_BRIDGE_AGENT_ID; fi
+  if [ -n "${{NEXUS_BRIDGE_EXECUTION_MODE:-}}" ]; then export NEXUS_BRIDGE_EXECUTION_MODE; fi
   NEXUS_ENV_IDENTITY="${{NEXUS_NAME:-${{NEXUS_AGENT_ID:-}}}}"
   if [ "${{NEXUS_BRIDGE_NAME:-}}" != "$NEXUS_ENV_IDENTITY" ] || [ "${{NEXUS_BRIDGE_SESSION_ID:-}}" != "${{NEXUS_SESSION_ID:-}}" ]; then
     echo "Nexus Antigravity hook identity mismatch" >&2
@@ -2669,7 +2974,13 @@ else
 fi
 case "$EVENT" in
   PreToolUse)
-    :
+    EXEC_MODE="${{NEXUS_AGY_EXECUTION_MODE:-${{NEXUS_BRIDGE_EXECUTION_MODE:-}}}}"
+    if [ "$EXEC_MODE" != "plan" ] && [ "${{BYTES:-0}}" -gt 0 ]; then
+      PY_DECISION_BIN="$(command -v python3 2>/dev/null || true)"
+      if [ -n "$PY_DECISION_BIN" ]; then
+        "$PY_DECISION_BIN" -c {pretool_py} "$BRIDGE_DIR" "$TMP_PAYLOAD" 2>/dev/null || true
+      fi
+    fi
     ;;
   *)
     printf '{{}}\n'
@@ -2856,7 +3167,7 @@ pub fn write_launch_bridge_with_custom_settings_and_mcp_hub(
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
     }
     let owned_agents_root = paths.owned_agents_root();
-    let settings = session_settings_with_custom_mcp_hub_and_owned_root(
+    let mut settings = session_settings_with_custom_mcp_hub_and_owned_root(
         &path_to_text(cwd),
         extra_trusted_dirs,
         user_settings_path,
@@ -2865,6 +3176,25 @@ pub fn write_launch_bridge_with_custom_settings_and_mcp_hub(
         mcp_hub,
         owned_agents_root.as_deref(),
     )?;
+    let statusline_script_cmd = path_to_text(&paths.statusline_script_path);
+    let chain_statusline = extract_statusline_command(&settings)
+        .or_else(|| {
+            match load_user_settings_root(user_settings_path) {
+                UserSettingsRoot::Loaded(root) => extract_statusline_command(&Value::Object(root)),
+                _ => None,
+            }
+        })
+        .filter(|cmd| cmd.trim() != statusline_script_cmd);
+    if let Some(obj) = settings.as_object_mut() {
+        obj.insert(
+            "statusLine".to_string(),
+            json!({
+                "type": "command",
+                "command": statusline_script_cmd,
+                "stack_with_default": true,
+            }),
+        );
+    }
     ensure_owned_dir_no_symlink(&paths.bridge_dir, 0o700)?;
     if let Some(session_id) = session_id {
         write_bridge_identity(paths, name, session_id)?;
@@ -2874,6 +3204,14 @@ pub fn write_launch_bridge_with_custom_settings_and_mcp_hub(
         &paths.settings_path,
         &serde_json::to_vec_pretty(&settings)?,
         0o600,
+    )?;
+
+    let statusline_script =
+        super::statusline::render_statusline_script(paths, chain_statusline.as_deref());
+    write_file_atomic_no_symlink(
+        &paths.statusline_script_path,
+        statusline_script.as_bytes(),
+        0o700,
     )?;
 
     let hook_script = render_hook_script(paths);
@@ -3172,6 +3510,21 @@ pub fn write_launch_bridge_with_launch_config(
     let desired_skills = launch_config.map(|c| c.skills.as_slice()).unwrap_or(&[]);
     let skills_root = ensure_chain_no_symlink(&pdir, &["skills"], 0o700)?;
     nexus_common::materialize_managed_launch_skills(&skills_root, desired_skills)?;
+    let desired_instructions = launch_config.and_then(|c| c.instructions.as_ref());
+    if desired_instructions.is_some() {
+        let rules_dir = ensure_chain_no_symlink(&pdir, &["rules"], 0o700)?;
+        nexus_common::materialize_standing_instructions_file(
+            &rules_dir,
+            "AGENTS.md",
+            desired_instructions,
+        )?;
+    } else if pdir.join("rules").exists() {
+        nexus_common::materialize_standing_instructions_file(
+            &pdir.join("rules"),
+            "AGENTS.md",
+            None,
+        )?;
+    }
 
     let Some(cfg) = launch_config else {
         return Ok(nexus_settings);
@@ -3338,12 +3691,33 @@ pub fn write_bridge_identity(
     name: &str,
     session_id: &SessionId,
 ) -> std::io::Result<()> {
+    write_bridge_identity_with_metadata(paths, name, session_id, None, None)
+}
+
+/// Write the bridge-local identity manifest (`0o600`, no symlinks) with optional `agent_id`
+/// and `execution_mode` metadata consumed by `hook.sh` (`PreToolUse` decision routing).
+pub fn write_bridge_identity_with_metadata(
+    paths: &AntigravityNativeBridgePaths,
+    name: &str,
+    session_id: &SessionId,
+    agent_id: Option<&str>,
+    execution_mode: Option<&str>,
+) -> std::io::Result<()> {
     ensure_owned_dir_no_symlink(&paths.bridge_dir, 0o700)?;
-    let body = format!(
+    let mut body = format!(
         "NEXUS_BRIDGE_NAME={}\nNEXUS_BRIDGE_SESSION_ID={}\n",
         shell_quote(name),
         shell_quote(&session_id.0)
     );
+    if let Some(aid) = agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+        body.push_str(&format!("NEXUS_BRIDGE_AGENT_ID={}\n", shell_quote(aid)));
+    }
+    if let Some(mode) = execution_mode.map(str::trim).filter(|s| !s.is_empty()) {
+        body.push_str(&format!(
+            "NEXUS_BRIDGE_EXECUTION_MODE={}\n",
+            shell_quote(mode)
+        ));
+    }
     write_file_atomic_no_symlink(&paths.identity_path, body.as_bytes(), 0o600)
 }
 

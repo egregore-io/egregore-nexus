@@ -35,6 +35,7 @@ import { TunnelRelay } from "@server/remote/tunnelRelay";
 import { GatewayChangeBus } from "@server/store/changeBus";
 import { runWithSocketLocality } from "@server/auth/requestIdentity";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
 import { makeDispatch } from "../../routes/api/v1/$";
 import {
   canonicalDeviceAuthPayload,
@@ -71,6 +72,7 @@ async function createTempDb(prefix: string): Promise<{ dir: string; db: Client }
   const db = createClient({ url: pathToFileURL(join(dir, "gateway.db")).href });
   cleanups.push(() => db.close());
   await migrateGatewayStore(db);
+  await applyDomain2DurableTestSchema(db);
   return { dir, db };
 }
 
@@ -852,6 +854,7 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
       tempDirs.push(dir);
       const db = createClient({ url: pathToFileURL(join(dir, "gw.sqlite")).href });
       await migrateGatewayStore(db);
+  await applyDomain2DurableTestSchema(db);
       cleanups.push(() => db.close());
       await db.batch(
         [
@@ -1637,7 +1640,7 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
     await vi.waitFor(() => expect(tc.getStatus().state).toBe("connected"), { timeout: 4_000 });
 
     const nodeRow = await db.execute({
-      sql: "SELECT first_seen_at, last_seen_at FROM remote_tunnel_nodes WHERE node_id = ? LIMIT 1",
+      sql: "SELECT first_seen_at, last_seen_at FROM gateway_remote_tunnel_nodes WHERE node_id = ? LIMIT 1",
       args: [signing.nodeId],
     });
     expect(Number(nodeRow.rows[0]?.first_seen_at)).toBe(0);
@@ -1898,6 +1901,7 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
     // lacking relay_consent_at / relay_consent_host columns) with enabled=1, carrier_mode='relay',
     // relay_url='https://node.egregorelabs.io'.
     await migrateGatewayStore(db);
+  await applyDomain2DurableTestSchema(db);
     await db.execute("DROP TABLE remote_access_policy");
     await db.execute(`
       CREATE TABLE remote_access_policy (
@@ -1918,6 +1922,7 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
     `);
 
     await migrateGatewayStore(db);
+  await applyDomain2DurableTestSchema(db);
 
     const migratedPolicy = await readRemoteAccessPolicy(db);
     expect(migratedPolicy.carrierMode).toBe("direct");
@@ -1993,6 +1998,7 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
     const db = createClient({ url: pathToFileURL(join(dir, "gateway.db")).href });
     cleanups.push(() => db.close());
     await migrateGatewayStore(db);
+  await applyDomain2DurableTestSchema(db);
     await initSchema(db);
     const signing = loadOrCreateNodeSigningIdentity({
       nexusHome: dir,
@@ -2187,7 +2193,7 @@ describe("fail-closed operator auth, owner passkey & zero default relay", () => 
               : "sql" in statement ? statement.sql : "";
             // A normal device revoke may commit while an owner read is in flight.
             // Return all actual DB results unchanged, on either side of the commit.
-            if (!revokeResponse && /\bFROM remote_access_policy\b/i.test(sql)) {
+            if (!revokeResponse && /\bFROM gateway_remote_access_policy\b/i.test(sql)) {
               await revokeOnce();
             }
             return result;

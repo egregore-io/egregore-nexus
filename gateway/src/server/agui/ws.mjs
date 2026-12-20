@@ -86,6 +86,9 @@ const IDLE_COMMAND_QUEUE_OBSERVATION_POLL_MS = 60_000;
 const SESSION_OUTBOUND = new WeakMap();
 
 export function handleWs(socket, request, deps = {}) {
+  let currentRequest = request;
+  const initialHasBearer = Boolean(extractBearerFromRequest(request));
+  let verifiedBearerPrincipal;
   const observe = deps.observe ?? ((req) => routeThroughFetchHandler(deps, req));
   const sessionInput = deps.sessionInput ?? defaultSessionInput(deps);
   const busInput = deps.busInput ?? defaultBusInput(deps);
@@ -147,7 +150,13 @@ export function handleWs(socket, request, deps = {}) {
     sessionLane.fail("agent-session socket closed before lane binding completed");
     abort.abort();
     for (const off of sessionPushUnsubscribes.splice(0)) {
-      try { off(); } catch {}
+      try {
+        off();
+      } catch (err) {
+        process.stderr.write(
+          `[gateway:agui] session push unsubscribe failed: ${err instanceof Error ? err.message : String(err)}\n`,
+        );
+      }
     }
     acpRequests.close();
     subscriptions.close();
@@ -310,9 +319,56 @@ export function handleWs(socket, request, deps = {}) {
         }
         unregisterDeviceHub?.touchActivity?.();
       }
+      const refreshAuth = async (bearer) => {
+        if (finished) return { ok: false, status: 401, error: "socket closed" };
+        if (deviceCred.hasExplicitDeviceCredential || devicePrincipal || ownerSession) {
+          return { ok: false, status: 403, error: "auth.refresh is not supported on device sessions" };
+        }
+        if (!initialHasBearer) {
+          return { ok: false, status: 403, error: "auth.refresh requires a bearer-authenticated socket" };
+        }
+        if (!isValidBearerToken(bearer)) {
+          return { ok: false, status: 400, error: "invalid bearer token" };
+        }
+        const currentBearer = extractBearerFromRequest(currentRequest);
+        if (currentBearer === bearer) {
+          return { ok: true };
+        }
+        const nextHeaders = new Headers(currentRequest.headers);
+        nextHeaders.set("authorization", `Bearer ${bearer}`);
+        const nextRequest = new Request(currentRequest.url, {
+          method: currentRequest.method,
+          headers: nextHeaders,
+        });
+        const baseline = verifiedBearerPrincipal
+          ?? await resolveBearerPrincipal(currentRequest, deps, abort.signal);
+        if (finished || !baseline) {
+          return { ok: false, status: 401, error: "invalid bearer token" };
+        }
+        const nextPrincipal = await resolveBearerPrincipal(nextRequest, deps, abort.signal);
+        if (finished || !nextPrincipal) {
+          return { ok: false, status: 401, error: "invalid bearer token" };
+        }
+        if (!sameBearerPrincipal(baseline, nextPrincipal)) {
+          return { ok: false, status: 403, error: "bearer principal mismatch" };
+        }
+        verifiedBearerPrincipal = nextPrincipal;
+        if (localIdentity) {
+          LOCAL_SOCKET_IDENTITY.set(nextRequest, localIdentity);
+        }
+        currentRequest = nextRequest;
+        sessionLane.updateRequest(nextRequest);
+        commands.updateRequest(nextRequest);
+        commandQueue.updateRequest(nextRequest);
+        subscriptions.updateRequest(nextRequest);
+        runtimeSubscriptions.updateRequest(nextRequest);
+        permissionsSubscriptions.updateRequest(nextRequest);
+        return { ok: true };
+      };
       await handleClientFrame(String(data), {
         socket,
-        request,
+        request: currentRequest,
+        refreshAuth,
         sessionInput,
         busInput,
         steerInput,
@@ -382,7 +438,7 @@ export function handleWs(socket, request, deps = {}) {
           url.searchParams.set("agentId", boundTarget.agentId);
           if (remoteNode) url.searchParams.set("node", remoteNode);
           const response = await deps.fetchHandler(new Request(url, {
-            headers: request.headers, signal: abort.signal,
+            headers: currentRequest.headers, signal: abort.signal,
           }));
           if (!response.ok) return;
           const binding = await response.json();
@@ -393,8 +449,8 @@ export function handleWs(socket, request, deps = {}) {
         const resolvePeerCaller = deps.fetchHandler && (async () => {
           const localNode = stringField(deps.peerLinkManager?.localNodeName);
           if (!localNode) return undefined;
-          const whoamiRes = await deps.fetchHandler(new Request(new URL("/api/v1/whoami", request.url), {
-            headers: request.headers,
+          const whoamiRes = await deps.fetchHandler(new Request(new URL("/api/v1/whoami", currentRequest.url), {
+            headers: currentRequest.headers,
             signal: abort.signal,
           }));
           if (!whoamiRes.ok) return undefined;
@@ -437,7 +493,7 @@ export function handleWs(socket, request, deps = {}) {
           );
           if (deps.sessionModels) {
             const modelSub = deps.sessionModels.subscribeSession(
-              request,
+              currentRequest,
               {
                 agentId: boundTarget.agentId,
                 sessionId: boundTarget.expectedSessionId,
@@ -555,6 +611,9 @@ class PermissionsSubscriptions {
     this.#hookDecisions = hookDecisions;
     this.#deps = deps;
   }
+  updateRequest(nextRequest) {
+    this.#request = nextRequest;
+  }
   subscribe(frame, devicePrincipal) {
     if (this.#closed) return;
     const { subscriptionId, agentId } = frame;
@@ -635,7 +694,13 @@ class PermissionsSubscriptions {
   close() {
     this.#closed = true;
     for (const sub of this.#active.values()) {
-      try { sub.close?.(); } catch {}
+      try {
+        sub.close?.();
+      } catch (err) {
+        process.stderr.write(
+          `[gateway:agui] permissions subscription close failed: ${err instanceof Error ? err.message : String(err)}\n`,
+        );
+      }
     }
     this.#active.clear();
   }
@@ -647,6 +712,9 @@ class RuntimeSnapshotSubscriptions {
   constructor(socket, request, source, deps = {}, pushEvents = gatewayPushEvents) {
     this.#socket = socket; this.#request = request; this.#source = source;
     this.#deps = deps; this.#pushEvents = pushEvents;
+  }
+  updateRequest(nextRequest) {
+    this.#request = nextRequest;
   }
   subscribe(frame, devicePrincipal) {
     if (this.#closed) return;
@@ -1096,7 +1164,9 @@ export async function pumpSseResponseToSocket(response, socket, signal, observer
   let pending = "";
   let cancelPromise;
   const cancelReader = () => {
-    cancelPromise ??= reader.cancel().catch(() => {});
+    cancelPromise ??= reader.cancel().catch(() => {
+      // SAFE-IGNORE: stream cancel during abort/teardown may reject if already closed
+    });
     return cancelPromise;
   };
   const onAbort = () => {
@@ -1105,7 +1175,11 @@ export async function pumpSseResponseToSocket(response, socket, signal, observer
   if (signal) {
     if (signal.aborted) {
       await cancelReader();
-      try { reader.releaseLock(); } catch {}
+      try {
+        reader.releaseLock();
+      } catch {
+        // SAFE-IGNORE: reader lock may already be released or mid-cancel during stream teardown
+      }
       return;
     }
     signal.addEventListener("abort", onAbort, { once: true });
@@ -1142,7 +1216,11 @@ export async function pumpSseResponseToSocket(response, socket, signal, observer
   } finally {
     signal?.removeEventListener("abort", onAbort);
     if (cancelPromise) await cancelPromise;
-    try { reader.releaseLock(); } catch {}
+    try {
+      reader.releaseLock();
+    } catch {
+      // SAFE-IGNORE: reader lock may already be released or mid-cancel during stream teardown
+    }
   }
 }
 
@@ -1250,6 +1328,7 @@ async function handleClientFrame(
   {
     socket,
     request,
+    refreshAuth,
     sessionInput,
     busInput,
     steerInput,
@@ -1281,6 +1360,23 @@ async function handleClientFrame(
   }
   if (frame?.t === "ping") {
     sendJson(socket, { t: "pong" });
+    return;
+  }
+  if (frame?.t === "auth.refresh") {
+    if (typeof refreshAuth !== "function") {
+      sendJson(socket, { t: "auth.refresh.err", status: 501, error: "auth.refresh unavailable" });
+      return;
+    }
+    const result = await refreshAuth(frame?.bearer);
+    if (result.ok) {
+      sendJson(socket, { t: "auth.refresh.ack" });
+    } else {
+      sendJson(socket, {
+        t: "auth.refresh.err",
+        status: result.status ?? 401,
+        error: result.error ?? "invalid bearer token",
+      });
+    }
     return;
   }
   if (frame?.t === "bus.subscribe" || frame?.t === "bus.unsubscribe") {
@@ -1831,6 +1927,15 @@ class SessionCommandQueue {
     this.#unsubscribe = undefined;
   }
 
+  updateRequest(nextRequest) {
+    this.#request = nextRequest;
+    if (this.#unsubscribe && this.#target && this.#deps.commandQueueHub) {
+      this.#unsubscribe();
+      this.#unsubscribe = undefined;
+      this.start(this.#target);
+    }
+  }
+
   observeReceipt(receipt) {
     const target = this.#target ?? (receipt?.sessionId ? { expectedSessionId: receipt.sessionId } : undefined);
     if (target) this.#deps.commandQueueHub?.requestRefresh?.(target);
@@ -1930,6 +2035,10 @@ export class CommandQueueHub {
   #observationMs;
   #idleObservationMs;
   #changeBus;
+  #queueEventsPushActive = false;
+  #turnObservationPushActive = false;
+  #lastSeenPushSeq = 0;
+  #queueEventsOff;
 
   constructor(deps) {
     this.#deps = deps;
@@ -2011,11 +2120,14 @@ export class CommandQueueHub {
         timer: undefined,
         polling: false,
         wakeAfterPoll: false,
+        eventsDirty: false,
         pendingRefreshes: new Map(),
         lastObservationRefreshAt: performance.now(),
         observationWakes: new Map(),
         observationWakeScheduled: false,
         observationWakeRunning: false,
+        observationRetryCounts: new Map(),
+        observationRetryTimers: new Map(),
       };
       this.#groups.set(authKey, group);
     }
@@ -2062,6 +2174,7 @@ export class CommandQueueHub {
       lastEmittedSnapshotKey: null,
     };
     this.#subscribers.add(subscriber);
+    this.#ensureQueueEventsSubscription();
     this.#subscribeObservationWakes(subscriber);
     this.#retainAgentBus(normalizedTarget.agentId);
     void this.#hydrate(subscriber, group, "subscribe", subscriber.hydrationGeneration);
@@ -2071,6 +2184,9 @@ export class CommandQueueHub {
       subscriber.observationWakeOff?.();
       subscriber.observationWakeOff = undefined;
       this.#subscribers.delete(subscriber);
+      if (this.#subscribers.size === 0) {
+        this.#releaseQueueEventsSubscription();
+      }
       this.#releaseAgentBus(normalizedTarget.agentId);
       const targetKey = sessionTargetKey(subscriber.target);
       removeSubscriberFromPendingMap(group.pendingRefreshes, targetKey, subscriber);
@@ -2081,6 +2197,7 @@ export class CommandQueueHub {
       );
       if (remaining.length === 0) {
         if (group.timer) clearTimeout(group.timer);
+        this.#clearObservationRetryTimers(group);
         group.pendingRefreshes.clear();
         group.observationWakes.clear();
         this.#groups.delete(authKey);
@@ -2090,6 +2207,72 @@ export class CommandQueueHub {
         this.#reconcileGroup(authKey, group);
       }
     };
+  }
+
+  #ensureQueueEventsSubscription() {
+    if (this.#queueEventsOff) return;
+    const connector = this.#deps.commandQueueObservationConnector;
+    if (typeof connector !== "function") return;
+    try {
+      const connection = connector();
+      if (!connection || typeof connection.subscribeQueueEvents !== "function") return;
+      this.#queueEventsPushActive = connection.queueEventsSupported === true;
+      this.#turnObservationPushActive = connection.turnObservationSupported === true;
+      this.#queueEventsOff = connection.subscribeQueueEvents({
+        onReady: ({ queueEventsSupported, turnObservationSupported } = {}) => {
+          this.#queueEventsPushActive = queueEventsSupported === true;
+          this.#turnObservationPushActive = turnObservationSupported === true;
+          // Reset high-water push seq on (re)connect in case the daemon booted a fresh transport/seq space.
+          this.#lastSeenPushSeq = 0;
+          for (const [authKey, group] of this.#groups) {
+            if (!group.ready) continue;
+            if (group.timer) {
+              clearTimeout(group.timer);
+              group.timer = undefined;
+            }
+            if (this.#queueEventsPushActive) {
+              // One immediate catch-up on daemon push connect/reconnect, then event-driven only.
+              if (!group.globalEventsForbidden) group.eventsDirty = true;
+              this.#scheduleGroup(authKey, group, 0);
+            } else {
+              this.#scheduleGroup(authKey, group, this.#pollMs);
+            }
+          }
+        },
+        onDisconnected: () => {
+          this.#queueEventsPushActive = false;
+          this.#turnObservationPushActive = false;
+          for (const [authKey, group] of this.#groups) {
+            if (!group.ready) continue;
+            this.#scheduleGroup(authKey, group, this.#pollMs);
+          }
+        },
+        onChanged: (frame) => {
+          const latestSeq = nonNegativeInteger(frame?.latestSeq);
+          if (latestSeq !== undefined && latestSeq > this.#lastSeenPushSeq) {
+            this.#lastSeenPushSeq = latestSeq;
+          }
+          for (const [authKey, group] of this.#groups) {
+            if (!group.ready || group.globalEventsForbidden) continue;
+            if (latestSeq === undefined || latestSeq > group.cursor) {
+              group.eventsDirty = true;
+              this.#scheduleGroup(authKey, group, 0);
+            }
+          }
+        },
+      });
+      void connection.ready?.catch(() => {});
+    } catch {
+      // Fallback poll remains active when the push socket is unavailable.
+    }
+  }
+
+  #releaseQueueEventsSubscription() {
+    this.#queueEventsOff?.();
+    this.#queueEventsOff = undefined;
+    this.#queueEventsPushActive = false;
+    this.#turnObservationPushActive = false;
+    this.#lastSeenPushSeq = 0;
   }
 
   #subscribeObservationWakes(subscriber) {
@@ -2145,6 +2328,8 @@ export class CommandQueueHub {
     const group = this.#groups.get(subscriber.authKey);
     if (!group) return;
     const key = sessionTargetKey(subscriber.target);
+    this.#clearObservationRetryTimer(group, key);
+    group.observationRetryCounts.delete(key);
     let entries = group.observationWakes.get(key);
     if (!entries) group.observationWakes.set(key, entries = new Set());
     // Coalesce same-auth/exact-target clients into one authoritative reread.
@@ -2247,12 +2432,65 @@ export class CommandQueueHub {
           }
           break;
         }
-        // Failed reads fall back to the existing cadence, never retry-spin on a live hint.
+        if (result === "done") {
+          this.#clearObservationRetryTimer(group, key);
+          group.observationRetryCounts.delete(key);
+        } else if (
+          result === "retry"
+          && this.#queueEventsPushActive
+          && this.#turnObservationPushActive
+        ) {
+          // Under active push, periodic observation polling is disabled; schedule a bounded
+          // backoff retry so a transient 503 after verifiedIdle recovers with zero further pushes.
+          this.#scheduleObservationWakeRetry(authKey, group, key, subscribers);
+        }
       }
     } finally {
       group.observationWakeRunning = false;
       this.#scheduleObservationWakes(authKey, group);
     }
+  }
+
+  #scheduleObservationWakeRetry(authKey, group, key, subscribers) {
+    if (this.#groups.get(authKey) !== group || !group.ready) return;
+    const live = [...subscribers].filter(
+      (subscriber) => !subscriber.closed && !subscriber.failed && subscriber.ready,
+    );
+    if (live.length === 0) return;
+    const attempt = (group.observationRetryCounts.get(key) ?? 0) + 1;
+    const MAX_OBSERVATION_WAKE_RETRIES = 6;
+    if (attempt > MAX_OBSERVATION_WAKE_RETRIES) return;
+    group.observationRetryCounts.set(key, attempt);
+    this.#clearObservationRetryTimer(group, key);
+    const baseMs = Math.max(this.#observationMs, 1_000);
+    const delayMs = Math.min(5_000, baseMs * (2 ** (attempt - 1)));
+    const timer = setTimeout(() => {
+      group.observationRetryTimers.delete(key);
+      if (this.#groups.get(authKey) !== group || !group.ready) return;
+      const stillLive = live.filter((s) => !s.closed && !s.failed && s.ready);
+      if (stillLive.length === 0) return;
+      let pending = group.observationWakes.get(key);
+      if (!pending) group.observationWakes.set(key, pending = new Set());
+      for (const subscriber of stillLive) pending.add(subscriber);
+      this.#scheduleObservationWakes(authKey, group);
+    }, delayMs);
+    timer.unref?.();
+    group.observationRetryTimers.set(key, timer);
+  }
+
+  #clearObservationRetryTimer(group, key) {
+    const timer = group.observationRetryTimers?.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      group.observationRetryTimers.delete(key);
+    }
+  }
+
+  #clearObservationRetryTimers(group) {
+    if (!group.observationRetryTimers) return;
+    for (const timer of group.observationRetryTimers.values()) clearTimeout(timer);
+    group.observationRetryTimers.clear();
+    group.observationRetryCounts?.clear();
   }
 
   #queueError(subscriber, error, phase, fatal) {
@@ -2277,9 +2515,28 @@ export class CommandQueueHub {
       group.ready = false;
       return;
     }
-    group.cursor = Math.min(...active.map((subscriber) => subscriber.cursor));
+    const minCursor = Math.min(...active.map((subscriber) => subscriber.cursor));
+    const maxCursor = Math.max(...active.map((subscriber) => subscriber.cursor));
+    group.cursor = minCursor;
     group.ready = true;
     this.#scheduleObservationWakes(authKey, group);
+    if (this.#queueEventsPushActive) {
+      const needsEventsCatchup =
+        !group.globalEventsForbidden
+        && (group.eventsDirty || this.#lastSeenPushSeq > group.cursor || maxCursor > group.cursor);
+      const hasPendingWork =
+        group.pendingRefreshes.size > 0 || this.#groupHasDirtySubscriber(authKey);
+      if (needsEventsCatchup) {
+        group.eventsDirty = true;
+        this.#scheduleGroup(authKey, group, 0);
+      } else if (hasPendingWork) {
+        this.#scheduleGroup(authKey, group, 0);
+      } else {
+        const nextDelay = this.#nextPushIdleDelayMs(authKey, group);
+        if (nextDelay !== undefined) this.#scheduleGroup(authKey, group, nextDelay);
+      }
+      return;
+    }
     this.#scheduleGroup(authKey, group, delay);
   }
 
@@ -2536,6 +2793,7 @@ export class CommandQueueHub {
           }
           group.pendingRefreshes.clear();
           group.observationWakes.clear();
+          this.#clearObservationRetryTimers(group);
           group.wakeAfterPoll = false;
           if (group.timer) {
             clearTimeout(group.timer);
@@ -2595,9 +2853,17 @@ export class CommandQueueHub {
     group.polling = true;
     const generation = group.generation;
     const requestCursor = group.cursor;
+    const readStartPushSeq = this.#lastSeenPushSeq;
     let caughtUp = true;
+    let transientError = false;
+    const shouldFetchEvents =
+      !group.globalEventsForbidden
+      && (!this.#queueEventsPushActive || group.eventsDirty || this.#lastSeenPushSeq > group.cursor);
+    if (shouldFetchEvents) {
+      group.eventsDirty = false;
+    }
     try {
-      if (!group.globalEventsForbidden) {
+      if (shouldFetchEvents) {
         const url = new URL(group.request.url);
         url.pathname = "/api/conversation/prompt";
         url.search = "";
@@ -2688,7 +2954,12 @@ export class CommandQueueHub {
           if (scanned !== undefined && scanned > 0)
             group.cursor = Math.max(group.cursor, scanned);
           else if (events.length === 0) group.cursor = Math.max(group.cursor, latest);
-          if (group.cursor < latest) caughtUp = false;
+          if (group.cursor < latest) {
+            caughtUp = false;
+            // Keep eventsDirty set while nextSeq/cursor lags latestSeq so multi-page catch-up
+            // drains completely on reconnect even when lastSeenPushSeq is 0 and no new pushes arrive.
+            group.eventsDirty = true;
+          }
         }
       }
 
@@ -2732,6 +3003,9 @@ export class CommandQueueHub {
           group.wakeAfterPoll = true;
           continue;
         }
+        if (result === "retry" && !observationOnly.has(key)) {
+          transientError = true;
+        }
         if (stillDirty) {
           if (result === "done") group.wakeAfterPoll = true;
           continue;
@@ -2740,7 +3014,7 @@ export class CommandQueueHub {
         // immediate catch-up iteration. Existing event refresh retries are unchanged.
         if (result === "done" || observationOnly.has(key)) group.pendingRefreshes.delete(key);
       }
-      if (!group.globalEventsForbidden) {
+      if (shouldFetchEvents && !group.globalEventsForbidden) {
         for (const subscriber of this.#subscribers) {
           if (subscriber.authKey !== authKey || subscriber.closed || subscriber.failed) continue;
           this.#queueRestored(subscriber, "events", group.cursor);
@@ -2753,6 +3027,12 @@ export class CommandQueueHub {
         && group.ready
       ) {
         const fatal = isQueueAuthFailure(error);
+        if (!fatal) {
+          transientError = true;
+          if (shouldFetchEvents && !group.globalEventsForbidden) {
+            group.eventsDirty = true;
+          }
+        }
         for (const subscriber of this.#subscribers) {
           if (subscriber.authKey !== authKey || subscriber.closed || subscriber.failed) continue;
           this.#queueError(subscriber, error, "events", fatal);
@@ -2760,6 +3040,7 @@ export class CommandQueueHub {
         if (fatal) {
           group.pendingRefreshes.clear();
           group.observationWakes.clear();
+          this.#clearObservationRetryTimers(group);
           group.wakeAfterPoll = false;
           if (group.timer) {
             clearTimeout(group.timer);
@@ -2771,11 +3052,64 @@ export class CommandQueueHub {
     } finally {
       group.polling = false;
       if (this.#groups.get(authKey) === group && group.ready) {
-        const delay = group.wakeAfterPoll ? 0 : caughtUp ? this.#pollMs : 0;
+        const pushBehind =
+          !group.globalEventsForbidden
+          && (group.eventsDirty
+            || (this.#lastSeenPushSeq > group.cursor
+              && (!shouldFetchEvents || this.#lastSeenPushSeq > readStartPushSeq)));
+        let delay;
+        if (group.wakeAfterPoll || !caughtUp || (this.#queueEventsPushActive && pushBehind && !transientError)) {
+          delay = 0;
+        } else if (transientError) {
+          delay = this.#queueEventsPushActive ? Math.max(this.#pollMs, 1_000) : this.#pollMs;
+        } else if (!this.#queueEventsPushActive) {
+          // Justified fallback poll ONLY while daemon push is disconnected/unsupported or disabled in tests.
+          delay = this.#pollMs;
+        } else {
+          delay = this.#nextPushIdleDelayMs(authKey, group);
+        }
         group.wakeAfterPoll = false;
-        this.#scheduleGroup(authKey, group, delay);
+        if (delay !== undefined) {
+          this.#scheduleGroup(authKey, group, delay);
+        }
       }
     }
+  }
+
+  #nextPushIdleDelayMs(authKey, group) {
+    if (group.pendingRefreshes.size > 0 || this.#groupHasDirtySubscriber(authKey)) {
+      return 0;
+    }
+    // When daemon push events are active, idle subscribers NEVER poll. Only actively mid-turn
+    // exact-session subscribers without native turn_observation push schedule an observation check.
+    if (this.#turnObservationPushActive) {
+      return undefined;
+    }
+    const now = performance.now();
+    let minDelay;
+    for (const subscriber of this.#subscribers) {
+      if (
+        subscriber.authKey !== authKey
+        || subscriber.closed
+        || subscriber.failed
+        || !subscriber.ready
+        || !subscriber.target.expectedSessionId
+      ) continue;
+      const fencedActive = subscriber.observationFence?.fields?.observation?.state === "nativeOpen"
+        || subscriber.observationFence?.fields?.turnActive === true;
+      const activeWork =
+        subscriber.turnActive
+        || fencedActive
+        || subscriber.activeCommandIds.size > 0
+        || subscriber.nativeQueueActive;
+      if (!activeWork) continue;
+      const remaining = Math.max(
+        1,
+        Math.ceil(this.#observationMs - (now - subscriber.lastObservationRefreshAt)),
+      );
+      minDelay = minDelay === undefined ? remaining : Math.min(minDelay, remaining);
+    }
+    return minDelay;
   }
 
   #subscriberObservationIntervalMs(subscriber) {
@@ -2982,6 +3316,10 @@ class CommandFrames {
     this.#sessionInput = sessionInput;
     this.#sessionLane = sessionLane;
     this.#signal = signal;
+  }
+
+  updateRequest(nextRequest) {
+    this.#request = nextRequest;
   }
 
   async list(frame) {
@@ -3310,6 +3648,12 @@ class DeveloperEventSubscriptions {
     this.#daemonFleetSource = Object.prototype.hasOwnProperty.call(deps, "daemonFleetStatusEvents")
       ? deps.daemonFleetStatusEvents
       : legacyStatusAdapter(deps, request);
+  }
+
+  updateRequest(nextRequest) {
+    this.#request = nextRequest;
+    this.#cachedCaller = undefined;
+    this.#cachedCallerAuthRev = -1;
   }
 
   bindSession(name, remoteNode, boundTarget) {
@@ -4649,6 +4993,10 @@ class SessionLaneBinding {
     return this.#expectedNode;
   }
 
+  updateRequest(nextRequest) {
+    this.#request = nextRequest;
+  }
+
   get nodeError() {
     return this.#nodeError;
   }
@@ -5489,4 +5837,62 @@ async function authenticateDeviceWs(request, deviceCred, deps, signal) {
     };
   }
   return { ok: false, closeCode: 4401, reason: "device authentication unavailable" };
+}
+
+function extractBearerFromRequest(request) {
+  const raw = request?.headers?.get?.("authorization") ?? "";
+  const match = /^\s*Bearer\s+(\S+)\s*$/i.exec(raw);
+  return match ? match[1] : undefined;
+}
+
+function isValidBearerToken(token) {
+  return (
+    typeof token === "string"
+    && token.length > 0
+    && token.length <= 4096
+    && !/[\u0000-\u0020\u007f-\u009f]/.test(token)
+  );
+}
+
+function normalizeBearerPrincipal(raw) {
+  if (!raw || typeof raw !== "object") return undefined;
+  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  if (!name) return undefined;
+  return {
+    name,
+    kind: raw.kind === "agent" ? "agent" : "human",
+    tier: typeof raw.tier === "string" ? raw.tier.trim().toLowerCase() : "",
+    principalId: typeof raw.principalId === "string" ? raw.principalId.trim() : "",
+  };
+}
+
+async function resolveBearerPrincipal(request, deps, signal) {
+  try {
+    if (typeof deps.resolveCaller === "function") {
+      return normalizeBearerPrincipal(await deps.resolveCaller(request));
+    }
+    if (typeof deps.fetchHandler === "function") {
+      const res = await deps.fetchHandler(
+        new Request(new URL("/api/v1/whoami", request.url), {
+          method: "GET",
+          headers: request.headers,
+          signal,
+        }),
+      );
+      if (!res || !res.ok) return undefined;
+      return normalizeBearerPrincipal(await res.json().catch(() => null));
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+function sameBearerPrincipal(a, b) {
+  return (
+    a.name === b.name
+    && a.kind === b.kind
+    && a.tier === b.tier
+    && a.principalId === b.principalId
+  );
 }

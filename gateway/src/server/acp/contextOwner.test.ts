@@ -44,7 +44,7 @@ it("keys repeated human logins by persisted account principal, not login cookie 
 
 it.each(["principal", "account", "project", "mapping"])("refuses inconsistent human %s binding", async corrupt => {
   const f = await fixture(); const a = await f.login();
-  const sql = { principal: "UPDATE human_session SET principal_id='h_wrong'", account: "UPDATE human_session SET human_user_id='hu_wrong'", project: "UPDATE human_session SET project='wrong'", mapping: "DELETE FROM principal_aliases" }[corrupt]!;
+  const sql = { principal: "UPDATE gateway_human_session SET principal_id='h_wrong'", account: "UPDATE gateway_human_session SET human_user_id='hu_wrong'", project: "UPDATE gateway_human_session SET project='wrong'", mapping: "DELETE FROM gateway_principal_aliases" }[corrupt]!;
   await f.db.execute(sql);
   await expect(f.resolve(request(a.cookieToken), binding, "connect")).rejects.toThrow("ACP context authority unavailable or denied");
 });
@@ -59,7 +59,7 @@ it("uses validated bearer family; refresh preserves it but an independent same-n
   await expect(f.resolve(request(undefined, `Bearer ${a.accessToken}`), binding, "connect")).rejects.toThrow();
   f.setTime(next.expiresAt);
   await expect(f.resolve(request(undefined, `Bearer ${next.accessToken}`), binding, "connect")).rejects.toThrow();
-  f.setTime(10_000); await f.db.execute({ sql: "UPDATE credentials SET revoked_at=1 WHERE credential_id=?", args: [next.tokenId] });
+  f.setTime(10_000); await f.db.execute({ sql: "UPDATE gateway_credentials SET revoked_at=1 WHERE credential_id=?", args: [next.tokenId] });
   await expect(f.resolve(request(undefined, `Bearer ${next.accessToken}`), binding, "connect")).rejects.toThrow();
 });
 
@@ -94,7 +94,7 @@ it("requires explicit trusted local mode and durable instance; never accepts amb
 
 it("does not turn ownership into scope/target access and sanitizes unavailable-store failures", async () => {
   const f = await fixture(); const b = await f.issue();
-  await f.db.execute("UPDATE credentials SET scopes_json='[\"agent:read\"]', metadata_json=json_set(metadata_json,'$.actor_kind','local.agent','$.actor_tier','agent') WHERE kind='bearer'");
+  await f.db.execute("UPDATE gateway_credentials SET scopes_json='[\"agent:read\"]', metadata_json=json_set(metadata_json,'$.actor_kind','local.agent','$.actor_tier','agent') WHERE kind='bearer'");
   await expect(f.resolve(request(undefined, `Bearer ${b.accessToken}`), binding, "connect")).rejects.toThrow();
   await expect(f.resolve(request(undefined, `Bearer ${b.accessToken}`), binding, "read")).rejects.toThrow();
   const broken = makeAcpContextOwnerResolver({ ...f.deps, db: async (): Promise<Client> => { throw new Error("secret credential store path"); } });

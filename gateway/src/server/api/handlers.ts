@@ -21,6 +21,29 @@ import { isLocalOperatorCaller } from "@server/auth/webAuthMode";
 import { isPrivilegedAgent } from "@server/permissions/authorize";
 import { isDeviceResourceAllowed, isOwnerPasskeyCaller } from "@server/devices/auth";
 import {
+  defaultAdminMemoryTracker,
+  type AgentMemorySettingsLike,
+  type MemoryAgentState,
+  type MemoryRosterEntry,
+} from "./adminMemoryUsage";
+import {
+  parseActivityBucketSize,
+  querySingleAgentActivityHistory,
+  resolveCanonicalAgentId,
+} from "./agentActivityHistory";
+import {
+  parseProxyActivityBucket,
+  queryAdminProxyActivity,
+  resolveEffectiveProxyPolicy,
+} from "./adminProxy";
+import {
+  markNotificationsRead,
+  matchesDeviceNotificationScope,
+  queryNotificationFeed,
+  resolveDeviceNotificationScope,
+  type NotificationFeedKind,
+} from "@server/read/notificationsFeed";
+import {
   extractPeerStamp,
   type PeerDmRouteWitness,
   type PeerMessageStamp,
@@ -112,6 +135,7 @@ import {
   peerInviteInspectSchema,
   peerInviteAcceptSchema,
   peerSharedThreadSchema,
+  peerLinkRelayUpdateSchema,
   peerRelayMemberCreateSchema,
   mcpAclPutSchema,
   mcpAclPreviewSchema,
@@ -125,6 +149,7 @@ import {
   recoverySnapshotSchema,
   lifecycleExactIdSchema,
   systemIdentityEnsureSchema,
+  notificationsReadBodySchema,
 } from "./schemas";
 import {
   issueScriptCredential,
@@ -164,10 +189,12 @@ import {
   canonicalAgentRuntimesFor,
   canonicalAgentSessionTarget,
   canonicalAgentShow,
+  canonicalDmRecency,
   canonicalHistory,
   canonicalMembers,
   canonicalMetadata,
   canonicalMessageById,
+  lookupLocalMessageRowById,
   canonicalNotifications,
   canonicalProjects,
   canonicalRoutingRules,
@@ -181,7 +208,6 @@ import {
   canonicalTopics,
   formatMetadataEtag,
   parseIfMatchRevision,
-  upsertCanonicalAgentMetadata,
 } from "@server/read/canonical";
 import { longPollCanonicalPage } from "@server/messagePost/longPoll";
 import { DaemonIpcError, type ResolvedDaemonReplyTarget } from "@server/daemon/ipc";
@@ -201,6 +227,7 @@ import {
 } from "@shared/types";
 import { dottedEntityKind } from "@server/identity/entityKind";
 import {
+  listTransportSecretKeys,
   removeTransportSecret,
   setTransportSecret,
 } from "@server/transport/secrets";
@@ -256,13 +283,13 @@ async function resolveDeviceAgentId(deps: ApiDeps, agentIdOrName: string): Promi
   if (!clean) return undefined;
   try {
     const res = await client.execute({
-      sql: "SELECT agent_id FROM identities WHERE agent_id = ? OR name = ? LIMIT 1",
+      sql: "SELECT agent_id FROM identities_directory_v1 WHERE agent_id = ? OR name = ? LIMIT 1",
       args: [clean, clean],
     });
     const found = res.rows[0]?.agent_id;
     if (typeof found === "string" && found.trim()) return found.trim();
   } catch {
-    // Fallback below if identities table is absent in legacy test fixtures.
+    // Fallback below if identities view is absent in minimal test fixtures.
   }
   return undefined;
 }
@@ -274,7 +301,7 @@ async function resolveDeviceThreadId(deps: ApiDeps, threadIdOrName: string): Pro
   if (!clean) return undefined;
   try {
     const res = await client.execute({
-      sql: "SELECT thread_id FROM threads WHERE (thread_id = ? OR name = ?) AND archived_at IS NULL LIMIT 1",
+      sql: "SELECT thread_id FROM core_shared_threads_v1 WHERE (thread_id = ? OR name = ?) AND archived_at IS NULL LIMIT 1",
       args: [clean, clean],
     });
     const found = res.rows[0]?.thread_id;
@@ -292,7 +319,17 @@ async function resolveDeviceSessionAgentId(deps: ApiDeps, sessionId: string): Pr
   if (!clean) return undefined;
   try {
     const res = await client.execute({
-      sql: "SELECT agent_id FROM runtime_descriptors WHERE session_id = ? OR runtime_id = ? LIMIT 1",
+      sql: `SELECT r.agent_id
+            FROM core_shared_runtime_status_v1 r
+            LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
+            WHERE COALESCE(
+                    r.session_id,
+                    CASE WHEN lower(COALESCE(r.status, 'stopped')) NOT IN ('stopped', 'offline')
+                         THEN d.active_session_id
+                         ELSE NULL END
+                  ) = ?
+               OR r.runtime_id = ?
+            LIMIT 1`,
       args: [clean, clean],
     });
     const found = res.rows[0]?.agent_id;
@@ -526,6 +563,15 @@ export const getSearch: Handler = async ({ deps, req }) => {
   }));
 };
 
+export const getDmRecency: Handler = async ({ deps, req }) => {
+  if (!deps.canonicalDb) return fail(503, "Gateway canonical history is unavailable");
+  const name = readerName(req);
+  if (!req.caller || !name) return fail(403, "Authenticated reader required");
+  const db = await deps.canonicalDb();
+  const id = name === req.caller.name ? await resolveCallerDurableIdentityId(db, req.caller) : undefined;
+  return ok(await canonicalDmRecency(db, name, id));
+};
+
 export const getHistory: Handler = async ({ deps, req }) => {
   if (!deps.canonicalDb) return fail(503, "Gateway canonical history is unavailable");
   const db = await deps.canonicalDb();
@@ -553,35 +599,95 @@ export const getTopics: Handler = async ({ deps }) =>
     : await listTopics(await deps.db()));
 
 export const getNotifications: Handler = async ({ deps, req }) => {
+  const dp = req.caller?.devicePrincipal;
+  const requestedLimit = intParam(req.query.limit);
+  // When a paired device filters by allowed resources, scan a wider page so its
+  // own notifications are not hidden behind unrelated agents' entries.
+  const scanLimit = dp ? 200 : (requestedLimit ?? 100);
   const rows = deps.canonicalDb
     ? await canonicalNotifications(await deps.canonicalDb(), {
-      limit: intParam(req.query.limit) ?? 100,
+      limit: scanLimit,
       before: intParam(req.query.before),
     })
     : await listNotifications(await deps.db(), {
-      limit: intParam(req.query.limit),
+      limit: dp ? 200 : requestedLimit,
       before: intParam(req.query.before),
     });
-  const dp = req.caller?.devicePrincipal;
   if (!dp) return ok(rows);
   const client = await resolveRawSqlClient(deps);
   if (!client || (dp.resources.agentIds.length === 0 && dp.resources.threadIds.length === 0)) {
     return ok([]);
   }
-  const allowedNames = new Set<string>();
-  for (const agentId of dp.resources.agentIds) {
-    if (!isDeviceResourceAllowed(dp, "agent", agentId)) continue;
-    const res = await client.execute({ sql: "SELECT name FROM identities WHERE agent_id = ? LIMIT 1", args: [agentId] }).catch(() => null);
-    const name = res?.rows[0]?.name;
-    if (typeof name === "string" && name.trim()) allowedNames.add(name.trim());
+  const scope = await resolveDeviceNotificationScope(client, dp, isDeviceResourceAllowed);
+  const filtered = rows.filter((row) =>
+    matchesDeviceNotificationScope(
+      {
+        agentId: "agentId" in row && typeof row.agentId === "string" ? row.agentId : null,
+        threadId: "threadId" in row && typeof row.threadId === "string" ? row.threadId : null,
+        routedTo: row.routedTo,
+      },
+      scope,
+    ),
+  );
+  const cap = requestedLimit !== undefined ? Math.max(1, Math.min(200, requestedLimit)) : 100;
+  return ok(filtered.slice(-cap));
+};
+
+export const getNotificationsFeed: Handler = async ({ deps, req }) => {
+  const client = await resolveRawSqlClient(deps);
+  if (!client) {
+    return fail(503, "canonical notification store is unavailable", "service_unavailable");
   }
-  for (const threadId of dp.resources.threadIds) {
-    if (!isDeviceResourceAllowed(dp, "thread", threadId)) continue;
-    const res = await client.execute({ sql: "SELECT name FROM threads WHERE thread_id = ? LIMIT 1", args: [threadId] }).catch(() => null);
-    const name = res?.rows[0]?.name;
-    if (typeof name === "string" && name.trim()) allowedNames.add(name.trim());
+  const rawKind = req.query.kind?.trim();
+  let kind: NotificationFeedKind | undefined;
+  if (rawKind) {
+    if (rawKind !== "notification" && rawKind !== "delivery_failure") {
+      return fail(400, "kind must be 'notification' or 'delivery_failure'");
+    }
+    kind = rawKind;
   }
-  return ok(rows.filter((row) => row.routedTo.some((target) => allowedNames.has(target))));
+  const rawNeeds = req.query.needsAttention?.trim().toLowerCase();
+  let needsAttention: boolean | undefined;
+  if (rawNeeds) {
+    if (rawNeeds === "true" || rawNeeds === "1") needsAttention = true;
+    else if (rawNeeds === "false" || rawNeeds === "0") needsAttention = false;
+    else return fail(400, "needsAttention must be a boolean");
+  }
+  const dp = req.caller?.devicePrincipal;
+  const deviceScope = dp
+    ? await resolveDeviceNotificationScope(client, dp, isDeviceResourceAllowed)
+    : undefined;
+  const feed = await queryNotificationFeed(client, {
+    limit: intParam(req.query.limit),
+    before: intParam(req.query.before),
+    agentId: req.query.agentId?.trim() || undefined,
+    source: req.query.source?.trim() || undefined,
+    kind,
+    needsAttention,
+    deviceScope,
+  });
+  return ok(feed);
+};
+
+export const postNotificationsRead: Handler = async ({ deps, req }) => {
+  const parsed = notificationsReadBodySchema.safeParse(req.body);
+  if (!parsed.success) {
+    return fail(400, parsed.error.issues[0]?.message ?? "invalid notifications read request");
+  }
+  const client = await resolveRawSqlClient(deps);
+  if (!client) {
+    return fail(503, "canonical notification store is unavailable", "service_unavailable");
+  }
+  const dp = req.caller?.devicePrincipal;
+  const deviceScope = dp
+    ? await resolveDeviceNotificationScope(client, dp, isDeviceResourceAllowed)
+    : undefined;
+  const result = await markNotificationsRead(client, parsed.data.ids, { deviceScope });
+  if (!result.ok) {
+    return fail(result.status, result.message, result.code);
+  }
+  gatewayChangeBus.publish("notifications");
+  return ok(result);
 };
 
 export const getRoutingRules: Handler = async ({ deps }) =>
@@ -801,12 +907,27 @@ async function lookupReplyParentById(
   const res = await db.execute({
     sql: `SELECT kind, from_name, from_agent_id, to_name, to_agent_id, thread_id,
                  provenance_json, metadata_json
-          FROM bus_messages
+          FROM core_shared_thread_messages_v1
           WHERE message_id = ?
           LIMIT 1`,
     args: [messageId],
   });
-  return mapReplyParentRow(res.rows[0] as Record<string, unknown> | undefined);
+  if (res.rows[0]) {
+    return mapReplyParentRow(res.rows[0] as Record<string, unknown>);
+  }
+  const peerRes = await db.execute({
+    sql: `SELECT kind, from_name, from_agent_id, to_name, to_agent_id, thread_id,
+                 provenance_json, metadata_json
+          FROM gateway_peer_messages
+          WHERE message_id = ?
+          LIMIT 1`,
+    args: [messageId],
+  });
+  if (peerRes.rows[0]) {
+    return mapReplyParentRow(peerRes.rows[0] as Record<string, unknown>);
+  }
+  const localRow = await lookupLocalMessageRowById(db, messageId);
+  return mapReplyParentRow(localRow as Record<string, unknown> | undefined);
 }
 
 function isDmParticipant(
@@ -838,7 +959,7 @@ function isDmParticipant(
 
 async function lookupThreadNameById(db: Client, threadId: string): Promise<string | undefined> {
   const res = await db.execute({
-    sql: "SELECT name FROM threads WHERE thread_id = ? AND archived_at IS NULL LIMIT 1",
+    sql: "SELECT name FROM core_shared_threads_v1 WHERE thread_id = ? AND archived_at IS NULL LIMIT 1",
     args: [threadId],
   });
   const raw = res.rows[0]?.name;
@@ -1041,7 +1162,19 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
         replyPeerWitness ? { peerWitness: replyPeerWitness } : undefined,
       );
       if (remoteAck) {
-        return ok({ messageId: remoteAck.messageId }, 201);
+        return ok(
+          {
+            messageId: remoteAck.messageId,
+            ...(remoteAck.queued
+              ? {
+                  queued: true,
+                  deliveryStatus: remoteAck.deliveryStatus,
+                  waitingReason: remoteAck.waitingReason,
+                }
+              : {}),
+          },
+          201,
+        );
       }
     } catch (error) {
       if (error instanceof PeerLinkError) {
@@ -1052,7 +1185,8 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
   }
   // Stamp authoritative exact peer-share target evidence at admission time for every REST
   // thread post/reply (including known-empty `{ originThreadId: "", peers: {} }` for unshared
-  // threads). `sendSchema` strips unknown fields, so callers cannot spoof `metadata.peerTargets`.
+  // threads). `sendMetadataSchema` is `.strict()` and daemon-owned keys are stamped last, so
+  // callers cannot spoof `metadata.peerTargets` or `metadata.clientMessageId`.
   const resolvedExpectedThreadId = sharedThreadTarget?.localThreadId ?? pinnedThreadId;
   const sendPayload =
     mirrorThreadName !== undefined
@@ -1060,6 +1194,7 @@ export const postMessage: Handler = async ({ deps, ...rest }) => {
           ...effectiveRequestBody,
           ...(resolvedExpectedThreadId ? { expectedThreadId: resolvedExpectedThreadId } : {}),
           metadata: {
+            ...(effectiveRequestBody.metadata ?? {}),
             ...(clientMessageId === undefined ? {} : { clientMessageId }),
             peerTargets: sharedThreadTarget
               ? {
@@ -1156,7 +1291,7 @@ export const getMessage: Handler = async ({ deps, params, req }) => {
       return fail(403, "message resource is not granted to owner device", "resource_not_granted");
     }
     const rowRes = await client.execute({
-      sql: "SELECT kind, thread_id, to_agent_id, from_agent_id FROM bus_messages WHERE message_id = ? LIMIT 1",
+      sql: "SELECT kind, thread_id, to_agent_id, from_agent_id FROM core_shared_thread_messages_v1 WHERE message_id = ? LIMIT 1",
       args: [params.id!],
     }).catch(() => null);
     const msgRow = rowRes?.rows[0];
@@ -1294,15 +1429,6 @@ async function getMetadata(
             : formatMetadataEtag(revision);
         const agentId = typeof fetched?.agentId === "string" ? fetched.agentId : row?.agentId;
         const metadata = isPlainJsonObject(fetched?.metadata) ? fetched.metadata : {};
-        if (agentId) {
-          await upsertCanonicalAgentMetadata(
-            canonicalDb,
-            agentId,
-            metadata,
-            revision,
-            (deps.now ?? Date.now)(),
-          );
-        }
         return ok(
           {
             entity: "agent",
@@ -1519,16 +1645,6 @@ async function patchMetadata(
         ? result.etag
         : formatMetadataEtag(revision);
     const metadata = isPlainJsonObject(result?.metadata) ? result.metadata : body.metadata;
-    if (ctx.deps.canonicalDb && typeof result?.agentId === "string") {
-      await upsertCanonicalAgentMetadata(
-        await ctx.deps.canonicalDb(),
-        result.agentId,
-        metadata,
-        revision,
-        (ctx.deps.now ?? Date.now)(),
-        ctx.req.caller ? mcpAclActor(ctx.req.caller) : undefined,
-      );
-    }
     return ok(
       {
         entity: "agent",
@@ -1667,6 +1783,274 @@ export const getRuntimes: Handler = async ({ deps, req }) => {
   return row ? ok(row) : fail(404, `agent not found: ${id}`);
 };
 
+export const getAgentActivityHistory: Handler = async ({ deps, req, params }) => {
+  await waitIfBootstrapping(deps);
+  const rawTarget = (params.id ?? req.query.agentId ?? req.query.agent ?? req.query.name)?.trim() || "";
+  if (!rawTarget) {
+    return fail(400, "agentId is required");
+  }
+
+  const bucket = parseActivityBucketSize(req.query.bucket);
+  if (!bucket) {
+    return fail(400, `invalid bucket size: ${req.query.bucket} (expected 5m, 1h, or 4h)`);
+  }
+  const buckets = intParam(req.query.buckets);
+
+  // Resolve target agent from nowStore or canonical identities; unknown agent -> 404.
+  let resolvedAgentId: string | null = null;
+  if (deps.nowStore) {
+    const member = deps.nowStore.getMembers({ includeOffline: true }).find(
+      (m) =>
+        m.kind === "agent" &&
+        (m.agentId === rawTarget || m.name.toLowerCase() === rawTarget.toLowerCase()),
+    );
+    if (member?.agentId) resolvedAgentId = member.agentId;
+  }
+  if (!resolvedAgentId && deps.canonicalDb) {
+    resolvedAgentId = await resolveCanonicalAgentId(await deps.canonicalDb(), rawTarget);
+  }
+  if (!resolvedAgentId) {
+    return fail(404, `agent not found: ${rawTarget}`);
+  }
+
+  const dp = req.caller?.devicePrincipal;
+  if (dp && !isDeviceResourceAllowed(dp, "agent", resolvedAgentId)) {
+    return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
+  }
+
+  if (!deps.canonicalDb) {
+    const nowMs = deps.now ? deps.now() : Date.now();
+    const b = Math.max(1, Math.min(168, buckets ?? 42));
+    const bucketMs = bucket === "5m" ? 300_000 : bucket === "4h" ? 14_400_000 : 3_600_000;
+    const fromMs = nowMs - bucketMs * b;
+    return ok({
+      agentId: resolvedAgentId,
+      bucket,
+      end: new Date(nowMs).toISOString(),
+      points: Array.from({ length: b }, (_, i) => ({
+        start: new Date(fromMs + i * bucketMs).toISOString(),
+        count: 0,
+      })),
+    });
+  }
+
+  const store = await deps.canonicalDb();
+  const result = await querySingleAgentActivityHistory(store, {
+    agentId: resolvedAgentId,
+    bucket,
+    buckets,
+    nowMs: deps.now ? deps.now() : Date.now(),
+  });
+  return ok(result);
+};
+
+export const getRecentSubagents: Handler = async ({ deps, req }) => {
+  await waitIfBootstrapping(deps);
+  const dp = req.caller?.devicePrincipal;
+  const rawAgent = (req.query.agentId ?? req.query.agent ?? req.query.name)?.trim() || undefined;
+  const runtimeId = req.query.runtimeId?.trim() || undefined;
+  const rawLimit = intParam(req.query.limit);
+  const limit = rawLimit !== undefined ? Math.max(1, Math.min(200, rawLimit)) : 50;
+
+  let resolvedAgentId = rawAgent;
+  if (rawAgent && !rawAgent.startsWith("a_")) {
+    const resolved = await resolveDeviceAgentId(deps, rawAgent);
+    if (resolved) resolvedAgentId = resolved;
+  }
+
+  if (dp && resolvedAgentId && !isDeviceResourceAllowed(dp, "agent", resolvedAgentId)) {
+    return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
+  }
+
+  let items: import("./http").RecentSubagentSummary[] = [];
+  if (deps.fetchRecentSubagents) {
+    try {
+      items = await deps.fetchRecentSubagents({
+        agentId: resolvedAgentId,
+        runtimeId,
+        limit: dp && !resolvedAgentId ? 200 : limit,
+      });
+    } catch {
+      items = [];
+    }
+  }
+
+  // Enrich with durable agent display name when known in nowStore or canonical identities.
+  const nameByAgentId = new Map<string, string>();
+  if (deps.nowStore) {
+    for (const m of deps.nowStore.getMembers({ includeOffline: true })) {
+      if (m.agentId && m.name) nameByAgentId.set(m.agentId, m.name);
+    }
+  } else if (deps.canonicalDb) {
+    try {
+      const store = await deps.canonicalDb();
+      const res = await store.execute("SELECT agent_id, name FROM identities_directory_v1 WHERE agent_id IS NOT NULL");
+      for (const r of res.rows) {
+        const aid = typeof r.agent_id === "string" ? r.agent_id : "";
+        const nm = typeof r.name === "string" ? r.name : "";
+        if (aid && nm) nameByAgentId.set(aid, nm);
+      }
+    } catch {
+      // Best-effort name enrichment only.
+    }
+  }
+
+  let enriched = items.map((item) => {
+    const agentName = item.agentName ?? (item.agentId ? nameByAgentId.get(item.agentId) : undefined);
+    return agentName ? { ...item, agentName } : item;
+  });
+
+  if (dp) {
+    enriched = enriched.filter(
+      (item) => Boolean(item.agentId) && isDeviceResourceAllowed(dp, "agent", item.agentId!),
+    );
+  }
+
+  return ok({
+    subagents: enriched.slice(0, limit),
+    count: Math.min(enriched.length, limit),
+  });
+};
+
+export const getSessionSubagents: Handler = async ({ deps, req, params }) => {
+  await waitIfBootstrapping(deps);
+  const sessionId = params.id?.trim() || "";
+  if (!sessionId) {
+    return fail(400, "sessionId is required");
+  }
+  const rawState = (req.query.state ?? "finished").trim().toLowerCase();
+  if (rawState !== "finished" && rawState !== "running" && rawState !== "all") {
+    return fail(400, `invalid state filter: ${req.query.state} (expected finished, running, or all)`);
+  }
+  const rawLimit = intParam(req.query.limit);
+  const limit = rawLimit !== undefined ? Math.max(1, Math.min(200, rawLimit)) : 20;
+
+  let runtimeId: string | undefined;
+  let agentId: string | undefined;
+  let harness: string | undefined;
+
+  if (deps.nowStore) {
+    const member = deps.nowStore
+      .getMembers({ includeOffline: true })
+      .find((m) => m.sessionId === sessionId);
+    const runtimes = deps.nowStore.getRuntimes({ includeStopped: true });
+    const rt =
+      runtimes.find((r) => r.runtimeId === sessionId) ??
+      (member?.runtimeId ? runtimes.find((r) => r.runtimeId === member.runtimeId) : undefined) ??
+      (member?.agentId ? runtimes.find((r) => r.agentId === member.agentId) : undefined);
+    if (rt) {
+      runtimeId = rt.runtimeId;
+      agentId = rt.agentId;
+      harness = rt.harness ?? undefined;
+    } else if (member?.runtimeId) {
+      runtimeId = member.runtimeId;
+      agentId = member.agentId ?? undefined;
+      harness = member.harness ?? undefined;
+    }
+  }
+  if (!runtimeId && deps.canonicalDb) {
+    try {
+      const store = await deps.canonicalDb();
+      const res = await store.execute({
+        sql: `SELECT r.runtime_id, r.agent_id, r.harness
+              FROM core_shared_runtime_status_v1 r
+              LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
+              WHERE (
+                COALESCE(
+                  r.session_id,
+                  CASE WHEN lower(COALESCE(r.status, 'stopped')) NOT IN ('stopped', 'offline')
+                       THEN d.active_session_id
+                       ELSE NULL END
+                ) = ?
+                OR r.runtime_id = ?
+              )
+              ORDER BY r.updated_at DESC
+              LIMIT 1`,
+        args: [sessionId, sessionId],
+      });
+      const row = res.rows[0];
+      if (row) {
+        runtimeId = typeof row.runtime_id === "string" ? row.runtime_id : undefined;
+        agentId = typeof row.agent_id === "string" ? row.agent_id : undefined;
+        harness = typeof row.harness === "string" ? row.harness : undefined;
+      }
+    } catch {
+      // Fall through to 404 if session cannot be resolved.
+    }
+  }
+
+  if (!runtimeId) {
+    return fail(404, `session not found: ${sessionId}`);
+  }
+
+  const dp = req.caller?.devicePrincipal;
+  if (dp && (!agentId || !isDeviceResourceAllowed(dp, "agent", agentId))) {
+    return fail(403, "agent resource is not granted to owner device", "resource_not_granted");
+  }
+
+  const items: Array<Record<string, unknown>> = [];
+
+  if (rawState === "running" || rawState === "all") {
+    const liveMap = await loadSubagentsByRuntimeId(deps);
+    const liveList = liveMap?.[runtimeId] ?? [];
+    for (const s of liveList) {
+      items.push({
+        id: s.id,
+        parentSessionId: sessionId,
+        title: s.task ?? s.who,
+        ...(s.task && s.who && s.who !== s.task ? { summary: s.who } : {}),
+        state: "running",
+        ...(harness ? { harness } : {}),
+        startedAt: s.startedAt > 0 ? new Date(s.startedAt).toISOString() : null,
+        finishedAt: null,
+        who: s.who,
+        kind: s.kind,
+        ...(s.model ? { model: s.model } : {}),
+        runtimeId,
+        ...(agentId ? { agentId } : {}),
+        live: true,
+      });
+    }
+  }
+
+  if (rawState === "finished" || rawState === "all") {
+    let finished: import("./http").RecentSubagentSummary[] = [];
+    if (deps.fetchRecentSubagents) {
+      try {
+        finished = await deps.fetchRecentSubagents({ runtimeId, limit });
+      } catch {
+        finished = [];
+      }
+    }
+    for (const f of finished) {
+      items.push({
+        id: f.id,
+        parentSessionId: sessionId,
+        title: f.task ?? f.who,
+        ...(f.task && f.who && f.who !== f.task ? { summary: f.who } : {}),
+        state: f.status === "completed" ? "done" : "cancelled",
+        ...(harness ? { harness } : {}),
+        startedAt: f.startedAt > 0 ? new Date(f.startedAt).toISOString() : null,
+        finishedAt: f.finishedAt > 0 ? new Date(f.finishedAt).toISOString() : null,
+        who: f.who,
+        kind: f.kind,
+        ...(f.model ? { model: f.model } : {}),
+        runtimeId: f.runtimeId,
+        ...(f.agentId ?? agentId ? { agentId: f.agentId ?? agentId } : {}),
+        durationMs: f.durationMs,
+        live: false,
+      });
+    }
+  }
+
+  const bounded = items.slice(0, limit);
+  return ok({
+    sessionId,
+    subagents: bounded,
+    count: bounded.length,
+  });
+};
+
 export const postAgent: Handler = async ({ deps, ...rest }) => {
   const body = parseBody({ deps, ...rest }, spawnSchema);
   if (body.launchConfig !== undefined && rest.req.caller?.devicePrincipal) {
@@ -1725,6 +2109,13 @@ export const postAgentLifecycle: Handler = async (ctx) => {
   const agentId = ctx.params.id!;
   const idempotencyKey = lifecycleIdempotencyKey(ctx.req.headers["idempotency-key"]);
   const body = parseBody(ctx, agentLifecycleSchema);
+  if (
+    (body.action === "resume" || body.action === "restart") &&
+    body.launchConfig !== undefined &&
+    ctx.req.caller?.devicePrincipal
+  ) {
+    return fail(403, "launchConfig is restricted to owner operator launches");
+  }
   if (!(await lifecycleTargetOwned(ctx.deps, agentId, body.sessionId))) {
     return fail(404, `session ${body.sessionId} is not a runtime of agent ${agentId}`, "not_found");
   }
@@ -1732,13 +2123,25 @@ export const postAgentLifecycle: Handler = async (ctx) => {
   if (!commands.enqueue) return fail(503, "durable lifecycle command ingress unavailable");
   const request: StopRequest | RestartRequest | ReviveRequest | RecoverRequest = body.action === "recover"
     ? { sessionId: body.sessionId, expectedRevision: body.expectedRevision }
-    : { sessionId: body.sessionId };
+    : (body.action === "resume" || body.action === "restart") && body.launchConfig !== undefined
+      ? { sessionId: body.sessionId, launchConfig: body.launchConfig }
+      : { sessionId: body.sessionId };
   const receipt = await commands.enqueue(
     LIFECYCLE_KIND_BY_ACTION[body.action],
     request,
     ctx.req.caller,
     idempotencyKey === undefined ? {} : { idempotencyKey },
   );
+  if (body.action === "restart" || body.action === "resume" || body.action === "recover") {
+    const tracker = ctx.deps.memoryTracker ?? defaultAdminMemoryTracker;
+    tracker.recordRestart({
+      agentId,
+      atMs: ctx.deps.now ? ctx.deps.now() : Date.now(),
+      trigger: "manual",
+      reason: "user",
+      actor: ctx.req.caller?.name ?? null,
+    });
+  }
   watchLifecycleSettlement(ctx.deps, ctx.req.caller, receipt.commandId, agentId, body.sessionId, body.action);
   return ok({ ...receipt, sessionId: body.sessionId }, 202);
 };
@@ -2629,6 +3032,102 @@ export const deleteTransportSecret: Handler = async ({ deps, params }) => {
   return ok(await removeTransportSecret(await deps.canonicalDb(), params.key ?? ""));
 };
 
+function secretReferenceLabel(key: string): string {
+  const raw = key.replace(/^secret:\/\//, "").replace(/[_-]+/g, " ").trim();
+  if (!raw) return key;
+  return raw.charAt(0).toUpperCase() + raw.slice(1);
+}
+
+/**
+ * T-1530: Secrets vault inventory (names/refs only — NEVER values, lengths,
+ * hashes, or previews).
+ */
+export const getAdminSecrets: Handler = async ({ deps, req }) => {
+  if (!deps.canonicalDb) throw new GatewayError(503, "canonical Gateway store is unavailable");
+  if (req.caller?.devicePrincipal || req.caller?.access === "peer") {
+    return fail(403, "admin authority required");
+  }
+  const keys = await listTransportSecretKeys(await deps.canonicalDb());
+  const secrets = keys.map((key) => ({
+    ref: key.startsWith("secret://") ? key : `secret://${key}`,
+    label: secretReferenceLabel(key),
+    linked: true,
+    usedBy: [{ kind: "transport" as const, label: "Transport" }],
+    agents: [] as Array<{ agentId: string; name: string; project: string | null }>,
+  }));
+  return ok({ secrets });
+};
+
+/**
+ * T-1529: Observed proxy activity (bucketed request/error counts + active
+ * session routes, strictly body-free and credential-free).
+ */
+export const getAdminProxyActivity: Handler = async ({ deps, req }) => {
+  await waitIfBootstrapping(deps);
+  if (req.caller?.devicePrincipal || req.caller?.access === "peer") {
+    return fail(403, "admin authority required");
+  }
+  const bucket = parseProxyActivityBucket(req.query.bucket);
+  if (!bucket) {
+    return fail(400, "bucket must be 5m, 30m, or 1h");
+  }
+  const windowHours = intParam(req.query.windowHours);
+  const rawAgent = (req.query.agentId ?? req.query.agent ?? req.query.name)?.trim() || undefined;
+  let filterAgentId = rawAgent;
+  if (rawAgent && !rawAgent.startsWith("a_")) {
+    const resolved = await resolveDeviceAgentId(deps, rawAgent);
+    if (resolved) filterAgentId = resolved;
+  }
+
+  const members = deps.nowStore
+    ? deps.nowStore.getMembers({ includeOffline: true }).map((m) => ({
+        agentId: m.agentId ?? null,
+        sessionId: m.sessionId ?? null,
+        name: m.name ?? null,
+        remote: Boolean(m.remote),
+      }))
+    : [];
+  const runtimes = deps.nowStore
+    ? deps.nowStore.getRuntimes({ includeStopped: true }).map((rt) => ({
+        runtimeId: rt.runtimeId ?? null,
+        agentId: rt.agentId ?? null,
+        name: rt.name ?? null,
+        harness: rt.harness ?? null,
+        active: rt.active,
+        stoppedAt: rt.stoppedAt ?? null,
+        startedAt: rt.startedAt ?? null,
+        remote: Boolean(rt.remote),
+      }))
+    : [];
+
+  return ok(
+    queryAdminProxyActivity({
+      nexusHome: deps.proxyNexusHome,
+      windowHours,
+      bucket,
+      agentId: filterAgentId,
+      nowMs: deps.now ? deps.now() : Date.now(),
+      runtimes,
+      members,
+    }),
+  );
+};
+
+/**
+ * T-1529: Read-only effective model-traffic proxy routing and interception policy.
+ */
+export const getAdminProxyPolicy: Handler = async ({ deps, req }) => {
+  if (req.caller?.devicePrincipal || req.caller?.access === "peer") {
+    return fail(403, "admin authority required");
+  }
+  return ok(
+    resolveEffectiveProxyPolicy({
+      nexusHome: deps.proxyNexusHome,
+      env: deps.proxyEnv,
+    }),
+  );
+};
+
 /** HTTP and socket subscriptions share this handler. Only the destination resolves a name. */
 export function consumerOperation(operation: string): Handler {
   return async ({ req, deps }) => {
@@ -2721,6 +3220,115 @@ function parseAgentMemoryId(raw: string | undefined): string {
   }
   return raw;
 }
+
+export const getAdminMemoryUsage: Handler = async ({ deps, req }) => {
+  await waitIfBootstrapping(deps);
+  if (req.caller?.devicePrincipal || req.caller?.access === "peer") {
+    return fail(403, "admin authority required");
+  }
+  const nowMs = deps.now ? deps.now() : Date.now();
+  const windowHours = intParam(req.query.windowHours);
+  const rawAgent = (req.query.agentId ?? req.query.agent ?? req.query.name)?.trim() || undefined;
+  let filterAgentId = rawAgent;
+  if (rawAgent && !rawAgent.startsWith("a_")) {
+    const resolved = await resolveDeviceAgentId(deps, rawAgent);
+    if (resolved) filterAgentId = resolved;
+  }
+
+  let settings: AgentMemorySettingsLike | null = null;
+  if (deps.daemonQuery) {
+    try {
+      settings = (await deps.daemonQuery(
+        "local.settings.agentMemory.get",
+        {},
+        req.caller,
+      )) as AgentMemorySettingsLike;
+    } catch {
+      settings = null;
+    }
+  }
+
+  let liveBytesByAgent: Record<string, number> = {};
+  if (deps.fetchAgentMemoryBytes) {
+    try {
+      liveBytesByAgent = (await deps.fetchAgentMemoryBytes()) ?? {};
+    } catch {
+      liveBytesByAgent = {};
+    }
+  }
+
+  const roster: MemoryRosterEntry[] = [];
+  const seen = new Set<string>();
+  if (deps.nowStore) {
+    for (const m of deps.nowStore.getMembers({ includeOffline: true })) {
+      if (m.remote || !m.agentId || m.kind !== "agent") continue;
+      seen.add(m.agentId);
+      const presence = (m.presence ?? "").toLowerCase();
+      const state: MemoryAgentState =
+        presence === "busy" ? "running" : presence === "online" ? "idle" : "stopped";
+      const bytes = liveBytesByAgent[m.agentId];
+      roster.push({
+        agentId: m.agentId,
+        name: m.name || m.agentId,
+        harness: m.agent ?? null,
+        state,
+        currentBytes: typeof bytes === "number" ? bytes : null,
+      });
+    }
+  } else if (deps.canonicalDb) {
+    try {
+      const store = await deps.canonicalDb();
+      const res = await store.execute(
+        `SELECT d.agent_id, d.name, d.tier, m.metadata_json, r.harness, r.status
+         FROM identities_directory_v1 d
+         LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id
+         LEFT JOIN core_shared_runtime_status_v1 r ON r.agent_id = d.agent_id
+         WHERE d.agent_id IS NOT NULL`,
+      );
+      for (const row of res.rows) {
+        let metaRole = "";
+        if (typeof row.metadata_json === "string") {
+          try {
+            const parsed = JSON.parse(row.metadata_json) as Record<string, unknown>;
+            if (typeof parsed.role === "string") metaRole = parsed.role.trim().toLowerCase();
+            else if (typeof parsed.kind === "string") metaRole = parsed.kind.trim().toLowerCase();
+          } catch {
+            // Ignore malformed metadata JSON on best-effort memory roster.
+          }
+        }
+        const tierRole = typeof row.tier === "string" ? row.tier.trim().toLowerCase() : "";
+        if (metaRole === "human" || tierRole === "human") continue;
+        const aid = typeof row.agent_id === "string" ? row.agent_id.trim() : "";
+        if (!aid || seen.has(aid)) continue;
+        seen.add(aid);
+        const st = typeof row.status === "string" ? row.status.trim().toLowerCase() : "";
+        const state: MemoryAgentState =
+          st === "busy" ? "running" : st === "online" ? "idle" : "stopped";
+        const bytes = liveBytesByAgent[aid];
+        roster.push({
+          agentId: aid,
+          name: (typeof row.name === "string" && row.name.trim()) || aid,
+          harness: typeof row.harness === "string" ? row.harness : null,
+          state,
+          currentBytes: typeof bytes === "number" ? bytes : null,
+        });
+      }
+    } catch {
+      // Best-effort roster fallback.
+    }
+  }
+
+  const tracker = deps.memoryTracker ?? defaultAdminMemoryTracker;
+  return ok(
+    tracker.snapshot({
+      nowMs,
+      windowHours,
+      agentId: filterAgentId,
+      roster,
+      settings,
+    }),
+  );
+};
 
 export const getAdminAgentMemory: Handler = async ({ deps, req }) => {
   if (!deps.daemonQuery) {
@@ -2975,6 +3583,7 @@ export const getLinks: Handler = async ({ deps }) => {
       ...(nodeIdError !== undefined ? { nodeIdError } : {}),
       ownerName: manager.localOwnerName,
       fingerprint: manager.localFingerprint,
+      ...(manager.localNexusVersion ? { localNexusVersion: manager.localNexusVersion } : {}),
       links: links.map((link) => ({
         ...link,
         inUse: manager.getActiveSessionPresence({ node: link.node }),
@@ -3007,6 +3616,7 @@ export const getLinkDetail: Handler = async ({ deps, params }) => {
   ]);
   return ok({
     link,
+    ...(manager.localNexusVersion ? { localNexusVersion: manager.localNexusVersion } : {}),
     sharedThreads,
     remoteAgents,
     inUse: manager.getActiveSessionPresence({ node }),
@@ -3329,6 +3939,30 @@ export const getSessionHitlStatus: Handler = async ({ deps, params, req }) => {
     pendingCount,
     updatedAt: Date.now(),
   });
+};
+
+export const getLinkRelay: Handler = async ({ deps }) => {
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  return ok(await manager.getRelayConfig());
+};
+
+export const putLinkRelay: Handler = async ({ deps, ...rest }) => {
+  const body = parseBody({ deps, ...rest }, peerLinkRelayUpdateSchema);
+  const manager = deps.peerLinks?.() ?? gatewayPeerLinkManager();
+  if (!manager) {
+    return fail(503, "Gateway peer link manager is unavailable", "service_unavailable");
+  }
+  try {
+    return ok(await manager.updateRelayConfig(body));
+  } catch (error) {
+    if (error instanceof PeerLinkError) {
+      return fail(error.status, error.message, error.code, error.extra);
+    }
+    throw error;
+  }
 };
 
 export const deleteLink: Handler = async ({ deps, params }) => {

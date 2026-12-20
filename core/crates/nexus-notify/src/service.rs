@@ -422,6 +422,7 @@ impl Notify {
             provenance,
             created_at,
             auto_reply: false,
+            relay: None,
         };
         match Messages::new(&self.store).insert(&msg).await {
             Ok(message_id) => Ok((message_id, true)),

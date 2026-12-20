@@ -35,7 +35,7 @@ const TOKEN_PREFIX: Record<CredentialKind, string> = {
 };
 
 export const CREDENTIALS_SCHEMA: string[] = [
-  `CREATE TABLE IF NOT EXISTS credentials (
+  `CREATE TABLE IF NOT EXISTS gateway_credentials (
     credential_id TEXT PRIMARY KEY,
     principal_id TEXT NOT NULL,
     kind TEXT NOT NULL CHECK (kind IN ('bearer', 'refresh', 'human', 'device', 'script')),
@@ -47,7 +47,7 @@ export const CREDENTIALS_SCHEMA: string[] = [
     last_used_at INTEGER,
     metadata_json TEXT NOT NULL DEFAULT '{}'
   )`,
-  `CREATE INDEX IF NOT EXISTS idx_credentials_principal ON credentials(principal_id, kind)`,
+  `CREATE INDEX IF NOT EXISTS idx_gateway_credentials_principal ON gateway_credentials(principal_id, kind)`,
 ];
 
 /** Anything with `execute`: a Client or an open transaction. */
@@ -106,7 +106,7 @@ export async function mintCredential(
   const metadata = input.metadata ?? {};
   const secretHash = hashCredentialSecret(token);
   await db.execute({
-    sql: `INSERT INTO credentials
+    sql: `INSERT INTO gateway_credentials
             (credential_id, principal_id, kind, secret_hash, scopes_json, expires_at,
              revoked_at, created_at, last_used_at, metadata_json)
           VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, ?)`,
@@ -147,7 +147,7 @@ export async function lookupCredential(
   const res = await db.execute({
     sql: `SELECT credential_id, principal_id, kind, secret_hash, scopes_json, expires_at,
                  revoked_at, created_at, last_used_at, metadata_json
-          FROM credentials WHERE secret_hash = ? LIMIT 1`,
+          FROM gateway_credentials WHERE secret_hash = ? LIMIT 1`,
     args: [hashCredentialSecret(token)],
   });
   const row = res.rows[0];
@@ -176,7 +176,7 @@ export async function revokeCredential(
   now: number,
 ): Promise<boolean> {
   const res = await db.execute({
-    sql: "UPDATE credentials SET revoked_at = COALESCE(revoked_at, ?) WHERE credential_id = ?",
+    sql: "UPDATE gateway_credentials SET revoked_at = COALESCE(revoked_at, ?) WHERE credential_id = ?",
     args: [now, credentialId],
   });
   return Number(res.rowsAffected) > 0;
@@ -189,7 +189,7 @@ export async function revokeCredentialFamily(
   now: number,
 ): Promise<void> {
   await db.execute({
-    sql: `UPDATE credentials SET revoked_at = COALESCE(revoked_at, ?)
+    sql: `UPDATE gateway_credentials SET revoked_at = COALESCE(revoked_at, ?)
           WHERE kind IN ('bearer', 'refresh')
             AND json_extract(metadata_json, '$.family_id') = ?`,
     args: [now, familyId],
@@ -200,9 +200,24 @@ export async function touchCredential(
   db: CredentialDb,
   credentialId: string,
   now: number,
+  expiresAt?: number,
 ): Promise<void> {
+  if (typeof expiresAt === "number" && Number.isFinite(expiresAt)) {
+    await db.execute({
+      sql: `UPDATE gateway_credentials
+            SET last_used_at = ?,
+                expires_at = CASE
+                  WHEN expires_at IS NULL THEN NULL
+                  WHEN expires_at < ? THEN ?
+                  ELSE expires_at
+                END
+            WHERE credential_id = ?`,
+      args: [now, expiresAt, expiresAt, credentialId],
+    });
+    return;
+  }
   await db.execute({
-    sql: "UPDATE credentials SET last_used_at = ? WHERE credential_id = ?",
+    sql: "UPDATE gateway_credentials SET last_used_at = ? WHERE credential_id = ?",
     args: [now, credentialId],
   });
 }
@@ -264,9 +279,9 @@ export async function migrateLegacyCredentials(
   db: CredentialDb,
   now: number = Date.now(),
 ): Promise<void> {
-  if (await tableHas(db, "rest_bearer_token")) {
+  if (await tableHas(db, "gateway_rest_bearer_token")) {
     await db.execute({
-      sql: `INSERT OR IGNORE INTO credentials
+      sql: `INSERT OR IGNORE INTO gateway_credentials
               (credential_id, principal_id, kind, secret_hash, scopes_json, expires_at,
                revoked_at, created_at, last_used_at, metadata_json)
             SELECT token_id,
@@ -291,11 +306,11 @@ export async function migrateLegacyCredentials(
                      'actor_client_key', actor_client_key,
                      'refresh_expires_at', refresh_expires_at
                    )
-            FROM rest_bearer_token`,
+            FROM gateway_rest_bearer_token`,
       args: [],
     });
     await db.execute({
-      sql: `INSERT OR IGNORE INTO credentials
+      sql: `INSERT OR IGNORE INTO gateway_credentials
               (credential_id, principal_id, kind, secret_hash, scopes_json, expires_at,
                revoked_at, created_at, last_used_at, metadata_json)
             SELECT token_id || '_r',
@@ -308,29 +323,29 @@ export async function migrateLegacyCredentials(
                    created_at,
                    last_used_at,
                    json_object('token_id', token_id, 'family_id', family_id)
-            FROM rest_bearer_token`,
+            FROM gateway_rest_bearer_token`,
       args: [],
     });
-    await db.execute({ sql: "DELETE FROM rest_bearer_token", args: [] });
+    await db.execute({ sql: "DELETE FROM gateway_rest_bearer_token", args: [] });
   }
 
-  if (await tableHas(db, "device_sessions")) {
+  if (await tableHas(db, "gateway_device_sessions")) {
     await db.execute({
-      sql: `INSERT OR IGNORE INTO credentials
+      sql: `INSERT OR IGNORE INTO gateway_credentials
               (credential_id, principal_id, kind, secret_hash, scopes_json, expires_at,
                revoked_at, created_at, last_used_at, metadata_json)
             SELECT session_id, device_id, 'device', token_hash, '[]', expires_at, revoked_at,
                    created_at, last_seen_at, json_object('device_id', device_id)
-            FROM device_sessions`,
+            FROM gateway_device_sessions`,
       args: [],
     });
   }
 
-  if (await tableHas(db, "human_session")) {
+  if (await tableHas(db, "gateway_human_session")) {
     const legacy = await db.execute({
       sql: `SELECT cookie_token, human_user_id, principal_id, created_at
-            FROM human_session
-            WHERE cookie_token NOT IN (SELECT credential_id FROM credentials WHERE kind = 'human')`,
+            FROM gateway_human_session
+            WHERE cookie_token NOT IN (SELECT credential_id FROM gateway_credentials WHERE kind = 'human')`,
       args: [],
     });
     for (const row of legacy.rows) {
@@ -338,7 +353,7 @@ export async function migrateLegacyCredentials(
       const credentialId = `hc_${randomBytes(12).toString("base64url")}`;
       const principalId = row.principal_id == null ? "" : String(row.principal_id);
       await db.execute({
-        sql: `INSERT OR IGNORE INTO credentials
+        sql: `INSERT OR IGNORE INTO gateway_credentials
                 (credential_id, principal_id, kind, secret_hash, scopes_json, expires_at,
                  revoked_at, created_at, last_used_at, metadata_json)
               VALUES (?, ?, 'human', ?, '[]', ?, NULL, ?, NULL, ?)`,
@@ -352,24 +367,22 @@ export async function migrateLegacyCredentials(
         ],
       });
       await db.execute({
-        sql: "UPDATE human_session SET cookie_token = ?, client_key = '' WHERE cookie_token = ?",
+        sql: "UPDATE gateway_human_session SET cookie_token = ?, client_key = '' WHERE cookie_token = ?",
         args: [credentialId, cookie],
       });
     }
     // Rows scrubbed earlier by a previous run keep their (empty) client key; anything left over
     // from a half-finished run is cleared here.
     await db.execute({
-      sql: "UPDATE human_session SET client_key = '' WHERE client_key <> ''",
+      sql: "UPDATE gateway_human_session SET client_key = '' WHERE client_key <> ''",
       args: [],
     });
   }
 }
 
-/** Keeps `credentials` in step when a device session is revoked by any of the legacy code paths. */
-export const DEVICE_SESSION_REVOKE_TRIGGER = `CREATE TRIGGER IF NOT EXISTS trg_device_sessions_revoke_credential
-  AFTER UPDATE OF revoked_at ON device_sessions
-  WHEN NEW.revoked_at IS NOT NULL
-  BEGIN
-    UPDATE credentials SET revoked_at = COALESCE(revoked_at, NEW.revoked_at)
-    WHERE kind = 'device' AND credential_id = NEW.session_id;
-  END`;
+/**
+ * Legacy compatibility export kept for `store/migrations.ts` until final `store/` retirement.
+ * T-1868: device session revocation now revokes `gateway_credentials` atomically in the same
+ * write transaction/batch (`devices/store.ts` & `devices/replication.ts`) with zero SQLite triggers.
+ */
+export const DEVICE_SESSION_REVOKE_TRIGGER = "SELECT 1";

@@ -71,6 +71,10 @@ import {
   GatewayHookVerdictRepo,
   type HookVerdictStore,
 } from "../store/repos/hookVerdicts";
+import {
+  acquireLegacyConsumerOwnership,
+  type LegacyConsumerOwnerLease,
+} from "../store/legacyConsumerFence";
 
 const SUPPORTED_EVENTS = new Set<string>(HOOK_EVENTS);
 
@@ -101,6 +105,8 @@ export interface GatewayHookServiceOptions {
   blockingGate?: BlockingOutboundGate;
   /** Optional durable verdict store (defaults to GatewayHookVerdictRepo(db)). */
   verdictStore?: HookVerdictStore;
+  /** Optional explicit `processing_owner` SQLite lock path for cutover fence enforcement. */
+  ownerLockPath?: string;
 }
 
 export class GatewayHookService {
@@ -112,6 +118,7 @@ export class GatewayHookService {
   #receiptRetry: Promise<number> = Promise.resolve(0);
   #outboundFanout?: SessionFanoutHub;
   #outboundStart?: Promise<void>;
+  #ownerLease?: LegacyConsumerOwnerLease;
 
   constructor(
     readonly registry: HookRegistry,
@@ -124,9 +131,17 @@ export class GatewayHookService {
     readonly blockingGate?: BlockingOutboundGate,
     readonly verdictStore?: HookVerdictStore,
     readonly toolCallsDispatcher?: ToolCallsHookDispatcher,
+    private readonly db?: Client,
+    private readonly ownerLockPath?: string,
   ) {}
 
   async start(): Promise<void> {
+    if (this.db) {
+      this.#ownerLease = await acquireLegacyConsumerOwnership({
+        db: this.db,
+        ...(this.ownerLockPath ? { ownerLockPath: this.ownerLockPath } : {}),
+      });
+    }
     await this.receiptProcessor.start();
     await this.toolCallsDispatcher?.start();
     if (this.blockingGate) {
@@ -293,6 +308,10 @@ export class GatewayHookService {
     await attempt(() => this.engine.settled());
     await attempt(() => this.#receiptRetry);
     await attempt(() => this.receiptProcessor.close());
+    await attempt(() => {
+      this.#ownerLease?.release();
+      this.#ownerLease = undefined;
+    });
     if (failures.length > 0) throw new AggregateError(failures, "gateway_hook_service_close_failed");
   }
 
@@ -375,23 +394,72 @@ export async function createGatewayHookService(
     if (cached && ts - cached.at < 30_000) return cached.meta;
     let meta: ToolCallAgentMeta | undefined;
     try {
-      const idRes = agentId
-        ? await options.db.execute({
-            sql: "SELECT name FROM identities WHERE agent_id = ? LIMIT 1",
+      let agentName: string | undefined;
+      let activeSessionId: string | undefined;
+      if (agentId) {
+        try {
+          const idRes = await options.db.execute({
+            sql: "SELECT name, active_session_id FROM identities_directory_v1 WHERE agent_id = ? LIMIT 1",
             args: [agentId],
-          })
-        : undefined;
-      const rtRes = sessionId
-        ? await options.db.execute({
-            sql: "SELECT harness, cwd FROM runtime_descriptors WHERE session_id = ? OR agent_id = ? ORDER BY updated_at DESC LIMIT 1",
-            args: [sessionId, agentId],
-          })
-        : undefined;
-      const nameRow = idRes?.rows[0];
-      const rtRow = rtRes?.rows[0];
-      const agentName = typeof nameRow?.name === "string" && nameRow.name.trim() ? nameRow.name.trim() : undefined;
-      const harness = typeof rtRow?.harness === "string" && rtRow.harness.trim() ? rtRow.harness.trim() : undefined;
-      const cwd = typeof rtRow?.cwd === "string" && rtRow.cwd.trim() ? rtRow.cwd.trim() : undefined;
+          });
+          const nameRow = idRes.rows[0];
+          if (typeof nameRow?.name === "string" && nameRow.name.trim()) {
+            agentName = nameRow.name.trim();
+          }
+          if (typeof nameRow?.active_session_id === "string" && nameRow.active_session_id.trim()) {
+            activeSessionId = nameRow.active_session_id.trim();
+          }
+        } catch {
+          // `identities_directory_v1` is an optional plugin view.
+        }
+      }
+      const lookupSessionId = sessionId || activeSessionId || "";
+      let harness: string | undefined;
+      let cwd: string | undefined;
+      if (lookupSessionId || agentId) {
+        try {
+          const sessRes = await options.db.execute({
+            sql: `SELECT name, harness, cwd
+                  FROM core_shared_sessions_v1
+                  WHERE session_id = ? OR agent_id = ?
+                  ORDER BY CASE WHEN session_id = ? THEN 0 ELSE 1 END, active DESC, started_at DESC
+                  LIMIT 1`,
+            args: [lookupSessionId, agentId, lookupSessionId],
+          });
+          const sessRow = sessRes.rows[0];
+          if (!agentName && typeof sessRow?.name === "string" && sessRow.name.trim()) {
+            agentName = sessRow.name.trim();
+          }
+          if (typeof sessRow?.harness === "string" && sessRow.harness.trim()) {
+            harness = sessRow.harness.trim();
+          }
+          if (typeof sessRow?.cwd === "string" && sessRow.cwd.trim()) {
+            cwd = sessRow.cwd.trim();
+          }
+        } catch {
+          // Fall through to core_shared_runtime_status_v1 if needed.
+        }
+      }
+      if (!harness && (lookupSessionId || agentId)) {
+        try {
+          const rtRes = await options.db.execute({
+            sql: `SELECT r.harness
+                  FROM core_shared_runtime_status_v1 r
+                  WHERE r.session_id = ? OR r.runtime_id = ? OR r.agent_id = ?
+                  ORDER BY CASE WHEN r.session_id = ? OR r.runtime_id = ? THEN 0 ELSE 1 END,
+                           r.updated_at DESC,
+                           r.runtime_id ASC
+                  LIMIT 1`,
+            args: [lookupSessionId, lookupSessionId, agentId, lookupSessionId, lookupSessionId],
+          });
+          const rtRow = rtRes.rows[0];
+          if (typeof rtRow?.harness === "string" && rtRow.harness.trim()) {
+            harness = rtRow.harness.trim();
+          }
+        } catch {
+          // Ignore unavailable view.
+        }
+      }
       if (agentName || harness || cwd) {
         meta = { ...(agentName ? { agentName } : {}), ...(harness ? { harness } : {}), ...(cwd ? { cwd } : {}) };
       }
@@ -436,6 +504,8 @@ export async function createGatewayHookService(
     options.blockingGate,
     verdictStore,
     toolCallsDispatcher,
+    options.db,
+    options.ownerLockPath,
   );
   try {
     await service.start();
@@ -670,7 +740,13 @@ function resolveNexusHome(env: NodeJS.ProcessEnv = process.env): string {
 let processService: Promise<GatewayHookService> | undefined;
 
 export function startGatewayHookService(): Promise<GatewayHookService> {
-  processService ??= startProcessHookService();
+  if (!processService) {
+    const pending = startProcessHookService().catch((error) => {
+      if (processService === pending) processService = undefined;
+      throw error;
+    });
+    processService = pending;
+  }
   return processService;
 }
 

@@ -1,0 +1,235 @@
+{
+  "schemaVersion": 2,
+  "id": "gateway",
+  "package": "@egregore/nexus-gateway",
+  "displayName": "Nexus Gateway",
+  "summary": "Over-the-wire remote access, device pairing, relay, and IM bridge server",
+  "version": "0.3.0",
+  "tier": "privileged",
+  "cliSubcommand": null,
+  "commands": [],
+  "binary": "scripts/nexus-gateway.mjs",
+  "stateDir": "gateway-plugin",
+  "requires": {
+    "minNexusVersion": "0.2.5"
+  },
+  "dependencies": [
+    { "plugin": "identities", "optional": true },
+    { "plugin": "accounts", "optional": true },
+    { "plugin": "proxy", "optional": true }
+  ],
+  "storage": {
+    "prefix": "gateway_",
+    "volatile": false,
+    "tables": {
+      "gateway_schema_migrations": { "retention": "keep" },
+      "gateway_credentials": { "retention": "keep" },
+      "gateway_human_user": { "retention": "keep" },
+      "gateway_human_session": { "retention": "keep" },
+      "gateway_rest_bearer_token": { "retention": "keep" },
+      "gateway_principals": { "retention": "keep" },
+      "gateway_principal_aliases": { "retention": "keep" },
+      "gateway_peer_links": { "retention": "keep" },
+      "gateway_peer_retired_labels": { "retention": "keep" },
+      "gateway_peer_remote_agents": { "retention": "keep" },
+      "gateway_peer_shared_threads": { "retention": "keep" },
+      "gateway_peer_grants": { "retention": "keep" },
+      "gateway_peer_invites": { "retention": "keep" },
+      "gateway_peer_relay_members": { "retention": "keep" },
+      "gateway_peer_relay_state": { "retention": "keep" },
+      "gateway_peer_relay_nodes": { "retention": "keep" },
+      "gateway_remote_tunnel_nodes": { "retention": "keep" },
+      "gateway_im_accounts": { "retention": "keep" },
+      "gateway_im_rooms": { "retention": "keep" },
+      "gateway_im_identity_links": { "retention": "keep" },
+      "gateway_im_policy": { "retention": "keep" },
+      "gateway_transport_lane_bindings": { "retention": "keep" },
+      "gateway_transport_secrets": { "retention": "keep" },
+      "gateway_owner_devices": { "retention": "keep" },
+      "gateway_device_enrollments": { "retention": "keep" },
+      "gateway_device_grants": { "retention": "keep" },
+      "gateway_device_sessions": { "retention": "keep" },
+      "gateway_remote_access_policy": { "retention": "keep" },
+      "gateway_id_sequences": { "retention": "keep" },
+      "gateway_subject_bindings": { "retention": "keep" },
+      "gateway_mcp_acl": { "retention": "keep" },
+      "gateway_processing_jobs": { "retention": "keep" },
+      "gateway_processing_handoffs": { "retention": "keep" },
+      "gateway_projection_cursors": { "retention": "keep" },
+      "gateway_durable_queue_meta": { "retention": "keep" },
+      "gateway_ingress": { "retention": "14d", "timestampColumn": "created_at" },
+      "gateway_access_audit": { "retention": "14d", "timestampColumn": "occurred_at" },
+      "gateway_device_challenges": { "retention": "14d", "timestampColumn": "created_at" },
+      "gateway_hook_verdicts": { "retention": "14d", "timestampColumn": "created_ms" },
+      "gateway_hook_pipeline_evaluations": { "retention": "14d", "timestampColumn": "started_at" },
+      "gateway_hook_handler_executions": { "retention": "14d", "timestampColumn": "started_at" },
+      "gateway_hook_receipt_completion": { "retention": "14d", "timestampColumn": "claimed_at" },
+      "gateway_hook_receipt_merge_inflight": { "retention": "14d", "timestampColumn": "acquired_at" },
+      "gateway_hotcache_cursors": { "retention": "14d", "timestampColumn": "updated_ms" },
+      "gateway_hotcache_gaps": { "retention": "14d", "timestampColumn": "to_ms" },
+      "gateway_mcp_acl_audit": { "retention": "14d", "timestampColumn": "at" },
+      "gateway_mcp_access_denials": { "retention": "14d", "timestampColumn": "at" },
+      "gateway_notifications": { "retention": "14d", "timestampColumn": "created_at" },
+      "gateway_notification_reads": { "retention": "14d", "timestampColumn": "read_at" },
+      "gateway_peer_thread_deliveries": { "retention": "14d", "timestampColumn": "created_at" },
+      "gateway_peer_dm_deliveries": { "retention": "14d", "timestampColumn": "created_at" },
+      "gateway_peer_dm_outbox": { "retention": "14d", "timestampColumn": "created_at" },
+      "gateway_peer_delivery_failures": { "retention": "14d", "timestampColumn": "created_at" },
+      "gateway_peer_messages": { "retention": "14d", "timestampColumn": "created_at" },
+      "gateway_after_commit_obligations": { "retention": "keep" },
+      "gateway_durable_events": { "retention": "14d", "timestampColumn": "occurred_at" },
+      "gateway_transport_ingress": { "retention": "14d", "timestampColumn": "received_at" },
+      "gateway_transport_outbox": { "retention": "14d", "timestampColumn": "created_at" }
+    },
+    "ownedFiles": [
+      {
+        "file": "stream.db",
+        "format": "sqlite_wal",
+        "mode": "single_writer",
+        "purpose": "Remote-viewer live session snapshots and resume cursors only (50-100ms batched writes, zero wholesale token persistence)",
+        "retention": "24h"
+      }
+    ],
+    "exports": [],
+    "consumes": [
+      {
+        "plugin": "core",
+        "name": "core_shared_sessions_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": false
+      },
+      {
+        "plugin": "core",
+        "name": "core_shared_delivery_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": false
+      },
+      {
+        "plugin": "core",
+        "name": "core_shared_thread_messages_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": false
+      },
+      {
+        "plugin": "core",
+        "name": "core_shared_delivery_receipts_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": false
+      },
+      {
+        "plugin": "core",
+        "name": "core_shared_threads_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": false
+      },
+      {
+        "plugin": "core",
+        "name": "core_shared_thread_members_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": false
+      },
+      {
+        "plugin": "core",
+        "name": "core_shared_topics_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": false
+      },
+      {
+        "plugin": "core",
+        "name": "core_shared_topic_subscriptions_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": false
+      },
+      {
+        "plugin": "core",
+        "name": "core_shared_runtime_status_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": false
+      },
+      {
+        "plugin": "identities",
+        "name": "identities_directory_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": true
+      },
+      {
+        "plugin": "identities",
+        "name": "identities_metadata_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": true
+      },
+      {
+        "plugin": "identities",
+        "name": "identities_subject_bindings_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": true
+      },
+      {
+        "plugin": "identities",
+        "name": "identities_mcp_acl_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": true
+      },
+      {
+        "plugin": "identities",
+        "name": "identities_mcp_acl_audit_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": true
+      },
+      {
+        "plugin": "identities",
+        "name": "identities_mcp_access_denials_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": true
+      },
+      {
+        "plugin": "accounts",
+        "name": "accounts_references_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": true
+      },
+      {
+        "plugin": "accounts",
+        "name": "accounts_bindings_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": true
+      },
+      {
+        "plugin": "proxy",
+        "name": "proxy_routes_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": true
+      }
+    ]
+  },
+  "provides": [],
+  "lifecycleStates": [],
+  "lifecycle": {
+    "onEnable": [],
+    "onUpgrade": [],
+    "onDisable": [],
+    "onRemove": []
+  },
+  "capabilities": ["gateway.remote"],
+  "files": {
+    "scripts/nexus-gateway.mjs": "__REPLACE_WITH_64_HEX_SHA256__"
+  }
+}

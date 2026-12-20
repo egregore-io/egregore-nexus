@@ -19,6 +19,8 @@ import type { ResolvedDaemonReplyTarget } from "@server/daemon/ipc";
 import type { McpHubClient } from "@server/mcp/hubClient";
 import type { McpAclStore, McpRoleResolver } from "@server/mcp/acl";
 import type { GatewayNowStore } from "@server/now/nowStore.mjs";
+import type { AccountsProviderPort } from "@server/accounts/provider";
+import type { AccountLoginManager } from "@server/accounts/loginManager";
 
 /** Credential facet that produced the gateway caller Principal. */
 export type CredentialFacet =
@@ -206,10 +208,33 @@ export interface TransportCapabilityProvider {
  * a getter over `createReadDb()`. This keeps the router pure and the translation
  * targets swappable.
  */
+export interface RecentSubagentSummary {
+  id: string;
+  who: string;
+  kind: string;
+  task?: string;
+  model?: string;
+  runtimeId: string;
+  agentId?: string;
+  agentName?: string;
+  startedAt: number;
+  finishedAt: number;
+  durationMs: number;
+  status: "completed" | "stopped";
+  live: false;
+}
+
 export interface ApiDeps {
   sendNowAvailable?: () => Promise<boolean>;
+  agentAvatarAvailable?: () => Promise<boolean>;
   /** Best-effort daemon query returning live subagents keyed by runtimeId. */
   fetchRuntimeSubagents?: () => Promise<Record<string, RuntimeSubagentSummary[]>>;
+  /** Best-effort daemon query returning recently finished subagents (T-1523). */
+  fetchRecentSubagents?: (opts?: {
+    agentId?: string;
+    runtimeId?: string;
+    limit?: number;
+  }) => Promise<RecentSubagentSummary[]>;
   /** Typed daemon query seam for settings and authenticated canonical metadata backfill.
    * T-1234 (2c): the caller is required. The daemon always learns which principal asked. */
   daemonQuery?: <T = unknown>(
@@ -226,6 +251,14 @@ export interface ApiDeps {
   messagePost?: MessagePostSender;
   /** Optional generic command sender for migrated writes. */
   commands?: CommandIntentSender;
+  /** Optional in-memory tracker for T-1526 `/api/v1/admin/memory` usage & restart history. */
+  memoryTracker?: import("./adminMemoryUsage").AdminMemoryTracker;
+  /** Optional provider of live per-agent RSS bytes for T-1526 (injectable for tests). */
+  fetchAgentMemoryBytes?: () => Promise<Record<string, number>>;
+  /** Optional NEXUS_HOME override for T-1529 `/api/v1/admin/proxy/*` (injectable for tests). */
+  proxyNexusHome?: string;
+  /** Optional env map override for T-1529 `/api/v1/admin/proxy/policy` (injectable for tests). */
+  proxyEnv?: NodeJS.ProcessEnv;
   /** The writable Gateway store that holds the one `credentials` table (script credentials). */
   credentialDb?: () => Promise<Pick<Client, "execute">>;
   /** Typed daemon identity seam for source metadata and HMAC credentials. */
@@ -287,6 +320,12 @@ export interface ApiDeps {
       lastPruneError: string | null;
     };
   } | undefined;
+  /** Optional neutral accounts provider port (T-1310 §9.3; defaults to plugin registry). */
+  accountsProvider?: AccountsProviderPort;
+  /** Optional account login flow supervisor (T-1811; defaults to process singleton). */
+  accountLoginManager?: AccountLoginManager;
+  /** Optional env override for registered login harness discovery (tests). */
+  loginHarnessEnv?: NodeJS.ProcessEnv;
   /** Live process-local transport host registry; absent means no configured host. */
   transportStates?: () => readonly TransportCapabilityProvider[];
   /** Live process-local peer link manager for two-node Gateway links. */

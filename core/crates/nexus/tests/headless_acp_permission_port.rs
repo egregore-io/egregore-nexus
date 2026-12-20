@@ -54,6 +54,7 @@ fn dm_batch(id: &str, body: &str) -> NexusBatch {
             body: body.into(),
             truncated: false,
             auto_reply: false,
+            relay: None,
         }],
         threads: vec![],
         dm_message_ids: vec![MessageId(id.into())],

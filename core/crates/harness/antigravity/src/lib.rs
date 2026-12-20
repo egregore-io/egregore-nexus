@@ -28,7 +28,7 @@ use std::sync::Arc;
 use nexus_harness_core::{
     native_harness_program, Harness, HarnessError, HarnessHookCapabilities, HarnessIdentity,
     HarnessLaunchSpec, HarnessMode, HeadedCommand, HeadedRuntimeKind, NativeProcessPlatform,
-    ResolvedTail, ResumeStyle, SlashCommand, SlashCommandAction,
+    ResolvedTail, ResumeStyle, SlashCommand, SlashCommandAction, SynchronousHookTranslator,
 };
 
 /// Canonical built-in harness token for Antigravity.
@@ -64,6 +64,10 @@ impl Harness for AntigravityHarness {
 
     fn hook_capabilities(&self, mode: HarnessMode) -> HarnessHookCapabilities {
         native::approval::agy_hook_capabilities(mode)
+    }
+
+    fn synchronous_hook_translator(&self) -> Option<Arc<dyn SynchronousHookTranslator>> {
+        Some(native::hook_adapter::antigravity_synchronous_hook_translator())
     }
 
     fn attach_backend(&self) -> Option<&'static str> {

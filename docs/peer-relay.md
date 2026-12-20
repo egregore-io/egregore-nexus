@@ -99,3 +99,17 @@ curl -fsS -b cookies.txt -X DELETE http://127.0.0.1:4100/api/v1/relay/members/<m
 - **Member authentication**: `listen` and `accept` connections require `Authorization: Bearer nxrelay_<secret>` matching an unrevoked `peer_relay_members` row (SHA-256 + `timingSafeEqual`), and `accept` must belong to the same member that owns the slot.
 - **Abuse bounds**: `4 MiB` max frame (`MAX_PEER_FRAME_BYTES`), `4` max listeners per member and `128` max total listeners (counting live and pending listener upgrades; same-slot replacement reuses its existing slot), `16` concurrent sessions per member, `4` pending dialers per slot, `64` max early frames and `1 MiB` max early bytes per pending dialer (`16 MiB` global pending byte budget; overflow closes dialer with `4413`), `8 MiB` max outbound socket `bufferedAmount` (overflow closes both spliced sides with `4413`, or closes a stalled listener with `4413` and the dialer with `4404`), `10 s` dialer accept timeout (`4408`), `60 s` idle timeout (`4408`), `2 MiB/s` rate cap with `4 MiB` burst (`4429`), and `256` max total sessions.
 - **Close codes**: `4401` (member revoked), `4403` (slot owned by another member), `4404` (slot/session unavailable), `4408` (accept/idle timeout), `4409` (slot replaced by same member), `4413` (pending or outbound buffer overflow), `4429` (rate limit / capacity exceeded).
+
+## Slow phone downloads
+
+The blind SNI relay keeps a closing stream in its existing capacity limit
+until the socket closes. It gives already queued ciphertext up to 120 seconds
+to flush. The one-second peer close grace starts only after writable finish.
+Relay shutdown still destroys outstanding sockets. Deploy this change on the
+relay host to protect both the web console and Lens.
+
+On the owning Gateway, Lens desktop reads retain their 15-second timeout while
+flowing. While the consumer pauses a response, the timeout becomes 45 seconds.
+The tunnel's 30-second credit stall cutoff still applies to unfinished writes.
+A client that stops reading may still need to retry. No wire protocol changes
+or additional grants are required.

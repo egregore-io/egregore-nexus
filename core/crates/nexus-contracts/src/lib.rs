@@ -69,6 +69,7 @@ pub mod acp;
 pub mod acp_ports;
 pub mod admin;
 pub mod agents;
+pub mod background_ops;
 pub mod batch;
 pub mod child_streams;
 pub mod daemon_ipc;
@@ -78,6 +79,7 @@ pub mod events;
 pub mod gateway_projection;
 pub mod harness;
 pub mod headed_models;
+pub mod history_ops;
 pub mod hook_decisions;
 pub mod hook_ports;
 pub mod hooks;
@@ -134,6 +136,8 @@ pub use agents::{
     AgentCredentialRevokeResponse, AgentListRequest, AgentListResponse, AgentOwnerTransferRequest,
     AgentOwnerTransferResponse, AgentRuntimeListRequest, AgentRuntimeListResponse,
     AgentRuntimeSummary, AgentShowRequest, AgentShowResponse, AgentSummary, RuntimeSubagentKind,
+    RecentSubagentStatus,
+    RecentSubagentSummary,
     RuntimeSubagentSummary,
 };
 pub use batch::{
@@ -173,11 +177,12 @@ pub use hooks::{
 pub use ids::{AgentId, CredentialId, MessageId, ProjectId, SessionId, ThreadId, TopicId};
 pub use launch_config::{
     deep_merge_json_overlay, LaunchConfig, LaunchGrantEffect, LaunchHubGrant, LaunchMcpServerSpec,
-    LaunchSkillSpec, LAUNCH_CONFIG_VERSION, MAX_LAUNCH_HUB_GRANTS, MAX_LAUNCH_MCP_ARGS,
-    MAX_LAUNCH_MCP_SERVERS, MAX_LAUNCH_SETTINGS_BYTES, MAX_LAUNCH_SETTINGS_DEPTH,
-    MAX_LAUNCH_SKILLS, MAX_LAUNCH_SKILL_BYTES,
+    LaunchSkillSpec, LaunchStandingInstructions, LAUNCH_CONFIG_VERSION, MAX_LAUNCH_HUB_GRANTS,
+    MAX_LAUNCH_INSTRUCTIONS_BYTES, MAX_LAUNCH_MCP_ARGS, MAX_LAUNCH_MCP_SERVERS,
+    MAX_LAUNCH_SETTINGS_BYTES, MAX_LAUNCH_SETTINGS_DEPTH, MAX_LAUNCH_SKILLS,
+    MAX_LAUNCH_SKILL_BYTES,
 };
-pub use message::{Message, Provenance, ProvenanceStamp, ReadRequest};
+pub use message::{Message, MessageRelay, Provenance, ProvenanceStamp, ReadRequest};
 pub use metadata::{
     MessageMetadataMergeRequest, MetadataEntityKind, MetadataGetRequest, MetadataResponse,
     MetadataSetRequest,

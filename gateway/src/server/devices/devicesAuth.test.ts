@@ -18,6 +18,7 @@ import {
 import { registerHuman } from "../identity/human";
 import { loadOrCreateNodeSigningIdentity } from "../peer/nodeIdentity";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
 import { seedSignedUpOwner } from "../../test/ownerFixture";
 import {
   canonicalDeviceAuthPayload,
@@ -33,6 +34,7 @@ import {
   listAccessAudit,
   readRemoteAccessPolicy,
   resolveActiveDeviceSession,
+  revokeDevice,
   updateRemoteAccessPolicy,
 } from "./store";
 
@@ -113,6 +115,7 @@ async function createTestEnv() {
   const db = createClient({ url: dbUrl });
   openDbs.push(db);
   await migrateGatewayStore(db);
+  await applyDomain2DurableTestSchema(db);
   await seedSignedUpOwner(db);
 
   let clock = Date.now();
@@ -1084,27 +1087,24 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
 
     const hash = createHash("sha256").update(token).digest("hex");
     const cred = (await env.db.execute({
-      sql: "SELECT credential_id, principal_id, kind, revoked_at FROM credentials WHERE secret_hash = ?",
+      sql: "SELECT credential_id, principal_id, kind, revoked_at FROM gateway_credentials WHERE secret_hash = ?",
       args: [hash],
     })).rows[0]!;
     expect(cred).toMatchObject({ kind: "device", principal_id: dev.device.deviceId, revoked_at: null });
     const session = (await env.db.execute({
-      sql: "SELECT session_id FROM device_sessions WHERE session_id = ?",
+      sql: "SELECT session_id FROM gateway_device_sessions WHERE session_id = ?",
       args: [String(cred.credential_id)],
     })).rows;
     expect(session).toHaveLength(1);
-    for (const table of ["credentials", "device_sessions"]) {
+    for (const table of ["gateway_credentials", "gateway_device_sessions"]) {
       const dump = JSON.stringify((await env.db.execute(`SELECT * FROM ${table}`)).rows.map((r) => Object.values(r)));
       expect(dump).not.toContain(token);
     }
     expect(await resolveActiveDeviceSession(env.db, { token, now: env.getClock() })).toMatchObject({ ok: true });
-    await env.db.execute({
-      sql: "UPDATE device_sessions SET revoked_at = ? WHERE session_id = ?",
-      args: [env.getClock(), String(cred.credential_id)],
-    });
+    await revokeDevice(env.db, { deviceId: dev.device.deviceId, now: env.getClock() });
     expect(await resolveActiveDeviceSession(env.db, { token, now: env.getClock() })).toMatchObject({ ok: false });
     expect(Number((await env.db.execute({
-      sql: "SELECT revoked_at FROM credentials WHERE secret_hash = ?",
+      sql: "SELECT revoked_at FROM gateway_credentials WHERE secret_hash = ?",
       args: [hash],
     })).rows[0]!.revoked_at)).toBe(env.getClock());
   });
@@ -1147,22 +1147,22 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
     );
     const { token } = (await verifyRes.json()) as { token: string };
 
-    // Active use at +10m refreshes last_activity_at.
+    // Active use at +20m and +8h stays active and slides expiry forward.
     const t0 = env.getClock();
-    env.setClock(t0 + 10 * 60_000);
-    expect((await resolveActiveDeviceSession(env.db, { token, now: env.getClock() })).ok).toBe(true);
-
-    // At +20m (10m since last activity, < 15m), still active.
     env.setClock(t0 + 20 * 60_000);
     expect((await resolveActiveDeviceSession(env.db, { token, now: env.getClock() })).ok).toBe(true);
 
-    // Idle for 15m (+35m total) -> rejected with device_session_idle_timeout.
-    env.setClock(t0 + 20 * 60_000 + DEFAULT_DEVICE_IDLE_TIMEOUT_MS);
+    env.setClock(t0 + 8 * 60 * 60_000);
+    expect((await resolveActiveDeviceSession(env.db, { token, now: env.getClock() })).ok).toBe(true);
+
+    // Idle for 30 days -> rejected with device_session_idle_timeout.
+    env.setClock(t0 + 8 * 60 * 60_000 + DEFAULT_DEVICE_IDLE_TIMEOUT_MS);
     const idleRes = await resolveActiveDeviceSession(env.db, { token, now: env.getClock() });
     expect(idleRes).toEqual({ ok: false, reason: "device_session_idle_timeout" });
 
-    // Fresh session kept alive every 10m still hits hard 8h max TTL.
-    env.setClock(t0 + 40 * 60_000);
+    // Fresh session kept alive weekly slides past the initial 30d TTL, while an unslid session
+    // past its explicit expires_at still fails with device_session_expired.
+    env.setClock(t0 + 8 * 60 * 60_000 + DEFAULT_DEVICE_IDLE_TIMEOUT_MS + 60_000);
     const ch2Res = await env.dispatch(
       new Request("https://node.remote.egregorelabs.io/api/v1/device-auth/challenge", {
         method: "POST",
@@ -1192,23 +1192,27 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
     );
     const { token: t2 } = (await v2Res.json()) as { token: string };
     const t2Start = env.getClock();
-    // Touch every 10m (< 15m idle) up to 7h55m -> stays active.
-    for (
-      let elapsed = 10 * 60_000;
-      elapsed < DEFAULT_DEVICE_SESSION_TTL_MS - 5 * 60_000;
-      elapsed += 10 * 60_000
-    ) {
-      env.setClock(t2Start + elapsed);
-      expect((await resolveActiveDeviceSession(env.db, { token: t2, now: env.getClock() })).ok).toBe(true);
-    }
-    env.setClock(t2Start + DEFAULT_DEVICE_SESSION_TTL_MS - 5 * 60_000);
+    // Touch at +15d and +35d (past original 30d TTL) -> sliding refresh keeps it active.
+    env.setClock(t2Start + 15 * 24 * 60 * 60_000);
     expect((await resolveActiveDeviceSession(env.db, { token: t2, now: env.getClock() })).ok).toBe(true);
-    // At 8h -> hard TTL expires even though idle was only 5m.
-    env.setClock(t2Start + DEFAULT_DEVICE_SESSION_TTL_MS);
-    expect(await resolveActiveDeviceSession(env.db, { token: t2, now: env.getClock() })).toEqual({
-      ok: false,
-      reason: "device_session_expired",
-    });
+    env.setClock(t2Start + 35 * 24 * 60 * 60_000);
+    const slid = await resolveActiveDeviceSession(env.db, { token: t2, now: env.getClock() });
+    expect(slid.ok).toBe(true);
+    // With slideTtlMs: 0 and advancing past slid expires_at -> device_session_expired.
+    if (slid.ok) {
+      env.setClock(slid.session.expiresAt);
+      expect(
+        await resolveActiveDeviceSession(env.db, {
+          token: t2,
+          now: env.getClock(),
+          idleTimeoutMs: DEFAULT_DEVICE_IDLE_TIMEOUT_MS * 2,
+          slideTtlMs: 0,
+        }),
+      ).toEqual({
+        ok: false,
+        reason: "device_session_expired",
+      });
+    }
   });
 
   it("refuses self-escalation, rejects approve/admin:* scopes, and enforces local-only admin anti-spoofing", async () => {
@@ -1433,6 +1437,7 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
     const reopened = createClient({ url: env.dbUrl });
     openDbs.push(reopened);
     await migrateGatewayStore(reopened);
+    await applyDomain2DurableTestSchema(reopened);
 
     const reopenedDispatch = makeDispatch({
       db: async () => reopened,
@@ -1555,6 +1560,7 @@ describe("owner devices pairing, crypto auth, anti-escalation, and persistence",
       const db = createClient({ url: pathToFileURL(join(folder, "gateway.db")).href });
       openDbs.push(db);
       await migrateGatewayStore(db);
+  await applyDomain2DurableTestSchema(db);
       await seedSignedUpOwner(db);
       const clock = 1_700_000_000_000;
       const signing = loadOrCreateNodeSigningIdentity({

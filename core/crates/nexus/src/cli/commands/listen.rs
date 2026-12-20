@@ -198,11 +198,22 @@ async fn subscribe_with_retry(
 }
 
 fn is_auth_failure(error: &ContractError) -> bool {
+    // T-1656: Fail fast on terminal auth / unregistered-client-key errors instead of retrying
+    // 10x with exponential backoff and exceeding service-agent subprocess timeouts.
+    if error.code == nexus_contracts::codes::UNAUTHORIZED
+        || error.code == nexus_contracts::codes::FORBIDDEN
+    {
+        return true;
+    }
     let message = error.message.to_lowercase();
     message.contains("unauthorized")
         || message.contains("authentication")
         || message.contains("key-rejected")
         || message.contains("key rejected")
+        || message.contains("client key is not registered")
+        || message.contains("stored agent id is not registered")
+        || message.contains("credential key has been revoked")
+        || message.contains("agent identity is archived")
 }
 
 async fn listen_legacy(client: &StoreClient, a: ListenArgs, json: bool) -> ExitCode {
@@ -366,4 +377,33 @@ fn render_batch(batch: &NexusBatch, json: bool) {
         ));
     }
     print_human(&s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_auth_failure_detects_unregistered_client_key_and_auth_codes() {
+        assert!(is_auth_failure(&ContractError {
+            code: nexus_contracts::codes::UNAUTHORIZED,
+            message: "daemon IPC caller client key is not registered".into(),
+        }));
+        assert!(is_auth_failure(&ContractError {
+            code: nexus_contracts::codes::FORBIDDEN,
+            message: "forbidden".into(),
+        }));
+        assert!(is_auth_failure(&ContractError {
+            code: nexus_contracts::codes::INTERNAL_ERROR,
+            message: "command intent caller client key is not registered".into(),
+        }));
+        assert!(is_auth_failure(&ContractError {
+            code: nexus_contracts::codes::INTERNAL_ERROR,
+            message: "daemon IPC caller agent identity is archived".into(),
+        }));
+        assert!(!is_auth_failure(&ContractError {
+            code: nexus_contracts::codes::INTERNAL_ERROR,
+            message: "temporary sqlite busy timeout".into(),
+        }));
+    }
 }

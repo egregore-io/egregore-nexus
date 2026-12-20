@@ -1,5 +1,6 @@
 import type { Client, Row } from "@libsql/client";
 import type { GatewayNowStore } from "../now/nowStore.mjs";
+import { callDaemonQuery, GATEWAY_SERVICE_IPC_CALLER } from "../daemon/ipc";
 import { readStoredModelReport } from "../projection/modelReport";
 import { readStoredSupervisionReport } from "../projection/supervisionReport";
 import { GatewayError } from "../api/http";
@@ -8,11 +9,22 @@ import {
   listProjectedRemoteAgents,
   type ProjectedRemoteAgentRow,
 } from "../peer/store";
-import { agentRoleChangeAuditStatement } from "../mcp/acl";
+import {
+  extractShortDeliveryError,
+  loadNotificationLookups,
+  loadPrimaryDeliveryByMessageIds,
+  resolveNotificationTargetEnrichment,
+  type NotificationDeliveryState,
+  type NotificationTargetKind,
+} from "./notificationsFeed";
+import { isClientMessageId } from "@server/messagePost/validate";
 
 import {
+  encodeMessageCursor,
   pageCanonicalMessages,
   type CanonicalGatewayMessage,
+  type CanonicalMessagePage,
+  type CanonicalMessageTarget,
   type MessagePageOptions,
 } from "../store/repos/messages";
 import {
@@ -47,7 +59,34 @@ export interface CanonicalSearchRow {
   score: number;
 }
 
-export interface CanonicalHistoryRow {
+export type MessageDeliveryStatus = "delivered" | "waiting_for_peer" | "not_delivered";
+
+export interface MessageDeliveryState {
+  deliveryStatus?: MessageDeliveryStatus;
+  waitingReason?: string;
+  deliveryError?: string;
+}
+
+export interface MessageRelayMetadata {
+  source: string;
+  thread: string;
+  author: string;
+}
+
+export interface MessageVoiceContextMetadata {
+  before: string;
+  selection: string;
+  after: string;
+  cue: "sorry";
+}
+
+export interface PublicMessageMetadata {
+  relay?: MessageRelayMetadata;
+  origin?: "voice";
+  voiceContext?: MessageVoiceContextMetadata;
+}
+
+export interface CanonicalHistoryRow extends MessageDeliveryState {
   messageId: string;
   clientMessageId?: string;
   from: string;
@@ -58,6 +97,7 @@ export interface CanonicalHistoryRow {
   summary?: string;
   body: string;
   autoReply?: boolean;
+  metadata?: PublicMessageMetadata;
   cursor: { createdAt: number; rowid: 0; opaque: string };
 }
 
@@ -96,6 +136,27 @@ function liveSubagentsFor(
   return Array.isArray(rows) && rows.length > 0 ? rows : undefined;
 }
 
+function backgroundTasksCountFor(subagents: RuntimeSubagentSummary[] | undefined): number | undefined {
+  if (!subagents || subagents.length === 0) return undefined;
+  let count = 0;
+  for (const entry of subagents) {
+    if (entry.live && (entry.kind === "background_process" || entry.kind === "codex_exec")) {
+      count += 1;
+    }
+  }
+  return count > 0 ? count : undefined;
+}
+
+function effectivePresenceWithBackgroundWork(
+  presence: string,
+  subagents: RuntimeSubagentSummary[] | undefined,
+): string {
+  if (presence === "online" && subagents?.some((entry) => entry.live)) {
+    return "busy";
+  }
+  return presence;
+}
+
 function buildMemberRowFromDb(
   row: Row,
   subagentsByRuntimeId: Record<string, RuntimeSubagentSummary[]> | undefined,
@@ -107,6 +168,8 @@ function buildMemberRowFromDb(
   const harness = optionalString(row.harness) ?? optionalString(metadata.defaultHarness);
   const runtimeId = optionalString(row.runtime_id) ?? optionalString(row.session_id);
   const subagents = liveSubagentsFor(subagentsByRuntimeId, runtimeId, status !== "offline");
+  const backgroundTasks = backgroundTasksCountFor(subagents);
+  const presence = effectivePresenceWithBackgroundWork(status, subagents);
   return {
     name: optionalString(row.name) ?? agentId,
     sessionId: optionalString(row.session_id) ?? optionalString(row.runtime_id) ?? "",
@@ -114,10 +177,46 @@ function buildMemberRowFromDb(
     ...(isAgentMemberKind(kind) && harness ? { agent: harness } : {}),
     kind,
     tier: optionalString(row.tier),
-    presence: status,
+    presence,
     currentWork: optionalString(metadata.currentWork),
     ...(subagents ? { subagents } : {}),
+    ...(backgroundTasks !== undefined ? { backgroundTasks } : {}),
   };
+}
+
+/**
+ * Authoritative session ID expression for `core_shared_runtime_status_v1 r` joined with
+ * `identities_directory_v1 d ON d.agent_id = r.agent_id`. Preserves distinct
+ * `runtime_id != session_id` when the core runtime view leaves `r.session_id` NULL.
+ */
+const EFFECTIVE_SESSION_ID_SQL = `COALESCE(
+  r.session_id,
+  CASE WHEN lower(COALESCE(r.status, 'stopped')) NOT IN ('stopped', 'offline')
+       THEN d.active_session_id
+       ELSE NULL END
+)`;
+
+async function listProjectedRemoteAgentsSafe(db: Client): Promise<ProjectedRemoteAgentRow[]> {
+  try {
+    return await listProjectedRemoteAgents(db);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (/no such table/i.test(message)) return [];
+    throw err;
+  }
+}
+
+async function findProjectedRemoteAgentSafe(
+  db: Client,
+  idOrName: string,
+): Promise<ProjectedRemoteAgentRow | undefined> {
+  try {
+    return await findProjectedRemoteAgent(db, idOrName);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (/no such table/i.test(message)) return undefined;
+    throw err;
+  }
 }
 
 /** Project one single `/api/v1/members` row by agentId or sessionId for fine-grained fleet patching. */
@@ -138,15 +237,21 @@ export async function canonicalMemberByTarget(
   const sessionId = optionalString(options.sessionId);
   if (!agentId && !sessionId) return undefined;
   const where = agentId
-    ? "WHERE i.agent_id = ?"
-    : "WHERE r.session_id = ? OR r.runtime_id = ?";
+    ? "WHERE d.agent_id = ?"
+    : `WHERE ${EFFECTIVE_SESSION_ID_SQL} = ? OR r.runtime_id = ?`;
   const result = await db.execute({
-    sql: `SELECT i.agent_id, i.name, i.tier, i.metadata_json,
-                 r.runtime_id, r.session_id, r.harness, r.status, r.updated_at
-          FROM identities i
-          LEFT JOIN runtime_descriptors r ON r.agent_id = i.agent_id
+    sql: `SELECT d.agent_id, d.name, d.tier, m.metadata_json,
+                 r.runtime_id, ${EFFECTIVE_SESSION_ID_SQL} AS session_id,
+                 r.harness, r.status, r.updated_at
+          FROM identities_directory_v1 d
+          LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id
+          LEFT JOIN core_shared_runtime_status_v1 r ON r.agent_id = d.agent_id
           ${where}
-          ORDER BY CASE WHEN lower(COALESCE(r.status, 'stopped')) = 'stopped' THEN 1 ELSE 0 END ASC,
+          ORDER BY CASE
+            WHEN lower(COALESCE(r.status, 'stopped')) IN ('online', 'busy', 'active') THEN 0
+            WHEN lower(COALESCE(r.status, 'stopped')) IN ('needs_setup', 'not_responding') THEN 1
+            ELSE 2
+          END ASC,
             r.updated_at DESC
           LIMIT 1`,
     args: agentId ? [agentId] : [sessionId!, sessionId!],
@@ -161,7 +266,7 @@ export async function canonicalMemberByTarget(
       return member;
     }
   }
-  const remoteAgents = await listProjectedRemoteAgents(db).catch(() => []);
+  const remoteAgents = await listProjectedRemoteAgentsSafe(db);
   const remote = remoteAgents.find((r) =>
     (agentId ? r.agentId === agentId : (r.sessionId === sessionId || r.runtimeId === sessionId)),
   );
@@ -182,7 +287,7 @@ export async function canonicalMemberByTarget(
   };
 }
 
-/** Project the roster from Gateway-owned identity and latest-runtime state. */
+/** Project the roster from authoritative shared views and projected remote peers. */
 export async function canonicalMembers(
   db: Client,
   options: {
@@ -196,12 +301,18 @@ export async function canonicalMembers(
     return options.nowStore.getMembers(options);
   }
   const result = await db.execute(`
-    SELECT i.agent_id, i.name, i.tier, i.metadata_json,
-           r.runtime_id, r.session_id, r.harness, r.status, r.updated_at
-    FROM identities i
-    LEFT JOIN runtime_descriptors r ON r.agent_id = i.agent_id
-    ORDER BY i.name ASC,
-      CASE WHEN lower(COALESCE(r.status, 'stopped')) = 'stopped' THEN 1 ELSE 0 END ASC,
+    SELECT d.agent_id, d.name, d.tier, m.metadata_json,
+           r.runtime_id, ${EFFECTIVE_SESSION_ID_SQL} AS session_id,
+           r.harness, r.status, r.updated_at
+    FROM identities_directory_v1 d
+    LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id
+    LEFT JOIN core_shared_runtime_status_v1 r ON r.agent_id = d.agent_id
+    ORDER BY d.name ASC,
+      CASE
+        WHEN lower(COALESCE(r.status, 'stopped')) IN ('online', 'busy', 'active') THEN 0
+        WHEN lower(COALESCE(r.status, 'stopped')) IN ('needs_setup', 'not_responding') THEN 1
+        ELSE 2
+      END ASC,
       r.updated_at DESC
   `);
   const members = new Map<string, MemberRow>();
@@ -216,7 +327,7 @@ export async function canonicalMembers(
     members.set(agentId, member);
   }
   if (!options.project) {
-    const remoteAgents = await listProjectedRemoteAgents(db);
+    const remoteAgents = await listProjectedRemoteAgentsSafe(db);
     for (const remote of remoteAgents) {
       if (options.includeOffline !== true && remote.presence === "offline") continue;
       const key = `remote:${remote.node}:${remote.agentId}`;
@@ -243,17 +354,23 @@ function isHumanIdentityRecord(agentId: string, _metadata: Record<string, unknow
   return agentId.startsWith("h_");
 }
 
-/** Look up the node's durable human owner identity (`h_*`, `role = 'owner'`) from projected identities. */
+/** Look up the node's durable human owner identity (`h_*`, `role = 'owner'`) from authoritative identity views. */
 export async function canonicalOwnerIdentity(db: Client): Promise<CanonicalIdentity | undefined> {
   const result = await db.execute(`
-    SELECT agent_id, name, owner, tier, metadata_json
-    FROM identities
-    WHERE agent_id LIKE 'h_%' AND lower(COALESCE(role, '')) = 'owner'
-    ORDER BY updated_at DESC, agent_id ASC
-    LIMIT 1
+    SELECT d.agent_id, d.name, d.tier, m.metadata_json
+    FROM identities_directory_v1 d
+    LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id
+    WHERE d.agent_id LIKE 'h_%'
+    ORDER BY d.updated_at DESC, d.agent_id ASC
   `);
-  const row = result.rows[0];
-  return row ? canonicalIdentityFromRow(row) : undefined;
+  for (const row of result.rows) {
+    const metadata = parseObject(row.metadata_json);
+    const role = (optionalString(metadata.role) ?? optionalString(row.tier) ?? "").toLowerCase();
+    if (role === "owner") {
+      return canonicalIdentityFromRow(row);
+    }
+  }
+  return undefined;
 }
 
 function isAgentMemberKind(kind: string): boolean {
@@ -269,13 +386,202 @@ function isAgentMemberKind(kind: string): boolean {
 /** Only a positively identified other transport can keep typed model input on the text queue. */
 export async function usesLegacyModelPrompt(db: Client, agentId: string, sessionId: string): Promise<boolean> {
   const { rows } = await db.execute({
-    sql: "SELECT mode, harness FROM runtime_descriptors WHERE agent_id=? AND session_id=? LIMIT 2",
+    sql: `SELECT r.mode, r.harness
+          FROM core_shared_runtime_status_v1 r
+          LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
+          WHERE r.agent_id = ? AND ${EFFECTIVE_SESSION_ID_SQL} = ?
+          LIMIT 2`,
     args: [agentId, sessionId],
   });
   if (rows.length !== 1) return false;
   const { mode, harness } = rows[0]!;
   return mode === "headless" || (mode === "headed" && typeof harness === "string" && harness.length > 0 &&
     harness !== "codex" && harness !== "claude");
+}
+
+export interface LocalMessagesPageParams {
+  messageId?: string;
+  kind?: "dm" | "topic" | "thread";
+  topic?: string;
+  threadId?: string;
+  project?: string;
+  participant?: string;
+  peer?: string;
+  beforeCreatedAt?: number;
+  beforeMessageId?: string;
+  afterCreatedAt?: number;
+  afterMessageId?: string;
+  ascending?: boolean;
+  limit?: number;
+}
+
+export interface LocalMessageIpcRow {
+  messageId: string;
+  kind: string;
+  fromName: string | null;
+  fromAgentId: string | null;
+  toName: string | null;
+  toAgentId: string | null;
+  threadId: string | null;
+  topic: string | null;
+  summary: string | null;
+  body: string;
+  provenanceJson: string;
+  createdAt: number;
+  metadataJson: string;
+  mentionJson: string;
+  project: string | null;
+}
+
+export type LocalMessagesPageReader = (
+  params: LocalMessagesPageParams,
+) => Promise<LocalMessageIpcRow[]>;
+
+const localMessagesReaders = new WeakMap<object, LocalMessagesPageReader>();
+
+function unwrapReadClient(db: Client): object {
+  const sym = Symbol.for("nexus.gateway.projectionRawClient");
+  let current: unknown = db;
+  const seen = new Set<unknown>();
+  while (current && typeof current === "object" && sym in current && !seen.has(current)) {
+    seen.add(current);
+    const inner = (current as Record<symbol, unknown>)[sym];
+    if (!inner || typeof inner !== "object") break;
+    current = inner;
+  }
+  return current as object;
+}
+
+/** Bind an explicit `local.messages.page` reader for a store client (test seam for DM/topic reads). */
+export function bindLocalMessagesPageReader(db: Client, reader: LocalMessagesPageReader): void {
+  localMessagesReaders.set(unwrapReadClient(db), reader);
+}
+
+export interface ScanLocalMessagesPagesOptions {
+  /** Page size per daemon IPC call (clamped 1..500). Default 500. */
+  pageSize?: number;
+  /** Maximum pages scanned so queries remain bounded. Default 200 (100,000 rows). */
+  maxPages?: number;
+  /** Stop scanning descending pages once rows fall strictly below this epoch-ms floor. */
+  minCreatedAt?: number;
+  /** Optional predicate applied per row; return false to skip row. */
+  filter?: (row: LocalMessageIpcRow) => boolean;
+  /** Stop scanning once at least this many matching rows have been collected. */
+  targetMatches?: number;
+  /** Swallow daemon IPC unavailability as empty result for optional fallback merges. */
+  ignoreErrors?: boolean;
+}
+
+/**
+ * Keyset-paginated descending scan over `local.messages.page` so filtering, recency,
+ * search, and activity aggregation never drop older matches past the 500-row IPC page cap.
+ */
+export async function scanLocalMessagesPages(
+  db: Client,
+  baseParams: Omit<LocalMessagesPageParams, "ascending" | "limit">,
+  options: ScanLocalMessagesPagesOptions = {},
+): Promise<LocalMessageIpcRow[]> {
+  const pageSize = Math.max(1, Math.min(500, Math.trunc(options.pageSize ?? 500)));
+  const maxPages = Math.max(1, Math.trunc(options.maxPages ?? 200));
+  const minCreatedAt = options.minCreatedAt;
+  const targetMatches = options.targetMatches !== undefined
+    ? Math.max(1, Math.trunc(options.targetMatches))
+    : undefined;
+  const seenIds = new Set<string>();
+  const matches: LocalMessageIpcRow[] = [];
+  let beforeCreatedAt = baseParams.beforeCreatedAt;
+  let beforeMessageId = baseParams.beforeMessageId;
+
+  for (let page = 0; page < maxPages; page += 1) {
+    let batch: LocalMessageIpcRow[];
+    try {
+      batch = await queryLocalMessagesPage(db, {
+        ...baseParams,
+        ...(beforeCreatedAt !== undefined ? { beforeCreatedAt } : {}),
+        ...(beforeMessageId ? { beforeMessageId } : {}),
+        ascending: false,
+        limit: pageSize,
+      });
+    } catch (err) {
+      if (options.ignoreErrors) break;
+      throw err;
+    }
+    if (batch.length === 0) break;
+
+    let hitFloor = false;
+    let oldest = batch[0]!;
+    for (const row of batch) {
+      const createdAt = Number(row.createdAt);
+      if (
+        createdAt < Number(oldest.createdAt)
+        || (createdAt === Number(oldest.createdAt) && row.messageId < oldest.messageId)
+      ) {
+        oldest = row;
+      }
+      if (seenIds.has(row.messageId)) continue;
+      seenIds.add(row.messageId);
+      if (minCreatedAt !== undefined && createdAt < minCreatedAt) {
+        hitFloor = true;
+        continue;
+      }
+      if (!options.filter || options.filter(row)) {
+        matches.push(row);
+        if (targetMatches !== undefined && matches.length >= targetMatches) {
+          return matches;
+        }
+      }
+    }
+
+    if (hitFloor || batch.length < pageSize) break;
+    const nextCreatedAt = Number(oldest.createdAt);
+    const nextMessageId = oldest.messageId;
+    if (nextCreatedAt === beforeCreatedAt && nextMessageId === beforeMessageId) break;
+    beforeCreatedAt = nextCreatedAt;
+    beforeMessageId = nextMessageId;
+  }
+
+  return matches;
+}
+
+/** Query DM/topic messages via authoritative daemon IPC `local.messages.page` (or bound test seam). */
+export async function queryLocalMessagesPage(
+  db: Client,
+  params: LocalMessagesPageParams,
+): Promise<LocalMessageIpcRow[]> {
+  const bound = localMessagesReaders.get(unwrapReadClient(db));
+  if (bound) {
+    return bound(params);
+  }
+  const raw = await callDaemonQuery<{ items?: LocalMessageIpcRow[] }>(
+    "local.messages.page",
+    params,
+    GATEWAY_SERVICE_IPC_CALLER,
+  );
+  return Array.isArray(raw?.items) ? raw.items : [];
+}
+
+function localMessageToGatewayMessage(row: LocalMessageIpcRow): CanonicalGatewayMessage {
+  return mapSharedMessageRow(localMessageToRow(row));
+}
+
+function localMessageToRow(row: LocalMessageIpcRow): Row {
+  return {
+    message_id: row.messageId,
+    kind: row.kind,
+    from_name: row.fromName,
+    from_agent_id: row.fromAgentId,
+    to_name: row.toName,
+    to_agent_id: row.toAgentId,
+    thread_id: row.threadId,
+    topic: row.topic,
+    summary: row.summary,
+    body: row.body,
+    provenance_json: row.provenanceJson,
+    created_at: row.createdAt,
+    metadata_json: row.metadataJson,
+    mention_json: row.mentionJson,
+    project: row.project,
+  } as unknown as Row;
 }
 
 /** Last daemon observation for the exact runtime certified by the configuration read. */
@@ -290,7 +596,10 @@ export async function canonicalSessionModelReport(
     return cached;
   }
   const { rows } = await db.execute({
-    sql: "SELECT model_report_revision, model_report_json FROM runtime_descriptors WHERE agent_id=? AND runtime_id=? AND session_id=?",
+    sql: `SELECT r.model_report_revision, r.model_report_json
+          FROM core_shared_runtime_status_v1 r
+          LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
+          WHERE r.agent_id = ? AND r.runtime_id = ? AND ${EFFECTIVE_SESSION_ID_SQL} = ?`,
     args: [binding.agentId, binding.runtimeId, binding.sessionId],
   });
   const row = rows[0];
@@ -302,7 +611,7 @@ export async function canonicalSessionModelReport(
   }
 }
 
-/** Project runtime fleet rows from Gateway-owned resurrection descriptors. */
+/** Project runtime fleet rows from authoritative core runtime and identity views. */
 export async function canonicalRuntimes(
   db: Client,
   options: {
@@ -316,20 +625,30 @@ export async function canonicalRuntimes(
     return options.nowStore.getRuntimes(options);
   }
   const result = await db.execute(`
-    SELECT r.*, i.name, i.metadata_json
-    FROM runtime_descriptors r
-    LEFT JOIN identities i ON i.agent_id = r.agent_id
+    SELECT r.runtime_id,
+           ${EFFECTIVE_SESSION_ID_SQL} AS session_id,
+           r.agent_id, r.harness, r.mode, r.backend, r.status,
+           r.started_at, r.updated_at, r.account_ref,
+           r.model_report_revision, r.model_report_json,
+           r.supervision_revision, r.supervision_report_json,
+           d.name, m.metadata_json, s.cwd
+    FROM core_shared_runtime_status_v1 r
+    LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
+    LEFT JOIN identities_metadata_v1 m ON m.agent_id = r.agent_id
+    LEFT JOIN core_shared_sessions_v1 s ON s.session_id = r.runtime_id
     ORDER BY CASE
-      WHEN lower(r.status) <> 'stopped' THEN 0
-      WHEN r.supervision_revision > 0 AND json_extract(r.supervision_report_json, '$.state') <> 'disabled' THEN 1
-      ELSE 2 END ASC, r.updated_at DESC
+      WHEN lower(COALESCE(r.status, 'stopped')) NOT IN ('stopped', 'offline') THEN 0
+      WHEN COALESCE(r.supervision_revision, 0) > 0 THEN 1
+      ELSE 2 END ASC,
+      r.updated_at DESC
   `);
   return result.rows.flatMap((row): CanonicalRuntimeRow[] => {
     const metadata = parseObject(row.metadata_json);
     if (options.project && identityProject(metadata) !== options.project) return [];
-    const active = String(row.status).toLowerCase() !== "stopped";
+    const normalizedStatus = String(row.status ?? "stopped").toLowerCase();
+    const active = normalizedStatus !== "stopped" && normalizedStatus !== "offline";
     if (options.includeStopped !== true && !active) return [];
-    const updatedAt = Number(row.updated_at);
+    const updatedAt = Number(row.updated_at ?? 0);
     const rawStartedAt = optionalNumber(row.started_at);
     const startedAt =
       rawStartedAt !== undefined && Number.isFinite(rawStartedAt) && rawStartedAt > 0
@@ -337,17 +656,20 @@ export async function canonicalRuntimes(
         : 0;
     const runtimeId = String(row.runtime_id);
     const subagents = liveSubagentsFor(options.subagentsByRuntimeId, runtimeId, active);
+    const backgroundTasks = backgroundTasksCountFor(subagents);
+    const presence = effectivePresenceWithBackgroundWork(canonicalPresence(row.status), subagents);
     return [{
       runtimeId,
       agentId: String(row.agent_id),
       modelReport: readStoredModelReport(row.model_report_revision, row.model_report_json),
       supervisionReport: readStoredSupervisionReport(row.supervision_revision, row.supervision_report_json),
       ...(subagents ? { subagents } : {}),
+      ...(backgroundTasks !== undefined ? { backgroundTasks } : {}),
       name: optionalString(row.name),
-      harness: String(row.harness),
+      harness: String(row.harness ?? ""),
       cwd: optionalString(row.cwd),
       transport: canonicalRuntimeTransport(row.mode, row.backend),
-      presence: canonicalPresence(row.status),
+      presence,
       active,
       startedAt,
       stoppedAt: active ? undefined : updatedAt,
@@ -356,7 +678,7 @@ export async function canonicalRuntimes(
   }).concat(
     options.project
       ? []
-      : (await listProjectedRemoteAgents(db)).flatMap((remote) => {
+      : (await listProjectedRemoteAgentsSafe(db)).flatMap((remote) => {
           if (options.includeStopped !== true && !remote.active && remote.presence !== "unreachable") {
             return [];
           }
@@ -389,7 +711,7 @@ export async function canonicalAgentRuntimesFor(
       runtimes: runtimes.filter((row) => !row.remote && row.agentId === identity.agentId),
     };
   }
-  const remote = await findProjectedRemoteAgent(db, id);
+  const remote = await findProjectedRemoteAgentSafe(db, id);
   if (!remote) return undefined;
   const runtime = projectedRemoteToRuntimeRow(remote);
   const include = options.includeStopped === true || runtime.active || runtime.presence === "unreachable";
@@ -440,7 +762,7 @@ export async function canonicalAgentShow(
       runtimes,
     };
   }
-  const remote = await findProjectedRemoteAgent(db, id);
+  const remote = await findProjectedRemoteAgentSafe(db, id);
   if (!remote) return undefined;
   const runtime = projectedRemoteToRuntimeRow(remote);
   const runtimes = options.includeStopped === true || runtime.active || runtime.presence === "unreachable"
@@ -490,18 +812,27 @@ function projectedRemoteToRuntimeRow(remote: ProjectedRemoteAgentRow): Canonical
 }
 
 export async function canonicalProjects(db: Client): Promise<ProjectRow[]> {
-  const result = await db.execute("SELECT agent_id, owner, metadata_json, updated_at FROM identities ORDER BY updated_at ASC");
+  const result = await db.execute(`
+    SELECT d.agent_id, m.metadata_json, d.updated_at
+    FROM identities_directory_v1 d
+    LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id
+    ORDER BY d.updated_at ASC
+  `);
   const projects = new Map<string, ProjectRow>();
   for (const row of result.rows) {
     const metadata = parseObject(row.metadata_json);
     const name = identityProject(metadata);
     if (!projects.has(name)) {
+      const numericUpdated = Number(row.updated_at);
+      const parsedUpdated = Number.isFinite(numericUpdated)
+        ? numericUpdated
+        : Date.parse(String(row.updated_at ?? "")) || 0;
       projects.set(name, {
         projectId: name,
         name,
-        createdBy: optionalString(row.owner) ?? String(row.agent_id),
+        createdBy: optionalString(metadata.owner) ?? String(row.agent_id),
         rootPath: optionalString(metadata.rootPath),
-        createdAt: Number(row.updated_at),
+        createdAt: parsedUpdated,
       });
     }
   }
@@ -510,10 +841,10 @@ export async function canonicalProjects(db: Client): Promise<ProjectRow[]> {
 
 export async function canonicalRoutingRules(db: Client): Promise<RouteRuleRow[]> {
   const result = await db.execute(`
-    SELECT s.topic, s.group_name, i.name, s.agent_id
-    FROM topic_subscriptions s
-    LEFT JOIN identities i ON i.agent_id = s.agent_id
-    ORDER BY s.topic ASC, COALESCE(i.name, s.group_name, s.agent_id) ASC
+    SELECT s.topic, s.group_name, d.name, s.agent_id
+    FROM core_shared_topic_subscriptions_v1 s
+    LEFT JOIN identities_directory_v1 d ON d.agent_id = s.agent_id
+    ORDER BY s.topic ASC, COALESCE(d.name, s.group_name, s.agent_id) ASC
   `);
   return result.rows.map((row) => ({
     topic: String(row.topic),
@@ -542,17 +873,18 @@ export async function canonicalThreadMembers(
   const result = await db.execute({
     sql: `SELECT t.thread_id, t.name,
                  COALESCE(
-                   i.name,
+                   d.name,
+                   tm.session_name,
                    CASE
                      WHEN tm.agent_id LIKE 'legacy-name:%'
                      THEN substr(tm.agent_id, 13)
                    END
                  ) AS member_name
-          FROM threads t
-          LEFT JOIN thread_members tm ON tm.thread_id = t.thread_id AND tm.left_at IS NULL
-          LEFT JOIN identities i ON i.agent_id = tm.agent_id
+          FROM core_shared_threads_v1 t
+          LEFT JOIN core_shared_thread_members_v1 tm ON tm.thread_id = t.thread_id AND tm.left_at IS NULL
+          LEFT JOIN identities_directory_v1 d ON d.agent_id = tm.agent_id
           WHERE t.name = ? AND t.archived_at IS NULL
-          ORDER BY tm.joined_at ASC, i.name ASC`,
+          ORDER BY tm.joined_at ASC, d.name ASC`,
     args: [name],
   });
   if (result.rows.length === 0) return undefined;
@@ -583,7 +915,8 @@ export async function canonicalThreadHeader(
   });
   const latest = await db.execute({
     sql: `SELECT MAX(m.created_at) AS last_at
-          FROM bus_messages m JOIN threads t ON t.thread_id = m.thread_id
+          FROM core_shared_thread_messages_v1 m
+          JOIN core_shared_threads_v1 t ON t.thread_id = m.thread_id
           WHERE t.name = ?`,
     args: [name],
   });
@@ -617,39 +950,7 @@ export function parseIfMatchRevision(header: string): number | null {
   return Number.isSafeInteger(revision) && revision >= 0 ? revision : null;
 }
 
-/**
- * Upsert the Gateway's copy of an agent's metadata (newer-or-equal revision wins). A role change
- * is audited in the same batch (see agentRoleChangeAuditStatement); `actor` is the request's
- * caller, used only when the daemon's own role event is absent.
- */
-export async function upsertCanonicalAgentMetadata(
-  db: Client,
-  agentId: string,
-  metadata: unknown,
-  revision: number,
-  updatedAt = Date.now(),
-  actor?: string,
-): Promise<void> {
-  const normalized: Record<string, unknown> =
-    metadata && typeof metadata === "object" && !Array.isArray(metadata)
-      ? (metadata as Record<string, unknown>)
-      : {};
-  const upsert = {
-    sql: `INSERT INTO agent_metadata (agent_id, metadata_json, revision, updated_at)
-          VALUES (?, ?, ?, ?)
-          ON CONFLICT(agent_id) DO UPDATE SET
-            metadata_json = excluded.metadata_json,
-            revision = excluded.revision,
-            updated_at = excluded.updated_at
-          WHERE excluded.revision >= agent_metadata.revision`,
-    args: [agentId, JSON.stringify(normalized), revision, updatedAt],
-  };
-  const roleAudit = await agentRoleChangeAuditStatement(db, agentId, normalized, revision, updatedAt, actor);
-  if (roleAudit) await db.batch([roleAudit, upsert], "write");
-  else await db.execute(upsert);
-}
-
-/** Read the metadata represented in the canonical Gateway projection. */
+/** Read metadata from authoritative declared shared views. */
 export async function canonicalMetadata(
   db: Client,
   entity: MetadataEntityKind,
@@ -671,7 +972,7 @@ export async function canonicalMetadata(
       };
     }
     const metaResult = await db.execute({
-      sql: "SELECT metadata_json, revision FROM agent_metadata WHERE agent_id = ? LIMIT 1",
+      sql: "SELECT metadata_json, revision FROM identities_metadata_v1 WHERE agent_id = ? LIMIT 1",
       args: [resolved.agentId],
     });
     const metaRow = metaResult.rows[0];
@@ -699,22 +1000,32 @@ export async function canonicalMetadata(
   }
   let result;
   switch (entity) {
-    case "message":
+    case "message": {
       result = await db.execute({
-        sql: "SELECT provenance_json AS metadata_json FROM bus_messages WHERE message_id = ? LIMIT 1",
+        sql: "SELECT provenance_json AS metadata_json FROM core_shared_thread_messages_v1 WHERE message_id = ? LIMIT 1",
         args: [id],
       });
+      if (result.rows.length === 0) {
+        const local = await queryLocalMessagesPage(db, { messageId: id, limit: 1 }).catch(() => []);
+        if (local[0]) {
+          result = { rows: [{ metadata_json: local[0].provenanceJson }] };
+        }
+      }
       break;
+    }
     case "session":
       result = await db.execute({
-        sql: `SELECT '{}' AS metadata_json FROM runtime_descriptors
-              WHERE session_id = ? OR runtime_id = ? LIMIT 1`,
+        sql: `SELECT '{}' AS metadata_json
+              FROM core_shared_runtime_status_v1 r
+              LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
+              WHERE ${EFFECTIVE_SESSION_ID_SQL} = ? OR r.runtime_id = ?
+              LIMIT 1`,
         args: [id, id],
       });
       break;
     case "thread":
       result = await db.execute({
-        sql: "SELECT '{}' AS metadata_json FROM threads WHERE name = ? OR thread_id = ? LIMIT 1",
+        sql: "SELECT '{}' AS metadata_json FROM core_shared_threads_v1 WHERE name = ? OR thread_id = ? LIMIT 1",
         args: [id, id],
       });
       break;
@@ -734,14 +1045,14 @@ async function resolveCanonicalAgentIdForMetadata(
   id: string,
 ): Promise<{ agentId: string; row?: Row } | undefined> {
   const byIdentityId = await db.execute({
-    sql: "SELECT agent_id FROM identities WHERE agent_id = ? LIMIT 1",
+    sql: "SELECT agent_id FROM identities_directory_v1 WHERE agent_id = ? LIMIT 1",
     args: [id],
   });
   if (byIdentityId.rows[0]) {
     return { agentId: String(byIdentityId.rows[0].agent_id) };
   }
   const byMetadataId = await db.execute({
-    sql: "SELECT agent_id, metadata_json, revision FROM agent_metadata WHERE agent_id = ? LIMIT 1",
+    sql: "SELECT agent_id, metadata_json, revision FROM identities_metadata_v1 WHERE agent_id = ? LIMIT 1",
     args: [id],
   });
   if (byMetadataId.rows[0]) {
@@ -751,7 +1062,7 @@ async function resolveCanonicalAgentIdForMetadata(
     };
   }
   const byName = await db.execute({
-    sql: "SELECT agent_id FROM identities WHERE name = ? ORDER BY agent_id LIMIT 2",
+    sql: "SELECT agent_id FROM identities_directory_v1 WHERE name = ? ORDER BY agent_id LIMIT 2",
     args: [id],
   });
   if (byName.rows.length > 1) {
@@ -770,15 +1081,16 @@ export async function canonicalSessionRuntimeId(
   sessionId: string,
 ): Promise<string | undefined> {
   const result = await db.execute({
-    sql: `SELECT runtime_id
-          FROM runtime_descriptors
-          WHERE agent_id = ? AND session_id = ?
+    sql: `SELECT r.runtime_id
+          FROM core_shared_runtime_status_v1 r
+          LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
+          WHERE r.agent_id = ? AND ${EFFECTIVE_SESSION_ID_SQL} = ?
           ORDER BY CASE
-            WHEN lower(COALESCE(status, '')) IN ('online', 'active', 'busy', 'idle') THEN 0
-            WHEN lower(COALESCE(status, '')) IN ('stopped', 'offline') THEN 2
+            WHEN lower(COALESCE(r.status, '')) IN ('online', 'active', 'busy', 'idle') THEN 0
+            WHEN lower(COALESCE(r.status, '')) IN ('stopped', 'offline') THEN 2
             ELSE 1
           END ASC,
-          updated_at DESC
+          r.updated_at DESC
           LIMIT 1`,
     args: [agentId, sessionId],
   });
@@ -791,7 +1103,11 @@ export async function canonicalExactSessionBinding(
   sessionId: string,
 ): Promise<{ agentId: string; sessionId: string }> {
   const result = await db.execute({
-    sql: `SELECT DISTINCT agent_id FROM runtime_descriptors WHERE session_id = ? LIMIT 2`,
+    sql: `SELECT DISTINCT r.agent_id
+          FROM core_shared_runtime_status_v1 r
+          LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
+          WHERE ${EFFECTIVE_SESSION_ID_SQL} = ?
+          LIMIT 2`,
     args: [sessionId],
   });
   if (result.rows.length !== 1) throw new Error("outbound_gate_binding_unavailable");
@@ -802,7 +1118,7 @@ export async function canonicalExactSessionBinding(
   return { agentId, sessionId };
 }
 
-/** Resolve a display name to the newest live runtime using Gateway-owned projection state. */
+/** Resolve a display name to the newest live runtime using authoritative shared views. */
 export async function canonicalAgentSessionTarget(
   db: Client,
   lookup: string | CanonicalAgentSessionLookup,
@@ -829,16 +1145,17 @@ export async function canonicalAgentSessionTarget(
               ELSE 1
             END ASC`;
   if (exactSessionId) {
-    const runtimeColumns = `SELECT i.agent_id, i.name, i.owner, i.tier, i.metadata_json,
-                   r.session_id, r.runtime_id
-            FROM runtime_descriptors r
-            JOIN identities i ON i.agent_id = r.agent_id`;
+    const runtimeColumns = `SELECT d.agent_id, d.name, d.tier, m.metadata_json,
+                   ${EFFECTIVE_SESSION_ID_SQL} AS session_id, r.runtime_id
+            FROM core_shared_runtime_status_v1 r
+            JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
+            LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id`;
     const runtimeOrder = `ORDER BY ${statusRank},
             r.updated_at DESC
             LIMIT 1`;
     let result = await db.execute({
       sql: `${runtimeColumns}
-            WHERE r.session_id = ?${exactAgentId ? " AND r.agent_id = ?" : ""}
+            WHERE ${EFFECTIVE_SESSION_ID_SQL} = ?${exactAgentId ? " AND r.agent_id = ?" : ""}
             ${runtimeOrder}`,
       args: exactAgentId ? [exactSessionId, exactAgentId] : [exactSessionId],
     });
@@ -862,15 +1179,16 @@ export async function canonicalAgentSessionTarget(
       : await canonicalIdentity(db, displayLookup!);
     if (!identity) return undefined;
     const runtime = await db.execute({
-      sql: `SELECT session_id, runtime_id
-            FROM runtime_descriptors
-            WHERE agent_id = ?
+      sql: `SELECT ${EFFECTIVE_SESSION_ID_SQL} AS session_id, r.runtime_id
+            FROM core_shared_runtime_status_v1 r
+            LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
+            WHERE r.agent_id = ?
             ORDER BY CASE
-              WHEN lower(COALESCE(status, '')) IN ('online', 'active', 'busy', 'idle') THEN 0
-              WHEN lower(COALESCE(status, '')) IN ('stopped', 'offline') THEN 2
+              WHEN lower(COALESCE(r.status, '')) IN ('online', 'active', 'busy', 'idle') THEN 0
+              WHEN lower(COALESCE(r.status, '')) IN ('stopped', 'offline') THEN 2
               ELSE 1
             END ASC,
-            updated_at DESC
+            r.updated_at DESC
             LIMIT 1`,
       args: [identity.agentId],
     });
@@ -937,16 +1255,17 @@ export async function canonicalThreads(db: Client): Promise<Array<{
   const result = await db.execute(`
     SELECT t.thread_id, t.name,
            COALESCE(
-             i.name,
+             d.name,
+             tm.session_name,
              CASE
                WHEN tm.agent_id LIKE 'legacy-name:%'
                THEN substr(tm.agent_id, 13)
              END
            ) AS member_name,
-           (SELECT MAX(created_at) FROM bus_messages m WHERE m.thread_id = t.thread_id) AS last_at
-    FROM threads t
-    LEFT JOIN thread_members tm ON tm.thread_id = t.thread_id AND tm.left_at IS NULL
-    LEFT JOIN identities i ON i.agent_id = tm.agent_id
+           (SELECT MAX(created_at) FROM core_shared_thread_messages_v1 m WHERE m.thread_id = t.thread_id) AS last_at
+    FROM core_shared_threads_v1 t
+    LEFT JOIN core_shared_thread_members_v1 tm ON tm.thread_id = t.thread_id AND tm.left_at IS NULL
+    LEFT JOIN identities_directory_v1 d ON d.agent_id = tm.agent_id
     WHERE t.archived_at IS NULL
     ORDER BY COALESCE(last_at, t.updated_at) DESC, t.name ASC
   `);
@@ -973,7 +1292,7 @@ export async function canonicalThreadHistory(
   options: MessagePageOptions & { callerAgentId?: string },
 ): Promise<CanonicalHistoryPage> {
   const thread = await db.execute({
-    sql: "SELECT thread_id FROM threads WHERE name = ? LIMIT 1",
+    sql: "SELECT thread_id FROM core_shared_threads_v1 WHERE name = ? LIMIT 1",
     args: [name],
   });
   const threadId = thread.rows[0]?.thread_id;
@@ -981,7 +1300,7 @@ export async function canonicalThreadHistory(
     ? { threadName: name }
     : { threadId: String(threadId) };
   return mapHistory(
-    await pageCanonicalMessages(db, target, options),
+    await pageSharedMessages(db, target, options),
     options.callerAgentId,
   );
 }
@@ -999,7 +1318,7 @@ export async function canonicalDmChangeKeys(
     keys.add(`dm:${identity.agentId}`);
     keys.add(`dm-name:${identity.name}`);
   }
-  const remote = await findProjectedRemoteAgent(db, nameOrAgentId);
+  const remote = await findProjectedRemoteAgentSafe(db, nameOrAgentId);
   if (remote) {
     keys.add(`dm:${remote.agentId}`);
     keys.add(`dm-name:${remote.qualifiedName}`);
@@ -1019,7 +1338,7 @@ export async function canonicalDmHistory(
   }
   if (identity) {
     return mapHistory(
-      await pageCanonicalMessages(
+      await pageSharedMessages(
         db,
         {
           dmAgentId: identity.agentId,
@@ -1031,26 +1350,216 @@ export async function canonicalDmHistory(
       options.callerAgentId,
     );
   }
-  const remote = await findProjectedRemoteAgent(db, nameOrAgentId);
+  const remote = await findProjectedRemoteAgentSafe(db, nameOrAgentId);
   const dmName = remote ? remote.qualifiedName : nameOrAgentId;
   const operatorFailureTarget = options.includeOperatorFailureNotices
     ? remote
       ? { agentId: remote.agentId }
       : { agentId: nameOrAgentId, qualifiedName: dmName }
     : undefined;
+  const target: CanonicalMessageTarget = {
+    dmName,
+    callerName,
+    ...(options.callerAgentId ? { callerAgentId: options.callerAgentId } : {}),
+    ...(operatorFailureTarget ? { operatorFailureTarget } : {}),
+  };
+  if (remote || dmName.includes("@")) {
+    return mapHistory(
+      await pageCanonicalMessages(db, target, options),
+      options.callerAgentId,
+    );
+  }
   return mapHistory(
-    await pageCanonicalMessages(
-      db,
-      {
-        dmName,
-        callerName,
-        ...(options.callerAgentId ? { callerAgentId: options.callerAgentId } : {}),
-        ...(operatorFailureTarget ? { operatorFailureTarget } : {}),
-      },
-      options,
-    ),
+    await pageSharedMessages(db, target, options),
     options.callerAgentId,
   );
+}
+
+function matchesDmConversationRow(
+  row: LocalMessageIpcRow,
+  callerName: string | undefined,
+  callerAgentId: string | undefined,
+  targetName: string,
+  targetId: string | undefined,
+): boolean {
+  if (row.kind !== "dm") return false;
+  const fromId = optionalString(row.fromAgentId);
+  const toId = optionalString(row.toAgentId);
+  const fromName = optionalString(row.fromName);
+  const toName = optionalString(row.toName);
+  const matchesCaller = (aid: string | undefined, nm: string | undefined): boolean => {
+    if (callerAgentId) {
+      return aid === callerAgentId || (aid === undefined && callerName !== undefined && nm === callerName);
+    }
+    return callerName !== undefined && nm === callerName;
+  };
+  const matchesTarget = (aid: string | undefined, nm: string | undefined): boolean => {
+    if (targetId) return aid === targetId;
+    return nm === targetName;
+  };
+  return (
+    (matchesTarget(toId, toName) && matchesCaller(fromId, fromName))
+    || (matchesTarget(fromId, fromName) && matchesCaller(toId, toName))
+  );
+}
+
+function isDmTarget(
+  target: CanonicalMessageTarget,
+): target is Extract<CanonicalMessageTarget, { dmName: string } | { dmAgentId: string }> {
+  return "dmName" in target || "dmAgentId" in target;
+}
+
+function matchesDmTargetMessage(
+  msg: CanonicalGatewayMessage,
+  target: Extract<CanonicalMessageTarget, { dmName: string } | { dmAgentId: string }>,
+): boolean {
+  if (msg.kind !== "dm") return false;
+  if ("operatorFailureTarget" in target && target.operatorFailureTarget && msg.fromName === "peer.delivery.failure") {
+    return matchesOperatorFailureNotice(msg, target);
+  }
+  const callerMatches = (aid: string | undefined, nm: string | undefined): boolean => {
+    if (target.callerAgentId) {
+      return aid === target.callerAgentId || (aid === undefined && nm === target.callerName);
+    }
+    return nm === target.callerName;
+  };
+  const dmAgentId = "dmAgentId" in target ? target.dmAgentId : undefined;
+  const dmName = "dmName" in target ? target.dmName : undefined;
+  const dmMatches = (aid: string | undefined, nm: string | undefined): boolean => {
+    if (dmAgentId) {
+      return aid === dmAgentId || (aid === undefined && dmName !== undefined && nm === dmName);
+    }
+    return dmName !== undefined && nm === dmName;
+  };
+  return (
+    (dmMatches(msg.toAgentId, msg.toName) && callerMatches(msg.fromAgentId, msg.fromName))
+    || (dmMatches(msg.fromAgentId, msg.fromName) && callerMatches(msg.toAgentId, msg.toName))
+  );
+}
+
+/** Timestamp and stable tie-breaker only. No transcript hydration or receipt. */
+export async function canonicalDmRecency(db: Client, name: string, id?: string) {
+  const queries: Array<Promise<LocalMessageIpcRow[]>> = [];
+  if (id) {
+    queries.push(scanLocalMessagesPages(db, { kind: "dm", participant: id }));
+  }
+  if (name && name !== id) {
+    queries.push(scanLocalMessagesPages(db, { kind: "dm", participant: name }));
+  }
+  const batches = await Promise.all(queries);
+  const byMessageId = new Map<string, LocalMessageIpcRow>();
+  for (const batch of batches) {
+    for (const row of batch) {
+      if (row.kind !== "dm") continue;
+      byMessageId.set(row.messageId, row);
+    }
+  }
+
+  type Exchange = {
+    peerId: string | null;
+    peerName: string | null;
+    createdAt: number;
+    messageId: string;
+    outgoing: boolean;
+  };
+  const bestByPeer = new Map<string, Exchange>();
+  const matchesSelf = (agentId: string | null, displayName: string | null): boolean => {
+    if (id && agentId === id) return true;
+    if (displayName === name && (!id || agentId === null)) return true;
+    return false;
+  };
+  for (const row of byMessageId.values()) {
+    const fromId = optionalString(row.fromAgentId) ?? null;
+    const toId = optionalString(row.toAgentId) ?? null;
+    const fromName = optionalString(row.fromName) ?? null;
+    const toName = optionalString(row.toName) ?? null;
+    const exchanges: Exchange[] = [];
+    if (matchesSelf(fromId, fromName)) {
+      exchanges.push({
+        peerId: toId,
+        peerName: toName,
+        createdAt: Number(row.createdAt),
+        messageId: String(row.messageId),
+        outgoing: true,
+      });
+    }
+    if (matchesSelf(toId, toName)) {
+      exchanges.push({
+        peerId: fromId,
+        peerName: fromName,
+        createdAt: Number(row.createdAt),
+        messageId: String(row.messageId),
+        outgoing: false,
+      });
+    }
+    for (const ex of exchanges) {
+      const peerKey = ex.peerId ? `id:${ex.peerId}` : `name:${ex.peerName ?? ""}`;
+      const existing = bestByPeer.get(peerKey);
+      if (
+        !existing
+        || ex.createdAt > existing.createdAt
+        || (ex.createdAt === existing.createdAt && ex.messageId > existing.messageId)
+      ) {
+        bestByPeer.set(peerKey, ex);
+      }
+    }
+  }
+
+  const peerIds = [...new Set([...bestByPeer.values()].map((ex) => ex.peerId).filter((v): v is string => Boolean(v)))];
+  const nameByAgentId = new Map<string, string>();
+  if (peerIds.length > 0) {
+    const placeholders = peerIds.map(() => "?").join(", ");
+    const idRows = await db.execute({
+      sql: `SELECT agent_id, name FROM identities_directory_v1 WHERE agent_id IN (${placeholders})`,
+      args: peerIds,
+    });
+    for (const row of idRows.rows) {
+      const aid = optionalString(row.agent_id);
+      const nm = optionalString(row.name);
+      if (aid && nm) nameByAgentId.set(aid, nm);
+    }
+  }
+
+  const peers = [...bestByPeer.values()]
+    .map((ex) => {
+      const resolvedName = (ex.peerId ? nameByAgentId.get(ex.peerId) : undefined) ?? ex.peerName ?? "";
+      return {
+        name: resolvedName,
+        agentId: ex.peerId,
+        when: ex.createdAt,
+        messageId: ex.messageId,
+        fromMe: ex.outgoing,
+      };
+    })
+    .filter((entry) => entry.name.length > 0)
+    .sort((a, b) => (b.when - a.when) || (b.messageId < a.messageId ? -1 : b.messageId > a.messageId ? 1 : 0));
+  return { peers };
+}
+
+function mapHistoryRow(row: {
+  messageId: string;
+  fromName?: string | null;
+  fromAgentId?: string | null;
+  createdAt: number;
+  summary?: string | null;
+  body: string;
+  metadataJson?: string | null;
+}): CanonicalHistoryRow {
+  const metadata = parseObject(row.metadataJson);
+  const autoReply = metadata.auto_reply === true || metadata.autoReply === true;
+  const delivery = extractMessageDeliveryState(metadata);
+  const publicMetadata = extractPublicMessageMetadata(metadata);
+  return {
+    messageId: String(row.messageId),
+    from: optionalString(row.fromName) ?? optionalString(row.fromAgentId) ?? "unknown",
+    when: Number(row.createdAt),
+    summary: optionalString(row.summary),
+    body: String(row.body),
+    ...(autoReply ? { autoReply: true } : {}),
+    ...(publicMetadata ? { metadata: publicMetadata } : {}),
+    ...delivery,
+    cursor: { createdAt: Number(row.createdAt), rowid: 0, opaque: "" },
+  };
 }
 
 export async function canonicalHistory(
@@ -1069,53 +1578,95 @@ export async function canonicalHistory(
   },
 ): Promise<CanonicalHistoryRow[]> {
   const limit = Math.max(1, Math.min(200, Math.trunc(options.limit)));
-  const filters: string[] = [];
-  const args: Array<string | number> = [];
-  if (options.thread) {
-    filters.push("kind = 'thread' AND (to_name = ? OR thread_id = ?)");
-    args.push(options.thread, options.thread);
-  } else if (options.with) {
+
+  const filterTimeBounds = (createdAt: number, messageId: string): boolean => {
+    if (options.since !== undefined && createdAt < options.since) return false;
+    if (options.until !== undefined && createdAt > options.until) return false;
+    if (options.before !== undefined) {
+      if (options.beforeId) {
+        if (!(createdAt < options.before || (createdAt === options.before && messageId < options.beforeId))) {
+          return false;
+        }
+      } else if (createdAt >= options.before) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  if (options.with) {
     if (!options.caller && !options.callerAgentId) return [];
     let targetId = (await canonicalIdentity(db, options.with))?.agentId;
     if (!targetId && options.with.trim().toLowerCase() === "operator") {
       targetId = (await canonicalOwnerIdentity(db))?.agentId;
     }
-    if (options.callerAgentId && targetId) {
-      filters.push(
-        `kind = 'dm' AND (
-          (to_agent_id = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
-          OR (from_agent_id = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?)))
-        )`,
-      );
-      const callerName = options.caller ?? "";
-      args.push(targetId, options.callerAgentId, callerName, targetId, options.callerAgentId, callerName);
-    } else if (options.callerAgentId) {
-      filters.push(
-        `kind = 'dm' AND (
-          (to_name = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
-          OR (from_name = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?)))
-        )`,
-      );
-      const callerName = options.caller ?? "";
-      args.push(options.with, options.callerAgentId, callerName, options.with, options.callerAgentId, callerName);
-    } else {
-      filters.push("kind = 'dm' AND ((from_name = ? AND to_name = ?) OR (from_name = ? AND to_name = ?))");
-      args.push(options.caller!, options.with, options.with, options.caller!);
+    const basePage: Omit<LocalMessagesPageParams, "ascending" | "limit"> = {
+      kind: "dm",
+      ...(options.before !== undefined ? { beforeCreatedAt: options.before } : {}),
+      ...(options.before !== undefined && options.beforeId ? { beforeMessageId: options.beforeId } : {}),
+    };
+    const scanOpts: ScanLocalMessagesPagesOptions = {
+      minCreatedAt: options.since,
+      targetMatches: limit,
+      filter: (row) =>
+        matchesDmConversationRow(row, options.caller, options.callerAgentId, options.with!, targetId)
+        && filterTimeBounds(Number(row.createdAt), row.messageId),
+    };
+    const queries: Array<Promise<LocalMessageIpcRow[]>> = [];
+    if (options.callerAgentId) {
+      queries.push(scanLocalMessagesPages(db, { ...basePage, participant: options.callerAgentId, peer: targetId ?? options.with }, scanOpts));
     }
-  } else if (options.topic) {
-    filters.push("kind = 'topic' AND topic = ?");
-    args.push(options.topic);
-  } else if (options.callerAgentId) {
-    const callerName = options.caller ?? "";
-    filters.push(
-      "(kind != 'dm' OR from_agent_id = ? OR to_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?) OR (to_agent_id IS NULL AND to_name = ?))",
+    if (options.caller && options.caller !== options.callerAgentId) {
+      queries.push(scanLocalMessagesPages(db, { ...basePage, participant: options.caller, peer: options.with }, scanOpts));
+    }
+    if (queries.length === 0) {
+      queries.push(scanLocalMessagesPages(db, { ...basePage, peer: targetId ?? options.with }, scanOpts));
+    }
+    const batches = await Promise.all(queries);
+    const dedup = new Map<string, LocalMessageIpcRow>();
+    for (const batch of batches) {
+      for (const row of batch) {
+        dedup.set(row.messageId, row);
+      }
+    }
+    const sorted = [...dedup.values()]
+      .sort((a, b) => (b.createdAt - a.createdAt) || (b.messageId < a.messageId ? -1 : b.messageId > a.messageId ? 1 : 0))
+      .slice(0, limit)
+      .reverse();
+    return sorted.map(mapHistoryRow);
+  }
+
+  if (options.topic) {
+    const items = await scanLocalMessagesPages(
+      db,
+      {
+        kind: "topic",
+        topic: options.topic,
+        ...(options.before !== undefined ? { beforeCreatedAt: options.before } : {}),
+        ...(options.before !== undefined && options.beforeId ? { beforeMessageId: options.beforeId } : {}),
+      },
+      {
+        minCreatedAt: options.since,
+        targetMatches: limit,
+        filter: (row) =>
+          row.kind === "topic"
+          && row.topic === options.topic
+          && filterTimeBounds(Number(row.createdAt), row.messageId),
+      },
     );
-    args.push(options.callerAgentId, options.callerAgentId, callerName, callerName);
-  } else if (options.caller) {
-    filters.push("(kind != 'dm' OR from_name = ? OR to_name = ?)");
-    args.push(options.caller, options.caller);
-  } else {
-    filters.push("kind != 'dm'");
+    return items
+      .sort((a, b) => (b.createdAt - a.createdAt) || (b.messageId < a.messageId ? -1 : b.messageId > a.messageId ? 1 : 0))
+      .slice(0, limit)
+      .reverse()
+      .map(mapHistoryRow);
+  }
+
+  // Thread-scoped or unfiltered history reads durable threads from `core_shared_thread_messages_v1`.
+  const filters: string[] = ["kind = 'thread'"];
+  const args: Array<string | number> = [];
+  if (options.thread) {
+    filters.push("(to_name = ? OR thread_id = ?)");
+    args.push(options.thread, options.thread);
   }
   if (options.since !== undefined) {
     filters.push("created_at >= ?");
@@ -1136,23 +1687,63 @@ export async function canonicalHistory(
   }
   const result = await db.execute({
     sql: `SELECT message_id, from_name, from_agent_id, created_at, summary, body, metadata_json
-          FROM bus_messages WHERE ${filters.join(" AND ")}
+          FROM core_shared_thread_messages_v1 WHERE ${filters.join(" AND ")}
           ORDER BY created_at DESC, message_id DESC LIMIT ?`,
     args: [...args, limit],
   });
-  return result.rows.reverse().map((row) => {
-    const metadata = parseObject(row.metadata_json);
-    const autoReply = metadata.auto_reply === true || metadata.autoReply === true;
-    return {
+  const combined = new Map<string, CanonicalHistoryRow>();
+  for (const row of result.rows) {
+    const mapped = mapHistoryRow({
       messageId: String(row.message_id),
-      from: optionalString(row.from_name) ?? optionalString(row.from_agent_id) ?? "unknown",
-      when: Number(row.created_at),
+      fromName: optionalString(row.from_name),
+      fromAgentId: optionalString(row.from_agent_id),
+      createdAt: Number(row.created_at),
       summary: optionalString(row.summary),
       body: String(row.body),
-      ...(autoReply ? { autoReply: true } : {}),
-      cursor: { createdAt: Number(row.created_at), rowid: 0, opaque: "" },
-    };
-  });
+      metadataJson: optionalString(row.metadata_json),
+    });
+    combined.set(mapped.messageId, mapped);
+  }
+
+  // For unfiltered history, also merge visible DM/topic rows from `local.messages.page` when available.
+  if (!options.thread) {
+    const extra = await scanLocalMessagesPages(
+      db,
+      {
+        ...(options.before !== undefined ? { beforeCreatedAt: options.before } : {}),
+        ...(options.before !== undefined && options.beforeId ? { beforeMessageId: options.beforeId } : {}),
+      },
+      {
+        minCreatedAt: options.since,
+        targetMatches: limit,
+        ignoreErrors: true,
+        filter: (row) => {
+          if (!filterTimeBounds(Number(row.createdAt), row.messageId)) return false;
+          if (row.kind === "dm") {
+            return (
+              (Boolean(options.callerAgentId)
+                && (row.fromAgentId === options.callerAgentId || row.toAgentId === options.callerAgentId))
+              || (Boolean(options.caller)
+                && ((row.fromAgentId == null && row.fromName === options.caller)
+                  || (row.toAgentId == null && row.toName === options.caller)
+                  || (!options.callerAgentId && (row.fromName === options.caller || row.toName === options.caller))))
+            );
+          }
+          return true;
+        },
+      },
+    );
+    for (const row of extra) {
+      if (!combined.has(row.messageId)) {
+        combined.set(row.messageId, mapHistoryRow(row));
+      }
+    }
+  }
+
+  return [...combined.values()]
+    .sort((a, b) => (b.when - a.when) || (b.messageId < a.messageId ? -1 : b.messageId > a.messageId ? 1 : 0))
+    .slice(0, limit)
+    .reverse();
 }
 
 export async function canonicalSearch(
@@ -1170,77 +1761,147 @@ export async function canonicalSearch(
   },
 ): Promise<CanonicalSearchRow[]> {
   if (options.mode === "semantic") return [];
-  const filters = ["instr(lower(COALESCE(summary, '') || ' ' || body), lower(?)) > 0"];
-  const args: Array<string | number> = [options.query];
-  if (options.thread) {
-    filters.push("kind = 'thread' AND (to_name = ? OR thread_id = ?)");
-    args.push(options.thread, options.thread);
-  }
-  if (options.topic) {
-    filters.push("kind = 'topic' AND topic = ?");
-    args.push(options.topic);
-  }
+  const limit = Math.max(1, Math.min(200, Math.trunc(options.limit)));
+  const lowerQuery = options.query.toLowerCase();
+  const matchesQuery = (summary: string | null | undefined, body: string): boolean =>
+    `${summary ?? ""} ${body}`.toLowerCase().includes(lowerQuery);
+  const toSearchRow = (row: {
+    messageId: string;
+    fromName?: string | null;
+    fromAgentId?: string | null;
+    createdAt: number;
+    body: string;
+  }): CanonicalSearchRow => ({
+    messageId: String(row.messageId),
+    from: optionalString(row.fromName) ?? optionalString(row.fromAgentId) ?? "unknown",
+    when: Number(row.createdAt),
+    snippet: row.body.length > 160 ? `${row.body.slice(0, 157)}...` : row.body,
+    score: 1,
+  });
+
   if (options.with) {
     if (!options.caller && !options.callerAgentId) return [];
     let targetId = (await canonicalIdentity(db, options.with))?.agentId;
     if (!targetId && options.with.trim().toLowerCase() === "operator") {
       targetId = (await canonicalOwnerIdentity(db))?.agentId;
     }
-    if (options.callerAgentId && targetId) {
-      filters.push(
-        `kind = 'dm' AND (
-          (to_agent_id = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
-          OR (from_agent_id = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?)))
-        )`,
-      );
-      const callerName = options.caller ?? "";
-      args.push(targetId, options.callerAgentId, callerName, targetId, options.callerAgentId, callerName);
-    } else if (options.callerAgentId) {
-      filters.push(
-        `kind = 'dm' AND (
-          (to_name = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
-          OR (from_name = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?)))
-        )`,
-      );
-      const callerName = options.caller ?? "";
-      args.push(options.with, options.callerAgentId, callerName, options.with, options.callerAgentId, callerName);
-    } else {
-      filters.push("kind = 'dm' AND ((from_name = ? AND to_name = ?) OR (from_name = ? AND to_name = ?))");
-      args.push(options.caller!, options.with, options.with, options.caller!);
-    }
-  } else if (options.callerAgentId) {
-    const callerName = options.caller ?? "";
-    filters.push(
-      "(kind != 'dm' OR from_agent_id = ? OR to_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?) OR (to_agent_id IS NULL AND to_name = ?))",
+    const items = await scanLocalMessagesPages(
+      db,
+      {
+        kind: "dm",
+        participant: options.callerAgentId ?? options.caller,
+        peer: targetId ?? options.with,
+      },
+      {
+        minCreatedAt: options.since,
+        targetMatches: limit,
+        filter: (row) =>
+          matchesDmConversationRow(row, options.caller, options.callerAgentId, options.with!, targetId)
+          && (options.since === undefined || row.createdAt >= options.since)
+          && matchesQuery(row.summary, row.body),
+      },
     );
-    args.push(options.callerAgentId, options.callerAgentId, callerName, callerName);
-  } else if (options.caller) {
-    filters.push("(kind != 'dm' OR from_name = ? OR to_name = ?)");
-    args.push(options.caller, options.caller);
-  } else {
-    filters.push("kind != 'dm'");
+    return items
+      .sort((a, b) => (b.createdAt - a.createdAt) || (b.messageId < a.messageId ? -1 : b.messageId > a.messageId ? 1 : 0))
+      .slice(0, limit)
+      .map(toSearchRow);
+  }
+
+  if (options.topic) {
+    const items = await scanLocalMessagesPages(
+      db,
+      {
+        kind: "topic",
+        topic: options.topic,
+      },
+      {
+        minCreatedAt: options.since,
+        targetMatches: limit,
+        filter: (row) =>
+          row.kind === "topic"
+          && row.topic === options.topic
+          && (options.since === undefined || row.createdAt >= options.since)
+          && matchesQuery(row.summary, row.body),
+      },
+    );
+    return items
+      .sort((a, b) => (b.createdAt - a.createdAt) || (b.messageId < a.messageId ? -1 : b.messageId > a.messageId ? 1 : 0))
+      .slice(0, limit)
+      .map(toSearchRow);
+  }
+
+  const escapedQuery = lowerQuery.replace(/[\\%_]/g, "\\$&");
+  const filters = ["kind = 'thread'", "lower(COALESCE(summary, '') || ' ' || body) LIKE ? ESCAPE '\\'"];
+  const args: Array<string | number> = [`%${escapedQuery}%`];
+  if (options.thread) {
+    filters.push("(to_name = ? OR thread_id = ?)");
+    args.push(options.thread, options.thread);
   }
   if (options.since !== undefined) {
     filters.push("created_at >= ?");
     args.push(options.since);
   }
-  const limit = Math.max(1, Math.min(200, Math.trunc(options.limit)));
   const result = await db.execute({
     sql: `SELECT message_id, from_name, from_agent_id, created_at, body
-          FROM bus_messages WHERE ${filters.join(" AND ")}
+          FROM core_shared_thread_messages_v1 WHERE ${filters.join(" AND ")}
           ORDER BY created_at DESC, message_id DESC LIMIT ?`,
     args: [...args, limit],
   });
-  return result.rows.map((row) => {
-    const body = String(row.body);
-    return {
+  const combined = new Map<string, CanonicalSearchRow>();
+  for (const row of result.rows) {
+    const mapped = toSearchRow({
       messageId: String(row.message_id),
-      from: optionalString(row.from_name) ?? optionalString(row.from_agent_id) ?? "unknown",
-      when: Number(row.created_at),
-      snippet: body.length > 160 ? `${body.slice(0, 157)}...` : body,
-      score: 1,
-    };
-  });
+      fromName: optionalString(row.from_name),
+      fromAgentId: optionalString(row.from_agent_id),
+      createdAt: Number(row.created_at),
+      body: String(row.body),
+    });
+    combined.set(mapped.messageId, mapped);
+  }
+
+  if (!options.thread) {
+    const extra = await scanLocalMessagesPages(
+      db,
+      {},
+      {
+        minCreatedAt: options.since,
+        targetMatches: limit,
+        ignoreErrors: true,
+        filter: (row) => {
+          if (options.since !== undefined && row.createdAt < options.since) return false;
+          if (!matchesQuery(row.summary, row.body)) return false;
+          if (row.kind === "dm") {
+            return (
+              (Boolean(options.callerAgentId)
+                && (row.fromAgentId === options.callerAgentId || row.toAgentId === options.callerAgentId))
+              || (Boolean(options.caller)
+                && ((row.fromAgentId == null && row.fromName === options.caller)
+                  || (row.toAgentId == null && row.toName === options.caller)
+                  || (!options.callerAgentId && (row.fromName === options.caller || row.toName === options.caller))))
+            );
+          }
+          return true;
+        },
+      },
+    );
+    for (const row of extra) {
+      if (!combined.has(row.messageId)) {
+        combined.set(row.messageId, toSearchRow(row));
+      }
+    }
+  }
+
+  return [...combined.values()]
+    .sort((a, b) => (b.when - a.when) || (b.messageId < a.messageId ? -1 : b.messageId > a.messageId ? 1 : 0))
+    .slice(0, limit);
+}
+
+export async function lookupLocalMessageRowById(
+  db: Client,
+  id: string,
+): Promise<Row | undefined> {
+  const local = await queryLocalMessagesPage(db, { messageId: id, limit: 1 }).catch(() => []);
+  return local[0] ? localMessageToRow(local[0]) : undefined;
 }
 
 export async function canonicalMessageById(
@@ -1248,12 +1909,22 @@ export async function canonicalMessageById(
   id: string,
   caller?: string,
   callerAgentId?: string,
-): Promise<Message | null> {
+): Promise<(Message & MessageDeliveryState & { metadata?: PublicMessageMetadata }) | null> {
   const result = await db.execute({
-    sql: "SELECT * FROM bus_messages WHERE message_id = ? LIMIT 1",
+    sql: "SELECT * FROM core_shared_thread_messages_v1 WHERE message_id = ? LIMIT 1",
     args: [id],
   });
-  const row = result.rows[0];
+  let row: Row | undefined = result.rows[0];
+  if (!row) {
+    const peerRes = await db.execute({
+      sql: "SELECT * FROM gateway_peer_messages WHERE message_id = ? LIMIT 1",
+      args: [id],
+    });
+    row = peerRes.rows[0];
+  }
+  if (!row) {
+    row = await lookupLocalMessageRowById(db, id);
+  }
   if (!row) return null;
   const kind = String(row.kind);
   const matchesById =
@@ -1279,6 +1950,8 @@ export async function canonicalMessageById(
     topic: typeof raw.topic === "string" ? raw.topic : undefined,
     stamp: isStamp(raw.stamp) ? raw.stamp : undefined,
   };
+  const delivery = extractMessageDeliveryState(metadata);
+  const publicMetadata = extractPublicMessageMetadata(metadata);
   return {
     id: String(row.message_id),
     project: typeof raw.project === "string" ? raw.project : "default",
@@ -1291,6 +1964,9 @@ export async function canonicalMessageById(
     provenance,
     createdAt: Number(row.created_at),
     ...(autoReply ? { autoReply: true } : {}),
+    ...(publicMetadata?.relay ? { relay: publicMetadata.relay } : {}),
+    ...(publicMetadata ? { metadata: publicMetadata } : {}),
+    ...delivery,
   };
 }
 
@@ -1299,8 +1975,9 @@ export async function canonicalTopics(db: Client): Promise<Array<{
   subscribers: number;
 }>> {
   const result = await db.execute(`
-    SELECT t.topic, COUNT(s.rowid) AS subscribers
-    FROM topics t LEFT JOIN topic_subscriptions s ON s.topic = t.topic
+    SELECT t.topic, COUNT(s.agent_id) AS subscribers
+    FROM core_shared_topics_v1 t
+    LEFT JOIN core_shared_topic_subscriptions_v1 s ON s.topic = t.topic
     GROUP BY t.topic ORDER BY t.topic ASC
   `);
   return result.rows.map((row) => ({
@@ -1322,15 +1999,35 @@ export async function canonicalNotifications(
   summary?: string;
   body: string;
   when: number;
+  targetKind?: NotificationTargetKind;
+  agentId?: string;
+  agentName?: string;
+  sessionId?: string;
+  threadId?: string;
+  node?: string;
+  deliveryState?: NotificationDeliveryState;
+  deliveryError?: string;
 }>> {
   const limit = Math.max(1, Math.min(200, Math.trunc(options.limit)));
+  const lookups = await loadNotificationLookups(db);
   const result = await db.execute({
-    sql: `SELECT * FROM notifications
-          ${options.before === undefined ? "" : "WHERE created_at < ?"}
-          ORDER BY created_at DESC, notification_id DESC LIMIT ?`,
+    sql: `SELECT n.notification_id, n.message_id, n.source, n.target_json, n.summary, n.body, n.created_at
+          FROM gateway_notifications n
+          ${options.before === undefined ? "" : "WHERE n.created_at < ?"}
+          ORDER BY n.created_at DESC, n.notification_id DESC LIMIT ?`,
     args: options.before === undefined ? [limit] : [options.before, limit],
   });
-  return result.rows.map(mapNotification).reverse();
+  const messageIds = result.rows
+    .map((row) => optionalString(row.message_id))
+    .filter((id): id is string => Boolean(id));
+  const deliveryByMessage = await loadPrimaryDeliveryByMessageIds(db, messageIds);
+  return result.rows
+    .map((row) => {
+      const msgId = optionalString(row.message_id);
+      const outcome = msgId ? deliveryByMessage.get(msgId) : undefined;
+      return mapNotification(row, lookups, outcome);
+    })
+    .reverse();
 }
 
 function resolveRowFromSelf(
@@ -1347,6 +2044,75 @@ function resolveRowFromSelf(
   return undefined;
 }
 
+function extractMessageDeliveryState(
+  metadata: Record<string, unknown> | undefined,
+): MessageDeliveryState {
+  if (!metadata) return {};
+  const rawStatus = metadata.deliveryStatus;
+  const deliveryStatus: MessageDeliveryStatus | undefined =
+    rawStatus === "delivered" || rawStatus === "waiting_for_peer" || rawStatus === "not_delivered"
+      ? rawStatus
+      : undefined;
+  const waitingReason =
+    typeof metadata.waitingReason === "string" && metadata.waitingReason.trim().length > 0
+      ? metadata.waitingReason
+      : undefined;
+  const deliveryError =
+    typeof metadata.deliveryError === "string" && metadata.deliveryError.trim().length > 0
+      ? metadata.deliveryError
+      : undefined;
+  return {
+    ...(deliveryStatus ? { deliveryStatus } : {}),
+    ...(waitingReason ? { waitingReason } : {}),
+    ...(deliveryError ? { deliveryError } : {}),
+  };
+}
+
+function extractPublicMessageMetadata(
+  metadata: Record<string, unknown> | undefined,
+): PublicMessageMetadata | undefined {
+  if (!metadata) return undefined;
+  let relay: MessageRelayMetadata | undefined;
+  if (metadata.relay && typeof metadata.relay === "object" && !Array.isArray(metadata.relay)) {
+    const r = metadata.relay as Record<string, unknown>;
+    const source = typeof r.source === "string" ? r.source.trim() : "";
+    const thread = typeof r.thread === "string" ? r.thread.trim() : "";
+    const author = typeof r.author === "string" ? r.author.trim() : "";
+    if (source && thread && author) {
+      relay = { source, thread, author };
+    }
+  }
+  let origin: "voice" | undefined;
+  let voiceContext: MessageVoiceContextMetadata | undefined;
+  if (
+    metadata.origin === "voice" &&
+    metadata.voiceContext &&
+    typeof metadata.voiceContext === "object" &&
+    !Array.isArray(metadata.voiceContext)
+  ) {
+    const vc = metadata.voiceContext as Record<string, unknown>;
+    if (
+      typeof vc.before === "string" &&
+      typeof vc.selection === "string" &&
+      typeof vc.after === "string" &&
+      vc.cue === "sorry"
+    ) {
+      origin = "voice";
+      voiceContext = {
+        before: vc.before,
+        selection: vc.selection,
+        after: vc.after,
+        cue: "sorry",
+      };
+    }
+  }
+  if (!relay && !origin) return undefined;
+  return {
+    ...(relay ? { relay } : {}),
+    ...(origin && voiceContext ? { origin, voiceContext } : {}),
+  };
+}
+
 function mapHistory(
   page: {
     messages: CanonicalGatewayMessage[];
@@ -1359,6 +2125,8 @@ function mapHistory(
   return {
     rows: page.messages.map((message) => {
       const fromSelf = resolveRowFromSelf(message, callerAgentId);
+      const delivery = extractMessageDeliveryState(message.metadata);
+      const publicMetadata = extractPublicMessageMetadata(message.metadata);
       return {
         messageId: message.messageId,
         ...(fromSelf === true && message.clientMessageId ? { clientMessageId: message.clientMessageId } : {}),
@@ -1370,6 +2138,8 @@ function mapHistory(
         summary: message.summary,
         body: message.body,
         ...(message.autoReply ? { autoReply: true } : {}),
+        ...(publicMetadata ? { metadata: publicMetadata } : {}),
+        ...delivery,
         cursor: {
           createdAt: message.createdAt,
           rowid: 0,
@@ -1390,8 +2160,29 @@ function encodeRowCursor(message: CanonicalGatewayMessage): string {
     .toString("base64url");
 }
 
-function mapNotification(row: Row) {
+function mapNotification(
+  row: Row,
+  lookups: Awaited<ReturnType<typeof loadNotificationLookups>>,
+  delivery?: {
+    recipientAgentId: string | null;
+    recipientSessionId: string | null;
+    state: NotificationDeliveryState;
+    error: string | null;
+  },
+) {
   const target = JSON.parse(String(row.target_json)) as unknown;
+  const enriched = resolveNotificationTargetEnrichment(
+    target,
+    lookups,
+    delivery
+      ? {
+        recipientAgentId: delivery.recipientAgentId,
+        recipientSessionId: delivery.recipientSessionId,
+        state: delivery.state,
+        error: delivery.error ?? extractShortDeliveryError(row.error_json),
+      }
+      : undefined,
+  );
   return {
     notifId: String(row.notification_id),
     messageId: String(row.message_id),
@@ -1402,6 +2193,7 @@ function mapNotification(row: Row) {
     summary: optionalString(row.summary),
     body: String(row.body),
     when: Number(row.created_at),
+    ...enriched,
   };
 }
 
@@ -1416,7 +2208,7 @@ function notificationTargets(target: unknown): string[] {
   if (Array.isArray(target)) return target.flatMap(notificationTargets);
   if (!target || typeof target !== "object") return [];
   const record = target as Record<string, unknown>;
-  return [record.agentId, record.name, record.thread, record.topic, record.group]
+  return [record.agentId, record.threadId, record.name, record.thread, record.topic, record.group]
     .filter((value): value is string => typeof value === "string" && value.length > 0);
 }
 
@@ -1465,7 +2257,7 @@ function canonicalIdentityFromRow(row: Row): CanonicalIdentity {
     agentId: String(row.agent_id),
     name: optionalString(row.name) ?? String(row.agent_id),
     tier: optionalString(row.tier),
-    owner: optionalString(row.owner),
+    owner: optionalString(row.owner) ?? optionalString(metadata.owner),
     metadata,
   };
 }
@@ -1475,8 +2267,11 @@ async function canonicalIdentityByAgentId(
   agentId: string,
 ): Promise<CanonicalIdentity | undefined> {
   const result = await db.execute({
-    sql: `SELECT agent_id, name, owner, tier, metadata_json
-          FROM identities WHERE agent_id = ? LIMIT 1`,
+    sql: `SELECT d.agent_id, d.name, d.tier, m.metadata_json
+          FROM identities_directory_v1 d
+          LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id
+          WHERE d.agent_id = ?
+          LIMIT 1`,
     args: [agentId],
   });
   const row = result.rows[0];
@@ -1487,8 +2282,12 @@ async function canonicalIdentity(db: Client, id: string): Promise<CanonicalIdent
   const exact = await canonicalIdentityByAgentId(db, id);
   if (exact) return exact;
   const result = await db.execute({
-    sql: `SELECT agent_id, name, owner, tier, metadata_json
-          FROM identities WHERE name = ? ORDER BY agent_id LIMIT 2`,
+    sql: `SELECT d.agent_id, d.name, d.tier, m.metadata_json
+          FROM identities_directory_v1 d
+          LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id
+          WHERE d.name = ?
+          ORDER BY d.agent_id
+          LIMIT 2`,
     args: [id],
   });
   if (result.rows.length > 1) {
@@ -1512,15 +2311,412 @@ async function canonicalAgentSettings(
   identity: CanonicalIdentity,
 ): Promise<Record<string, unknown>> {
   const live = await db.execute({
-    sql: "SELECT metadata_json FROM agent_metadata WHERE agent_id = ? LIMIT 1",
+    sql: "SELECT metadata_json FROM identities_metadata_v1 WHERE agent_id = ? LIMIT 1",
     args: [identity.agentId],
   });
-  if (live.rows[0]) return parseObject(live.rows[0].metadata_json);
+  if (live.rows[0]) {
+    const bag = parseObject(live.rows[0].metadata_json);
+    const nested = bag.agentMetadata ?? bag.agent_metadata;
+    if (
+      bag.auto_reply === undefined
+      && bag.autoReply === undefined
+      && bag.default_mode === undefined
+      && bag.defaultMode === undefined
+      && nested
+      && typeof nested === "object"
+      && !Array.isArray(nested)
+    ) {
+      return nested as Record<string, unknown>;
+    }
+    return bag;
+  }
   const payloadBag = identity.metadata.agentMetadata ?? identity.metadata.agent_metadata;
   if (payloadBag && typeof payloadBag === "object" && !Array.isArray(payloadBag)) {
     return payloadBag as Record<string, unknown>;
   }
   return identity.metadata;
+}
+
+interface SharedMessageCursor {
+  v: 1;
+  at: number;
+  id: string;
+}
+
+function decodeSharedMessageCursor(value: string): SharedMessageCursor | null {
+  try {
+    const decoded = JSON.parse(Buffer.from(value, "base64url").toString("utf8")) as Partial<SharedMessageCursor>;
+    if (
+      decoded.v !== 1
+      || typeof decoded.at !== "number"
+      || !Number.isFinite(decoded.at)
+      || typeof decoded.id !== "string"
+      || decoded.id.length === 0
+    ) {
+      return null;
+    }
+    return decoded as SharedMessageCursor;
+  } catch {
+    return null;
+  }
+}
+
+function mapSharedMessageRow(row: Row): CanonicalGatewayMessage {
+  const metadata = parseObject(row.metadata_json);
+  const autoReply = metadata.auto_reply === true || metadata.autoReply === true;
+  const rawClientMessageId =
+    typeof metadata.clientMessageId === "string"
+      ? metadata.clientMessageId
+      : typeof metadata.client_message_id === "string"
+        ? metadata.client_message_id
+        : undefined;
+  const clientMessageId = rawClientMessageId && isClientMessageId(rawClientMessageId)
+    ? rawClientMessageId
+    : undefined;
+  return {
+    messageId: String(row.message_id),
+    kind: String(row.kind),
+    fromName: optionalString(row.from_name),
+    fromAgentId: optionalString(row.from_agent_id),
+    toName: optionalString(row.to_name),
+    toAgentId: optionalString(row.to_agent_id),
+    threadId: optionalString(row.thread_id),
+    topic: optionalString(row.topic),
+    summary: optionalString(row.summary),
+    body: String(row.body),
+    provenance: parseObject(row.provenance_json),
+    createdAt: Number(row.created_at),
+    ...(autoReply ? { autoReply: true } : {}),
+    ...(clientMessageId ? { clientMessageId } : {}),
+    ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+  };
+}
+
+function matchesOperatorFailureNotice(
+  message: CanonicalGatewayMessage,
+  target: Extract<CanonicalMessageTarget, { dmName: string }>,
+): boolean {
+  const failure = target.operatorFailureTarget;
+  if (!failure?.agentId && !failure?.qualifiedName) return false;
+  if (message.kind !== "dm" || message.fromName !== "peer.delivery.failure" || message.fromAgentId) {
+    return false;
+  }
+  const recipientMatches = target.callerAgentId
+    ? message.toAgentId === target.callerAgentId || (!message.toAgentId && message.toName === target.callerName)
+    : !message.toAgentId && message.toName === target.callerName;
+  if (!recipientMatches) return false;
+  if (message.provenance.kind !== "notification" || message.provenance.locality !== "trusted") {
+    return false;
+  }
+  const pdf = message.metadata?.peerDeliveryFailure;
+  const pdfRecord = pdf && typeof pdf === "object" && !Array.isArray(pdf)
+    ? (pdf as Record<string, unknown>)
+    : undefined;
+  const metaFailedAgentId = optionalString(pdfRecord?.failedRecipientAgentId);
+  const metaFailedName = optionalString(pdfRecord?.failedRecipientName);
+  let bodyFailedAgentId: string | undefined;
+  if (!metaFailedAgentId) {
+    try {
+      const parsedBody = JSON.parse(message.body) as Record<string, unknown>;
+      bodyFailedAgentId = optionalString(parsedBody?.failedRecipientAgentId);
+    } catch {
+      bodyFailedAgentId = undefined;
+    }
+  }
+  if (failure.agentId && !failure.qualifiedName) {
+    return metaFailedAgentId === failure.agentId || (!metaFailedAgentId && bodyFailedAgentId === failure.agentId);
+  }
+  const matchAgentId = failure.agentId ?? failure.qualifiedName!;
+  const matchName = failure.qualifiedName ?? failure.agentId!;
+  return metaFailedAgentId === matchAgentId
+    || metaFailedName === matchName
+    || (!metaFailedAgentId && bodyFailedAgentId === matchAgentId);
+}
+
+function buildSharedTargetClause(target: CanonicalMessageTarget): {
+  sql: string;
+  args: string[];
+  postFilter?: (message: CanonicalGatewayMessage) => boolean;
+} {
+  if ("threadId" in target) {
+    return { sql: "thread_id = ?", args: [target.threadId] };
+  }
+  if ("threadName" in target) {
+    return { sql: "kind = 'thread' AND to_name = ?", args: [target.threadName] };
+  }
+  if ("toAgentId" in target) {
+    return { sql: "to_agent_id = ?", args: [target.toAgentId] };
+  }
+  if ("dmAgentId" in target) {
+    if (target.callerAgentId) {
+      return {
+        sql: `kind = 'dm' AND (
+          (to_agent_id = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
+          OR (from_agent_id = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?)))
+        )`,
+        args: [
+          target.dmAgentId, target.callerAgentId, target.callerName,
+          target.dmAgentId, target.callerAgentId, target.callerName,
+        ],
+      };
+    }
+    return {
+      sql: `kind = 'dm' AND ((from_name = ? AND to_agent_id = ?) OR (from_agent_id = ? AND to_name = ?))`,
+      args: [target.callerName, target.dmAgentId, target.dmAgentId, target.callerName],
+    };
+  }
+  if ("dmName" in target) {
+    const baseSql = target.callerAgentId
+      ? `((to_name = ? AND (from_agent_id = ? OR (from_agent_id IS NULL AND from_name = ?)))
+         OR (from_name = ? AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?))))`
+      : `((from_name = ? AND to_name = ?) OR (from_name = ? AND to_name = ?))`;
+    const baseArgs = target.callerAgentId
+      ? [
+        target.dmName, target.callerAgentId, target.callerName,
+        target.dmName, target.callerAgentId, target.callerName,
+      ]
+      : [target.callerName, target.dmName, target.dmName, target.callerName];
+    const failure = target.operatorFailureTarget;
+    if (failure?.agentId || failure?.qualifiedName) {
+      const failureSql = target.callerAgentId
+        ? `(from_name = 'peer.delivery.failure' AND from_agent_id IS NULL
+            AND (to_agent_id = ? OR (to_agent_id IS NULL AND to_name = ?)))`
+        : `(from_name = 'peer.delivery.failure' AND from_agent_id IS NULL
+            AND to_name = ? AND to_agent_id IS NULL)`;
+      const failureArgs = target.callerAgentId
+        ? [target.callerAgentId, target.callerName]
+        : [target.callerName];
+      return {
+        sql: `kind = 'dm' AND (${baseSql} OR ${failureSql})`,
+        args: [...baseArgs, ...failureArgs],
+        postFilter: (msg) =>
+          msg.fromName !== "peer.delivery.failure" || matchesOperatorFailureNotice(msg, target),
+      };
+    }
+    return { sql: `kind = 'dm' AND ${baseSql}`, args: baseArgs };
+  }
+  return { sql: "topic = ?", args: [target.topic] };
+}
+
+function toSharedMessagePage(messages: CanonicalGatewayMessage[], rebased: boolean): CanonicalMessagePage {
+  const first = messages[0];
+  const last = messages[messages.length - 1];
+  return {
+    messages,
+    before: first ? encodeMessageCursor(first.createdAt, first.messageId) : undefined,
+    after: last ? encodeMessageCursor(last.createdAt, last.messageId) : undefined,
+    rebased,
+  };
+}
+
+/** Authoritative keyset pagination over `local.messages.page` for DM and topic lanes. */
+async function pageLocalDmOrTopicMessages(
+  db: Client,
+  target: Exclude<CanonicalMessageTarget, { threadId: string } | { threadName: string }>,
+  options: MessagePageOptions,
+): Promise<CanonicalMessagePage> {
+  const limit = Math.max(1, Math.min(200, Math.trunc(options.limit)));
+  const fetchLimit = Math.min(500, Math.max(limit * 4, 100));
+  const matchesTarget = (msg: CanonicalGatewayMessage): boolean => {
+    if ("topic" in target) {
+      return msg.kind === "topic" && msg.topic === target.topic;
+    }
+    if ("toAgentId" in target) {
+      return msg.kind === "dm" && msg.toAgentId === target.toAgentId;
+    }
+    return matchesDmTargetMessage(msg, target);
+  };
+
+  const baseParams = (): LocalMessagesPageParams => {
+    if ("topic" in target) {
+      return { kind: "topic", topic: target.topic };
+    }
+    if ("toAgentId" in target) {
+      return { kind: "dm", participant: target.toAgentId };
+    }
+    return { kind: "dm" };
+  };
+
+  const fetchFiltered = async (extra: LocalMessagesPageParams): Promise<CanonicalGatewayMessage[]> => {
+    if (isDmTarget(target)) {
+      const dmAgentId = "dmAgentId" in target ? target.dmAgentId : undefined;
+      const dmName = "dmName" in target ? target.dmName : undefined;
+      const requests: Array<Promise<LocalMessageIpcRow[]>> = [];
+      const seenReq = new Set<string>();
+      const pushReq = (participant?: string, peer?: string) => {
+        const key = `${participant ?? ""}\0${peer ?? ""}`;
+        if (seenReq.has(key)) return;
+        seenReq.add(key);
+        requests.push(
+          queryLocalMessagesPage(db, {
+            ...baseParams(),
+            ...extra,
+            ...(participant ? { participant } : {}),
+            ...(peer ? { peer } : {}),
+            limit: fetchLimit,
+          }),
+        );
+      };
+      if (target.callerAgentId) pushReq(target.callerAgentId, dmAgentId ?? dmName);
+      if (target.callerName) {
+        if (dmAgentId) pushReq(target.callerName, dmAgentId);
+        if (dmName) pushReq(target.callerName, dmName);
+      }
+      if ("operatorFailureTarget" in target && target.operatorFailureTarget) {
+        pushReq(target.callerName, "peer.delivery.failure");
+      }
+      if (requests.length === 0) pushReq();
+      const batches = await Promise.all(requests);
+      const dedup = new Map<string, CanonicalGatewayMessage>();
+      for (const batch of batches) {
+        for (const row of batch) {
+          const msg = localMessageToGatewayMessage(row);
+          if (matchesTarget(msg)) dedup.set(msg.messageId, msg);
+        }
+      }
+      return [...dedup.values()];
+    }
+    const items = await queryLocalMessagesPage(db, {
+      ...baseParams(),
+      ...extra,
+      limit: fetchLimit,
+    });
+    return items.map(localMessageToGatewayMessage).filter(matchesTarget);
+  };
+
+  const sortAsc = (rows: CanonicalGatewayMessage[]) =>
+    rows.sort((a, b) => (a.createdAt - b.createdAt) || (a.messageId < b.messageId ? -1 : a.messageId > b.messageId ? 1 : 0));
+  const sortDesc = (rows: CanonicalGatewayMessage[]) =>
+    rows.sort((a, b) => (b.createdAt - a.createdAt) || (b.messageId < a.messageId ? -1 : b.messageId > a.messageId ? 1 : 0));
+
+  const suppliedCursor = options.before ?? options.after;
+  const fromOrigin = options.after === "origin";
+  let cursor = suppliedCursor && !fromOrigin ? decodeSharedMessageCursor(suppliedCursor) : null;
+
+  if (suppliedCursor && !fromOrigin && cursor) {
+    const anchorRows = await queryLocalMessagesPage(db, {
+      messageId: cursor.id,
+      limit: 1,
+    });
+    const anchor = anchorRows[0] ? localMessageToGatewayMessage(anchorRows[0]) : undefined;
+    if (!anchor || anchor.createdAt !== cursor.at || !matchesTarget(anchor)) {
+      cursor = null;
+    }
+  }
+
+  const latest = async (): Promise<CanonicalGatewayMessage[]> => {
+    const rows = await fetchFiltered({ ascending: false });
+    return sortDesc(rows).slice(0, limit).reverse();
+  };
+
+  if (suppliedCursor && !fromOrigin && !cursor) {
+    return toSharedMessagePage(await latest(), true);
+  }
+  if (options.before && cursor) {
+    const rows = await fetchFiltered({
+      beforeCreatedAt: cursor.at,
+      beforeMessageId: cursor.id,
+      ascending: false,
+    });
+    return toSharedMessagePage(sortDesc(rows).slice(0, limit).reverse(), false);
+  }
+  if (options.after && cursor) {
+    const rows = await fetchFiltered({
+      afterCreatedAt: cursor.at,
+      afterMessageId: cursor.id,
+      ascending: true,
+    });
+    return toSharedMessagePage(sortAsc(rows).slice(0, limit), false);
+  }
+  if (fromOrigin) {
+    const rows = await fetchFiltered({ ascending: true });
+    return toSharedMessagePage(sortAsc(rows).slice(0, limit), false);
+  }
+  return toSharedMessagePage(await latest(), false);
+}
+
+/** Portable keyset pagination: threads via `core_shared_thread_messages_v1`, DMs/topics via `local.messages.page`. */
+async function pageSharedMessages(
+  db: Client,
+  target: CanonicalMessageTarget,
+  options: MessagePageOptions,
+): Promise<CanonicalMessagePage> {
+  if (!("threadId" in target) && !("threadName" in target)) {
+    return pageLocalDmOrTopicMessages(db, target, options);
+  }
+  const limit = Math.max(1, Math.min(200, Math.trunc(options.limit)));
+  const clause = buildSharedTargetClause(target);
+  const fetchLimit = clause.postFilter ? Math.min(1000, limit * 4) : limit;
+  const filterAndSliceDesc = (rows: Row[]): CanonicalGatewayMessage[] => {
+    const mapped = rows.map(mapSharedMessageRow);
+    const filtered = clause.postFilter ? mapped.filter(clause.postFilter) : mapped;
+    return filtered.slice(0, limit).reverse();
+  };
+  const filterAndSliceAsc = (rows: Row[]): CanonicalGatewayMessage[] => {
+    const mapped = rows.map(mapSharedMessageRow);
+    const filtered = clause.postFilter ? mapped.filter(clause.postFilter) : mapped;
+    return filtered.slice(0, limit);
+  };
+
+  const suppliedCursor = options.before ?? options.after;
+  const fromOrigin = options.after === "origin";
+  let cursor = suppliedCursor && !fromOrigin ? decodeSharedMessageCursor(suppliedCursor) : null;
+
+  if (suppliedCursor && !fromOrigin && cursor) {
+    const anchor = await db.execute({
+      sql: `SELECT * FROM core_shared_thread_messages_v1
+            WHERE ${clause.sql} AND created_at = ? AND message_id = ? LIMIT 1`,
+      args: [...clause.args, cursor.at, cursor.id],
+    });
+    const anchorRow = anchor.rows[0];
+    if (!anchorRow || (clause.postFilter && !clause.postFilter(mapSharedMessageRow(anchorRow)))) {
+      cursor = null;
+    }
+  }
+
+  const latest = async (): Promise<CanonicalGatewayMessage[]> => {
+    const result = await db.execute({
+      sql: `SELECT * FROM core_shared_thread_messages_v1
+            WHERE ${clause.sql}
+            ORDER BY created_at DESC, message_id DESC LIMIT ?`,
+      args: [...clause.args, fetchLimit],
+    });
+    return filterAndSliceDesc(result.rows);
+  };
+
+  if (suppliedCursor && !fromOrigin && !cursor) {
+    return toSharedMessagePage(await latest(), true);
+  }
+  if (options.before && cursor) {
+    const result = await db.execute({
+      sql: `SELECT * FROM core_shared_thread_messages_v1
+            WHERE ${clause.sql}
+              AND (created_at < ? OR (created_at = ? AND message_id < ?))
+            ORDER BY created_at DESC, message_id DESC LIMIT ?`,
+      args: [...clause.args, cursor.at, cursor.at, cursor.id, fetchLimit],
+    });
+    return toSharedMessagePage(filterAndSliceDesc(result.rows), false);
+  }
+  if (options.after && cursor) {
+    const result = await db.execute({
+      sql: `SELECT * FROM core_shared_thread_messages_v1
+            WHERE ${clause.sql}
+              AND (created_at > ? OR (created_at = ? AND message_id > ?))
+            ORDER BY created_at ASC, message_id ASC LIMIT ?`,
+      args: [...clause.args, cursor.at, cursor.at, cursor.id, fetchLimit],
+    });
+    return toSharedMessagePage(filterAndSliceAsc(result.rows), false);
+  }
+  if (fromOrigin) {
+    const result = await db.execute({
+      sql: `SELECT * FROM core_shared_thread_messages_v1
+            WHERE ${clause.sql}
+            ORDER BY created_at ASC, message_id ASC LIMIT ?`,
+      args: [...clause.args, fetchLimit],
+    });
+    return toSharedMessagePage(filterAndSliceAsc(result.rows), false);
+  }
+  return toSharedMessagePage(await latest(), false);
 }
 
 function parseApprovalMode(value: unknown): ApprovalMode | undefined {

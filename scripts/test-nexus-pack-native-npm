@@ -405,9 +405,11 @@ printf '%s\n' 'ELF-RUST_SYMBOL /home/private-builder/Projects/egregore-nexus' >"
 # Use the production packer against a disposable, offline ACP builder.
 PACK_ROOT="$TMP/fixture"
 mkdir -p "$PACK_ROOT/scripts"
-cp "$ROOT/scripts/nexus-pack-native-npm" "$ROOT/scripts/nexus-version" "$PACK_ROOT/scripts/"
+cp "$ROOT/scripts/nexus-pack-native-npm" "$ROOT/scripts/nexus-version" "$ROOT/scripts/stage-runtime-subsystems.mjs" "$PACK_ROOT/scripts/"
 cp "$ROOT/packages/nexus-cli/tests/acp-fixture.mjs" "$PACK_ROOT/scripts/stage-acp.mjs"
 ln -s "$ROOT/packages" "$PACK_ROOT/packages"
+ln -s "$ROOT/integrations" "$PACK_ROOT/integrations"
+ln -s "$ROOT/sdk" "$PACK_ROOT/sdk"
 ln -s "$ROOT/VERSION" "$PACK_ROOT/VERSION"
 for target in linux-x64-gnu linux-arm64-gnu darwin-x64 darwin-arm64 win32-x64-msvc; do
   case "$target" in
@@ -439,14 +441,14 @@ assert.equal(manifest.version, version);
 assert.deepEqual(manifest.os, [target.split("-")[0]]);
 assert.deepEqual(manifest.cpu, [target.split("-")[1]]);
 assert.deepEqual(manifest.libc, target.startsWith("linux-") ? ["glibc"] : undefined);
-assert.deepEqual(manifest.files, [`bin/${executable}`, "acp", "integrity.json"]);
+assert.deepEqual(manifest.files, ["bin", "acp", "share", "integrity.json"]);
 for (const field of ["scripts", "bin", "dependencies", "optionalDependencies", "devDependencies", "peerDependencies"]) {
   assert.equal(Object.hasOwn(manifest, field), false, field);
 }
 const acpSha256 = createHash("sha256").update(readFileSync(join(root, "acp/SHA256SUMS"))).digest("hex");
 assert.deepEqual(integrity, { version, target, sha256: digest, acpSha256 });
 assert.match(integrity.sha256, /^[a-f0-9]{64}$/);
-assert.deepEqual(readdirSync(root).sort(), ["LICENSE", "README.md", "acp", "bin", "integrity.json", "package.json"]);
+assert.deepEqual(readdirSync(root).sort(), ["LICENSE", "README.md", "acp", "bin", "integrity.json", "package.json", "share"]);
 assert.deepEqual(readdirSync(join(root, "acp/bin")).sort(), ["claude-agent-acp.mjs", "codex-acp.mjs"]);
 assert.deepEqual(readdirSync(join(root, "bin")), [executable]);
 assert.match(readFileSync(join(root, "LICENSE"), "utf8"), /Apache License/);

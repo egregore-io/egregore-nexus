@@ -1,4 +1,8 @@
 // @vitest-environment node
+import { spawn } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { createClient } from "@libsql/client";
 import { migrateGatewayStore } from "@server/store/migrations";
@@ -6,6 +10,7 @@ import { issueBearerToken } from "@server/identity/bearer";
 import { Kind, Tier } from "@shared/types";
 import type { CommandIntentSender } from "@server/api/http";
 import { RecordingError } from "@server/recording/config";
+import { createDirectRecordingReader } from "@server/recording/directReader";
 import type { RecordingReader } from "@server/recording/registry";
 import { makeDispatch } from "./$";
 
@@ -89,5 +94,105 @@ describe("authorized recording/history reads", () => {
       }
       expect(f.submit).not.toHaveBeenCalled();
     } finally { f.db.close(); }
+  });
+
+  it("8.3.53.1: returns HTTP 200 on hook history stamped with u64 created_at_ns (~1.8e18) as wire-safe string + ms", async () => {
+    const stampNs = "1797552352586952924";
+    const expectedMs = 1797552352586;
+    const recorderSrc = resolve(__dirname, "../../../../../integrations/pact-recorder/src");
+    const dir = mkdtempSync(join(tmpdir(), "gw-history-u64-ns-"));
+    const root = join(dir, "recordings");
+    mkdirSync(root, { mode: 0o700 });
+    const fakePy = join(dir, "python");
+    writeFileSync(fakePy, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+
+    const pyScript = [
+      "import json, sys",
+      `sys.path.insert(0, ${JSON.stringify(recorderSrc)})`,
+      "from nexus_pact_recorder import hook_codec",
+      "from nexus_pact_recorder.pipeline_codec import normalize_wire_row",
+      `STAMP = ${stampNs}`,
+      "for line in sys.stdin:",
+      "    req = json.loads(line)",
+      "    b = req['binding']",
+      "    ev = {'protocol': 'nexus.agent-hook/v1', 'invocationId': 'inv_u64_1', 'binding': {'agentId': b['agentId'], 'runtimeId': b['sessionId'], 'sessionId': b['sessionId']}, 'document': {'kind': 'text', 'data': {'text': 'hello from 8.3.53.1'}}}",
+      "    recs = hook_codec.encode_records(b, ev, 'hook-v1')",
+      "    stamped = [{**r, 'created_at_ns': STAMP} for r in recs]",
+      "    hook_codec.decode_records(stamped, b)",
+      "    row = normalize_wire_row({'branch_id': 'main', 'revision': 1, 'ordinal': 0, 'transaction_id': 'tx_1', 'record': stamped[0]})",
+      "    res = {'version': 1, 'binding': b, 'recordingId': hook_codec.recording_identity(b), 'nativeVersion': {'fileIdentity': 'file_u64_1', 'branchId': 'main', 'revision': 1}, 'records': [row], 'before': None, 'after': None, 'has_before': False, 'has_after': False}",
+      "    sys.stdout.write(json.dumps({'version': 1, 'request_id': req['request_id'], 'ok': True, 'result': res}, separators=(',', ':')) + '\\n')",
+      "    sys.stdout.flush()",
+    ].join("\n");
+
+    const reader = await createDirectRecordingReader(
+      { python: fakePy, root, gatewayUrl: "http://127.0.0.1:4100" },
+      { identity: "pact", generation: "hook-v1" },
+      async (b) => ({ binding: b, state: "active", error: null }),
+      {
+        mode: "hook",
+        worker: {
+          requestMs: 5_000,
+          closeMs: 1_000,
+          spawn: ((_cmd: string, _args: string[], opts: object) =>
+            spawn("python3", ["-u", "-c", pyScript], opts)) as typeof spawn,
+        },
+      },
+    );
+
+    const db = createClient({ url: ":memory:" });
+    await migrateGatewayStore(db);
+    await db.batch([
+      `INSERT INTO identities VALUES ('a_fixture','fixture','default','agent','agent','{"ownerAgentId":"a_owner"}',1)`,
+      `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,status,updated_at) VALUES ('r_fixture','a_fixture','s_fixture','claude','headed','online',1)`,
+    ], "write");
+    const dispatch = makeDispatch({
+      db: async () => db,
+      canonicalDb: () => db,
+      authMode: "remote",
+      commands: { submit: vi.fn(async () => ({})) } as CommandIntentSender,
+      recording: () => reader,
+    });
+    const token = (
+      await issueBearerToken(
+        {
+          actor: {
+            name: "reader",
+            agentId: "a_owner",
+            project: "default",
+            kind: Kind.Agent,
+            tier: Tier.Agent,
+            scopes: ["message:read"],
+            credentialFacet: "machine",
+          },
+          scopes: ["message:read"],
+        },
+        { db, now: Date.now },
+      )
+    ).accessToken;
+
+    try {
+      const response = await dispatch(
+        new Request(`http://local${path}/history?${exact}&limit=80`, {
+          headers: { authorization: `Bearer ${token}` },
+        }),
+      );
+      expect(response.status).toBe(200);
+      const rawText = await response.text();
+      expect(rawText).toContain(`"created_at_ns":"${stampNs}"`);
+      expect(rawText).not.toContain(`"created_at_ns":${stampNs}`);
+      const body = JSON.parse(rawText) as {
+        records: Array<{ record: { created_at_ns: unknown; created_at_ms: unknown; payload: { event: { document: { data: { text: string } } } } } }>;
+      };
+      expect(body.records).toHaveLength(1);
+      expect(body.records[0]!.record.created_at_ns).toBe(stampNs);
+      expect(body.records[0]!.record.created_at_ms).toBe(expectedMs);
+      expect(Number.isSafeInteger(body.records[0]!.record.created_at_ms)).toBe(true);
+      expect(body.records[0]!.record.payload.event.document.data.text).toBe("hello from 8.3.53.1");
+    } finally {
+      await reader.close();
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

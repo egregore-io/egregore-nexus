@@ -295,6 +295,51 @@ fn add_launch_config(command: &mut HarnessCommand, ctx: &LaunchCtx) -> Result<()
             .map(|h| h.suppressed_servers.as_slice())
             .unwrap_or(&[]);
         overlay = merge_launch_config_into_opencode_json(overlay, launch_cfg, suppressed)?;
+        if let Some(instr) = launch_cfg.instructions.as_ref() {
+            let instr_dir = ctx
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "NEXUS_HOME")
+                .zip(
+                    ctx.env
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == "NEXUS_SESSION_ID"),
+                )
+                .filter(|((_, home), (_, sid))| !home.trim().is_empty() && !sid.trim().is_empty())
+                .map(|((_, home), (_, sid))| {
+                    Path::new(home)
+                        .join("opencode-instructions")
+                        .join(sid.trim())
+                })
+                .or_else(|| {
+                    ctx.cwd
+                        .as_deref()
+                        .map(|cwd| Path::new(cwd).join(".nexus").join("opencode-instructions"))
+                });
+            if let Some(dir) = instr_dir {
+                if let Some(path) = nexus_common::materialize_standing_instructions_file(
+                    &dir,
+                    "standing-instructions.md",
+                    Some(instr),
+                )
+                .map_err(|e| format!("materialize OpenCode standing instructions: {e}"))?
+                {
+                    let path_str = path.to_string_lossy().into_owned();
+                    if let Some(ov_obj) = overlay.as_object_mut() {
+                        let list = ov_obj
+                            .entry("instructions")
+                            .or_insert_with(|| serde_json::json!([]))
+                            .as_array_mut()
+                            .ok_or("OPENCODE_CONFIG_CONTENT instructions must be an array")?;
+                        if !list.iter().any(|v| v.as_str() == Some(path_str.as_str())) {
+                            list.push(Value::String(path_str));
+                        }
+                    }
+                }
+            }
+        }
     }
     let supplied = command
         .env
@@ -343,10 +388,28 @@ fn add_launch_config(command: &mut HarnessCommand, ctx: &LaunchCtx) -> Result<()
     }
     if let Some(overlay_obj) = overlay.as_object() {
         for (key, val) in overlay_obj {
-            if matches!(key.as_str(), "agent" | "mcp" | "$schema" | "default_agent") {
+            if matches!(
+                key.as_str(),
+                "agent" | "mcp" | "$schema" | "default_agent" | "instructions"
+            ) {
                 continue;
             }
             object.insert(key.clone(), val.clone());
+        }
+    }
+    if let Some(overlay_instrs) = overlay.get("instructions") {
+        let overlay_list = overlay_instrs
+            .as_array()
+            .ok_or("OPENCODE_CONFIG_CONTENT instructions must be an array")?;
+        let existing_list = object
+            .entry("instructions")
+            .or_insert_with(|| serde_json::json!([]))
+            .as_array_mut()
+            .ok_or("OPENCODE_CONFIG_CONTENT instructions must be an array")?;
+        for entry in overlay_list {
+            if !existing_list.iter().any(|v| v == entry) {
+                existing_list.push(entry.clone());
+            }
         }
     }
     if let Some(schema) = overlay.get("$schema") {

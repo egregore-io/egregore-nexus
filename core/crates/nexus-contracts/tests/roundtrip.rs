@@ -74,6 +74,7 @@ fn full_flow_uses_consistent_top_level_names() {
             body: "hi".into(),
             truncated: false,
             auto_reply: false,
+            relay: None,
         }],
         threads: vec![],
         dm_message_ids: vec![MessageId("m_01".into())],
@@ -112,6 +113,7 @@ fn full_flow_uses_consistent_top_level_names() {
         },
         created_at: 1,
         auto_reply: false,
+        relay: None,
     };
     let _: Message = serde_json::from_str(&serde_json::to_string(&msg).unwrap()).unwrap();
 }

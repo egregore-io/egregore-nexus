@@ -99,7 +99,7 @@ pub(crate) fn decode_context(
             },
             basis: estimated.then(|| basis.clone()),
         };
-        let remaining = usage.size.get().checked_sub(usage.used.get());
+        let remaining = usage.size.get().saturating_sub(usage.used.get());
         let value = ContextObservation {
             metadata: TelemetryMetadata {
                 native_session_id: TelemetryId::new(root).ok()?,
@@ -110,14 +110,16 @@ pub(crate) fn decode_context(
             model: None,
             effective_capacity_tokens: Some(token(usage.size, capacity_estimated)),
             used_tokens: Some(token(usage.used, true)),
-            remaining_tokens: remaining
-                .map(|value| token(TelemetryCounter::new(value).unwrap(), true)),
+            remaining_tokens: Some(token(TelemetryCounter::new(remaining).unwrap(), true)),
             used_percent: None,
             // Structured ACP occupancy uses the reported capacity, without a UI baseline offset.
-            // Preserve overfull native used tokens without inventing negative/zero availability.
-            remaining_percent: remaining.map(|remaining| ContextPercentageValue {
+            // Over-full native used tokens clamp remaining availability to 0% rather than leaving
+            // the context ring blank.
+            remaining_percent: Some(ContextPercentageValue {
                 value: TelemetryQuantity::new(
-                    (remaining as f64 / usage.size.get() as f64 * 100.0).round(),
+                    (remaining as f64 / usage.size.get() as f64 * 100.0)
+                        .clamp(0.0, 100.0)
+                        .round(),
                 )
                 .unwrap(),
                 provenance: TelemetryProvenance::Estimated,

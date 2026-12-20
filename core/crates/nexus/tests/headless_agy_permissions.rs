@@ -63,6 +63,7 @@ fn headless_agy_adapter_propagates_nexus_mcp_token_into_process_env() {
             hub_url: "http://127.0.0.1:4102/mcp".into(),
             token: "tok_t1178_secret".into(),
             suppressed_servers: vec![],
+        auto_approve_tools: Vec::new(),
         }),
         ..Default::default()
     };

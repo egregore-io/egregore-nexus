@@ -45,6 +45,8 @@ struct PersistedOpenCodeProxyRoute {
     runtime_id: String,
     incarnation: u64,
     launch_generation: u64,
+    #[serde(default)]
+    account_ref: Option<String>,
     route_token: String,
     native_instance_digest: String,
     core_epoch: u64,
@@ -87,6 +89,7 @@ fn save_route_record(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // SAFE-IGNORE: best-effort directory mode tightening; OpenOptions below enforces 0o600 on the file.
         let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
     let bytes = serde_json::to_vec(record).map_err(|err| {
@@ -118,6 +121,7 @@ fn save_route_record(
                 )
             })?;
         file.write_all(&bytes).map_err(|err| {
+            // SAFE-IGNORE: best-effort cleanup of temp file while already propagating the write error.
             let _ = std::fs::remove_file(&tmp);
             refusal(
                 "proxy_unavailable",
@@ -125,6 +129,7 @@ fn save_route_record(
             )
         })?;
         file.sync_all().map_err(|err| {
+            // SAFE-IGNORE: best-effort cleanup of temp file while already propagating the sync error.
             let _ = std::fs::remove_file(&tmp);
             refusal(
                 "proxy_unavailable",
@@ -142,6 +147,7 @@ fn save_route_record(
         })?;
     }
     std::fs::rename(&tmp, path).map_err(|err| {
+        // SAFE-IGNORE: best-effort cleanup of temp file while already propagating the rename error.
         let _ = std::fs::remove_file(&tmp);
         refusal(
             "proxy_unavailable",
@@ -151,8 +157,46 @@ fn save_route_record(
     Ok(())
 }
 
+fn load_route_record(path: &Path) -> Result<PersistedOpenCodeProxyRoute, ContractError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|_| {
+        refusal(
+            "proxy_unavailable",
+            "No persisted OpenCode proxy route record exists for this session; cannot restore its lease.",
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(refusal(
+            "proxy_unavailable",
+            "Persisted OpenCode proxy route record is not a regular file.",
+        ));
+    }
+    let bytes = std::fs::read(path).map_err(|err| {
+        refusal(
+            "proxy_unavailable",
+            &format!("could not read persisted OpenCode proxy route record: {err}"),
+        )
+    })?;
+    serde_json::from_slice(&bytes).map_err(|err| {
+        refusal(
+            "proxy_unavailable",
+            &format!("persisted OpenCode proxy route record is corrupt: {err}"),
+        )
+    })
+}
+
 fn remove_route_record(path: &Path) {
-    let _ = std::fs::remove_file(path);
+    if let Err(err) = std::fs::remove_file(path) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(
+                target: "nexus::proxy",
+                event = "proxy.route.remove_record_failed",
+                harness = "opencode",
+                path = %path.display(),
+                error = %err,
+                "failed to remove OpenCode proxy route record"
+            );
+        }
+    }
 }
 
 /// Active headed OpenCode proxy route handle owned by `PtySupervisor`.
@@ -210,6 +254,7 @@ fn spawn_route_background_task(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut witness_acked = record.first_request_witness_id.is_some();
+        let mut consecutive_renew_failures: u32 = 0;
         let mut next_renew =
             tokio::time::Instant::now() + Duration::from_secs(ROUTE_RENEW_INTERVAL_SECS);
         loop {
@@ -246,7 +291,16 @@ fn spawn_route_background_task(
                             {
                                 witness_acked = true;
                                 record.first_request_witness_id = Some(witness_id.to_owned());
-                                let _ = save_route_record(&record_path, &record);
+                                if let Err(err) = save_route_record(&record_path, &record) {
+                                    tracing::warn!(
+                                        target: "nexus::proxy",
+                                        event = "proxy.route.persist_failed",
+                                        harness = "opencode",
+                                        session_id = %record.session_id,
+                                        error = %err.message,
+                                        "failed to persist OpenCode proxy witness record"
+                                    );
+                                }
                             }
                         }
                     }
@@ -258,7 +312,7 @@ fn spawn_route_background_task(
                 tokio::time::sleep_until(next_renew).await;
             }
             if tokio::time::Instant::now() >= next_renew {
-                let _ = bg_client
+                match bg_client
                     .renew(
                         &record.instance_id,
                         &json!({
@@ -268,9 +322,105 @@ fn spawn_route_background_task(
                             "leaseExpiresAtMs": system_clock_ms().saturating_add(ROUTE_LEASE_MS),
                         }),
                     )
-                    .await;
-                next_renew =
-                    tokio::time::Instant::now() + Duration::from_secs(ROUTE_RENEW_INTERVAL_SECS);
+                    .await
+                {
+                    Ok(_) => {
+                        consecutive_renew_failures = 0;
+                        next_renew = tokio::time::Instant::now()
+                            + Duration::from_secs(ROUTE_RENEW_INTERVAL_SECS);
+                    }
+                    Err(err) => {
+                        consecutive_renew_failures = consecutive_renew_failures.saturating_add(1);
+                        let err_str = err.to_string();
+                        tracing::warn!(
+                            target: "nexus::proxy",
+                            event = "proxy.route.renew_failed",
+                            harness = "opencode",
+                            session_id = %record.session_id,
+                            binding_id = %record.binding_id,
+                            consecutive_failures = consecutive_renew_failures,
+                            error = %err_str,
+                            "OpenCode proxy route lease renewal failed"
+                        );
+                        if err_str.contains("proxy_route_expired")
+                            || err_str.contains("proxy_route_unknown")
+                        {
+                            let next_revision = record.ownership_revision.saturating_add(1);
+                            let rebind_payload = json!({
+                                "binding": {
+                                    "bindingId": record.binding_id,
+                                    "agentId": record.agent_id,
+                                    "sessionId": record.session_id,
+                                    "runtimeId": record.runtime_id,
+                                    "incarnation": record.incarnation,
+                                    "launchGeneration": record.launch_generation,
+                                    "harness": "opencode",
+                                    "accountRef": record.account_ref,
+                                },
+                                "routeToken": record.route_token,
+                                "nativeInstanceDigest": record.native_instance_digest,
+                                "priorCoreEpoch": record.core_epoch,
+                                "ownershipRevision": next_revision,
+                                "firstRequestWitnessId": record.first_request_witness_id,
+                                "leaseExpiresAtMs": system_clock_ms().saturating_add(ROUTE_LEASE_MS),
+                            });
+                            match bg_client.rebind(&record.instance_id, &rebind_payload).await {
+                                Ok(_) => {
+                                    consecutive_renew_failures = 0;
+                                    record.ownership_revision = next_revision;
+                                    if let Err(save_err) = save_route_record(&record_path, &record) {
+                                        tracing::warn!(
+                                            target: "nexus::proxy",
+                                            event = "proxy.route.persist_failed",
+                                            harness = "opencode",
+                                            session_id = %record.session_id,
+                                            error = %save_err.message,
+                                            "failed to persist rebound OpenCode proxy route record"
+                                        );
+                                    }
+                                    tracing::info!(
+                                        target: "nexus::proxy",
+                                        event = "proxy.route.rebound",
+                                        harness = "opencode",
+                                        session_id = %record.session_id,
+                                        binding_id = %record.binding_id,
+                                        ownership_revision = next_revision,
+                                        "rebound expired OpenCode proxy route"
+                                    );
+                                    next_renew = tokio::time::Instant::now()
+                                        + Duration::from_secs(ROUTE_RENEW_INTERVAL_SECS);
+                                    continue;
+                                }
+                                Err(rebind_err) => {
+                                    tracing::warn!(
+                                        target: "nexus::proxy",
+                                        event = "proxy.route.rebind_failed",
+                                        harness = "opencode",
+                                        session_id = %record.session_id,
+                                        binding_id = %record.binding_id,
+                                        error = %rebind_err,
+                                        "OpenCode proxy route rebind recovery failed; retrying"
+                                    );
+                                }
+                            }
+                        }
+                        if consecutive_renew_failures > 2 {
+                            tracing::error!(
+                                target: "nexus::proxy",
+                                event = "proxy.route.degraded",
+                                outcome = "fail",
+                                needs_attention = true,
+                                harness = "opencode",
+                                session_id = %record.session_id,
+                                binding_id = %record.binding_id,
+                                consecutive_failures = consecutive_renew_failures,
+                                error = %err_str,
+                                "OpenCode proxy route lease renewal failed more than 2 consecutive times"
+                            );
+                        }
+                        next_renew = tokio::time::Instant::now() + Duration::from_secs(2);
+                    }
+                }
             }
         }
     })
@@ -303,28 +453,35 @@ pub async fn prepare_opencode_proxy_route(
     let route_token = new_route_token_hex();
     let native_digest = sha256_hex(session_id.as_bytes());
     let now_ms = system_clock_ms();
+    let account_ref =
+        crate::daemon::account_launch::lookup_account_ref(&state.store, agent_id, "opencode")
+            .await;
 
+    let mut launch_payload = json!({
+        "binding": {
+            "bindingId": binding_id,
+            "agentId": agent_id,
+            "sessionId": session_id,
+            "runtimeId": runtime_id,
+            "incarnation": 1,
+            "launchGeneration": 1,
+            "harness": "opencode",
+            "accountRef": account_ref,
+        },
+        "routeToken": route_token,
+        "protocol": "openai.chat",
+        "routeSuffix": "opencode/v1",
+        "ownershipRevision": 1,
+        "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
+        "nativeInstanceDigest": null,
+    });
+    super::insert_standing_instructions(
+        &mut launch_payload,
+        std::path::Path::new(&state.nexus_home()),
+        session_id,
+    );
     client
-        .launch(
-            &instance_id,
-            &json!({
-                "binding": {
-                    "bindingId": binding_id,
-                    "agentId": agent_id,
-                    "sessionId": session_id,
-                    "runtimeId": runtime_id,
-                    "incarnation": 1,
-                    "launchGeneration": 1,
-                    "harness": "opencode",
-                },
-                "routeToken": route_token,
-                "protocol": "openai.chat",
-                "routeSuffix": "opencode/v1",
-                "ownershipRevision": 1,
-                "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
-                "nativeInstanceDigest": null,
-            }),
-        )
+        .launch(&instance_id, &launch_payload)
         .await
         .map_err(|err| refusal("proxy_unavailable", &format!("proxy launch failed: {err}")))?;
 
@@ -353,6 +510,7 @@ pub async fn prepare_opencode_proxy_route(
         runtime_id: runtime_id.to_owned(),
         incarnation: 1,
         launch_generation: 1,
+        account_ref,
         route_token,
         native_instance_digest: native_digest,
         core_epoch: client.core_epoch(),
@@ -370,6 +528,83 @@ pub async fn prepare_opencode_proxy_route(
         instance_id,
         binding_id,
         ownership_revision: 1,
+        record_path,
+        bg_task,
+    })
+}
+
+/// Rebind an active OpenCode proxy route after a supervised `nexus-proxy` child restart.
+pub async fn rebind_opencode_proxy_route_on_restart(
+    state: &AppState,
+    session_id: &str,
+) -> Result<OpenCodeProxyRoute, ContractError> {
+    let record_path = route_record_path(state.nexus_home(), session_id)?;
+    let ready = resolve_ready_control(state)
+        .await
+        .map_err(|err| refusal(err.code.as_str(), &err.message))?;
+    if !ready.protocols.contains(&ProxyProtocol::OpenaiChat) {
+        return Err(refusal(
+            "proxy_unavailable",
+            "Nexus Proxy grant does not authorize openai.chat for OpenCode.",
+        ));
+    }
+    let mut record = load_route_record(&record_path)?;
+    if record.session_id != session_id {
+        return Err(refusal(
+            "proxy_unavailable",
+            "Persisted OpenCode proxy route ownership does not match session.",
+        ));
+    }
+    let client = Arc::new(ready.client);
+    let next_revision = record.ownership_revision.saturating_add(1);
+    let now_ms = system_clock_ms();
+    let mut rebind_payload = json!({
+        "binding": {
+            "bindingId": record.binding_id,
+            "agentId": record.agent_id,
+            "sessionId": record.session_id,
+            "runtimeId": record.runtime_id,
+            "incarnation": record.incarnation,
+            "launchGeneration": record.launch_generation,
+            "harness": "opencode",
+            "accountRef": record.account_ref,
+        },
+        "routeToken": record.route_token,
+        "nativeInstanceDigest": record.native_instance_digest,
+        "priorCoreEpoch": record.core_epoch,
+        "ownershipRevision": next_revision,
+        "firstRequestWitnessId": record.first_request_witness_id,
+        "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
+    });
+    super::insert_standing_instructions(
+        &mut rebind_payload,
+        Path::new(state.nexus_home()),
+        session_id,
+    );
+    let reply = client
+        .rebind(&ready.instance_id, &rebind_payload)
+        .await
+        .map_err(|err| refusal("proxy_unavailable", &format!("proxy rebind failed: {err}")))?;
+    record.instance_id = ready.instance_id.clone();
+    record.core_epoch = client.core_epoch();
+    record.ownership_revision = next_revision;
+    if let Some(witness_id) = reply
+        .get("firstRequestWitnessId")
+        .and_then(|v| v.as_str())
+    {
+        record.first_request_witness_id = Some(witness_id.to_owned());
+    }
+    save_route_record(&record_path, &record)?;
+    let base_url = record.base_url.clone();
+    let instance_id = record.instance_id.clone();
+    let binding_id = record.binding_id.clone();
+    let bg_task = spawn_route_background_task(Arc::clone(&client), record_path.clone(), record);
+    Ok(OpenCodeProxyRoute {
+        base_url,
+        client,
+        instance_id,
+        binding_id,
+        ownership_revision: next_revision,
         record_path,
         bg_task,
     })

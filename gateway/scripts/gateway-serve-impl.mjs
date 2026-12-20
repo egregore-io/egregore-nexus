@@ -70,7 +70,13 @@ async function startApiOnlyGateway(port, host) {
       "packaged Gateway entrypoint is missing; reinstall @egregore/nexus-gateway",
     );
   }
-  const { createHeadlessGatewayServer } = await import(pathToFileURL(packagedEntry).href);
+  const { createHeadlessGatewayServer, migrateHeadlessGatewayStore } = await import(
+    pathToFileURL(packagedEntry).href
+  );
+  // Gateway owns its own SQLite schema and auto_vacuum upgrades on boot (T-1866).
+  if (typeof migrateHeadlessGatewayStore === "function") {
+    await migrateHeadlessGatewayStore();
+  }
   const server = await createHeadlessGatewayServer();
   const sockets = new Set();
   server.on("connection", (socket) => trackSocket(sockets, socket));
@@ -301,7 +307,16 @@ async function handlePackagedRequest(handler, req, res) {
     const response = await handler(request);
     await writeFetchResponse(res, response);
   } catch (error) {
-    if (res.destroyed) return;
+    if (isClientDisconnectError(error, req, res, abort.signal)) {
+      return;
+    }
+    console.error(
+      `[gateway-serve] unhandled gateway HTTP error on ${req.method ?? "GET"} ${(req.url ?? "/").split("?")[0]}:`,
+      error,
+    );
+    if (isResponseClosed(res) || res.headersSent) {
+      return;
+    }
     const message = error instanceof Error ? error.message : "gateway request failed";
     await writeFetchResponse(res, json({ error: { code: "internal_error", message } }, 500));
   } finally {
@@ -375,18 +390,54 @@ async function nodeRequestToFetch(req, signal) {
   });
 }
 
+function isResponseClosed(res) {
+  return Boolean(
+    res.destroyed || res.writableEnded || res.writableFinished || res.socket?.destroyed,
+  );
+}
+
+function isClientDisconnectError(err, req, res, signal) {
+  if (!(signal.aborted || req.destroyed || res.destroyed || res.writableEnded)) {
+    return false;
+  }
+  const code = err?.code;
+  const name = err instanceof Error ? err.name : "";
+  const message = err instanceof Error ? err.message : "";
+  return (
+    code === "ERR_STREAM_PREMATURE_CLOSE" ||
+    code === "ERR_STREAM_DESTROYED" ||
+    code === "ERR_STREAM_WRITE_AFTER_END" ||
+    code === "ECONNRESET" ||
+    code === "EPIPE" ||
+    code === "ABORT_ERR" ||
+    name === "AbortError" ||
+    message === "Premature close" ||
+    message === "Cannot pipe to a closed or destroyed stream"
+  );
+}
+
 async function writeFetchResponse(res, response) {
-  res.statusCode = response.status;
-  const setCookies = response.headers.getSetCookie();
-  response.headers.forEach((value, key) => {
-    if (key.toLowerCase() === "set-cookie") return;
-    res.setHeader(key, value);
-  });
-  if (setCookies.length > 0) {
-    res.setHeader("set-cookie", setCookies);
+  if (isResponseClosed(res)) {
+    await response.body?.cancel().catch(() => {});
+    return;
+  }
+  if (!res.headersSent) {
+    res.statusCode = response.status;
+    const setCookies = response.headers.getSetCookie();
+    response.headers.forEach((value, key) => {
+      if (key.toLowerCase() === "set-cookie") return;
+      res.setHeader(key, value);
+    });
+    if (setCookies.length > 0) {
+      res.setHeader("set-cookie", setCookies);
+    }
   }
   if (!response.body) {
-    res.end();
+    if (!isResponseClosed(res)) res.end();
+    return;
+  }
+  if (isResponseClosed(res)) {
+    await response.body.cancel().catch(() => {});
     return;
   }
   // Keep request cancellation linked through the whole response, including idle SSE.

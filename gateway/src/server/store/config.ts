@@ -332,7 +332,7 @@ export function gatewayStoreConfig(
   const configured = env.NEXUS_GATEWAY_DB?.trim() || env.NEXUS_WEBCONSOLE_DB?.trim();
   const nexusHome = env.NEXUS_HOME?.trim();
   const defaultDir = nexusHome ? expandHomePath(nexusHome, home) : join(home, ".nexus");
-  const raw = configured || `file:${join(defaultDir, "gateway.db")}`;
+  const raw = configured || `file:${join(defaultDir, "stream.db")}`;
   if (!/^file:/i.test(raw)) {
     throw new GatewayStoreConfigError(
       "NEXUS_GATEWAY_DB must be a local file: URL for this release",

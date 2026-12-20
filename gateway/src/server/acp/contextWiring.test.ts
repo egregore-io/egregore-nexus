@@ -28,7 +28,7 @@ async function store() {
   const db = await createGatewayStore({ url: `file:${join(dir, "gateway.db")}` }); clients.push(db);
   return { db, storeInstanceId: await initializeAcpContextStore(db) };
 }
-const rows = async (db: Client) => (await db.execute("SELECT * FROM acp_context_aliases ORDER BY created_at, alias")).rows;
+const rows = async (db: Client) => (await db.execute("SELECT * FROM gateway_acp_context_aliases ORDER BY created_at, alias")).rows;
 
 function host(nativeConnection = NC, backendId = "claude") {
   const abort = new AbortController(); const emitted: { raw: string; optional: boolean }[] = [];
@@ -179,9 +179,9 @@ describe("trusted ACP context registration", () => {
   it.each(["registry", "authority", "store"])("sends nothing and never retries after %s failure", async failure => {
     const { db, storeInstanceId } = await store(); const h = host(); const counted = countedRegistry();
     const d = deps(db, storeInstanceId, counted.make);
-    if (failure === "registry") await db.execute("CREATE TRIGGER reject_context BEFORE INSERT ON acp_context_aliases BEGIN SELECT RAISE(ABORT,'private native-root'); END");
+    if (failure === "registry") await db.execute("CREATE TRIGGER reject_context BEFORE INSERT ON gateway_acp_context_aliases BEGIN SELECT RAISE(ABORT,'private native-root'); END");
     if (failure === "authority") d.control.afterState = call => { if (call === 2) h.control.denied = true; };
-    if (failure === "store") await db.execute("DROP INDEX idx_acp_context_native_identity");
+    if (failure === "store") await db.execute("DROP INDEX idx_gateway_acp_context_native_identity");
     const context = makeAcpContextWiring(d.value).attach(h.value);
     create(context);
     await vi.waitFor(() => expect(d.logs).toContain("acp_context_registration_failed"));

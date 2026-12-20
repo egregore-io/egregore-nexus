@@ -223,57 +223,45 @@ export async function submitCommandIntent<T = unknown>(
   const lifecycleAction = lifecycleActionForCommand(kind, req);
   const currentCaller = await ensureHumanCallerForDaemonBoot(kind, caller, opts);
   const commandCaller = callerRow(currentCaller);
-  if (!opts.db) {
-    const invoke = opts.daemonCommand ?? callDaemonCommand;
-    const commandId = opts.genCommandId?.() ?? `cmd_${randomUUID()}`;
-    emitLifecycleStart(lifecycleAction, commandId, req);
-    if (opts.ingressDb && idempotencyKey) {
-      try {
-        const result = await submitThroughGatewayIngress<T>({
-          db: await resolveDb(opts.ingressDb),
-          kind,
-          req,
-          caller: commandCaller,
-          idempotencyKey,
-          commandId,
-          now: opts.now ?? Date.now,
-          invoke: (stableCommandId) => invoke(kind, req, daemonCaller(commandCaller), {
-            commandId: stableCommandId,
-            idempotencyKey,
-            ...(opts.nexusHome ? { nexusHome: opts.nexusHome } : {}),
-            timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-          }) as Promise<T>,
-        });
-        emitLifecycleOutcome(lifecycleAction, commandId, req, result);
-        return result;
-      } catch (error) {
-        emitLifecycleFailure(lifecycleAction, commandId, req, error);
-        throw error;
-      }
-    }
+  const invoke = opts.daemonCommand ?? callDaemonCommand;
+  const commandId = opts.genCommandId?.() ?? `cmd_${randomUUID()}`;
+  emitLifecycleStart(lifecycleAction, commandId, req);
+  if (opts.ingressDb && idempotencyKey) {
     try {
-      const result = await invoke(kind, req, daemonCaller(commandCaller), {
+      const result = await submitThroughGatewayIngress<T>({
+        db: await resolveDb(opts.ingressDb),
+        kind,
+        req,
+        caller: commandCaller,
+        idempotencyKey,
         commandId,
-        ...(idempotencyKey ? { idempotencyKey } : {}),
-        ...(opts.nexusHome ? { nexusHome: opts.nexusHome } : {}),
-        timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-      }) as T;
+        now: opts.now ?? Date.now,
+        invoke: (stableCommandId) => invoke(kind, req, daemonCaller(commandCaller), {
+          commandId: stableCommandId,
+          idempotencyKey,
+          ...(opts.nexusHome ? { nexusHome: opts.nexusHome } : {}),
+          timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        }) as Promise<T>,
+      });
       emitLifecycleOutcome(lifecycleAction, commandId, req, result);
       return result;
     } catch (error) {
       emitLifecycleFailure(lifecycleAction, commandId, req, error);
-      throw gatewayIpcError(error);
+      throw error;
     }
   }
-  const db = await resolveDb(opts.db);
-  const receipt = await enqueueCommandIntent(kind, req, caller, { ...opts, db }, idempotencyKey);
   try {
-    const result = await pollForResult<T>(db, receipt.commandId, receipt.createdAt, opts);
-    emitLifecycleOutcome(lifecycleAction, receipt.commandId, req, result);
+    const result = await invoke(kind, req, daemonCaller(commandCaller), {
+      commandId,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+      ...(opts.nexusHome ? { nexusHome: opts.nexusHome } : {}),
+      timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    }) as T;
+    emitLifecycleOutcome(lifecycleAction, commandId, req, result);
     return result;
   } catch (error) {
-    emitLifecycleFailure(lifecycleAction, receipt.commandId, req, error);
-    throw error;
+    emitLifecycleFailure(lifecycleAction, commandId, req, error);
+    throw gatewayIpcError(error);
   }
 }
 
@@ -291,61 +279,47 @@ export async function enqueueCommandIntent(
 ): Promise<CommandEnqueueReceipt> {
   const lifecycleAction = lifecycleActionForCommand(kind, req);
   const now = opts.now ?? Date.now;
-  const createdAt = now();
   const commandId = opts.genCommandId?.() ?? `cmd_${randomUUID()}`;
   const currentCaller = await ensureHumanCallerForDaemonBoot(kind, caller, opts);
   const commandCaller = callerRow(currentCaller);
-  if (!opts.db) {
-    const invoke = opts.daemonEnqueue ?? callDaemonEnqueue;
-    if (opts.ingressDb && idempotencyKey) {
-      try {
-        const receipt = await submitThroughGatewayIngress<CommandEnqueueReceipt>({
-          db: await resolveDb(opts.ingressDb),
-          kind,
-          req,
-          caller: commandCaller,
-          idempotencyKey,
-          commandId,
-          now,
-          invoke: (stableCommandId) => invoke(kind, req, daemonCaller(commandCaller), {
-            commandId: stableCommandId,
-            idempotencyKey,
-            ...(opts.nexusHome ? { nexusHome: opts.nexusHome } : {}),
-            timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-          }) as Promise<CommandEnqueueReceipt>,
-        });
-        emitLifecycleQueued(lifecycleAction, receipt.commandId, req, receipt.sessionId);
-        return receipt;
-      } catch (error) {
-        emitLifecycleFailure(lifecycleAction, commandId, req, error);
-        throw error;
-      }
-    }
+  const invoke = opts.daemonEnqueue ?? callDaemonEnqueue;
+  if (opts.ingressDb && idempotencyKey) {
     try {
-      const receipt = await invoke(kind, req, daemonCaller(commandCaller), {
+      const receipt = await submitThroughGatewayIngress<CommandEnqueueReceipt>({
+        db: await resolveDb(opts.ingressDb),
+        kind,
+        req,
+        caller: commandCaller,
+        idempotencyKey,
         commandId,
-        ...(idempotencyKey ? { idempotencyKey } : {}),
-        ...(opts.nexusHome ? { nexusHome: opts.nexusHome } : {}),
-        timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
-      }) as CommandEnqueueReceipt;
+        now,
+        invoke: (stableCommandId) => invoke(kind, req, daemonCaller(commandCaller), {
+          commandId: stableCommandId,
+          idempotencyKey,
+          ...(opts.nexusHome ? { nexusHome: opts.nexusHome } : {}),
+          timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+        }) as Promise<CommandEnqueueReceipt>,
+      });
       emitLifecycleQueued(lifecycleAction, receipt.commandId, req, receipt.sessionId);
       return receipt;
     } catch (error) {
       emitLifecycleFailure(lifecycleAction, commandId, req, error);
-      throw gatewayIpcError(error);
+      throw error;
     }
   }
-  const db = await resolveDb(opts.db);
-  const receipt = await insertCommandIntent(db, {
-    commandId,
-    kind,
-    req,
-    commandCaller,
-    createdAt,
-    idempotencyKey: cleanEnv(idempotencyKey),
-  });
-  emitLifecycleQueued(lifecycleAction, receipt.commandId, req, receipt.sessionId);
-  return receipt;
+  try {
+    const receipt = await invoke(kind, req, daemonCaller(commandCaller), {
+      commandId,
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+      ...(opts.nexusHome ? { nexusHome: opts.nexusHome } : {}),
+      timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    }) as CommandEnqueueReceipt;
+    emitLifecycleQueued(lifecycleAction, receipt.commandId, req, receipt.sessionId);
+    return receipt;
+  } catch (error) {
+    emitLifecycleFailure(lifecycleAction, commandId, req, error);
+    throw gatewayIpcError(error);
+  }
 }
 
 async function ensureHumanCallerForDaemonBoot(
@@ -577,123 +551,6 @@ function throwIngressError(row: GatewayIngressRow): never {
   );
 }
 
-interface CommandInsert {
-  commandId: string;
-  kind: string;
-  req: unknown;
-  commandCaller: CommandCallerRow;
-  createdAt: number;
-  idempotencyKey?: string;
-}
-
-async function insertCommandIntent(
-  db: Client,
-  insert: CommandInsert,
-): Promise<CommandEnqueueReceipt> {
-  if (insert.idempotencyKey) {
-    const existing = await findIdempotentCommand(db, insert);
-    if (existing) return existing;
-  }
-  try {
-    const inserted = await db.execute({
-      sql:
-        "INSERT INTO command_intents " +
-        "(command_id, kind, status, project, caller_name, caller_session_id, " +
-        "caller_agent_id, caller_runtime_id, caller_client_key, caller_principal_id, caller_kind, caller_tier, " +
-        "idempotency_key, request_json, result_json, error_json, attempts, created_at, claimed_at, started_at, lease_until, " +
-        "completed_at) VALUES (?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, ?, " +
-        "NULL, NULL, NULL, NULL) " +
-        "RETURNING command_id, status, created_at, revision, " +
-        "(SELECT session_id FROM command_intent_events e WHERE e.command_id = command_intents.command_id " +
-        "ORDER BY seq DESC LIMIT 1) AS session_id, " +
-        "COALESCE((SELECT seq FROM command_intent_events e WHERE e.command_id = command_intents.command_id " +
-        "ORDER BY seq DESC LIMIT 1), 0) AS seq",
-      args: [
-        insert.commandId,
-        insert.kind,
-        insert.commandCaller.project,
-        insert.commandCaller.name,
-        insert.commandCaller.sessionId ?? null,
-        insert.commandCaller.agentId ?? null,
-        insert.commandCaller.runtimeId ?? insert.commandCaller.sessionId ?? null,
-        insert.commandCaller.clientKey ? storedClientKey(insert.commandCaller.clientKey) : null,
-        insert.commandCaller.principalId ?? null,
-        dottedEntityKind(insert.commandCaller.locality, insert.commandCaller.kind),
-        insert.commandCaller.tier,
-        insert.idempotencyKey ?? null,
-        JSON.stringify(insert.req),
-        insert.createdAt,
-      ],
-    });
-    const row = inserted.rows[0];
-    if (!row) throw new GatewayError(502, `command intent disappeared: ${insert.commandId}`);
-    return commandReceipt(row as Record<string, unknown>);
-  } catch (error) {
-    if (!insert.idempotencyKey || !isUniqueConstraint(error)) throw error;
-  }
-
-  const existing = await findIdempotentCommand(db, insert);
-  if (existing) return existing;
-  throw errorFromUniqueMiss();
-}
-
-async function findIdempotentCommand(
-  db: Client,
-  insert: CommandInsert,
-): Promise<CommandEnqueueReceipt | undefined> {
-  if (!insert.idempotencyKey) return undefined;
-  // Queue→redirect promotion changes the authoritative row kind in place. Treat prompt and steer
-  // as one composer idempotency domain so an ACK-loss retry of the original prompt resolves the
-  // promoted row instead of inserting a duplicate boundary turn.
-  const kinds = insert.kind === COMMAND_KINDS.harnessPrompt || insert.kind === COMMAND_KINDS.harnessSteer
-    ? [COMMAND_KINDS.harnessPrompt, COMMAND_KINDS.harnessSteer]
-    : [insert.kind];
-  const kindPlaceholders = kinds.map(() => "?").join(", ");
-  const existing = await db.execute({
-    sql:
-      "SELECT command_id, status, created_at, revision, " +
-      "(SELECT session_id FROM command_intent_events e WHERE e.command_id = command_intents.command_id " +
-      "ORDER BY seq DESC LIMIT 1) AS session_id, " +
-      "COALESCE((SELECT seq FROM command_intent_events e WHERE e.command_id = command_intents.command_id " +
-      "ORDER BY seq DESC LIMIT 1), 0) AS seq " +
-      `FROM command_intents WHERE project = ? AND kind IN (${kindPlaceholders}) ` +
-      "AND COALESCE(caller_client_key, caller_session_id, caller_name) = COALESCE(?, ?, ?) " +
-      "AND idempotency_key = ? LIMIT 1",
-    args: [
-      insert.commandCaller.project,
-      ...kinds,
-      insert.commandCaller.clientKey ? storedClientKey(insert.commandCaller.clientKey) : null,
-      insert.commandCaller.sessionId ?? null,
-      insert.commandCaller.name,
-      insert.idempotencyKey,
-    ],
-  });
-  const row = existing.rows[0];
-  return row ? commandReceipt(row as Record<string, unknown>) : undefined;
-}
-
-function commandReceipt(row: Record<string, unknown>): CommandEnqueueReceipt {
-  const commandId = String(row.command_id ?? "");
-  if (!commandId) throw new GatewayError(502, "command intent returned no command id");
-  return {
-    commandId,
-    status: String(row.status ?? "pending"),
-    createdAt: Number(row.created_at ?? 0),
-    revision: Number(row.revision ?? 1),
-    ...(typeof row.session_id === "string" ? { sessionId: row.session_id } : {}),
-    seq: Number(row.seq ?? 0),
-  };
-}
-
-function isUniqueConstraint(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.toLowerCase().includes("unique");
-}
-
-function errorFromUniqueMiss(): Error {
-  return new Error("idempotent command insert collided but existing row was not found");
-}
-
 async function resolveDb(db: DbProvider): Promise<Client> {
   return typeof db === "function" ? db() : db;
 }
@@ -780,201 +637,6 @@ function gatewayIpcError(error: unknown): unknown {
                 ? 403
                 : 502;
   return new GatewayError(status, error.message, error.data);
-}
-
-async function pollForResult<T>(
-  db: Client,
-  commandId: string,
-  startedAt: number,
-  opts: CommandIngressOptions,
-): Promise<T> {
-  return pollHub(db).wait<T>(commandId, startedAt, opts);
-}
-
-interface PollWaiter {
-  commandId: string;
-  deadline: number;
-  timeoutMs: number;
-  pollIntervalMs: number;
-  now: () => number;
-  sleep: (ms: number) => Promise<void>;
-  timeoutResultsByStatus?: Record<string, unknown>;
-  resolve: (value: unknown) => void;
-  reject: (reason: unknown) => void;
-}
-
-const commandPollHubs = new WeakMap<Client, CommandPollHub>();
-
-function pollHub(db: Client): CommandPollHub {
-  let hub = commandPollHubs.get(db);
-  if (!hub) {
-    hub = new CommandPollHub(db);
-    commandPollHubs.set(db, hub);
-  }
-  return hub;
-}
-
-class CommandPollHub {
-  private readonly waiters = new Map<string, Set<PollWaiter>>();
-  private running = false;
-
-  constructor(private readonly db: Client) {}
-
-  wait<T>(
-    commandId: string,
-    startedAt: number,
-    opts: CommandIngressOptions,
-  ): Promise<T> {
-    return new Promise<T>((resolve, reject) => {
-      const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
-      const waiter: PollWaiter = {
-        commandId,
-        deadline: startedAt + timeoutMs,
-        timeoutMs,
-        pollIntervalMs: opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS,
-        now: opts.now ?? Date.now,
-        sleep: opts.sleep ?? delay,
-        timeoutResultsByStatus: opts.timeoutResultsByStatus,
-        resolve: resolve as (value: unknown) => void,
-        reject,
-      };
-      const commandWaiters = this.waiters.get(commandId) ?? new Set<PollWaiter>();
-      commandWaiters.add(waiter);
-      this.waiters.set(commandId, commandWaiters);
-      this.start();
-    });
-  }
-
-  private start(): void {
-    if (this.running) return;
-    this.running = true;
-    void this.run();
-  }
-
-  private async run(): Promise<void> {
-    // Coalesce submissions that complete their INSERTs in the same event-loop turn.
-    await delay(0);
-    try {
-      while (this.waiters.size > 0) {
-        const commandIds = [...this.waiters.keys()];
-        const rows = await loadCommands(this.db, commandIds);
-        for (const commandId of commandIds) {
-          const commandWaiters = this.waiters.get(commandId);
-          if (!commandWaiters) continue;
-          const row = rows.get(commandId);
-          for (const waiter of [...commandWaiters]) {
-            if (!row) {
-              this.settle(waiter, undefined, new GatewayError(502, `command intent disappeared: ${commandId}`));
-            } else if (row.status === "done") {
-              this.settle(waiter, parseCommandResult(row.resultJson));
-            } else if (row.status === "error") {
-              try {
-                throwCommandError(row.errorJson);
-              } catch (error) {
-                this.settle(waiter, undefined, error);
-              }
-            } else if (waiter.now() >= waiter.deadline) {
-              if (Object.hasOwn(waiter.timeoutResultsByStatus ?? {}, row.status)) {
-                this.settle(waiter, waiter.timeoutResultsByStatus?.[row.status]);
-              } else {
-                this.settle(
-                  waiter,
-                  undefined,
-                  new GatewayError(504, `command intent timed out after ${waiter.timeoutMs}ms`),
-                );
-              }
-            }
-          }
-        }
-        if (this.waiters.size === 0) break;
-
-        const sleepers = new Map<(ms: number) => Promise<void>, number>();
-        for (const commandWaiters of this.waiters.values()) {
-          for (const waiter of commandWaiters) {
-            sleepers.set(
-              waiter.sleep,
-              Math.min(sleepers.get(waiter.sleep) ?? Number.POSITIVE_INFINITY, waiter.pollIntervalMs),
-            );
-          }
-        }
-        await Promise.all([...sleepers].map(([sleep, ms]) => sleep(ms)));
-      }
-    } catch (error) {
-      for (const commandWaiters of this.waiters.values()) {
-        for (const waiter of commandWaiters) waiter.reject(error);
-      }
-      this.waiters.clear();
-    } finally {
-      this.running = false;
-      if (this.waiters.size > 0) this.start();
-    }
-  }
-
-  private settle(waiter: PollWaiter, value?: unknown, error?: unknown): void {
-    const commandWaiters = this.waiters.get(waiter.commandId);
-    commandWaiters?.delete(waiter);
-    if (commandWaiters?.size === 0) this.waiters.delete(waiter.commandId);
-    if (error !== undefined) waiter.reject(error);
-    else waiter.resolve(value);
-  }
-}
-
-async function loadCommands(
-  db: Client,
-  commandIds: readonly string[],
-): Promise<Map<string, CommandPollRow>> {
-  if (commandIds.length === 0) return new Map();
-  const placeholders = commandIds.map(() => "?").join(", ");
-  const res = await db.execute({
-    sql:
-      "SELECT command_id, status, revision, result_json, error_json " +
-      `FROM command_intents WHERE command_id IN (${placeholders})`,
-    args: [...commandIds],
-  });
-  const rows = new Map<string, CommandPollRow>();
-  for (const row of res.rows) {
-    rows.set(String(row.command_id), {
-      status: String(row.status),
-      revision: Number(row.revision ?? 1),
-      resultJson: row.result_json == null ? undefined : String(row.result_json),
-      errorJson: row.error_json == null ? undefined : String(row.error_json),
-    });
-  }
-  return rows;
-}
-
-function parseCommandResult<T>(raw: string | undefined): T {
-  if (!raw) return undefined as T;
-  try {
-    return JSON.parse(raw) as T;
-  } catch {
-    throw new GatewayError(502, "command intent returned invalid JSON");
-  }
-}
-
-function throwCommandError(raw: string | undefined): never {
-  let parsed: unknown = undefined;
-  try {
-    parsed = raw ? JSON.parse(raw) : undefined;
-  } catch {
-    parsed = undefined;
-  }
-  const error = parsed as { code?: unknown; message?: unknown } | undefined;
-  const code = typeof error?.code === "number" ? error.code : 502;
-  const message =
-    typeof error?.message === "string"
-      ? error.message
-      : "command intent failed";
-  throw new GatewayError(code, message, parsed);
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function cleanEnv(value: string | undefined): string | undefined {
-  const trimmed = value?.trim();
-  return trimmed ? trimmed : undefined;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {

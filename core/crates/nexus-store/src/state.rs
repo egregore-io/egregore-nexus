@@ -2,6 +2,7 @@
 //! writer. Durable repositories borrow `store.conn`; the volatile stream schemas are attached to
 //! that same daemon-owned connection.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -261,14 +262,28 @@ impl Drop for WriteTxn {
     }
 }
 
+/// SQLite open profile controlling memory residency and journaling pragmas per WAL authority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreOpenProfile {
+    /// Compatibility default for unit/legacy callers.
+    Default,
+    /// Persistent `nexus.db`: held hot in memory (`cache_size`, `mmap_size`) + WAL + hardened schema.
+    Persistent,
+    /// Core `transport.db`: WAL on its own writer lock with dedicated cache and mmap sizing.
+    Transport,
+}
+
 /// A handle to the recorded libSQL store. Wraps one durable [`libsql::Connection`]; the daemon is
 /// the sole durable writer (the gateway's Drizzle view is read-only). Repos query durable state
 /// through [`Store::conn`]. `migrate()` also prepares the volatile `mem` stream database in
 /// anonymous memory. An explicit `NEXUS_STREAM_DB_PATH` opts nonstandard deployments into a named
 /// cross-process stream file.
 pub struct Store {
+    pub(crate) delivery_policy: Arc<std::sync::RwLock<crate::delivery_retention::DeliveryRetention>>,
     /// The live libSQL connection. Public so repos (and the migration test) can issue queries.
     pub conn: StoreConnection,
+    /// Canonical path to the file-backed SQLite database when opened on disk (`None` for `:memory:`).
+    db_path: Option<PathBuf>,
     /// Optional file-backed identity/continuity authority. When absent (legacy/unit stores),
     /// identity and transport intentionally share `conn` for compatibility.
     identity_authority: Option<Arc<Store>>,
@@ -295,6 +310,9 @@ pub struct Store {
     /// Serializes volatile `mem.stream_events` mutations and tracks row/byte retention bounds
     /// plus per-session eviction watermarks.
     stream_events_tracker: Arc<Mutex<crate::repos::stream_events::StreamEventsTracker>>,
+    /// One-shot schema initialization guards for lazy extension tables (avoids repeating
+    /// `CREATE TABLE IF NOT EXISTS` DDL on every hot-path query).
+    schema_guards: Arc<std::sync::Mutex<std::collections::HashSet<&'static str>>>,
     // Keep the database handle alive for the lifetime of the connection (in-memory dbs are
     // dropped with their `Database`).
     _db: Arc<libsql::Database>,
@@ -350,12 +368,27 @@ impl Store {
         location: &str,
         stream_db_path: Option<String>,
     ) -> Result<Store, NexusError> {
+        Self::open_with_profile(location, stream_db_path, StoreOpenProfile::Default).await
+    }
+
+    /// Open a store with an explicit WAL/memory profile (`Persistent` for `nexus.db`,
+    /// `Transport` for `transport.db`).
+    pub(crate) async fn open_with_profile(
+        location: &str,
+        stream_db_path: Option<String>,
+        profile: StoreOpenProfile,
+    ) -> Result<Store, NexusError> {
         let parsed = StoreLocation::parse(location);
         if let StoreLocation::RemoteUrl(url) = &parsed {
             return Err(NexusError::Invalid(format!(
                 "remote store URL '{url}' is no longer supported; Nexus uses a daemon-owned embedded store"
             )));
         }
+        let db_path = match &parsed {
+            StoreLocation::LocalPath(path) => Some(PathBuf::from(path)),
+            StoreLocation::Memory => None,
+            StoreLocation::RemoteUrl(_) => unreachable!("remote URLs rejected above"),
+        };
         let db = match &parsed {
             StoreLocation::Memory => Builder::new_local(":memory:")
                 .build()
@@ -369,20 +402,46 @@ impl Store {
         let db = Arc::new(db);
         let conn = db.connect().map_err(store_err)?;
 
-        // WAL is REQUIRED for recorded state because the gateway concurrently reads the daemon-owned
-        // file while command workers write canonical rows. Token-level stream deltas are volatile
-        // (`mem.stream_events`) and never fsync into the file, but message/final-turn writes still
-        // need reader-friendly journaling. `busy_timeout` makes rare contention wait rather than
-        // fail; `synchronous=NORMAL` is the safe, fast WAL pairing.
-        // Skip for in-memory (WAL is meaningless there and not all builds allow it).
+        // Always harden schema execution and keep temp tables in memory.
+        for pragma in ["PRAGMA temp_store=MEMORY", "PRAGMA trusted_schema=OFF"] {
+            let mut rows = conn.query(pragma, ()).await.map_err(store_err)?;
+            while rows.next().await.map_err(store_err)?.is_some() {}
+        }
+
+        // WAL is REQUIRED for file-backed authorities (`nexus.db` and `transport.db`) so readers
+        // never block writers and each file maintains its own independent write lock.
         if let StoreLocation::LocalPath(_) = parsed {
-            // Use `query` (not `execute`) — `PRAGMA journal_mode=WAL` RETURNS a row ("wal"), and
-            // libsql's `execute` errors on a statement that yields rows. Drain each result.
-            for pragma in [
-                "PRAGMA journal_mode=WAL",
-                "PRAGMA busy_timeout=5000",
-                "PRAGMA synchronous=NORMAL",
-            ] {
+            let mut pragmas: Vec<String> = vec![
+                "PRAGMA journal_mode=WAL".to_string(),
+                "PRAGMA busy_timeout=5000".to_string(),
+                "PRAGMA synchronous=NORMAL".to_string(),
+                "PRAGMA wal_autocheckpoint=1000".to_string(),
+            ];
+            match profile {
+                StoreOpenProfile::Persistent => {
+                    let cache_kib = env_positive_i64("NEXUS_DB_CACHE_KIB", 65_536);
+                    let mmap_bytes = env_positive_i64("NEXUS_DB_MMAP_BYTES", 268_435_456);
+                    pragmas.push(format!("PRAGMA cache_size=-{cache_kib}"));
+                    #[cfg(target_pointer_width = "64")]
+                    pragmas.push(format!("PRAGMA mmap_size={mmap_bytes}"));
+                    #[cfg(not(target_pointer_width = "64"))]
+                    let _ = mmap_bytes;
+                }
+                StoreOpenProfile::Transport => {
+                    let cache_kib = env_positive_i64("NEXUS_TRANSPORT_DB_CACHE_KIB", 32_768);
+                    let mmap_bytes =
+                        env_positive_i64("NEXUS_TRANSPORT_DB_MMAP_BYTES", 134_217_728);
+                    pragmas.push(format!("PRAGMA cache_size=-{cache_kib}"));
+                    #[cfg(target_pointer_width = "64")]
+                    pragmas.push(format!("PRAGMA mmap_size={mmap_bytes}"));
+                    #[cfg(not(target_pointer_width = "64"))]
+                    let _ = mmap_bytes;
+                }
+                StoreOpenProfile::Default => {}
+            }
+            // Use `query` (not `execute`) — PRAGMAs like `journal_mode=WAL` return a row, and
+            // libsql's `execute` errors on statements that yield rows. Drain each result.
+            for pragma in &pragmas {
                 let mut rows = conn.query(pragma, ()).await.map_err(store_err)?;
                 while rows.next().await.map_err(store_err)?.is_some() {}
             }
@@ -390,6 +449,8 @@ impl Store {
 
         Ok(Store {
             conn: StoreConnection::new(conn),
+            delivery_policy: Default::default(),
+            db_path,
             identity_authority: None,
             stream_db_path,
             events: StoreEventBus::new(),
@@ -400,8 +461,24 @@ impl Store {
             stream_events_tracker: Arc::new(Mutex::new(
                 crate::repos::stream_events::StreamEventsTracker::default(),
             )),
+            schema_guards: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             _db: db,
         })
+    }
+
+    /// File path of this SQLite authority when file-backed (`None` for `:memory:`).
+    pub fn db_path(&self) -> Option<&Path> {
+        self.db_path.as_deref()
+    }
+
+    /// File path of the persistent `nexus.db` backing this store (follows `identity_authority`
+    /// when invoked on a `DaemonStore::compatibility_store()` handle so callers never accidentally
+    /// target `transport.db`).
+    pub fn persistent_db_path(&self) -> Option<&Path> {
+        self.identity_authority
+            .as_deref()
+            .and_then(Store::db_path)
+            .or_else(|| self.db_path.as_deref())
     }
 
     /// Compatibility probe retained for callers compiled against the old remote-store API.
@@ -419,6 +496,8 @@ impl Store {
     pub(crate) fn with_identity_authority(transport: &Store, identity: Arc<Store>) -> Store {
         Store {
             conn: transport.conn.clone(),
+            delivery_policy: transport.delivery_policy.clone(),
+            db_path: transport.db_path.clone(),
             identity_authority: Some(identity),
             stream_db_path: transport.stream_db_path.clone(),
             events: StoreEventBus::new(),
@@ -427,8 +506,34 @@ impl Store {
             child_lane_gate: transport.child_lane_gate.clone(),
             child_stream_bounds: transport.child_stream_bounds.clone(),
             stream_events_tracker: transport.stream_events_tracker.clone(),
+            schema_guards: transport.schema_guards.clone(),
             _db: transport._db.clone(),
         }
+    }
+
+    /// Return whether lazy schema key `key` has already been initialized on this store.
+    pub fn is_schema_initialized(&self, key: &'static str) -> bool {
+        self.schema_guards
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(key)
+    }
+
+    /// Record lazy schema key `key` as initialized on this store.
+    pub fn mark_schema_initialized(&self, key: &'static str) {
+        self.schema_guards
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key);
+    }
+
+    /// Parent of the durable database, including split-authority compatibility handles.
+    pub fn identity_home(&self) -> Option<&Path> {
+        self.identity_authority
+            .as_deref()
+            .unwrap_or(self)
+            .db_path()?
+            .parent()
     }
 
     /// Connection for stable identity, resurrection and unsettled-delivery continuity.
@@ -662,6 +767,11 @@ impl Store {
         self.events.command_intent_inserted().signal();
     }
 
+    /// Signal that any command-queue transition committed through this store handle.
+    pub fn notify_command_queue_changed(&self) {
+        self.events.command_queue_changed().signal();
+    }
+
     /// Wait until this store handle observes a command-intent insert after `epoch`.
     pub async fn wait_for_command_intent_after(&self, epoch: u64) {
         self.events
@@ -762,6 +872,14 @@ fn file_url_path(rest: &str) -> String {
     } else {
         rest.to_string()
     }
+}
+
+fn env_positive_i64(var: &str, default: i64) -> i64 {
+    std::env::var(var)
+        .ok()
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(default)
 }
 
 #[cfg(test)]

@@ -35,7 +35,9 @@ pub mod spawn_spec;
 
 #[doc(hidden)]
 pub use engine::build_acp_spawn_command;
-pub use engine::{AcpEngine, HarnessCommand};
+pub use engine::{
+    set_harness_stderr_observer, AcpEngine, HarnessCommand, HarnessStderrObserver,
+};
 pub use hermes::HermesAdapter;
 pub use mock::MockAdapter;
 pub use native_reporting::{NativeModelReporting, NativeModelReportingProfile};
@@ -708,6 +710,16 @@ pub trait Adapter: Send + Sync {
         Err(AdapterInjectError::Contract(NexusError::Adapter(
             "compact is not supported by this adapter".into(),
         )))
+    }
+
+    /// Like [`Adapter::compact`], installing an exact-owned realtime relay channel after acquiring
+    /// the native turn lock so keyed compaction lifecycle updates stream live. Default delegates
+    /// to [`Adapter::compact`].
+    async fn compact_with_owned_live_relay(
+        &self,
+        _on_turn_owned: Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
+    ) -> Result<(), AdapterInjectError> {
+        self.compact().await
     }
 
     /// Inject one rendered prompt and, when the adapter can identify the prompt-accepted boundary,

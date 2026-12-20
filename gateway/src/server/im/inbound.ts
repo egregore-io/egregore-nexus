@@ -23,7 +23,7 @@ export async function localImTraffic(
   const account = await accountForImUser(db, input.provider, input.imUserId);
   if (account) return account.accountId === input.accountId ? "im.self" : "im.sibling";
   const sent = await db.execute({
-    sql: `SELECT 1 FROM transport_outbox
+    sql: `SELECT 1 FROM gateway_transport_outbox
           WHERE provider = ? AND external_message_id = ? LIMIT 1`,
     args: [input.provider, input.imMessageId],
   });

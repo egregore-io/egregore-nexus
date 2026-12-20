@@ -32,7 +32,7 @@ export class LaneBindingConflictError extends Error {
 export async function bindLane(db: SqlExecutor, input: LaneBindingRow): Promise<LaneBindingRow> {
   const row = validated(input);
   await db.execute({
-    sql: `INSERT OR IGNORE INTO transport_lane_bindings
+    sql: `INSERT OR IGNORE INTO gateway_transport_lane_bindings
             (provider, external_chat_id, lane_kind, lane_name, created_at)
           VALUES (?, ?, ?, ?, ?)`,
     args: [row.provider, row.externalChatId, row.laneKind, row.laneName, Date.now()],
@@ -52,7 +52,7 @@ export async function laneForChat(
 ): Promise<LaneBindingRow | undefined> {
   const result = await db.execute({
     sql: `SELECT provider, external_chat_id, lane_kind, lane_name
-          FROM transport_lane_bindings
+          FROM gateway_transport_lane_bindings
           WHERE provider = ? AND external_chat_id = ? LIMIT 1`,
     args: [provider, externalChatId],
   });
@@ -67,7 +67,7 @@ export async function chatsForLane(
 ): Promise<LaneBindingRow[]> {
   const result = await db.execute({
     sql: `SELECT provider, external_chat_id, lane_kind, lane_name
-          FROM transport_lane_bindings
+          FROM gateway_transport_lane_bindings
           WHERE lane_kind = ? AND lane_name = ?
           ORDER BY provider, external_chat_id`,
     args: [laneKind, laneName],

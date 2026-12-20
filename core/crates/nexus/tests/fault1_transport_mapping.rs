@@ -62,6 +62,7 @@ fn sample_batch(id: &str) -> NexusBatch {
             body: "ping".into(),
             truncated: false,
             auto_reply: false,
+            relay: None,
         }],
         threads: vec![],
         dm_message_ids: vec![MessageId(id.into())],

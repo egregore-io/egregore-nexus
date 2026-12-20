@@ -47,6 +47,8 @@ struct PersistedClaudeProxyRoute {
     runtime_id: String,
     incarnation: u64,
     launch_generation: u64,
+    #[serde(default)]
+    account_ref: Option<String>,
     route_token: String,
     native_instance_digest: String,
     core_epoch: u64,
@@ -86,6 +88,7 @@ fn save_route_record(path: &Path, record: &PersistedClaudeProxyRoute) -> Result<
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // SAFE-IGNORE: best-effort directory mode tightening; OpenOptions below enforces 0o600 on the file.
         let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
     let bytes = serde_json::to_vec(record).map_err(|err| {
@@ -117,12 +120,14 @@ fn save_route_record(path: &Path, record: &PersistedClaudeProxyRoute) -> Result<
                 )
             })?;
         file.write_all(&bytes).map_err(|err| {
+            // SAFE-IGNORE: best-effort cleanup of temp file while already propagating the write error.
             let _ = std::fs::remove_file(&tmp);
             refusal(
                 "proxy_unavailable",
                 &format!("could not flush temporary proxy route record: {err}"),
             )
         })?;
+        // SAFE-IGNORE: best-effort fsync before atomic rename; rename failure below is still propagated.
         let _ = file.sync_all();
     }
     #[cfg(not(unix))]
@@ -135,6 +140,7 @@ fn save_route_record(path: &Path, record: &PersistedClaudeProxyRoute) -> Result<
         })?;
     }
     std::fs::rename(&tmp, path).map_err(|err| {
+        // SAFE-IGNORE: best-effort cleanup of temp file while already propagating the rename error.
         let _ = std::fs::remove_file(&tmp);
         refusal(
             "proxy_unavailable",
@@ -172,7 +178,18 @@ fn load_route_record(path: &Path) -> Result<PersistedClaudeProxyRoute, ContractE
 }
 
 fn remove_route_record(path: &Path) {
-    let _ = std::fs::remove_file(path);
+    if let Err(err) = std::fs::remove_file(path) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(
+                target: "nexus::proxy",
+                event = "proxy.route.remove_record_failed",
+                harness = "claude",
+                path = %path.display(),
+                error = %err,
+                "failed to remove Claude proxy route record"
+            );
+        }
+    }
 }
 
 /// Active per-session headed Claude proxy route. Dropping aborts the background witness/renewal
@@ -195,8 +212,7 @@ impl ClaudeProxyRoute {
     pub async fn retire(self) -> Result<(), ControlClientError> {
         self.bg_task.abort();
         remove_route_record(&self.record_path);
-        let _ = self
-            .client
+        self.client
             .retire(
                 &self.instance_id,
                 &json!({
@@ -205,8 +221,8 @@ impl ClaudeProxyRoute {
                     "reason": "stopped",
                 }),
             )
-            .await?;
-        Ok(())
+            .await
+            .map(|_| ())
     }
 
     /// Synchronously stop background renewal/witness polling, delete the persisted route record,
@@ -220,7 +236,7 @@ impl ClaudeProxyRoute {
             let binding_id = self.binding_id.clone();
             let ownership_revision = self.ownership_revision;
             handle.spawn(async move {
-                let _ = client
+                if let Err(err) = client
                     .retire(
                         &instance_id,
                         &json!({
@@ -229,7 +245,17 @@ impl ClaudeProxyRoute {
                             "reason": "stopped",
                         }),
                     )
-                    .await;
+                    .await
+                {
+                    tracing::warn!(
+                        target: "nexus::proxy",
+                        event = "proxy.route.retire_failed",
+                        harness = "claude",
+                        binding_id = %binding_id,
+                        error = %err,
+                        "background Claude proxy route retirement failed"
+                    );
+                }
             });
         }
     }
@@ -263,6 +289,7 @@ fn spawn_route_background_task(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut witness_acked = record.first_request_witness_id.is_some();
+        let mut consecutive_renew_failures: u32 = 0;
         let mut next_renew =
             tokio::time::Instant::now() + Duration::from_secs(ROUTE_RENEW_INTERVAL_SECS);
         loop {
@@ -299,7 +326,16 @@ fn spawn_route_background_task(
                             {
                                 witness_acked = true;
                                 record.first_request_witness_id = Some(witness_id.to_owned());
-                                let _ = save_route_record(&record_path, &record);
+                                if let Err(err) = save_route_record(&record_path, &record) {
+                                    tracing::warn!(
+                                        target: "nexus::proxy",
+                                        event = "proxy.route.persist_failed",
+                                        harness = "claude",
+                                        session_id = %record.session_id,
+                                        error = %err.message,
+                                        "failed to persist Claude proxy witness record"
+                                    );
+                                }
                             }
                         }
                     }
@@ -311,7 +347,7 @@ fn spawn_route_background_task(
                 tokio::time::sleep_until(next_renew).await;
             }
             if tokio::time::Instant::now() >= next_renew {
-                let _ = bg_client
+                match bg_client
                     .renew(
                         &record.instance_id,
                         &json!({
@@ -321,9 +357,105 @@ fn spawn_route_background_task(
                             "leaseExpiresAtMs": system_clock_ms().saturating_add(ROUTE_LEASE_MS),
                         }),
                     )
-                    .await;
-                next_renew =
-                    tokio::time::Instant::now() + Duration::from_secs(ROUTE_RENEW_INTERVAL_SECS);
+                    .await
+                {
+                    Ok(_) => {
+                        consecutive_renew_failures = 0;
+                        next_renew = tokio::time::Instant::now()
+                            + Duration::from_secs(ROUTE_RENEW_INTERVAL_SECS);
+                    }
+                    Err(err) => {
+                        consecutive_renew_failures = consecutive_renew_failures.saturating_add(1);
+                        let err_str = err.to_string();
+                        tracing::warn!(
+                            target: "nexus::proxy",
+                            event = "proxy.route.renew_failed",
+                            harness = "claude",
+                            session_id = %record.session_id,
+                            binding_id = %record.binding_id,
+                            consecutive_failures = consecutive_renew_failures,
+                            error = %err_str,
+                            "Claude proxy route lease renewal failed"
+                        );
+                        if err_str.contains("proxy_route_expired")
+                            || err_str.contains("proxy_route_unknown")
+                        {
+                            let next_revision = record.ownership_revision.saturating_add(1);
+                            let rebind_payload = json!({
+                                "binding": {
+                                    "bindingId": record.binding_id,
+                                    "agentId": record.agent_id,
+                                    "sessionId": record.session_id,
+                                    "runtimeId": record.runtime_id,
+                                    "incarnation": record.incarnation,
+                                    "launchGeneration": record.launch_generation,
+                                    "harness": "claude",
+                                    "accountRef": record.account_ref,
+                                },
+                                "routeToken": record.route_token,
+                                "nativeInstanceDigest": record.native_instance_digest,
+                                "priorCoreEpoch": record.core_epoch,
+                                "ownershipRevision": next_revision,
+                                "firstRequestWitnessId": record.first_request_witness_id,
+                                "leaseExpiresAtMs": system_clock_ms().saturating_add(ROUTE_LEASE_MS),
+                            });
+                            match bg_client.rebind(&record.instance_id, &rebind_payload).await {
+                                Ok(_) => {
+                                    consecutive_renew_failures = 0;
+                                    record.ownership_revision = next_revision;
+                                    if let Err(save_err) = save_route_record(&record_path, &record) {
+                                        tracing::warn!(
+                                            target: "nexus::proxy",
+                                            event = "proxy.route.persist_failed",
+                                            harness = "claude",
+                                            session_id = %record.session_id,
+                                            error = %save_err.message,
+                                            "failed to persist rebound Claude proxy route record"
+                                        );
+                                    }
+                                    tracing::info!(
+                                        target: "nexus::proxy",
+                                        event = "proxy.route.rebound",
+                                        harness = "claude",
+                                        session_id = %record.session_id,
+                                        binding_id = %record.binding_id,
+                                        ownership_revision = next_revision,
+                                        "rebound expired Claude proxy route"
+                                    );
+                                    next_renew = tokio::time::Instant::now()
+                                        + Duration::from_secs(ROUTE_RENEW_INTERVAL_SECS);
+                                    continue;
+                                }
+                                Err(rebind_err) => {
+                                    tracing::warn!(
+                                        target: "nexus::proxy",
+                                        event = "proxy.route.rebind_failed",
+                                        harness = "claude",
+                                        session_id = %record.session_id,
+                                        binding_id = %record.binding_id,
+                                        error = %rebind_err,
+                                        "Claude proxy route rebind recovery failed; retrying"
+                                    );
+                                }
+                            }
+                        }
+                        if consecutive_renew_failures > 2 {
+                            tracing::error!(
+                                target: "nexus::proxy",
+                                event = "proxy.route.degraded",
+                                outcome = "fail",
+                                needs_attention = true,
+                                harness = "claude",
+                                session_id = %record.session_id,
+                                binding_id = %record.binding_id,
+                                consecutive_failures = consecutive_renew_failures,
+                                error = %err_str,
+                                "Claude proxy route lease renewal failed more than 2 consecutive times"
+                            );
+                        }
+                        next_renew = tokio::time::Instant::now() + Duration::from_secs(2);
+                    }
+                }
             }
         }
     })
@@ -356,28 +488,34 @@ pub async fn prepare_claude_proxy_route(
     let route_token = new_route_token_hex();
     let native_digest = sha256_hex(session_id.as_bytes());
     let now_ms = system_clock_ms();
+    let account_ref =
+        crate::daemon::account_launch::lookup_account_ref(&state.store, agent_id, "claude").await;
 
+    let mut launch_payload = json!({
+        "binding": {
+            "bindingId": binding_id,
+            "agentId": agent_id,
+            "sessionId": session_id,
+            "runtimeId": runtime_id,
+            "incarnation": 1,
+            "launchGeneration": 1,
+            "harness": "claude",
+            "accountRef": account_ref,
+        },
+        "routeToken": route_token,
+        "protocol": "anthropic.messages",
+        "routeSuffix": "claude",
+        "ownershipRevision": 1,
+        "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
+        "nativeInstanceDigest": null,
+    });
+    super::insert_standing_instructions(
+        &mut launch_payload,
+        std::path::Path::new(&state.nexus_home()),
+        session_id,
+    );
     client
-        .launch(
-            &instance_id,
-            &json!({
-                "binding": {
-                    "bindingId": binding_id,
-                    "agentId": agent_id,
-                    "sessionId": session_id,
-                    "runtimeId": runtime_id,
-                    "incarnation": 1,
-                    "launchGeneration": 1,
-                    "harness": "claude",
-                },
-                "routeToken": route_token,
-                "protocol": "anthropic.messages",
-                "routeSuffix": "claude",
-                "ownershipRevision": 1,
-                "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
-                "nativeInstanceDigest": null,
-            }),
-        )
+        .launch(&instance_id, &launch_payload)
         .await
         .map_err(|err| refusal("proxy_unavailable", &format!("proxy launch failed: {err}")))?;
 
@@ -403,6 +541,7 @@ pub async fn prepare_claude_proxy_route(
         runtime_id: runtime_id.to_owned(),
         incarnation: 1,
         launch_generation: 1,
+        account_ref,
         route_token,
         native_instance_digest: native_digest,
         core_epoch: client.core_epoch(),
@@ -429,11 +568,43 @@ pub async fn prepare_claude_proxy_route(
 /// adopting a surviving mux child. Uses Control v1 `rebind` under verified ownership and a bumped
 /// `ownershipRevision`; fails closed (`proxy_not_installed` / `proxy_unavailable`) if the lease
 /// cannot be restored.
+/// Return whether a persisted Claude proxy route record exists for `session_id`.
+pub fn has_persisted_claude_proxy_route(nexus_home: &str, session_id: &str) -> bool {
+    route_record_path(nexus_home, session_id).is_ok_and(|path| path.is_file())
+}
+
+/// Remove a stale persisted Claude proxy route record after retiring/restarting a dead-port child.
+pub fn clear_persisted_claude_proxy_route(nexus_home: &str, session_id: &str) {
+    if let Ok(path) = route_record_path(nexus_home, session_id) {
+        // SAFE-IGNORE: best-effort cleanup of stale persisted route file.
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 pub async fn restore_proxy_route(
     state: &AppState,
     agent_id: &str,
     session_id: &str,
     runtime_id: &str,
+) -> Result<ClaudeProxyRoute, ContractError> {
+    rebind_claude_route_inner(state, Some((agent_id, runtime_id)), session_id, false).await
+}
+
+/// Rebind an active Claude proxy route after a supervised `nexus-proxy` child restart (new
+/// `instanceId` opening the same durable state store). Preserves the exact route token and
+/// re-applies boot-loaded `standingInstructions`.
+pub async fn rebind_claude_proxy_route_on_restart(
+    state: &AppState,
+    session_id: &str,
+) -> Result<ClaudeProxyRoute, ContractError> {
+    rebind_claude_route_inner(state, None, session_id, false).await
+}
+
+async fn rebind_claude_route_inner(
+    state: &AppState,
+    expected_owner: Option<(&str, &str)>,
+    session_id: &str,
+    require_same_instance: bool,
 ) -> Result<ClaudeProxyRoute, ContractError> {
     let record_path = route_record_path(state.nexus_home(), session_id)?;
     let ready = resolve_ready_control(state)
@@ -447,10 +618,12 @@ pub async fn restore_proxy_route(
     }
 
     let mut record = load_route_record(&record_path)?;
-    if record.instance_id != ready.instance_id
+    let owner_mismatch = expected_owner.is_some_and(|(agent_id, runtime_id)| {
+        record.agent_id != agent_id || record.runtime_id != runtime_id
+    });
+    if (require_same_instance && record.instance_id != ready.instance_id)
         || record.session_id != session_id
-        || record.agent_id != agent_id
-        || record.runtime_id != runtime_id
+        || owner_mismatch
     {
         return Err(refusal(
             "proxy_unavailable",
@@ -458,31 +631,46 @@ pub async fn restore_proxy_route(
         ));
     }
 
+    if !record
+        .base_url
+        .starts_with(&format!("http://127.0.0.1:{}/", ready.model_port))
+    {
+        return Err(refusal(
+            "proxy_port_changed",
+            "Persisted Claude proxy route port does not match the active proxy model port.",
+        ));
+    }
+
     let client = Arc::new(ready.client);
     let next_revision = record.ownership_revision.saturating_add(1);
     let now_ms = system_clock_ms();
 
+    let mut rebind_payload = json!({
+        "binding": {
+            "bindingId": record.binding_id,
+            "agentId": record.agent_id,
+            "sessionId": record.session_id,
+            "runtimeId": record.runtime_id,
+            "incarnation": record.incarnation,
+            "launchGeneration": record.launch_generation,
+            "harness": "claude",
+            "accountRef": record.account_ref,
+        },
+        "routeToken": record.route_token,
+        "nativeInstanceDigest": record.native_instance_digest,
+        "priorCoreEpoch": record.core_epoch,
+        "ownershipRevision": next_revision,
+        "firstRequestWitnessId": record.first_request_witness_id,
+        "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
+    });
+    super::insert_standing_instructions(
+        &mut rebind_payload,
+        Path::new(state.nexus_home()),
+        session_id,
+    );
+
     let reply = client
-        .rebind(
-            &ready.instance_id,
-            &json!({
-                "binding": {
-                    "bindingId": record.binding_id,
-                    "agentId": record.agent_id,
-                    "sessionId": record.session_id,
-                    "runtimeId": record.runtime_id,
-                    "incarnation": record.incarnation,
-                    "launchGeneration": record.launch_generation,
-                    "harness": "claude",
-                },
-                "routeToken": record.route_token,
-                "nativeInstanceDigest": record.native_instance_digest,
-                "priorCoreEpoch": record.core_epoch,
-                "ownershipRevision": next_revision,
-                "firstRequestWitnessId": record.first_request_witness_id,
-                "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
-            }),
-        )
+        .rebind(&ready.instance_id, &rebind_payload)
         .await
         .map_err(|err| {
             refusal(
@@ -491,6 +679,7 @@ pub async fn restore_proxy_route(
             )
         })?;
 
+    record.instance_id = ready.instance_id.clone();
     record.core_epoch = client.core_epoch();
     record.ownership_revision = next_revision;
     if let Some(witness_id) = reply

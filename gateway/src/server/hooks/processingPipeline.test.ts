@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { removeTempPath } from "../../test/removeTempPath";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyDurableHooksTestSchema } from "./test-fixtures/durableHooksSchema";
 import { ProcessingPipeline } from "./processingPipeline";
 import { prepareProcessing, ProcessingAdapterError } from "./processingAdapter";
 import { ProcessingStore } from "./processingStore";
@@ -21,6 +22,7 @@ describe("direct optional work pipeline", () => {
     clients.push(db);
     paths.push(dbPath);
     await migrateGatewayStore(db);
+    await applyDurableHooksTestSchema(db);
     return { db, store: new ProcessingStore(db) };
   }
 

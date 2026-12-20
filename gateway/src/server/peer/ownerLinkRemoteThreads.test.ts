@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { createServer, type Server } from "node:http";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -86,7 +87,9 @@ async function createOwnerNode(
 ): Promise<OwnerNodeHarness> {
   const folder = await mkdtemp(join(tmpdir(), `nexus-owner-threads-${name}-`));
   const db = await createGatewayStore({ url: pathToFileURL(join(folder, "gateway.sqlite")).href });
+  await applyGatewayDurableTestSchema(db);
   const authDb = await createGatewayStore({ url: pathToFileURL(join(folder, "auth.sqlite")).href });
+  await applyGatewayDurableTestSchema(authDb);
   await initConversationSchema(authDb);
 
   const ipcToken = `ipc-boot-${name}-secret`;

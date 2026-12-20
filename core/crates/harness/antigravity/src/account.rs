@@ -1,9 +1,8 @@
-//! Optional node policy. Never infer the active account from old logs or a conversation id.
+//! Per-agent Antigravity (`agy`) account verification. Never infer the active account from old
+//! logs or a conversation id, and never read vendor login/token files.
 
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{io::AsyncReadExt, process::Command};
-
-const EXPECTED: &str = "NEXUS_AGY_EXPECTED_ACCOUNT";
 
 // Only an unambiguous, printable email can go into a user-visible error.
 fn email(value: &str) -> Option<&str> {
@@ -41,21 +40,24 @@ fn status_email(output: &[u8]) -> Option<&str> {
     email(account)
 }
 
-/// Check the daemon's node policy, not an agent-provided override. No probe when unset.
-/// The probe gets the resolved executable and account context but no Nexus launch credentials.
+/// Verify the active `agy` CLI sign-in matches the per-agent `expected_account` handle resolved
+/// from neutral `account_bindings` (T-1310). Returns `Ok(())` without probing when no expected
+/// account is configured.
+///
+/// The probe gets the resolved executable and account profile env (e.g. isolated `HOME`) with all
+/// `NEXUS_*` and ambient API-key variables scrubbed, bounded to 5s and 4 KiB output.
 pub async fn check_account(
     program: &str,
     cwd: Option<&Path>,
     env: &[(String, String)],
     remove: &[String],
+    expected_account: Option<&str>,
 ) -> Result<(), String> {
-    let Some(setting) = std::env::var_os(EXPECTED) else {
+    let Some(raw_expected) = expected_account else {
         return Ok(());
     };
-    let expected = setting
-        .to_str()
-        .and_then(email)
-        .ok_or_else(|| format!("{EXPECTED} must be a single email address"))?;
+    let expected = email(raw_expected.trim())
+        .ok_or_else(|| "expected account must be a single email address".to_string())?;
     let unknown =
         || format!("agy login --status could not confirm {expected}: sign in as {expected}");
     let mut cmd = Command::new(program);

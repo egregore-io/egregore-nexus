@@ -11,8 +11,9 @@
     "x64"
   ],
   "files": [
-    "bin/nexus",
+    "bin",
     "acp",
+    "share",
     "integrity.json"
   ],
   "publishConfig": {

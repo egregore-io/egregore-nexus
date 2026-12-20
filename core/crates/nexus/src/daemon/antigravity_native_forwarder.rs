@@ -188,6 +188,12 @@ struct AntigravityActivity {
     valid_owner: bool,
     native_session: Option<String>,
     retired_roots: Vec<String>,
+    /// Auxiliary or nested subprocess conversation IDs observed while the active root was mid-turn
+    /// or not fully idle (`T-1763`). Ignored so side calls never hijack or retire the active root.
+    auxiliary_roots: Vec<String>,
+    /// `fullyIdle` value of the most recent active-root `Stop` hook, cleared when a new turn opens
+    /// or the root rotates legitimately.
+    last_stop_fully_idle: Option<bool>,
     /// Verified SessionStart for the first root of a fresh launch.
     first_root_start: Option<AntigravityHookRecord>,
     offset: u64,
@@ -222,6 +228,7 @@ struct AntigravityModelReporter {
     message_bytes: usize,
     usage_messages: HashSet<String>,
     usage_message_bytes: usize,
+    last_statusline_observed_at: Option<i64>,
 }
 
 impl Drop for AntigravityModelReporter {
@@ -559,6 +566,8 @@ impl AntigravityTurnCompletion {
                 valid_owner: true,
                 native_session,
                 retired_roots: Vec::new(),
+                auxiliary_roots: Vec::new(),
+                last_stop_fully_idle: None,
                 first_root_start: None,
                 offset,
                 unknown: true,
@@ -1508,6 +1517,7 @@ impl AntigravityTurnCompletion {
             message_bytes: 0,
             usage_messages: HashSet::new(),
             usage_message_bytes: 0,
+            last_statusline_observed_at: None,
         });
         self.resolve_ready_model_source(&mut state);
         true
@@ -2529,8 +2539,9 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
             }
         }
         let mut subagent_actions: Vec<AgySubagentHookAction> = Vec::new();
+        let mut hook_activity_events: Vec<&'static str> = Vec::new();
         let mut inputs = self.accepted_inputs.lock().unwrap();
-        for record in records {
+        for (record_idx, record) in records.iter().enumerate() {
             if record.end_offset <= state.offset {
                 continue;
             }
@@ -2555,16 +2566,50 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
             if from_retired_root {
                 continue;
             }
+            let from_auxiliary_root = record
+                .conversation_id
+                .as_deref()
+                .is_some_and(|cid| state.auxiliary_roots.iter().any(|aux| aux == cid))
+                || record
+                    .root_conversation_id
+                    .as_deref()
+                    .is_some_and(|rid| state.auxiliary_roots.iter().any(|aux| aux == rid));
+            if from_auxiliary_root {
+                continue;
+            }
             // Pin the first observed conversation id once. A foreign or missing conversation id
             // must never overwrite the bound session, clear open work, or settle receipts.
             // Any verified root hook (`rootConversationId == conversationId`) rotates the runtime
             // forward to the new root conversation (e.g. account switch, `/new`, fresh conversation
             // after a 429, or recovering past a `SessionStart` already skipped by an older daemon)
             // without letting subagents hijack the root or letting a retired root rotate back.
+            // When the current root is actively mid-turn (`state.open.is_some()`) or still has
+            // background work running (`state.last_stop_fully_idle == Some(false)`), a foreign
+            // `rootConversationId == conversationId` hook comes from a nested/auxiliary `agy`
+            // invocation (e.g. a 1-step Hydrogen side call) and MUST NOT hijack or retire the
+            // active root (`T-1763`).
             if let Some(conv_id) = record.conversation_id.as_ref() {
                 let is_verified_root =
                     record.root_conversation_id.as_deref() == Some(conv_id.as_str());
                 if is_verified_root && state.native_session.as_deref() != Some(conv_id.as_str()) {
+                    let active_root_busy = state.native_session.as_deref().is_some_and(|active_root| {
+                        (state.open.is_some() || state.last_stop_fully_idle == Some(false))
+                            && !nexus_harness_antigravity::native::forwarder::root_tears_down_idle_later_in_batch(
+                                records,
+                                record_idx,
+                                active_root,
+                                conv_id.as_str(),
+                            )
+                    });
+                    if active_root_busy {
+                        if !state.auxiliary_roots.iter().any(|aux| aux == conv_id) {
+                            if state.auxiliary_roots.len() >= 64 {
+                                state.auxiliary_roots.remove(0);
+                            }
+                            state.auxiliary_roots.push(conv_id.clone());
+                        }
+                        continue;
+                    }
                     state.first_root_start = (!self.adopting
                         && state.native_session.is_none()
                         && record.event.as_deref() == Some("SessionStart"))
@@ -2576,6 +2621,7 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
                         );
                     }
                     state.open = None;
+                    state.last_stop_fully_idle = None;
                     state.ambiguous = false;
                     state.unknown = false;
                     state.last_invocation_prompt = None;
@@ -2679,6 +2725,7 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
                     if starting {
                         state.ambiguous |= state.open.is_some();
                         state.open = Some(record.clone());
+                        state.last_stop_fully_idle = None;
                         state.unknown = state.ambiguous;
                         self.signal_submission();
                     } else if record.invocation_num.is_none() {
@@ -2714,7 +2761,11 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
                         }
                     }
                 }
+                Some("PreToolUse") => {
+                    hook_activity_events.push("PreToolUse");
+                }
                 Some("PostToolUse") => {
+                    hook_activity_events.push("PostToolUse");
                     if let Some(event) = record.subagent_event.as_ref() {
                         match event {
                             nexus_harness_antigravity::native::transcript::AntigravitySubagentToolEvent::Invoked {
@@ -2756,11 +2807,34 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
                 Some("Stop") => {
                     if record.is_terminal_stop() {
                         // `fullyIdle == true` on the parent conversation certifies that both the
-                        // parent turn and all background subagents are idle, retiring any stale
-                        // subagent whose own `Stop` hook was omitted.
+                        // parent turn and all background subagents/tasks are idle, retiring any
+                        // stale subagent or background work entry whose own stop was omitted.
                         subagent_actions.push(AgySubagentHookAction::ClearAll);
+                    } else if record.fully_idle == Some(false) {
+                        // `fullyIdle == false` on the parent conversation means background tasks
+                        // (e.g. background commands, workflows, timers, or subagents) are still
+                        // running after the foreground turn ended (T-1184).
+                        let conv_key = record
+                            .conversation_id
+                            .as_deref()
+                            .unwrap_or("root");
+                        subagent_actions.push(AgySubagentHookAction::UpsertBackground(
+                            RuntimeSubagentSummary {
+                                id: format!("agy-background-{conv_key}"),
+                                who: "background".to_string(),
+                                kind: RuntimeSubagentKind::BackgroundProcess,
+                                task: Some("running background task".to_string()),
+                                started_at: record
+                                    .hook_at_ms
+                                    .and_then(|ms| i64::try_from(ms).ok())
+                                    .unwrap_or_else(nexus_common::now),
+                                model: record.model_name.clone(),
+                                live: true,
+                            },
+                        ));
                     }
                     if record.is_turn_stop() {
+                        state.last_stop_fully_idle = record.fully_idle;
                         let singleton = (!state.ambiguous)
                             .then(|| state.open.as_ref().map(|open| open.end_offset))
                             .flatten();
@@ -2833,9 +2907,17 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
         self.resolve_ready_model_source(&mut state);
         drop(inputs);
         drop(state);
-        if !subagent_actions.is_empty() {
+        if !subagent_actions.is_empty() || !hook_activity_events.is_empty() {
             if let Some(tracker) = self.subagents.lock().unwrap().clone() {
-                apply_agy_subagent_actions(&tracker, subagent_actions);
+                for ev in hook_activity_events {
+                    tracker
+                        .sink
+                        .registry()
+                        .record_hook_event(&tracker.runtime_id, ev, None);
+                }
+                if !subagent_actions.is_empty() {
+                    apply_agy_subagent_actions(&tracker, subagent_actions);
+                }
             }
         }
         self.notify.notify_waiters();
@@ -2897,6 +2979,88 @@ impl AntigravityHookObservationSink for AntigravityTurnCompletion {
     async fn resolve_pending_model_source(&self, brain_root: Option<&Path>) {
         self.resolve_pending_model_source_off_mutex(brain_root)
             .await;
+    }
+
+    fn observe_statusline(
+        &self,
+        snapshot: &nexus_harness_antigravity::native::statusline::AntigravityStatuslineSnapshot,
+    ) {
+        let mut state = self.activity.lock().unwrap();
+        let Some(root) = state.native_session.clone() else {
+            return;
+        };
+        let Some(reporter) = state.model_reporting.as_mut() else {
+            return;
+        };
+        if reporter
+            .last_statusline_observed_at
+            .is_some_and(|prev| snapshot.observed_at <= prev)
+        {
+            return;
+        }
+        let decoded_model =
+            nexus_harness_antigravity::native::statusline::decode_model(snapshot, &root)
+                .ok()
+                .flatten();
+        let decoded_context =
+            nexus_harness_antigravity::native::statusline::decode_context(snapshot, &root)
+                .ok()
+                .flatten();
+        if decoded_model.is_none() && decoded_context.is_none() {
+            return;
+        }
+        if !reporter.reporting.sink().bind_native_root(&root) {
+            state.model_reporting.take();
+            return;
+        }
+        if let Some(model) = decoded_model {
+            if reporter.reporting.profile().configured()
+                == nexus_contracts::ModelEvidenceCapability::Supported
+            {
+                if let Ok(source) = nexus_contracts::ModelObservationSource::new(
+                    nexus_harness_antigravity::native::statusline::MODEL_SOURCE,
+                ) {
+                    let obs = nexus_contracts::ModelObservation {
+                        model_id: model.model_id,
+                        provider_id: None,
+                        source,
+                        observed_at: snapshot.observed_at,
+                        native_session_id: Some(root.clone()),
+                        native_turn_id: None,
+                        native_message_id: None,
+                        native_reported_at: None,
+                    };
+                    if obs.validate().is_ok() {
+                        let update = nexus_contracts::model_report::NativeModelUpdate {
+                            native_session_id: root.clone(),
+                            field: nexus_contracts::model_report::ModelEvidenceField::Configured,
+                            value: nexus_contracts::model_report::ModelEvidenceValue::Observed(obs),
+                        };
+                        if !reporter.reporting.sink().observe(update) {
+                            state.model_reporting.take();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(obs) = decoded_context {
+            let update = nexus_contracts::telemetry::NativeTelemetryUpdate::Context {
+                native_session_id: root,
+                value: nexus_contracts::telemetry::NativeTelemetryValue::Observed(obs),
+            };
+            if !reporter.reporting.sink().observe_telemetry(update) {
+                state.model_reporting.take();
+                return;
+            }
+        }
+        reporter.last_statusline_observed_at = Some(snapshot.observed_at);
+    }
+
+    fn can_rotate_root(&self) -> bool {
+        let state = self.activity.lock().unwrap();
+        state.native_session.is_none()
+            || (state.open.is_none() && state.last_stop_fully_idle != Some(false))
     }
 }
 
@@ -3135,6 +3299,7 @@ fn default_nexus_state_dir() -> PathBuf {
 
 enum AgySubagentHookAction {
     Upsert(RuntimeSubagentSummary),
+    UpsertBackground(RuntimeSubagentSummary),
     Remove(String),
     ClearAll,
 }
@@ -3197,11 +3362,32 @@ fn apply_agy_subagent_actions(
                     summary,
                 );
             }
+            AgySubagentHookAction::UpsertBackground(summary) => {
+                // Only synthesize a generic background-work placeholder when no explicit live
+                // AgySubagent is already tracked, avoiding double-counting when
+                // Stop(fullyIdle=false) reflects an already-observed subagent (T-666 + T-1184).
+                if !tracker
+                    .sink
+                    .registry()
+                    .has_live_for_runtime(&tracker.runtime_id)
+                {
+                    tracker.sink.registry().upsert_with_source(
+                        &tracker.runtime_id,
+                        tracker.agent_id.as_deref(),
+                        "agy_background",
+                        summary,
+                    );
+                }
+            }
             AgySubagentHookAction::Remove(id) => {
                 tracker.sink.remove_live(&tracker.runtime_id, &id);
             }
             AgySubagentHookAction::ClearAll => {
                 tracker.sink.clear_all(&tracker.runtime_id);
+                tracker
+                    .sink
+                    .registry()
+                    .clear_source(&tracker.runtime_id, "agy_background");
             }
         }
     }

@@ -75,20 +75,34 @@ pub enum LinkCmd {
     ShareThread { node: String, thread: String },
     /// Unshare a thread from a peer link.
     Unshare { node: String, thread: String },
+    /// Show or configure this node's peer relay setting (overridable, self-hostable, no restart).
+    Relay(LinkRelayArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct LinkRelayArgs {
+    /// Custom or self-hosted peer relay base URL (e.g. `https://relay.example.com`).
+    pub url: Option<String>,
+    /// Disable automatic peer relay usage for this node.
+    #[arg(long, conflicts_with_all = ["url", "reset"])]
+    pub off: bool,
+    /// Clear the saved relay setting so first-use onboarding re-picks from the relay catalog.
+    #[arg(long, conflicts_with_all = ["url", "off"])]
+    pub reset: bool,
 }
 
 #[derive(Args, Debug)]
 pub struct LinkInviteArgs {
-    /// Link mode (`talk` or `owner`).
+    /// Link mode (`talk` or `owner`; defaults to `talk` when enabled).
     #[arg(long)]
     pub mode: Option<String>,
     /// Expected peer node slug (optional for Talk invites).
     #[arg(long)]
     pub node: Option<String>,
-    /// Expiry duration (e.g. `30s`, `15m`, `2h`, `1d`; 1s..7d).
+    /// Expiry duration (default: 1d; e.g. `30s`, `15m`, `2h`, `1d`; 1s..7d).
     #[arg(long)]
     pub ttl: Option<String>,
-    /// Public URL advertised inside the `nxinvite_` code.
+    /// Public URL advertised inside the `nxinvite_` code (omit to use peer relay automatically).
     #[arg(long = "public-url")]
     pub public_url: Option<String>,
     /// Roster visibility: all (default), none, or delimited agents/existing admin groups; resolved by the server.
@@ -133,6 +147,12 @@ impl LinkError {
         match self {
             Self::Usage(msg) | Self::Lifecycle(msg) => msg.clone(),
             Self::Http(err) => {
+                if matches!(
+                    err.code.as_deref(),
+                    Some("relay_not_configured" | "relay_unavailable" | "relay_env_override")
+                ) {
+                    return err.message.clone();
+                }
                 let mut msg = match (err.status, err.code.as_deref()) {
                     (Some(status), Some(code)) => {
                         format!("HTTP {} ({code}): {}", status.as_u16(), err.message)
@@ -433,6 +453,7 @@ async fn run_with(
                 .map_err(LinkError::Http)?;
             Ok((data, format!("Unshared thread #{clean_thread} from {node}")))
         }
+        LinkCmd::Relay(args) => handle_relay(home, bootstrap, args).await,
     }
 }
 
@@ -467,11 +488,12 @@ async fn handle_invite(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let wants_talk = mode.as_deref() == Some("talk");
+    let start_with_talk = mode.as_deref() != Some("owner");
     if wants_talk {
         bootstrap.enable_talk_persisted(home)?;
     }
 
-    let client = ensure_gateway_client(home, bootstrap, wants_talk, wants_talk).await?;
+    let client = ensure_gateway_client(home, bootstrap, true, start_with_talk).await?;
 
     let mut body = serde_json::Map::new();
     if let Some(n) = node {
@@ -491,15 +513,62 @@ async fn handle_invite(
     }
     let body_value = Value::Object(body);
 
-    let data = post_with_talk_restart(
+    let data = match post_with_talk_restart(
         home,
         bootstrap,
         &client,
         "/api/v1/links/invites",
         &body_value,
     )
-    .await?;
+    .await
+    {
+        Ok(data) => data,
+        Err(LinkError::Http(err)) if err.is_connection_error() => {
+            bootstrap.ensure_started(home, start_with_talk).await?;
+            let fresh_client = discover_gateway(home)?;
+            post_with_talk_restart(
+                home,
+                bootstrap,
+                &fresh_client,
+                "/api/v1/links/invites",
+                &body_value,
+            )
+            .await?
+        }
+        Err(other) => return Err(other),
+    };
     let human = format_invite_result(&data);
+    Ok((data, human))
+}
+
+async fn handle_relay(
+    home: &Path,
+    bootstrap: &dyn GatewayBootstrap,
+    args: LinkRelayArgs,
+) -> Result<(Value, String), LinkError> {
+    let client = ensure_gateway_client(home, bootstrap, true, true).await?;
+    let data = if args.off {
+        client
+            .put_link_json("/api/v1/links/relay", &json!({ "disabled": true }))
+            .await
+            .map_err(LinkError::Http)?
+    } else if args.reset {
+        client
+            .put_link_json("/api/v1/links/relay", &json!({ "reset": true }))
+            .await
+            .map_err(LinkError::Http)?
+    } else if let Some(url) = args.url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        client
+            .put_link_json("/api/v1/links/relay", &json!({ "relayUrl": url }))
+            .await
+            .map_err(LinkError::Http)?
+    } else {
+        client
+            .get_link_json("/api/v1/links/relay")
+            .await
+            .map_err(LinkError::Http)?
+    };
+    let human = format_relay_status(&data);
     Ok((data, human))
 }
 
@@ -620,10 +689,9 @@ async fn ensure_gateway_client(
             bootstrap.ensure_started(home, enable_talk).await?;
             discover_gateway(home)
         }
-        Ok(None) => Err(LinkError::Usage(format!(
-            "Gateway discovery file not found at {}. Start the local Nexus Gateway first.",
-            home.join("gateway.json").display()
-        ))),
+        Ok(None) => Err(LinkError::Usage(
+            "Local Nexus Gateway is not running. Start it with: nexus gateway start".into(),
+        )),
         Err(err) => Err(LinkError::Usage(err.message)),
     }
 }
@@ -798,21 +866,91 @@ fn str_or(v: Option<&Value>, key: &str, fallback: &str) -> String {
         .to_string()
 }
 
+fn format_utc_timestamp_ms(ms: i64) -> String {
+    let secs = ms.div_euclid(1_000);
+    let days = secs.div_euclid(86_400);
+    let sec_of_day = secs.rem_euclid(86_400);
+    let hour = sec_of_day / 3_600;
+    let minute = (sec_of_day % 3_600) / 60;
+    let second = sec_of_day % 60;
+    // Civil date from days since 1970-01-01 (Howard Hinnant algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02} UTC")
+}
+
+fn format_expires_human(expires_at_ms: i64, now_ms: i64) -> String {
+    let utc = format_utc_timestamp_ms(expires_at_ms);
+    let remaining_ms = expires_at_ms.saturating_sub(now_ms);
+    if remaining_ms <= 0 {
+        return format!("expired ({utc})");
+    }
+    let remaining_secs = (remaining_ms + 999) / 1_000;
+    let rel = if remaining_secs >= 86_400 {
+        let days = remaining_secs / 86_400;
+        let hours = (remaining_secs % 86_400) / 3_600;
+        if hours > 0 {
+            format!("in {days}d {hours}h")
+        } else {
+            format!("in {days}d")
+        }
+    } else if remaining_secs >= 3_600 {
+        let hours = remaining_secs / 3_600;
+        let mins = (remaining_secs % 3_600) / 60;
+        if mins > 0 {
+            format!("in {hours}h {mins}m")
+        } else {
+            format!("in {hours}h")
+        }
+    } else if remaining_secs >= 60 {
+        format!("in {}m", remaining_secs / 60)
+    } else {
+        format!("in {remaining_secs}s")
+    };
+    format!("{rel} ({utc})")
+}
+
+fn current_unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 fn format_invite_result(res: &Value) -> String {
     let invite = res.get("invite");
+    let now_ms = current_unix_ms();
+    let expires_text = invite
+        .and_then(|i| i.get("expiresAt"))
+        .and_then(Value::as_i64)
+        .map(|ts| format_expires_human(ts, now_ms))
+        .unwrap_or_else(|| "unknown".into());
     let mut lines = vec![
         format!("Invite ID: {}", str_or(invite, "inviteId", "-")),
         format!("Mode:      {}", str_or(invite, "mode", "-")),
         format!("Node:      {}", str_or(invite, "node", "*")),
-        format!(
-            "Expires:   {}",
-            invite
-                .and_then(|i| i.get("expiresAt"))
-                .and_then(Value::as_i64)
-                .map(|ts| ts.to_string())
-                .unwrap_or_else(|| "unknown".into())
-        ),
+        format!("Expires:   {expires_text}"),
     ];
+    match (
+        res.get("transport").and_then(Value::as_str),
+        res.get("relayUrl").and_then(Value::as_str),
+    ) {
+        (Some("relay"), Some(relay_url)) if !relay_url.is_empty() => {
+            lines.push(format!("Via:       relay ({})", mask_url(relay_url)));
+        }
+        (Some("direct"), _) => {
+            lines.push("Via:       direct".into());
+        }
+        _ => {}
+    }
     if let Some(code) = res
         .get("inviteCode")
         .and_then(Value::as_str)
@@ -820,6 +958,8 @@ fn format_invite_result(res: &Value) -> String {
     {
         lines.push("Invite code:".into());
         lines.push(code.to_string());
+        lines.push("Send this code to the other person; they run:".into());
+        lines.push(format!("  nexus link accept {code}"));
     } else if let Some(token) = res
         .get("token")
         .and_then(Value::as_str)
@@ -827,8 +967,54 @@ fn format_invite_result(res: &Value) -> String {
     {
         lines.push(format!("Token: {token}"));
         lines.push(
-            "Hint: No inviteCode was generated because the Gateway has no publicUrl configured and --public-url was omitted. Pass --public-url <url> to generate an nxinvite_... code, or run accept with --node, --url, and --token.".into(),
+            "Hint: No inviteCode was generated because no public URL or peer relay is configured. Set a relay with 'nexus link relay <url>' or pass '--public-url <url>'.".into(),
         );
+    }
+    lines.join("\n")
+}
+
+fn format_relay_status(res: &Value) -> String {
+    let relay_url = res
+        .get("relayUrl")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(mask_url)
+        .unwrap_or_else(|| "(none)".into());
+    let source = str_or(Some(res), "source", "unset");
+    let connected = res
+        .get("connected")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let auth_mode = str_or(Some(res), "authMode", "none");
+    let mut lines = vec![
+        format!("Peer relay: {relay_url}"),
+        format!("Source:     {source}"),
+        format!("Connected:  {}", if connected { "yes" } else { "no" }),
+        format!("Auth:       {auth_mode}"),
+    ];
+    if let Some(err) = res
+        .get("lastError")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        lines.push(format!("Last error: {err}"));
+    }
+    if let Some(catalog) = res.get("catalog").and_then(Value::as_array) {
+        if !catalog.is_empty() {
+            lines.push("Catalog:".into());
+            for entry in catalog {
+                let id = str_or(Some(entry), "id", "-");
+                let url = str_or(Some(entry), "url", "-");
+                let is_default = entry
+                    .get("default")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                lines.push(format!(
+                    "  - {id}: {url}{}",
+                    if is_default { " (default)" } else { "" }
+                ));
+            }
+        }
     }
     lines.join("\n")
 }
@@ -1104,6 +1290,27 @@ fn format_link_detail(res: &Value) -> String {
         format!("Connected:  {connected}"),
         format!("URL:        {url}"),
     ]);
+    let peer_version = link
+        .and_then(|l| l.get("remoteNexusVersion"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown");
+    let our_version = res
+        .get("localNexusVersion")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    lines.push(format!("Peer version: {peer_version}"));
+    lines.push(format!("Our version:  {our_version}"));
+    let queued_dms = link
+        .and_then(|l| l.get("queuedDmCount"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    if queued_dms > 0 {
+        lines.push(format!("Queued DMs:   {queued_dms} (waiting for peer)"));
+    }
     if let Some(owner) = link
         .and_then(|l| l.get("ownerName"))
         .and_then(Value::as_str)

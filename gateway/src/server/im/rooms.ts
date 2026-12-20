@@ -55,31 +55,36 @@ export async function mapImRoom(
   if (current && (current.laneKind !== "thread" || current.laneName !== threadName)) {
     throw new ImRoomBindingConflictError(provider, roomId, current.laneKind, current.laneName);
   }
-  // The guard re-checks inside the transaction: if the shared binding is not exactly this
-  // thread (a concurrent or legacy binding), the whole batch rolls back and neither im_rooms
-  // nor transport_lane_bindings changes.
+  // Atomic portable write batch: re-verifies inside the same batch that the shared binding
+  // belongs to this exact thread; if a concurrent writer/legacy binding won, violating the
+  // existing `direction` CHECK aborts and rolls back both tables with zero TEMP tables.
   await db.batch([
     {
-      sql: `INSERT INTO im_rooms (provider, workspace, room_id, thread_name, direction, created_by, created_at)
+      sql: `INSERT INTO gateway_im_rooms (provider, workspace, room_id, thread_name, direction, created_by, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(provider, room_id) DO UPDATE SET direction = excluded.direction`,
       args: [provider, input.workspace?.trim() ?? "", roomId, threadName, direction,
         requiredText(input.createdBy, "createdBy"), now],
     },
     {
-      sql: `INSERT OR IGNORE INTO transport_lane_bindings
+      sql: `INSERT OR IGNORE INTO gateway_transport_lane_bindings
               (provider, external_chat_id, lane_kind, lane_name, created_at, account_id)
             VALUES (?, ?, 'thread', ?, ?, '')`,
       args: [provider, roomId, threadName, now],
     },
-    "CREATE TEMP TABLE im_room_map_guard (valid INTEGER NOT NULL CHECK(valid = 1))",
     {
-      sql: `INSERT INTO im_room_map_guard SELECT COUNT(*) = 1 FROM transport_lane_bindings
-            WHERE provider = ? AND external_chat_id = ? AND account_id = ''
-              AND lane_kind = 'thread' AND lane_name = ?`,
-      args: [provider, roomId, threadName],
+      sql: `UPDATE gateway_im_rooms
+            SET direction = CASE
+              WHEN (
+                SELECT COUNT(*) FROM gateway_transport_lane_bindings
+                WHERE provider = ? AND external_chat_id = ? AND account_id = ''
+                  AND lane_kind = 'thread' AND lane_name = ?
+              ) = 1 THEN direction
+              ELSE '__im_room_binding_conflict__'
+            END
+            WHERE provider = ? AND room_id = ?`,
+      args: [provider, roomId, threadName, provider, roomId],
     },
-    "DROP TABLE im_room_map_guard",
   ], "write");
   return (await getImRoom(db, provider, roomId))!;
 }
@@ -88,9 +93,9 @@ export async function unmapImRoom(db: Client, provider: string, roomId: string):
   const existing = await getImRoom(db, provider, roomId);
   if (!existing) return false;
   await db.batch([
-    { sql: "DELETE FROM im_rooms WHERE provider = ? AND room_id = ?", args: [provider, roomId] },
+    { sql: "DELETE FROM gateway_im_rooms WHERE provider = ? AND room_id = ?", args: [provider, roomId] },
     {
-      sql: `DELETE FROM transport_lane_bindings
+      sql: `DELETE FROM gateway_transport_lane_bindings
             WHERE provider = ? AND external_chat_id = ? AND account_id = ''
               AND lane_kind = 'thread' AND lane_name = ?`,
       args: [provider, roomId, existing.threadName],
@@ -105,7 +110,7 @@ export async function getImRoom(
   roomId: string,
 ): Promise<ImRoomMapping | undefined> {
   const rows = await db.execute({
-    sql: "SELECT * FROM im_rooms WHERE provider = ? AND room_id = ? LIMIT 1",
+    sql: "SELECT * FROM gateway_im_rooms WHERE provider = ? AND room_id = ? LIMIT 1",
     args: [provider, roomId],
   });
   return rows.rows[0] ? mapRoom(rows.rows[0]) : undefined;
@@ -113,8 +118,8 @@ export async function getImRoom(
 
 export async function listImRooms(db: SqlExecutor, provider?: string): Promise<ImRoomMapping[]> {
   const rows = provider
-    ? await db.execute({ sql: "SELECT * FROM im_rooms WHERE provider = ? ORDER BY room_id", args: [provider] })
-    : await db.execute("SELECT * FROM im_rooms ORDER BY provider, room_id");
+    ? await db.execute({ sql: "SELECT * FROM gateway_im_rooms WHERE provider = ? ORDER BY room_id", args: [provider] })
+    : await db.execute("SELECT * FROM gateway_im_rooms ORDER BY provider, room_id");
   return rows.rows.map(mapRoom);
 }
 
@@ -135,7 +140,7 @@ export async function bindingsForChat(
 ): Promise<ChatLaneBinding[]> {
   const rows = await db.execute({
     sql: `SELECT provider, external_chat_id, lane_kind, lane_name, account_id
-          FROM transport_lane_bindings
+          FROM gateway_transport_lane_bindings
           WHERE provider = ? AND external_chat_id = ?
           ORDER BY account_id`,
     args: [provider, externalChatId],
@@ -150,7 +155,7 @@ export async function bindAccountDmLane(
   now = Date.now(),
 ): Promise<ChatLaneBinding> {
   await db.execute({
-    sql: `INSERT OR IGNORE INTO transport_lane_bindings
+    sql: `INSERT OR IGNORE INTO gateway_transport_lane_bindings
             (provider, external_chat_id, lane_kind, lane_name, created_at, account_id)
           VALUES (?, ?, 'dm', ?, ?, ?)`,
     args: [input.provider, input.externalChatId, input.principalId, now, input.accountId],

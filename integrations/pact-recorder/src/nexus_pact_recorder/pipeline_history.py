@@ -8,7 +8,7 @@ from .history import cursor_decode, cursor_encode
 from .native import load_native, native_call
 from .pipeline import PipelineRecorder
 from .pipeline_codec import (
-    KIND, decode_records, recording_identity, source_identity,
+    KIND, decode_records, normalize_wire_row, recording_identity, source_identity,
     validate_binding, validate_destination,
 )
 from .protocol import encode_response, fields, identifier, require
@@ -47,7 +47,7 @@ def _complete_entry(handle, row: dict, binding: dict, source: str, revision: int
         require(row["ordinal"] == 0, "corrupt_evidence")
     records.append(record)
     handoff = decode_records(records, binding)
-    result = deepcopy(row)
+    result = normalize_wire_row(row)
     if chunks is not None:
         # This is a verified reconstruction, not a replacement native record.
         # Keep the actual manifest and its stable position/identity inspectable.

@@ -69,6 +69,7 @@ fn runtime_subagent_kind_wire_tags_match_ts_contracts() {
         (RuntimeSubagentKind::CodexExec, "codex_exec"),
         (RuntimeSubagentKind::AgySubagent, "agy_subagent"),
         (RuntimeSubagentKind::OpenCodeSubagent, "opencode_subagent"),
+        (RuntimeSubagentKind::BackgroundProcess, "background_process"),
     ];
     let ts = include_str!("../../../../gateway/src/shared/types/contracts.gen.ts");
     for (variant, expected) in cases {

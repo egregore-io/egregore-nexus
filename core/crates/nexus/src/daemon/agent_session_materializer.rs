@@ -455,7 +455,8 @@ fn replay_stream_event(
         AgentUpdateKind::Commands
         | AgentUpdateKind::TurnEnd
         | AgentUpdateKind::UserInput
-        | AgentUpdateKind::Compaction => {}
+        | AgentUpdateKind::Compaction
+        | AgentUpdateKind::DeliveryStatus => {}
     }
     assistant.mark(row.id);
     Ok(())

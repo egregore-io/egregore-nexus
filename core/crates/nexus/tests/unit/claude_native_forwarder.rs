@@ -1248,3 +1248,489 @@ async fn pre_compact_hook_credits_pending_slash_compact_prompt_only() {
         "PreCompact must never credit an ordinary non-compact prompt"
     );
 }
+
+#[test]
+fn interruption_after_tool_result_on_fresh_inflight_api_call_closes_turn() {
+    // Reproduces live PA Stop #1: assistant calls a tool, tool_result is written, Claude starts
+    // a new API call and is interrupted before any assistant block flushes for the new message_id.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let owner = owner_case(&path);
+
+    let rows = vec![
+        json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"u1",
+            "parentUuid":null,"promptId":"prompt-old","timestamp":"2026-12-03T02:30:08.500Z",
+            "message":{"role":"user","content":"run a check"}}),
+        json!({"type":"assistant","isSidechain":false,"sessionId":"native","uuid":"a1",
+            "parentUuid":"u1","timestamp":"2026-12-03T02:30:09.000Z",
+            "message":{"id":"msg_first","role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{}}]}}),
+        json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"tr1",
+            "parentUuid":"a1","promptId":"prompt-old","timestamp":"2026-12-03T02:30:10.000Z",
+            "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"ok"}]}}),
+    ];
+    write_rows(&path, &rows);
+    poll_case(&owner, &path);
+    assert!(owner.has_open_turn());
+    let before_rev = owner.observe_turn().stamp.unwrap().revision;
+
+    // Interruption parented to the childless tool_result Link with a fresh unseen API message_id.
+    write_rows(
+        &path,
+        &[json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"int1",
+            "parentUuid":"tr1","promptId":"prompt-old","timestamp":"2026-12-03T02:30:11.000Z",
+            "rowSource":"harness","interruptedMessageId":"msg_second_inflight",
+            "message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}})],
+    );
+    poll_case(&owner, &path);
+    let obs = owner.observe_turn();
+    assert_eq!(obs.state, nexus_contracts::TurnState::VerifiedIdle);
+    assert!(!owner.has_open_turn());
+    assert!(obs.stamp.unwrap().revision > before_rev);
+
+    // Negative guard: once a tool_result already has a child assistant row, an unrelated
+    // message_id parented back to that tool_result must still fail closed.
+    let dir2 = tempfile::tempdir().unwrap();
+    let path2 = dir2.path().join("native.jsonl");
+    std::fs::write(&path2, "").unwrap();
+    let owner2 = owner_case(&path2);
+    let mut rows2 = rows;
+    rows2.push(json!({"type":"assistant","isSidechain":false,"sessionId":"native","uuid":"a2",
+        "parentUuid":"tr1","timestamp":"2026-12-03T02:30:10.500Z",
+        "message":{"id":"msg_second_flushed","role":"assistant","content":[{"type":"text","text":"hi"}]}}));
+    rows2.push(json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"int_bad",
+        "parentUuid":"tr1","promptId":"prompt-old","timestamp":"2026-12-03T02:30:11.000Z",
+        "rowSource":"harness","interruptedMessageId":"msg_unrelated",
+        "message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}));
+    write_rows(&path2, &rows2);
+    poll_case(&owner2, &path2);
+    assert!(owner2.has_open_turn());
+    assert_ne!(owner2.observe_turn().state, nexus_contracts::TurnState::VerifiedIdle);
+}
+
+#[test]
+fn interruption_on_first_api_call_before_first_assistant_row_closes_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let owner = owner_case(&path);
+
+    write_rows(
+        &path,
+        &[
+            json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"u1",
+                "parentUuid":null,"promptId":"prompt-old","timestamp":"2026-12-03T02:30:08.500Z",
+                "message":{"role":"user","content":"start"}}),
+            json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"int1",
+                "parentUuid":"u1","promptId":"prompt-old","timestamp":"2026-12-03T02:30:09.000Z",
+                "rowSource":"harness","interruptedMessageId":"msg_first_inflight",
+                "message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}),
+        ],
+    );
+    poll_case(&owner, &path);
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::VerifiedIdle);
+    assert!(!owner.has_open_turn());
+}
+
+#[test]
+fn transcript_input_before_submit_hook_promotes_ancestry_for_stop() {
+    // Reproduces live PA Stop #2: Claude writes the transcript user row ~20-30 ms before the
+    // UserPromptSubmit hook lands in hooks.jsonl, and a fast poll reads the transcript first.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+
+    let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+    let profile = nexus_harness_claude::native::model_reporting::profile();
+    let sink = Arc::new(Modelcapture {
+        profile: profile.identity().clone(),
+    });
+    let pair = profile.capture(sink).unwrap();
+    let source = nexus_harness_claude::native::model_reporting::capture_response_source(
+        &path.with_extension("no-hooks"),
+        0,
+        Some("native"),
+        Some(("native", &path)),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(owner.attach_model_reporting(pair, ClaudeModelSource::Ready(source)));
+
+    // 1. Transcript Input arrives and is polled BEFORE UserPromptSubmit hook lands.
+    write_rows(
+        &path,
+        &[json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"root-early",
+            "parentUuid":null,"promptId":"prompt-early","timestamp":"2026-12-03T02:30:10.000Z",
+            "message":{"role":"user","content":"hello"}})],
+    );
+    poll_case(&owner, &path);
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::Unknown);
+
+    // 2. UserPromptSubmit hook arrives 28 ms later and must promote pending_transcript_turn.
+    owner.observe_hooks(
+        &[hook_case("prompt-early", 100, 1796265010028)],
+        Some(100),
+        true,
+    );
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::NativeOpen);
+
+    // 3. Assistant row + structured Interrupted row chain cleanly from the promoted root.
+    write_rows(
+        &path,
+        &[
+            json!({"type":"assistant","isSidechain":false,"sessionId":"native","uuid":"a-early",
+                "parentUuid":"root-early","timestamp":"2026-12-03T02:30:11.000Z",
+                "message":{"id":"msg_early","role":"assistant","content":[{"type":"text","text":"working"}]}}),
+            json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"int-early",
+                "parentUuid":"a-early","promptId":"prompt-early","timestamp":"2026-12-03T02:30:12.000Z",
+                "rowSource":"harness","interruptedMessageId":"msg_early",
+                "message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}),
+        ],
+    );
+    poll_case(&owner, &path);
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::VerifiedIdle);
+    assert!(!owner.has_open_turn());
+}
+
+#[test]
+fn is_meta_user_row_with_same_prompt_id_does_not_exhaust_ancestry() {
+    // Reproduces live PA Stop #4: Claude emits a type="user", isMeta=true row carrying the same
+    // promptId mid-turn (e.g. image resize note); it must chain as a Link, not a duplicate Input.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+    let owner = owner_case(&path);
+
+    let rows = vec![
+        json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"u1",
+            "parentUuid":null,"promptId":"prompt-old","timestamp":"2026-12-03T02:30:08.500Z",
+            "message":{"role":"user","content":"inspect image"}}),
+        json!({"type":"assistant","isSidechain":false,"sessionId":"native","uuid":"a1",
+            "parentUuid":"u1","timestamp":"2026-12-03T02:30:09.000Z",
+            "message":{"id":"msg_1","role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"Read","input":{}}]}}),
+        json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"tr1",
+            "parentUuid":"a1","promptId":"prompt-old","timestamp":"2026-12-03T02:30:09.500Z",
+            "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"img"}]}}),
+        json!({"type":"user","isMeta":true,"isSidechain":false,"sessionId":"native","uuid":"meta1",
+            "parentUuid":"tr1","promptId":"prompt-old","timestamp":"2026-12-03T02:30:09.600Z",
+            "message":{"role":"user","content":"[image resized]"}}),
+        json!({"type":"assistant","isSidechain":false,"sessionId":"native","uuid":"a2",
+            "parentUuid":"meta1","timestamp":"2026-12-03T02:30:10.000Z",
+            "message":{"id":"msg_2","role":"assistant","content":[{"type":"text","text":"looking"}]}}),
+        json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"int1",
+            "parentUuid":"a2","promptId":"prompt-old","timestamp":"2026-12-03T02:30:11.000Z",
+            "rowSource":"harness","interruptedMessageId":"msg_2",
+            "message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}),
+    ];
+    write_rows(&path, &rows);
+    poll_case(&owner, &path);
+    assert_eq!(owner.observe_turn().state, nexus_contracts::TurnState::VerifiedIdle);
+    assert!(!owner.has_open_turn());
+}
+
+#[test]
+fn pre_hook_duplicate_distinct_inputs_for_same_prompt_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+
+    let owner = ClaudeTurnCompletion::new(Some("native".into()), None);
+    let profile = nexus_harness_claude::native::model_reporting::profile();
+    let sink = Arc::new(Modelcapture {
+        profile: profile.identity().clone(),
+    });
+    let pair = profile.capture(sink).unwrap();
+    let source = nexus_harness_claude::native::model_reporting::capture_response_source(
+        &path.with_extension("no-hooks"),
+        0,
+        Some("native"),
+        Some(("native", &path)),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(owner.attach_model_reporting(pair, ClaudeModelSource::Ready(source)));
+
+    write_rows(
+        &path,
+        &[
+            json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"root-1",
+                "parentUuid":null,"promptId":"prompt-dup","timestamp":"2026-12-03T02:30:10.000Z",
+                "message":{"role":"user","content":"first"}}),
+            json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"root-2",
+                "parentUuid":"root-1","promptId":"prompt-dup","timestamp":"2026-12-03T02:30:10.010Z",
+                "message":{"role":"user","content":"second"}}),
+        ],
+    );
+    poll_case(&owner, &path);
+    owner.observe_hooks(
+        &[hook_case("prompt-dup", 100, 1796265010028)],
+        Some(100),
+        true,
+    );
+    write_rows(
+        &path,
+        &[json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"int-dup",
+            "parentUuid":"root-2","promptId":"prompt-dup","timestamp":"2026-12-03T02:30:11.000Z",
+            "rowSource":"harness","interruptedMessageId":"msg_dup",
+            "message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}})],
+    );
+    poll_case(&owner, &path);
+    assert!(owner.has_open_turn());
+    assert_ne!(owner.observe_turn().state, nexus_contracts::TurnState::VerifiedIdle);
+}
+
+#[tokio::test]
+async fn headed_claude_interrupt_route_emits_verified_idle_turn_end_and_online() {
+    use async_trait::async_trait;
+    use nexus_contracts::ports::StopMode;
+    use nexus_contracts::{
+        AgentTurnExecutionPort, AgentUpdateKind, Caller, EventSink, Locality, NexusBatch,
+        PortResult, Presence, RemoveRequest, RemoveResponse, SessionId, SpawnRequest,
+        SpawnResponse, Tier, TurnObservation, WsEvent,
+    };
+    use nexus_store::repos::{AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions};
+    use crate::daemon::gateway_stream_socket::{GatewayStreamFrame, GatewayStreamPublisher};
+    use crate::daemon::routing::route_request;
+    use crate::daemon::AppState;
+
+    struct HeadedClaudeStopExec {
+        completion: Arc<ClaudeTurnCompletion>,
+        transcript_path: PathBuf,
+    }
+
+    #[async_trait]
+    impl AgentTurnExecutionPort for HeadedClaudeStopExec {
+        async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> PortResult<()> {
+            Ok(())
+        }
+        async fn launch(&self, _: SpawnRequest) -> PortResult<SpawnResponse> {
+            unimplemented!("not used in T-1781 test")
+        }
+        async fn remove(&self, _: RemoveRequest) -> PortResult<RemoveResponse> {
+            unimplemented!("not used in T-1781 test")
+        }
+        fn observe_turn(&self, _: &SessionId) -> TurnObservation {
+            self.completion.observe_turn()
+        }
+        async fn stop_active_turn(&self, _: &SessionId, _: StopMode) -> PortResult<()> {
+            // Simulate Escape interrupting a fresh in-flight API call after tool_result + isMeta.
+            let completion = self.completion.clone();
+            let path = self.transcript_path.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                write_rows(
+                    &path,
+                    &[json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"int-live",
+                        "parentUuid":"meta-live","promptId":"prompt-live","timestamp":"2026-12-03T02:30:11.000Z",
+                        "rowSource":"harness","interruptedMessageId":"msg_fresh_after_meta",
+                        "message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}})],
+                );
+                poll_case(&completion, &path);
+            });
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("native.jsonl");
+    std::fs::write(&path, "").unwrap();
+
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let profile = nexus_harness_claude::native::model_reporting::profile();
+    let sink = Arc::new(Modelcapture {
+        profile: profile.identity().clone(),
+    });
+    let pair = profile.capture(sink).unwrap();
+    let source = nexus_harness_claude::native::model_reporting::capture_response_source(
+        &path.with_extension("no-hooks"),
+        0,
+        Some("native"),
+        Some(("native", &path)),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(completion.attach_model_reporting(pair, ClaudeModelSource::Ready(source)));
+
+    // Exercise ALL 3 PA Stop regressions in one live turn:
+    // (1) Input polled before UserPromptSubmit hook, (2) isMeta row mid-turn,
+    // (3) Stop interrupts a fresh in-flight API call right after a Link node.
+    write_rows(
+        &path,
+        &[json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"u-live",
+            "parentUuid":null,"promptId":"prompt-live","timestamp":"2026-12-03T02:30:08.500Z",
+            "message":{"role":"user","content":"check status"}})],
+    );
+    poll_case(&completion, &path);
+    completion.observe_hooks(
+        &[hook_case("prompt-live", 100, 1796265008528)],
+        Some(100),
+        true,
+    );
+    write_rows(
+        &path,
+        &[
+            json!({"type":"assistant","isSidechain":false,"sessionId":"native","uuid":"a-live",
+                "parentUuid":"u-live","timestamp":"2026-12-03T02:30:09.000Z",
+                "message":{"id":"msg_prior","role":"assistant","content":[{"type":"tool_use","id":"tu1","name":"Read","input":{}}]}}),
+            json!({"type":"user","isSidechain":false,"sessionId":"native","uuid":"tr-live",
+                "parentUuid":"a-live","promptId":"prompt-live","timestamp":"2026-12-03T02:30:09.500Z",
+                "message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"ok"}]}}),
+            json!({"type":"user","isMeta":true,"isSidechain":false,"sessionId":"native","uuid":"meta-live",
+                "parentUuid":"tr-live","promptId":"prompt-live","timestamp":"2026-12-03T02:30:09.600Z",
+                "message":{"role":"user","content":"[image resized]"}}),
+        ],
+    );
+    poll_case(&completion, &path);
+    assert_eq!(completion.observe_turn().state, nexus_contracts::TurnState::NativeOpen);
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let sid = SessionId("s_t1781_pa".into());
+    Agents::new(&store)
+        .create(NewAgent {
+            agent_id: "a_t1781_pa".into(),
+            project: "default".into(),
+            name: Some("pa".into()),
+            default_harness: Some("claude".into()),
+            role: Some("assistant".into()),
+            tier: Some("standard".into()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+    Sessions::new(&store)
+        .create(NewSession {
+            session_id: sid.clone(),
+            name: Some("pa".into()),
+            agent: Some("claude".into()),
+            kind: "agent".into(),
+            role: Some("assistant".into()),
+            tier: "standard".into(),
+            harness_session_id: None,
+            client_key: Some("ck_pa".into()),
+            cwd: Some("/tmp".into()),
+            project: "default".into(),
+            transport: Some("pty".into()),
+        })
+        .await
+        .unwrap();
+    Sessions::new(&store).set_agent_id(&sid, "a_t1781_pa").await.unwrap();
+    Sessions::new(&store).set_presence(&sid, Presence::Online).await.unwrap();
+    AgentRuntimes::new(&store)
+        .create(NewAgentRuntime {
+            runtime_id: sid.0.clone(),
+            agent_id: "a_t1781_pa".into(),
+            harness: "claude".into(),
+            cwd: Some("/tmp".into()),
+            transport: Some("pty".into()),
+            presence: Some("online".into()),
+            active: true,
+        })
+        .await
+        .unwrap();
+
+    let publisher = GatewayStreamPublisher::new(16);
+    let mut frames = publisher.subscribe();
+    let exec = Arc::new(HeadedClaudeStopExec {
+        completion,
+        transcript_path: path,
+    });
+    let mut state = AppState::wire_with_turn_exec(store.clone(), &nexus_common::Config::default(), exec);
+    state.ws = state.ws.with_gateway_stream(publisher);
+    let mut ws_rx = state.ws.subscribe();
+
+    state
+        .ws
+        .emit(WsEvent::AgentUpdate {
+            session_id: sid.clone(),
+            kind: AgentUpdateKind::UserInput,
+            data: json!({ "text": "check status" }),
+        })
+        .await;
+    assert_eq!(
+        Sessions::new(&store).find_by_session_id(&sid).await.unwrap().unwrap().presence.as_deref(),
+        Some("busy")
+    );
+
+    let caller = Caller {
+        session: SessionId::from("local-operator"),
+        agent_id: None,
+        name: "operator".into(),
+        project: "default".into(),
+        tier: Tier::Admin,
+        locality: Locality::Local,
+        access: None,
+        principal_id: None,
+    };
+    let resp = route_request(
+        &state,
+        Some(caller),
+        serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "interrupt",
+            "params": {
+                "name": "pa",
+                "target": sid.0,
+                "agentId": "a_t1781_pa",
+                "expectedSessionId": sid.0,
+                "clientMessageId": "cm_t1781_pa_stop"
+            }
+        }))
+        .unwrap(),
+    )
+    .await;
+    assert!(resp.error.is_none(), "unexpected error: {:?}", resp.error);
+    assert_eq!(resp.result.as_ref().unwrap()["interrupted"], json!(true));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    let mut saw_turn_end = false;
+    let mut saw_online = false;
+    let mut saw_verified_idle_frame = false;
+    while tokio::time::Instant::now() < deadline
+        && (!saw_turn_end || !saw_online || !saw_verified_idle_frame)
+    {
+        if let Ok(Ok(notif)) = tokio::time::timeout(Duration::from_millis(30), ws_rx.recv()).await {
+            if notif.method == "agent.update"
+                && notif.params.as_ref().and_then(|p| p.get("kind")).and_then(|v| v.as_str())
+                    == Some("turn_end")
+            {
+                saw_turn_end = true;
+            }
+            if notif.method == "agent.status"
+                && notif.params.as_ref().and_then(|p| p.get("presence")).and_then(|v| v.as_str())
+                    == Some("online")
+            {
+                saw_online = true;
+            }
+        }
+        while let Ok(frame) = frames.try_recv() {
+            if matches!(
+                frame,
+                GatewayStreamFrame::TurnObservation {
+                    ref session_id,
+                    ref observation,
+                    ref stop_id,
+                    ..
+                } if session_id == &sid.0
+                    && observation.state == nexus_contracts::TurnState::VerifiedIdle
+                    && observation.owner.is_some()
+                    && observation.revision.is_some()
+                    && stop_id.is_some()
+            ) {
+                saw_verified_idle_frame = true;
+            }
+        }
+    }
+
+    assert!(saw_turn_end, "headed Claude Stop must emit definite TurnEnd");
+    assert!(saw_online, "headed Claude Stop must flip Presence::Busy -> Online");
+    assert!(
+        saw_verified_idle_frame,
+        "headed Claude Stop must push stamped VerifiedIdle TurnObservation to Gateway"
+    );
+    assert_eq!(
+        Sessions::new(&store).find_by_session_id(&sid).await.unwrap().unwrap().presence.as_deref(),
+        Some("online")
+    );
+}

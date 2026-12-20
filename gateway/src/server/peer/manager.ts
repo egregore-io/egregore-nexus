@@ -1,8 +1,11 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { hostname } from "node:os";
+import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
 import type { Client } from "@libsql/client";
 import WebSocket, { WebSocketServer, type RawData } from "ws";
 
@@ -30,9 +33,20 @@ import {
   MAX_PEER_FRAME_BYTES,
   PEER_NODE_UUID_REGEX,
   PEER_PROTOCOL_VERSION,
+  PEER_RELAY_AUTH_ERROR_HEADER,
+  PEER_RELAY_AUTH_HEADER,
+  PEER_RELAY_AUTH_SCHEME_NODE_V1,
+  PEER_RELAY_NODE_ID_HEADER,
+  PEER_RELAY_NODE_KEY_EPOCH_HEADER,
+  PEER_RELAY_NODE_NONCE_HEADER,
+  PEER_RELAY_NODE_PUBKEY_HEADER,
+  PEER_RELAY_NODE_SIG_HEADER,
+  PEER_RELAY_NODE_TS_HEADER,
+  PEER_RELAY_TIME_HEADER,
   LINK_PROTOCOL_VERSION,
   LINK_PROTOCOL_UPDATE_MESSAGE,
   LINK_PROTOCOL_CLOSE_REASON,
+  canonicalPeerRelayAuthStatement,
   isCompatibleLinkProtocol,
   RELAY_SESSION_ID_REGEX,
   decodePeerInviteCode,
@@ -72,13 +86,16 @@ import {
   PeerNodeIdMismatchError,
   PeerNodeNameConflictError,
   authenticateInboundPeerToken,
+  clearPeerRelaySetting,
   computePeerFingerprint,
   createPeerInvite,
   deletePeerLink,
   generatePeerToken,
   getOrCreatePeerRelaySlot,
   getPeerLink,
+  getPeerRelayState,
   getPeerVisibility,
+  hasActivePeerRelayNeeds,
   hashPeerTokenRaw,
   insertPeerLink,
   inspectInboundPeerInvite,
@@ -99,6 +116,7 @@ import {
   setPeerLinkApproval,
   setPeerLinkMetadata,
   setPeerLinkStatus,
+  setPeerRelaySetting,
   setPeerVisibility,
   updatePeerVisibility,
   suggestAvailableNodeAlias,
@@ -115,7 +133,20 @@ import {
   resolveVisibilitySelection, InvalidVisibility, VisibilityIsAll, type VisibilityEntry,
 } from "./visibility";
 
-import { deriveLocalNodeId, NodeIdentityUnavailableError } from "./nodeIdentity";
+import {
+  deriveLocalNodeId,
+  loadOrCreateNodeSigningIdentity,
+  NodeIdentityUnavailableError,
+  type NodeSigningIdentity,
+} from "./nodeIdentity";
+import {
+  isRelayDisableSentinel,
+  loadRelayCatalog,
+  normalizePeerRelayBaseUrl,
+  pickDefaultRelayFromCatalog,
+  readPeerTomlConfig,
+  type RelayCatalogEntry,
+} from "./relayConfig";
 
 export interface PeerLinkRequestContext {
   peerNode: string;
@@ -165,6 +196,7 @@ export interface PeerLinkManagerOptions {
   db: () => Promise<Client> | Client;
   localNodeName?: string;
   localNodeId?: string;
+  localNexusVersion?: string;
   /** @internal Test hook for deterministic OS machine-ID injection without mutating host files. */
   machineIdReader?: () => string;
   nexusHome?: string;
@@ -172,6 +204,12 @@ export interface PeerLinkManagerOptions {
   publicUrl?: string;
   relayUrl?: string;
   relayToken?: string;
+  /** Optional node Ed25519 signing identity provider for zero-config `node-v1` relay auth. */
+  nodeSigningIdentity?: () => NodeSigningIdentity;
+  /** Optional path to a `relays.json` data catalog (`null` disables catalog lookup). */
+  relayCatalogPath?: string | null;
+  /** Bounded wait for on-demand relay listener registration during `createInvite` (default 5000ms). */
+  relayConnectTimeoutMs?: number;
   e2eHandshakeTimeoutMs?: number;
   relayAcceptOpenTimeoutMs?: number;
   maxPendingRelayAccepts?: number;
@@ -183,8 +221,11 @@ export interface PeerLinkManagerOptions {
   changeBus?: GatewayChangeBus;
   reconnectInitialMs?: number;
   reconnectMaxMs?: number;
+  dialTimeoutMs?: number;
   pingIntervalMs?: number;
   heartbeatIdleTimeoutMs?: number;
+  relayHeartbeatIdleTimeoutMs?: number;
+  sleepWakeCheckIntervalMs?: number;
   rosterDebounceMs?: number;
   now?: () => number;
 }
@@ -276,6 +317,36 @@ export class PeerLinkError extends Error {
   }
 }
 
+let cachedPackageNexusVersion: string | null | undefined;
+
+export function resolveLocalNexusVersion(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const fromEnv = env.NEXUS_VERSION?.trim();
+  if (fromEnv && fromEnv.length <= 64) return fromEnv;
+  if (cachedPackageNexusVersion !== undefined) {
+    return cachedPackageNexusVersion ?? undefined;
+  }
+  try {
+    let dir = dirname(fileURLToPath(import.meta.url));
+    for (let i = 0; i < 6; i += 1) {
+      const candidate = join(dir, "package.json");
+      if (existsSync(candidate)) {
+        const parsed = JSON.parse(readFileSync(candidate, "utf8")) as { version?: unknown };
+        if (typeof parsed.version === "string" && parsed.version.trim().length > 0) {
+          cachedPackageNexusVersion = parsed.version.trim().slice(0, 64);
+          return cachedPackageNexusVersion;
+        }
+      }
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  } catch {
+    // Best effort only; version reporting is optional.
+  }
+  cachedPackageNexusVersion = null;
+  return undefined;
+}
+
 export function resolveLocalNodeName(env: NodeJS.ProcessEnv = process.env): string {
   const explicit = env.NEXUS_NODE_NAME?.trim();
   if (explicit) return sanitizeNodeName(explicit);
@@ -290,15 +361,27 @@ export function resolveLocalNodeName(env: NodeJS.ProcessEnv = process.env): stri
 export class PeerLinkManager {
   readonly localNodeName: string;
   readonly localFingerprint: string;
+  readonly localNexusVersion?: string;
   readonly allowTalkMode: boolean;
   readonly nexusHome?: string;
   private cachedLocalNodeId?: string;
+  private cachedSigningIdentity?: NodeSigningIdentity;
   private readonly resolveLocalNodeIdFn: () => string;
+  private readonly machineIdReader?: () => string;
+  private readonly nodeSigningIdentityFn?: () => NodeSigningIdentity;
   private readonly getDb: () => Promise<Client> | Client;
   private readonly localOwnerNameFn: () => string;
   private readonly publicUrl?: string;
-  private readonly relayUrl?: string;
+  private relayUrl?: string;
+  private relaySource: "env" | "toml" | "catalog" | "user" | "disabled" | "unset" = "unset";
+  private readonly explicitRelayUrl: boolean;
+  private readonly relayDisabledByEnv: boolean;
+  private readonly relayCatalogPath?: string | null;
+  private readonly relayConnectTimeoutMs: number;
   private readonly relayToken?: string;
+  private relayClockOffsetMs = 0;
+  private lastRelayError: string | null = null;
+  private readonly relayListenReadyWaiters = new Set<(result: { ok: boolean; error?: string }) => void>();
   private readonly e2eHandshakeTimeoutMs: number;
   private readonly relayAcceptOpenTimeoutMs: number;
   private readonly maxPendingRelayAccepts: number;
@@ -309,8 +392,11 @@ export class PeerLinkManager {
   private readonly changeBus: GatewayChangeBus;
   private readonly reconnectInitialMs: number;
   private readonly reconnectMaxMs: number;
+  readonly dialTimeoutMs: number;
   readonly pingIntervalMs: number;
   readonly heartbeatIdleTimeoutMs: number;
+  readonly relayHeartbeatIdleTimeoutMs: number;
+  private readonly sleepWakeCheckIntervalMs: number;
   private readonly rosterDebounceMs: number;
   private readonly now: () => number;
   private readonly tracePeerLifecycle = process.env.NEXUS_PEER_LIFECYCLE_TRACE === "1";
@@ -326,6 +412,9 @@ export class PeerLinkManager {
   private readonly outboundTargets = new Map<string, PeerLinkSecretRecord>();
   private readonly pendingDialSockets = new Set<PeerSocket>();
   private readonly dialOwners = new Map<string, { generation: number; ws: PeerSocket }>();
+  private readonly dialTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private sleepWakeTimer?: ReturnType<typeof setInterval>;
+  private lastSleepWakeTickAt = 0;
   private readonly pendingRelayAccepts = new Set<PeerSocket>();
   private readonly pendingRelaySessions = new Set<string>();
   private readonly pendingRelayAbortFns = new Set<() => void>();
@@ -366,6 +455,8 @@ export class PeerLinkManager {
     this.localNodeName = sanitizeNodeName(
       options.localNodeName ?? resolveLocalNodeName(),
     );
+    this.machineIdReader = options.machineIdReader;
+    this.nodeSigningIdentityFn = options.nodeSigningIdentity;
     if (options.localNodeId !== undefined) {
       const cleanId = options.localNodeId.trim().toLowerCase();
       if (!PEER_NODE_UUID_REGEX.test(cleanId)) {
@@ -380,13 +471,33 @@ export class PeerLinkManager {
     }
     this.localOwnerNameFn = options.localOwnerName ?? resolveLocalOperatorName;
     this.localFingerprint = computePeerFingerprint(this.localNodeName);
+    this.localNexusVersion =
+      options.localNexusVersion?.trim().slice(0, 64) || resolveLocalNexusVersion();
     this.allowTalkMode = options.allowTalkMode ?? (process.env.NEXUS_ALLOW_TALK_LINKS === "1");
     this.publicUrl = options.publicUrl?.trim() || undefined;
+    this.relayCatalogPath = options.relayCatalogPath;
+    this.relayConnectTimeoutMs = Math.max(100, options.relayConnectTimeoutMs ?? 5_000);
     const rawRelayUrl =
       options.relayUrl !== undefined ? options.relayUrl : process.env.NEXUS_PEER_RELAY_URL;
     const rawRelayToken =
       options.relayToken !== undefined ? options.relayToken : process.env.NEXUS_PEER_RELAY_TOKEN;
-    this.relayUrl = rawRelayUrl?.trim() || undefined;
+    const trimmedRelayUrl = rawRelayUrl?.trim() || "";
+    if (trimmedRelayUrl && isRelayDisableSentinel(trimmedRelayUrl)) {
+      this.relayDisabledByEnv = true;
+      this.explicitRelayUrl = false;
+      this.relayUrl = undefined;
+      this.relaySource = "disabled";
+    } else if (trimmedRelayUrl) {
+      this.relayDisabledByEnv = false;
+      this.explicitRelayUrl = true;
+      this.relayUrl = trimmedRelayUrl;
+      this.relaySource = "env";
+    } else {
+      this.relayDisabledByEnv = false;
+      this.explicitRelayUrl = false;
+      this.relayUrl = undefined;
+      this.relaySource = "unset";
+    }
     this.relayToken = rawRelayToken?.trim() || undefined;
     this.e2eHandshakeTimeoutMs = Math.max(50, options.e2eHandshakeTimeoutMs ?? E2E_HANDSHAKE_TIMEOUT_MS);
     this.relayAcceptOpenTimeoutMs = Math.max(
@@ -405,17 +516,26 @@ export class PeerLinkManager {
     this.relayListenPingIntervalMs = Math.max(50, options.relayListenPingIntervalMs ?? 7_500);
     this.relayListenIdleTimeoutMs = Math.max(
       this.relayListenPingIntervalMs * 2 + 50,
-      options.relayListenIdleTimeoutMs ?? 20_000,
+      options.relayListenIdleTimeoutMs ?? 60_000,
     );
     this.changeBus = options.changeBus ?? gatewayChangeBus;
     this.reconnectInitialMs = Math.max(50, options.reconnectInitialMs ?? 500);
     this.reconnectMaxMs = Math.max(this.reconnectInitialMs, options.reconnectMaxMs ?? 10_000);
+    this.dialTimeoutMs = Math.max(50, options.dialTimeoutMs ?? 15_000);
     this.pingIntervalMs = Math.max(250, options.pingIntervalMs ?? 10_000);
     this.heartbeatIdleTimeoutMs = Math.max(
       this.pingIntervalMs + 250,
       options.heartbeatIdleTimeoutMs ??
         this.pingIntervalMs * 3 + Math.min(5_000, Math.floor(this.pingIntervalMs / 2)),
     );
+    this.relayHeartbeatIdleTimeoutMs = Math.max(
+      this.heartbeatIdleTimeoutMs,
+      options.relayHeartbeatIdleTimeoutMs ??
+        (options.pingIntervalMs === undefined && options.heartbeatIdleTimeoutMs === undefined
+          ? 90_000
+          : this.heartbeatIdleTimeoutMs),
+    );
+    this.sleepWakeCheckIntervalMs = Math.max(1_000, options.sleepWakeCheckIntervalMs ?? 5_000);
     this.rosterDebounceMs = Math.max(10, options.rosterDebounceMs ?? 50);
     this.now = options.now ?? Date.now;
   }
@@ -885,12 +1005,39 @@ export class PeerLinkManager {
       this.changeBus.subscribe("fleet-roster", schedule),
     );
 
-    // If relay listening is configured (URL + nxrelay_ token), initialize our persistent slot
-    // and maintain the `listen` control socket to accept NAT-traversed E2E connections.
-    if (this.isRelayListeningConfigured()) {
-      resolveRelayControlWsUrl(this.relayUrl!);
+    // If relay listening is configured explicitly (URL via options/env) OR persisted from
+    // prior onboarding with active inbound links/invites, initialize our persistent slot and
+    // maintain the `listen` control socket to accept NAT-traversed E2E connections.
+    if (this.explicitRelayUrl && this.relayUrl) {
+      resolveRelayControlWsUrl(this.relayUrl);
       await this.ensureRelaySlot(db);
       this.connectRelayListener();
+    } else if (!this.relayDisabledByEnv) {
+      const toml = readPeerTomlConfig(this.nexusHome);
+      if (toml.relayDisabled) {
+        this.relayUrl = undefined;
+        this.relaySource = "disabled";
+      } else if (toml.relayUrl) {
+        this.relayUrl = toml.relayUrl;
+        this.relaySource = "toml";
+        if (await hasActivePeerRelayNeeds(db, this.now())) {
+          await this.ensureRelaySlot(db);
+          this.connectRelayListener();
+        }
+      } else {
+        const persisted = await getPeerRelayState(db);
+        if (persisted?.relaySource === "disabled") {
+          this.relayUrl = undefined;
+          this.relaySource = "disabled";
+        } else if (persisted?.relayUrl) {
+          this.relayUrl = persisted.relayUrl;
+          this.relaySource = persisted.relaySource ?? "catalog";
+          if (await hasActivePeerRelayNeeds(db, this.now())) {
+            await this.ensureRelaySlot(db);
+            this.connectRelayListener();
+          }
+        }
+      }
     }
 
     // Load durable link generations and reconnect every non-refused outbound link across restarts.
@@ -908,11 +1055,90 @@ export class PeerLinkManager {
         this.dialOutbound(link);
       }
     }
+
+    // Watch for OS sleep/wake clock jumps so laptops resume outbound peer links and
+    // relay listeners immediately rather than waiting behind stale sockets or backoff.
+    this.lastSleepWakeTickAt = this.now();
+    this.sleepWakeTimer = setInterval(() => {
+      if (this.stopped) return;
+      const now = this.now();
+      const elapsed = now - this.lastSleepWakeTickAt;
+      this.lastSleepWakeTickAt = now;
+      if (elapsed > Math.max(20_000, this.sleepWakeCheckIntervalMs * 4)) {
+        this.handleSystemWake();
+      }
+    }, this.sleepWakeCheckIntervalMs);
+    this.sleepWakeTimer.unref?.();
+  }
+
+  /**
+   * Recover outbound links and relay listener promptly after OS sleep/wake or network pause:
+   * clears stale connecting sockets and backoff timers so dials retry immediately, and pings
+   * open sockets to flush dead half-open TCP sessions quickly.
+   */
+  handleSystemWake(): void {
+    if (this.stopped) return;
+    for (const conn of this.active.values()) {
+      if (conn.ws.readyState === WebSocket.OPEN) {
+        this.sendFrame(conn.ws, { t: "peer.ping", ts: this.now() });
+      }
+    }
+    for (const [node, target] of this.outboundTargets.entries()) {
+      if (!this.allowTalkMode && target.mode === "talk") continue;
+      if (!this.isCurrentGeneration(node, target.generation)) continue;
+      const current = this.active.get(node);
+      if (current?.generation === target.generation && current.ws.readyState === WebSocket.OPEN) {
+        continue;
+      }
+      const wedgedDial = this.dialOwners.get(node);
+      if (wedgedDial && wedgedDial.ws.readyState !== WebSocket.OPEN) {
+        this.clearDialTimer(node);
+        this.dialOwners.delete(node);
+        this.pendingDialSockets.delete(wedgedDial.ws);
+        try {
+          wedgedDial.ws.terminate();
+        } catch {
+          /* ignore */
+        }
+      }
+      this.clearReconnectTimer(node);
+      this.reconnectAttempts.delete(node);
+      this.dialOutbound(target);
+    }
+    if (this.isRelayListeningConfigured() && this.relaySlot) {
+      if (!this.relayListenWs || this.relayListenWs.readyState !== WebSocket.OPEN) {
+        if (this.relayListenWs && this.relayListenWs.readyState === WebSocket.CONNECTING) {
+          const wedged = this.relayListenWs;
+          this.relayListenWs = undefined;
+          try {
+            wedged.terminate();
+          } catch {
+            /* ignore */
+          }
+        }
+        if (this.relayListenReconnectTimer) {
+          clearTimeout(this.relayListenReconnectTimer);
+          this.relayListenReconnectTimer = undefined;
+        }
+        this.relayListenAttempt = 0;
+        this.connectRelayListener();
+      } else {
+        try {
+          this.relayListenWs.ping();
+        } catch {
+          /* ignore */
+        }
+      }
+    }
   }
 
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
+    if (this.sleepWakeTimer) {
+      clearInterval(this.sleepWakeTimer);
+      this.sleepWakeTimer = undefined;
+    }
     if (this.rosterDebounceTimer) {
       clearTimeout(this.rosterDebounceTimer);
       this.rosterDebounceTimer = undefined;
@@ -924,6 +1150,10 @@ export class PeerLinkManager {
       clearTimeout(timer);
     }
     this.reconnectTimers.clear();
+    for (const timer of this.dialTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.dialTimers.clear();
     this.reconnectAttempts.clear();
     this.outboundTargets.clear();
     this.dialOwners.clear();
@@ -950,6 +1180,7 @@ export class PeerLinkManager {
       this.relayListenWs = undefined;
       closing.push(closeWebSocketQuietly(listenWs, 1001, "gateway shutdown"));
     }
+    this.notifyRelayListenReady({ ok: false, error: "gateway shutdown" });
     for (const pendingWs of [...this.pendingRelayAccepts]) {
       this.pendingRelayAccepts.delete(pendingWs);
       closing.push(closeWebSocketQuietly(pendingWs, 1001, "gateway shutdown"));
@@ -1307,7 +1538,13 @@ export class PeerLinkManager {
     publicUrl?: string;
     ownerName?: string;
     visibility?: string;
-  }): Promise<{ invite: PeerInviteRow; token: string; inviteCode?: string }> {
+  }): Promise<{
+    invite: PeerInviteRow;
+    token: string;
+    inviteCode?: string;
+    transport?: "direct" | "relay";
+    relayUrl?: string;
+  }> {
     const mode: PeerLinkMode = input.mode ?? (this.allowTalkMode ? "talk" : "owner");
     this.assertModeAllowed(mode);
     const normalized = input.node?.trim().toLowerCase() || (mode === "talk" ? "*" : "");
@@ -1348,6 +1585,43 @@ export class PeerLinkManager {
         );
       }
     }
+
+    const callerPublicUrl = input.publicUrl?.trim();
+    let advertiseUrl = callerPublicUrl;
+    let transport: "direct" | "relay" | undefined = callerPublicUrl ? "direct" : undefined;
+    let usedRelayUrl: string | undefined;
+
+    if (!advertiseUrl && this.explicitRelayUrl && this.relayUrl) {
+      const slot = await this.ensureRelaySlot(db);
+      if (!this.stopped) {
+        this.connectRelayListener();
+      }
+      advertiseUrl = formatRelayInviteUrl(this.relayUrl, slot);
+      transport = "relay";
+      usedRelayUrl = this.relayUrl;
+    }
+    if (!advertiseUrl && this.publicUrl) {
+      advertiseUrl = this.publicUrl;
+      transport = "direct";
+    }
+    if (!advertiseUrl) {
+      const resolved = await this.resolveOrOnboardPeerRelay(db);
+      if (!resolved) {
+        throw new PeerLinkError(
+          "relay_not_configured",
+          "No public address or peer relay is configured. Set a relay with 'nexus link relay <url>' or pass '--public-url <url>'.",
+          503,
+        );
+      }
+      this.relayUrl = resolved.url;
+      this.relaySource = resolved.source;
+      const slot = await this.ensureRelaySlot(db);
+      await this.ensureRelayListenerReady();
+      advertiseUrl = formatRelayInviteUrl(this.relayUrl, slot);
+      transport = "relay";
+      usedRelayUrl = this.relayUrl;
+    }
+
     let invite: PeerInviteRow;
     let token: string;
     try {
@@ -1366,15 +1640,6 @@ export class PeerLinkManager {
       }
       throw error;
     }
-    const callerPublicUrl = input.publicUrl?.trim();
-    let advertiseUrl = callerPublicUrl;
-    if (!advertiseUrl && this.isRelayListeningConfigured()) {
-      const slot = await this.ensureRelaySlot(db);
-      advertiseUrl = formatRelayInviteUrl(this.relayUrl!, slot);
-    }
-    if (!advertiseUrl) {
-      advertiseUrl = this.publicUrl;
-    }
     const inviteCode = advertiseUrl
       ? encodePeerInviteCode({
           v: PEER_PROTOCOL_VERSION,
@@ -1389,7 +1654,140 @@ export class PeerLinkManager {
           expiresAt: invite.expiresAt,
         })
       : undefined;
-    return { invite, token, ...(inviteCode ? { inviteCode } : {}) };
+    return {
+      invite,
+      token,
+      ...(inviteCode ? { inviteCode } : {}),
+      ...(transport ? { transport } : {}),
+      ...(usedRelayUrl ? { relayUrl: usedRelayUrl } : {}),
+    };
+  }
+
+  /** Inspect this node's active peer relay setting, connection state, and available relay catalog. */
+  async getRelayConfig(): Promise<{
+    relayUrl: string | null;
+    source: "env" | "toml" | "catalog" | "user" | "disabled" | "unset";
+    connected: boolean;
+    authMode: "token" | "node-identity" | "none";
+    lastError: string | null;
+    publicUrl: string | null;
+    catalog: RelayCatalogEntry[];
+  }> {
+    const db = await this.getDb();
+    const catalog = loadRelayCatalog({
+      nexusHome: this.nexusHome,
+      catalogPath: this.relayCatalogPath,
+    });
+    let effectiveUrl = this.relayUrl ?? null;
+    let effectiveSource = this.relaySource;
+    if (!this.explicitRelayUrl && !this.relayDisabledByEnv) {
+      const toml = readPeerTomlConfig(this.nexusHome);
+      if (toml.relayDisabled) {
+        effectiveUrl = null;
+        effectiveSource = "disabled";
+      } else if (toml.relayUrl) {
+        effectiveUrl = toml.relayUrl;
+        effectiveSource = "toml";
+      } else {
+        const persisted = await getPeerRelayState(db);
+        if (persisted?.relaySource === "disabled") {
+          effectiveUrl = null;
+          effectiveSource = "disabled";
+        } else if (persisted?.relayUrl) {
+          effectiveUrl = persisted.relayUrl;
+          effectiveSource = persisted.relaySource ?? "catalog";
+        }
+      }
+    }
+    const connected = Boolean(
+      this.relayListenWs && this.relayListenWs.readyState === WebSocket.OPEN,
+    );
+    const authMode: "token" | "node-identity" | "none" = !effectiveUrl
+      ? "none"
+      : this.relayToken
+        ? "token"
+        : "node-identity";
+    return {
+      relayUrl: effectiveUrl,
+      source: effectiveSource,
+      connected,
+      authMode,
+      lastError: this.lastRelayError,
+      publicUrl: this.publicUrl ?? null,
+      catalog: catalog?.relays ?? [],
+    };
+  }
+
+  /**
+   * Update this node's persisted peer relay setting without restarting the Gateway.
+   * Supports setting a custom/self-hosted URL, disabling (`disabled: true` or `"off"`), or
+   * resetting (`reset: true`) back to first-use catalog onboarding.
+   */
+  async updateRelayConfig(input: {
+    relayUrl?: string | null;
+    disabled?: boolean;
+    reset?: boolean;
+  }): Promise<Awaited<ReturnType<PeerLinkManager["getRelayConfig"]>>> {
+    if (this.explicitRelayUrl || this.relayDisabledByEnv) {
+      throw new PeerLinkError(
+        "relay_env_override",
+        "Peer relay is overridden by NEXUS_PEER_RELAY_URL in the Gateway environment. Unset NEXUS_PEER_RELAY_URL to manage it here.",
+        409,
+      );
+    }
+    const db = await this.getDb();
+    if (input.reset === true) {
+      await clearPeerRelaySetting(db);
+      this.teardownRelayListener();
+      this.relayUrl = undefined;
+      this.relaySource = "unset";
+      this.lastRelayError = null;
+      return this.getRelayConfig();
+    }
+    if (
+      input.disabled === true ||
+      input.relayUrl === null ||
+      (typeof input.relayUrl === "string" &&
+        (!input.relayUrl.trim() || isRelayDisableSentinel(input.relayUrl)))
+    ) {
+      await setPeerRelaySetting(db, {
+        relayUrl: null,
+        relaySource: "disabled",
+        now: this.now(),
+      });
+      this.teardownRelayListener();
+      this.relayUrl = undefined;
+      this.relaySource = "disabled";
+      this.lastRelayError = null;
+      return this.getRelayConfig();
+    }
+    if (typeof input.relayUrl !== "string") {
+      throw new PeerLinkError("bad_request", "relayUrl, disabled, or reset is required", 400);
+    }
+    let normalized: string;
+    try {
+      normalized = normalizePeerRelayBaseUrl(input.relayUrl);
+    } catch (error) {
+      throw new PeerLinkError(
+        "invalid_url",
+        error instanceof Error ? error.message : "invalid peer relay URL",
+        400,
+      );
+    }
+    await setPeerRelaySetting(db, {
+      relayUrl: normalized,
+      relaySource: "user",
+      now: this.now(),
+    });
+    this.teardownRelayListener();
+    this.relayUrl = normalized;
+    this.relaySource = "user";
+    this.lastRelayError = null;
+    if (!this.stopped && (await hasActivePeerRelayNeeds(db, this.now()))) {
+      await this.ensureRelaySlot(db);
+      this.connectRelayListener();
+    }
+    return this.getRelayConfig();
   }
 
   async listInvites(): Promise<
@@ -1744,9 +2142,10 @@ export class PeerLinkManager {
     if (!existing) {
       throw new PeerLinkError("not_found", `peer link not found: ${normalized}`, 404);
     }
+    const ts = this.now();
     const updated = await setPeerLinkApproval(db, normalized, "refused", {
       expectedGeneration: existing.generation,
-      now: this.now(),
+      now: ts,
     });
     if (!updated) {
       throw new PeerLinkError("conflict", `peer link ${normalized} changed during refusal`, 409);
@@ -1768,8 +2167,18 @@ export class PeerLinkManager {
       this.cleanupConnectionState(conn, "link refused");
       void closeWebSocketQuietly(conn.ws, 1008, "link refused");
     }
+    await setPeerLinkStatus(db, normalized, "disconnected", {
+      lastError: null,
+      resetRosterSync: true,
+      expectedGeneration: existing.generation,
+      now: ts,
+    });
+    await recordPeerLinkDisconnectedAt(db, normalized, {
+      expectedGeneration: existing.generation,
+      now: ts,
+    });
     this.notifyRosterChanged();
-    return updated;
+    return (await getPeerLink(db, normalized)) ?? { ...updated, status: "disconnected", rosterSynced: false };
   }
 
   /** Retired compatibility APIs. Historical grant rows have no messaging authority. */
@@ -1863,6 +2272,7 @@ export class PeerLinkManager {
       // late completion replace the renamed, already-owned live connection.
       const pendingDial = this.dialOwners.get(cleanFrom);
       if (pendingDial) {
+        this.clearDialTimer(cleanFrom);
         this.dialOwners.delete(cleanFrom);
         void closeWebSocketQuietly(pendingDial.ws, 1000, "link renamed");
       }
@@ -2398,7 +2808,164 @@ export class PeerLinkManager {
   }
 
   private isRelayListeningConfigured(): boolean {
-    return Boolean(this.relayUrl && this.relayToken);
+    return Boolean(this.relayUrl);
+  }
+
+  private requireNodeSigningIdentity(): NodeSigningIdentity {
+    if (this.cachedSigningIdentity) return this.cachedSigningIdentity;
+    if (this.nodeSigningIdentityFn) {
+      this.cachedSigningIdentity = this.nodeSigningIdentityFn();
+      return this.cachedSigningIdentity;
+    }
+    this.cachedSigningIdentity = loadOrCreateNodeSigningIdentity({
+      nexusHome: this.nexusHome,
+      ...(this.machineIdReader ? { readMachineId: this.machineIdReader } : {}),
+      now: this.now,
+    });
+    return this.cachedSigningIdentity;
+  }
+
+  private buildRelayAuthHeaders(role: "listen" | "accept", target: string): Record<string, string> {
+    if (this.relayToken) {
+      return { authorization: `Bearer ${this.relayToken}` };
+    }
+    const signing = this.requireNodeSigningIdentity();
+    const ts = this.now() + this.relayClockOffsetMs;
+    const nonce = randomBytes(18).toString("base64url");
+    const statement = canonicalPeerRelayAuthStatement({
+      role,
+      target,
+      nodeId: signing.nodeId,
+      keyEpoch: signing.keyEpoch,
+      ts,
+      nonce,
+    });
+    const sig = signing.signNodeStatement(statement);
+    return {
+      [PEER_RELAY_AUTH_HEADER]: PEER_RELAY_AUTH_SCHEME_NODE_V1,
+      [PEER_RELAY_NODE_ID_HEADER]: signing.nodeId,
+      [PEER_RELAY_NODE_KEY_EPOCH_HEADER]: String(signing.keyEpoch),
+      [PEER_RELAY_NODE_PUBKEY_HEADER]: signing.publicKeySpkiB64,
+      [PEER_RELAY_NODE_TS_HEADER]: String(ts),
+      [PEER_RELAY_NODE_NONCE_HEADER]: nonce,
+      [PEER_RELAY_NODE_SIG_HEADER]: sig,
+    };
+  }
+
+  private async resolveOrOnboardPeerRelay(
+    db: Client,
+  ): Promise<{ url: string; source: "env" | "toml" | "catalog" | "user" } | null> {
+    if (this.relayDisabledByEnv) return null;
+    if (this.explicitRelayUrl && this.relayUrl) {
+      return { url: this.relayUrl, source: "env" };
+    }
+    const toml = readPeerTomlConfig(this.nexusHome);
+    if (toml.relayDisabled) {
+      this.relaySource = "disabled";
+      return null;
+    }
+    if (toml.relayUrl) {
+      return { url: toml.relayUrl, source: "toml" };
+    }
+    const persisted = await getPeerRelayState(db);
+    if (persisted?.relaySource === "disabled") {
+      this.relaySource = "disabled";
+      return null;
+    }
+    if (persisted?.relayUrl) {
+      return {
+        url: persisted.relayUrl,
+        source: persisted.relaySource === "user" ? "user" : "catalog",
+      };
+    }
+    const catalog = loadRelayCatalog({
+      nexusHome: this.nexusHome,
+      catalogPath: this.relayCatalogPath,
+    });
+    const picked = pickDefaultRelayFromCatalog(catalog);
+    if (!picked) {
+      return null;
+    }
+    await setPeerRelaySetting(db, {
+      relayUrl: picked.url,
+      relaySource: "catalog",
+      now: this.now(),
+    });
+    return { url: picked.url, source: "catalog" };
+  }
+
+  private notifyRelayListenReady(result: { ok: boolean; error?: string }): void {
+    for (const waiter of [...this.relayListenReadyWaiters]) {
+      this.relayListenReadyWaiters.delete(waiter);
+      waiter(result);
+    }
+  }
+
+  private teardownRelayListener(): void {
+    if (this.relayListenReconnectTimer) {
+      clearTimeout(this.relayListenReconnectTimer);
+      this.relayListenReconnectTimer = undefined;
+    }
+    if (this.relayListenPingTimer) {
+      clearInterval(this.relayListenPingTimer);
+      this.relayListenPingTimer = undefined;
+    }
+    const ws = this.relayListenWs;
+    this.relayListenWs = undefined;
+    if (ws) {
+      void closeWebSocketQuietly(ws, 1000, "relay setting updated");
+    }
+    this.notifyRelayListenReady({ ok: false, error: "relay setting updated" });
+  }
+
+  private async ensureRelayListenerReady(): Promise<void> {
+    if (this.stopped) {
+      throw new PeerLinkError("service_unavailable", "Gateway is stopping", 503);
+    }
+    if (this.relayListenWs && this.relayListenWs.readyState === WebSocket.OPEN) {
+      return;
+    }
+    this.connectRelayListener();
+    if (this.relayListenWs && this.relayListenWs.readyState === WebSocket.OPEN) {
+      return;
+    }
+    if (!this.relayListenWs) {
+      const detail = this.lastRelayError || "could not initialize relay connection";
+      throw new PeerLinkError(
+        "relay_unavailable",
+        `Could not connect to peer relay (${this.relayUrl ?? "unset"}): ${detail}. Check your network, change relay with 'nexus link relay <url>', or pass '--public-url <url>'.`,
+        503,
+      );
+    }
+    const result = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+      let settled = false;
+      const finish = (res: { ok: boolean; error?: string }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.relayListenReadyWaiters.delete(onReady);
+        resolve(res);
+      };
+      const onReady = (res: { ok: boolean; error?: string }) => finish(res);
+      this.relayListenReadyWaiters.add(onReady);
+      const timer = setTimeout(() => {
+        finish({
+          ok: false,
+          error:
+            this.lastRelayError ??
+            `timed out after ${Math.ceil(this.relayConnectTimeoutMs / 1000)}s waiting for peer relay`,
+        });
+      }, this.relayConnectTimeoutMs);
+      timer.unref?.();
+    });
+    if (!result.ok) {
+      const detail = result.error || this.lastRelayError || "relay connection failed";
+      throw new PeerLinkError(
+        "relay_unavailable",
+        `Could not connect to peer relay (${this.relayUrl ?? "unset"}): ${detail}. Check your network, change relay with 'nexus link relay <url>', or pass '--public-url <url>'.`,
+        503,
+      );
+    }
   }
 
   private async ensureRelaySlot(db: Client): Promise<string> {
@@ -2416,8 +2983,8 @@ export class PeerLinkManager {
     return this.relaySlotPromise;
   }
 
-  private connectRelayListener(): void {
-    if (this.stopped || !this.relayUrl || !this.relayToken || !this.relaySlot) {
+  private connectRelayListener(allowClockSkewRetry = true): void {
+    if (this.stopped || !this.relayUrl || !this.relaySlot) {
       return;
     }
     if (
@@ -2435,7 +3002,19 @@ export class PeerLinkManager {
     let controlUrl: string;
     try {
       controlUrl = resolveRelayControlWsUrl(this.relayUrl);
-    } catch {
+    } catch (error) {
+      this.lastRelayError = error instanceof Error ? error.message : "invalid relay URL";
+      this.notifyRelayListenReady({ ok: false, error: this.lastRelayError });
+      return;
+    }
+
+    let authHeaders: Record<string, string>;
+    try {
+      authHeaders = this.buildRelayAuthHeaders("listen", this.relaySlot);
+    } catch (error) {
+      this.lastRelayError =
+        error instanceof Error ? error.message : "node signing identity unavailable";
+      this.notifyRelayListenReady({ ok: false, error: this.lastRelayError });
       return;
     }
 
@@ -2443,16 +3022,42 @@ export class PeerLinkManager {
       headers: {
         [RELAY_ROLE_HEADER]: "listen",
         [RELAY_SLOT_HEADER]: this.relaySlot,
-        authorization: `Bearer ${this.relayToken}`,
+        ...authHeaders,
       },
+      handshakeTimeout: this.dialTimeoutMs,
       maxPayload: MAX_PEER_FRAME_BYTES,
     });
     attachSocketErrorGuard(ws);
     this.relayListenWs = ws;
     const previousAttempt = this.relayListenAttempt;
     let upgradeStatusCode: number | undefined;
+    let upgradeAuthError: string | undefined;
+    let relayServerTimeMs: number | undefined;
+    let socketErrorMessage: string | undefined;
     let lastActivityAt = this.now();
     let pingTimer: ReturnType<typeof setInterval> | undefined;
+    let listenDialTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const clearListenDialTimer = () => {
+      if (listenDialTimer) {
+        clearTimeout(listenDialTimer);
+        listenDialTimer = undefined;
+      }
+    };
+
+    listenDialTimer = setTimeout(() => {
+      listenDialTimer = undefined;
+      if (this.stopped || this.relayListenWs !== ws || ws.readyState === WebSocket.OPEN) {
+        return;
+      }
+      socketErrorMessage = `relay listener timed out after ${Math.ceil(this.dialTimeoutMs / 1000)}s`;
+      try {
+        ws.terminate();
+      } catch {
+        /* ignore */
+      }
+    }, this.dialTimeoutMs);
+    listenDialTimer.unref?.();
 
     const clearPingTimer = () => {
       if (pingTimer) {
@@ -2465,12 +3070,15 @@ export class PeerLinkManager {
     };
 
     ws.once("open", () => {
+      clearListenDialTimer();
       if (this.stopped || this.relayListenWs !== ws) {
         void closeWebSocketQuietly(ws, 1001, "gateway shutdown");
         return;
       }
       this.relayListenAttempt = 0;
+      this.lastRelayError = null;
       lastActivityAt = this.now();
+      this.notifyRelayListenReady({ ok: true });
       pingTimer = setInterval(() => {
         if (this.stopped || this.relayListenWs !== ws) {
           clearPingTimer();
@@ -2525,15 +3133,36 @@ export class PeerLinkManager {
       }
     });
 
+    ws.on("unexpected-response", (_req, res) => {
+      upgradeStatusCode = res.statusCode;
+      const rawErr = res.headers[PEER_RELAY_AUTH_ERROR_HEADER];
+      if (typeof rawErr === "string" && rawErr.trim()) {
+        upgradeAuthError = rawErr.trim();
+      }
+      const rawTime = res.headers[PEER_RELAY_TIME_HEADER];
+      if (typeof rawTime === "string" && /^-?[0-9]+$/.test(rawTime.trim())) {
+        const parsedTime = Number(rawTime.trim());
+        if (Number.isFinite(parsedTime)) {
+          relayServerTimeMs = parsedTime;
+        }
+      }
+      res.resume();
+      ws.close();
+    });
+
     ws.on("error", (err) => {
       const status = parseUpgradeHttpStatus(err);
       if (status !== undefined) {
         upgradeStatusCode = status;
       }
+      if (err instanceof Error && err.message) {
+        socketErrorMessage = err.message;
+      }
       // Close handler manages cleanup and reconnect scheduling.
     });
 
     ws.once("close", (code, reason) => {
+      clearListenDialTimer();
       clearPingTimer();
       if (this.relayListenPingTimer && this.relayListenWs === ws) {
         clearInterval(this.relayListenPingTimer);
@@ -2543,14 +3172,44 @@ export class PeerLinkManager {
         this.relayListenWs = undefined;
       }
       if (this.stopped) return;
-      if (code === RELAY_CLOSE_MEMBER_REVOKED || upgradeStatusCode === 401) {
+      if (
+        allowClockSkewRetry &&
+        upgradeStatusCode === 401 &&
+        upgradeAuthError === "clock_skew" &&
+        relayServerTimeMs !== undefined
+      ) {
+        this.relayClockOffsetMs = relayServerTimeMs - this.now();
+        this.connectRelayListener(false);
+        return;
+      }
+      if (
+        code === RELAY_CLOSE_MEMBER_REVOKED ||
+        upgradeStatusCode === 401 ||
+        upgradeStatusCode === 403
+      ) {
         const detail = reason.toString("utf8").trim();
+        const friendly =
+          upgradeAuthError === "token_required"
+            ? "relay requires a member token (NEXUS_PEER_RELAY_TOKEN)"
+            : upgradeAuthError === "relay_node_revoked"
+              ? "this node has been revoked by the relay"
+              : upgradeAuthError === "node_public_key_mismatch"
+                ? "relay has a different public key pinned for this node ID"
+                : !this.relayToken && upgradeStatusCode === 401 && !upgradeAuthError
+                  ? "relay rejected node-identity authentication (relay may need an upgrade or a member token)"
+                  : upgradeAuthError || detail || `HTTP ${upgradeStatusCode ?? code}`;
+        this.lastRelayError = friendly;
+        this.notifyRelayListenReady({ ok: false, error: friendly });
         process.stderr.write(
           `[gateway:peer-relay] relay listener rejected or revoked (code=${code}${
             upgradeStatusCode !== undefined ? `, http=${upgradeStatusCode}` : ""
           }${detail ? `, reason=${redactPeerText(detail)}` : ""}); auto-reconnect disabled\n`,
         );
         return;
+      }
+      if (socketErrorMessage) {
+        this.lastRelayError = redactPeerText(socketErrorMessage);
+        this.notifyRelayListenReady({ ok: false, error: this.lastRelayError });
       }
       if (
         code === RELAY_CLOSE_BUFFER_OVERFLOW ||
@@ -2590,13 +3249,20 @@ export class PeerLinkManager {
   }
 
   private async handleRelayIncoming(sessionId: string): Promise<void> {
-    if (this.stopped || !this.relayUrl || !this.relayToken) return;
+    if (this.stopped || !this.relayUrl) return;
     if (this.pendingRelaySessions.has(sessionId)) return;
     if (this.pendingRelaySessions.size >= this.maxPendingRelayAccepts) return;
 
     let controlUrl: string;
     try {
       controlUrl = resolveRelayControlWsUrl(this.relayUrl);
+    } catch {
+      return;
+    }
+
+    let authHeaders: Record<string, string>;
+    try {
+      authHeaders = this.buildRelayAuthHeaders("accept", sessionId);
     } catch {
       return;
     }
@@ -2644,7 +3310,7 @@ export class PeerLinkManager {
       headers: {
         [RELAY_ROLE_HEADER]: "accept",
         [RELAY_SESSION_HEADER]: sessionId,
-        authorization: `Bearer ${this.relayToken}`,
+        ...authHeaders,
       },
       maxPayload: MAX_PEER_FRAME_BYTES,
     });
@@ -2941,11 +3607,13 @@ export class PeerLinkManager {
     const existingDial = this.dialOwners.get(link.node);
     if (existingDial) {
       if (existingDial.generation === gen) return;
+      this.clearDialTimer(link.node);
       this.dialOwners.delete(link.node);
       this.notifyConnectAttemptSettled(link.node);
       void closeWebSocketQuietly(existingDial.ws, 1000, "dial superseded");
     }
     this.clearReconnectTimer(link.node);
+    this.clearDialTimer(link.node);
 
     let localNodeId: string;
     try {
@@ -2985,6 +3653,7 @@ export class PeerLinkManager {
               "x-nexus-peer-node-id": localNodeId,
               "x-nexus-link-protocol": String(LINK_PROTOCOL_VERSION),
             },
+      handshakeTimeout: this.dialTimeoutMs,
       maxPayload: MAX_PEER_FRAME_BYTES,
     });
     attachSocketErrorGuard(ws);
@@ -2996,6 +3665,48 @@ export class PeerLinkManager {
     const ownsDial = () => this.dialOwners.get(link.node) === owner &&
       !this.stopped && this.isCurrentGeneration(link.node, gen);
     let attached = false;
+
+    const releaseWedgedDialAndReconnect = (errorMessage: string) => {
+      if (attached || !ownsDial()) return;
+      this.clearDialTimer(link.node);
+      this.pendingDialSockets.delete(ws);
+      this.dialOwners.delete(link.node);
+      this.notifyConnectAttemptSettled(link.node);
+      void this.markStatusBestEffort(link.node, gen, "disconnected", {
+        lastError: redactPeerText(errorMessage),
+        resetRosterSync: true,
+      }).then((updated) => {
+        if (updated) this.notifyRosterChanged();
+      });
+      this.scheduleReconnect(link.node, gen);
+    };
+
+    // Guard against sockets that stay wedged in CONNECTING across sleep/wake or NAT blackholes.
+    const dialTimer = setTimeout(() => {
+      if (this.dialTimers.get(link.node) === dialTimer) {
+        this.dialTimers.delete(link.node);
+      }
+      if (attached || !ownsDial() || ws.readyState === WebSocket.OPEN) return;
+      const timeoutMsg = `peer connection timed out after ${Math.ceil(this.dialTimeoutMs / 1000)}s`;
+      void this.markStatusBestEffort(link.node, gen, "disconnected", {
+        lastError: timeoutMsg,
+        resetRosterSync: true,
+      }).then((updated) => {
+        if (updated) this.changeBus.publish("peer-links");
+      });
+      try {
+        ws.terminate();
+      } catch {
+        /* ignore */
+      }
+      // Safety net in case a half-open socket never emits `close` after `terminate()`.
+      const fallback = setTimeout(() => {
+        releaseWedgedDialAndReconnect(timeoutMsg);
+      }, 50);
+      fallback.unref?.();
+    }, this.dialTimeoutMs + 50);
+    dialTimer.unref?.();
+    this.dialTimers.set(link.node, dialTimer);
 
     const earlyFrames: BufferedRawFrame[] = [];
     let earlyOverflow = false;
@@ -3028,6 +3739,7 @@ export class PeerLinkManager {
     };
 
     const completeAttach = (peerWs: PeerSocket) => {
+      this.clearDialTimer(link.node);
       if (!ownsDial()) {
         void closeWebSocketQuietly(peerWs, 1000, "dial superseded");
         return;
@@ -3059,6 +3771,7 @@ export class PeerLinkManager {
     };
 
     ws.once("open", () => {
+      this.clearDialTimer(link.node);
       const currentTarget = this.outboundTargets.get(link.node);
       if (
         earlyOverflow ||
@@ -3126,12 +3839,23 @@ export class PeerLinkManager {
           consumeEarlyFrames();
           this.pendingDialSockets.delete(ws);
           if (attached || !ownsDial()) return;
+          const errMsg = error instanceof Error ? error.message : "e2e handshake failed";
           this.markDialStatus(link.node, gen, "error", {
-            lastError: redactPeerText(
-              error instanceof Error ? error.message : "e2e handshake failed",
-            ),
+            lastError: redactPeerText(errMsg),
             resetRosterSync: true,
           });
+          if (ws.readyState !== WebSocket.CLOSED) {
+            try {
+              ws.terminate();
+            } catch {
+              /* ignore */
+            }
+          }
+          // If `close` already fired before `.catch` ran (or never fires), release dial owner and reconnect.
+          const fallback = setTimeout(() => {
+            releaseWedgedDialAndReconnect(errMsg);
+          }, 50);
+          fallback.unref?.();
         });
     });
 
@@ -3144,6 +3868,7 @@ export class PeerLinkManager {
     });
 
     ws.once("close", (code, reason) => {
+      this.clearDialTimer(link.node);
       consumeEarlyFrames();
       this.pendingDialSockets.delete(ws);
       if (!attached) this.logPeerLifecycle(lifecycleTrace, "dial_close", { code });
@@ -3253,6 +3978,11 @@ export class PeerLinkManager {
     this.active.set(node, conn);
     this.logPeerLifecycle(lifecycleTrace, "attached");
 
+    const isRelayTransport = ws instanceof EncryptedPeerSocket;
+    const effectiveHeartbeatIdleTimeoutMs = isRelayTransport
+      ? this.relayHeartbeatIdleTimeoutMs
+      : this.heartbeatIdleTimeoutMs;
+
     conn.pingTimer = setInterval(() => {
       const currentLabel = conn.node;
       if (
@@ -3264,7 +3994,7 @@ export class PeerLinkManager {
         return;
       }
       const activityAgeMs = Math.max(0, this.now() - conn.lastActivityAt);
-      if (activityAgeMs > this.heartbeatIdleTimeoutMs) {
+      if (activityAgeMs > effectiveHeartbeatIdleTimeoutMs) {
         if (lifecycleTrace) lifecycleTrace.localCloseCause ??= "heartbeat_timeout";
         this.logAbnormalTeardown({
           peer: currentLabel,
@@ -3370,6 +4100,7 @@ export class PeerLinkManager {
         nodeId: this.localNodeId,
         ownerName: this.localOwnerName,
         fingerprint: this.localFingerprint,
+        ...(this.localNexusVersion ? { nexusVersion: this.localNexusVersion } : {}),
         capabilities: [...DEFAULT_PEER_CAPABILITIES],
       });
     }
@@ -3423,10 +4154,11 @@ export class PeerLinkManager {
         const repeated = conn.handshakeComplete;
         conn.handshakeComplete = true;
         this.logPeerHandshake(conn, repeated);
-        if (frame.ownerName || frame.fingerprint) {
+        if (frame.ownerName || frame.fingerprint || frame.nexusVersion) {
           await setPeerLinkMetadata(db, conn.node, {
             ...(frame.ownerName ? { ownerName: frame.ownerName } : {}),
             ...(frame.fingerprint ? { fingerprint: frame.fingerprint } : {}),
+            ...(frame.nexusVersion ? { remoteNexusVersion: frame.nexusVersion } : {}),
             expectedGeneration: conn.generation,
             now: this.now(),
           });
@@ -3439,6 +4171,7 @@ export class PeerLinkManager {
           nodeId: this.localNodeId,
           ownerName: this.localOwnerName,
           fingerprint: this.localFingerprint,
+          ...(this.localNexusVersion ? { nexusVersion: this.localNexusVersion } : {}),
           approvalState: conn.approvalState,
           capabilities: [...DEFAULT_PEER_CAPABILITIES],
         });
@@ -3487,6 +4220,7 @@ export class PeerLinkManager {
         await setPeerLinkMetadata(db, conn.node, {
           ...(frame.ownerName ? { ownerName: frame.ownerName } : {}),
           ...(frame.fingerprint ? { fingerprint: frame.fingerprint } : {}),
+          ...(frame.nexusVersion ? { remoteNexusVersion: frame.nexusVersion } : {}),
           approvalState: nextApproval,
           expectedGeneration: conn.generation,
           now: this.now(),
@@ -3529,11 +4263,23 @@ export class PeerLinkManager {
         });
         this.changeBus.publish("peer-links");
         if (frame.state === "refused") {
+          const ts = this.now();
           this.cancelReconnect(conn.node);
           this.outboundTargets.delete(conn.node);
+          this.lastRosterDigestByPeer.delete(conn.node);
           this.active.delete(conn.node);
           this.cleanupConnectionState(conn, "link refused");
           void closeWebSocketQuietly(conn.ws, 1008, "link refused");
+          await setPeerLinkStatus(db, conn.node, "disconnected", {
+            lastError: null,
+            resetRosterSync: true,
+            expectedGeneration: conn.generation,
+            now: ts,
+          });
+          await recordPeerLinkDisconnectedAt(db, conn.node, {
+            expectedGeneration: conn.generation,
+            now: ts,
+          });
           this.notifyRosterChanged();
           return;
         }
@@ -3955,6 +4701,14 @@ export class PeerLinkManager {
     return filterVisiblePeerAgents(await getPeerVisibility(await this.getDb(), node), agents);
   }
 
+  private clearDialTimer(node: string): void {
+    const timer = this.dialTimers.get(node);
+    if (timer) {
+      clearTimeout(timer);
+      this.dialTimers.delete(node);
+    }
+  }
+
   private clearReconnectTimer(node: string): void {
     const timer = this.reconnectTimers.get(node);
     if (timer) {
@@ -3965,6 +4719,7 @@ export class PeerLinkManager {
 
   private cancelReconnect(node: string): void {
     this.clearReconnectTimer(node);
+    this.clearDialTimer(node);
     this.reconnectAttempts.delete(node);
     const pending = this.dialOwners.get(node);
     if (pending) {
@@ -4164,14 +4919,22 @@ export class PeerLinkManager {
  */
 export async function collectLocalAgentSnapshots(db: Client): Promise<PeerAgentSnapshot[]> {
   const result = await db.execute(`
-    SELECT i.agent_id, i.name, i.tier, i.metadata_json, i.updated_at AS identity_updated_at,
-           r.runtime_id, r.session_id, r.harness, r.mode, r.backend, r.cwd,
+    SELECT i.agent_id, i.name, i.tier, m.metadata_json, COALESCE(m.updated_at, i.updated_at) AS identity_updated_at,
+           r.runtime_id,
+           COALESCE(r.session_id, CASE WHEN lower(COALESCE(r.status, 'stopped')) != 'stopped' THEN i.active_session_id ELSE NULL END) AS session_id,
+           r.harness, r.mode, r.backend, s.cwd,
            r.status, r.started_at AS runtime_started_at, r.updated_at AS runtime_updated_at,
-           r.model_report_revision, r.model_report_json
-    FROM identities i
-    LEFT JOIN runtime_descriptors r ON r.agent_id = i.agent_id
+           r.model_report_revision, NULL AS model_report_json
+    FROM identities_directory_v1 i
+    LEFT JOIN identities_metadata_v1 m ON m.agent_id = i.agent_id
+    LEFT JOIN core_shared_runtime_status_v1 r ON r.agent_id = i.agent_id
+    LEFT JOIN core_shared_sessions_v1 s ON s.session_id = r.runtime_id
     ORDER BY i.agent_id ASC,
-      CASE WHEN lower(COALESCE(r.status, 'stopped')) = 'stopped' THEN 1 ELSE 0 END ASC,
+      CASE
+        WHEN lower(COALESCE(r.status, 'stopped')) IN ('online', 'busy', 'active') THEN 0
+        WHEN lower(COALESCE(r.status, 'stopped')) IN ('needs_setup', 'not_responding') THEN 1
+        ELSE 2
+      END ASC,
       r.updated_at DESC
   `);
   const seen = new Set<string>();

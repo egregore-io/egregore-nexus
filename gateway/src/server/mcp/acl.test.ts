@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import { mcpAclDocumentSchema, mcpAclPreviewSchema } from "@server/api/schemas";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
 import { Kind, Locality, Tier } from "@shared/types";
 import {
   createDbMcpAclStore,
@@ -232,6 +233,7 @@ describe("MCP ACL audit diff", () => {
 async function migratedDb(): Promise<Client> {
   const db = createClient({ url: ":memory:" });
   await migrateGatewayStore(db);
+  await applyDomain2DurableTestSchema(db);
   return db;
 }
 
@@ -267,17 +269,17 @@ describe("Gateway-DB MCP ACL store (real migrations)", () => {
     try {
       const store = createDbMcpAclStore(() => db);
       await store.put(OTHER, 5, "h_op");
-      expect((await db.execute("SELECT COUNT(*) AS n FROM mcp_acl_audit")).rows[0]!.n).toBe(0);
-      await db.execute("CREATE TRIGGER fail_audit BEFORE INSERT ON mcp_acl_audit BEGIN SELECT RAISE(ABORT, 'audit down'); END");
+      expect((await db.execute("SELECT COUNT(*) AS n FROM gateway_mcp_acl_audit")).rows[0]!.n).toBe(0);
+      await db.execute("CREATE TRIGGER fail_audit BEFORE INSERT ON gateway_mcp_acl_audit BEGIN SELECT RAISE(ABORT, 'audit down'); END");
       await expect(store.put(OTHER, 0, "h_op")).rejects.toThrow();
-      expect((await db.execute("SELECT COUNT(*) AS n FROM mcp_acl")).rows[0]!.n).toBe(0);
+      expect((await db.execute("SELECT COUNT(*) AS n FROM gateway_mcp_acl")).rows[0]!.n).toBe(0);
       expect(await store.get()).toMatchObject({ revision: 0, isDefault: true });
       await db.execute("DROP TRIGGER fail_audit");
       await store.put(OTHER, 0, "h_op");
-      await db.execute("CREATE TRIGGER fail_audit BEFORE INSERT ON mcp_acl_audit BEGIN SELECT RAISE(ABORT, 'audit down'); END");
+      await db.execute("CREATE TRIGGER fail_audit BEFORE INSERT ON gateway_mcp_acl_audit BEGIN SELECT RAISE(ABORT, 'audit down'); END");
       await expect(store.put(DEFAULT_MCP_ACL, 1, "h_op")).rejects.toThrow();
       expect(await store.get()).toMatchObject({ revision: 1, acl: OTHER });
-      expect((await db.execute("SELECT COUNT(*) AS n FROM mcp_acl_audit")).rows[0]!.n).toBe(1);
+      expect((await db.execute("SELECT COUNT(*) AS n FROM gateway_mcp_acl_audit")).rows[0]!.n).toBe(1);
     } finally {
       db.close();
     }
@@ -286,7 +288,7 @@ describe("Gateway-DB MCP ACL store (real migrations)", () => {
   it("fails closed on a stored document that no longer validates", async () => {
     const db = await migratedDb();
     try {
-      await db.execute("INSERT INTO mcp_acl VALUES (1, 3, '{\"version\":1,\"entries\":[{\"subject\":\"*\",\"resource\":\"*\",\"actions\":[\"call\"]}]}', 1, 'x')");
+      await db.execute("INSERT INTO gateway_mcp_acl VALUES (1, 3, '{\"version\":1,\"entries\":[{\"subject\":\"*\",\"resource\":\"*\",\"actions\":[\"call\"]}]}', 1, 'x')");
       const store = createDbMcpAclStore(() => db);
       await expect(store.get()).rejects.toThrow("invalid");
       await expect(loadMcpAccess({ mcpAcl: store }, { name: "a", project: "p" })).rejects.toThrow();
@@ -307,12 +309,15 @@ describe("Gateway-DB MCP ACL store (real migrations)", () => {
       ]);
       expect(await store.denials({ limit: 10, subject: "agent:a_alice" })).toHaveLength(1);
       // Retention: rows older than the newest MCP_ACCESS_DENIALS_RETENTION are pruned on insert.
-      await db.execute(`UPDATE sqlite_sequence SET seq = seq + ${MCP_ACCESS_DENIALS_RETENTION} WHERE name = 'mcp_access_denials'`);
+      await db.execute({
+        sql: `UPDATE gateway_id_sequences SET next_id = next_id + ? WHERE name = 'gateway_mcp_access_denials'`,
+        args: [MCP_ACCESS_DENIALS_RETENTION],
+      });
       await store.recordDenial({ subject: "agent:a_carol", resource: "demo", action: "provide", reason: "owner", decidedBy: null });
       expect((await store.denials({ limit: 10 })).map((d) => d.subject)).toEqual(["agent:a_carol"]);
 
-      await db.execute("INSERT INTO identities (agent_id, name, tier, metadata_json, updated_at) VALUES ('a_alice','alice','agent','{}',1), ('a_ops','ops','admin','{}',1), ('a_bravo','bravo','agent','{}',1)");
-      await db.execute(`INSERT INTO agent_metadata (agent_id, metadata_json, revision, updated_at) VALUES
+      await db.execute("INSERT INTO identities_directory_v1 (agent_id, name, tier, status, active_session_id, updated_at) VALUES ('a_alice','alice','agent','online',NULL,1), ('a_ops','ops','admin','online',NULL,1), ('a_bravo','bravo','agent','online',NULL,1)");
+      await db.execute(`INSERT INTO identities_metadata_v1 (agent_id, metadata_json, revision, updated_at) VALUES
         ('a_alice', '{"role":"builder"}', 1, 1), ('a_bravo', '{"role":{"id":"builder"}}', 1, 1)`);
       expect(await store.knownAgents(10)).toEqual([
         { agentId: "a_alice", name: "alice", tier: Tier.Agent, role: "builder" },
@@ -330,12 +335,12 @@ describe("Gateway-DB MCP ACL store (real migrations)", () => {
       const resolve = createDbMcpRoleResolver(() => db);
       const caller = { name: "alice", project: "default", agentId: "a_alice", kind: Kind.Agent };
       expect(await resolve(caller)).toBeUndefined();
-      await db.execute(`INSERT INTO agent_metadata (agent_id, metadata_json, revision, updated_at) VALUES ('a_alice', '{"role":"builder"}', 1, 1)`);
+      await db.execute(`INSERT INTO identities_metadata_v1 (agent_id, metadata_json, revision, updated_at) VALUES ('a_alice', '{"role":"builder"}', 1, 1)`);
       expect(await resolve(caller)).toBe("builder");
       expect(await resolve({ ...caller, locality: Locality.External })).toBeUndefined();
       expect(await resolve({ ...caller, kind: Kind.Human })).toBeUndefined();
       for (const bad of ['{"role":{"id":"builder"}}', '{"role":null}', '{"role":"-bad"}', '{"role":7}']) {
-        await db.execute({ sql: "UPDATE agent_metadata SET metadata_json = ? WHERE agent_id = 'a_alice'", args: [bad] });
+        await db.execute({ sql: "UPDATE identities_metadata_v1 SET metadata_json = ? WHERE agent_id = 'a_alice'", args: [bad] });
         expect(await resolve(caller)).toBeUndefined();
       }
     } finally {

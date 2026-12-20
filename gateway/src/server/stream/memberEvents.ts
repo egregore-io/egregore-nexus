@@ -2,7 +2,15 @@ import { gatewayChangeBus, type GatewayChangeBus } from "@server/store/changeBus
 
 const DEFAULT_HEARTBEAT_MS = 20_000;
 const DEFAULT_DEBOUNCE_MS = 25;
-const MEMBER_EVENT_KEYS = ["fleet-roster", "runtimes", "peer-links", "permissions"] as const;
+const MEMBER_EVENT_KEYS = [
+  "fleet-roster",
+  "runtimes",
+  "peer-links",
+  "permissions",
+  "notifications",
+  "agent-metadata",
+  "account-roster",
+] as const;
 
 export interface MemberEventsDeps {
   changeBus?: GatewayChangeBus;

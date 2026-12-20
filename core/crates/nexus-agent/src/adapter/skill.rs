@@ -49,6 +49,13 @@ command):
 - `nexus thread list` — list threads
 
 The `nexus` binary is on your `PATH` and authenticates as you automatically.
+
+## When blocked on the operator
+
+When blocked on the operator (a decision, an install, a sign-in, or a question only they can answer),
+call `action_board__request_attention` (or `lens attention request`) with the right `type`
+(`decision`, `conversation`, or `action`), a short `reason`, and a `link` instead of only writing it
+in chat. Call `action_board__resolve_attention` (or `lens attention resolve`) once unblocked.
 "#;
 
 /// Install the `nexus-bus` skill under `<skills_dir>/nexus-bus/SKILL.md` (creating dirs). Idempotent

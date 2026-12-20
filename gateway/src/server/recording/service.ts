@@ -7,7 +7,7 @@ import { isLocalOperatorWebAuthMode, localOperatorCaller, webAuthModeFromEnv } f
 import { currentBearer, issueBearerToken, revokeBearerToken } from "../identity/bearer";
 import { canonicalAgentAccessGrantsByAgentId, canonicalAgentSessionTarget } from "../read/canonical";
 import { canObserveAgentSession } from "../httpApi/agui.observe";
-import { acquireRecordingRoot, readPrivateToken, recordingConfig, RecordingError, type RecordingConfig } from "./config";
+import { acquireRecordingRoot, readPrivateToken, recordingConfig, recordingDisabledReason, RecordingError, type RecordingConfig } from "./config";
 import { pruneSupersededUserInputs, type HistoryPageLike } from "./activeBranch";
 import { RecorderProcess } from "./worker";
 import type { RecordingRootOwner } from "./ownership";
@@ -69,7 +69,7 @@ export class RecordingManager implements RecordingReader {
 
   start(): Promise<void> {
     return this.starting ??= (async () => {
-      this.release = await acquireRecordingRoot(this.config.root, this.gateway, this.config.python, this.startupAbort.signal);
+      this.release = await acquireRecordingRoot(this.config.root, this.gateway, this.config.python, this.startupAbort.signal, this.config.binary);
       void this.release.lost.then(() => {
         this.failure = "recording_root_owner_lost";
         void this.stop().catch(() => { this.failure = "recording_root_owner_lost"; });
@@ -111,7 +111,15 @@ export class RecordingManager implements RecordingReader {
     this.chain = this.chain.then(async () => {
       if (this.stopped) return;
       this.release?.assertHeld();
-      const rows = await (await this.db()).execute("SELECT agent_id, session_id FROM runtime_descriptors WHERE session_id IS NOT NULL AND session_id != '' AND lower(status) NOT IN ('stopped','offline') ORDER BY agent_id, session_id");
+      const rows = await (await this.db()).execute(
+        "SELECT r.agent_id, COALESCE(r.session_id, d.active_session_id) AS session_id " +
+          "FROM core_shared_runtime_status_v1 r " +
+          "LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id " +
+          "WHERE COALESCE(r.session_id, d.active_session_id) IS NOT NULL " +
+          "AND COALESCE(r.session_id, d.active_session_id) != '' " +
+          "AND lower(r.status) NOT IN ('stopped','offline') " +
+          "ORDER BY r.agent_id, session_id",
+      );
       const active = new Set<string>();
       for (const row of rows.rows) {
         const binding = { gateway: this.gateway, agentId: String(row.agent_id), sessionId: String(row.session_id) };
@@ -254,8 +262,14 @@ export function attachGatewayRecording(server: Server, options: RecordingManager
   const listening = () => {
     pending = (async () => {
       try {
-        const config = await recordingConfig(options.env ?? process.env);
-        if (!config || stopped) return;
+        const env = options.env ?? process.env;
+        const config = await recordingConfig(env);
+        if (stopped) return;
+        if (!config) {
+          const reason = recordingDisabledReason(env);
+          process.stderr.write(`[gateway:recording] recording disabled (${reason}): set NEXUS_RECORDING_PYTHON and NEXUS_RECORDING_ROOT or install the bundled recording-worker runtime\n`);
+          return;
+        }
         const address = server.address() as AddressInfo | null;
         if (!address || typeof address === "string") throw new RecordingError("recording_listener_unavailable");
         const host = address.address === "0.0.0.0" ? "127.0.0.1" : address.address === "::" ? "[::1]" : address.address.includes(":") ? `[${address.address}]` : address.address;

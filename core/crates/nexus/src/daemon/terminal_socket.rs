@@ -61,6 +61,8 @@ const FRAME_HELLO: u8 = 0x10;
 const FRAME_OUTPUT: u8 = 0x11;
 const FRAME_ERROR: u8 = 0x7f;
 const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+const AUTH_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const ATTACH_BACKEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Local terminal socket endpoint for one PTY-backed runtime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -296,7 +298,14 @@ pub fn read_terminal_endpoint_manifest(session: &SessionId) -> Option<TerminalSo
 
 fn write_terminal_endpoint_manifest(session: &SessionId, endpoint: &TerminalSocketEndpoint) {
     let dir = terminal_endpoint_manifest_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        tracing::warn!(
+            event = "daemon.ipc.error",
+            session_id = %session.0,
+            path = %dir.display(),
+            %error,
+            "failed to create terminal endpoint manifest directory"
+        );
         return;
     }
     let manifest = serde_json::json!({
@@ -305,11 +314,42 @@ fn write_terminal_endpoint_manifest(session: &SessionId, endpoint: &TerminalSock
         "token": endpoint.token,
     });
     let path = terminal_endpoint_manifest_path(session);
-    let _ = std::fs::write(&path, manifest.to_string());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    let tmp_path = dir.join(format!(
+        ".{}.{}.{}.tmp",
+        safe_session_id(session),
+        std::process::id(),
+        Uuid::new_v4()
+    ));
+    let payload = manifest.to_string();
+    let write_res: std::io::Result<()> = (|| {
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(payload.as_bytes())?;
+        file.flush()?;
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp_path, &path)
+    })();
+    if let Err(error) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        tracing::warn!(
+            event = "daemon.ipc.error",
+            session_id = %session.0,
+            path = %path.display(),
+            %error,
+            "failed to write terminal endpoint manifest atomically"
+        );
     }
 }
 
@@ -504,10 +544,23 @@ where
 {
     use tokio::io::split;
 
-    let read_drafts = match read_terminal_frame(&mut stream).await {
-        Ok(TerminalFrame::Auth(got)) if got == token => false,
-        Ok(TerminalFrame::ReadSavedDrafts(got)) if got == token => true,
-        Ok(_) | Err(_) => {
+    let auth_frame = tokio::select! {
+        biased;
+        () = wait_binding_retired(&mut binding_active) => {
+            let _ = write_terminal_frame(&mut stream, TerminalFrame::Error("terminal session closed".into())).await;
+            return Ok(());
+        }
+        res = tokio::time::timeout(AUTH_HANDSHAKE_TIMEOUT, read_terminal_frame(&mut stream)) => res,
+    };
+    let read_drafts = match auth_frame {
+        Ok(Ok(TerminalFrame::Auth(got))) if got == token => false,
+        Ok(Ok(TerminalFrame::ReadSavedDrafts(got))) if got == token => true,
+        Err(_) => {
+            let _ = write_terminal_frame(&mut stream, TerminalFrame::Error("auth timeout".into()))
+                .await;
+            return Ok(());
+        }
+        Ok(Ok(_)) | Ok(Err(_)) => {
             let _ = write_terminal_frame(&mut stream, TerminalFrame::Error("unauthorized".into()))
                 .await;
             return Ok(());
@@ -530,9 +583,22 @@ where
     // Size and delivery notices must already be observed while the seed is captured.
     let mut size_reader = backend.subscribe_size();
     let mut notice_reader = backend.subscribe_waiting_delivery_notice();
-    let (attached, initial_snapshot) = match backend.attach_with_snapshot() {
-        Ok(attached) => attached,
+    let attach_backend = backend.clone();
+    let attach_res = tokio::time::timeout(
+        ATTACH_BACKEND_TIMEOUT,
+        tokio::task::spawn_blocking(move || attach_backend.attach_with_snapshot()),
+    )
+    .await;
+    let (attached, initial_snapshot) = match attach_res {
+        Ok(Ok(Ok(attached))) => attached,
         Err(_) => {
+            return write_terminal_frame(
+                &mut stream,
+                TerminalFrame::Error("terminal backend timed out during attach".into()),
+            )
+            .await;
+        }
+        Ok(Ok(Err(_))) | Ok(Err(_)) => {
             return write_terminal_frame(
                 &mut stream,
                 TerminalFrame::Error("terminal screen unavailable".into()),

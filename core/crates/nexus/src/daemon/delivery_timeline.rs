@@ -62,13 +62,34 @@ fn format_ids(message_ids: &[String]) -> String {
 
 /// Stage 1: message accepted onto the bus for delivery.
 pub fn log_accepted(message_id: &str, from: &str, to: &str, kind: &str) {
+    log_accepted_timed(message_id, from, to, kind, 0);
+}
+
+/// Stage 1 with explicit acceptance timing.
+pub fn log_accepted_timed(
+    message_id: &str,
+    from: &str,
+    to: &str,
+    kind: &str,
+    duration_ms: u64,
+) {
+    let trace_id = nexus_common::new_trace_id();
+    let agent = to
+        .strip_prefix("dm:")
+        .or_else(|| to.strip_prefix("agent:"))
+        .unwrap_or(to);
     tracing::info!(
         target: DELIVERY_TIMELINE_TARGET,
         stage = "accepted",
+        outcome = "ok",
+        trace_id = %trace_id,
+        agent = %agent,
+        client_message_id = %message_id,
         message_id = %message_id,
         from = %from,
         to = %to,
         kind = %kind,
+        duration_ms,
         "delivery timeline: accepted"
     );
 }
@@ -76,12 +97,20 @@ pub fn log_accepted(message_id: &str, from: &str, to: &str, kind: &str) {
 /// Stage 2: message batch queued/claimed for consumer delivery.
 pub fn log_queued(session_id: &str, message_ids: &[String], count: usize) {
     let ids = format_ids(message_ids);
+    let trace_id = nexus_common::new_trace_id();
+    let head = message_ids.first().map(String::as_str).unwrap_or("");
     tracing::info!(
         target: DELIVERY_TIMELINE_TARGET,
         stage = "queued",
+        outcome = "ok",
+        trace_id = %trace_id,
+        agent = %session_id,
         session = %session_id,
+        session_id = %session_id,
+        client_message_id = head,
         message_ids = %ids,
         count,
+        duration_ms = 0u64,
         "delivery timeline: queued for consumer"
     );
 }
@@ -141,11 +170,17 @@ pub fn log_submit_pressed(session_id: &str, label: &str, message_ids: &[String],
 /// Stage 6: harness receipt / delivery settlement outcome.
 pub fn log_receipt(session_id: &str, message_ids: &[String], outcome: &str, detail: &str) {
     let ids = format_ids(message_ids);
+    let trace_id = nexus_common::new_trace_id();
+    let head = message_ids.first().map(String::as_str).unwrap_or("");
     if outcome == "uncertain" || outcome == "error" {
         tracing::warn!(
             target: DELIVERY_TIMELINE_TARGET,
             stage = "receipt",
+            trace_id = %trace_id,
+            agent = %session_id,
             session = %session_id,
+            session_id = %session_id,
+            client_message_id = head,
             message_ids = %ids,
             outcome = %outcome,
             detail = %detail,
@@ -155,7 +190,11 @@ pub fn log_receipt(session_id: &str, message_ids: &[String], outcome: &str, deta
         tracing::info!(
             target: DELIVERY_TIMELINE_TARGET,
             stage = "receipt",
+            trace_id = %trace_id,
+            agent = %session_id,
             session = %session_id,
+            session_id = %session_id,
+            client_message_id = head,
             message_ids = %ids,
             outcome = %outcome,
             detail = %detail,

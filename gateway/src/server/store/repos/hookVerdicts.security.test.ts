@@ -2,6 +2,7 @@ import { createClient } from "@libsql/client";
 import { describe, expect, it } from "vitest";
 
 import { migrateGatewayStore } from "../migrations";
+import { applyGatewayDurableTestSchema } from "../tests/durableTestSchema";
 import {
   buildSecretFreeDiffSummary,
   GatewayHookVerdictRepo,
@@ -68,6 +69,7 @@ describe("secret-free hook verdict diagnostics", () => {
     const db = createClient({ url: ":memory:" });
     try {
       await migrateGatewayStore(db);
+      await applyGatewayDurableTestSchema(db);
       const repo = new GatewayHookVerdictRepo(db);
       const memoryRepo = new InMemoryHookVerdictRepo();
       const summary: HookVerdictDiffSummary = {
@@ -91,7 +93,7 @@ describe("secret-free hook verdict diagnostics", () => {
         await repo.listRecent(), await repo.listByLane(stored.laneKey), await repo.listByHook("hook"),
         await memoryRepo.listRecent(), await memoryRepo.listByLane(stored.laneKey), await memoryRepo.listByHook("hook"),
       ];
-      const persisted = (await db.execute("SELECT * FROM hook_verdicts")).rows;
+      const persisted = (await db.execute("SELECT * FROM gateway_hook_verdicts")).rows;
       for (const secret of ["secret123", "repocredential456", "lowercasecredential"]) {
         expect(JSON.stringify(publicRows)).not.toContain(secret);
         expect(JSON.stringify(persisted)).not.toContain(secret);
@@ -103,6 +105,7 @@ describe("secret-free hook verdict diagnostics", () => {
     const db = createClient({ url: ":memory:" });
     try {
       await migrateGatewayStore(db);
+      await applyGatewayDurableTestSchema(db);
       const repo = new GatewayHookVerdictRepo(db);
       await repo.recordVerdict(verdict());
       const oldSummary = {
@@ -110,7 +113,7 @@ describe("secret-free hook verdict diagnostics", () => {
         addedPaths: ["secret123"], removedPaths: [], changedPaths: ["document.text"], truncated: false,
       };
       await db.execute({
-        sql: "UPDATE hook_verdicts SET reason=?, diff_summary_json=?",
+        sql: "UPDATE gateway_hook_verdicts SET reason=?, diff_summary_json=?",
         args: ["secret123", JSON.stringify(oldSummary)],
       });
       for (const rows of [await repo.listRecent(), await repo.listByLane(verdict().laneKey), await repo.listByHook("hook")]) {
@@ -119,7 +122,7 @@ describe("secret-free hook verdict diagnostics", () => {
         expect(rows[0]?.diffSummary?.changedPaths).toEqual(["document.text"]);
         expect(JSON.stringify(rows)).not.toContain("secret123");
       }
-      await db.execute("UPDATE hook_verdicts SET diff_summary_json='not-json-secret123'");
+      await db.execute("UPDATE gateway_hook_verdicts SET diff_summary_json='not-json-secret123'");
       expect((await repo.listRecent())[0]?.diffSummary).toBeNull();
     } finally { db.close(); }
   });

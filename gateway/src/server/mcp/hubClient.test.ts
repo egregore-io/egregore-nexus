@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -313,7 +314,7 @@ describe("hub discovery seam", () => {
     dir = undefined;
   });
 
-  it("reads $NEXUS_HOME/mcp-hub/hub.json and the admin token file; refuses non-loopback URLs", async () => {
+  it("discovers hub.json via enabled mcp.hub plugin stateDir in plugins/registry.json; refuses non-loopback URLs", async () => {
     dir = await mkdtemp(join(tmpdir(), "gw-hub-discovery-"));
     await mkdir(join(dir, "mcp-hub"));
     await writeFile(join(dir, "mcp-hub", "admin.token"), "tok-value\n");
@@ -321,7 +322,76 @@ describe("hub discovery seam", () => {
       ready: true, adminBaseUrl: "http://127.0.0.1:4102", adminTokenPath: "admin.token", mcpUrl: "http://127.0.0.1:4102/mcp",
     }));
     const resolve = createMcpHubDiscovery({ env: {}, nexusHome: dir });
+    // Without an enabled mcp.hub plugin in registry.json, discovery fails closed (null).
+    expect(await resolve()).toBeNull();
+
+    await mkdir(join(dir, "plugins"), { recursive: true });
+    await writeFile(join(dir, "plugins", "registry.json"), JSON.stringify({
+      schemaVersion: 1,
+      plugins: {
+        "mcp-hub": {
+          id: "mcp-hub",
+          state: "enabled",
+          stateDir: "mcp-hub",
+          installDir: join(dir, "plugins", "mcp-hub"),
+          manifest: {
+            schemaVersion: 2,
+            id: "mcp-hub",
+            package: "@egregore/nexus-mcp-hub",
+            version: "0.3.0",
+            binary: "bin/nexus-mcp-hub",
+            stateDir: "mcp-hub",
+            capabilities: ["mcp.hub"],
+          },
+        },
+      },
+    }));
     expect(await resolve()).toEqual({ baseUrl: "http://127.0.0.1:4102", adminToken: "tok-value" });
+
+    // Null stateDir must fail closed (never fall back to plugin id).
+    await writeFile(join(dir, "plugins", "registry.json"), JSON.stringify({
+      schemaVersion: 1,
+      plugins: {
+        "mcp-hub": {
+          id: "mcp-hub",
+          state: "enabled",
+          stateDir: null,
+          installDir: join(dir, "plugins", "mcp-hub"),
+          manifest: {
+            schemaVersion: 2,
+            id: "mcp-hub",
+            package: "@egregore/nexus-mcp-hub",
+            version: "0.3.0",
+            binary: "bin/nexus-mcp-hub",
+            stateDir: null,
+            capabilities: ["mcp.hub"],
+          },
+        },
+      },
+    }));
+    expect(await resolve()).toBeNull();
+
+    // Restore valid stateDir and verify non-loopback URL refusal.
+    await writeFile(join(dir, "plugins", "registry.json"), JSON.stringify({
+      schemaVersion: 1,
+      plugins: {
+        "mcp-hub": {
+          id: "mcp-hub",
+          state: "enabled",
+          stateDir: "mcp-hub",
+          installDir: join(dir, "plugins", "mcp-hub"),
+          manifest: {
+            schemaVersion: 2,
+            id: "mcp-hub",
+            package: "@egregore/nexus-mcp-hub",
+            version: "0.3.0",
+            binary: "bin/nexus-mcp-hub",
+            stateDir: "mcp-hub",
+            capabilities: ["mcp.hub"],
+          },
+        },
+      },
+    }));
 
     await writeFile(join(dir, "mcp-hub", "hub.json"), JSON.stringify({
       ready: true, adminBaseUrl: "http://example.com:4102", adminTokenPath: "admin.token",

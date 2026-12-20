@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import { createClient } from "@libsql/client";
 import { WebSocket } from "ws";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
 import { issueBearerToken } from "../identity/bearer";
 import { registerHuman } from "../identity/human";
 import type { CommandIntentSender } from "../api/http";
@@ -16,7 +17,7 @@ const update = '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId"
 const newSession = '{"jsonrpc":"2.0","id":"new","method":"session/new","params":{"cwd":"/fixture/workspace","mcpServers":[]}}';
 const cancel = '{"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"primary"}}';
 async function fixture(options: { publicOrigin?: string } = {}) {
-  const db = createClient({ url: ":memory:" }); await migrateGatewayStore(db); let now = 10_000;
+  const db = createClient({ url: ":memory:" }); await migrateGatewayStore(db); await applyDomain2DurableTestSchema(db); let now = 10_000;
   await db.batch([
     `INSERT INTO identities(agent_id,name,role,tier,metadata_json,updated_at) VALUES('a','target','default','agent','{"ownerAgentId":"owner"}',1)`,
     `INSERT INTO runtime_descriptors(runtime_id,agent_id,session_id,harness,mode,status,updated_at) VALUES('r','a','s','claude','headless','online',1)`,
@@ -78,7 +79,7 @@ describe("real-socket ACP current authority", () => {
       try {
         const scopes=['agent:read','message:send','agent:configure','agent:admin','agent:attach'];
         const {ws,frames}=await f.connect({authorization:`Bearer ${await f.bearer('owner',scopes,Tier.Admin)}`},undefined,true);
-        await f.db.execute({sql:'UPDATE credentials SET scopes_json=? WHERE kind=\'bearer\'',args:[JSON.stringify(scopes.filter(scope=>scope!==missing))]});
+        await f.db.execute({sql:'UPDATE gateway_credentials SET scopes_json=? WHERE kind=\'bearer\'',args:[JSON.stringify(scopes.filter(scope=>scope!==missing))]});
         if (missing==='agent:admin') f.emit();
         else ws.send('{"jsonrpc":"2.0","id":-0,"method":"_nexus/resume_initial_launch","params":{}}');
         await vi.waitFor(()=>expect(ws.readyState).toBe(WebSocket.CLOSED));
@@ -90,7 +91,7 @@ describe("real-socket ACP current authority", () => {
     const f = await fixture();
     try {
       const { ws } = await f.connect({ authorization: `Bearer ${await f.bearer()}` });
-      await f.db.execute({ sql: "UPDATE credentials SET scopes_json=? WHERE kind='bearer'", args: [JSON.stringify(["agent:read", "message:send"])] });
+      await f.db.execute({ sql: "UPDATE gateway_credentials SET scopes_json=? WHERE kind='bearer'", args: [JSON.stringify(["agent:read", "message:send"])] });
       ws.send(prompt); await vi.waitFor(() => expect(f.sent).toEqual([prompt]));
       ws.send(cancel);
       await vi.waitFor(() => expect(f.sent.length > 1 || ws.readyState === WebSocket.CLOSED).toBe(true));
@@ -102,7 +103,7 @@ describe("real-socket ACP current authority", () => {
     const f = await fixture();
     try {
       const { ws } = await f.connect({ authorization: `Bearer ${await f.bearer()}` });
-      await f.db.execute({ sql: "UPDATE credentials SET scopes_json=? WHERE kind='bearer'", args: [JSON.stringify(["agent:read", "agent:configure"])] });
+      await f.db.execute({ sql: "UPDATE gateway_credentials SET scopes_json=? WHERE kind='bearer'", args: [JSON.stringify(["agent:read", "agent:configure"])] });
       ws.send(cancel);
       await vi.waitFor(() => expect(f.sent.length > 0 || ws.readyState === WebSocket.CLOSED).toBe(true));
       expect(f.sent).toEqual([cancel]);
@@ -127,7 +128,7 @@ describe("real-socket ACP current authority", () => {
       const { ws } = await f.connect({ authorization: `Bearer ${await f.bearer("owner", ["agent:read", "message:send", "agent:configure", "agent:attach"])}` });
       ws.send(newSession);
       await vi.waitFor(() => expect(f.sent).toEqual([newSession]));
-      await f.db.execute({ sql: "UPDATE credentials SET scopes_json=? WHERE kind='bearer'", args: [JSON.stringify(["agent:read", "message:send", "agent:configure"])] });
+      await f.db.execute({ sql: "UPDATE gateway_credentials SET scopes_json=? WHERE kind='bearer'", args: [JSON.stringify(["agent:read", "message:send", "agent:configure"])] });
       ws.send(prompt);
       await vi.waitFor(() => expect(f.sent).toEqual([newSession, prompt]));
       const next = newSession.replace('"id":"new"', '"id":"new-again"');
@@ -141,7 +142,7 @@ describe("real-socket ACP current authority", () => {
     const f = await fixture();
     try {
       const { ws } = await f.connect({ authorization: `Bearer ${await f.bearer()}` });
-      if (kind === "revoked") await f.db.execute("UPDATE credentials SET revoked_at=10001 WHERE kind='bearer'");
+      if (kind === "revoked") await f.db.execute("UPDATE gateway_credentials SET revoked_at=10001 WHERE kind='bearer'");
       if (kind === "expired") f.advance();
       if (kind === "acl") await f.db.execute(`UPDATE identities SET metadata_json='{"ownerAgentId":"foreign"}'`);
       if (kind === "runtime") await f.db.execute("UPDATE runtime_descriptors SET runtime_id='successor'");
@@ -152,7 +153,7 @@ describe("real-socket ACP current authority", () => {
     const f = await fixture();
     try {
       const { ws, frames } = await f.connect({ authorization: `Bearer ${await f.bearer()}` });
-      await f.db.execute("UPDATE credentials SET revoked_at=10001 WHERE kind='bearer'"); f.emit();
+      await f.db.execute("UPDATE gateway_credentials SET revoked_at=10001 WHERE kind='bearer'"); f.emit();
       await vi.waitFor(() => expect(ws.readyState).toBe(WebSocket.CLOSED)); expect(frames).toEqual([]);
     } finally { await f.close(); }
   });
@@ -181,7 +182,7 @@ describe("real-socket ACP current authority", () => {
     try {
       const headers = { ...await f.human(), authorization: `Bearer ${await f.bearer()}` };
       const { ws } = await f.connect(headers, ["nexus-acp-v1", "nexus-csrf.proof"]);
-      await f.db.execute("DELETE FROM human_session"); ws.send(prompt);
+      await f.db.execute("DELETE FROM gateway_human_session"); ws.send(prompt);
       await vi.waitFor(() => expect(ws.readyState).toBe(WebSocket.CLOSED)); expect(f.sent).toEqual([]);
     } finally { await f.close(); }
   });

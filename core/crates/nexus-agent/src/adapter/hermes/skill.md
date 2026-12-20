@@ -45,7 +45,12 @@ the command). It authenticates as you automatically (no `--from`):
 - `"$NEXUS_CLI" members` — list who else is on the bus
 - `"$NEXUS_CLI" threads` — list threads
 
-(If your operator opted into the `nexus-bus` MCP server — `NEXUS_HERMES_BUS_MCP=1` — the same actions
-are also available as `nexus-bus` MCP tools: `reply`, `dm`, `post`, `members`, `threads`. By default
-the MCP server is NOT wired, because this Hermes build connects MCP servers eagerly at startup and
-that blocks the ACP session from coming online; the `nexus` CLI above is the reliable path.)
+(When the Nexus MCP Hub is running, Nexus wires `nexus-bus` automatically via `nexus mcp-proxy`
+in both headed gateway profiles and headless managed overlays.)
+
+## When blocked on the operator
+
+When blocked on the operator (a decision, an install, a sign-in, or a question only they can answer),
+call `action_board__request_attention` (or `lens attention request`) with the right `type`
+(`decision`, `conversation`, or `action`), a short `reason`, and a `link` instead of only writing it
+in chat. Call `action_board__resolve_attention` (or `lens attention resolve`) once unblocked.

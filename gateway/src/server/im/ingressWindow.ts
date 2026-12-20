@@ -9,7 +9,7 @@ export async function pruneTransportIngress(
   windowMs = TRANSPORT_INGRESS_WINDOW_MS,
 ): Promise<number> {
   const result = await db.execute({
-    sql: "DELETE FROM transport_ingress WHERE received_at < ?",
+    sql: "DELETE FROM gateway_transport_ingress WHERE received_at < ?",
     args: [now - windowMs],
   });
   return result.rowsAffected;

@@ -25,7 +25,7 @@ from .hook_storage import (AGENT_PACT_FILENAME, HookEvidenceRecorder, SEGMENTS_F
                            validate_agent_manifest, validate_segments_manifest)
 from .native import load_native, native_call
 from .pipeline import RECEIPT_KIND
-from .pipeline_codec import validate_binding
+from .pipeline_codec import normalize_wire_row, validate_binding
 from .pipeline_service import wire_receipt
 from .protocol import (RecorderError, checkpoint as validate_checkpoint, encode_response, fields,
                        identifier, require, validate_receipt)
@@ -164,7 +164,7 @@ def _complete_entry(handle, row: dict, binding: dict, source: str, revision: int
             records.append(part["record"])
     records.append(record)
     event = decode_records(records, binding)
-    result = deepcopy(row)
+    result = normalize_wire_row(row)
     if chunks is not None:
         result["hook"] = event
     return result

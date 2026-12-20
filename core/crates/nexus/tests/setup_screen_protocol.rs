@@ -1764,6 +1764,7 @@ async fn codex_accepted_turn_clears_needs_setup_only_for_same_current_binding_di
             body: "ping".into(),
             truncated: false,
             auto_reply: false,
+            relay: None,
         }],
         threads: Vec::new(),
         dm_message_ids: vec![MessageId("m_codex_unauth".into())],

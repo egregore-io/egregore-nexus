@@ -5,8 +5,10 @@
 
 pub mod ambient;
 pub mod commands;
+pub mod external_subcommand;
 #[doc(hidden)]
 pub mod gateway_read_client;
+pub mod plugin_registry;
 pub mod qr;
 pub mod read_client;
 pub mod render;
@@ -124,8 +126,8 @@ pub enum Command {
     // agents roster (§3-ext)
     #[command(subcommand)]
     Agents(commands::agents::AgentsCmd),
-    /// Inspect separately installed, operator-registered Nexus plugins.
-    #[command(subcommand)]
+    /// Manage and inspect separately installed Nexus plugins.
+    #[command(name = "plugins", alias = "plugin", subcommand)]
     Plugin(commands::plugin::PluginCmd),
     /// Manage the separately installed Nexus REST/WebSocket gateway.
     #[command(subcommand)]
@@ -157,6 +159,10 @@ pub enum Command {
     /// Connect external desktop-app agents (OpenCode, Codex, Claude Desktop) to Nexus.
     #[command(subcommand)]
     Desktop(commands::desktop::DesktopCmd),
+    /// Read, filter, tail, and archive unified Nexus structured logs (`$NEXUS_HOME/logs/logs.db`).
+    Logs(commands::logs::LogsArgs),
+    /// Preflight health check (checks daemon, PATH tools, and agents missing linked accounts).
+    Doctor(crate::daemon::lifecycle::DoctorArgs),
 }
 
 /// `nexus msg <command>`: every messaging command. Flags and output match the hidden pre-1.0 flat
@@ -185,6 +191,22 @@ pub enum MsgCmd {
     // presence (§6)
     Subscribe(commands::presence::SubscribeArgs),
     Unsubscribe(commands::presence::UnsubscribeArgs),
+}
+
+/// Parse the `nexus` CLI while dynamically appending any ENABLED plugins' manifest-declared
+/// CLI commands to `nexus --help` / `nexus -h` / `nexus help` (T-1866 Slice 8b).
+pub fn parse_cli_with_plugin_help(nexus_home: &std::path::Path) -> Cli {
+    use clap::{CommandFactory, FromArgMatches};
+
+    let mut cmd = Cli::command();
+    if let Some(plugin_help) = external_subcommand::format_plugin_commands_help(nexus_home) {
+        cmd = cmd.after_help(plugin_help);
+    }
+    let matches = cmd.get_matches();
+    match Cli::from_arg_matches(&matches) {
+        Ok(cli) => cli,
+        Err(err) => err.exit(),
+    }
 }
 
 /// Parse → build DTO → dispatch through the store/read clients → render. Returns the process exit
@@ -341,6 +363,8 @@ pub async fn run(cli: Cli) -> ExitCode {
         Command::McpHub(a) => commands::mcp_hub::run(a, json).await,
         Command::McpProxy(a) => commands::mcp_proxy::run_mcp_proxy(a).await,
         Command::Desktop(c) => commands::desktop::run(c, json).await,
+        Command::Logs(a) => commands::logs::run(a, json).await,
+        Command::Doctor(a) => crate::daemon::lifecycle::run_doctor(a).await,
     }
 }
 

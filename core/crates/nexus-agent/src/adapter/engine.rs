@@ -507,215 +507,6 @@ async fn terminate_lingering_process_group(pgid: u32, grace: Duration, context: 
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AcpOrphanSweepReport {
-    /// Processes inspected under `/proc`.
-    pub scanned: usize,
-    /// Candidate orphan ACP processes whose process groups were selected for reaping.
-    pub candidates: usize,
-    /// Distinct process groups signalled.
-    pub groups_signalled: usize,
-    /// Signal attempts that failed.
-    pub failures: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ProcSnapshot {
-    pid: u32,
-    ppid: u32,
-    pgrp: u32,
-    cmdline: String,
-    environ: Vec<u8>,
-    parent_cmdline: Option<String>,
-}
-
-fn env_contains_key(environ: &[u8], key: &str) -> bool {
-    let prefix = format!("{key}=");
-    environ
-        .split(|b| *b == 0)
-        .any(|entry| entry.starts_with(prefix.as_bytes()))
-}
-
-fn looks_like_user_init(cmdline: Option<&str>) -> bool {
-    let Some(cmdline) = cmdline else {
-        return false;
-    };
-    let lower = cmdline.to_ascii_lowercase();
-    lower.contains("systemd --user") || lower == "systemd" || lower.ends_with("/systemd")
-}
-
-fn is_acp_harness_process(cmdline: &str) -> bool {
-    let lower = cmdline.to_ascii_lowercase();
-    [
-        "codex-acp",
-        "claude-agent-acp",
-        "opencode acp",
-        "hermes acp",
-        "agy acp",
-        "fake_acp_agent",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
-fn is_app_server_process(cmdline: &str) -> bool {
-    let lower = cmdline.to_ascii_lowercase();
-    lower.contains("app-server")
-        || lower.contains("fake_codex_app_server")
-        || lower.contains("codex.sock")
-        || lower.contains("--listen unix://")
-}
-
-fn is_orphaned_nexus_acp_process(snapshot: &ProcSnapshot) -> bool {
-    if snapshot.pid == std::process::id() {
-        return false;
-    }
-    if !env_contains_key(&snapshot.environ, "NEXUS_CLIENT_KEY") {
-        return false;
-    }
-    if !matches!(snapshot.ppid, 1) && !looks_like_user_init(snapshot.parent_cmdline.as_deref()) {
-        return false;
-    }
-    if is_app_server_process(&snapshot.cmdline) {
-        return false;
-    }
-    is_acp_harness_process(&snapshot.cmdline)
-}
-
-#[cfg(target_os = "linux")]
-fn parse_proc_stat_ids(stat: &str) -> Option<(u32, u32)> {
-    let close = stat.rfind(')')?;
-    let fields = stat[close + 1..].split_whitespace().collect::<Vec<_>>();
-    // After the `(comm)` field, procfs exposes: state, ppid, pgrp, session, ...
-    let ppid = fields.get(1)?.parse::<u32>().ok()?;
-    let pgrp = fields.get(2)?.parse::<u32>().ok()?;
-    Some((ppid, pgrp))
-}
-
-#[cfg(target_os = "linux")]
-fn read_proc_cmdline(pid: u32) -> Option<String> {
-    let path = format!("/proc/{pid}/cmdline");
-    let raw = std::fs::read(path).ok()?;
-    if raw.is_empty() {
-        return None;
-    }
-    Some(
-        raw.split(|b| *b == 0)
-            .filter(|part| !part.is_empty())
-            .map(|part| String::from_utf8_lossy(part))
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
-}
-
-#[cfg(target_os = "linux")]
-fn read_proc_snapshot(pid: u32) -> Option<ProcSnapshot> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let (ppid, pgrp) = parse_proc_stat_ids(&stat)?;
-    let cmdline = read_proc_cmdline(pid).unwrap_or_else(|| {
-        stat.split_once('(')
-            .and_then(|(_, rest)| rest.rsplit_once(')'))
-            .map(|(comm, _)| comm.to_string())
-            .unwrap_or_default()
-    });
-    let environ = std::fs::read(format!("/proc/{pid}/environ")).ok()?;
-    let parent_cmdline = read_proc_cmdline(ppid);
-    Some(ProcSnapshot {
-        pid,
-        ppid,
-        pgrp,
-        cmdline,
-        environ,
-        parent_cmdline,
-    })
-}
-
-/// Reap orphaned ACP stdio harness process groups left behind by a crashed daemon.
-///
-/// The sweep is deliberately conservative: it only targets init/user-systemd-parented processes
-/// that still carry a Nexus client credential and whose command line identifies an ACP stdio
-/// harness. Codex app-server processes are explicitly excluded because they are durable runtime
-/// attachments that the daemon can re-adopt after restart.
-pub fn reap_orphaned_acp_harness_processes() -> AcpOrphanSweepReport {
-    #[cfg(not(target_os = "linux"))]
-    {
-        AcpOrphanSweepReport::default()
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let mut report = AcpOrphanSweepReport::default();
-        let mut groups = HashSet::new();
-        let current_group = current_process_group();
-
-        let Ok(entries) = std::fs::read_dir("/proc") else {
-            return report;
-        };
-
-        for entry in entries.flatten() {
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.parse::<u32>().ok())
-            else {
-                continue;
-            };
-            let Some(snapshot) = read_proc_snapshot(pid) else {
-                continue;
-            };
-            report.scanned += 1;
-            if !is_orphaned_nexus_acp_process(&snapshot) {
-                continue;
-            }
-            if snapshot.pgrp == 0 || snapshot.pgrp as i32 == current_group {
-                warn!(
-                    target: "nexus_agent::acp",
-                    pid = snapshot.pid,
-                    pgrp = snapshot.pgrp,
-                    "skipping orphan ACP candidate with unsafe process group"
-                );
-                continue;
-            }
-            report.candidates += 1;
-            groups.insert(snapshot.pgrp);
-        }
-
-        for &pgrp in &groups {
-            if let Err(e) = signal_process_group(pgrp, SIGTERM) {
-                report.failures += 1;
-                warn!(
-                    target: "nexus_agent::acp",
-                    pgrp,
-                    error = %e,
-                    "failed to SIGTERM orphan ACP process group during boot sweep"
-                );
-            } else {
-                report.groups_signalled += 1;
-            }
-        }
-
-        if report.groups_signalled > 0 {
-            std::thread::sleep(BOOT_SWEEP_TERM_GRACE);
-        }
-
-        for &pgrp in &groups {
-            if let Err(e) = signal_process_group(pgrp, SIGKILL) {
-                if !is_missing_process_group_error(&e) {
-                    report.failures += 1;
-                    warn!(
-                        target: "nexus_agent::acp",
-                        pgrp,
-                        error = %e,
-                        "failed to SIGKILL orphan ACP process group during boot sweep"
-                    );
-                }
-            }
-        }
-
-        report
-    }
-}
-
 /// How [`AcpEngine::inject`]'s turn ended — used to branch the post-turn logging/result.
 enum TurnEnd {
     /// The canonical ACP turn-end: the `session/prompt` request was answered (carrying a
@@ -811,24 +602,177 @@ async fn wait_for_model_quiescence(
 /// Bounded wait for one `_session/steering` RPC response before failing closed as uncertain.
 const STEER_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Wait until `timeout` elapses with ZERO advancing `TurnActivity` ticks (incoming stream
-/// notifications or confirmed `_session/steering` injections). Active long-running turns reset
-/// this watchdog whenever progress arrives; wedged/silent bridges still fail cleanly at `timeout`.
+/// Bounded grace window after sending `session/cancel` for a timed-out turn so a cooperative ACP
+/// bridge can settle its cancelled `session/prompt` response cleanly before `turn_lock` drops.
+const TIMEOUT_CANCEL_SETTLE_GRACE: Duration = Duration::from_millis(250);
+
+/// Classification of an outbound ACP prompt against the session's advertised slash commands
+/// (`available_commands_update`, T-1852).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AcpSlashPromptDecision {
+    /// Deliver verbatim (ordinary prompt text, or a slash command advertised by the session).
+    PassThrough(String),
+    /// Unadvertised leading-slash text escaped as plain text (`\/...`) so no ACP bridge parses
+    /// or stalls on it as a slash command.
+    EscapedPlainText(String),
+    /// Bare `/` (with optional whitespace only): refused before writing to ACP so it never
+    /// acquires `turn_lock`, stalls the bridge, or backs up queued messages.
+    Rejected { reason: String },
+}
+
+/// Inspect an outbound ACP prompt before sending it to a headless harness (T-1852).
+///
+/// - Normal text (including text containing Unix paths later in the message) passes through
+///   unchanged.
+/// - A bare `/` or `/ ` (only whitespace after `/`) is rejected before wire write.
+/// - Text starting with `/` whose first command token matches one of the session's advertised
+///   `available_commands` (case-insensitive, ignoring optional leading `/`) passes through
+///   verbatim.
+/// - Any other leading-slash text (e.g. `/unknownword`, `/ hello`, `/path/to/file`) is escaped
+///   as plain text (`\/...`) so ACP bridges never hijack or stall on it as a slash command.
+pub fn classify_acp_slash_prompt(
+    prompt: &str,
+    advertised_commands: Option<&std::collections::BTreeSet<String>>,
+) -> AcpSlashPromptDecision {
+    let trimmed = prompt.trim_start();
+    if !trimmed.starts_with('/') {
+        return AcpSlashPromptDecision::PassThrough(prompt.to_string());
+    }
+    let after_slash = &trimmed[1..];
+    if after_slash.trim().is_empty() {
+        return AcpSlashPromptDecision::Rejected {
+            reason: "Bare '/' is not a valid prompt or advertised ACP slash command; enter a command name or message text.".to_string(),
+        };
+    }
+    if after_slash.chars().next().is_some_and(char::is_whitespace) {
+        return AcpSlashPromptDecision::EscapedPlainText(format!("\\{trimmed}"));
+    }
+    let token = after_slash.split_whitespace().next().unwrap_or("");
+    let is_advertised = advertised_commands.is_some_and(|commands| {
+        commands.iter().any(|cmd| {
+            let normalized = cmd.trim().trim_start_matches('/');
+            !normalized.is_empty() && normalized.eq_ignore_ascii_case(token)
+        })
+    });
+    if is_advertised {
+        AcpSlashPromptDecision::PassThrough(prompt.to_string())
+    } else {
+        AcpSlashPromptDecision::EscapedPlainText(format!("\\{trimmed}"))
+    }
+}
+
+/// Wait until `timeout` elapses with ZERO advancing `turn_progress` ticks (model text/thinking,
+/// tool calls, plan updates, compaction progress, or confirmed mid-turn steers). Non-model
+/// bookkeeping `session/update`s (`usage_update`, `available_commands_update`, mode/config/info
+/// notifications) wake `notify` for quiescence tracking without resetting this deadline, so a
+/// wedged turn cannot hold `turn_lock` and back up the queue indefinitely (T-1852).
 async fn wait_for_inactivity_timeout(activity: &TurnActivity, timeout: Duration) {
+    let mut deadline = tokio::time::Instant::now() + timeout;
+    let mut last_progress = activity.turn_progress();
     loop {
-        let before = activity.activity();
         let notified = activity.notify.notified();
-        if activity.activity() != before {
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let current = activity.turn_progress();
+        if current != last_progress {
+            last_progress = current;
+            deadline = tokio::time::Instant::now() + timeout;
             continue;
         }
         tokio::select! {
             biased;
-            () = notified => continue,
-            () = tokio::time::sleep(timeout) => {
-                if activity.activity() == before {
+            () = notified => {
+                let updated = activity.turn_progress();
+                if updated != last_progress {
+                    last_progress = updated;
+                    deadline = tokio::time::Instant::now() + timeout;
+                }
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                if activity.turn_progress() == last_progress {
                     return;
                 }
             }
+        }
+    }
+}
+
+/// Best-effort `session/cancel` for a timed-out ACP turn so the bridge stops holding its own
+/// session/turn queue behind the wedged prompt before Nexus releases `turn_lock` (T-1852).
+/// Follows global lock order `turn_lock -> conn -> model_metadata`.
+async fn cancel_timed_out_turn(
+    conn_ref: &Arc<AsyncMutex<Option<LiveConn>>>,
+    model_metadata: &Arc<Mutex<ModelMetadataCollector>>,
+    updates: &Arc<TurnActivity>,
+    model_owner: &str,
+    acp_session: &str,
+) -> bool {
+    let cancel_future = async {
+        let guard = conn_ref.lock().await;
+        let Some(live) = guard.as_ref() else {
+            return false;
+        };
+        if live.model_connection_owner != model_owner {
+            return false;
+        }
+        let session_id = SessionId::new(acp_session.to_string());
+        let mut metadata = model_metadata.lock().unwrap();
+        let sent = live
+            .protocol
+            .send_legacy_notification(&live.connection, CancelNotification::new(session_id))
+            .is_ok();
+        metadata.cancel_prompt(model_owner, acp_session);
+        updates.reset_block_ids();
+        sent
+    };
+    tokio::time::timeout(TIMEOUT_CANCEL_SETTLE_GRACE, cancel_future)
+        .await
+        .unwrap_or(false)
+}
+
+/// Single-resolution wrapper around `prompt_turn.block_task()`.
+///
+/// Clears and drops the underlying future the instant it returns `Poll::Ready`, so post-timeout
+/// settle waits can never re-poll an already-completed `async fn` (for example when a turn times
+/// out during `steer_via_prompt` draining or post-response quiescence waiting).
+struct TrackedPromptFuture<F> {
+    inner: Option<std::pin::Pin<Box<F>>>,
+}
+
+impl<F: std::future::Future> TrackedPromptFuture<F> {
+    fn new(fut: F) -> Self {
+        Self {
+            inner: Some(Box::pin(fut)),
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        self.inner.is_some()
+    }
+
+    async fn settle_if_pending(&mut self, grace: Duration) {
+        if let Some(inner) = self.inner.take() {
+            let _ = tokio::time::timeout(grace, inner).await;
+        }
+    }
+}
+
+impl<F: std::future::Future> std::future::Future for TrackedPromptFuture<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let Some(inner) = self.inner.as_mut() else {
+            return std::task::Poll::Pending;
+        };
+        match inner.as_mut().poll(cx) {
+            std::task::Poll::Ready(output) => {
+                self.inner = None;
+                std::task::Poll::Ready(output)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
         }
     }
 }
@@ -1094,6 +1038,12 @@ pub struct LaunchCtx {
     /// Optional resolved per-agent launch configuration (`T-1103`) supplied by the Lens Nexus
     /// plugin or CLI (settings, custom non-Hub MCP servers, Hub grants, and launch-local skills).
     pub launch_config: Option<nexus_contracts::LaunchConfig>,
+    /// Optional opaque account reference (`acc_<ulid>`) resolved from the daemon's neutral
+    /// `account_bindings` projection at launch/revive/restart (T-1310).
+    pub account_ref: Option<String>,
+    /// Optional per-agent expected account handle/email verified via bounded vendor CLI probe
+    /// prior to opening or resuming a harness session (T-1310, replaces global env policy).
+    pub expected_account: Option<String>,
 }
 
 /// Per-turn streaming state, shared between the SDK notification handler and [`AcpEngine::inject`].
@@ -1118,6 +1068,11 @@ struct TurnActivity {
     /// still means the bridge is alive and the turn is not yet quiescent). Read by `inject` to know
     /// whether the stream advanced during a quiescence window.
     activity: std::sync::atomic::AtomicU64,
+    /// Bumped ONLY on genuine model/turn progress (assistant text/thinking, tool calls, plans,
+    /// compaction progress, or confirmed mid-turn steers). Read by [`wait_for_inactivity_timeout`]
+    /// so non-model bookkeeping updates (`usage_update`, `available_commands_update`, mode/config)
+    /// cannot reset the 600s inactivity deadline indefinitely on a wedged turn (T-1852).
+    turn_progress: std::sync::atomic::AtomicU64,
     /// Number of renderable events that arrived from the harness. Synthetic accepted-input
     /// events use [`Self::push_event`] directly and do not increment this counter.
     model_events: std::sync::atomic::AtomicU64,
@@ -1146,6 +1101,76 @@ struct TurnActivity {
     /// Native commands such as `/compact` are sent only when advertised, so they never reach a
     /// harness that would read them as ordinary model text.
     advertised_commands: Mutex<Option<std::collections::BTreeSet<String>>>,
+    /// Harness identity for adapter-specific ACP compatibility normalization (e.g. codex-acp
+    /// compaction sentinels).
+    harness: Option<HarnessId>,
+    /// Keyed compaction episode tracking for ACP bridges that emit synthetic compaction notices
+    /// instead of a native compaction notification.
+    compaction: Mutex<AcpCompactionState>,
+}
+
+const CODEX_ACP_COMPACTION_SOURCE: &str = "codex-acp";
+const CODEX_ACP_COMPACTION_SENTINEL: &str =
+    "*Context compacted to fit the model's context window.*";
+const CODEX_ACP_COMPACTION_DEDUP_WINDOW: Duration = Duration::from_secs(5);
+
+struct ManualCompactionEpisode {
+    operation_id: String,
+    source: &'static str,
+    started_at_ms: u64,
+    started_emitted: bool,
+}
+
+#[derive(Default)]
+struct AcpCompactionState {
+    manual: Option<ManualCompactionEpisode>,
+    last_ended_at: Option<std::time::Instant>,
+}
+
+struct ManualCompactionGuard<'a> {
+    updates: &'a TurnActivity,
+    armed: bool,
+    detail: Option<String>,
+}
+
+impl<'a> ManualCompactionGuard<'a> {
+    fn arm(updates: &'a TurnActivity, source: &'static str) -> Self {
+        updates.arm_manual_compaction(source);
+        Self {
+            updates,
+            armed: true,
+            detail: None,
+        }
+    }
+
+    fn emit_started(&self) {
+        self.updates.emit_armed_manual_compaction_started();
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.updates.disarm_manual_compaction();
+    }
+
+    fn set_detail(&mut self, detail: impl Into<String>) {
+        self.detail = Some(detail.into());
+    }
+}
+
+impl Drop for ManualCompactionGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.updates
+                .clear_unfinished_manual_compaction(self.detail.as_deref());
+        }
+    }
+}
+
+fn unix_timestamp_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1208,15 +1233,151 @@ impl Drop for StrictBufferGuard<'_> {
 
 impl TurnActivity {
     fn new() -> Self {
+        Self::for_harness(None)
+    }
+
+    fn for_harness(harness: Option<HarnessId>) -> Self {
         Self {
             buffer: Mutex::new(Vec::new()),
             activity: std::sync::atomic::AtomicU64::new(0),
+            turn_progress: std::sync::atomic::AtomicU64::new(0),
             model_events: std::sync::atomic::AtomicU64::new(0),
             prompt_promotions: Mutex::new(Vec::new()),
             notify: tokio::sync::Notify::new(),
             live: Mutex::new(LiveRelay::default()),
             block_ids: Mutex::new(nexus_acp_stream::AcpBlockIdTracker::new()),
             advertised_commands: Mutex::new(None),
+            harness,
+            compaction: Mutex::new(AcpCompactionState::default()),
+        }
+    }
+
+    fn is_codex_acp(&self) -> bool {
+        self.harness.as_ref().is_some_and(|h| h.as_str() == "codex")
+    }
+
+    fn arm_manual_compaction(&self, source: &'static str) {
+        let mut state = self.compaction.lock().unwrap();
+        state.last_ended_at = None;
+        state.manual = Some(ManualCompactionEpisode {
+            operation_id: format!("codex-acp-{}", uuid::Uuid::new_v4().simple()),
+            source,
+            started_at_ms: unix_timestamp_ms(),
+            started_emitted: false,
+        });
+    }
+
+    fn emit_armed_manual_compaction_started(&self) {
+        let event = {
+            let mut state = self.compaction.lock().unwrap();
+            let Some(ep) = state.manual.as_mut() else {
+                return;
+            };
+            if ep.started_emitted {
+                return;
+            }
+            ep.started_emitted = true;
+            StreamEvent {
+                kind: nexus_contracts::AgentUpdateKind::Compaction,
+                data: serde_json::json!({
+                    "operationId": ep.operation_id,
+                    "phase": "started",
+                    "source": ep.source,
+                    "trigger": "manual",
+                    "startedAt": ep.started_at_ms,
+                }),
+            }
+        };
+        self.reset_block_ids();
+        self.push_event(event);
+    }
+
+    fn disarm_manual_compaction(&self) {
+        let mut state = self.compaction.lock().unwrap();
+        state.manual = None;
+    }
+
+    fn clear_unfinished_manual_compaction(&self, detail: Option<&str>) {
+        let pending = {
+            let mut state = self.compaction.lock().unwrap();
+            state.manual.take()
+        };
+        let Some(ep) = pending else {
+            return;
+        };
+        if !ep.started_emitted {
+            return;
+        }
+        let mut data = serde_json::json!({
+            "operationId": ep.operation_id,
+            "phase": "cleared",
+            "source": ep.source,
+            "trigger": "manual",
+            "startedAt": ep.started_at_ms,
+            "endedAt": unix_timestamp_ms(),
+        });
+        if let Some(detail) = detail.map(str::trim).filter(|s| !s.is_empty()) {
+            data["detail"] = serde_json::Value::String(detail.chars().take(500).collect());
+        }
+        self.reset_block_ids();
+        self.push_event(StreamEvent {
+            kind: nexus_contracts::AgentUpdateKind::Compaction,
+            data,
+        });
+    }
+
+    fn record_codex_acp_compaction(&self) {
+        self.reset_block_ids();
+        let ended_at_ms = unix_timestamp_ms();
+        let event = {
+            let mut state = self.compaction.lock().unwrap();
+            if let Some(ep) = state.manual.take() {
+                state.last_ended_at = Some(std::time::Instant::now());
+                Some(StreamEvent {
+                    kind: nexus_contracts::AgentUpdateKind::Compaction,
+                    data: serde_json::json!({
+                        "operationId": ep.operation_id,
+                        "phase": "ended",
+                        "source": ep.source,
+                        "trigger": "manual",
+                        "startedAt": ep.started_at_ms,
+                        "endedAt": ended_at_ms,
+                        "durationMs": ended_at_ms.saturating_sub(ep.started_at_ms),
+                    }),
+                })
+            } else if state
+                .last_ended_at
+                .is_some_and(|at| at.elapsed() < CODEX_ACP_COMPACTION_DEDUP_WINDOW)
+            {
+                None
+            } else {
+                state.last_ended_at = Some(std::time::Instant::now());
+                Some(StreamEvent {
+                    kind: nexus_contracts::AgentUpdateKind::Compaction,
+                    data: serde_json::json!({
+                        "operationId": format!("codex-acp-{}", uuid::Uuid::new_v4().simple()),
+                        "phase": "ended",
+                        "source": CODEX_ACP_COMPACTION_SOURCE,
+                        "trigger": "auto",
+                        "endedAt": ended_at_ms,
+                    }),
+                })
+            }
+        };
+        if let Some(event) = event {
+            let idx = self.push_event(event);
+            self.touch_progress();
+            debug!(
+                target: "nexus_agent::acp",
+                event_index = idx,
+                "translated codex-acp compaction sentinel to keyed compaction update"
+            );
+        } else {
+            self.touch();
+            debug!(
+                target: "nexus_agent::acp",
+                "deduplicated back-to-back codex-acp compaction sentinel"
+            );
         }
     }
 
@@ -1300,6 +1461,19 @@ impl TurnActivity {
             return;
         }
 
+        if self.is_codex_acp() {
+            if let SessionUpdate::AgentMessageChunk(chunk) = update {
+                if chunk.meta.is_none() {
+                    if let ContentBlock::Text(text) = &chunk.content {
+                        if is_codex_acp_compaction_sentinel(&text.text) {
+                            self.record_codex_acp_compaction();
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
         let mut events = translate_for_relay(update);
         if let Some(first) = events.first() {
             // Hermes 0.17 emits this adapter-authored status line when it has only placed the
@@ -1327,12 +1501,17 @@ impl TurnActivity {
                 }
             }
             for event in events {
+                let is_progress = is_turn_progress_event(&event);
                 let idx = {
                     let mut buf = self.buffer.lock().unwrap();
                     buf.push(event);
                     buf.len() - 1
                 };
-                self.touch();
+                if is_progress {
+                    self.touch_progress();
+                } else {
+                    self.touch();
+                }
                 debug!(
                     target: "nexus_agent::acp",
                     event_index = idx,
@@ -1388,7 +1567,7 @@ impl TurnActivity {
             }
         };
         if relayed {
-            self.touch();
+            self.touch_progress();
         }
         relayed
     }
@@ -1400,8 +1579,20 @@ impl TurnActivity {
         self.notify.notify_waiters();
     }
 
+    /// Mark genuine model/turn progress (resets inactivity timeout AND advances stream activity).
+    fn touch_progress(&self) {
+        self.turn_progress
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.touch();
+    }
+
     fn activity(&self) -> u64 {
         self.activity.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn turn_progress(&self) -> u64 {
+        self.turn_progress
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn model_events(&self) -> u64 {
@@ -1481,9 +1672,31 @@ fn is_hermes_busy_queue_ack(event: &StreamEvent) -> bool {
             .is_some_and(is_private_queue_ack_text)
 }
 
+/// Whether a translated ACP stream event represents real model/turn progress that should reset
+/// the inactivity watchdog. Non-model bookkeeping (`Commands`, `DeliveryStatus`, `UsageUpdate`,
+/// mode/config updates, Hermes busy queue ACKs) returns `false` so a wedged turn cannot reset
+/// the 600s inactivity deadline indefinitely (T-1852).
+fn is_turn_progress_event(event: &StreamEvent) -> bool {
+    if is_hermes_busy_queue_ack(event) {
+        return false;
+    }
+    matches!(
+        event.kind,
+        nexus_contracts::AgentUpdateKind::Text
+            | nexus_contracts::AgentUpdateKind::Thinking
+            | nexus_contracts::AgentUpdateKind::ToolCall
+            | nexus_contracts::AgentUpdateKind::Plan
+            | nexus_contracts::AgentUpdateKind::Compaction
+    )
+}
+
 fn is_private_queue_ack_text(text: &str) -> bool {
     let text = text.trim();
     text.starts_with("Queued for the next turn. (") && text.ends_with(" queued)")
+}
+
+fn is_codex_acp_compaction_sentinel(text: &str) -> bool {
+    text.trim() == CODEX_ACP_COMPACTION_SENTINEL
 }
 
 fn is_queue_backed_harness(harness: Option<&HarnessId>) -> bool {
@@ -1515,7 +1728,12 @@ struct PromptEvidence {
     native_stop: Option<NativeStopFence>,
     engine_turn_owned: bool,
     native_stop_released: Arc<tokio::sync::Notify>,
+    /// In-flight ACP tool calls observed via `session/update` (`Pending` / `InProgress`),
+    /// removed on `Completed` / `Failed` or binding reset (T-1184).
+    pending_tool_calls: HashSet<String>,
 }
+
+const MAX_TRACKED_ACP_PENDING_TOOL_CALLS: usize = 256;
 
 impl PromptEvidence {
     fn new() -> Self {
@@ -1531,6 +1749,7 @@ impl PromptEvidence {
             native_stop: None,
             engine_turn_owned: false,
             native_stop_released: Arc::default(),
+            pending_tool_calls: HashSet::new(),
         }
     }
 
@@ -1544,6 +1763,35 @@ impl PromptEvidence {
         self.current_release_notify = None;
         self.older_unresolved = false;
         self.queue_ack = false;
+        self.pending_tool_calls.clear();
+    }
+
+    fn observe_session_update(&mut self, connection_owner: &str, update: &SessionUpdate) {
+        if self.connection != connection_owner || self.state == TurnState::Unavailable {
+            return;
+        }
+        let (raw_id, status) = match update {
+            SessionUpdate::ToolCall(tc) => (tc.tool_call_id.0.as_ref(), Some(tc.status)),
+            SessionUpdate::ToolCallUpdate(tcu) => {
+                (tcu.tool_call_id.0.as_ref(), tcu.fields.status)
+            }
+            _ => return,
+        };
+        let id = raw_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        match status {
+            Some(ToolCallStatus::Pending | ToolCallStatus::InProgress) => {
+                if self.pending_tool_calls.len() < MAX_TRACKED_ACP_PENDING_TOOL_CALLS {
+                    self.pending_tool_calls.insert(id.to_string());
+                }
+            }
+            Some(ToolCallStatus::Completed | ToolCallStatus::Failed) => {
+                self.pending_tool_calls.remove(id);
+            }
+            _ => {}
+        }
     }
 
     fn submitted(&mut self, id: serde_json::Value) {
@@ -2350,10 +2598,10 @@ impl AcpEngine {
 
     /// A fresh engine that can classify structured ACP prompt failures for `harness`.
     pub fn for_harness(harness: HarnessId) -> Self {
-        Self {
-            harness: Some(harness),
-            ..Self::new()
-        }
+        let mut engine = Self::new();
+        engine.updates = Arc::new(TurnActivity::for_harness(Some(harness.clone())));
+        engine.harness = Some(harness);
+        engine
     }
 
     /// Read protocol evidence only; absence of a locally active call never proves native idle.
@@ -2370,14 +2618,22 @@ impl AcpEngine {
 
     /// Positive idle check for mode-switch teardown (invoked while `turn_lock` is already held).
     /// Returns `true` for `VerifiedIdle`, OR for a freshly opened/resumed ACP session (`Unknown`)
-    /// with zero active or unresolved wire prompt requests.
+    /// with zero active/unresolved wire prompt requests AND zero pending tool calls (T-1184).
     pub fn is_idle_for_teardown(&self) -> bool {
         let evidence = self.evidence.lock().unwrap();
+        if !evidence.pending_tool_calls.is_empty() {
+            return false;
+        }
         match evidence.state {
             TurnState::VerifiedIdle => true,
             TurnState::Unknown => evidence.current_request.is_none() && !evidence.older_unresolved,
             TurnState::NativeOpen | TurnState::Unavailable => false,
         }
+    }
+
+    /// Number of in-flight ACP tool calls currently tracked on this binding (T-1184).
+    pub fn pending_tool_call_count(&self) -> usize {
+        self.evidence.lock().unwrap().pending_tool_calls.len()
     }
 
     /// Apply a desired ACP session mode (e.g. `"auto"`, `"plan"`, `"accept-edits"`) immediately
@@ -2554,6 +2810,24 @@ impl AcpEngine {
             == Some(true)
     }
 
+    fn guard_acp_prompt(&self, prompt: String, bypass_slash_guard: bool) -> Result<String, String> {
+        if bypass_slash_guard {
+            return Ok(prompt);
+        }
+        let advertised = self.updates.advertised_commands.lock().unwrap();
+        match classify_acp_slash_prompt(&prompt, advertised.as_ref()) {
+            AcpSlashPromptDecision::PassThrough(text) => Ok(text),
+            AcpSlashPromptDecision::EscapedPlainText(escaped) => {
+                debug!(
+                    target: "nexus_agent::acp",
+                    "escaped unadvertised leading-slash prompt as plain text before ACP dispatch"
+                );
+                Ok(escaped)
+            }
+            AcpSlashPromptDecision::Rejected { reason } => Err(reason),
+        }
+    }
+
     /// Send an ACP `_session/steering` request with `_meta.steering.idleBehavior = "promptRequired"`
     /// into the currently running turn WITHOUT acquiring `turn_lock`.
     pub async fn steer_active_turn(
@@ -2566,10 +2840,16 @@ impl AcpEngine {
         if !self.supports_native_steer() {
             return Err(NativeSteerError::Unsupported);
         }
+        let prompt = self.guard_acp_prompt(prompt, false).map_err(|reason| {
+            NativeSteerError::RejectedBeforeWrite(ContractError {
+                code: codes::INVALID_PARAMS,
+                message: reason,
+            })
+        })?;
         if self.evidence.lock().unwrap().native_stop.is_some() {
             return Ok(NativeSteerOutcome::PromptRequired);
         }
-        let (connection, session_id, protocol) = {
+        let (connection, connection_owner, session_id, protocol) = {
             let guard = self.conn.lock().await;
             let live = guard.as_ref().ok_or_else(|| {
                 NativeSteerError::RejectedBeforeWrite(ContractError {
@@ -2583,7 +2863,12 @@ impl AcpEngine {
                     message: "no active session (open or resume first)".into(),
                 })
             })?;
-            (live.connection.clone(), session_id, live.protocol.clone())
+            (
+                live.connection.clone(),
+                live.model_connection_owner.clone(),
+                session_id,
+                live.protocol.clone(),
+            )
         };
 
         let params = serde_json::json!({
@@ -2619,10 +2904,28 @@ impl AcpEngine {
         match tokio::time::timeout(steer_timeout, sent.block_task()).await {
             Ok(Ok(response)) => match response.get("outcome").and_then(serde_json::Value::as_str) {
                 Some("injected") => {
-                    self.updates.touch();
+                    self.updates.touch_progress();
                     Ok(NativeSteerOutcome::Injected)
                 }
-                Some("promptRequired") => Ok(NativeSteerOutcome::PromptRequired),
+                Some("promptRequired") => {
+                    // T-1789: The ACP server explicitly confirmed no turn is active on this live
+                    // session. If `PromptEvidence` is still `Unknown` (e.g. post-restart resume)
+                    // with zero active/unresolved requests and zero pending tool calls, promote to
+                    // `VerifiedIdle` so `observe_turn()` clears stale busy state immediately.
+                    if let Ok(mut facts) = self.evidence.lock() {
+                        if facts.connection == connection_owner
+                            && facts.state == TurnState::Unknown
+                            && facts.current_request.is_none()
+                            && !facts.older_unresolved
+                            && facts.pending_tool_calls.is_empty()
+                            && facts.native_stop.is_none()
+                        {
+                            facts.state = TurnState::VerifiedIdle;
+                            facts.revision += 1;
+                        }
+                    }
+                    Ok(NativeSteerOutcome::PromptRequired)
+                }
                 Some("startedNewTurn") => {
                     self.updates.touch();
                     Ok(NativeSteerOutcome::StartedNewTurn)
@@ -2673,6 +2976,12 @@ impl AcpEngine {
         if self.active_turn_steers.lock().unwrap().is_none() {
             return Ok(NativeSteerOutcome::PromptRequired);
         }
+        let prompt = self.guard_acp_prompt(prompt, false).map_err(|reason| {
+            NativeSteerError::RejectedBeforeWrite(ContractError {
+                code: codes::INVALID_PARAMS,
+                message: reason,
+            })
+        })?;
         let _dispatch_guard = self.prompt_dispatch_lock.lock().await;
         // Register our completion waiter atomically BEFORE committing the write to stdin.
         // If the primary turn already drained and disarmed `active_turn_steers`, return
@@ -2951,9 +3260,36 @@ impl AcpEngine {
                 "ACP Stop requires an unambiguous live native prompt".into(),
             ));
         }
-        let request = facts.current_request.clone().ok_or_else(|| {
-            NexusError::Adapter("ACP Stop requires an active native prompt request".into())
-        })?;
+        let request = match facts.current_request.clone() {
+            Some(request) => request,
+            None => {
+                // T-1789: After a daemon restart / session resume (or once a turn has already
+                // ended), `PromptEvidence` starts in `TurnState::Unknown` with no active
+                // `current_request`, no `older_unresolved`, no pending tool calls, and no
+                // unresolved `native_stop` (the same positive idle condition as
+                // `is_idle_for_teardown`). Promote to `VerifiedIdle` and settle cleanly as
+                // already idle instead of returning a false adapter error.
+                if facts.pending_tool_calls.is_empty() && facts.native_stop.is_none() {
+                    let previous_state = facts.state;
+                    if facts.state != TurnState::VerifiedIdle {
+                        facts.state = TurnState::VerifiedIdle;
+                        facts.revision += 1;
+                    }
+                    info!(
+                        phase = "stop.acp_already_idle",
+                        at_ms = nexus_common::now(),
+                        observation_owner = %facts.owner,
+                        observation_revision = facts.revision,
+                        ?previous_state,
+                        "Explicit ACP Stop observed no active native prompt; binding is idle"
+                    );
+                    return Ok(());
+                }
+                return Err(NexusError::Adapter(
+                    "ACP Stop requires an active native prompt request".into(),
+                ));
+            }
+        };
         if let Some(stop) = facts.native_stop.as_ref() {
             return if stop.connection == facts.connection
                 && stop.owner == facts.owner
@@ -2979,7 +3315,17 @@ impl AcpEngine {
                 &live.connection,
                 CancelNotification::new(session_id.clone()),
             )
-            .map_err(|error| NexusError::Adapter(format!("session/cancel failed: {error}")))?;
+            .map_err(|error| {
+                warn!(
+                    phase = "stop.acp_cancel_failed",
+                    at_ms = nexus_common::now(),
+                    observation_owner = %facts.owner,
+                    observation_revision = facts.revision,
+                    %error,
+                    "ACP session/cancel notification failed"
+                );
+                NexusError::Adapter(format!("session/cancel failed: {error}"))
+            })?;
         let request_id_hash = nexus_common::input_receipt::sha256_hex_parts(&[
             "acp-session-prompt",
             &request.to_string(),
@@ -3253,9 +3599,29 @@ impl AcpEngine {
             .take()
             .ok_or_else(|| NexusError::Adapter("harness stdout unavailable".into()))?;
 
-        // Drain stderr to the tracing log so a harness that dies during init leaves a trail.
+        // Drain stderr to the tracing log so a harness that dies during init leaves a trail
+        // attributed to its agent, session, and harness (T-1710).
         if let Some(stderr) = child.stderr.take() {
-            tokio::spawn(drain_stderr(stderr));
+            let stderr_agent_id = cmd
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "NEXUS_AGENT_ID")
+                .map(|(_, v)| v.clone())
+                .filter(|v| !v.trim().is_empty());
+            let stderr_session_id = cmd
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "NEXUS_SESSION_ID")
+                .map(|(_, v)| v.clone())
+                .filter(|v| !v.trim().is_empty());
+            tokio::spawn(drain_stderr(
+                stderr,
+                harness_label.to_string(),
+                stderr_agent_id,
+                stderr_session_id,
+            ));
         }
 
         let (init_tx, init_rx) = oneshot::channel::<Result<(), NexusError>>();
@@ -3922,7 +4288,7 @@ impl AcpEngine {
         prompt: String,
         accepted_event: Option<StreamEvent>,
     ) -> Result<(), AdapterInjectError> {
-        self.inject_turn(prompt, accepted_event, false, None)
+        self.inject_turn(prompt, accepted_event, false, None, false)
             .await
             .map(|_| ())
     }
@@ -3939,9 +4305,33 @@ impl AcpEngine {
             dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>) + Send,
         >,
     ) -> Result<nexus_contracts::BusTurnOutcome, AdapterInjectError> {
-        self.inject_turn(prompt, accepted_event, false, Some(on_turn_owned))
+        self.inject_turn(prompt, accepted_event, false, Some(on_turn_owned), false)
             .await
             .map(|(_, outcome)| outcome)
+    }
+
+    /// Run a native ACP `/compact` slash command with keyed `manual` compaction lifecycle tracking.
+    pub async fn compact_with_slash_command(
+        &self,
+        owned_live_relay: Option<
+            Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
+        >,
+    ) -> Result<(), AdapterInjectError> {
+        let adapted: Option<
+            Box<dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>) + Send>,
+        > = owned_live_relay.map(|cb| {
+            Box::new(move |rx: Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>| {
+                if let Some(rx) = rx {
+                    cb(rx);
+                }
+            })
+                as Box<
+                    dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>) + Send,
+                >
+        });
+        self.inject_turn("/compact".to_string(), None, false, adapted, true)
+            .await
+            .map(|_| ())
     }
 
     /// Strict direct-observed response, with this turn's existing buffer moved out before unlock.
@@ -3950,7 +4340,7 @@ impl AcpEngine {
         &self,
         prompt: String,
     ) -> Result<Vec<StreamEvent>, AdapterInjectError> {
-        self.inject_turn(prompt, None, true, None)
+        self.inject_turn(prompt, None, true, None, false)
             .await
             .map(|(events, _)| events)
     }
@@ -3963,7 +4353,11 @@ impl AcpEngine {
         owned_live_relay: Option<
             Box<dyn FnOnce(Option<tokio::sync::mpsc::UnboundedReceiver<StreamEvent>>) + Send>,
         >,
+        manual_compaction: bool,
     ) -> Result<(Vec<StreamEvent>, nexus_contracts::BusTurnOutcome), AdapterInjectError> {
+        let prompt = self
+            .guard_acp_prompt(prompt, manual_compaction)
+            .map_err(|reason| AdapterInjectError::Contract(NexusError::Adapter(reason)))?;
         // Prompt turns are serialized independently of the connection handle. Cancellation must
         // be able to acquire/clone `conn` while this turn is awaiting its response. Strict
         // operator prompts take the lock ahead of bus turns that have not sent their prompt.
@@ -4023,7 +4417,15 @@ impl AcpEngine {
             "sending ACP session/prompt; awaiting permitted turn-completion evidence"
         );
         let expected_prompt = prompt.clone();
-        let (prompt_turn, _pending_metadata) = {
+        let mut manual_compaction_guard = if manual_compaction && self.updates.is_codex_acp() {
+            Some(ManualCompactionGuard::arm(
+                &self.updates,
+                CODEX_ACP_COMPACTION_SOURCE,
+            ))
+        } else {
+            None
+        };
+        let send_result = {
             // SDK submission and actual request-id registration share this short lock. The
             // receive handler cannot race a response ahead of its evidence registration.
             // Match raw dispatch lock order: metadata before prompt evidence; no await here.
@@ -4031,49 +4433,70 @@ impl AcpEngine {
             let mut evidence = self.evidence.lock().unwrap();
             if evidence.native_stop.is_some() {
                 if !strict {
-                    return Err(AdapterInjectError::Deferred {
+                    Err(AdapterInjectError::Deferred {
                         reason:
                             "ACP native Stop settlement is pending; prompt was not submitted"
                                 .into(),
                         retry_after_ms: Some(1_000),
-                    });
+                    })
+                } else {
+                    Err(AdapterInjectError::Contract(NexusError::Adapter(
+                        "ACP native Stop settlement is pending; prompt was not submitted".into(),
+                    )))
                 }
-                return Err(NexusError::Adapter(
-                    "ACP native Stop settlement is pending; prompt was not submitted".into(),
-                )
-                .into());
-            }
-            let sent = protocol
-                .send_legacy_request(
-                    &connection,
-                    PromptRequest::new(
-                        session_id,
-                        vec![ContentBlock::Text(TextContent::new(prompt))],
-                    ),
-                )
-                .map_err(|err| {
-                    if !strict && is_transient_acp_admission_refusal(&err) {
-                        AdapterInjectError::Deferred {
-                            reason: format!(
-                                "native ACP prompt admission deferred: {}",
+            } else {
+                protocol
+                    .send_legacy_request(
+                        &connection,
+                        PromptRequest::new(
+                            session_id,
+                            vec![ContentBlock::Text(TextContent::new(prompt))],
+                        ),
+                    )
+                    .map_err(|err| {
+                        if !strict && is_transient_acp_admission_refusal(&err) {
+                            AdapterInjectError::Deferred {
+                                reason: format!(
+                                    "native ACP prompt admission deferred: {}",
+                                    err.message
+                                ),
+                                retry_after_ms: Some(1_000),
+                            }
+                        } else {
+                            AdapterInjectError::Contract(NexusError::Adapter(format!(
+                                "native ACP prompt admission refused: {}",
                                 err.message
-                            ),
-                            retry_after_ms: Some(1_000),
+                            )))
                         }
-                    } else {
-                        AdapterInjectError::Contract(NexusError::Adapter(format!(
-                            "native ACP prompt admission refused: {}",
-                            err.message
-                        )))
-                    }
-                })?;
-            if evidence.owner == owner && evidence.state != TurnState::Unavailable {
-                evidence.submitted(sent.id());
+                    })
+                    .map(|sent| {
+                        if evidence.owner == owner && evidence.state != TurnState::Unavailable {
+                            evidence.submitted(sent.id());
+                        }
+                        let id = serde_json::to_value(sent.id()).expect("SDK request id serializes");
+                        metadata.register_prompt(&model_owner, id.clone(), &acp_session);
+                        let pending = PendingMetadataRequest::new(
+                            self.model_metadata.clone(),
+                            model_owner.clone(),
+                            id,
+                        );
+                        (sent, pending)
+                    })
             }
-            let id = serde_json::to_value(sent.id()).expect("SDK request id serializes");
-            metadata.register_prompt(&model_owner, id.clone(), &acp_session);
-            let pending = PendingMetadataRequest::new(self.model_metadata.clone(), model_owner, id);
-            (sent, pending)
+        };
+        let (prompt_turn, _pending_metadata) = match send_result {
+            Ok(pair) => {
+                if let Some(guard) = manual_compaction_guard.as_ref() {
+                    guard.emit_started();
+                }
+                pair
+            }
+            Err(err) => {
+                if let Some(guard) = manual_compaction_guard.as_mut() {
+                    guard.disarm();
+                }
+                return Err(err);
+            }
         };
         let steers_guard = ActiveTurnSteersGuard::arm(Arc::clone(&self.active_turn_steers));
         if let Some(event) = accepted_event {
@@ -4096,101 +4519,103 @@ impl AcpEngine {
         //   (3) inactivity timeout (zero stream updates or steers for `timeout` → error, never hang).
         let timeout = self.turn_timeout_override.unwrap_or_else(turn_timeout);
         let quiescence = quiescence_window();
-        let mut prompt_response = Box::pin(prompt_turn.block_task());
-        let prompt_outcome = async {
-            if strict {
-                TurnEnd::Response(prompt_response.await)
-            } else if require_terminal_response && is_queue_backed_harness(self.harness.as_ref()) {
-                tokio::select! {
-                    // Canonical Hermes completion remains preferred when available.
-                    response = &mut prompt_response => {
-                        let deferred = response.as_ref().is_ok_and(|response| {
-                            response.usage.is_none() && activity.has_hermes_busy_queue_ack()
-                        });
-                        if deferred {
-                            // Hermes acknowledged only its volatile busy-session queue. Keep the
-                            // Nexus obligation unsettled until Hermes emits the exact user prompt
-                            // at queue promotion, then require new model output after that causal
-                            // boundary. A daemon restart before promotion cancels this wait and the
-                            // durable obligation is replayed into the resurrected harness.
-                            let promoted_at = wait_for_prompt_promotion(
-                                &activity,
-                                &expected_prompt,
-                            ).await;
-                            wait_for_model_quiescence(
-                                &activity,
-                                promoted_at,
-                                quiescence,
-                            ).await;
-                            TurnEnd::Quiescent
-                        } else {
-                            TurnEnd::Response(response)
-                        }
-                    },
-                    // Hermes 0.17 can render the completed model turn yet never answer
-                    // `session/prompt`. A real model update followed by silence proves that the
-                    // recipient processed the delivery. Synthetic accepted-input does not advance
-                    // `model_events`, so an empty/provider-rejected turn cannot take this path.
-                    () = wait_for_model_quiescence(
-                        &activity,
-                        model_events_before,
-                        quiescence,
-                    ) => TurnEnd::Quiescent,
-                }
-            } else if require_terminal_response
-                && is_quiescence_compat_harness(self.harness.as_ref())
-            {
-                tokio::select! {
-                    // Canonical completion remains preferred when available.
-                    response = &mut prompt_response => TurnEnd::Response(response),
-                    // The pinned compatibility bridge can stream a complete model turn yet never
-                    // answer `session/prompt`. A new renderable model event followed by silence is
-                    // recipient-side evidence for this exact observed delivery; the synthetic
-                    // accepted-input event does not advance `model_events`.
-                    () = wait_for_model_quiescence(
-                        &activity,
-                        model_events_before,
-                        quiescence,
-                    ) => TurnEnd::Quiescent,
-                }
-            } else if require_terminal_response {
-                // Other durable bus deliveries require the authoritative ACP terminal response.
-                // The ACP bridge has one bounded handoff exception: after cancel + replace it
-                // can append the replacement prompt, answer the cancelled request with a machine
-                // diagnostic, then stream the replacement model turn. Never retry that already-
-                // appended prompt; require a new real model event and quiescence instead.
-                let response = prompt_response.await;
-                if response
-                    .as_ref()
-                    .err()
-                    .is_some_and(is_interrupted_prompt_handoff)
+        let mut prompt_response = TrackedPromptFuture::new(prompt_turn.block_task());
+        let outcome = {
+            let prompt_outcome = async {
+                if strict {
+                    TurnEnd::Response((&mut prompt_response).await)
+                } else if require_terminal_response && is_queue_backed_harness(self.harness.as_ref()) {
+                    tokio::select! {
+                        // Canonical Hermes completion remains preferred when available.
+                        response = &mut prompt_response => {
+                            let deferred = response.as_ref().is_ok_and(|response| {
+                                response.usage.is_none() && activity.has_hermes_busy_queue_ack()
+                            });
+                            if deferred {
+                                // Hermes acknowledged only its volatile busy-session queue. Keep the
+                                // Nexus obligation unsettled until Hermes emits the exact user prompt
+                                // at queue promotion, then require new model output after that causal
+                                // boundary. A daemon restart before promotion cancels this wait and the
+                                // durable obligation is replayed into the resurrected harness.
+                                let promoted_at = wait_for_prompt_promotion(
+                                    &activity,
+                                    &expected_prompt,
+                                ).await;
+                                wait_for_model_quiescence(
+                                    &activity,
+                                    promoted_at,
+                                    quiescence,
+                                ).await;
+                                TurnEnd::Quiescent
+                            } else {
+                                TurnEnd::Response(response)
+                            }
+                        },
+                        // Hermes 0.17 can render the completed model turn yet never answer
+                        // `session/prompt`. A real model update followed by silence proves that the
+                        // recipient processed the delivery. Synthetic accepted-input does not advance
+                        // `model_events`, so an empty/provider-rejected turn cannot take this path.
+                        () = wait_for_model_quiescence(
+                            &activity,
+                            model_events_before,
+                            quiescence,
+                        ) => TurnEnd::Quiescent,
+                    }
+                } else if require_terminal_response
+                    && is_quiescence_compat_harness(self.harness.as_ref())
                 {
-                    wait_for_model_quiescence(&activity, model_events_before, quiescence).await;
-                    TurnEnd::InterruptedPromptHandoff
+                    tokio::select! {
+                        // Canonical completion remains preferred when available.
+                        response = &mut prompt_response => TurnEnd::Response(response),
+                        // The pinned compatibility bridge can stream a complete model turn yet never
+                        // answer `session/prompt`. A new renderable model event followed by silence is
+                        // recipient-side evidence for this exact observed delivery; the synthetic
+                        // accepted-input event does not advance `model_events`.
+                        () = wait_for_model_quiescence(
+                            &activity,
+                            model_events_before,
+                            quiescence,
+                        ) => TurnEnd::Quiescent,
+                    }
+                } else if require_terminal_response {
+                    // Other durable bus deliveries require the authoritative ACP terminal response.
+                    // The ACP bridge has one bounded handoff exception: after cancel + replace it
+                    // can append the replacement prompt, answer the cancelled request with a machine
+                    // diagnostic, then stream the replacement model turn. Never retry that already-
+                    // appended prompt; require a new real model event and quiescence instead.
+                    let response = (&mut prompt_response).await;
+                    if response
+                        .as_ref()
+                        .err()
+                        .is_some_and(is_interrupted_prompt_handoff)
+                    {
+                        wait_for_model_quiescence(&activity, model_events_before, quiescence).await;
+                        TurnEnd::InterruptedPromptHandoff
+                    } else {
+                        TurnEnd::Response(response)
+                    }
                 } else {
-                    TurnEnd::Response(response)
+                    tokio::select! {
+                        // (1) Canonical: the prompt request was answered. This is the authoritative end.
+                        response = &mut prompt_response => TurnEnd::Response(response),
+                        // (2) Legacy/direct-drive fallback: content streamed, then the bridge fell
+                        // silent. Never used by the observed durable bus-delivery seam.
+                        () = wait_for_quiescence(&activity, quiescence) => TurnEnd::Quiescent,
+                    }
                 }
-            } else {
-                tokio::select! {
-                    // (1) Canonical: the prompt request was answered. This is the authoritative end.
-                    response = &mut prompt_response => TurnEnd::Response(response),
-                    // (2) Legacy/direct-drive fallback: content streamed, then the bridge fell
-                    // silent. Never used by the observed durable bus-delivery seam.
-                    () = wait_for_quiescence(&activity, quiescence) => TurnEnd::Quiescent,
+            };
+            let mut prompt_outcome = std::pin::pin!(prompt_outcome);
+            tokio::select! {
+                biased;
+                turn_end = &mut prompt_outcome => Ok(turn_end),
+                () = self.wait_for_cancel_after(cancel_generation) => {
+                    match tokio::time::timeout(self.cancel_settle_grace, &mut prompt_outcome).await {
+                        Ok(turn_end) => Ok(turn_end),
+                        Err(_) => Ok(TurnEnd::Cancelled),
+                    }
                 }
+                () = wait_for_inactivity_timeout(&activity, timeout) => Err(()),
             }
-        };
-        let mut prompt_outcome = std::pin::pin!(prompt_outcome);
-        let outcome = tokio::select! {
-            biased;
-            turn_end = &mut prompt_outcome => Ok(turn_end),
-            () = self.wait_for_cancel_after(cancel_generation) => {
-                match tokio::time::timeout(self.cancel_settle_grace, &mut prompt_outcome).await {
-                    Ok(turn_end) => Ok(turn_end),
-                    Err(_) => Ok(TurnEnd::Cancelled),
-                }
-            }
-            () = wait_for_inactivity_timeout(&activity, timeout) => Err(()),
         };
         let outcome = if outcome.is_ok() {
             match steers_guard
@@ -4216,17 +4641,33 @@ impl AcpEngine {
         let buffered = activity.buffered_len();
         let model_events = activity.model_events().saturating_sub(model_events_before);
         let (result, turn_event, turn_payload) = match outcome {
-            // Hard ceiling tripped. Fail the turn so the caller re-parks instead of wedging here
-            // forever; durable delivery must never infer success from buffered content.
+            // Hard ceiling tripped. Cancel the stalled ACP turn so the bridge stops wedging its
+            // session queue, then fail the turn and release `turn_lock` so later messages flow.
             Err(_) => {
+                let cancel_sent = cancel_timed_out_turn(
+                    &self.conn,
+                    &self.model_metadata,
+                    &self.updates,
+                    &model_owner,
+                    acp_session.as_ref(),
+                )
+                .await;
+                if cancel_sent && prompt_response.is_pending() {
+                    let settle_grace = TIMEOUT_CANCEL_SETTLE_GRACE.min(self.cancel_settle_grace);
+                    prompt_response.settle_if_pending(settle_grace).await;
+                }
                 warn!(
                     target: "nexus_agent::acp",
                     acp_session = %acp_session,
                     timeout_secs = timeout.as_secs(),
                     buffered_chunks = buffered,
                     require_terminal_response,
-                    "ACP session/prompt timed out without permitted turn-completion evidence"
+                    cancel_sent,
+                    "ACP session/prompt timed out without model progress; sent session/cancel and releasing turn lock"
                 );
+                if let Some(guard) = manual_compaction_guard.as_mut() {
+                    guard.set_detail("Compaction timed out.");
+                }
                 (
                     Err(AdapterInjectError::CompletionTimeout {
                         origin: acp_completion_source(self.harness.as_ref()),
@@ -4235,6 +4676,7 @@ impl AcpEngine {
                     serde_json::json!({
                         "nativeSessionId": acp_session.as_ref(),
                         "errorKind": "timeout",
+                        "cancelSent": cancel_sent,
                     }),
                 )
             }
@@ -4334,6 +4776,9 @@ impl AcpEngine {
             }
             Ok(TurnEnd::Response(Err(e))) => {
                 warn!(target: "nexus_agent::acp", acp_session = %acp_session, error = %e, "ACP session/prompt failed");
+                if let Some(guard) = manual_compaction_guard.as_mut() {
+                    guard.set_detail(e.to_string());
+                }
                 let classified = self.harness.clone().and_then(|harness| {
                     let source = format!("{harness}.acp.prompt_error");
                     classify_acp_prompt_error(harness, &e, &source)
@@ -4485,6 +4930,18 @@ impl AcpEngine {
             }
         }
 
+        // -1. Guard against bare `/` and unadvertised leading-slash prompts BEFORE acquiring
+        //     `prompt_dispatch_lock` or `turn_lock` (T-1852). 0 locks, 0 wire frames on refusal.
+        let prompt = match self.guard_acp_prompt(prompt, false) {
+            Ok(text) => text,
+            Err(reason) => {
+                return PromptAcceptanceOutcome::RejectedBeforeWrite(ContractError {
+                    code: codes::INVALID_PARAMS,
+                    message: reason,
+                });
+            }
+        };
+
         // 0. Serialize prompt dispatch against any in-flight `cancel_active_turn` settlement or
         //    mid-turn steer write before checking `turn_lock`. Strictly outside `turn_lock`.
         let dispatch_guard = self.prompt_dispatch_lock.lock().await;
@@ -4619,8 +5076,11 @@ impl AcpEngine {
             }
             let req_id = serde_json::to_value(&prompt_req_id).expect("SDK request id serializes");
             metadata.register_prompt(&model_owner, req_id.clone(), &acp_session);
-            let pending_metadata =
-                PendingMetadataRequest::new(self.model_metadata.clone(), model_owner, req_id);
+            let pending_metadata = PendingMetadataRequest::new(
+                self.model_metadata.clone(),
+                model_owner.clone(),
+                req_id,
+            );
 
             // Drop engine locks in reverse order BEFORE invoking session handoff (still holding
             // Agent.sessions, store.write_lock, and turn_lock!).
@@ -4650,6 +5110,8 @@ impl AcpEngine {
                 token: relay_token,
             };
             let steers_guard = ActiveTurnSteersGuard::arm(Arc::clone(&self.active_turn_steers));
+            let conn_ref = Arc::clone(&self.conn);
+            let model_metadata_ref = Arc::clone(&self.model_metadata);
             let updates = Arc::clone(&self.updates);
             let evidence_ref = Arc::clone(&self.evidence);
             let cancel_gen_ref = Arc::clone(&self.cancel_generation);
@@ -4750,59 +5212,61 @@ impl AcpEngine {
                 }
 
                 // Phase 2: Bounded native completion wait (independent of projection sink!).
-                let mut prompt_response = Box::pin(prompt_turn.block_task());
-                let prompt_outcome = async {
-                    if is_queue_backed_harness(harness.as_ref()) {
-                        tokio::select! {
-                            response = &mut prompt_response => {
-                                let deferred = response.as_ref().is_ok_and(|response| {
-                                    response.usage.is_none() && updates.has_hermes_busy_queue_ack()
-                                });
-                                if deferred {
-                                    let promoted_at = wait_for_prompt_promotion(&updates, &expected_prompt).await;
-                                    wait_for_model_quiescence(&updates, promoted_at, quiescence).await;
+                let mut prompt_response = TrackedPromptFuture::new(prompt_turn.block_task());
+                let outcome = {
+                    let prompt_outcome = async {
+                        if is_queue_backed_harness(harness.as_ref()) {
+                            tokio::select! {
+                                response = &mut prompt_response => {
+                                    let deferred = response.as_ref().is_ok_and(|response| {
+                                        response.usage.is_none() && updates.has_hermes_busy_queue_ack()
+                                    });
+                                    if deferred {
+                                        let promoted_at = wait_for_prompt_promotion(&updates, &expected_prompt).await;
+                                        wait_for_model_quiescence(&updates, promoted_at, quiescence).await;
+                                        TurnEnd::Quiescent
+                                    } else {
+                                        TurnEnd::Response(response)
+                                    }
+                                }
+                                () = wait_for_model_quiescence(&updates, model_events_before, quiescence) => {
                                     TurnEnd::Quiescent
-                                } else {
-                                    TurnEnd::Response(response)
                                 }
                             }
-                            () = wait_for_model_quiescence(&updates, model_events_before, quiescence) => {
-                                TurnEnd::Quiescent
+                        } else if is_quiescence_compat_harness(harness.as_ref()) {
+                            tokio::select! {
+                                response = &mut prompt_response => TurnEnd::Response(response),
+                                () = wait_for_model_quiescence(&updates, model_events_before, quiescence) => {
+                                    TurnEnd::Quiescent
+                                }
                             }
-                        }
-                    } else if is_quiescence_compat_harness(harness.as_ref()) {
-                        tokio::select! {
-                            response = &mut prompt_response => TurnEnd::Response(response),
-                            () = wait_for_model_quiescence(&updates, model_events_before, quiescence) => {
-                                TurnEnd::Quiescent
-                            }
-                        }
-                    } else {
-                        let response = prompt_response.await;
-                        if response
-                            .as_ref()
-                            .err()
-                            .is_some_and(is_interrupted_prompt_handoff)
-                        {
-                            wait_for_model_quiescence(&updates, model_events_before, quiescence)
-                                .await;
-                            TurnEnd::InterruptedPromptHandoff
                         } else {
-                            TurnEnd::Response(response)
+                            let response = (&mut prompt_response).await;
+                            if response
+                                .as_ref()
+                                .err()
+                                .is_some_and(is_interrupted_prompt_handoff)
+                            {
+                                wait_for_model_quiescence(&updates, model_events_before, quiescence)
+                                    .await;
+                                TurnEnd::InterruptedPromptHandoff
+                            } else {
+                                TurnEnd::Response(response)
+                            }
                         }
-                    }
-                };
-                let mut prompt_outcome = std::pin::pin!(prompt_outcome);
-                let outcome = tokio::select! {
-                    biased;
-                    turn_end = &mut prompt_outcome => Ok(turn_end),
-                    () = wait_for_cancel_after_shared(&cancel_gen_ref, &cancel_notify, cancel_generation) => {
-                        match tokio::time::timeout(cancel_settle_grace, &mut prompt_outcome).await {
-                            Ok(turn_end) => Ok(turn_end),
-                            Err(_) => Ok(TurnEnd::Cancelled),
+                    };
+                    let mut prompt_outcome = std::pin::pin!(prompt_outcome);
+                    tokio::select! {
+                        biased;
+                        turn_end = &mut prompt_outcome => Ok(turn_end),
+                        () = wait_for_cancel_after_shared(&cancel_gen_ref, &cancel_notify, cancel_generation) => {
+                            match tokio::time::timeout(cancel_settle_grace, &mut prompt_outcome).await {
+                                Ok(turn_end) => Ok(turn_end),
+                                Err(_) => Ok(TurnEnd::Cancelled),
+                            }
                         }
+                        () = wait_for_inactivity_timeout(&updates, timeout) => Err(()),
                     }
-                    () = wait_for_inactivity_timeout(&updates, timeout) => Err(()),
                 };
                 // Drain every registered mid-turn `steer_via_prompt` waiter and atomically disarm
                 // `active_turn_steers` BEFORE closing `relay_guard`, emitting `TurnEnd`, or
@@ -4830,14 +5294,43 @@ impl AcpEngine {
 
                 let model_events = updates.model_events().saturating_sub(model_events_before);
                 let terminal = match outcome {
-                    Err(_) => super::TurnTerminalOutcome::Error {
-                        reason: super::TurnErrorReason::Timeout,
-                        code: codes::INTERNAL_ERROR,
-                        message: format!(
-                            "ACP session/prompt timed out after {}s",
-                            timeout.as_secs()
-                        ),
-                    },
+                    Err(_) => {
+                        let cancel_sent = cancel_timed_out_turn(
+                            &conn_ref,
+                            &model_metadata_ref,
+                            &updates,
+                            &model_owner,
+                            acp_session.as_ref(),
+                        )
+                        .await;
+                        if cancel_sent && prompt_response.is_pending() {
+                            let settle_grace =
+                                TIMEOUT_CANCEL_SETTLE_GRACE.min(cancel_settle_grace);
+                            prompt_response.settle_if_pending(settle_grace).await;
+                        }
+                        warn!(
+                            target: "nexus_agent::acp",
+                            acp_session = %acp_session,
+                            timeout_secs = timeout.as_secs(),
+                            cancel_sent,
+                            "ACP session/prompt timed out without model progress; sent session/cancel and releasing turn lock"
+                        );
+                        super::TurnTerminalOutcome::Error {
+                            reason: super::TurnErrorReason::Timeout,
+                            code: codes::INTERNAL_ERROR,
+                            message: if cancel_sent {
+                                format!(
+                                    "ACP session/prompt timed out after {}s without model progress (session/cancel sent)",
+                                    timeout.as_secs()
+                                )
+                            } else {
+                                format!(
+                                    "ACP session/prompt timed out after {}s without model progress",
+                                    timeout.as_secs()
+                                )
+                            },
+                        }
+                    }
                     Ok(TurnEnd::Response(Ok(response))) => {
                         if response.stop_reason
                             == agent_client_protocol::schema::v1::StopReason::Cancelled
@@ -5255,14 +5748,49 @@ fn permission_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Forward harness stderr lines to the tracing log (best-effort).
-async fn drain_stderr(stderr: tokio::process::ChildStderr) {
+/// Callback invoked for each non-empty stderr line emitted by a headless ACP harness process:
+/// `(harness, agent_id, session_id, line)`.
+pub type HarnessStderrObserver =
+    Arc<dyn Fn(&str, Option<&str>, Option<&str>, &str) + Send + Sync>;
+
+static HARNESS_STDERR_OBSERVER: std::sync::RwLock<Option<HarnessStderrObserver>> =
+    std::sync::RwLock::new(None);
+
+/// Register (or clear) the daemon-level headless harness stderr observer (T-1738).
+pub fn set_harness_stderr_observer(observer: Option<HarnessStderrObserver>) {
+    if let Ok(mut slot) = HARNESS_STDERR_OBSERVER.write() {
+        *slot = observer;
+    }
+}
+
+/// Forward harness stderr lines to the tracing log with agent/session/harness attribution (best-effort),
+/// and notify any registered daemon stderr observer (T-1738).
+async fn drain_stderr(
+    stderr: tokio::process::ChildStderr,
+    harness: String,
+    agent_id: Option<String>,
+    session_id: Option<String>,
+) {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let mut lines = BufReader::new(stderr).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let trimmed = line.trim();
         if !trimmed.is_empty() {
-            warn!(target: "nexus_agent::harness", stderr = trimmed, "harness stderr");
+            warn!(
+                target: "nexus_agent::harness",
+                harness = %harness,
+                agent_id = agent_id.as_deref().unwrap_or(""),
+                session_id = session_id.as_deref().unwrap_or(""),
+                stderr = trimmed,
+                "harness stderr"
+            );
+            let observer = HARNESS_STDERR_OBSERVER
+                .read()
+                .ok()
+                .and_then(|slot| slot.clone());
+            if let Some(cb) = observer {
+                cb(&harness, agent_id.as_deref(), session_id.as_deref(), trimmed);
+            }
         }
     }
 }
@@ -5301,9 +5829,11 @@ async fn record_settled_permission_audit(
     settled_record_timeout: Duration,
 ) {
     let audit = one_shot.audit_record(final_outcome, permission_now_ms());
+    let trace_id = nexus_common::new_trace_id();
     tracing::dispatcher::with_default(log_dispatch, || {
         info!(
             target: nexus_common::log::ACP_PERMISSION_AUDIT_TARGET,
+            trace_id = %trace_id,
             request_id = %audit.request_id,
             harness = %audit.harness,
             session = %audit.session_id,
@@ -5343,6 +5873,7 @@ async fn record_settled_permission_audit(
                 tracing::dispatcher::with_default(log_dispatch, || {
                     warn!(
                         target: nexus_common::log::ACP_PERMISSION_AUDIT_TARGET,
+                        trace_id = %trace_id,
                         request_id = %audit.request_id,
                         state = ?audit.state,
                         error = %err,
@@ -5354,6 +5885,7 @@ async fn record_settled_permission_audit(
                 tracing::dispatcher::with_default(log_dispatch, || {
                     warn!(
                         target: nexus_common::log::ACP_PERMISSION_AUDIT_TARGET,
+                        trace_id = %trace_id,
                         request_id = %audit.request_id,
                         state = ?audit.state,
                         timeout_ms = settled_record_timeout.as_millis() as u64,
@@ -5806,17 +6338,48 @@ async fn run_connection(
                     if facts.connection == connection_owner {
                         if let Dispatch::Response(result, router) = &dispatch {
                             if router.method() == "session/prompt" {
-                                let (resolved, completed, cancelled) = result.as_ref().ok()
-                                    .and_then(|value| serde_json::from_value::<PromptResponse>(value.clone()).ok())
+                                let request_id = router.id();
+                                let matches_active_stop = facts.native_stop.as_ref().is_some_and(
+                                    |stop| {
+                                        stop.connection == facts.connection
+                                            && stop.owner == facts.owner
+                                            && stop.request == request_id
+                                    },
+                                );
+                                let (resolved, completed, cancelled) = match result {
+                                    Ok(value) => serde_json::from_value::<PromptResponse>(
+                                        value.clone(),
+                                    )
                                     .map_or((true, false, false), |response| {
-                                        let cancelled = response.stop_reason == agent_client_protocol::schema::v1::StopReason::Cancelled;
-                                        let queue_only_ack = !cancelled && queue_backed && response.usage.is_none() && facts.queue_ack;
+                                        let cancelled = response.stop_reason
+                                            == agent_client_protocol::schema::v1::StopReason::Cancelled;
+                                        let queue_only_ack = !cancelled
+                                            && queue_backed
+                                            && response.usage.is_none()
+                                            && facts.queue_ack;
                                         // Cancelled is a canonical terminal for this exact request,
                                         // even though strict delivery must still reject its outcome.
                                         // Sending cancel alone never reaches this response boundary.
                                         (!queue_only_ack, !queue_only_ack, cancelled)
-                                    });
-                                let request_id = router.id();
+                                    }),
+                                    Err(err) => {
+                                        let code: i32 = err.code.into();
+                                        let lower_msg = err.message.to_ascii_lowercase();
+                                        let explicit_cancel_error = matches_active_stop
+                                            && (code == -32800
+                                                || lower_msg.contains("cancel")
+                                                || lower_msg.contains("abort")
+                                                || lower_msg.contains("interrupt"));
+                                        if explicit_cancel_error {
+                                            // Explicit JSON-RPC cancellation error to the exact
+                                            // stopped prompt (e.g. -32800 Request cancelled) is a
+                                            // canonical terminal cancellation for that turn.
+                                            (true, true, true)
+                                        } else {
+                                            (true, false, false)
+                                        }
+                                    }
+                                };
                                 let matched_cancelled = cancelled
                                     && facts.state != TurnState::Unavailable
                                     && facts.current_request.as_ref() == Some(&request_id);
@@ -5856,6 +6419,10 @@ async fn run_connection(
                 let lifecycle_recorder = lifecycle_recorder.clone();
                 async move |notification: SessionNotification, _cx: ConnectionTo<Agent>| {
                     if !protocol.allows_primary_projection(&notification.session_id.to_string()) { return Ok(()); }
+                    {
+                        let mut facts = evidence.lock().unwrap();
+                        facts.observe_session_update(&connection_owner, &notification.update);
+                    }
                     if queue_backed {
                         if let SessionUpdate::AgentMessageChunk(chunk) = &notification.update {
                             if let ContentBlock::Text(text) = &chunk.content {
@@ -6262,9 +6829,11 @@ async fn run_connection(
                     } else {
                         "permission"
                     };
+                    let trace_id = nexus_common::new_trace_id();
                     tracing::dispatcher::with_default(&log_dispatch, || {
                         warn!(
                             target: nexus_common::log::ACP_PERMISSION_AUDIT_TARGET,
+                            trace_id = %trace_id,
                             request_kind,
                             harness = %harness_name,
                             session = %request.session_id.0,
@@ -6645,3 +7214,7 @@ async fn resolve_acp_spawn_command(
 #[cfg(all(test))]
 #[path = "../../tests/unit/adapter_engine.rs"]
 mod tests;
+
+#[cfg(all(test))]
+#[path = "../../tests/unit/codex_acp_compaction.rs"]
+mod codex_acp_compaction_tests;

@@ -12,6 +12,13 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
+import {
+  findEnabledPluginByCapability,
+  resolvePluginStateDir,
+} from "../registry/pluginLookup";
+
+export const MCP_HUB_DISCOVERY_FILE_ENV = "NEXUS_MCP_HUB_DISCOVERY_FILE";
+export const MCP_HUB_CAPABILITY = "mcp.hub";
 
 export interface McpHubEndpoint {
   /** Loopback control base URL, without a trailing slash (e.g. `http://127.0.0.1:4102`). */
@@ -70,9 +77,37 @@ export interface DiscoveryOptions {
   env?: NodeJS.ProcessEnv;
   /** Overrides `$NEXUS_HOME`; defaults to the env value or `~/.nexus`. */
   nexusHome?: string;
+  /** Explicit path to the hub discovery file (bypasses plugin registry lookup). */
+  discoveryPath?: string;
+  /** Optional diagnostic callback invoked when registry-based hub discovery fails closed. */
+  onDiagnostic?: (event: {
+    event: string;
+    reason: string;
+    capability: string;
+    nexusHome: string;
+    pluginId?: string;
+  }) => void;
 }
 
-/** Build the production resolver over env override → `$NEXUS_HOME/mcp-hub/hub.json`. */
+function warnDiscoveryUnavailable(
+  options: DiscoveryOptions,
+  details: { reason: string; nexusHome: string; pluginId?: string },
+): void {
+  const payload = {
+    component: "gateway.mcp",
+    level: "warn",
+    event: "gateway.mcp_hub.discovery_unavailable",
+    capability: MCP_HUB_CAPABILITY,
+    ...details,
+  };
+  if (options.onDiagnostic) {
+    options.onDiagnostic(payload);
+    return;
+  }
+  process.stderr.write(`${JSON.stringify(payload)}\n`);
+}
+
+/** Build the production resolver over env override -> registered `mcp.hub` plugin stateDir. */
 export function createMcpHubDiscovery(options: DiscoveryOptions = {}): McpHubEndpointResolver {
   return async () => {
     const env = options.env ?? process.env;
@@ -86,7 +121,27 @@ export function createMcpHubDiscovery(options: DiscoveryOptions = {}): McpHubEnd
     }
 
     const home = options.nexusHome ?? (env.NEXUS_HOME?.trim() || join(homedir(), ".nexus"));
-    const discoveryPath = join(home, "mcp-hub", "hub.json");
+    let discoveryPath = options.discoveryPath?.trim() || env[MCP_HUB_DISCOVERY_FILE_ENV]?.trim() || "";
+    if (!discoveryPath) {
+      const plugin = findEnabledPluginByCapability(home, MCP_HUB_CAPABILITY);
+      if (!plugin) {
+        warnDiscoveryUnavailable(options, {
+          reason: "no_enabled_plugin_with_capability",
+          nexusHome: home,
+        });
+        return null;
+      }
+      const stateDir = resolvePluginStateDir(home, plugin);
+      if (!stateDir) {
+        warnDiscoveryUnavailable(options, {
+          reason: "invalid_or_null_state_dir",
+          nexusHome: home,
+          pluginId: plugin.id,
+        });
+        return null;
+      }
+      discoveryPath = join(stateDir, "hub.json");
+    }
     const raw = await readSmallFile(discoveryPath);
     if (raw === null) return null;
     let doc: Record<string, unknown>;

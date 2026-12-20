@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,12 +23,12 @@ from .gap_codec import (
     gap_refill_batch_identity,
     validate_gap,
 )
-from .hook_codec import (CHUNK_KIND, KIND, agent_recording_identity, decode_records,
+from .hook_codec import (CHUNK_KIND, KIND, agent_recording_identity, batch_identity, decode_records,
                          encode_batch_records, multi_batch_identity, recording_identity,
                          source_identity)
 from .native import CAPABILITY, EvidenceRecorder, frozen_batch, load_native, native_call
 from .pipeline import Pipeline, RECEIPT_KIND
-from .pipeline_codec import _token, validate_binding
+from .pipeline_codec import _token, strip_record_timestamp, strip_record_timestamps, validate_binding
 from .protocol import (MAX_FRAME_BYTES, MAX_ROWS, RecorderError, checkpoint as validate_checkpoint,
                        decode_json, encode_response, fields, identifier, require, validate_batch,
                        validate_receipt, validate_version)
@@ -718,7 +719,8 @@ class HookRecorder(Pipeline):
                         and type(row.get("record")) is dict and row["record"].get("record_id") == row_id,
                         "receipt_mismatch")
                 records.append(row["record"])
-            require(encode_response(records) == encode_response(expected_records), "idempotency_conflict")
+            require(encode_response(strip_record_timestamps(records)) == encode_response(expected_records),
+                    "idempotency_conflict")
             require(indexed["checkpoint"] == checkpoint, "idempotency_conflict")
             return {"status": "already_committed", "receipt": indexed}
         finally:
@@ -872,8 +874,10 @@ class HookRecorder(Pipeline):
                         and type(row.get("record")) is dict and row["record"].get("record_id") == row_id,
                         "receipt_mismatch")
                 records.append(row["record"])
-            require(encode_response(records) == encode_response(expected_records), "idempotency_conflict")
-            return records, payload["previous_checkpoint"]
+            canonical = strip_record_timestamps(records)
+            require(encode_response(canonical) == encode_response(expected_records),
+                    "idempotency_conflict")
+            return canonical, payload["previous_checkpoint"]
         finally:
             native_call(handle.close)
 
@@ -1501,6 +1505,109 @@ class AgentEvidenceRecorder:
             return
         self.journal.save(batch, state["latest_receipt"])
 
+    def filter_uncommitted_records(
+        self,
+        records: list[dict],
+        *,
+        active_revision: int,
+    ) -> tuple[list[dict], list[dict]]:
+        """Partition records into (already_committed, uncommitted) against agent.pact.
+
+        Every record_id already present in agent.pact at active_revision must match
+        the candidate record byte-for-byte in canonical JSON. Any content mismatch or
+        half-present chunked event fails closed with idempotency_conflict.
+        """
+        if active_revision <= 0 or not records:
+            return [], list(records)
+        check_path(self.path)
+        native = load_native()
+        not_found_exc = getattr(native, "PactNotFound", None)
+        require(isinstance(not_found_exc, type) and issubclass(not_found_exc, BaseException), "native_unavailable")
+        handle = native_call(native.open_handle, self.path, "main")
+        try:
+            info = native_call(handle.info)
+            require(
+                info.get("source_file_identity") == self.binding["file_identity"]
+                and info.get("branch_id") == "main"
+                and type(info.get("revision")) is int
+                and info["revision"] >= active_revision,
+                "binding_mismatch",
+            )
+            already_committed: list[dict] = []
+            uncommitted: list[dict] = []
+            for rec in records:
+                rid = rec["record_id"]
+
+                def _probe(record_id: str = rid) -> Any:
+                    try:
+                        return handle.extension(record_id, at_revision=active_revision)
+                    except not_found_exc:
+                        return None
+
+                row = native_call(_probe)
+                if row is None:
+                    uncommitted.append(rec)
+                    continue
+                require(type(row) is dict and type(row.get("record")) is dict, "corrupt_evidence")
+                require(
+                    encode_response(strip_record_timestamp(row["record"])) == encode_response(rec),
+                    "idempotency_conflict",
+                )
+                already_committed.append(rec)
+        finally:
+            native_call(handle.close)
+        if already_committed and uncommitted:
+            committed_ids = {rec["record_id"] for rec in already_committed}
+            uncommitted_ids = {rec["record_id"] for rec in uncommitted}
+            for rec in records:
+                payload = rec.get("payload")
+                chunk_ids = payload.get("chunkIds") if type(payload) is dict else None
+                if type(chunk_ids) is list:
+                    if rec["record_id"] in committed_ids:
+                        require(all(cid in committed_ids for cid in chunk_ids), "idempotency_conflict")
+                    elif rec["record_id"] in uncommitted_ids:
+                        require(all(cid in uncommitted_ids for cid in chunk_ids), "idempotency_conflict")
+        return already_committed, uncommitted
+
+    def _replace_pending(self, batch: dict, predecessor: dict | None) -> None:
+        assert self.journal is not None
+        try:
+            atomic_json(
+                self.journal.path,
+                {
+                    "version": 1,
+                    "binding": self.binding,
+                    "batch": batch,
+                    "predecessor": predecessor,
+                },
+            )
+        except Exception:
+            self.journal.uncertain = True
+            raise RecorderError("storage_failure", "Journal persistence is uncertain; reopen required.") from None
+
+    @staticmethod
+    def _derive_reconcile_tail_batch_id(source: str, uncommitted: list[dict]) -> str:
+        kind_records = [rec for rec in uncommitted if rec.get("kind") == KIND]
+        if len(kind_records) == 1 and all(
+            rec.get("kind") in (KIND, CHUNK_KIND) for rec in uncommitted
+        ):
+            return kind_records[0]["record_id"]
+        if kind_records and len(kind_records) == len(uncommitted):
+            inv_ids: list[str] = []
+            for rec in kind_records:
+                payload = rec.get("payload")
+                event = payload.get("event") if type(payload) is dict else None
+                inv_id = event.get("invocationId") if type(event) is dict else None
+                if type(inv_id) is str:
+                    inv_ids.append(inv_id)
+                else:
+                    inv_ids = []
+                    break
+            if len(inv_ids) == len(kind_records):
+                return "hookb_" + hashlib.sha256(encode_response([source, inv_ids])).hexdigest()
+        tail_ids = [rec["record_id"] for rec in uncommitted]
+        return "hookb_" + hashlib.sha256(encode_response([source, tail_ids])).hexdigest()
+
     def reconcile(self) -> dict:
         assert self.journal is not None
         require(not self.journal.uncertain, "storage_failure")
@@ -1519,6 +1626,28 @@ class AgentEvidenceRecorder:
             predecessor = pending["predecessor"]
             checkpoint = predecessor["checkpoint"] if predecessor is not None else None
             require(batch["previous_checkpoint"] == checkpoint, "predecessor_mismatch")
+            already_committed, uncommitted = self.filter_uncommitted_records(
+                batch[self.batch_field],
+                active_revision=state["version"]["revision"],
+            )
+            if already_committed:
+                if not uncommitted:
+                    require(state["latest_receipt"] is not None, "receipt_mismatch")
+                    self.journal.clear()
+                    return {"status": "already_committed", "receipt": state["latest_receipt"]}
+                tail_batch_id = self._derive_reconcile_tail_batch_id(source, uncommitted)
+                batch = frozen_batch({
+                    "source": source,
+                    "batch_id": tail_batch_id,
+                    "expected": state["version"],
+                    "previous_checkpoint": checkpoint,
+                    "checkpoint": batch["checkpoint"],
+                    self.batch_field: uncommitted,
+                })
+                self._replace_pending(batch, state["latest_receipt"])
+                found = native_call(self.writer.lookup, source, batch["batch_id"])
+                if found is not None:
+                    self._receipt(found, source=source, batch=batch)
         else:
             self._receipt(found, source=source, batch=batch)
         result = native_call(getattr(self.writer, self.append_method), batch)
@@ -1731,8 +1860,10 @@ class AgentHookRecorder:
                     "receipt_mismatch",
                 )
                 records.append(row["record"])
-            require(encode_response(records) == encode_response(expected_records), "idempotency_conflict")
-            return records, payload["previous_checkpoint"]
+            canonical = strip_record_timestamps(records)
+            require(encode_response(canonical) == encode_response(expected_records),
+                    "idempotency_conflict")
+            return canonical, payload["previous_checkpoint"]
         finally:
             native_call(handle.close)
 
@@ -1807,6 +1938,31 @@ class AgentHookRecorder:
         checkpoint: str | None,
     ) -> dict:
         batch_id = multi_batch_identity(binding, normalized)
+        source = source_identity(binding)
+        state = self.recorder.status(source)
+        receipt = native_call(self.recorder.writer.lookup, source, batch_id)
+        if receipt is None and state["version"]["revision"] > 0:
+            already_committed, uncommitted = self.recorder.filter_uncommitted_records(
+                records,
+                active_revision=state["version"]["revision"],
+            )
+            if already_committed:
+                if not uncommitted:
+                    require(state["latest_receipt"] is not None, "receipt_mismatch")
+                    return {"status": "already_committed", "receipt": state["latest_receipt"]}
+                uncommitted_ids = {rec["record_id"] for rec in uncommitted}
+                remaining_events = [
+                    ev for ev in normalized
+                    if batch_identity(binding, ev) in uncommitted_ids
+                ]
+                require(len(remaining_events) > 0, "idempotency_conflict")
+                _, remaining_records = encode_batch_records(binding, remaining_events, self.generation)
+                require(
+                    encode_response(remaining_records) == encode_response(uncommitted),
+                    "idempotency_conflict",
+                )
+                batch_id = multi_batch_identity(binding, remaining_events)
+                records = remaining_records
         return self._commit_records_batch(binding, batch_id, records, checkpoint)
 
     def _find_gap(self, binding: dict, gap_id: str) -> dict | None:

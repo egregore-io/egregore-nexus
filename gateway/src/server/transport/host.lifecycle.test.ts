@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { windowsFixtureAcl } from "../../../test-fixtures/windowsTransportAuthority";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { createTransportHost, type TransportHost } from "./host";
 import * as manifests from "./manifest";
 
@@ -55,7 +56,7 @@ describe("transport host owned shutdown", { timeout: process.platform === "win32
 
   it.each(["crash-loop", "overflow"])("joins a held %s log without scheduling a post-stop restart", async (scenario) => {
     const fixture = await hostFixture(scenario);
-    const gate = holdCrashLog(fixture.db);
+    const gate = fixture.holdCrashLog();
     const timers = vi.spyOn(globalThis, "setTimeout");
     await fixture.host.start();
     await gate.entered;
@@ -70,8 +71,7 @@ describe("transport host owned shutdown", { timeout: process.platform === "win32
     expect(timers.mock.calls).toHaveLength(timerCount);
     expect(await fixture.starts()).toBe(1);
     expect(fixture.host.states()).toEqual([]);
-    const result = await fixture.db.execute("SELECT COUNT(*) AS count FROM logs WHERE scope = 'transport'");
-    expect(Number(result.rows[0]?.count)).toBe(1);
+    expect(fixture.logs).toHaveLength(1);
   });
 
   it("restarts after the same held authority resolves when not stopped", async () => {
@@ -94,8 +94,7 @@ describe("transport host owned shutdown", { timeout: process.platform === "win32
     gate.release();
     await vi.waitFor(async () => {
       expect(fixture.host.states()).toEqual([{ name: "fake", state: "disabled" }]);
-      const result = await fixture.db.execute("SELECT message FROM logs WHERE message = 'held authority rejected'");
-      expect(result.rows).toHaveLength(1);
+      expect(fixture.logs.filter((entry) => entry.message === "held authority rejected")).toHaveLength(1);
     }, waitOptions());
     expect(await fixture.starts()).toBe(1);
     expect(gate.calls()).toBe(2);
@@ -103,7 +102,7 @@ describe("transport host owned shutdown", { timeout: process.platform === "win32
 
   it("restarts after the same held crash log completes when not stopped", async () => {
     const fixture = await hostFixture();
-    const gate = holdCrashLog(fixture.db);
+    const gate = fixture.holdCrashLog();
     await fixture.host.start();
     await gate.entered;
     expect(await fixture.starts()).toBe(1);
@@ -115,7 +114,7 @@ describe("transport host owned shutdown", { timeout: process.platform === "win32
   it.each(["crash-loop", "overflow"])("surfaces an owned %s logging failure from stop", async (scenario) => {
     const fixture = await hostFixture(scenario);
     const failure = new Error("held log write failed");
-    const gate = holdCrashLog(fixture.db, failure);
+    const gate = fixture.holdCrashLog(failure);
     await fixture.host.start();
     await gate.entered;
     gate.release();
@@ -246,15 +245,46 @@ async function hostFixture(scenario = "crash-loop") {
   if (process.platform === "win32") await windowsFixtureAcl(home, "secure-tree");
   const db = createClient({ url: ":memory:" });
   await migrateGatewayStore(db);
+  await applyGatewayDurableTestSchema(db);
   let calls = 0;
   let nextDb: (() => Promise<Client>) | undefined;
-  const host = createTransportHost({ nexusHome: home, db: () => {
-    calls += 1;
-    const override = nextDb;
-    nextDb = undefined;
-    return override ? override() : db;
-  }, backoffBaseMs: 1 });
+  const logs: Array<{ level: string; transport: string; message: string }> = [];
+  let heldGate: ReturnType<typeof barrier> | undefined;
+  let heldFailure: Error | undefined;
+  let heldConsumed = false;
+  const host = createTransportHost({
+    nexusHome: home,
+    db: () => {
+      calls += 1;
+      const override = nextDb;
+      nextDb = undefined;
+      return override ? override() : db;
+    },
+    onLog: async (entry) => {
+      logs.push(entry);
+      if (heldGate && !heldConsumed) {
+        heldConsumed = true;
+        heldGate.enter();
+        await heldGate.released;
+        if (heldFailure) throw heldFailure;
+      }
+    },
+    backoffBaseMs: 1,
+  });
   fixtures.push({ root, db, host });
-  return { root, db, host, dbCalls: () => calls, nextDb: (override: () => Promise<Client>) => { nextDb = override; },
-    starts: async () => Number(await readFile(startCount, "utf8")) };
+  return {
+    root,
+    db,
+    host,
+    logs,
+    holdCrashLog: (failure?: Error) => {
+      heldGate = barrier();
+      heldFailure = failure;
+      heldConsumed = false;
+      return heldGate;
+    },
+    dbCalls: () => calls,
+    nextDb: (override: () => Promise<Client>) => { nextDb = override; },
+    starts: async () => Number(await readFile(startCount, "utf8")),
+  };
 }

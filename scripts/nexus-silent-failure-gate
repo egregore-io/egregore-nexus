@@ -1,0 +1,113 @@
+#!/usr/bin/env python3
+"""CI gate: fail on unannotated swallowed errors in proxy_control and Gateway.
+
+Checks:
+  1. `core/crates/nexus/src/daemon/proxy_control/**/*.rs`:
+     Every `let _ =` statement must carry a `SAFE-IGNORE: <reason>` comment on
+     the same line or the immediately preceding comment block.
+  2. `gateway/src/**/*.{ts,tsx,mjs,js}` (excluding `*.test.*` and `*.spec.*`):
+     No empty `catch {}` / `catch (e) {}` blocks without either executable
+     statements or an explanatory comment inside the catch body.
+"""
+
+from __future__ import annotations
+
+import argparse
+import pathlib
+import re
+import sys
+
+
+LET_DISCARD_RE = re.compile(r"\blet\s+_\s*=")
+SAFE_IGNORE_RE = re.compile(r"SAFE-IGNORE:\s*\S+")
+EMPTY_CATCH_RE = re.compile(r"\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}")
+
+
+def _has_safe_ignore_comment(lines: list[str], line_idx: int) -> bool:
+    """Return True if line_idx or the immediately preceding comment block has SAFE-IGNORE:."""
+    if SAFE_IGNORE_RE.search(lines[line_idx]):
+        return True
+    idx = line_idx - 1
+    while idx >= 0:
+        stripped = lines[idx].strip()
+        if not stripped:
+            return False
+        if stripped.startswith("//") or stripped.startswith("/*") or stripped.startswith("*"):
+            if SAFE_IGNORE_RE.search(stripped):
+                return True
+            idx -= 1
+            continue
+        return False
+    return False
+
+
+def check_proxy_control_rust(root: pathlib.Path) -> list[str]:
+    violations: list[str] = []
+    proxy_dir = root / "core" / "crates" / "nexus" / "src" / "daemon" / "proxy_control"
+    if not proxy_dir.is_dir():
+        return violations
+    for path in sorted(proxy_dir.rglob("*.rs")):
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for idx, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith("//"):
+                continue
+            if LET_DISCARD_RE.search(line) and not _has_safe_ignore_comment(lines, idx):
+                rel = path.relative_to(root)
+                violations.append(
+                    f"{rel}:{idx + 1}: unannotated `let _ =` (log/propagate the error or document with `// SAFE-IGNORE: <reason>`): {stripped}"
+                )
+    return violations
+
+
+def check_gateway_empty_catches(root: pathlib.Path) -> list[str]:
+    violations: list[str] = []
+    gw_src = root / "gateway" / "src"
+    if not gw_src.is_dir():
+        return violations
+    for path in sorted(gw_src.rglob("*")):
+        if not path.is_file():
+            continue
+        if path.suffix not in (".ts", ".tsx", ".mjs", ".js"):
+            continue
+        if ".test." in path.name or ".spec." in path.name:
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        for match in EMPTY_CATCH_RE.finditer(text):
+            line_no = text[: match.start()].count("\n") + 1
+            rel = path.relative_to(root)
+            snippet = match.group(0).replace("\n", " ")
+            violations.append(
+                f"{rel}:{line_no}: bare empty catch block `{snippet}` (log/handle the error or document why ignoring is safe)"
+            )
+    return violations
+
+
+def run_gate(root: pathlib.Path) -> list[str]:
+    violations: list[str] = []
+    violations.extend(check_proxy_control_rust(root))
+    violations.extend(check_gateway_empty_catches(root))
+    return violations
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Enforce zero unannotated silent failures.")
+    parser.add_argument(
+        "--root",
+        type=pathlib.Path,
+        default=pathlib.Path(__file__).resolve().parents[1],
+        help="Repository root to inspect.",
+    )
+    args = parser.parse_args(argv)
+    violations = run_gate(args.root.resolve())
+    if violations:
+        for item in violations:
+            print(f"ERROR: {item}", file=sys.stderr)
+        print(f"silent-failure gate FAILED ({len(violations)} violation(s))", file=sys.stderr)
+        return 1
+    print("silent-failure gate OK")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

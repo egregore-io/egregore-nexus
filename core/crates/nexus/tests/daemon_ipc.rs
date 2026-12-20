@@ -1063,6 +1063,36 @@ async fn query_call_routes_inside_daemon_without_creating_command_row() {
 }
 
 #[tokio::test]
+async fn pact_recorder_requires_operator_session_and_preserves_event_target() {
+    let state = state().await;
+    let request: DaemonIpcRequest = serde_json::from_value(serde_json::json!({
+        "version": DAEMON_IPC_PROTOCOL_VERSION, "token": "boot-token", "requestId": "pact-test",
+        "caller": {
+            "name": "pact-recorder", "project": "default", "kind": "human", "locality": "local",
+            "access": "local-operator", "tier": "admin", "sessionId": "local-operator"
+        },
+        "call": {"mode": "query", "method": "proxy.event", "params": {
+            "kind": "pact_recorded", "tier": "pact", "agentId": "a_1",
+            "sessionId": "s_1", "clientMessageId": "cm-wire-1", "ts": 9999
+        }}
+    }))
+    .unwrap();
+    let mut legacy = request.clone();
+    legacy.caller.as_mut().unwrap().session_id = None;
+    legacy.request_id = "pact-missing-session".into();
+    let denied = daemon_ipc::handle_request(&state, "boot-token", legacy).await;
+    assert_eq!(denied.error.unwrap().code, nexus_contracts::codes::UNAUTHORIZED);
+
+    let response = daemon_ipc::handle_request(&state, "boot-token", request).await;
+    assert!(response.error.is_none(), "{:?}", response.error);
+    let ack = response.result.unwrap();
+    assert_eq!(ack["accepted"], true);
+    assert_eq!(ack["sessionId"], "s_1");
+    assert_eq!(ack["state"], "in_context");
+    assert_eq!(ack["confirmedBy"], "pact");
+}
+
+#[tokio::test]
 async fn local_daemon_status_query_reads_store_inside_owner_process() {
     let state = state().await;
     let request = DaemonIpcRequest {

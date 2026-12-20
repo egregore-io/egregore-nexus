@@ -26,6 +26,7 @@ import { loadOrCreateNodeSigningIdentity } from "../peer/nodeIdentity";
 import { PEER_WS_PATH } from "../peer/protocol";
 import { GatewayChangeBus } from "../store/changeBus";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
 import { seedSignedUpOwner } from "../../test/ownerFixture";
 import { QUEUE_MODEL_SWITCH } from "../acp/session";
 import type { DeviceAuthoritySync } from "./coreSync";
@@ -102,6 +103,7 @@ async function setupNode() {
   const db = createClient({ url: pathToFileURL(join(folder, "gateway.db")).href });
   cleanups.push(() => db.close());
   await migrateGatewayStore(db);
+  await applyDomain2DurableTestSchema(db);
   await seedSignedUpOwner(db);
   await seedTestAgent(db);
 
@@ -670,6 +672,7 @@ describe("remote_access default-off toggle and device capability/stream enforcem
     const peerDb = createClient({ url: pathToFileURL(join(peerFolder, "peer.db")).href });
     cleanups.push(() => peerDb.close());
     await migrateGatewayStore(peerDb);
+    await applyDomain2DurableTestSchema(peerDb);
 
     const deskManager = new PeerLinkManager({
       db: () => env.db,
@@ -1618,6 +1621,7 @@ describe("remote_access default-off toggle and device capability/stream enforcem
     const peerDb = createClient({ url: pathToFileURL(join(peerFolder, "peer.db")).href });
     cleanups.push(() => peerDb.close());
     await migrateGatewayStore(peerDb);
+    await applyDomain2DurableTestSchema(peerDb);
 
     const deskManager = new PeerLinkManager({
       db: () => env.db,

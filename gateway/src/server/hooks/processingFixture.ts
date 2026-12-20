@@ -20,7 +20,7 @@ export function installedProcessingPython() {
     const wheel = readdirSync(join(directory, "wheels")).find(name => name.endsWith(".whl"))!;
     execFileSync(uv, ["pip", "install", "--offline", "--no-deps", "--python", executable, join(directory, "wheels", wheel)], settings);
     const venvPythonLib = readdirSync(join(directory, "venv/lib")).find(name => name.startsWith("python"))!;
-    for (const file of ["__init__.py", "hooks/__init__.py", "hooks/events.py", "hooks/runner.py"]) {
+    for (const file of ["__init__.py", "hooks/__init__.py", "hooks/events.py", "hooks/runner.py", "hooks/recording_event_kinds.json"]) {
       if (!readFileSync(join(directory, "venv/lib", venvPythonLib, "site-packages/egregore/nexus", file))
         .equals(readFileSync(join(processingRepository, "sdk/python/src/egregore/nexus", file)))) throw new Error("installed wheel/source mismatch");
     }

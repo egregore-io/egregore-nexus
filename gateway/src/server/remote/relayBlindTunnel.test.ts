@@ -28,6 +28,7 @@ import { makeGetLoginHandler, makeLoginHandler } from "../httpApi/login";
 import { createHeadlessGatewayServer, type HeadlessGatewayDispatchers } from "../gateway/headless";
 import { loadOrCreateNodeSigningIdentity } from "../peer/nodeIdentity";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyGatewayDurableTestSchema } from "../store/tests/durableTestSchema";
 import {
   canonicalDeviceAuthPayload,
   canonicalEnrollmentProofPayload,
@@ -229,6 +230,7 @@ async function createTempDb(prefix: string): Promise<{ dir: string; db: Client }
   const db = createClient({ url: pathToFileURL(join(dir, "gateway.db")).href });
   cleanups.push(() => db.close());
   await migrateGatewayStore(db);
+  await applyGatewayDurableTestSchema(db);
   await seedSignedUpOwner(db);
   return { dir, db };
 }

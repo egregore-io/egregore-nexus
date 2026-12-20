@@ -1154,7 +1154,7 @@ fn stop_verified_stale_current_mux_owner_bounds_stalled_viewer_handshake_and_kee
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn boot_ledger_zombie_root_with_live_child_terminates_descendant_and_spares_unrelated_pgid() {
+async fn boot_ledger_zombie_root_with_live_child_cannot_authorize_group_signals() {
     use std::os::unix::process::CommandExt as _;
 
     let dir = tempfile::Builder::new()
@@ -1177,7 +1177,7 @@ async fn boot_ledger_zombie_root_with_live_child_terminates_descendant_and_spare
     root_cmd
         .args([
             "-c",
-            "sh -c 'trap \"\" TERM; echo $$ > \"$1\"; while :; do sleep 1; done' _ \"$1\" </dev/null >/dev/null 2>&1 & while [ ! -s \"$1\" ]; do sleep 0.01; done; exit 0",
+            "sh -c 'trap \"\" TERM; echo $$ > \"$1\"; exec sleep 5' _ \"$1\" </dev/null >/dev/null 2>&1 & while [ ! -s \"$1\" ]; do sleep 0.01; done; exit 0",
             "_",
             child_pid_file.to_str().unwrap(),
         ])
@@ -1247,16 +1247,16 @@ async fn boot_ledger_zombie_root_with_live_child_terminates_descendant_and_spare
         .await
         .unwrap();
     assert_eq!(report.candidates, 1);
-    assert_eq!(report.groups_signalled, 1);
+    assert_eq!(report.groups_signalled, 0);
     assert_eq!(report.failures, 0);
     assert_eq!(
         report.cleared, 0,
         "must not clear ledger prematurely while zombie root remains"
     );
     assert!(
-        !nexus_common::process_ids::process_identity_for_pid(grandchild_pid)
+        nexus_common::process_ids::process_identity_for_pid(grandchild_pid)
             .is_some_and(|i| i.is_live),
-        "live same-PGID child under zombie root must be terminated via SIGKILL escalation"
+        "a zombie is not evidence of ownership over other group members"
     );
     assert!(
         unrelated.try_wait().unwrap().is_none(),

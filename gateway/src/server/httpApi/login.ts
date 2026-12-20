@@ -3,6 +3,7 @@
 // DI seam: `makeLoginHandler` / `makeGetLoginHandler` are exported for testing;
 // the TanStack Route wires in real deps. Keep it additive: no cookie on error.
 
+import { randomBytes } from "node:crypto";
 import {
   registerHuman,
   currentHuman,
@@ -67,6 +68,8 @@ export interface LoginHandlerDeps {
   env?: WebAuthEnv & { NEXUS_ALLOW_REMOTE_SIGNUP?: string };
   /** Optional verified peer socket address for unit tests. */
   remoteAddress?: string | null;
+  /** Optional local-operator token verifier override for unit tests. */
+  verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
 }
 
 export interface GetLoginHandlerDeps {
@@ -168,14 +171,34 @@ export function makeLoginHandler(deps: LoginHandlerDeps) {
 
     const name =
       typeof body.name === "string" ? body.name.trim() : "";
-    if (!name) return json({ error: "name is required" }, 400);
-    const password = typeof body.password === "string" ? body.password : "";
-    if (!password) return json({ error: "password is required" }, 400);
+    let password = typeof body.password === "string" ? body.password : "";
 
     const env = deps.env ?? process.env;
     const mode = deps.authMode ?? webAuthModeFromEnv(env);
     const directLoopback = isDirectLoopback(request, deps);
-    const allowSignup = isSignupAllowed(request, mode, deps);
+
+    let localOperatorBootstrap = false;
+    if (!password && directLoopback) {
+      const opHeader = request.headers.get(LOCAL_OPERATOR_TOKEN_HEADER)?.trim();
+      const bearer = bearerFromAuthorization(request.headers.get("authorization"));
+      const candidateToken =
+        opHeader || (bearer && bearer.startsWith("nx_op_") ? bearer : undefined);
+      if (candidateToken) {
+        const verify = deps.verifyLocalOperatorToken ?? verifyDaemonOperatorToken;
+        if (await verify(candidateToken)) {
+          localOperatorBootstrap = true;
+          password = randomBytes(32).toString("hex");
+        } else {
+          return json({ error: "invalid local operator token" }, 401);
+        }
+      }
+    }
+
+    const effectiveName = name || (localOperatorBootstrap ? "local-operator" : "");
+    if (!effectiveName) return json({ error: "name is required" }, 400);
+    if (!password) return json({ error: "password is required" }, 400);
+
+    const allowSignup = localOperatorBootstrap || isSignupAllowed(request, mode, deps);
 
     const humanDeps: HumanDeps = {
       db: await deps.db(),
@@ -184,11 +207,12 @@ export function makeLoginHandler(deps: LoginHandlerDeps) {
       now: deps.now,
       allowSignup,
       sessionLocality: directLoopback ? "local" : "remote",
+      verifiedLocalOperator: localOperatorBootstrap,
     };
 
     let cookieToken: string;
     try {
-      const result = await registerHuman({ name, password }, humanDeps);
+      const result = await registerHuman({ name: effectiveName, password }, humanDeps);
       cookieToken = result.cookieToken;
     } catch (err) {
       if (err instanceof HumanAuthError) {
@@ -221,10 +245,17 @@ export function makeLoginHandler(deps: LoginHandlerDeps) {
     headers.append("set-cookie", sessionCookie);
     headers.append("set-cookie", csrfCookie);
 
-    return new Response(JSON.stringify({ ok: true, csrfToken }), {
-      status: 200,
-      headers,
-    });
+    return new Response(
+      JSON.stringify(
+        localOperatorBootstrap
+          ? { ok: true, csrfToken, mode: "local-operator" }
+          : { ok: true, csrfToken },
+      ),
+      {
+        status: 200,
+        headers,
+      },
+    );
   };
 }
 

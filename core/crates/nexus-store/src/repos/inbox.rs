@@ -465,6 +465,7 @@ impl<'a> Inbox<'a> {
             .execute(
                 &format!(
                     "UPDATE in_flight SET state = 'injecting', \
+                 recipient_session = COALESCE(recipient_session, ?2), \
                  attempt_count = attempt_count + 1, attempt_started_at = ?3, failed_at = NULL, \
                  error_code = NULL, error_reason = NULL, error_details_json = NULL, \
                  delivered_at = NULL, acked_at = NULL \
@@ -595,9 +596,9 @@ impl<'a> Inbox<'a> {
             .await
             .map_err(store_err)?;
         if changed > 0 && self.store.has_split_authority() {
-            DeliveryObligations::new(self.store)
-                .remove_for_runtime(&message.0, &recipient.0)
-                .await?;
+            // The outbox retires the exact durable obligation and records its
+            // receipt in one commit, including during replay after interruption.
+            super::thread_history::flush(self.store).await;
         }
         Ok(changed)
     }
@@ -626,7 +627,7 @@ impl<'a> Inbox<'a> {
             return Ok(0);
         }
         let ids_json = serde_json::to_string(&ids).map_err(store_msg)?;
-        self.store
+        let changed = self.store
             .conn
             .execute(
                 "UPDATE in_flight SET state = 'delivered', \
@@ -637,7 +638,11 @@ impl<'a> Inbox<'a> {
                 params![session, ids_json, delivered_at],
             )
             .await
-            .map_err(store_err)
+            .map_err(store_err)?;
+        if changed > 0 {
+            super::thread_history::flush(self.store).await;
+        }
+        Ok(changed)
     }
 
     /// Dead-letter one row to the terminal `error` state: a turn whose harness completion never
@@ -752,6 +757,19 @@ impl<'a> Inbox<'a> {
             .store
             .identity_conn()
             .query(
+                "SELECT agent_id FROM session_bindings WHERE active_session_id = ?1 LIMIT 1",
+                params![recipient.0.clone()],
+            )
+            .await
+            .map_err(store_err)?;
+        if let Some(row) = rows.next().await.map_err(store_err)? {
+            return Ok(Some(row.get(0).map_err(store_err)?));
+        }
+        drop(rows);
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
                 "SELECT agent_id FROM agent_runtimes WHERE runtime_id = ?1 LIMIT 1",
                 params![recipient.0.clone()],
             )
@@ -771,10 +789,106 @@ impl<'a> Inbox<'a> {
         let Some(agent_id) = agent_id else {
             return Ok(false);
         };
+        if let Some(binding) = crate::repos::SessionBindings::new(self.store)
+            .get(agent_id)
+            .await?
+        {
+            return Ok(binding.status == crate::repos::SessionBindingStatus::Archived
+                || binding
+                    .active_session_id
+                    .as_deref()
+                    .is_some_and(|sid| sid != recipient.0));
+        }
         Ok(AgentRuntimes::new(self.store)
             .active_for_agent(agent_id)
             .await?
             .is_some_and(|runtime| runtime.runtime_id != recipient.0))
+    }
+
+    /// Rebind pending/notified volatile `in_flight` rows for `agent_id` onto a newly attached session.
+    pub async fn rebind_pending_for_agent(
+        &self,
+        agent_id: &str,
+        session: &SessionId,
+    ) -> Result<u64, NexusError> {
+        self.store
+            .conn
+            .execute(
+                "UPDATE in_flight SET recipient_session = ?2
+                 WHERE recipient_agent_id = ?1
+                   AND state IN ('pending', 'notified')",
+                params![agent_id, session.0.clone()],
+            )
+            .await
+            .map_err(store_err)
+    }
+
+    /// Dead-letter volatile `in_flight` rows for an archived agent identity.
+    pub async fn mark_archived_for_agent(
+        &self,
+        agent_id: &str,
+        now_ms: i64,
+    ) -> Result<u64, NexusError> {
+        self.store
+            .conn
+            .execute(
+                "UPDATE in_flight
+                 SET state = 'error',
+                     failed_at = ?2,
+                     error_code = 'recipient_archived',
+                     error_reason = 'recipient identity is archived'
+                 WHERE recipient_agent_id = ?1
+                   AND state IN ('pending', 'notified', 'injecting')",
+                params![agent_id, now_ms],
+            )
+            .await
+            .map_err(store_err)
+    }
+
+    /// Snapshot unsettled volatile `in_flight` rows for an agent/runtime about to be purged
+    /// so the caller can project `delivery.settled` (`errorCode = "recipient_purged"`) after
+    /// the purge commits, even on single-store daemons without `delivery_obligations`.
+    pub async fn unsettled_for_purge(
+        &self,
+        session: &SessionId,
+        agent_id: Option<&str>,
+    ) -> Result<Vec<crate::repos::PurgedDeliveryObligation>, NexusError> {
+        let mut rows = self
+            .store
+            .conn
+            .query(
+                "SELECT in_flight_id, message_id, recipient_session, recipient_agent_id, attempt_count
+                 FROM in_flight
+                 WHERE state IN ('pending', 'notified', 'injecting')
+                   AND (recipient_session = ?1
+                     OR (?2 IS NOT NULL AND recipient_agent_id = ?2))
+                 ORDER BY rowid",
+                params![session.0.as_str(), agent_id],
+            )
+            .await
+            .map_err(store_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            let in_flight_id: String = get_text(&row, 0)?;
+            let message_id: String = match get_opt_text(&row, 1)? {
+                Some(id) if !id.is_empty() => id,
+                _ => continue,
+            };
+            let recipient_session = get_opt_text(&row, 2)?;
+            let recipient_agent_id = get_opt_text(&row, 3)?
+                .or_else(|| agent_id.map(str::to_owned))
+                .or_else(|| recipient_session.clone())
+                .unwrap_or_else(|| session.0.clone());
+            let attempt = get_opt_int(&row, 4)?.unwrap_or(0);
+            out.push(crate::repos::PurgedDeliveryObligation {
+                in_flight_id: Some(in_flight_id),
+                message_id,
+                recipient_agent_id,
+                recipient_runtime_id: recipient_session,
+                attempt,
+            });
+        }
+        Ok(out)
     }
 
     /// Build the terminal Gateway delivery fact for one already-settled recipient row.
@@ -898,6 +1012,18 @@ impl<'a> Inbox<'a> {
             .begin_write_txn("discard_projected_delivery_row")
             .await?;
         let result = async {
+            // Hold the queue while durable history, delivery proof, or quarantined evidence is outstanding.
+            let mut held = txn.query(
+                "SELECT 1 FROM history_outbox WHERE message_id=?1
+                 UNION ALL SELECT 1 FROM history_outbox_quarantine WHERE message_id=?1
+                 UNION ALL SELECT 1 FROM messages WHERE message_id=?1 AND kind='dm' AND ?2=0
+                 LIMIT 1",
+                params![message_id, i64::from(self.store.delivery_retention().dm_cleanup_on_delivery)],
+            ).await?;
+            if held.next().await.map_err(store_err)?.is_some() {
+                return Ok(false);
+            }
+            drop(held);
             let changed = if projected_state == "unknown" {
                 txn.execute(
                     "DELETE FROM in_flight \
@@ -1002,6 +1128,18 @@ impl<'a> Inbox<'a> {
             .begin_write_txn("discard_settled_message")
             .await?;
         let result = async {
+            // Hold the queue while durable history, delivery proof, or quarantined evidence is outstanding.
+            let mut held = txn.query(
+                "SELECT 1 FROM history_outbox WHERE message_id=?1
+                 UNION ALL SELECT 1 FROM history_outbox_quarantine WHERE message_id=?1
+                 UNION ALL SELECT 1 FROM messages WHERE message_id=?1 AND kind='dm' AND ?2=0
+                 LIMIT 1",
+                params![message.0.as_str(), i64::from(self.store.delivery_retention().dm_cleanup_on_delivery)],
+            ).await?;
+            if held.next().await.map_err(store_err)?.is_some() {
+                return Ok(false);
+            }
+            drop(held);
             let changed = txn
                 .execute(
                     "DELETE FROM in_flight WHERE message_id = ?1 \

@@ -286,6 +286,7 @@ impl AntigravityAdapter {
             self.launch.command.cwd.as_deref().map(Path::new),
             &self.launch.command.env,
             &self.stripped_env,
+            self.ctx.expected_account.as_deref(),
         )
         .await
         .map_err(NexusError::Invalid)?;

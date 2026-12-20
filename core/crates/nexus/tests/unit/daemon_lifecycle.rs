@@ -118,6 +118,7 @@ fn status_exit_codes_are_scriptable() {
         memory: None,
         gateway_storage: None,
         gateway_retention: None,
+        unlinked_agents: Vec::new(),
         store_error: None,
     };
     assert_eq!(base.exit_code(), ExitCode::SUCCESS);
@@ -646,6 +647,7 @@ fn doctor_findings_flags_gateway_storage_and_retention_issues() {
             reclaimed_pages_total: 2,
             last_prune_error: None,
         }),
+        unlinked_agents: Vec::new(),
         store_error: None,
     };
 

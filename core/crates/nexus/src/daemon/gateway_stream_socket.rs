@@ -113,6 +113,10 @@ pub enum GatewayStreamFrame {
         /// Optional capability: older daemons must never receive this unknown lane.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         turn_observation: bool,
+        /// Optional capability: daemon pushes `queue.changed` frames on command queue transitions
+        /// so Gateway `CommandQueueHub` wakes on push events instead of polling `eventsAfter`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        queue_events: bool,
     },
     #[serde(rename = "agent.update", rename_all = "camelCase")]
     AgentUpdate {
@@ -143,6 +147,11 @@ pub enum GatewayStreamFrame {
         agent_id: Option<String>,
         state: Value,
     },
+    /// Push wake emitted whenever `command_intent_events` advances. Carries only the monotonic
+    /// global sequence number (zero payloads/secrets) so each Gateway auth group reads under its
+    /// own authorization instead of polling `local.sessionQueue.read` at 10 Hz.
+    #[serde(rename = "queue.changed", rename_all = "camelCase")]
+    QueueChanged { latest_seq: i64 },
     #[serde(rename = "raw", rename_all = "camelCase")]
     Raw {
         session_id: String,
@@ -522,6 +531,11 @@ impl GatewayStreamPublisher {
         });
     }
 
+    /// Push wake emitted when `command_intent_events` advances to `latest_seq`.
+    pub fn publish_queue_changed(&self, latest_seq: i64) {
+        let _ = self.tx.send(GatewayStreamFrame::QueueChanged { latest_seq });
+    }
+
     pub fn publish_agent_update(
         &self,
         session_id: &SessionId,
@@ -779,6 +793,12 @@ where
         });
     let _hook_provider = hook_provider;
 
+    // Capture queue_epoch and baseline MAX(seq) BEFORE sending Ready so any commit that lands
+    // after Ready (e.g. while the client catches up or during hello replay) is guaranteed to
+    // wake and emit QueueChanged rather than being absorbed into the baseline.
+    let mut queue_epoch = store.events().command_queue_changed().epoch();
+    let mut last_pushed_queue_seq = latest_command_queue_seq(&store).await?;
+
     write_gateway_stream_frame(
         &mut writer,
         &GatewayStreamFrame::Ready {
@@ -787,6 +807,7 @@ where
             resume: "store".to_string(),
             catchup_boundary: true,
             turn_observation: true,
+            queue_events: true,
         },
     )
     .await
@@ -965,9 +986,17 @@ where
                                     projection_batch_in_flight =
                                         send_projection_batch(&mut writer, &publisher).await?;
                                 }
-                            } else if matches!(frame, GatewayStreamFrame::SessionModelState { .. })
-                                || subscriptions.matches(&frame)
+                            } else if matches!(
+                                frame,
+                                GatewayStreamFrame::SessionModelState { .. }
+                                    | GatewayStreamFrame::QueueChanged { .. }
+                            ) || subscriptions.matches(&frame)
                             {
+                                if let GatewayStreamFrame::QueueChanged { latest_seq } = frame {
+                                    if latest_seq > last_pushed_queue_seq {
+                                        last_pushed_queue_seq = latest_seq;
+                                    }
+                                }
                                 write_gateway_stream_frame(&mut writer, &frame)
                                     .await
                                     .map_err(|e| NexusError::Internal(format!("gateway stream write live frame: {e}")))?;
@@ -979,12 +1008,53 @@ where
                                     .await
                                     .map_err(|e| NexusError::Internal(format!("gateway stream write gap: {e}")))?;
                             }
+                            let latest_seq = latest_command_queue_seq(&store).await?;
+                            if latest_seq > last_pushed_queue_seq {
+                                last_pushed_queue_seq = latest_seq;
+                                write_gateway_stream_frame(
+                                    &mut writer,
+                                    &GatewayStreamFrame::QueueChanged { latest_seq },
+                                )
+                                .await
+                                .map_err(|e| NexusError::Internal(format!("gateway stream write lagged queue.changed: {e}")))?;
+                            }
                         }
                         Err(broadcast::error::RecvError::Closed) => return Ok(()),
                     }
                 }
+                _ = store.events().command_queue_changed().wait_after(queue_epoch) => {
+                    queue_epoch = store.events().command_queue_changed().epoch();
+                    let latest_seq = latest_command_queue_seq(&store).await?;
+                    if latest_seq > last_pushed_queue_seq {
+                        last_pushed_queue_seq = latest_seq;
+                        write_gateway_stream_frame(
+                            &mut writer,
+                            &GatewayStreamFrame::QueueChanged { latest_seq },
+                        )
+                        .await
+                        .map_err(|e| NexusError::Internal(format!("gateway stream write queue.changed: {e}")))?;
+                    }
+                }
             }
         }
+    }
+}
+
+async fn latest_command_queue_seq(store: &Store) -> Result<i64> {
+    let mut rows = store
+        .identity_conn()
+        .query("SELECT COALESCE(MAX(seq), 0) FROM command_intent_events", ())
+        .await
+        .map_err(|e| NexusError::Store(format!("read latest command_intent_events seq: {e}")))?;
+    match rows
+        .next()
+        .await
+        .map_err(|e| NexusError::Store(format!("next command_intent_events seq: {e}")))?
+    {
+        Some(row) => row
+            .get::<i64>(0)
+            .map_err(|e| NexusError::Store(format!("decode command_intent_events seq: {e}"))),
+        None => Ok(0),
     }
 }
 

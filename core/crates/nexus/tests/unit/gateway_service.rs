@@ -624,6 +624,41 @@ fn windows_task_uses_native_action_fields() {
 }
 
 #[test]
+fn gateway_unit_wires_recording_worker_when_provisioned() {
+    let dir = tempfile::tempdir().unwrap();
+    let py = dir.path().join("runtime/recording-worker/bin/python");
+    std::fs::create_dir_all(py.parent().unwrap()).unwrap();
+    std::fs::write(&py, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let s = GatewayServiceSpec {
+        home: dir.path().to_path_buf(),
+        log: dir.path().join("gateway.log"),
+        ..spec()
+    };
+    let unit = systemd_unit(&s);
+    assert!(
+        unit.contains(&format!("NEXUS_RECORDING_PYTHON={}", py.display())),
+        "{unit}"
+    );
+    assert!(
+        unit.contains(&format!(
+            "NEXUS_RECORDING_ROOT={}",
+            dir.path().join("recordings").display()
+        )),
+        "{unit}"
+    );
+
+    let plist = launchd_plist(&s);
+    assert!(plist.contains("<key>NEXUS_RECORDING_PYTHON</key>"), "{plist}");
+    assert!(plist.contains("<key>NEXUS_RECORDING_ROOT</key>"), "{plist}");
+}
+
+#[test]
 fn windows_runner_invokes_a_spaced_cmd_shim_without_a_cmd_exe_wrapper() {
     // PowerShell passes hand-written quotes through literally, so `cmd.exe /S /C "<path>"` had
     // its quotes stripped straight back off and a spaced installation path was split at the

@@ -336,6 +336,13 @@ pub fn allow_method(method: &str) -> Result<(), ContractError> {
             | "session/set_model"
             | "session/cancel"
             | nexus_contracts::headed_models::QUEUE_MODEL_SWITCH
+            | nexus_contracts::history_ops::SESSION_FORK
+            | nexus_contracts::history_ops::NEXUS_SESSION_FORK
+            | nexus_contracts::history_ops::NEXUS_SESSION_REWIND
+            | nexus_contracts::background_ops::NEXUS_SESSION_BACKGROUND_TASK
+            | nexus_contracts::background_ops::NEXUS_SESSION_BACKGROUND_TASKS_LIST
+            | nexus_contracts::background_ops::NEXUS_SESSION_BACKGROUND_TASKS_FOREGROUND
+            | nexus_contracts::background_ops::NEXUS_SESSION_BACKGROUND_TASKS_STOP
     ) {
         return Err(error(
             codes::METHOD_NOT_FOUND,

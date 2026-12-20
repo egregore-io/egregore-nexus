@@ -8,13 +8,26 @@ authenticates the deterministic JSON-text representation below.
 
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
+import json
 import math
+from pathlib import Path
 import re
 from typing import Any
 from urllib.parse import urlsplit
 
 from .protocol import MAX_FRAME_BYTES, RecorderError, decode_json, encode_response, fields, require
+
+_EVENT_KINDS_CONTRACT = json.loads(
+    Path(__file__).with_name("recording_event_kinds.json").read_text(encoding="utf-8")
+)
+_KIND_SPECS = _EVENT_KINDS_CONTRACT["kinds"]
+RECORDING_EVENT_KINDS = frozenset(_KIND_SPECS.keys())
+_EDITABLE_FIELDS = {
+    kind: frozenset(spec["editableFields"])
+    for kind, spec in _KIND_SPECS.items()
+}
 
 KIND = "nexus.recording.processing.v1"
 CHUNK_KIND = "nexus.recording.processing.chunk.v1"
@@ -23,6 +36,49 @@ SMALL_RECORD_BYTES = 512 * 1024
 MAX_RECORD_BYTES = 1024 * 1024
 MAX_JSON_DEPTH = 66  # Gateway prepared document depth plus the handoff envelope.
 _DIGEST = re.compile(r"[a-f0-9]{64}\Z")
+
+
+def _validate_created_at_ns(value: Any, *, code: str = "corrupt_evidence") -> int | None:
+    if value is None:
+        return None
+    require(type(value) is int and 0 <= value < 2**64, code)
+    return value
+
+
+def strip_record_timestamp(record: Any, *, code: str = "corrupt_evidence") -> dict:
+    """Validate optional native created_at_ns in [0, 2^64) and return record without it."""
+    require(type(record) is dict, code)
+    if "created_at_ns" not in record:
+        return record
+    _validate_created_at_ns(record["created_at_ns"], code=code)
+    return {key: value for key, value in record.items() if key != "created_at_ns"}
+
+
+def strip_record_timestamps(records: Any, *, code: str = "corrupt_evidence") -> list[dict]:
+    require(type(records) is list, code)
+    return [strip_record_timestamp(record, code=code) for record in records]
+
+
+def _normalize_timestamp_fields(target: dict, *, code: str = "corrupt_evidence") -> None:
+    if "created_at_ns" not in target:
+        return
+    ts_ns = _validate_created_at_ns(target["created_at_ns"], code=code)
+    if ts_ns is None:
+        target["created_at_ns"] = None
+        target.pop("created_at_ms", None)
+    else:
+        target["created_at_ns"] = str(ts_ns)
+        target["created_at_ms"] = ts_ns // 1_000_000
+
+
+def normalize_wire_row(row: dict, *, code: str = "corrupt_evidence") -> dict:
+    """Return a wire-safe copy of a native extension row (no >2^53-1 JSON numbers)."""
+    result = deepcopy(row)
+    _normalize_timestamp_fields(result, code=code)
+    record = result.get("record")
+    if type(record) is dict:
+        _normalize_timestamp_fields(record, code=code)
+    return result
 
 
 def _portable(value: Any, depth: int = 0) -> None:
@@ -94,27 +150,30 @@ def _document(document: Any, event: str) -> None:
     fields(document, {"kind", "data", "purpose"} if event == "agent.input" else {"kind", "data"})
     data, kind = document["data"], document["kind"]
     require(type(data) is dict and type(kind) is str)
+    spec = _KIND_SPECS.get(kind)
+    require(spec is not None)
     if event == "agent.input":
-        require(kind == "text" and type(document["purpose"]) is str
+        require(bool(spec["allowedInInput"]) and type(document["purpose"]) is str
                 and document["purpose"] in ("prompt", "bus_delivery", "initial_prompt"))
-    if kind in ("text", "thinking", "user_input"):
+    shape = spec["shape"]
+    if shape == "text":
         require(type(data.get("text")) is str)
-    elif kind == "tool_call":
+    elif shape == "tool_call":
         # Provider strings are source content, not Nexus authority tokens.
         require(type(data.get("id")) is str)
         require("tool" not in data or type(data["tool"]) is str)
-    elif kind == "plan":
+    elif shape == "plan":
         require("text" in data or "entries" in data)
         require("text" not in data or type(data["text"]) is str)
         require("entries" not in data or type(data["entries"]) is list)
-    elif kind == "commands":
+    elif shape == "commands":
         require(type(data.get("commands")) is list)
-    elif kind == "compaction":
+    elif shape == "compaction":
         # T-395 keyed compaction lifecycle, read-only like turn_end.
         require(type(data.get("operationId")) is str and bool(data["operationId"]))
         require(type(data.get("phase")) is str and data["phase"] in ("started", "ended", "cleared"))
-    elif kind != "turn_end":
-        # Turn-end data is already portable-validated, entirely readonly evidence.
+    elif shape != "readonly_freeform":
+        # Read-only freeform kinds (turn_end, delivery_status) are portable-validated evidence.
         require(False)
 
 
@@ -164,10 +223,7 @@ def validate_handoff(value: Any, binding: dict, destination: dict) -> dict:
         replacement = resolved["document"]
         require(original["kind"] == replacement["kind"]
                 and original.get("purpose") == replacement.get("purpose"))
-        editable = {"text", "thinking", "user_input"}
-        editable = {"text"} if original["kind"] in editable else (
-            {"text", "entries"} if original["kind"] == "plan" else
-            {"title", "input", "output"} if original["kind"] == "tool_call" else set())
+        editable = _EDITABLE_FIELDS.get(original["kind"], frozenset())
         before, after = dict(original["data"]), dict(replacement["data"])
         for key in editable:
             require((key in before) == (key in after))
@@ -238,25 +294,26 @@ def decode_records(records: list[dict], binding: dict) -> dict:
     """Verify full ordered records; history must hydrate every manifest chunk first."""
     require(type(records) is list and 0 < len(records) <= MAX_FRAME_BYTES // CHUNK_BYTES + 1,
             "corrupt_evidence")
-    _portable(records)
-    encode_response(records)
-    require(type(records[-1]) is dict and type(records[-1].get("payload")) is dict, "corrupt_evidence")
-    payload = records[-1]["payload"]
+    canonical = strip_record_timestamps(records)
+    _portable(canonical)
+    encode_response(canonical)
+    require(type(canonical[-1]) is dict and type(canonical[-1].get("payload")) is dict, "corrupt_evidence")
+    payload = canonical[-1]["payload"]
     require(type(payload.get("version")) is int and payload["version"] == 1
             and _same(payload.get("binding"), binding), "corrupt_evidence")
     if "handoff" in payload:
         fields(payload, {"version", "binding", "handoff"})
-        require(len(records) == 1, "corrupt_evidence")
+        require(len(canonical) == 1, "corrupt_evidence")
         handoff = payload["handoff"]
     else:
         fields(payload, {"version", "binding", "encoding", "byteLength", "sha256", "chunkIds"})
         require(payload["encoding"] == "json-text" and type(payload["byteLength"]) is int
                 and 0 < payload["byteLength"] <= MAX_FRAME_BYTES
                 and type(payload["sha256"]) is str and _DIGEST.fullmatch(payload["sha256"]) is not None
-                and type(payload["chunkIds"]) is list and len(payload["chunkIds"]) == len(records) - 1,
+                and type(payload["chunkIds"]) is list and len(payload["chunkIds"]) == len(canonical) - 1,
                 "corrupt_evidence")
         fragments = []
-        for index, record in enumerate(records[:-1]):
+        for index, record in enumerate(canonical[:-1]):
             require(type(record) is dict and type(record.get("payload")) is dict, "corrupt_evidence")
             chunk = record["payload"]
             fields(chunk, {"version", "encoding", "index", "data"})
@@ -272,5 +329,5 @@ def decode_records(records: list[dict], binding: dict) -> dict:
         handoff = decode_json(raw)
     require(type(handoff) is dict and "destination" in handoff, "corrupt_evidence")
     handoff = validate_handoff(handoff, binding, handoff["destination"])
-    require(_same(encode_records(binding, handoff), records), "corrupt_evidence")
+    require(_same(encode_records(binding, handoff), canonical), "corrupt_evidence")
     return handoff

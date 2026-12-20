@@ -10,8 +10,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { handle } from "@server/api/router";
 import { bindLane } from "@server/store/repos/lane-bindings";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { applyCanonicalProjection } from "@server/projection/apply";
 import { addImPolicyRule } from "@server/im/policy";
+import { subscribeGatewayLogs, type StructuredLogRecord } from "@server/logging/nexusLogsDb";
 import { setTransportSecret } from "./secrets";
 import {
   bindIngressAuthority,
@@ -44,6 +46,7 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
     const fixture = await hostFixture("happy");
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
     await setTransportSecret(db, "fake.token", "fixture-secret");
     const host = createTransportHost({ nexusHome: fixture.home, db: () => db });
     const starting = host.start();
@@ -55,6 +58,7 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
     const fixture = await hostFixture("happy");
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
     await setTransportSecret(db, "fake.token", "fixture-secret");
     let changed = false;
     const host = createTransportHost({
@@ -78,8 +82,13 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
     const fixture = await hostFixture("happy");
     const db = createClient({ url: `file:${fixture.dbPath}` });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
     await setTransportSecret(db, "fake.token", "super-secret");
     await bindLane(db, { provider: "fake", externalChatId: "group-1", laneKind: "thread", laneName: "design" });
+    const capturedLogs: StructuredLogRecord[] = [];
+    const unsubscribeLogs = subscribeGatewayLogs((record) => {
+      capturedLogs.push(record);
+    });
     const ingress = vi.fn<(event: TransportIngressEvent) => Promise<void>>(async () => undefined);
     const host = createTransportHost({
       nexusHome: fixture.home,
@@ -122,8 +131,8 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
     } else {
       expect(childEnv).toEqual(expectedEnv);
     }
-    const logs = await db.execute("SELECT message FROM logs WHERE scope = 'transport' ORDER BY seq");
-    expect(logs.rows.map((row) => String(row.message)).join("\n")).not.toContain("super-secret");
+    unsubscribeLogs();
+    expect(capturedLogs.map((row) => String(row.msg)).join("\n")).not.toContain("super-secret");
     await host.stop();
     db.close();
   });
@@ -132,6 +141,7 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
     const fixture = await hostFixture("unsupported");
     const db = createClient({ url: `file:${fixture.dbPath}` });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
     await setTransportSecret(db, "fake.token", "super-secret");
     const host = createTransportHost({ nexusHome: fixture.home, db: () => db, backoffBaseMs: 5 });
     await host.start();
@@ -149,6 +159,7 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
     const fixture = await hostFixture("bind-restart");
     const db = createClient({ url: `file:${fixture.dbPath}` });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
     await setTransportSecret(db, "fake.token", "secret");
     const ingress = vi.fn<(event: TransportIngressEvent) => Promise<void>>(async () => undefined);
     const host = createTransportHost({
@@ -172,6 +183,7 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
     const fixture = await hostFixture("dm-first-contact");
     const db = createClient({ url: `file:${fixture.dbPath}` });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
     // DMs are denied by default (host.im.test.ts); one allow rule admits this sender.
     await addImPolicyRule(db, { subject: "im:fake:private-user", resource: "im:fake/dm", action: "deliver", effect: "allow" });
     await setTransportSecret(db, "fake.token", "secret");
@@ -209,7 +221,7 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
     });
     await eventually(async () => {
       const result = await db.execute(
-        "SELECT external_chat_id, lane_kind, lane_name, state FROM transport_outbox " +
+        "SELECT external_chat_id, lane_kind, lane_name, state FROM gateway_transport_outbox " +
         "WHERE message_id = 'm_private_reply'",
       );
       expect(result.rows[0]).toMatchObject({
@@ -226,8 +238,9 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
   it("mints first-contact subject atomically and never binds a lane implicitly", async () => {
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
     await db.execute(`CREATE TRIGGER refuse_first_contact_subject
-      BEFORE INSERT ON subject_bindings
+      BEFORE INSERT ON gateway_subject_bindings
       BEGIN SELECT RAISE(ABORT, 'injected subject failure'); END`);
 
     await expect(bindIngressAuthority(db, {
@@ -236,7 +249,7 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
       displayName: "Atomic User",
       externalChatId: "atomic-chat",
     })).rejects.toThrow(/injected subject failure/);
-    for (const table of ["principals", "subject_bindings", "transport_lane_bindings"]) {
+    for (const table of ["gateway_principals", "gateway_subject_bindings", "gateway_transport_lane_bindings"]) {
       const rows = await db.execute(`SELECT COUNT(*) AS count FROM ${table}`);
       expect(Number(rows.rows[0]?.count), table).toBe(0);
     }
@@ -246,8 +259,8 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
       externalUserId: "atomic-user",
       externalChatId: "atomic-chat",
     });
-    expect(Number((await db.execute("SELECT COUNT(*) AS count FROM subject_bindings")).rows[0]?.count)).toBe(1);
-    expect(Number((await db.execute("SELECT COUNT(*) AS count FROM transport_lane_bindings")).rows[0]?.count)).toBe(0);
+    expect(Number((await db.execute("SELECT COUNT(*) AS count FROM gateway_subject_bindings")).rows[0]?.count)).toBe(1);
+    expect(Number((await db.execute("SELECT COUNT(*) AS count FROM gateway_transport_lane_bindings")).rows[0]?.count)).toBe(0);
     db.close();
   });
 
@@ -255,6 +268,7 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
     const fixture = await hostFixture("slow");
     const db = createClient({ url: `file:${fixture.dbPath}` });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
     await setTransportSecret(db, "fake.token", "secret");
     await bindLane(db, { provider: "fake", externalChatId: "capacity-chat", laneKind: "thread", laneName: "capacity" });
     for (let index = 0; index < 260; index += 1) {
@@ -272,7 +286,7 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
       expect(await readFile(join(fixture.stateRoot, "first-batch.txt"), "utf8")).toBe("256");
     }, 10_000);
     await eventually(async () => {
-      const result = await db.execute("SELECT COUNT(*) AS count FROM transport_outbox WHERE state = 'delivered'");
+      const result = await db.execute("SELECT COUNT(*) AS count FROM gateway_transport_outbox WHERE state = 'delivered'");
       expect(Number(result.rows[0]?.count)).toBe(260);
     }, 10_000);
     await host.stop();
@@ -283,6 +297,7 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
     const fixture = await hostFixture("journal-crash");
     const db = createClient({ url: `file:${fixture.dbPath}` });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
     await setTransportSecret(db, "fake.token", "secret");
     await bindLane(db, { provider: "fake", externalChatId: "journal-chat", laneKind: "thread", laneName: "journal" });
     await enqueueObligationsForMessage(db, {
@@ -295,7 +310,7 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
     const host = createTransportHost({ nexusHome: fixture.home, db: () => db, backoffBaseMs: 5 });
     await host.start();
     await eventually(async () => {
-      const result = await db.execute("SELECT state FROM transport_outbox WHERE message_id = 'm_journal'");
+      const result = await db.execute("SELECT state FROM gateway_transport_outbox WHERE message_id = 'm_journal'");
       expect(result.rows[0]?.state).toBe("delivered");
     }, 4_000);
     expect(await readFile(join(fixture.stateRoot, "provider-calls.txt"), "utf8")).toBe("1");
@@ -308,6 +323,7 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
     const fixture = await hostFixture("idle");
     const db = createClient({ url: `file:${fixture.dbPath}` });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
     await setTransportSecret(db, "fake.token", "secret");
     await bindLane(db, { provider: "fake", externalChatId: "wake-chat", laneKind: "thread", laneName: "wake" });
     const host = createTransportHost({ nexusHome: fixture.home, db: () => db, backoffBaseMs: 5 });
@@ -329,7 +345,7 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
       },
     });
     await eventually(async () => {
-      const result = await db.execute("SELECT state FROM transport_outbox WHERE message_id = 'm_wake'");
+      const result = await db.execute("SELECT state FROM gateway_transport_outbox WHERE message_id = 'm_wake'");
       expect(result.rows[0]?.state).toBe("delivered");
     });
     await host.stop();
@@ -342,6 +358,7 @@ describe("transport host protocol", { timeout: process.platform === "win32" ? 60
       const fixture = await hostFixture(scenario);
       const db = createClient({ url: `file:${fixture.dbPath}` });
       await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
       await setTransportSecret(db, "fake.token", "secret");
       const host = createTransportHost({ nexusHome: fixture.home, db: () => db, backoffBaseMs: 1 });
       await host.start();

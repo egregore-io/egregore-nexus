@@ -78,9 +78,12 @@ export function makeAcpAuthorizer(deps: AcpAuthorityDeps) {
     signal?.throwIfAborted();
     if (!target?.sessionId) throw new AcpAuthorityError(404);
     const rows = await db.execute({
-      sql: `SELECT r.runtime_id, json_extract(i.metadata_json,'$.ownerProject') AS owner_project
-            FROM runtime_descriptors r JOIN identities i ON i.agent_id=r.agent_id
-            WHERE r.agent_id=? AND r.session_id=?
+      sql: `SELECT r.runtime_id, json_extract(m.metadata_json,'$.ownerProject') AS owner_project
+            FROM core_shared_runtime_status_v1 r
+            LEFT JOIN identities_directory_v1 d ON d.agent_id=r.agent_id
+            LEFT JOIN identities_metadata_v1 m ON m.agent_id=r.agent_id
+            WHERE r.agent_id=?
+              AND COALESCE(r.session_id, CASE WHEN lower(COALESCE(r.status,''))!='stopped' THEN d.active_session_id ELSE NULL END)=?
             ORDER BY CASE WHEN lower(COALESCE(r.status,'')) IN ('stopped','offline') THEN 1 ELSE 0 END,
               r.updated_at DESC LIMIT 1`,
       args: [selector.agentId, selector.sessionId],

@@ -14,6 +14,7 @@ import { runWithSocketLocality } from "../auth/requestIdentity";
 import { classifyTunnelHttpRoute } from "../remote/tunnelProtocol";
 import { loadOrCreateNodeSigningIdentity } from "../peer/nodeIdentity";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
 import { canonicalEnrollmentProofPayload, sha256Buffer } from "./crypto";
 import { resolveAllowedWebAuthnOrigins } from "./routes";
 import { DeviceSessionHub } from "./sessionHub";
@@ -121,6 +122,7 @@ async function createStandaloneConsoleEnv(options?: {
   const db = createClient({ url: pathToFileURL(join(folder, "gateway.db")).href });
   openDbs.push(db);
   await migrateGatewayStore(db);
+  await applyDomain2DurableTestSchema(db);
 
   let clock = 1_700_000_000_000;
   const signing = loadOrCreateNodeSigningIdentity({
@@ -220,7 +222,7 @@ it("exchanges a fresh owner proof once on the issuing relay with S256 and a 60s 
   expect((await post(path, { ...first, state: "d".repeat(43) })).status).toBe(401);
   const pair = await Promise.all([post(path, first), post(path, first)]);
   expect(pair.map(r => r.status).sort()).toEqual([204, 401]);
-  expect(pair.find(r => r.ok)?.headers.get("set-cookie")).toMatch(/^nexus_device_session=nx_dev_[\w-]{43}; HttpOnly; SameSite=Lax; Path=\/; Secure$/);
+  expect(pair.find(r => r.ok)?.headers.get("set-cookie")).toMatch(/^nexus_device_session=nx_dev_[\w-]{43}; HttpOnly; SameSite=Lax; Path=\/; Max-Age=2592000; Secure$/);
   const second = await grant();
   env.advanceClock(60_000);
   expect((await post(path, second)).status).toBe(401);

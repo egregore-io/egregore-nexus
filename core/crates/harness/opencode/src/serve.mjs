@@ -198,6 +198,9 @@ async function main() {
   if (config.plugin !== undefined && !Array.isArray(config.plugin)) {
     throw new Error("OPENCODE_CONFIG_CONTENT plugin must be an array");
   }
+  if (config.instructions !== undefined && !Array.isArray(config.instructions)) {
+    throw new Error("OPENCODE_CONFIG_CONTENT instructions must be an array");
+  }
   for (const field of ["mcp", "agent"]) {
     if (config[field] !== undefined && (!config[field] || typeof config[field] !== "object" || Array.isArray(config[field]))) {
       throw new Error(`OPENCODE_CONFIG_CONTENT ${field} must be an object`);

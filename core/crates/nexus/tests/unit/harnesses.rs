@@ -1594,9 +1594,7 @@ fn agy_stop(offset: u64) -> nexus_harness_antigravity::native::transcript::Antig
     )
 }
 
-// T-1095 (agy): a bus message confirmed in agy's queue tray counts as DELIVERED immediately
-// (BusPromptAdmission::Submitted), while staying retained in completion for tray cap/state
-// tracking and single-emission PreInvocation acceptance.
+// A tray entry releases the composer immediately, but is not evidence of model input.
 #[tokio::test]
 async fn agy_busy_bus_returns_at_the_queue_row_and_settles_on_its_later_receipt() {
     let rig = agy_rig(true, &[]).await;
@@ -1614,8 +1612,11 @@ async fn agy_busy_bus_returns_at_the_queue_row_and_settles_on_its_later_receipt(
         .expect("queued bus input returns at agy's queue row, not at its receipt")
         .expect("admitted");
         assert!(
-            matches!(admission, nexus_contracts::BusPromptAdmission::Submitted),
-            "T-1095: a bus message confirmed in agy's queue tray counts as delivered immediately"
+            matches!(
+                admission,
+                nexus_contracts::BusPromptAdmission::NativeQueued(_)
+            ),
+            "the tray must not settle the message"
         );
     }
     // Both were written before either receipt: message two never waited for message one.
@@ -1710,6 +1711,7 @@ async fn agy_queued_bus_message_outlives_the_completion_timeout() {
             },
             created_at: 0,
             auto_reply: false,
+            relay: None,
         })
         .await
         .unwrap();
@@ -1736,9 +1738,9 @@ async fn agy_queued_bus_message_outlives_the_completion_timeout() {
     // Long past the completion timeout, agy still has it queued behind its running turn.
     tokio::time::sleep(completion_timeout * 3).await;
     let (queued_state, attempts) = state().await;
-    assert_ne!(
-        queued_state, "error",
-        "a natively queued bus message is never dead-lettered"
+    assert_eq!(
+        queued_state, "injecting",
+        "tray admission alone must not mark a message delivered"
     );
     assert_eq!(attempts, 1, "never replayed");
     rig.fake.drain_one(4).await;
@@ -2516,7 +2518,7 @@ async fn agy_explicit_send_now_keeps_its_own_alt_m_path_when_bus_steer_is_none()
 }
 
 #[tokio::test]
-async fn legacy_fogacf() {
+async fn agy_tray_queued_auto_alt_m_at_10_overflow_past_16_and_queue_state_publishing() {
     use nexus_contracts::{
         CommandQueueEntry, CommandQueueState, Kind, Message, MessageId, NativeQueueItemOrigin,
         NativeQueueSendNowTrigger, ProjectId, Provenance, Scope,
@@ -2533,7 +2535,7 @@ async fn legacy_fogacf() {
     transport.bind(session.clone(), rig.harness.clone());
     let observer = Arc::new(CountAcceptance::default());
 
-    // 1. Messages #1..#3 land in agy's tray -> immediately marked delivered (Submitted), 0 Alt+M.
+    // 1. Messages #1..#3 land in agy's tray -> pending native receipt, 0 Alt+M.
     for i in 1..=3 {
         let text = format!("<nexus id=\"m_tray_{i:02}\">bus msg {i}</nexus>");
         let admission = tokio::time::timeout(
@@ -2546,7 +2548,7 @@ async fn legacy_fogacf() {
         .expect("tray admission succeeds");
         assert!(matches!(
             admission,
-            nexus_contracts::BusPromptAdmission::Submitted
+            nexus_contracts::BusPromptAdmission::NativeQueued(_)
         ));
     }
     assert_eq!(rig.fake.snapshot(|s| (s.queue.len(), s.send_now)), (3, 0));
@@ -2576,7 +2578,7 @@ async fn legacy_fogacf() {
             .expect("admitted");
         assert!(matches!(
             admission,
-            nexus_contracts::BusPromptAdmission::Submitted
+            nexus_contracts::BusPromptAdmission::NativeQueued(_)
         ));
     }
     assert_eq!(
@@ -2593,7 +2595,7 @@ async fn legacy_fogacf() {
         .expect("10th admitted");
     assert!(matches!(
         admission10,
-        nexus_contracts::BusPromptAdmission::Submitted
+        nexus_contracts::BusPromptAdmission::NativeQueued(_)
     ));
     assert_eq!(
         rig.fake.snapshot(|s| (s.queue.len(), s.send_now)),
@@ -2658,7 +2660,7 @@ async fn legacy_fogacf() {
             .expect("slot up to 16 admitted");
         assert!(matches!(
             admission,
-            nexus_contracts::BusPromptAdmission::Submitted
+            nexus_contracts::BusPromptAdmission::NativeQueued(_)
         ));
     }
     assert_eq!(rig.fake.snapshot(|s| s.queue.len()), 16);
@@ -2718,6 +2720,7 @@ async fn legacy_fogacf() {
                 },
                 created_at: ts,
                 auto_reply: false,
+                relay: None,
             })
             .await
             .unwrap();
@@ -2832,7 +2835,7 @@ async fn mixed_coalesced_batch_and_terminal_rows_count_additively_for_auto_alt_m
     .expect("mixed batch admission succeeds");
     assert!(matches!(
         admission,
-        nexus_contracts::BusPromptAdmission::Submitted
+        nexus_contracts::BusPromptAdmission::NativeQueued(_)
     ));
 
     let observed = transport

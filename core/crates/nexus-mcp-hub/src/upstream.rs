@@ -937,6 +937,10 @@ impl McpProvider for ManagedStdioProvider {
         ProviderKind::ManagedStdio
     }
 
+    fn cached_tools(&self) -> Option<Vec<ToolSpec>> {
+        self.cached_tools.try_lock().ok().and_then(|g| g.clone())
+    }
+
     async fn list_tools(&self) -> Result<Vec<ToolSpec>, HubError> {
         if let Some(cached) = self.cached_tools.lock().await.clone() {
             return Ok(cached);

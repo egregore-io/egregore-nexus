@@ -352,6 +352,17 @@ export function checkDevicePrincipalApiRoute(
     return null;
   }
 
+  if (upper === "POST" && path === "/api/v1/notifications/read") {
+    if (!dp.scopes.has("read")) {
+      return {
+        status: 403,
+        code: "forbidden",
+        message: "owner device lacks required scope: read",
+      };
+    }
+    return null;
+  }
+
   if (upper === "POST" && path === "/api/v1/messages") {
     if (!dp.scopes.has("message")) {
       return {

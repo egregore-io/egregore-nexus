@@ -6,12 +6,15 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::{
-    daemon::lifecycle, gateway_lifecycle, gateway_service, webconsole_lifecycle, webconsole_service,
+    daemon::lifecycle, gateway_lifecycle, gateway_service, mcp_hub_service, pact_memory_service,
+    webconsole_lifecycle, webconsole_service,
 };
 
 #[derive(Clone, Copy, Debug, Default)]
 #[doc(hidden)]
 pub struct Components {
+    pub mcp_hub: bool,
+    pub pact_memory: bool,
     pub gateway: bool,
     pub webconsole: bool,
 }
@@ -22,6 +25,12 @@ pub trait SetupBackend {
     fn components(&mut self) -> Components;
     fn ask(&mut self, components: Components) -> Result<bool, String>;
     async fn daemon(&mut self) -> Result<(), String>;
+    async fn mcp_hub(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    async fn pact_memory(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     async fn gateway(&mut self) -> Result<(), String>;
     async fn webconsole(&mut self) -> Result<(), String>;
     fn remember(&mut self, accepted: bool) -> Result<(), String>;
@@ -39,6 +48,12 @@ pub async fn run_setup(backend: &mut impl SetupBackend) -> Result<(), String> {
             );
         }
         backend.daemon().await?;
+        if components.mcp_hub {
+            backend.mcp_hub().await?;
+        }
+        if components.pact_memory {
+            backend.pact_memory().await?;
+        }
         if components.gateway {
             backend.gateway().await?;
             if components.webconsole {
@@ -252,6 +267,8 @@ struct SystemSetup {
 impl SetupBackend for SystemSetup {
     fn components(&mut self) -> Components {
         Components {
+            mcp_hub: true,
+            pact_memory: pact_memory_service::resolve_binary(None).is_some(),
             gateway: gateway_lifecycle::resolve_installed_gateway().is_ok(),
             webconsole: webconsole_lifecycle::resolve_installed_webconsole().is_ok(),
         }
@@ -262,6 +279,19 @@ impl SetupBackend for SystemSetup {
         eprintln!(
             "  Daemon: installed; service registered: {}",
             lifecycle::service_installed()
+        );
+        eprintln!(
+            "  MCP Hub: installed; service registered: {}",
+            mcp_hub_service::installed()
+        );
+        eprintln!(
+            "  PACT Memory: {}; service registered: {}",
+            if components.pact_memory {
+                "installed"
+            } else {
+                "not found"
+            },
+            pact_memory_service::installed()
         );
         eprintln!(
             "  Gateway: {}; service registered: {}",
@@ -307,6 +337,20 @@ impl SetupBackend for SystemSetup {
         lifecycle::install_service_only()
             .await
             .map_err(|e| e.to_string())
+    }
+    async fn mcp_hub(&mut self) -> Result<(), String> {
+        let st = mcp_hub_service::status(None);
+        if st.installed && st.ready {
+            return Ok(());
+        }
+        mcp_hub_service::install(mcp_hub_service::McpHubServiceInstallOptions::default())
+            .await
+            .map(|_| ())
+    }
+    async fn pact_memory(&mut self) -> Result<(), String> {
+        pact_memory_service::install(pact_memory_service::PactMemoryServiceInstallOptions::default())
+            .await
+            .map(|_| ())
     }
     async fn gateway(&mut self) -> Result<(), String> {
         if !gateway_service::gateway_service_status()

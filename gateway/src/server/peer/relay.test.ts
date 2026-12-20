@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { createServer, type Server } from "node:http";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { connect as netConnect, type AddressInfo, type Socket } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -61,6 +62,7 @@ async function createRelayHarness(
 ): Promise<RelayHarness> {
   const folder = await mkdtemp(join(tmpdir(), "nexus-relay-test-"));
   const db = await createGatewayStore({ url: pathToFileURL(join(folder, "relay.sqlite")).href });
+  await applyGatewayDurableTestSchema(db);
   const relay = new PeerRelay({
     db: () => db,
     enabled: options.enabled ?? true,
@@ -748,6 +750,7 @@ describe("Gateway peer byte-splice relay", () => {
   it("enforces T4 local-only admin boundary on /api/v1/relay/* REST routes and never leaks token hashes", async () => {
     const folder = await mkdtemp(join(tmpdir(), "nexus-relay-rest-"));
     const db = await createGatewayStore({ url: pathToFileURL(join(folder, "relay-rest.sqlite")).href });
+    await applyGatewayDurableTestSchema(db);
     const relay = new PeerRelay({ db: () => db, enabled: true });
     await relay.start();
 

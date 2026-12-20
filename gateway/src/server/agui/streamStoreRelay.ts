@@ -1,4 +1,4 @@
-import { watch, type FSWatcher } from "node:fs";
+import { existsSync, watch, type FSWatcher } from "node:fs";
 import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -12,12 +12,23 @@ import {
 } from "@server/agui/daemonPushRelay.mjs";
 import {
   createMaterializedTurnRelay,
+  recordAgentSessionLiveEventSnapshot,
   type TurnCursor,
 } from "@server/agui/agentSessionProjection";
+import {
+  GatewayStreamDb,
+  resolveGatewayStreamDbPath,
+  STREAM_DB_FILENAME,
+} from "@server/store/streamDb";
+import {
+  sessionFanout,
+  type SessionFanoutFrame,
+  type SessionFanoutHub,
+} from "@server/stream/sessionFanout";
 import type { RelayFactory, RealtimeRelayOptions } from "@server/agui/relayTypes";
 import type { WsEvent } from "@shared/types";
 
-const STREAM_STORE_FILE = "nexus-stream.db";
+const STREAM_STORE_FILE = STREAM_DB_FILENAME;
 const DEFAULT_HEARTBEAT_MS = 1500;
 
 type WatchFactory = (
@@ -54,6 +65,7 @@ interface StreamStoreRelayDeps {
 
 interface StoreBackedRelayDeps {
   storePath?: string;
+  streamDb?: GatewayStreamDb;
   doorbell?: StreamStoreDoorbell;
   streamHeartbeatMs?: number;
   streamAfterId?: number;
@@ -74,6 +86,7 @@ interface RawStreamDeps {
   storePath?: string;
   doorbell?: StreamStoreDoorbell;
   clientFactory?: (storePath: string) => Client;
+  fanout?: Pick<SessionFanoutHub, "subscribe">;
   heartbeatMs?: number;
   afterId?: number;
 }
@@ -102,13 +115,13 @@ function stripFilePrefix(path: string): string {
   return raw.startsWith("///") ? `/${raw.slice(3)}` : raw;
 }
 
-/** Resolve the gateway-side path to the daemon-owned tmpfs stream store. */
+/** Resolve the gateway-owned disposable `stream.db` path. */
 export function resolveStreamStorePath(env: NodeJS.ProcessEnv = process.env): string {
   const explicit = cleanEnv(env.NEXUS_STREAM_DB_PATH);
   if (explicit) return expandTilde(stripFilePrefix(explicit));
-  const runtimeDir = cleanEnv(env.XDG_RUNTIME_DIR);
-  if (runtimeDir) return join(runtimeDir, STREAM_STORE_FILE);
-  return join("/dev/shm", STREAM_STORE_FILE);
+  const nexusHome = cleanEnv(env.NEXUS_HOME);
+  if (nexusHome) return resolveGatewayStreamDbPath(nexusHome);
+  return resolveGatewayStreamDbPath(join(homedir(), ".nexus"));
 }
 
 export async function streamStoreFileExists(storePath = resolveStreamStorePath()): Promise<boolean> {
@@ -297,99 +310,80 @@ function streamRowToEvent(row: Row): { event: WsEvent; id: number; kind: string 
 }
 
 /**
- * Tail lane 1 (`stream_events`) from the named stream store for one session.
- * The gateway only reads the store; the daemon remains the sole stream writer.
+ * Snapshot-backed repair relay over Gateway-owned `stream.db` (`GatewayStreamDb`).
+ * Replays the latest coalesced session snapshot on gap recovery without polling retired
+ * `stream_events` SQLite tables.
  */
 export function createStreamStoreRelay(
   sessionId: string,
-  deps: StreamStoreRelayDeps = {},
+  deps: StreamStoreRelayDeps & { streamDb?: GatewayStreamDb } = {},
 ): RelayFactory {
-  const storePath = deps.storePath ?? resolveStreamStorePath();
-  const doorbell = deps.doorbell ?? sharedDoorbell(storePath);
-  const heartbeatMs = deps.heartbeatMs ?? deps.pollMs ?? DEFAULT_HEARTBEAT_MS;
-  const afterId = deps.afterId ?? 0;
-
-  return ({ onEvent, onError = () => {} }: RealtimeRelayOptions) => {
-    const state: TailState = { cursor: afterId, openedOnce: false };
+  return (opts) => {
     let closed = false;
-    let draining = false;
-    let queued = false;
     let paused = false;
+    const afterId = deps.afterId ?? 0;
 
-    const drainOnce = async (): Promise<void> => {
-      const client = deps.client
-        ?? (await ensureClient(
-          state,
-          storePath,
-          afterId,
-          deps.clientFactory,
-          deps.epochFactory,
-        ));
-      if (!client) return;
+    const replaySnapshotOnce = (): void => {
+      if (closed || paused) return;
+      let opened: GatewayStreamDb | undefined;
       try {
-        const rows = await client.execute({
-          sql:
-            "SELECT id, session_id, kind, data FROM stream_events " +
-            "WHERE session_id = ? AND id > ? ORDER BY id ASC",
-          args: [sessionId, state.cursor],
-        });
-        for (const row of rows.rows) {
+        const db = deps.streamDb ?? (() => {
+          const path = deps.storePath ?? resolveStreamStorePath();
+          if (!existsSync(path)) return undefined;
+          opened = new GatewayStreamDb({ dbPath: path });
+          return opened;
+        })();
+        const snapshot = db?.getLatestSnapshot(sessionId);
+        if (!snapshot || snapshot.lastSeq <= afterId) return;
+        const parsed = parseJson(snapshot.snapshotJson) as Record<string, unknown> | null;
+        const wsEvents: WsEvent[] = Array.isArray(parsed?.wsEvents)
+          ? (parsed!.wsEvents as WsEvent[])
+          : typeof parsed?.text === "string" && parsed.text.length > 0
+            ? [
+                {
+                  type: "agent.update",
+                  sessionId,
+                  kind: "text",
+                  data: { text: parsed.text, streamEventId: snapshot.lastSeq },
+                } as WsEvent,
+                {
+                  type: "agent.update",
+                  sessionId,
+                  kind: "turn_end",
+                  data: { streamEventId: snapshot.lastSeq },
+                } as WsEvent,
+              ]
+            : [];
+        for (const ev of wsEvents) {
           if (closed || paused) return;
-          const mapped = streamRowToEvent(row);
-          if (onEvent(mapped.event) === false) {
+          if (opts.onEvent(ev) === false) {
             paused = true;
             return;
           }
-          state.cursor = mapped.id;
-          if (mapped.kind === "turn_end") deps.onTurnEnd?.(mapped.id);
+          if (ev.type === "agent.update" && ev.kind === "turn_end") {
+            deps.onTurnEnd?.(snapshot.lastSeq);
+          }
         }
+      } catch {
+        // Disposable stream.db absence/unavailability degrades cleanly to live push.
       } finally {
-        if (!deps.client) releaseTailClient(state);
+        opened?.close();
       }
     };
 
-    const drain = async (): Promise<void> => {
-      if (closed || paused) return;
-      if (draining) {
-        queued = true;
-        return;
-      }
-      draining = true;
-      try {
-        do {
-          queued = false;
-          await drainOnce();
-        } while (queued && !closed);
-      } catch (err) {
-        onError(err);
-      } finally {
-        draining = false;
-      }
-    };
-
-    const wake = (): void => {
-      void drain();
-    };
-    const unsubscribe = doorbell.subscribe(wake);
-    const timer = setInterval(wake, heartbeatMs);
-    const ready = drain();
-
+    replaySnapshotOnce();
     return {
-      ready,
+      ready: Promise.resolve(),
       pause() {
         paused = true;
       },
       resume() {
-        if (closed || !paused) return;
+        if (closed) return;
         paused = false;
-        void drain();
+        replaySnapshotOnce();
       },
       close() {
-        if (closed) return;
         closed = true;
-        unsubscribe();
-        clearInterval(timer);
-        if (!deps.client) resetTailClient(state);
       },
     };
   };
@@ -406,6 +400,7 @@ export function createStoreBackedAgentSessionRelay(
   let streamedDoneThroughId = 0;
   const streamRelay = createStreamStoreRelay(sessionId, {
     storePath: deps.storePath,
+    streamDb: deps.streamDb,
     doorbell: deps.doorbell,
     heartbeatMs: deps.streamHeartbeatMs,
     afterId: deps.streamAfterId,
@@ -421,6 +416,10 @@ export function createStoreBackedAgentSessionRelay(
   const createFallbackRelay = (): RelayFactory =>
     createMaterializedTurnRelay(sessionId, {
       client: deps.fallbackClient,
+      streamDb: deps.streamDb,
+      storePath: deps.storePath,
+      // Primary `daemonPushRelay` is already subscribed on this session — never attach a duplicate relay.
+      includeLivePush: false,
       pollMs: deps.fallbackPollMs ?? DEFAULT_HEARTBEAT_MS,
       afterCursor: fallbackCursor,
       shouldSkipTurn: (turn) =>
@@ -460,6 +459,10 @@ export function createStoreBackedAgentSessionRelay(
       // cannot replay a turn that already closed over either live lane.
       const accepted = opts.onEvent(event);
       if (accepted === false) return false;
+      recordAgentSessionLiveEventSnapshot(sessionId, event, {
+        streamDb: deps.streamDb,
+        storePath: deps.storePath,
+      });
       if (event.type === "agent.update" && event.kind === "turn_end") {
         const data = event.data as Record<string, unknown> | undefined;
         const rawId = data?.streamEventId ?? data?.stream_event_id;
@@ -531,79 +534,66 @@ function encodeRawSse(chunk: RawStreamChunk): string {
   return `id: ${chunk.id}\nevent: raw\ndata: ${JSON.stringify(chunk)}\n\n`;
 }
 
-/** Raw terminal-output lane as SSE, for terminal-style consumers. */
+/**
+ * Live event-driven raw terminal SSE adapter backed by `sessionFanout` (terminal lane).
+ * Replaces the retired SQLite `stream_raw` poller with zero wholesale raw chunk persistence.
+ */
 export function observeRawStream(
   sessionId: string,
   deps: RawStreamDeps = {},
 ): ReadableStream<Uint8Array> {
-  const storePath = deps.storePath ?? resolveStreamStorePath();
-  const doorbell = deps.doorbell ?? sharedDoorbell(storePath);
-  const heartbeatMs = deps.heartbeatMs ?? DEFAULT_HEARTBEAT_MS;
-  const afterId = deps.afterId ?? 0;
+  const fanout = deps.fanout ?? sessionFanout;
   const textEncoder = new TextEncoder();
+  let lastId = Number.isFinite(deps.afterId) && (deps.afterId ?? 0) > 0 ? Math.floor(deps.afterId!) : 0;
+  let closed = false;
   let cleanup = (): void => {};
 
   return new ReadableStream<Uint8Array>({
     start(controller) {
-      const state: TailState = { cursor: afterId, openedOnce: false };
-      let closed = false;
-      let draining = false;
-      let queued = false;
-
-      const drainOnce = async (): Promise<void> => {
-        const client = await ensureClient(state, storePath, afterId, deps.clientFactory);
-        if (!client) return;
-        try {
-          const rows = await client.execute({
-            sql:
-              "SELECT id, session_id, chunk FROM stream_raw " +
-              "WHERE session_id = ? AND id > ? ORDER BY id ASC",
-            args: [sessionId, state.cursor],
-          });
-          for (const row of rows.rows) {
-            if (closed) return;
-            const chunk = rawRowToChunk(row);
+      const sub = fanout.subscribe(sessionId, {
+        view: "terminal",
+        ...(lastId > 0 ? { legacyAfterId: String(lastId) } : {}),
+        onFrame(frame: SessionFanoutFrame) {
+          if (closed) return false;
+          if (frame.lane === "terminal") {
+            if (frame.id <= lastId) return true;
+            lastId = frame.id;
+            const chunk: RawStreamChunk = {
+              id: frame.id,
+              sessionId,
+              chunkBase64: frame.chunkBase64,
+              encoding: frame.encoding,
+            };
             controller.enqueue(textEncoder.encode(encodeRawSse(chunk)));
-            state.cursor = chunk.id;
+            return true;
           }
-        } finally {
-          releaseTailClient(state);
-        }
-      };
-
-      const drain = async (): Promise<void> => {
-        if (closed) return;
-        if (draining) {
-          queued = true;
-          return;
-        }
-        draining = true;
-        try {
-          do {
-            queued = false;
-            await drainOnce();
-          } while (queued && !closed);
-        } catch (err) {
+          if (frame.lane === "gap") {
+            controller.enqueue(
+              textEncoder.encode(
+                `event: gap\ndata: ${JSON.stringify({
+                  id: frame.id,
+                  sessionId,
+                  epoch: frame.epoch,
+                  reason: frame.reason,
+                })}\n\n`,
+              ),
+            );
+            return true;
+          }
+          return true;
+        },
+        onError(error: unknown) {
+          if (closed) return;
           controller.enqueue(
-            textEncoder.encode(`event: error\ndata: ${JSON.stringify(String(err))}\n\n`),
+            textEncoder.encode(`event: error\ndata: ${JSON.stringify(String(error))}\n\n`),
           );
-        } finally {
-          draining = false;
-        }
-      };
-
-      const wake = (): void => {
-        void drain();
-      };
-      const unsubscribe = doorbell.subscribe(wake);
-      const timer = setInterval(wake, heartbeatMs);
+        },
+      });
       cleanup = () => {
+        if (closed) return;
         closed = true;
-        unsubscribe();
-        clearInterval(timer);
-        resetTailClient(state);
+        sub.close();
       };
-      void drain();
     },
     cancel() {
       cleanup();

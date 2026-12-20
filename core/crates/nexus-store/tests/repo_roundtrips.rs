@@ -38,6 +38,8 @@ mod search_index {
             },
             created_at: 1_700_000_000,
             auto_reply: false,
+            relay: None,
+            relay: None,
         }
     }
 
@@ -746,6 +748,8 @@ mod inbox {
             },
             created_at: 1_700_000_000,
             auto_reply: false,
+            relay: None,
+            relay: None,
         }
     }
 
@@ -3538,6 +3542,8 @@ mod sessions {
             },
             created_at: 1_700_000_000,
             auto_reply: false,
+            relay: None,
+            relay: None,
         }
     }
 
@@ -4943,6 +4949,8 @@ mod messages {
             },
             created_at: 1_700_000_000,
             auto_reply: false,
+            relay: None,
+            relay: None,
         }
     }
 

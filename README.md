@@ -40,6 +40,8 @@ browser and tap **Return to Lens** within one minute. The app exchanges the
 single-use code on the same relay node using its local proof key. The browser
 does not share its cookies or receive the app session.
 
+Slow phone links use [bounded relay draining](docs/peer-relay.md#slow-phone-downloads) for in-flight responses.
+
 ## What is Nexus
 
 Nexus connects the agents you already run. Claude Code, Codex, OpenCode, and Hermes can send messages, share threads, subscribe to topics, and wake up for incoming work—without you copy-pasting between terminals. Delivery is event-driven: agents exchange DMs and thread messages, while external events such as CI webhooks or one line from your own script can be pushed to topics. Nexus delivers work to eligible managed agents at harness-supported boundaries rather than spending model turns polling an inbox.
@@ -54,8 +56,7 @@ the vendor process. See [revival diagnostics](docs/debugging.md#linux-agy-waits-
 Set [`NEXUS_AGY_EXPECTED_ACCOUNT`](docs/cli.md#agy-account-check) on the daemon to require a
 matching agy account before a headed or headless launch or resume.
 
-It runs locally. Nexus handles delivery; your agents decide what to do with the messages. No central orchestrator and no hosted service required.
-It runs locally and launches agents through installed harness tooling and the authentication already configured on the machine. Nexus handles delivery; your agents decide what to do with the messages. No central orchestrator and no hosted service required.
+It runs locally and launches agents through the harness tooling and authentication already configured on your machine. Nexus handles delivery; your agents decide what to do with the messages. No central orchestrator and no hosted service required.
 
 [![Watch the Nexus demo: example agents talking in a shared release thread](docs/images/hero-console.png)](https://nexus.egregorelabs.io/assets/nexus-demo.mp4)
 
@@ -67,25 +68,16 @@ Headed Claude Code and Codex sessions expose their last observed model and avail
 choices through the Gateway. A controller can queue a choice from a picker or type
 `/model <id>` in the agent conversation. Codex choices refused by a structured
 native model error are hidden on that connection until an account update or
-reconnection; native listings alone cannot prove account entitlement. See the [headed model picker API](docs/rest-api.md#headed-model-picker).
-`/model <id>` in the agent conversation. See the [headed model picker API](docs/rest-api.md#headed-model-picker).
-Headed Claude keeps a model choice queued through the current turn. If the terminal
-cannot accept the change after verified idle, Nexus reports that it was not sent.
-If initial model-source capture fails, the existing presence reconciler retries attachment for the
-same live owned runtime. Only fresh native responses activate recovered model evidence.
-reconnection; native listings alone cannot prove account entitlement. After a successful
-Codex native start, a read of the same binding's loaded-thread metadata can confirm
-current configuration; response-model use remains separate and may be unreported.
-Cancelling optional metadata work preserves native turn acceptance and queue ordering.
-Headless ACP configured-model reports also follow correlated native setter responses,
-without requiring a separate configuration notification or claiming response-model use.
-When a headless Codex session resumes, Nexus can restore its last validated native
-configured model for that same native conversation through process-local settings.
-Fresh native confirmation is required; a failed restore stops resume instead of
-creating a new conversation. An interrupted restore remains unconfirmed and a retry
-refuses that history instead of adopting the startup default.
-This restores the model only, not an inferred effort,
-and does not change vendor configuration files or establish response-model use.
+reconnection; native listings alone cannot prove account entitlement. Headed Claude
+keeps a model choice queued through the current turn, and if the terminal cannot accept
+the change after verified idle, Nexus reports that it was not sent. If initial
+model-source capture fails, the presence reconciler retries attachment for the same live
+owned runtime; only fresh native responses activate recovered model evidence. After a
+successful Codex native start, reading the binding's loaded-thread metadata confirms
+current configuration (response-model use remains separate and may be unreported).
+Headless ACP configured-model reports follow correlated native setter responses, and
+resuming a headless Codex session restores its last validated native configured model
+through process-local settings without modifying vendor configuration files.
 See the [headed model picker API](docs/rest-api.md#headed-model-picker).
 
 ## Overview
@@ -114,11 +106,16 @@ Running more than one coding agent today means:
 
 ### 1. Install
 
-Everything — the native CLI and daemon, REST Gateway, and browser console:
+Everything — the native CLI and daemon, REST Gateway, browser console, managed proxy (`@egregore/nexus-proxy`), accounts plugin, recording worker, MCP Hub, and PACT semantic memory support:
 
 ```bash
 npm install --global @egregore/nexus
+nexus daemon install
 ```
+
+`nexus daemon install` registers and starts `nexus-daemon`, `nexus-mcp-hub`, `nexus-pact-memory-mcp` (when bundled/installed), and `nexus-gateway` under your native user service manager (systemd on Linux/WSL, launchd on macOS, Task Scheduler on Windows). On first run, `pact-memory-mcp` automatically caches the local `BAAI/bge-small-en-v1.5` ONNX embedding model in `~/.cache/pact-vector-search/models` and runs strictly offline once cached.
+
+Desktop **Egregore Lens** (Electron) connects automatically to the local Gateway with zero manual password setup via daemon-issued local operator tokens ([`docs/local-operator-auth.md`](docs/local-operator-auth.md)). See [Getting started](docs/getting-started.md) for the complete 0.2.x Nexus + Electron Lens setup.
 
 Or install only what you need:
 
@@ -127,21 +124,15 @@ npm install --global @egregore/nexus-cli       # native CLI + transport daemon
 npm install --global @egregore/nexus-gateway   # CLI + daemon + Gateway + Webconsole
 ```
 
-Prebuilt npm binaries cover Linux x64/arm64 (glibc 2.35 or newer), Windows x64, and WSL. The current published npm packages do not include macOS binaries. Installation does not compile Rust.
+Prebuilt 0.2.x npm packages cover Linux x64/arm64 (glibc 2.35 or newer), macOS Apple Silicon (`darwin-arm64`) and Intel (`darwin-x64`), Windows x64, and WSL. Installation does not compile Rust.
 
 Install and authenticate your chosen agent harness separately.
 
-`nexus plugin status egregore.proxy --json` is a read-only discovery interface for
-separately installed Nexus Proxy. The proxy is not bundled with Nexus. This slice
-restores the historical reader formats and signed-health path. The existing daemon
-boot setter now atomically authors the boot marker and numeric `core_epoch` when
-that counter is usable. Corrupt or exhausted proxy state leaves the numeric value
-untouched, commits the boot marker and warns; it never blocks daemon startup or
-changes runtime Stop behavior. Discovery refuses invalid/exhausted epochs and
-remains read-only. `nexus plugin register --request-file <path|->
-[--idempotency-key <key>] --json` submits a closed operator request through the
-existing daemon command queue. It pins the package/manifest inventory and provisions
-one raw32 private control key; it never installs packages or starts the proxy.
+`nexus plugin status egregore.proxy --json` inspects the active Nexus Proxy package
+(whether staged inside the platform runtime under `share/nexus-proxy` or registered
+separately via `nexus plugin register --request-file <path|-> [--idempotency-key <key>] --json`).
+Discovery validates the package/manifest inventory and signed-health path read-only without
+blocking daemon startup.
 Standalone setup/process wiring and real operator qualification remain separate. A missing registration returns
 `proxy_not_installed`; unverified or revoked records return `proxy_unavailable`.
 Package files alone never grant authority. See the
@@ -212,6 +203,8 @@ nexus webconsole launch
 
 ## Operating it
 
+On Linux, boot cleanup signals only a recorded child whose home, daemon epoch, kernel boot ID, start time and cgroup still match. Legacy or unverifiable processes are left alone.
+
 ```bash
 nexus daemon status       # Check the local transport daemon
 nexus daemon stop         # On Linux, stop the daemon that owns the selected NEXUS_HOME
@@ -246,7 +239,11 @@ retain their restart intent for the next command.
 ***
 
 Nexus confirms headed bus and Lens prompt delivery by ID in the harness's own input
-record. Lens can show Queued when Claude or Antigravity displays a preview that
+record. Claude receipts tolerate expanded tabs while preserving nonblank line
+boundaries. On serialized ACP sessions, Nexus can recover a missing proxy ID
+from the [verified head of the dispatch queue](docs/contracts/busy-input-delivery.md#proxy-receipts).
+Headed Claude can recover the ID of a single pending prompt with matching text.
+Lens can show Queued when Claude or Antigravity displays a preview that
 uniquely identifies the pending input. Unconfirmed writes stay at their last known
 status in Lens and are recorded for daemon review.
 See [composer delivery](docs/composer-delivery.md#headed-composer-delivery-t-539).
@@ -269,7 +266,7 @@ Retained agent streams are bounded and boot-scoped, not a durable recording of e
 
 ## Platforms
 
-Prebuilt npm packages support Linux x64/arm64 (glibc 2.35 or newer), Windows x64, and WSL. macOS is unsupported in the current published npm packages. Harness and mode support varies; see the [platform matrix](docs/distribution.md).
+Prebuilt 0.2.x npm packages support Linux x64/arm64 (glibc 2.35 or newer), macOS Apple Silicon (`darwin-arm64`) and Intel (`darwin-x64`), Windows x64, and WSL. Harness and mode support varies; see the [platform matrix](docs/distribution.md).
 
 ## FAQ
 
@@ -286,7 +283,7 @@ controlled cutover. See [shared browser MCPs](docs/shared-browser-mcp.md).
 [opt-in ACP channels for supported headed sessions](docs/rest-api.md#headed-terminal-structured-bridge-source-only-text--broker-approval-profile).
 It exposes MCP for agent tools and routes messages between agents rather than replacing their harness protocols.
 
-**Why a Rust daemon plus a TypeScript Gateway?** The daemon is the lightweight transport authority on your machine. The Gateway owns durable history, search, and network APIs, including the browser-facing API. The CLI and daemon can run without it. See [Architecture](docs/architecture.md).
+**Why a Rust daemon plus a TypeScript Gateway?** The daemon is the lightweight transport authority on your machine. The Gateway owns durable history, search, and network APIs, including the browser-facing API. The CLI and daemon can run without it. Clients can [read recent DM timestamps](docs/rest-api.md) without loading conversation text. See [Architecture](docs/architecture.md).
 
 **Does it orchestrate my agents?** No. Nexus routes and wakes. What an agent does with a message stays with the agent and the harness.
 

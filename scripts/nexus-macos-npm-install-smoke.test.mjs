@@ -148,13 +148,13 @@ test('runtime smoke verifies loopback and tears down both services after failed 
   const installRun = f.deps.run;
   const runtimeCalls = [];
   f.deps.run = (command, argv, options) => {
-    const home = options.env.NEXUS_HOME;
-    if (!home) return installRun(command, argv, options);
-    runtimeCalls.push({ command, argv, home });
-    assert.equal(options.env.HOME, home);
+    const nexusHome = options.env.NEXUS_HOME;
+    if (!nexusHome) return installRun(command, argv, options);
+    runtimeCalls.push({ command, argv, home: options.env.HOME, nexusHome });
+    assert.equal(nexusHome, join(options.env.HOME, '.nexus'));
     assert.equal(options.env.NEXUS_GATEWAY_BIND, '127.0.0.1');
     if (argv[0] === 'gateway' && argv[1] === 'start') {
-      fs.writeFileSync(join(home, 'gateway.json'), JSON.stringify({ url: 'http://127.0.0.1:31928' }));
+      fs.writeFileSync(join(nexusHome, 'gateway.json'), JSON.stringify({ url: 'http://127.0.0.1:31928' }));
     }
     return { status: command === '/usr/bin/curl' ? 22 : 0, stdout: '', stderr: '' };
   };
@@ -176,8 +176,10 @@ test('LaunchAgent Echo smoke proves install, restart, DM/reply, and shutdown', a
   let running = false;
   f.deps.githubHosted = true;
   f.deps.run = (command, argv, options) => {
-    const home = options.env.NEXUS_HOME;
-    if (!home) return installRun(command, argv, options);
+    const nexusHome = options.env.NEXUS_HOME;
+    if (!nexusHome) return installRun(command, argv, options);
+    const home = options.env.HOME;
+    assert.equal(nexusHome, join(home, '.nexus'));
     commands.push([command.split('/').at(-1), ...argv]);
     const plist = join(home, 'Library/LaunchAgents/io.egregore.nexus.daemon.plist');
     const gatewayPlist = join(home, 'Library/LaunchAgents/io.egregore.nexus.gateway.plist');
@@ -199,8 +201,8 @@ test('LaunchAgent Echo smoke proves install, restart, DM/reply, and shutdown', a
       }
       if (['install', 'start'].includes(argv[1])) {
         running = true;
-        fs.writeFileSync(join(home, 'daemon.pid'), String(++pid));
-        fs.writeFileSync(join(home, 'daemon-ipc.sock'), '');
+        fs.writeFileSync(join(nexusHome, 'daemon.pid'), String(++pid));
+        fs.writeFileSync(join(nexusHome, 'daemon-ipc.sock'), '');
       }
       if (argv[1] === 'stop') running = false;
       if (argv[1] === 'uninstall') fs.unlinkSync(plist);
@@ -210,7 +212,7 @@ test('LaunchAgent Echo smoke proves install, restart, DM/reply, and shutdown', a
       if (argv[1] === 'start') {
         assert.equal(fs.readFileSync(gatewayPlist, 'utf8'), gatewayDefinition.replace(`<string>${process.execPath}</string>`, ''));
         fs.writeFileSync(gatewayPlist, gatewayDefinition);
-        fs.writeFileSync(join(home, 'gateway.json'), '{"url":"http://127.0.0.1:31928"}');
+        fs.writeFileSync(join(nexusHome, 'gateway.json'), '{"url":"http://127.0.0.1:31928"}');
       }
       if (argv[1] === 'uninstall') fs.unlinkSync(gatewayPlist);
     }

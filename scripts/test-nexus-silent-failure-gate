@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/nexus-silent-failure-gate (T-1691)."""
+
+from __future__ import annotations
+
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+GATE_SCRIPT = REPO_ROOT / "scripts" / "nexus-silent-failure-gate"
+
+
+class SilentFailureGateTests(unittest.TestCase):
+    def _run_gate(self, root: pathlib.Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(GATE_SCRIPT), "--root", str(root)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_repo_passes_gate(self) -> None:
+        proc = self._run_gate(REPO_ROOT)
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
+    def test_fails_on_unannotated_proxy_control_let_discard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            p = root / "core/crates/nexus/src/daemon/proxy_control/sample.rs"
+            p.parent.mkdir(parents=True)
+            p.write_text("fn f() {\n    let _ = do_something();\n}\n", encoding="utf-8")
+            proc = self._run_gate(root)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("sample.rs:2", proc.stderr)
+
+    def test_passes_on_annotated_proxy_control_let_discard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            p = root / "core/crates/nexus/src/daemon/proxy_control/sample.rs"
+            p.parent.mkdir(parents=True)
+            p.write_text(
+                "fn f() {\n    // SAFE-IGNORE: best-effort cleanup of temp file\n    let _ = do_something();\n}\n",
+                encoding="utf-8",
+            )
+            proc = self._run_gate(root)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_fails_on_bare_empty_gateway_catch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            p = root / "gateway/src/server/sample.ts"
+            p.parent.mkdir(parents=True)
+            p.write_text("export function f() { try { a(); } catch {} }\n", encoding="utf-8")
+            proc = self._run_gate(root)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("sample.ts:1", proc.stderr)
+
+    def test_passes_on_commented_or_logged_gateway_catch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            p = root / "gateway/src/server/sample.ts"
+            p.parent.mkdir(parents=True)
+            p.write_text(
+                "export function f() {\n"
+                "  try { a(); } catch { /* SAFE-IGNORE: closed socket */ }\n"
+                "  try { b(); } catch (err) { console.warn(err); }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            proc = self._run_gate(root)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

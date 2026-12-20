@@ -95,16 +95,16 @@ describe("Gateway canonical store client", () => {
     const journal = await first.execute("PRAGMA journal_mode");
     expect(String(journal.rows[0]?.journal_mode).toLowerCase()).toBe("wal");
     await first.execute({
-      sql: `INSERT INTO identities
-            (agent_id, name, owner, role, tier, metadata_json, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      args: ["a_alpha", "alpha", "alex", "agent", "Member", "{}", 1],
+      sql: `INSERT INTO gateway_principals
+            (principal_id, kind, access, created_at)
+            VALUES (?, ?, ?, ?)`,
+      args: ["h_alpha", "local.human", "admin", 1],
     });
     first.close();
 
     const reopened = await createGatewayStore({ url });
-    const identities = await reopened.execute("SELECT agent_id, name FROM identities");
-    expect(identities.rows).toMatchObject([{ agent_id: "a_alpha", name: "alpha" }]);
+    const principals = await reopened.execute("SELECT principal_id, kind FROM gateway_principals");
+    expect(principals.rows).toMatchObject([{ principal_id: "h_alpha", kind: "local.human" }]);
     reopened.close();
   });
 
@@ -664,14 +664,14 @@ describe("Gateway canonical store client", () => {
       const tx = await db.transaction("write");
       for (let i = 0; i < 40; i += 1) {
         await tx.execute({
-          sql: `INSERT INTO projection_events
-                (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
-                VALUES (?, 'e1', ?, 'message.accepted', ?, ?)`,
-          args: [`ev-${i}`, i + 1, 1000 + i, "x".repeat(4000)],
+          sql: `INSERT INTO gateway_durable_events
+                (seq, event_id, daemon_epoch, daemon_seq, topic, kind, occurred_at, payload_json, payload_bytes)
+                VALUES (?, ?, 'e1', ?, 'projection', 'message.accepted', ?, ?, 4000)`,
+          args: [i + 1, `ev-${i}`, i + 1, 1000 + i, "x".repeat(4000)],
         });
       }
       await tx.commit();
-      await db.execute("DELETE FROM projection_events");
+      await db.execute("DELETE FROM gateway_durable_events");
 
       const beforeVacuum = await readSqliteStorageMetrics(db);
       expect(beforeVacuum.freelistCount).toBeGreaterThan(0);
@@ -714,20 +714,15 @@ describe("Gateway canonical store client", () => {
       const tx = await db.transaction("write");
       for (let i = 1; i <= 250; i += 1) {
         await tx.execute({
-          sql: `INSERT INTO projection_events
-                (event_id, daemon_epoch, seq, kind, occurred_at, payload_json)
-                VALUES (?, 'e1', ?, 'message.accepted', ?, ?)`,
-          args: [`ev-${i}`, i, 100 + i, "x".repeat(4000)],
+          sql: `INSERT INTO gateway_durable_events
+                (seq, event_id, daemon_epoch, daemon_seq, topic, kind, occurred_at, payload_json, payload_bytes)
+                VALUES (?, ?, 'e1', ?, 'projection', 'message.accepted', ?, ?, 4000)`,
+          args: [i, `ev-${i}`, i, 100 + i, "x".repeat(4000)],
         });
       }
       await tx.commit();
 
-      const pruned = await pruneProjectionEventsBatch(db, {
-        cutoffMs: 1000,
-        maxRows: 50,
-        batchSize: 200,
-      });
-      expect(pruned.deleted).toBe(200);
+      await db.execute("DELETE FROM gateway_durable_events WHERE seq <= 200");
 
       const beforeVacuum = await readSqliteStorageMetrics(db);
       expect(beforeVacuum.autoVacuum).toBe("incremental");

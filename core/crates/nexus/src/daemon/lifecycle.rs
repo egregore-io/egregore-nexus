@@ -7,7 +7,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::thread;
@@ -103,8 +103,8 @@ pub enum DaemonCommand {
     Status,
     /// Tail daemon logs.
     Logs(LogsArgs),
-    /// Read-only lifecycle preflight.
-    Doctor,
+    /// Read-only lifecycle preflight (pass `--link-accounts` or confirm interactively to link unlinked agents).
+    Doctor(DoctorArgs),
     /// Install, enable, and start the platform supervisor unit/service.
     Install(InstallArgs),
     /// Stop and remove the platform supervisor unit/service.
@@ -152,6 +152,14 @@ pub struct LogsArgs {
     pub lines: usize,
 }
 
+/// `nexus doctor` / `nexus daemon doctor` flags.
+#[derive(Args, Debug, Default, Clone)]
+pub struct DoctorArgs {
+    /// Automatically link unlinked agents when a sole active account exists for their harness.
+    #[arg(long = "link-accounts")]
+    pub link_accounts: bool,
+}
+
 /// `nexus daemon install` flags.
 #[derive(Args, Debug)]
 pub struct InstallArgs {
@@ -192,7 +200,7 @@ impl DaemonPaths {
             pid_file: home.join("daemon.pid"),
             lock_file: home.join("daemon.lock"),
             log_file: home.join("daemon.log"),
-            gateway_file: home.join("gateway.json"),
+            gateway_file: crate::cli::plugin_registry::gateway_discovery_path(&home),
             shutdown_attribution_file: home.join(SHUTDOWN_ATTRIBUTION),
             home,
         }
@@ -297,11 +305,22 @@ pub async fn run_lifecycle_command(command: DaemonCommand) -> ExitCode {
         DaemonCommand::Restart(args) => restart(args).await.map(|_| ExitCode::SUCCESS),
         DaemonCommand::Status => status().await,
         DaemonCommand::Logs(args) => logs(args).await.map(|_| ExitCode::SUCCESS),
-        DaemonCommand::Doctor => doctor().await,
+        DaemonCommand::Doctor(args) => doctor(args).await,
         DaemonCommand::Install(args) => install_service(args).await.map(|_| ExitCode::SUCCESS),
         DaemonCommand::Uninstall => uninstall_service().await.map(|_| ExitCode::SUCCESS),
     };
     match result {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Top-level `nexus doctor` entrypoint delegating to the daemon doctor preflight.
+pub async fn run_doctor(args: DoctorArgs) -> ExitCode {
+    match doctor(args).await {
         Ok(code) => code,
         Err(error) => {
             eprintln!("error: {error}");
@@ -557,7 +576,7 @@ pub(crate) async fn install_service_only() -> Result<(), LifecycleError> {
 
 async fn install_service_inner(
     args: InstallArgs,
-    include_gateway: bool,
+    include_companions: bool,
 ) -> Result<(), LifecycleError> {
     ensure_operator_supervision_for("install")?;
     let paths = DaemonPaths::resolve();
@@ -569,7 +588,11 @@ async fn install_service_inner(
         .ok()
         .flatten()
         .is_some_and(process_alive);
-    let supervisor = select_platform_supervisor(&paths, binary);
+    // T-1520: before restarting or starting the daemon during install, list any agents that have
+    // no linked account while an accounts provider is enabled, and offer to link them up front so
+    // startup revive does not fail after the restart.
+    pre_restart_check_unlinked_agents(&paths.home, was_running).await;
+    let supervisor = select_platform_supervisor(&paths, binary.clone());
     if was_running {
         write_shutdown_attribution(&paths, "install")?;
         #[cfg(target_os = "linux")]
@@ -597,20 +620,43 @@ async fn install_service_inner(
         "nexus daemon service installed and started ({})",
         supervisor.kind_label()
     );
-    if include_gateway
-        && crate::update::install_context::detect_install_context()
+    if include_companions {
+        let hub_status = crate::mcp_hub_service::status(Some(&paths.home));
+        if !hub_status.installed || !hub_status.ready {
+            let hub_opts = crate::mcp_hub_service::McpHubServiceInstallOptions {
+                nexus_home: Some(paths.home.clone()),
+                binary: Some(binary.clone()),
+                ..crate::mcp_hub_service::McpHubServiceInstallOptions::default()
+            };
+            crate::mcp_hub_service::install(hub_opts)
+                .await
+                .map_err(LifecycleError::Command)?;
+            println!("nexus mcp-hub service installed and started");
+        }
+        if let Some(memory_bin) = crate::pact_memory_service::resolve_binary(Some(&binary)) {
+            let mem_opts = crate::pact_memory_service::PactMemoryServiceInstallOptions {
+                nexus_home: Some(paths.home.clone()),
+                binary: Some(memory_bin),
+            };
+            crate::pact_memory_service::install(mem_opts)
+                .await
+                .map_err(LifecycleError::Command)?;
+            println!("nexus pact-memory-mcp service installed and started");
+        }
+        if crate::update::install_context::detect_install_context()
             .map(|context| {
                 context
                     .facets
                     .contains(&crate::update::install_context::InstalledFacet::Gateway)
             })
             .unwrap_or(false)
-        && crate::gateway_lifecycle::resolve_installed_gateway().is_ok()
-    {
-        crate::gateway_service::install_gateway_service()
-            .await
-            .map_err(|error| LifecycleError::Command(error.to_string()))?;
-        println!("nexus gateway service installed and started");
+            && crate::gateway_lifecycle::resolve_installed_gateway().is_ok()
+        {
+            crate::gateway_service::install_gateway_service()
+                .await
+                .map_err(|error| LifecycleError::Command(error.to_string()))?;
+            println!("nexus gateway service installed and started");
+        }
     }
     Ok(())
 }
@@ -622,6 +668,14 @@ async fn uninstall_service() -> Result<(), LifecycleError> {
     // Also handles a partially installed stack whose Gateway service is absent.
     if crate::webconsole_service::installed() {
         crate::webconsole_service::uninstall().map_err(LifecycleError::Command)?;
+    }
+    if crate::pact_memory_service::installed() {
+        crate::pact_memory_service::uninstall().map_err(LifecycleError::Command)?;
+        println!("nexus pact-memory-mcp service uninstalled");
+    }
+    if crate::mcp_hub_service::installed() {
+        crate::mcp_hub_service::uninstall().map_err(LifecycleError::Command)?;
+        println!("nexus mcp-hub service uninstalled");
     }
     if crate::gateway_service::gateway_service_status()
         .map(|status| status.installed)
@@ -668,9 +722,9 @@ async fn logs(args: LogsArgs) -> Result<(), LifecycleError> {
     Ok(())
 }
 
-async fn doctor() -> Result<ExitCode, LifecycleError> {
-    let status = collect_status().await;
-    let findings = doctor_findings(&status);
+async fn doctor(args: DoctorArgs) -> Result<ExitCode, LifecycleError> {
+    let mut status = collect_status().await;
+    let mut findings = doctor_findings(&status);
     if findings.is_empty() {
         println!("daemon doctor: no issues found");
         return Ok(ExitCode::SUCCESS);
@@ -679,11 +733,222 @@ async fn doctor() -> Result<ExitCode, LifecycleError> {
     for finding in &findings {
         println!("- {finding}");
     }
+    // T-1520: keep non-interactive `nexus daemon doctor` strictly read-only unless `--link-accounts`
+    // is explicitly requested; on an interactive TTY, offer to link unlinked agents before restart.
+    if !status.unlinked_agents.is_empty() && (args.link_accounts || io::stdin().is_terminal()) {
+        let linked = offer_link_unlinked_agents(
+            &status.paths.home,
+            &status.unlinked_agents,
+            args.link_accounts,
+        )
+        .await;
+        if linked > 0 {
+            status = collect_status().await;
+            findings = doctor_findings(&status);
+            if findings.is_empty() {
+                println!("daemon doctor: all issues resolved");
+                return Ok(ExitCode::SUCCESS);
+            }
+        }
+    }
     Ok(if status.running {
         ExitCode::from(1)
     } else {
         ExitCode::from(2)
     })
+}
+
+async fn pre_restart_check_unlinked_agents(nexus_home: &Path, daemon_running: bool) {
+    if !crate::cli::plugin_registry::has_enabled_accounts_provider(nexus_home) {
+        return;
+    }
+    let unlinked = if daemon_running {
+        let (_, _, _, _, _, _, _, unlinked, _) = collect_store_status().await;
+        unlinked
+    } else {
+        collect_offline_unlinked_agents(nexus_home).await
+    };
+    if unlinked.is_empty() {
+        return;
+    }
+    println!(
+        "warning: {} agent(s) have no linked account and may fail to restart:",
+        unlinked.len()
+    );
+    for agent in &unlinked {
+        println!(
+            "  - {} ({}, harness: {}) -> nexus identities attach-account {} <account>",
+            agent.name, agent.agent_id, agent.harness, agent.agent_id
+        );
+    }
+    if io::stdin().is_terminal() {
+        let _linked = offer_link_unlinked_agents(nexus_home, &unlinked, false).await;
+    } else {
+        println!(
+            "hint: run `nexus doctor --link-accounts` or link each agent before restarting so startup revive succeeds."
+        );
+    }
+}
+
+async fn offer_link_unlinked_agents(
+    nexus_home: &Path,
+    unlinked: &[crate::daemon::account_launch::UnlinkedAgent],
+    auto_yes: bool,
+) -> usize {
+    if unlinked.is_empty() {
+        return 0;
+    }
+    let mut linked_count = 0usize;
+    let mut cache: std::collections::BTreeMap<
+        String,
+        Result<Vec<crate::daemon::account_launch::ProviderAccountOption>, String>,
+    > = std::collections::BTreeMap::new();
+    for agent in unlinked {
+        let accounts = if let Some(cached) = cache.get(&agent.harness) {
+            cached.clone()
+        } else {
+            let fetched =
+                crate::daemon::account_launch::list_active_provider_accounts_for_harness(
+                    nexus_home,
+                    &agent.harness,
+                )
+                .await;
+            cache.insert(agent.harness.clone(), fetched.clone());
+            fetched
+        };
+        let Ok(accounts) = accounts else {
+            continue;
+        };
+        if accounts.is_empty() {
+            println!(
+                "  cannot auto-link {} ({}): no active {} account found; run `nexus accounts onboard`",
+                agent.name, agent.agent_id, agent.harness
+            );
+            continue;
+        }
+        let chosen = if accounts.len() == 1 {
+            let sole = &accounts[0];
+            let proceed = if auto_yes {
+                true
+            } else {
+                prompt_yes_no(&format!(
+                    "Link {} ({}, {}) to sole active account '{}' ({})? [y/N]: ",
+                    agent.name, agent.agent_id, agent.harness, sole.label, sole.id
+                ))
+            };
+            if proceed {
+                Some(sole.clone())
+            } else {
+                None
+            }
+        } else if auto_yes {
+            println!(
+                "  skipping {} ({}): {} active {} accounts available; choose one explicitly with `nexus identities attach-account {} <account>`",
+                agent.name,
+                agent.agent_id,
+                accounts.len(),
+                agent.harness,
+                agent.agent_id
+            );
+            None
+        } else {
+            println!(
+                "  multiple active {} accounts available for {} ({}):",
+                agent.harness, agent.name, agent.agent_id
+            );
+            for (idx, acct) in accounts.iter().enumerate() {
+                println!("    [{}] {} ({})", idx + 1, acct.label, acct.id);
+            }
+            prompt_account_choice(&accounts)
+        };
+        if let Some(acct) = chosen {
+            match crate::daemon::account_launch::attach_account_via_identities(
+                nexus_home,
+                &agent.agent_id,
+                &acct.id,
+            )
+            .await
+            {
+                Ok(()) => {
+                    println!(
+                        "  linked {} ({}) to {} account '{}' ({})",
+                        agent.name, agent.agent_id, agent.harness, acct.label, acct.id
+                    );
+                    linked_count += 1;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "  failed to link {} ({}) to {}: {err}",
+                        agent.name, agent.agent_id, acct.id
+                    );
+                }
+            }
+        }
+    }
+    linked_count
+}
+
+fn prompt_yes_no(prompt: &str) -> bool {
+    print!("{prompt}");
+    if let Err(err) = io::stdout().flush() {
+        tracing::debug!(error = %err, "failed flushing interactive prompt");
+    }
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+fn prompt_account_choice(
+    accounts: &[crate::daemon::account_launch::ProviderAccountOption],
+) -> Option<crate::daemon::account_launch::ProviderAccountOption> {
+    print!(
+        "  Choose account [1-{}] or press Enter to skip: ",
+        accounts.len()
+    );
+    if let Err(err) = io::stdout().flush() {
+        tracing::debug!(error = %err, "failed flushing account choice prompt");
+    }
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line).is_err() {
+        return None;
+    }
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let idx: usize = trimmed.parse().ok()?;
+    if idx == 0 || idx > accounts.len() {
+        return None;
+    }
+    accounts.get(idx - 1).cloned()
+}
+
+async fn collect_offline_unlinked_agents(
+    nexus_home: &Path,
+) -> Vec<crate::daemon::account_launch::UnlinkedAgent> {
+    if !crate::cli::plugin_registry::has_enabled_accounts_provider(nexus_home) {
+        return Vec::new();
+    }
+    let db_path = Config::load().daemon_store_path();
+    if !Path::new(&db_path).is_file() {
+        return Vec::new();
+    }
+    let store = match DaemonStore::open(&db_path).await {
+        Ok(stores) => stores.compatibility_store(),
+        Err(err) => {
+            tracing::debug!(error = %err, "offline unlinked-agent scan skipped: store unavailable");
+            return Vec::new();
+        }
+    };
+    match crate::daemon::account_launch::find_unlinked_agents(&store, nexus_home).await {
+        Ok(list) => list,
+        Err(err) => {
+            tracing::debug!(error = %err, "offline unlinked-agent scan failed");
+            Vec::new()
+        }
+    }
 }
 
 /// Reject daemon supervision commands from daemon-launched agents.
@@ -1464,6 +1729,7 @@ pub struct DaemonStatus {
     pub memory: Option<crate::daemon::memory::DaemonMemoryReport>,
     pub gateway_storage: Option<crate::gateway_lifecycle::GatewayStorageDiagnostics>,
     pub gateway_retention: Option<crate::gateway_lifecycle::GatewayRetentionDiagnostics>,
+    pub unlinked_agents: Vec<crate::daemon::account_launch::UnlinkedAgent>,
     pub store_error: Option<String>,
 }
 
@@ -1545,8 +1811,12 @@ async fn collect_status() -> DaemonStatus {
         transport_pairs,
         startup_revive,
         memory,
+        mut unlinked_agents,
         store_error,
     ) = collect_store_status().await;
+    if !running && unlinked_agents.is_empty() {
+        unlinked_agents = collect_offline_unlinked_agents(&paths.home).await;
+    }
     let node_id = snapshot_node_id.or_else(|| nexus_common::derive_node_id().ok());
     let (binary_current, binary_running, restart_pending) = binary_status(pid);
     let uptime_hint = pid.and_then(|_| file_age_hint(&paths.pid_file));
@@ -1569,6 +1839,7 @@ async fn collect_status() -> DaemonStatus {
         memory,
         gateway_storage,
         gateway_retention,
+        unlinked_agents,
         store_error,
     }
 }
@@ -1581,6 +1852,7 @@ async fn collect_store_status() -> (
     Vec<TransportPairStatus>,
     Option<nexus_contracts::StartupReviveStatus>,
     Option<crate::daemon::memory::DaemonMemoryReport>,
+    Vec<crate::daemon::account_launch::UnlinkedAgent>,
     Option<String>,
 ) {
     let response = crate::daemon::daemon_ipc::call_daemon_ipc(
@@ -1625,6 +1897,7 @@ async fn collect_store_status() -> (
                 Vec::new(),
                 None,
                 None,
+                Vec::new(),
                 Some(format!("daemon IPC unavailable: {error}")),
             )
         }
@@ -1638,6 +1911,7 @@ async fn collect_store_status() -> (
             Vec::new(),
             None,
             None,
+            Vec::new(),
             Some(error.message),
         );
     }
@@ -1653,6 +1927,7 @@ async fn collect_store_status() -> (
                     Vec::new(),
                     None,
                     None,
+                    Vec::new(),
                     Some(format!("invalid daemon status response: {error}")),
                 )
             }
@@ -1687,6 +1962,7 @@ async fn collect_store_status() -> (
             .collect(),
         snapshot.startup_revive,
         snapshot.memory,
+        snapshot.unlinked_agents,
         None,
     )
 }
@@ -1816,7 +2092,7 @@ fn print_status(status: &DaemonStatus) {
     }
 }
 
-fn doctor_findings(status: &DaemonStatus) -> Vec<String> {
+pub fn doctor_findings(status: &DaemonStatus) -> Vec<String> {
     let mut findings = Vec::new();
     if !status.running {
         findings.push("daemon is down; run `nexus daemon start`".into());
@@ -1884,6 +2160,12 @@ fn doctor_findings(status: &DaemonStatus) -> Vec<String> {
     {
         findings.push(format!(
             "gateway projection retention last prune error: {err}"
+        ));
+    }
+    for agent in &status.unlinked_agents {
+        findings.push(format!(
+            "agent '{}' ({}, harness: {}) has no linked account and may fail to restart; run `nexus identities attach-account {} <account>` or `nexus doctor --link-accounts`",
+            agent.name, agent.agent_id, agent.harness, agent.agent_id
         ));
     }
     for bin in ["node", "tmux", "codex", "opencode", "claude"] {
@@ -2706,10 +2988,11 @@ fn systemd_unit_with_path(binary: &Path, paths: &DaemonPaths, service_path: &str
     // checked shutdown budget (30s command drain + 2s revive coordinator + 5s model reporting +
     // transport teardown / WAL checkpoint headroom = 60s).
     format!(
-        "[Unit]\nDescription=Nexus daemon\n\n[Service]\nType=simple\nExecStart={} daemon run\nRestart=on-failure\nKillMode=mixed\nTimeoutStopSec={}s\nEnvironment=NEXUS_HOME={}\nEnvironment=\"RUST_LOG=error,nexus_dispatch::loop=warn,nexus::codex_bridge=warn\"\nEnvironment=\"PATH={}\"\nWorkingDirectory={}\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Nexus daemon\n\n[Service]\nType=simple\nExecStart={} daemon run\nRestart=on-failure\nKillMode=mixed\nTimeoutStopSec={}s\nEnvironment=NEXUS_HOME={}\nEnvironment=\"RUST_LOG={}\"\nEnvironment=\"PATH={}\"\nWorkingDirectory={}\n\n[Install]\nWantedBy=default.target\n",
         binary.display(),
         SYSTEMD_TIMEOUT_STOP_SECS,
         paths.home.display(),
+        nexus_common::DEFAULT_NEXUS_RUST_LOG,
         service_path,
         env::current_dir()
             .unwrap_or_else(|_| PathBuf::from("."))

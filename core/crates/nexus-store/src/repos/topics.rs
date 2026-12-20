@@ -171,8 +171,8 @@ impl<'a> Topics<'a> {
             self.store
                 .execute_identity_parameterized_write(
                     "topic_channel",
-                    "INSERT OR IGNORE INTO bus_channels(channel,kind,owner,project,created_at)
-                   VALUES(?1,'normal','legacy',?2,?3)",
+                    "INSERT OR IGNORE INTO bus_channels(channel,kind,owner,project,created_at,updated_at)
+                   VALUES(?1,'normal','legacy',?2,?3,?3)",
                     params![topic, project, now()],
                 )
                 .await?;
@@ -269,8 +269,8 @@ impl<'a> Topics<'a> {
                     let cursor = row.get::<i64>(0).map_err(store_err)?;
                     drop(rows);
                     tx.execute(
-                        "INSERT OR IGNORE INTO bus_subscribers(channel,consumer,team,subscribed_at)
-                     VALUES(?1,?2,?3,?4)",
+                        "INSERT OR IGNORE INTO bus_subscribers(channel,consumer,team,subscribed_at,updated_at)
+                     VALUES(?1,?2,?3,?4,?4)",
                         params![topic, consumer, group, now()],
                     )
                     .await?;

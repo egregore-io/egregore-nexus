@@ -51,12 +51,21 @@ async function selectAgentMetadata(
   id: string,
 ): Promise<{ metadataJson: string | null } | undefined> {
   let result = await db.$client.execute({
-    sql: "SELECT metadata_json FROM agents WHERE agent_id = ? LIMIT 1",
+    sql: `SELECT m.metadata_json
+          FROM identities_directory_v1 d
+          LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id
+          WHERE d.agent_id = ?
+          LIMIT 1`,
     args: [id],
   });
   if (result.rows.length === 0) {
     result = await db.$client.execute({
-      sql: "SELECT metadata_json FROM agents WHERE name = ? ORDER BY agent_id LIMIT 2",
+      sql: `SELECT m.metadata_json
+            FROM identities_directory_v1 d
+            LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id
+            WHERE d.name = ?
+            ORDER BY d.agent_id
+            LIMIT 2`,
       args: [id],
     });
     if (result.rows.length > 1) {
@@ -74,11 +83,11 @@ function sqlFor(entity: MetadataEntityKind, project?: string): string {
   const projectClause = project ? " AND project = ?" : "";
   switch (entity) {
     case "message":
-      return `SELECT metadata_json FROM messages WHERE message_id = ?${projectClause} LIMIT 1`;
+      return `SELECT metadata_json FROM core_shared_thread_messages_v1 WHERE message_id = ?${projectClause} LIMIT 1`;
     case "session":
-      return `SELECT metadata_json FROM sessions WHERE session_id = ?${projectClause} LIMIT 1`;
+      return `SELECT '{}' AS metadata_json FROM core_shared_sessions_v1 WHERE session_id = ?${projectClause} LIMIT 1`;
     case "thread":
-      return "SELECT metadata_json FROM threads WHERE name = ? LIMIT 1";
+      return "SELECT '{}' AS metadata_json FROM core_shared_threads_v1 WHERE name = ? LIMIT 1";
     case "agent":
       throw new Error("agent metadata uses stable identity resolution");
   }

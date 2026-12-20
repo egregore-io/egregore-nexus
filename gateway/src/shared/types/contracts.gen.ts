@@ -140,6 +140,7 @@ export interface AccountQuotaSlot {
 	status: TelemetryAvailability;
 	capability: ModelEvidenceCapability;
 	observation?: AccountQuotaObservation;
+	accountRef?: string;
 }
 
 /**
@@ -420,6 +421,7 @@ export interface TokenUsageSlot {
 	status: TelemetryAvailability;
 	capability: ModelEvidenceCapability;
 	observation?: TokenUsageObservation;
+	accountRef?: string;
 }
 
 export enum TelemetryProvenance {
@@ -534,6 +536,7 @@ export enum RuntimeSubagentKind {
 	CodexExec = "codex_exec",
 	AgySubagent = "agy_subagent",
 	OpenCodeSubagent = "opencode_subagent",
+	BackgroundProcess = "background_process",
 }
 
 /** Live subagent or spawned worker currently attached to a runtime. */
@@ -566,6 +569,10 @@ export interface AgentRuntimeSummary {
 	supervisionReport?: RuntimeSupervisionReport;
 	/** Live subagents and worker processes attributed to this active runtime. */
 	subagents?: RuntimeSubagentSummary[];
+	/** Whether a foreground turn is currently running on this runtime (T-1184). */
+	turnActive?: boolean;
+	/** Number of live non-subagent background processes/tasks running on this runtime (T-1184). */
+	backgroundTasks?: number;
 }
 
 /** One durable agent identity with its current runtime snapshot when available. */
@@ -754,6 +761,19 @@ export enum Scope {
 }
 
 /**
+ * Relay provenance metadata carried on messages relayed by a first-party surface
+ * (for example the Action Board relaying an operator's comment as a DM, `T-1734`).
+ */
+export interface MessageRelay {
+	/** Relay surface identifier (e.g. `"action-board"`). */
+	source: string;
+	/** Discussion reference on the relaying surface (e.g. `"D-118/TH-617"`). */
+	thread: string;
+	/** Display name of the author whose comment is being relayed. */
+	author: string;
+}
+
+/**
  * One message in a drop = one `<nexus …>` element. `truncated` marks a preview-capped body
  * (the agent fetches the full body with the MCP `read` tool, or CLI `nexus msg read <id>`).
  */
@@ -772,6 +792,8 @@ export interface BatchMessage {
 	truncated: boolean;
 	/** True when the message was emitted by the daemon auto-reply engine. */
 	autoReply?: boolean;
+	/** Present when the message was relayed by an upstream surface such as the Action Board. */
+	relay?: MessageRelay;
 }
 
 /** Channel op for `nexus admin channel <op> <topic>` (CLI §8). */
@@ -1831,6 +1853,18 @@ export interface LaunchSkillSpec {
 	content: string;
 }
 
+/**
+ * Resolved standing instructions (Global Team Rules + Project + Role + Agent layers)
+ * delivered at agent boot/revive via native harness channels and proxy overlay.
+ */
+export interface LaunchStandingInstructions {
+	text: string;
+	sha256?: string;
+	roleId?: string;
+	projectId?: string;
+	versionTag?: string;
+}
+
 /** Bounded per-agent launch configuration handed from the Lens Nexus plugin (or CLI) to Nexus. */
 export interface LaunchConfig {
 	version: number;
@@ -1842,11 +1876,40 @@ export interface LaunchConfig {
 	hubGrants?: LaunchHubGrant[];
 	/** Resolved skills materialized launch-locally without polluting global config or shared repos. */
 	skills?: LaunchSkillSpec[];
+	/** Resolved standing instructions compiled from Global Team Rules + Project + Role + Agent. */
+	instructions?: LaunchStandingInstructions;
 }
 
 /** `nexus thread leave <name>` (caller leaves). */
 export interface LeaveThreadRequest {
 	name: string;
+}
+
+/** Closed v1 plugin capabilities. */
+export enum ProxyCapability {
+	ModelProxy = "model.proxy",
+	Health = "health",
+	EgressProxy = "egress.proxy",
+	UsageObserve = "usage.observe",
+	ToolAdmit = "tool.admit",
+}
+
+/**
+ * Immutable, secret-free binding captured by Core at launch/reuse/revive/restart (T-976).
+ * Holds only opaque references (`account_ref` owned by an installed accounts provider plugin);
+ * never stores credentials, tokens, or policy rules.
+ */
+export interface ManagerBindingRef {
+	schemaVersion: number;
+	agentId: string;
+	sessionId: string;
+	runtimeId: string;
+	launchIncarnation: number;
+	declarationId: string;
+	declarationRevision: number;
+	declarationDigest: string;
+	accountRef?: string;
+	requiredCapabilities: ProxyCapability[];
 }
 
 /** Effect of an explicit Nexus-owned per-agent MCP access rule (`allow` or `deny`). */
@@ -2024,6 +2087,10 @@ export interface MemberSummary {
 	deadReason?: string;
 	/** Live subagents and worker processes attributed to this member's active runtime. */
 	subagents?: RuntimeSubagentSummary[];
+	/** Whether a foreground turn is currently running on this member's active runtime (T-1184). */
+	turnActive?: boolean;
+	/** Number of live non-subagent background processes/tasks on this member's active runtime (T-1184). */
+	backgroundTasks?: number;
 }
 
 /** `GET /members` / `nexus members` response. */
@@ -2080,6 +2147,8 @@ export interface Message {
 	createdAt: number;
 	/** True when emitted by the daemon auto-reply engine (`T-954`). */
 	autoReply?: boolean;
+	/** Present when this message was relayed by an upstream surface such as the Action Board (`T-1734`). */
+	relay?: MessageRelay;
 }
 
 /** Idempotent recursive metadata merge produced by one completed hook invocation. */
@@ -2284,6 +2353,14 @@ export enum AgentUpdateKind {
 	 * `nexus.compaction`.
 	 */
 	Compaction = "compaction",
+	/**
+	 * Tiered delivery confirmation or upstream proxy/turn error (T-1422). `data`:
+	 * `{"kind": "input_seen" | "proxy_error" | "hook_seen" | "turn_error", "tier": "proxy" | "hook" | "pact" | "acp",
+	 * "state": "sent" | "in_context" | "failed", "agentId"?, "sessionId", "clientMessageId"?,
+	 * "provider"?, "status"?, "errorKind"?, "retryAfterMs"?, "reason"?, "ts"}`.
+	 * Carried to clients as AG-UI CUSTOM `nexus.delivery_status`.
+	 */
+	DeliveryStatus = "delivery_status",
 }
 
 export enum ProcessingInputPurpose {
@@ -2455,6 +2532,8 @@ export interface ProxyDiscoveryError {
 export enum ProxyProtocol {
 	AnthropicMessages = "anthropic.messages",
 	OpenaiResponses = "openai.responses",
+	GoogleCloudcode = "google.cloudcode",
+	OpenaiChat = "openai.chat",
 }
 
 /** Authenticated health snapshot, not a grant to start a model request or a native turn. */
@@ -2519,21 +2598,26 @@ export interface ReadRequest {
 	id: MessageId;
 }
 
-/** Closed v1 plugin capabilities. */
-export enum ProxyCapability {
-	ModelProxy = "model.proxy",
-	Health = "health",
+/** Terminal disposition of a recently finished delegated task / subagent (T-1523). */
+export enum RecentSubagentStatus {
+	Completed = "completed",
+	Stopped = "stopped",
 }
 
-/** Closed operator request; unknown fields/versions refuse before effects. */
-export interface RegisterPlugin {
-	schemaVersion: number;
-	kind: string;
-	manifestPath: string;
-	packageRoot: string;
-	manifestSha256: string;
-	grant: ProxyCapability[];
-	expectedRegistryRevision: number;
+/** Recently finished subagent or spawned worker retained in the daemon's bounded ring buffer. */
+export interface RecentSubagentSummary {
+	id: string;
+	who: string;
+	kind: RuntimeSubagentKind;
+	task?: string;
+	model?: string;
+	runtimeId: string;
+	agentId?: string;
+	startedAt: number;
+	finishedAt: number;
+	durationMs: number;
+	status: RecentSubagentStatus;
+	live: boolean;
 }
 
 /**
@@ -2573,6 +2657,17 @@ export interface RecoverySnapshot {
 /** Exact canonical runtime whose neutral lifecycle intent is requested. */
 export interface RecoverySnapshotRequest {
 	sessionId: SessionId;
+}
+
+/** Closed operator request; unknown fields/versions refuse before effects. */
+export interface RegisterPlugin {
+	schemaVersion: number;
+	kind: string;
+	manifestPath: string;
+	packageRoot: string;
+	manifestSha256: string;
+	grant: ProxyCapability[];
+	expectedRegistryRevision: number;
 }
 
 /**
@@ -2736,6 +2831,8 @@ export interface Response {
  */
 export interface RestartRequest {
 	sessionId: SessionId;
+	/** Optional freshly resolved per-agent launch config handed over on explicit operator restart. */
+	launchConfig?: LaunchConfig;
 }
 
 /**
@@ -3231,6 +3328,22 @@ export interface TopicListResponse {
 	topics: TopicSummary[];
 }
 
+/** Phase of an authoritative native turn boundary reported by Core over Control v1 (T-976). */
+export enum TurnBoundaryPhase {
+	Start = "start",
+	End = "end",
+}
+
+/** Authoritative native turn-boundary notification sent from Core to the proxy extension. */
+export interface TurnBoundaryEvent {
+	schemaVersion: number;
+	bindingId: string;
+	runtimeId: string;
+	incarnation: number;
+	turnId: string;
+	phase: TurnBoundaryPhase;
+}
+
 /** `nexus msg unsubscribe <topic>`. */
 export interface UnsubscribeRequest {
 	topic: string;
@@ -3358,8 +3471,8 @@ export type DaemonIpcCallWire =
 export type WsEventWire =
 	| { type: "message.created"; messageId: MessageId }
 	| { type: "message.delivered"; messageId: MessageId; recipient: SessionId }
-	| { type: "agent.update"; sessionId: SessionId; kind: "text" | "thinking" | "tool_call" | "plan" | "commands" | "turn_end" | "user_input" | "compaction"; data: unknown }
-	| { type: "child_agent.update"; sessionId: SessionId; child: ChildStream; kind: "text" | "thinking" | "tool_call" | "plan" | "commands" | "turn_end" | "user_input" | "compaction"; sourceRef: string; data: unknown }
+	| { type: "agent.update"; sessionId: SessionId; kind: "text" | "thinking" | "tool_call" | "plan" | "commands" | "turn_end" | "user_input" | "compaction" | "delivery_status"; data: unknown }
+	| { type: "child_agent.update"; sessionId: SessionId; child: ChildStream; kind: "text" | "thinking" | "tool_call" | "plan" | "commands" | "turn_end" | "user_input" | "compaction" | "delivery_status"; sourceRef: string; data: unknown }
 	| { type: "agent.status"; sessionId: SessionId; presence: Presence; paused: boolean }
 	| { type: "agent.spawned"; sessionId: SessionId; name: string; agentId?: string | null }
 	| { type: "agent.removed"; sessionId: SessionId; name: string }

@@ -1395,4 +1395,69 @@ describe("canonical Gateway projection application", () => {
       sql: "SELECT started_at, updated_at FROM runtime_descriptors WHERE runtime_id = 'r_legacy'",
     })).rows[0]).toMatchObject({ started_at: 420, updated_at: 5200 });
   });
+
+  it("backfills delivery_outcomes.attempted_at from bus_messages.created_at and preserves earliest attempt on updates", async () => {
+    await applyCanonicalProjection(db, {
+      eventId: "message:m_lat_1",
+      daemonEpoch: "boot-1",
+      seq: 1,
+      occurredAt: 1000,
+      kind: "message.accepted",
+      version: 1,
+      payload: {
+        messageId: "m_lat_1",
+        scope: "dm",
+        fromName: "owner",
+        toAgentId: "a_rover",
+        body: "latency check",
+        createdAt: 1000,
+      },
+    });
+
+    // Settlement without explicit attemptedAt backfills from bus_messages.created_at (1000), not occurredAt (1450).
+    await applyCanonicalProjection(db, {
+      eventId: "delivery:m_lat_1:1",
+      daemonEpoch: "boot-1",
+      seq: 2,
+      occurredAt: 1450,
+      kind: "delivery.settled",
+      version: 1,
+      payload: {
+        messageId: "m_lat_1",
+        recipientAgentId: "a_rover",
+        recipientSessionId: "s_rover",
+        state: "delivered",
+        settledAt: 1450,
+      },
+    });
+
+    const firstRow = (await db.execute({
+      sql: "SELECT attempted_at, settled_at, state FROM delivery_outcomes WHERE message_id = 'm_lat_1' AND recipient_agent_id = 'a_rover'",
+    })).rows[0];
+    expect(firstRow).toMatchObject({ attempted_at: 1000, settled_at: 1450, state: "delivered" });
+    expect(Number(firstRow?.settled_at) - Number(firstRow?.attempted_at)).toBe(450);
+
+    // Subsequent update on the same (message_id, recipient_agent_id) keeps MIN(attempted_at) while updating settled_at.
+    await applyCanonicalProjection(db, {
+      eventId: "delivery:m_lat_1:2",
+      daemonEpoch: "boot-1",
+      seq: 3,
+      occurredAt: 1900,
+      kind: "delivery.settled",
+      version: 1,
+      payload: {
+        messageId: "m_lat_1",
+        recipientAgentId: "a_rover",
+        recipientSessionId: "s_rover",
+        state: "delivered",
+        attemptedAt: 1600,
+        settledAt: 1900,
+      },
+    });
+
+    const secondRow = (await db.execute({
+      sql: "SELECT attempted_at, settled_at FROM delivery_outcomes WHERE message_id = 'm_lat_1' AND recipient_agent_id = 'a_rover'",
+    })).rows[0];
+    expect(secondRow).toMatchObject({ attempted_at: 1000, settled_at: 1900 });
+  });
 });

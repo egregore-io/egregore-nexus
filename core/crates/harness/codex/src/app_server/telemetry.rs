@@ -42,7 +42,6 @@ impl State {
                 if self.turn.as_deref() != Some(turn) {
                     self.turn = Some(turn.into());
                     self.context_blocked = false;
-                    clear();
                 }
             }
             return;

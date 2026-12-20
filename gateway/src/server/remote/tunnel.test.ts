@@ -25,6 +25,7 @@ import {
 import { loadOrCreateNodeSigningIdentity } from "../peer/nodeIdentity";
 import { createPeerRelayMember } from "../peer/store";
 import { migrateGatewayStore } from "../store/migrations";
+import { applyGatewayDurableTestSchema } from "../store/tests/durableTestSchema";
 import {
   canonicalDeviceAuthPayload,
   canonicalEnrollmentProofPayload,
@@ -131,6 +132,7 @@ async function createTempDb(prefix: string): Promise<{ dir: string; db: Client }
   const db = createClient({ url: pathToFileURL(join(dir, "gateway.db")).href });
   cleanups.push(() => db.close());
   await migrateGatewayStore(db);
+  await applyGatewayDurableTestSchema(db);
   await seedSignedUpOwner(db);
   return { dir, db };
 }
@@ -746,7 +748,7 @@ describe("Relay-Agnostic Outbound Reverse Tunnel", () => {
     // Verify DB row pinned in remote_tunnel_nodes.
     const pinnedRow = (
       await harness.relayDb.execute({
-        sql: "SELECT node_id, public_key_fingerprint, key_epoch FROM remote_tunnel_nodes WHERE node_id = ?",
+        sql: "SELECT node_id, public_key_fingerprint, key_epoch FROM gateway_remote_tunnel_nodes WHERE node_id = ?",
         args: [harness.signing.nodeId],
       })
     ).rows[0];
@@ -1404,7 +1406,7 @@ describe("Security Regression Tests (H1-H4)", () => {
 
     const pinnedBefore = (
       await harness.relayDb.execute({
-        sql: "SELECT * FROM remote_tunnel_nodes WHERE node_id = ?",
+        sql: "SELECT * FROM gateway_remote_tunnel_nodes WHERE node_id = ?",
         args: [harness.signing.nodeId],
       })
     ).rows[0] as Record<string, unknown> | undefined;
@@ -1492,7 +1494,7 @@ describe("Security Regression Tests (H1-H4)", () => {
     // Pin in DB MUST remain untouched.
     const pinnedAfterAttack = (
       await harness.relayDb.execute({
-        sql: "SELECT public_key_fingerprint, public_key_spki_b64, key_epoch FROM remote_tunnel_nodes WHERE node_id = ?",
+        sql: "SELECT public_key_fingerprint, public_key_spki_b64, key_epoch FROM gateway_remote_tunnel_nodes WHERE node_id = ?",
         args: [harness.signing.nodeId],
       })
     ).rows[0];
@@ -1545,7 +1547,7 @@ describe("Security Regression Tests (H1-H4)", () => {
     expect(validRotate.registered).toBe(true);
     const pinnedRotated = (
       await harness.relayDb.execute({
-        sql: "SELECT public_key_fingerprint, public_key_spki_b64, key_epoch FROM remote_tunnel_nodes WHERE node_id = ?",
+        sql: "SELECT public_key_fingerprint, public_key_spki_b64, key_epoch FROM gateway_remote_tunnel_nodes WHERE node_id = ?",
         args: [harness.signing.nodeId],
       })
     ).rows[0];
@@ -1736,6 +1738,7 @@ describe("Security Regression Tests (H1-H4)", () => {
     const db = createClient({ url: pathToFileURL(join(dir, "gateway.db")).href });
     cleanups.push(() => db.close());
     await migrateGatewayStore(db);
+  await applyGatewayDurableTestSchema(db);
     await seedSignedUpOwner(db);
 
     const signing = loadOrCreateNodeSigningIdentity({

@@ -1,12 +1,6 @@
 import type { Client } from "@libsql/client";
 
 import {
-  advanceProjectionCursor,
-  getProjectionCursor,
-  isRetiredProjectionEpoch,
-  recordProjectionGap,
-} from "../store/repos/events";
-import {
   DEFAULT_AFTER_COMMIT_OBLIGATION_PAGE_SIZE,
   getAfterCommitObligation,
   listAfterCommitObligationEventIds,
@@ -25,8 +19,14 @@ import {
   type SafeStatusErrorClass,
 } from "../store/storageErrors";
 import {
+  advanceDurableProjectionCursor,
   applyCanonicalProjection,
   commitDescriptorBurst,
+  isRetiredDurableProjectionEpoch,
+  ProjectionPayloadError,
+  readDurableProjectionCursor,
+  recordInMemoryProjectionGap,
+  recordInMemoryProjectionQuarantine,
   type CanonicalProjectionEvent,
 } from "./apply";
 import { notifyTransportOutbox } from "../transport/outbox";
@@ -242,7 +242,15 @@ export class GatewayProjectionConsumer {
    * so service replacement and recovery immediately reflect true durable ownership.
    */
   async syncDurableObligations(): Promise<DurableObligationSummary> {
-    const summary = await summarizeAfterCommitObligations(this.db);
+    let summary;
+    try {
+      summary = await summarizeAfterCommitObligations(this.db);
+    } catch (error) {
+      if (isMissingLegacyTableError(error)) {
+        return { pendingCount: 0, failedCount: 0, lastFailedErrorClass: null, lastFailedAt: null };
+      }
+      throw error;
+    }
     for (const [eventId, source] of this.pendingAfterCommit) {
       if (source === "durable") {
         this.pendingAfterCommit.delete(eventId);
@@ -283,11 +291,17 @@ export class GatewayProjectionConsumer {
 
     for (;;) {
       if (options.shouldStop?.()) break;
-      const page = await listAfterCommitObligations(this.db, {
-        states,
-        limit: pageSize,
-        after: cursor,
-      });
+      let page: AfterCommitObligationRecord[];
+      try {
+        page = await listAfterCommitObligations(this.db, {
+          states,
+          limit: pageSize,
+          after: cursor,
+        });
+      } catch (error) {
+        if (isMissingLegacyTableError(error)) break;
+        throw error;
+      }
       if (page.length === 0) break;
 
       for (const obligation of page) {
@@ -395,11 +409,11 @@ export class GatewayProjectionConsumer {
     if (this.precommitted.delete(event)) {
       return this.settleEvent(event, "applied", { epochChanged: false });
     }
-    const cursor = await getProjectionCursor(this.db, "daemon");
+    const cursor = await readDurableProjectionCursor(this.db, "daemon");
     if (
       cursor
       && cursor.daemonEpoch !== event.daemonEpoch
-      && (await isRetiredProjectionEpoch(this.db, "daemon", event.daemonEpoch))
+      && await isRetiredDurableProjectionEpoch(this.db, "daemon", event.daemonEpoch)
     ) {
       return { outcome: "duplicate" };
     }
@@ -407,7 +421,7 @@ export class GatewayProjectionConsumer {
       ? cursor.throughSeq + 1
       : 1;
     if (event.seq > expected) {
-      await recordProjectionGap(this.db, {
+      recordInMemoryProjectionGap(this.db, {
         daemonEpoch: event.daemonEpoch,
         afterSeq: expected - 1,
         throughSeq: event.seq - 1,
@@ -441,19 +455,20 @@ export class GatewayProjectionConsumer {
         },
       });
     } catch (error) {
-      if (isTransientStorageError(error)) {
-        // If a new-insert transaction failed at/after tx.commit(), SQLite may have committed the
-        // canonical row (and its atomic durable obligation for message.accepted) before surfacing
-        // SQLITE_IOERR; mark post-commit work pending so retry still completes afterCommit + wakes
-        // before ACKing (without replaying lost-ACK duplicates).
+      // ONLY genuine schema/payload validation failures (`ProjectionPayloadError`) may be
+      // quarantined and ACKed past. Storage, plugin-db rate limits, IPC failures, missing
+      // required tables, and any other infrastructure errors MUST retry without advancing
+      // the durable cursor or ACKing the valid event.
+      if (!(error instanceof ProjectionPayloadError)) {
+        // If a new-insert batch failed at/after commit, SQLite may have committed the durable
+        // obligation before surfacing a transient error; mark post-commit work pending so retry
+        // still completes afterCommit + wakes before ACKing.
         if (attemptedNewCommit) {
           this.markPendingAfterCommit(
             event.eventId,
             event.kind === "message.accepted" ? "durable" : "memory",
           );
         }
-        // Independently retain the epoch-transition invalidation witness even if an ambiguous
-        // commit happened on the duplicate branch (where attemptedNewCommit is false).
         if (attemptedEpochCommit) {
           this.pendingEpochChanges.add(event.eventId);
         }
@@ -461,7 +476,7 @@ export class GatewayProjectionConsumer {
       }
       await this.quarantineAndSettle(
         event,
-        error instanceof Error ? error.message : String(error),
+        error.message,
       );
       return {
         outcome: "quarantined",
@@ -487,7 +502,10 @@ export class GatewayProjectionConsumer {
     // preserving once-only duplicate suppression once settled (e.g. lost-ACK retries).
     const durableObligation =
       result === "duplicate" && event.kind === "message.accepted"
-        ? await getAfterCommitObligation(this.db, event.eventId)
+        ? await getAfterCommitObligation(this.db, event.eventId).catch((err) => {
+            if (isMissingLegacyTableError(err)) return null;
+            throw err;
+          })
         : null;
     const retryingUnfinishedAfterCommit =
       result === "duplicate"
@@ -518,7 +536,10 @@ export class GatewayProjectionConsumer {
       });
       if (effectiveResult === "applied") {
         if (event.kind === "message.accepted") {
-          await settleAfterCommitObligation(this.db, event.eventId);
+          await settleAfterCommitObligation(this.db, event.eventId).catch((err) => {
+            if (isMissingLegacyTableError(err)) return;
+            throw err;
+          });
         }
         this.pendingAfterCommit.delete(event.eventId);
       }
@@ -588,11 +609,11 @@ export class GatewayProjectionConsumer {
       && Number.isSafeInteger(throughSeq)
       && afterSeq! >= 0
       && throughSeq! > afterSeq!;
-    if (!bounded || (await isRetiredProjectionEpoch(this.db, "daemon", gap.daemonEpoch))) {
-      await recordProjectionGap(this.db, { ...gap, recordedAt });
+    if (!bounded || await isRetiredDurableProjectionEpoch(this.db, "daemon", gap.daemonEpoch)) {
+      recordInMemoryProjectionGap(this.db, { ...gap, recordedAt });
       return { outcome: "gap" };
     }
-    const cursor = await getProjectionCursor(this.db, "daemon");
+    const cursor = await readDurableProjectionCursor(this.db, "daemon");
     const sameEpoch = cursor?.daemonEpoch === gap.daemonEpoch;
     const cursorSeq = sameEpoch ? cursor!.throughSeq : 0;
     if (sameEpoch && throughSeq! <= cursorSeq) {
@@ -602,39 +623,27 @@ export class GatewayProjectionConsumer {
     }
     if (afterSeq! > cursorSeq) {
       // Events cursorSeq+1..afterSeq were never declared lost; wait for their replay.
-      await recordProjectionGap(this.db, { ...gap, recordedAt });
+      recordInMemoryProjectionGap(this.db, { ...gap, recordedAt });
       return { outcome: "gap" };
     }
-    const tx = await this.db.transaction("write");
-    try {
-      await tx.execute({
-        sql: `INSERT INTO projection_gaps
-              (daemon_epoch, after_seq, through_seq, reason, recorded_at)
-              VALUES (?, ?, ?, ?, ?)`,
-        args: [gap.daemonEpoch, afterSeq!, throughSeq!, gap.reason, recordedAt],
-      });
-      if (cursor && !sameEpoch) {
-        // Same invalidation an ordinary epoch change applies: prior-epoch runtimes are gone.
-        await tx.execute({
-          sql: `UPDATE runtime_descriptors
-                SET status = 'stopped', updated_at = ?
-                WHERE lower(status) NOT IN ('stopped', 'offline')`,
-          args: [recordedAt],
-        });
-      }
-      await advanceProjectionCursor(tx, "daemon", {
+    recordInMemoryProjectionGap(this.db, {
+      daemonEpoch: gap.daemonEpoch,
+      afterSeq: afterSeq!,
+      throughSeq: throughSeq!,
+      reason: gap.reason,
+      recordedAt,
+    });
+    await advanceDurableProjectionCursor(
+      this.db,
+      "daemon",
+      {
         eventId: `gap:${gap.daemonEpoch}:${afterSeq}:${throughSeq}`,
         daemonEpoch: gap.daemonEpoch,
         seq: throughSeq!,
-        kind: "projection.gap",
         occurredAt: recordedAt,
-        payload: null,
-      });
-      await tx.commit();
-    } catch (error) {
-      try { await tx.rollback(); } catch {}
-      throw error;
-    }
+      },
+      recordedAt,
+    );
     const acked = await this.ackBoundary(gap.daemonEpoch, throughSeq!);
     return {
       outcome: "gap",
@@ -767,33 +776,19 @@ export class GatewayProjectionConsumer {
     event: CanonicalProjectionEvent,
     error: string,
   ): Promise<void> {
-    const tx = await this.db.transaction("write");
-    try {
-      await tx.execute({
-        sql: `INSERT INTO projection_quarantine
-              (event_id, daemon_epoch, seq, frame_json, error, quarantined_at)
-              VALUES (?, ?, ?, ?, ?, ?)
-              ON CONFLICT(event_id) DO UPDATE SET frame_json = excluded.frame_json,
-                error = excluded.error, quarantined_at = excluded.quarantined_at`,
-        args: [
-          event.eventId,
-          event.daemonEpoch,
-          event.seq,
-          JSON.stringify(event),
-          error,
-          this.now(),
-        ],
-      });
-      await advanceProjectionCursor(tx, "daemon", event, this.now());
-      await tx.commit();
-    } catch (transactionError) {
-      try {
-        await tx.rollback();
-      } catch {
-        // Preserve the quarantine/cursor failure; rollback may already have closed the txn.
-      }
-      throw transactionError;
-    }
+    const quarantinedAt = this.now();
+    recordInMemoryProjectionQuarantine(this.db, {
+      eventId: event.eventId,
+      daemonEpoch: event.daemonEpoch,
+      seq: event.seq,
+      frameJson: JSON.stringify(event),
+      error,
+      quarantinedAt,
+    });
+    await advanceDurableProjectionCursor(this.db, "daemon", event, quarantinedAt);
+    process.stderr.write(
+      `[gateway:projection] quarantined frame event_id=${event.eventId} seq=${event.seq}: ${error}\n`,
+    );
     await this.ackWithBoundedRetry(event);
   }
 
@@ -801,25 +796,27 @@ export class GatewayProjectionConsumer {
     const candidate = event && typeof event === "object"
       ? event as Record<string, unknown>
       : {};
+    const quarantinedAt = this.now();
     const eventId = typeof candidate.eventId === "string" && candidate.eventId
       ? candidate.eventId
-      : `malformed:${this.now()}`;
-    await this.db.execute({
-      sql: `INSERT INTO projection_quarantine
-            (event_id, daemon_epoch, seq, frame_json, error, quarantined_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(event_id) DO UPDATE SET frame_json = excluded.frame_json,
-              error = excluded.error, quarantined_at = excluded.quarantined_at`,
-      args: [
-        eventId,
-        typeof candidate.daemonEpoch === "string" ? candidate.daemonEpoch : null,
-        typeof candidate.seq === "number" ? candidate.seq : null,
-        JSON.stringify(event),
-        error,
-        this.now(),
-      ],
+      : `malformed:${quarantinedAt}`;
+    recordInMemoryProjectionQuarantine(this.db, {
+      eventId,
+      daemonEpoch: typeof candidate.daemonEpoch === "string" ? candidate.daemonEpoch : null,
+      seq: typeof candidate.seq === "number" ? candidate.seq : null,
+      frameJson: JSON.stringify(event),
+      error,
+      quarantinedAt,
     });
+    process.stderr.write(
+      `[gateway:projection] quarantined malformed frame event_id=${eventId}: ${error}\n`,
+    );
   }
+}
+
+function isMissingLegacyTableError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /no such table/i.test(message);
 }
 
 function extractDurableEvent(

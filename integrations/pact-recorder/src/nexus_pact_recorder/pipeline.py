@@ -13,7 +13,8 @@ from pathlib import Path
 
 from .native import EvidenceRecorder, load_native, native_call
 from .pipeline_codec import (batch_identity, recording_identity, encode_records, source_identity,
-                             validate_binding, validate_destination, validate_handoff)
+                             strip_record_timestamps, validate_binding, validate_destination,
+                             validate_handoff)
 from .protocol import (decode_json, encode_response, fields, require, validate_batch,
                        validate_receipt)
 
@@ -105,8 +106,10 @@ class Pipeline:
                         and type(row.get("record")) is dict and row["record"].get("record_id") == row_id,
                         "receipt_mismatch")
                 records.append(row["record"])
-            require(encode_response(records) == encode_response(expected_records), "idempotency_conflict")
-            return records
+            canonical = strip_record_timestamps(records)
+            require(encode_response(canonical) == encode_response(expected_records),
+                    "idempotency_conflict")
+            return canonical
         finally:
             native_call(handle.close)
 

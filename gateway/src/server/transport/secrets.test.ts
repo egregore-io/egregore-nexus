@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { Tier } from "@shared/types";
 import { handle } from "@server/api/router";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import {
   removeTransportSecret,
   resolveTransportSecret,
@@ -15,6 +16,7 @@ describe("transport secrets", () => {
   it("sets, resolves, rotates, maps, and removes without returning values", async () => {
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
     await expect(setTransportSecret(db, "telegram.token", "first", 10))
       .resolves.toEqual({ key: "telegram.token", updatedAt: 10 });
     await expect(resolveTransportSecret(db, "telegram.token")).resolves.toBe("first");
@@ -33,6 +35,7 @@ describe("transport secrets", () => {
   it("exposes authenticated admin POST/DELETE routes without echoing the value", async () => {
     const db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
     const deps = { db: vi.fn(), canonicalDb: () => db };
     const unauthenticated = await handle({
       method: "POST",

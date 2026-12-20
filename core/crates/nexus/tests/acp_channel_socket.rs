@@ -599,8 +599,33 @@ fn session_creation_production_composition_captures_operator_policy_in_both_agen
         .filter(|ch| !ch.is_ascii_whitespace())
         .collect();
     let active = active.replace(",)", ")"); // Formatting-only trailing argument commas.
-    assert_eq!(active.matches("Arc::new(Agent::new(registry,identity.clone(),events.clone()).with_acp_session_creation(acp_creation_policy()).with_native_authentication_policy(acp_authentication_policy()))").count(), 2,
-        "both actual Agent construction paths must capture the trusted daemon policy, not merely mention its identifier");
+
+    assert_eq!(
+        active.matches("Agent::new(").count(),
+        2,
+        "expected exactly two production Agent construction paths in daemon/app.rs"
+    );
+
+    let agent_chains: Vec<&str> = active
+        .split("Arc::new(Agent::new(registry,identity.clone(),events.clone())")
+        .skip(1)
+        .map(|tail| tail.split(';').next().unwrap_or(tail))
+        .collect();
+    assert_eq!(
+        agent_chains.len(),
+        2,
+        "both actual Agent construction paths must use the production Agent::new composition"
+    );
+    for (idx, chain) in agent_chains.iter().enumerate() {
+        assert!(
+            chain.contains(".with_acp_session_creation(acp_creation_policy())"),
+            "Agent construction path {idx} must capture acp_creation_policy()"
+        );
+        assert!(
+            chain.contains(".with_native_authentication_policy(acp_authentication_policy())"),
+            "Agent construction path {idx} must capture acp_authentication_policy()"
+        );
+    }
 }
 
 #[tokio::test]

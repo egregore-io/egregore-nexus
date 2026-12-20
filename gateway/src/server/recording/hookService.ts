@@ -9,8 +9,10 @@ import { sharedDaemonPushConnector, type DaemonPushConnection } from "../agui/da
 import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
 import { AgentEventHook, agentHookRequest } from "../hooks/agentEventHook";
 import { ProcessingAdapterError } from "../hooks/processingAdapter";
-import { acquireRecordingRoot, recordingConfig, RecordingError, type RecordingConfig } from "./config";
+import { acquireRecordingRoot, recordingConfig, recordingDisabledReason, RecordingError, type RecordingConfig } from "./config";
+import { currentTraceId, emitGatewayLog, mintTraceId } from "../logging/nexusLogsDb";
 import { createDirectRecordingReader, type DirectRecordingHealth } from "./directReader";
+import { ALLOWED_EVENT_KINDS } from "./eventKinds";
 import { recordingRegistry, type RecordingBinding, type RecordingReader } from "./registry";
 import {
   DEFAULT_BATCH_BYTES, DEFAULT_BATCH_SIZE, DEFAULT_FLUSH_INTERVAL_MS,
@@ -49,11 +51,12 @@ export function isPactRecordingLaneKey(key: string): boolean {
 const DEFAULT_OUTAGE_THRESHOLD = 3;
 const DEFAULT_COOLDOWN_MS = 5_000;
 const DEFAULT_MAX_COOLDOWN_MS = 30_000;
+const DEFAULT_MAX_INVALID_EVENT_ATTEMPTS = 5;
+const DEFAULT_LAG_ALERT_THRESHOLD = 500;
+const DEFAULT_LAG_ALERT_DURATION_MS = 60_000;
+const DEFAULT_LAG_ALERT_COOLDOWN_MS = 300_000;
 const defaultMonotonicNow = (): number => performance.now();
 
-const ALLOWED_EVENT_KINDS = new Set([
-  "text", "thinking", "user_input", "tool_call", "plan", "commands", "turn_end", "compaction",
-]);
 const SAFE_TOKEN_RE = /^[A-Za-z0-9._:-]{1,128}$/;
 
 export type RecordingFailureReason =
@@ -85,12 +88,20 @@ export interface HookRecordingOptions extends HotCacheDispatcherLimits {
   hotCacheStore?: HotCacheStore;
   /** Optional consumer ID registered on hotCacheStore. Default: "pact-recorder". */
   consumerId?: string;
+  /** Lag threshold (events behind head) that triggers sustained-lag degradation alerts. Default: 500. */
+  lagAlertThreshold?: number;
+  /** Sustained duration (ms) above lagAlertThreshold before emitting recording.lag.degraded. Default: 60000. */
+  lagAlertDurationMs?: number;
+  /** Cooldown (ms) between repeated recording.lag.degraded alerts while lag stays high. Default: 300000. */
+  lagAlertCooldownMs?: number;
   /** Optional lane selector when sharing one HotCacheStore with non-PACT consumers. */
   laneFilter?: (laneKey: string) => boolean;
   /** Override durable consumer mode (defaults to true for on-disk HotCacheStore). */
   durableMode?: boolean;
   /** Minimum per-lane retry cooldown in ms after durable write failure. Default: 25. */
   minRetryDelayMs?: number;
+  /** Maximum consecutive deterministic invalid_request rejections before quarantining a poison event. Default: 5. */
+  maxInvalidEventAttempts?: number;
   /** Optional post-commit transcript notification hook. Defaults to gatewayPushEvents.publishTranscriptUpdated. */
   onCommitted?: (event: { agentId: string; sessionId: string; seq: number }) => void;
 }
@@ -272,11 +283,20 @@ export class HookRecordingHealth {
   private readonly outageThreshold: number;
   private readonly cooldownMs: number;
   private readonly maxCooldownMs: number;
+  private readonly maxInvalidEventAttempts: number;
+  private readonly consumerId: string;
+  private readonly lagAlertThreshold: number;
+  private readonly lagAlertDurationMs: number;
+  private readonly lagAlertCooldownMs: number;
+  private lagHighSinceMs: number | undefined;
+  private lagAlertActive = false;
+  private lastLagAlertAtMs = 0;
   private readonly rawNow: () => number;
   private lastRawNow: number | undefined;
   private monotonicElapsed = 0;
   private readonly lanes = new Map<string, RecordingLane>();
   private readonly laneBackoff = new Map<string, LaneBackoff>();
+  private readonly invalidEventAttempts = new Map<string, number>();
   private readonly reportedErrors = new WeakSet<object>();
   private readonly recordBatch?: (events: unknown[], checkpoint?: string) => Promise<void>;
   private readonly onCommitted: (event: { agentId: string; sessionId: string; seq: number }) => void;
@@ -290,12 +310,18 @@ export class HookRecordingHealth {
     this.outageThreshold = options.outageThreshold ?? DEFAULT_OUTAGE_THRESHOLD;
     this.cooldownMs = options.cooldownMs ?? DEFAULT_COOLDOWN_MS;
     this.maxCooldownMs = options.maxCooldownMs ?? Math.max(this.cooldownMs, DEFAULT_MAX_COOLDOWN_MS);
+    this.maxInvalidEventAttempts = options.maxInvalidEventAttempts ?? DEFAULT_MAX_INVALID_EVENT_ATTEMPTS;
+    this.consumerId = options.consumerId ?? "pact-recorder";
+    this.lagAlertThreshold = options.lagAlertThreshold ?? DEFAULT_LAG_ALERT_THRESHOLD;
+    this.lagAlertDurationMs = options.lagAlertDurationMs ?? DEFAULT_LAG_ALERT_DURATION_MS;
+    this.lagAlertCooldownMs = options.lagAlertCooldownMs ?? DEFAULT_LAG_ALERT_COOLDOWN_MS;
     this.rawNow = options.now ?? defaultMonotonicNow;
     this.recordBatch = options.recordBatch;
     this.onCommitted = options.onCommitted ?? ((committed) => gatewayPushEvents.publishTranscriptUpdated(committed));
     if (!Number.isSafeInteger(this.outageThreshold) || this.outageThreshold < 1 || this.outageThreshold > 100
       || !Number.isSafeInteger(this.cooldownMs) || this.cooldownMs < 1 || this.cooldownMs > 300_000
-      || !Number.isSafeInteger(this.maxCooldownMs) || this.maxCooldownMs < this.cooldownMs || this.maxCooldownMs > 300_000) {
+      || !Number.isSafeInteger(this.maxCooldownMs) || this.maxCooldownMs < this.cooldownMs || this.maxCooldownMs > 300_000
+      || !Number.isSafeInteger(this.maxInvalidEventAttempts) || this.maxInvalidEventAttempts < 1 || this.maxInvalidEventAttempts > 100) {
       throw new RecordingError("recording_hotcache_configuration_invalid");
     }
     this.cache = new HotCacheLaneDispatcher(
@@ -364,6 +390,25 @@ export class HookRecordingHealth {
     process.stderr.write(
       `[gateway:recording] reason=${reason} disposition=${disposition} kind=${meta.eventKind} session=${meta.sessionId} agent=${meta.agentId}${invocation}\n`,
     );
+    emitGatewayLog({
+      level: "error",
+      event: "recording.write.fail",
+      summary: `recording hook failure: ${reason} (${disposition})`,
+      outcome: "fail",
+      agent: meta.agentId !== "unknown" ? meta.agentId : undefined,
+      session_id: meta.sessionId !== "unknown" ? meta.sessionId : undefined,
+      error: {
+        kind: "recording_hook_failure",
+        code: `recording_hook_${reason}`,
+        message: `${reason} (${disposition})`,
+      },
+      data: {
+        reason,
+        disposition,
+        event_kind: meta.eventKind,
+        invocation_id: meta.invocationId !== "unknown" ? meta.invocationId : undefined,
+      },
+    });
   }
 
   private setLane(key: string, lane: RecordingLane): void {
@@ -384,6 +429,7 @@ export class HookRecordingHealth {
     this.fault = undefined;
     this.lanes.clear();
     this.laneBackoff.clear();
+    this.invalidEventAttempts.clear();
   }
 
   report(error: unknown): void {
@@ -476,6 +522,63 @@ export class HookRecordingHealth {
     this.setLane(admission.key, admission.lane);
   }
 
+  /** Inspect HotCache lag for this recorder and emit structured alerts when sustained lag exceeds threshold. */
+  checkLagAlert(): { lag: number; degraded: boolean } {
+    const consumer = this.cache.store.consumerHealth(this.consumerId);
+    const lag = consumer ? consumer.lag : this.buffered().events;
+    const now = this.monotonicNow();
+    if (lag > this.lagAlertThreshold) {
+      if (this.lagHighSinceMs === undefined) {
+        this.lagHighSinceMs = now;
+      }
+      const sustainedMs = now - this.lagHighSinceMs;
+      const shouldEmit = sustainedMs >= this.lagAlertDurationMs
+        && (!this.lagAlertActive || now - this.lastLagAlertAtMs >= this.lagAlertCooldownMs);
+      if (shouldEmit) {
+        this.lagAlertActive = true;
+        this.lastLagAlertAtMs = now;
+        process.stderr.write(
+          `[gateway:recording] reason=sustained_lag consumer=${this.consumerId} lag=${lag} threshold=${this.lagAlertThreshold} sustained_ms=${Math.round(sustainedMs)}\n`,
+        );
+        emitGatewayLog({
+          level: "error",
+          event: "recording.lag.degraded",
+          summary: `recording consumer ${this.consumerId} is ${lag} events behind for ${Math.round(sustainedMs / 1000)}s`,
+          outcome: "fail",
+          error: {
+            kind: "recording_lag_degraded",
+            code: "recording_lag_degraded",
+            message: `lag ${lag} > ${this.lagAlertThreshold} for ${Math.round(sustainedMs)}ms`,
+          },
+          data: {
+            consumer_id: this.consumerId,
+            lag,
+            threshold: this.lagAlertThreshold,
+            sustained_ms: Math.round(sustainedMs),
+            needs_attention: true,
+          },
+        });
+      }
+      return { lag, degraded: this.lagAlertActive };
+    }
+    if (this.lagAlertActive) {
+      this.lagAlertActive = false;
+      emitGatewayLog({
+        level: "info",
+        event: "recording.lag.recovered",
+        summary: `recording consumer ${this.consumerId} lag recovered (lag=${lag})`,
+        outcome: "ok",
+        data: {
+          consumer_id: this.consumerId,
+          lag,
+          threshold: this.lagAlertThreshold,
+        },
+      });
+    }
+    this.lagHighSinceMs = undefined;
+    return { lag, degraded: false };
+  }
+
   /** Literal synchronous return transfers RAM ownership, not native completion. */
   enqueue(raw: unknown): void {
     const admission = this.admission(raw);
@@ -499,6 +602,7 @@ export class HookRecordingHealth {
       throw error;
     }
     this.admitted(admission);
+    this.checkLagAlert();
   }
 
   private buildAdmissionFromRow(raw: unknown, row: HotCacheEventRow): RecordingAdmission | null {
@@ -521,7 +625,21 @@ export class HookRecordingHealth {
       };
       this.admitted(admission);
       return admission;
-    } catch {
+    } catch (error) {
+      const meta = extractDiagnosticMeta(raw);
+      emitGatewayLog({
+        level: "warn",
+        event: "recording.recovery.invalid_row",
+        summary: `skipped invalid HotCache recovery row seq=${row.seq}: ${error instanceof Error ? error.message : String(error)}`,
+        outcome: "fail",
+        agent: meta.agentId !== "unknown" ? meta.agentId : undefined,
+        session_id: meta.sessionId !== "unknown" ? meta.sessionId : undefined,
+        data: {
+          seq: row.seq,
+          event_kind: meta.eventKind,
+          invocation_id: meta.invocationId !== "unknown" ? meta.invocationId : undefined,
+        },
+      });
       return null;
     }
   }
@@ -544,6 +662,52 @@ export class HookRecordingHealth {
     await this.commit(raw, admission);
   }
 
+  private isInvalidRequestError(error: unknown): boolean {
+    return error instanceof ProcessingAdapterError
+      && (error.code === "invalid_request" || error.reason === "invalid_request");
+  }
+
+  private maybeQuarantinePoisonEvent(admission: RecordingAdmission): boolean {
+    const invKey = `${admission.key}|${admission.meta.invocationId}`;
+    const attempts = (this.invalidEventAttempts.get(invKey) ?? 0) + 1;
+    if (attempts < this.maxInvalidEventAttempts) {
+      if (!this.invalidEventAttempts.has(invKey) && this.invalidEventAttempts.size >= 512) {
+        this.invalidEventAttempts.delete(this.invalidEventAttempts.keys().next().value!);
+      }
+      this.invalidEventAttempts.set(invKey, attempts);
+      return false;
+    }
+    this.invalidEventAttempts.delete(invKey);
+    this.laneBackoff.delete(admission.key);
+    const meta = admission.meta;
+    const invocation = meta.invocationId !== "unknown" ? ` invocation=${meta.invocationId}` : "";
+    process.stderr.write(
+      `[gateway:recording] reason=poison_quarantined disposition=rejected_before_commit kind=${meta.eventKind} session=${meta.sessionId} agent=${meta.agentId}${invocation} attempts=${attempts}\n`,
+    );
+    emitGatewayLog({
+      level: "error",
+      event: "recording.poison.quarantined",
+      summary: `quarantined permanently invalid recording event after ${attempts} rejected_before_commit attempts`,
+      outcome: "fail",
+      agent: meta.agentId !== "unknown" ? meta.agentId : undefined,
+      session_id: meta.sessionId !== "unknown" ? meta.sessionId : undefined,
+      error: {
+        kind: "recording_hook_failure",
+        code: "recording_hook_poison_quarantined",
+        message: `invalid_event quarantined after ${attempts} attempts`,
+      },
+      data: {
+        reason: "invalid_event",
+        disposition: "rejected_before_commit",
+        event_kind: meta.eventKind,
+        invocation_id: meta.invocationId !== "unknown" ? meta.invocationId : undefined,
+        attempts,
+        needs_attention: true,
+      },
+    });
+    return true;
+  }
+
   private async commitBatch(raws: unknown[], admissions: RecordingAdmission[], checkpoint?: string): Promise<void> {
     const last = admissions[admissions.length - 1]!;
     let batchSeq = last.seq;
@@ -562,19 +726,71 @@ export class HookRecordingHealth {
     }
     const effectiveCheckpoint = checkpoint ?? JSON.stringify({ hotcache_epoch: this.serviceEpoch, seq: batchSeq });
     const committedAdmission = batchSeq === last.seq ? last : { ...last, seq: batchSeq };
-    return this.commitWith(() => this.recordBatch!(raws, effectiveCheckpoint), committedAdmission);
+    try {
+      await this.commitWith(() => this.recordBatch!(raws, effectiveCheckpoint), committedAdmission);
+      for (const admission of admissions) {
+        this.invalidEventAttempts.delete(`${admission.key}|${admission.meta.invocationId}`);
+      }
+    } catch (error) {
+      if (!this.isInvalidRequestError(error)) throw error;
+      if (raws.length > 1) {
+        // Isolate deterministic invalid_request failures in multi-event batches so valid sibling
+        // events commit cleanly instead of being head-of-line blocked by one poison event.
+        let firstFailure: unknown;
+        for (let i = 0; i < raws.length; i++) {
+          try {
+            await this.commit(raws[i]!, admissions[i]!);
+          } catch (itemError) {
+            if (firstFailure === undefined) firstFailure = itemError;
+            if (!this.isInvalidRequestError(itemError)) throw itemError;
+          }
+        }
+        if (firstFailure !== undefined) throw firstFailure;
+        return;
+      }
+      if (this.maybeQuarantinePoisonEvent(admissions[0]!)) return;
+      throw error;
+    }
   }
 
   private async commit(raw: unknown, admission: RecordingAdmission): Promise<void> {
-    return this.commitWith(() => this.record(raw), admission);
+    try {
+      await this.commitWith(() => this.record(raw), admission);
+      this.invalidEventAttempts.delete(`${admission.key}|${admission.meta.invocationId}`);
+    } catch (error) {
+      if (this.isInvalidRequestError(error) && this.maybeQuarantinePoisonEvent(admission)) {
+        return;
+      }
+      throw error;
+    }
   }
 
   private async commitWith(
     write: () => Promise<void>,
     { key, epoch, fault, meta, lane, seq, binding }: RecordingAdmission,
   ): Promise<void> {
+    const startedAt = Date.now();
     try {
       await write();
+      const durationMs = Date.now() - startedAt;
+      const lag = this.cache.snapshot().events;
+      emitGatewayLog({
+        level: "info",
+        component: "gateway",
+        event: "recording.write.ok",
+        summary: `recording write committed (${meta.eventKind}, ${durationMs}ms, lag=${lag})`,
+        outcome: "ok",
+        trace_id: currentTraceId() ?? mintTraceId(),
+        agent: meta.agentId !== "unknown" ? meta.agentId : undefined,
+        session_id: meta.sessionId !== "unknown" ? meta.sessionId : undefined,
+        duration_ms: durationMs,
+        data: {
+          event_kind: meta.eventKind,
+          seq,
+          lag,
+          invocation_id: meta.invocationId !== "unknown" ? meta.invocationId : undefined,
+        },
+      });
       // Any verified commit proves the shared writer is alive; clear shared outage and this lane's backoff.
       this.consecutiveSharedFailures = 0;
       this.outage = undefined;
@@ -635,9 +851,20 @@ export class HookRecordingHealth {
         sessionId: binding.sessionId,
         seq,
       });
-    } catch {
-      // Post-commit observer errors must never fail the commit or look like writer storage faults.
+    } catch (observerError) {
+      // Post-commit observer errors must never fail the commit or look like writer storage faults,
+      // but they must still be surfaced structurally rather than silently swallowed.
+      emitGatewayLog({
+        level: "warn",
+        event: "recording.observer.failed",
+        summary: `post-commit recording observer failed: ${observerError instanceof Error ? observerError.message : String(observerError)}`,
+        outcome: "fail",
+        agent: binding.agentId,
+        session_id: binding.sessionId,
+        data: { seq },
+      });
     }
+    this.checkLagAlert();
   }
 }
 
@@ -654,7 +881,7 @@ export async function createHookRecordingService(
   } = {},
 ): Promise<RecordingReader & { hotCache: HotCacheStore; stop(): Promise<void> }> {
   if (!connection.registerAgentHook) throw new RecordingError("recording_hook_transport_unavailable");
-  const owner = await acquireRecordingRoot(config.root, gateway, config.python);
+  const owner = await acquireRecordingRoot(config.root, gateway, config.python, undefined, config.binary);
   const ownsHotCache = !options.hotCacheStore;
   let hotCache: HotCacheStore | undefined = options.hotCacheStore;
   let process: AgentEventHook | undefined;
@@ -715,8 +942,10 @@ export async function createHookRecordingService(
       blocking: false,
       lanes: isPactRecordingLaneKey,
     });
-    process = new AgentEventHook({ command: [config.python, "-I", "-m", "nexus_pact_recorder.hook_runner",
-      "--root", config.root, "--gateway", gateway, "--generation", generation], generation });
+    const hookCommand = config.binary
+      ? [config.binary, "hook-runner", "--root", config.root, "--gateway", gateway, "--generation", generation]
+      : [config.python, "-I", "-m", "nexus_pact_recorder.hook_runner", "--root", config.root, "--gateway", gateway, "--generation", generation];
+    process = new AgentEventHook({ command: hookCommand, generation });
     health = new HookRecordingHealth(
       gateway,
       event => {
@@ -823,7 +1052,20 @@ export function attachGatewayHookRecording(server: Server,
     try {
       const env = options.env ?? process.env;
       const config = await recordingConfig(env);
-      if (!config || stopped) return;
+      if (stopped) return;
+      if (!config) {
+        const reason = recordingDisabledReason(env);
+        process.stderr.write(`[gateway:recording] recording disabled (${reason}): set NEXUS_RECORDING_PYTHON and NEXUS_RECORDING_ROOT or install the bundled recording-worker runtime\n`);
+        emitGatewayLog({
+          level: "warn",
+          component: "gateway.recording",
+          event: "recording.disabled",
+          summary: `PACT recording disabled (${reason})`,
+          outcome: "skip",
+          data: { reason },
+        });
+        return;
+      }
       if (env.NEXUS_AGENT_OUTPUT_HOOK !== undefined) throw new RecordingError("recording_hook_configuration_conflict");
       const address = server.address() as AddressInfo | null;
       if (!address || typeof address === "string") throw new RecordingError("recording_listener_unavailable");

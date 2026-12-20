@@ -34,6 +34,22 @@ impl AppState {
         if let Some(auto_reply) = &self.auto_reply {
             auto_reply.set_nexus_home(PathBuf::from(&self.nexus_home));
         }
+        self.plugin_manager = crate::daemon::plugin_manager::PluginManager::new(
+            PathBuf::from(&self.nexus_home),
+            self.plugin_db.clone(),
+            self.retention_registry.clone(),
+        );
+        self.plugin_runtime = crate::daemon::plugin_runtime::PluginRuntime::new(
+            self.plugin_manager.clone(),
+            self.plugin_manager.worker_pool().clone(),
+            self.plugin_runtime.mcp_grants().clone(),
+        );
+        if let Ok(mut guard) = self.shared_plugin_runtime.write() {
+            *guard = Some(self.plugin_runtime.clone());
+        }
+        if let Some(pty) = &self.pty {
+            pty.attach_plugin_runtime(self.plugin_runtime.clone());
+        }
         self
     }
 

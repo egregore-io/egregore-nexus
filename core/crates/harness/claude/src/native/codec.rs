@@ -358,6 +358,7 @@ fn agent_update_kind_wire(kind: AgentUpdateKind) -> &'static str {
         AgentUpdateKind::UserInput => "user_input",
         AgentUpdateKind::TurnEnd => "turn_end",
         AgentUpdateKind::Compaction => "compaction",
+        AgentUpdateKind::DeliveryStatus => "delivery_status",
     }
 }
 

@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use clap::Parser;
 
-use nexus::cli::{self, Cli};
+use nexus::cli;
 use nexus::daemon::AppState;
 use nexus_common::{init_tracing, new_session_id, now, Config, NexusError};
 use nexus_store::repos::DaemonState;
@@ -106,6 +106,10 @@ fn main() -> ExitCode {
         });
     }
 
+    if let Some(code) = cli::external_subcommand::try_run_external_subcommand(&args) {
+        return code;
+    }
+
     let runtime = match nexus::daemon::memory::build_tokio_runtime(
         nexus::daemon::memory::ProcessRuntimeMode::Cli,
     ) {
@@ -130,11 +134,12 @@ fn main() -> ExitCode {
                 }
             }
         }
-        let cli = Cli::parse();
-        // Explicit stop/uninstall/check paths stay read-only with respect to upgrade startup.
+        let cli = cli::parse_cli_with_plugin_help(&nexus_common::resolve_nexus_home());
+        // Explicit stop/uninstall/check/doctor paths stay read-only with respect to upgrade startup.
         let repair = !matches!(
             &cli.command,
-            cli::Command::Update(nexus::cli::commands::update::UpdateArgs { check: true })
+            cli::Command::Doctor(_)
+                | cli::Command::Update(nexus::cli::commands::update::UpdateArgs { check: true })
                 | cli::Command::Gateway(
                     nexus::cli::commands::gateway::GatewayCmd::Stop(_)
                         | nexus::cli::commands::gateway::GatewayCmd::Uninstall
@@ -147,6 +152,9 @@ fn main() -> ExitCode {
             }
         }
         let setup = async {
+            if matches!(&cli.command, cli::Command::Doctor(_)) {
+                return Ok(());
+            }
             if matches!(&cli.command, cli::Command::Launch(_))
                 && nexus::first_run::prepare_launch().await?
             {
@@ -160,6 +168,17 @@ fn main() -> ExitCode {
         }
         cli::run(cli).await
     })
+}
+
+fn find_executable_in_path(name: &str) -> Option<std::path::PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn daemon_error_message(e: &(dyn std::error::Error + 'static)) -> String {
@@ -179,6 +198,72 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     init_tracing();
 
     let lifecycle_paths = nexus::daemon::lifecycle::DaemonPaths::resolve();
+    let logs_dir = nexus_store::nexus_logs_dir(&lifecycle_paths.home);
+    let boot_node_id = nexus_common::derive_node_id().unwrap_or_else(|_| "local".into());
+    let _logs_db_writer =
+        nexus_store::spawn_logs_db_writer(logs_dir.clone(), "daemon", boot_node_id.clone());
+    nexus_common::register_structured_log_sink("daemon", boot_node_id.clone(), _logs_db_writer.sink());
+    tracing::info!(
+        target: nexus_common::STRUCTURED_EVENT_TARGET,
+        event = "daemon.boot.start",
+        outcome = "ok",
+        nexus_home = %lifecycle_paths.home.display(),
+        logs_db = %nexus_store::nexus_logs_db_path(&lifecycle_paths.home).display(),
+        "Nexus daemon starting with unified logs.db sink"
+    );
+    if let Ok(exe_path) = std::env::current_exe() {
+        let (snap, changed_prev) =
+            nexus_common::check_and_record_binary_snapshot(&logs_dir, "nexus", &exe_path);
+        if let Some(prev) = changed_prev {
+            tracing::warn!(
+                target: nexus_common::STRUCTURED_EVENT_TARGET,
+                event = "daemon.binary.changed",
+                resolved_path = %snap.resolved_path,
+                prev_resolved_path = %prev.resolved_path,
+                sha256 = snap.sha256.as_deref().unwrap_or(""),
+                prev_sha256 = prev.sha256.as_deref().unwrap_or(""),
+                "Nexus binary changed on disk since previous boot"
+            );
+        } else {
+            tracing::info!(
+                target: nexus_common::STRUCTURED_EVENT_TARGET,
+                event = "daemon.binary.snapshot",
+                resolved_path = %snap.resolved_path,
+                is_symlink = snap.is_symlink,
+                sha256 = snap.sha256.as_deref().unwrap_or(""),
+                "Nexus binary snapshot recorded"
+            );
+        }
+    }
+    // Snapshot well-known harness binaries (including `agy`) at boot to detect unexpected self-replacements.
+    for harness_bin in ["agy", "claude", "codex", "opencode", "hermes"] {
+        if let Some(found) = find_executable_in_path(harness_bin) {
+            let (snap, changed_prev) =
+                nexus_common::check_and_record_binary_snapshot(&logs_dir, harness_bin, &found);
+            if let Some(prev) = changed_prev {
+                tracing::warn!(
+                    target: nexus_common::STRUCTURED_EVENT_TARGET,
+                    event = "agent.launch.binary_changed",
+                    harness = harness_bin,
+                    resolved_path = %snap.resolved_path,
+                    prev_resolved_path = %prev.resolved_path,
+                    sha256 = snap.sha256.as_deref().unwrap_or(""),
+                    prev_sha256 = prev.sha256.as_deref().unwrap_or(""),
+                    "Harness binary changed on disk since previous boot"
+                );
+            } else {
+                tracing::info!(
+                    target: nexus_common::STRUCTURED_EVENT_TARGET,
+                    event = "agent.launch.binary_snapshot",
+                    harness = harness_bin,
+                    resolved_path = %snap.resolved_path,
+                    is_symlink = snap.is_symlink,
+                    sha256 = snap.sha256.as_deref().unwrap_or(""),
+                    "Harness binary snapshot recorded at boot"
+                );
+            }
+        }
+    }
     // Claim the local daemon state before binding public surfaces so a second daemon cannot start
     // against the same store and process-owned harness state.
     let state_dir = lifecycle_paths.home.to_string_lossy().to_string();
@@ -197,6 +282,11 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     // Opening the daemon store applies the identity/continuity schema and creates a fresh anonymous
     // transport database. No second process opens either authority directly.
     let store = Arc::new(nexus::daemon::lifecycle::open_daemon_owned_store(&config).await?);
+    let _retention_watch = nexus_store::delivery_retention::watch(
+        &store,
+        lifecycle_paths.home.join("retention.json"),
+    )
+    .await?;
     nexus_store::repos::Topics::new(&store).restore_projection().await?;
     let ledger_sweep = nexus::daemon::process_ledger::reap_runtime_process_ledger(&store).await?;
     if ledger_sweep.candidates > 0 || ledger_sweep.failures > 0 {
@@ -208,16 +298,7 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
             "daemon boot swept runtime process groups from durable ledger"
         );
     }
-    let acp_sweep = nexus_agent::adapter::engine::reap_orphaned_acp_harness_processes();
-    if acp_sweep.candidates > 0 || acp_sweep.failures > 0 {
-        tracing::warn!(
-            scanned = acp_sweep.scanned,
-            candidates = acp_sweep.candidates,
-            groups_signalled = acp_sweep.groups_signalled,
-            failures = acp_sweep.failures,
-            "daemon boot fallback-swept pre-ledger ACP harness process groups"
-        );
-    }
+    // Never infer ownership from a host-wide ACP command-line scan.
     let boot_epoch = format!("boot_{}", new_session_id().0.trim_start_matches("s_"));
     DaemonState::new(&store)
         .set_boot_epoch(&boot_epoch, now())
@@ -251,12 +332,30 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     // Attach the durable hook-decision broker BEFORE `spawn_boot_respawn` runs so adopted headed
     // runtimes receive screen approval tracking, revived app-server runtimes receive brokered
     // approvals, and synchronous hook runtimes find `endpoint.json` immediately on boot.
-    let state = AppState::wire_pty_with_gateway_stream_and_hook_decisions(
+    // Arm the proxy boot barrier when proxy routing is enabled so adoption and startup revive
+    // wait (bounded) for the proxy supervisor to become ready before launching agents (T-1683).
+    let wait_for_proxy_boot = nexus::daemon::proxy_control::policy::proxy_enabled_env();
+    let state = AppState::wire_pty_for_daemon_boot(
         store.clone(),
         &config,
         Some(gateway_stream),
         Some(hook_decisions_broker),
+        wait_for_proxy_boot,
     );
+    struct ProxyBootSettleGuard<'a>(&'a AppState);
+    impl Drop for ProxyBootSettleGuard<'_> {
+        fn drop(&mut self) {
+            self.0.mark_proxy_boot_settled();
+        }
+    }
+    let proxy_boot_guard = ProxyBootSettleGuard(&state);
+    struct PluginBootMigrationsGuard<'a>(&'a AppState);
+    impl Drop for PluginBootMigrationsGuard<'_> {
+        fn drop(&mut self) {
+            self.0.plugin_manager.mark_boot_migrations_settled();
+        }
+    }
+    let plugin_boot_migrations_guard = PluginBootMigrationsGuard(&state);
     // After the Gateway accepts a projection loss boundary, republish durable identities and
     // threads it could no longer receive (T-1004).
     let _projection_state_resync =
@@ -284,8 +383,6 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     }
     tracing::info!("nexus daemon runtime identity directory restored");
     nexus_store::repos::daemon_state::recover_prompt_receipts(&state.store).await?;
-    let command_worker = nexus::daemon::command_worker::spawn(state.clone());
-    tracing::info!("nexus daemon command worker running");
     let daemon_ipc = nexus::daemon::daemon_ipc::spawn_daemon_ipc(
         state.clone(),
         boot_epoch.clone(),
@@ -300,6 +397,80 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         endpoint = %daemon_ipc.endpoint().path.display(),
         "nexus daemon local IPC running"
     );
+    match nexus::cli::plugin_registry::ensure_bundled_plugins_registered(
+        state.nexus_home_path(),
+        None,
+    ) {
+        Ok(registered) if !registered.is_empty() => {
+            tracing::info!(
+                plugins = ?registered,
+                "auto-registered bundled nexus plugins on fresh home"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(
+                error = %error.message,
+                "failed to auto-register bundled nexus plugins"
+            );
+        }
+    }
+    // Reconcile enabled/bundled plugins AFTER `daemon_ipc` is bound and bundled plugins are
+    // registered so any unmigrated storage-declaring plugin runs its `onEnable` migration over the
+    // live Unix socket and newly bundled plugins activate immediately without a second restart.
+    match state.plugin_manager.boot_reconcile().await {
+        Ok(report) => {
+            tracing::info!(
+                loaded = ?report.loaded_plugins,
+                migrated = ?report.migrated_plugins,
+                skipped = report.skipped_plugins.len(),
+                cleared_volatile_rows = report.cleared_volatile_rows,
+                "post-IPC plugin boot reconciliation complete"
+            );
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = %error.message,
+                "post-IPC plugin boot reconciliation encountered an error"
+            );
+        }
+    }
+    // Release the independent plugin migration barrier now that post-IPC `boot_reconcile()` has
+    // completed (unblocking startup revive, launches, and plugin dispatches even when proxy is off).
+    drop(plugin_boot_migrations_guard);
+    // Proxy readiness (`state.plugin_runtime.set_proxy_routing_endpoint`) is driven solely by
+    // `proxy_control::supervisor::run_supervisor_loop` (set on ready + restart rebind; cleared on
+    // unsafe_ancestor, spawn_failed, start_unhealthy, unexpected exit, and shutdown).
+    let proxy_supervisor =
+        match nexus::daemon::proxy_control::supervisor::spawn_proxy_supervisor(state.clone()).await
+        {
+            Ok(Some(mut handle)) => {
+                let ready = handle.wait_initial_ready(Duration::from_secs(5)).await;
+                tracing::info!(
+                    target: "nexus::proxy",
+                    ready = ready.is_ok(),
+                    error = ready.as_ref().err().map(String::as_str).unwrap_or(""),
+                    control_port = handle.provisioned().control_port,
+                    model_port = handle.provisioned().model_port,
+                    "nexus daemon proxy supervisor started"
+                );
+                Some(handle)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(
+                    target: "nexus::proxy",
+                    %error,
+                    "nexus daemon proxy supervisor unavailable; agents will launch directly"
+                );
+                None
+            }
+        };
+    // Release boot adoption and startup revive now that the proxy supervisor has settled (T-1683),
+    // and start the command worker after proxy readiness so queued launch commands also route cleanly.
+    drop(proxy_boot_guard);
+    let command_worker = nexus::daemon::command_worker::spawn(state.clone());
+    tracing::info!("nexus daemon command worker running");
 
     // A daemon restart must preserve headed harness terminals. Existing tmux/app-server processes
     // are durable runtime attachments; boot revive/rebind reconciles liveness instead of treating
@@ -386,6 +557,12 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         transports,
         "nexus daemon transport teardown attempts complete"
     );
+    if let Some(proxy_supervisor) = proxy_supervisor {
+        let proxy_budget = remaining_until(shutdown_deadline)
+            .saturating_sub(Duration::from_millis(450))
+            .min(Duration::from_millis(500));
+        proxy_supervisor.shutdown_with_budget(proxy_budget).await;
+    }
     // Managed offline still needs model admission during transport teardown; stay strictly within
     // the shared 5s deadline while reserving 400ms for `finalize_shutdown`.
     let model_budget = remaining_until(shutdown_deadline)

@@ -923,6 +923,18 @@ impl McpProvider for DynamicProvider {
             .unwrap_or(false)
     }
 
+    fn cached_tools(&self) -> Option<Vec<ToolSpec>> {
+        if !self.online() {
+            return Some(Vec::new());
+        }
+        Some(
+            self.tools
+                .read()
+                .expect("dynamic tools lock poisoned")
+                .clone(),
+        )
+    }
+
     async fn list_tools(&self) -> Result<Vec<ToolSpec>, HubError> {
         if !self.online() {
             return Ok(Vec::new());

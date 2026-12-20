@@ -117,6 +117,7 @@ pub fn write_pi_proxy_agent_dir(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // SAFE-IGNORE: best-effort directory mode tightening; files below use explicit 0o600 mode.
         let _ = std::fs::set_permissions(agent_dir, std::fs::Permissions::from_mode(0o700));
     }
 
@@ -137,7 +138,18 @@ pub fn write_pi_proxy_agent_dir(
             let src_entry = src.join(name);
             let dst_entry = agent_dir.join(name);
             if src_entry.exists() && !dst_entry.exists() {
-                let _ = std::os::unix::fs::symlink(&src_entry, &dst_entry);
+                if let Err(err) = std::os::unix::fs::symlink(&src_entry, &dst_entry) {
+                    if err.kind() != std::io::ErrorKind::AlreadyExists {
+                        tracing::warn!(
+                            target: "nexus::proxy",
+                            event = "proxy.pi.symlink_failed",
+                            src = %src_entry.display(),
+                            dst = %dst_entry.display(),
+                            error = %err,
+                            "failed to symlink native Pi state entry into proxy agent dir"
+                        );
+                    }
+                }
             }
         }
     }
@@ -248,6 +260,8 @@ struct PersistedPiProxyRoute {
     runtime_id: String,
     incarnation: u64,
     launch_generation: u64,
+    #[serde(default)]
+    account_ref: Option<String>,
     route_token: String,
     native_instance_digest: String,
     core_epoch: u64,
@@ -291,6 +305,7 @@ fn save_route_record(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // SAFE-IGNORE: best-effort directory mode tightening; OpenOptions below enforces 0o600 on the file.
         let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
     let bytes = serde_json::to_vec(record).map_err(|err| {
@@ -322,6 +337,7 @@ fn save_route_record(
                 )
             })?;
         file.write_all(&bytes).map_err(|err| {
+            // SAFE-IGNORE: best-effort cleanup of temp file while already propagating the write error.
             let _ = std::fs::remove_file(&tmp);
             refusal(
                 "proxy_unavailable",
@@ -329,6 +345,7 @@ fn save_route_record(
             )
         })?;
         file.sync_all().map_err(|err| {
+            // SAFE-IGNORE: best-effort cleanup of temp file while already propagating the sync error.
             let _ = std::fs::remove_file(&tmp);
             refusal(
                 "proxy_unavailable",
@@ -346,6 +363,7 @@ fn save_route_record(
         })?;
     }
     std::fs::rename(&tmp, path).map_err(|err| {
+        // SAFE-IGNORE: best-effort cleanup of temp file while already propagating the rename error.
         let _ = std::fs::remove_file(&tmp);
         refusal(
             "proxy_unavailable",
@@ -371,7 +389,18 @@ fn load_route_record(path: &Path) -> Result<PersistedPiProxyRoute, ContractError
 }
 
 fn remove_route_record(path: &Path) {
-    let _ = std::fs::remove_file(path);
+    if let Err(err) = std::fs::remove_file(path) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(
+                target: "nexus::proxy",
+                event = "proxy.route.remove_record_failed",
+                harness = "pi",
+                path = %path.display(),
+                error = %err,
+                "failed to remove Pi proxy route record"
+            );
+        }
+    }
 }
 
 /// Active headed Pi proxy route handle owned by `PtySupervisor`.
@@ -396,6 +425,7 @@ impl PiProxyRoute {
     pub async fn retire(self) -> Result<(), ControlClientError> {
         self.bg_task.abort();
         remove_route_record(&self.record_path);
+        // SAFE-IGNORE: best-effort teardown of launch-local Pi agent directory.
         let _ = std::fs::remove_dir_all(&self.agent_dir);
         self.client
             .retire(
@@ -435,6 +465,7 @@ fn spawn_route_background_task(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut witness_acked = record.first_request_witness_id.is_some();
+        let mut consecutive_renew_failures: u32 = 0;
         let mut next_renew =
             tokio::time::Instant::now() + Duration::from_secs(ROUTE_RENEW_INTERVAL_SECS);
         loop {
@@ -471,7 +502,14 @@ fn spawn_route_background_task(
                             {
                                 witness_acked = true;
                                 record.first_request_witness_id = Some(witness_id.to_owned());
-                                let _ = save_route_record(&record_path, &record);
+                                if let Err(error) = save_route_record(&record_path, &record) {
+                                    tracing::warn!(
+                                        event = "daemon.ipc.error",
+                                        path = %record_path.display(),
+                                        %error,
+                                        "failed to persist proxy route witness record"
+                                    );
+                                }
                             }
                         }
                     }
@@ -483,7 +521,7 @@ fn spawn_route_background_task(
                 tokio::time::sleep_until(next_renew).await;
             }
             if tokio::time::Instant::now() >= next_renew {
-                let _ = bg_client
+                match bg_client
                     .renew(
                         &record.instance_id,
                         &json!({
@@ -493,9 +531,105 @@ fn spawn_route_background_task(
                             "leaseExpiresAtMs": system_clock_ms().saturating_add(ROUTE_LEASE_MS),
                         }),
                     )
-                    .await;
-                next_renew =
-                    tokio::time::Instant::now() + Duration::from_secs(ROUTE_RENEW_INTERVAL_SECS);
+                    .await
+                {
+                    Ok(_) => {
+                        consecutive_renew_failures = 0;
+                        next_renew = tokio::time::Instant::now()
+                            + Duration::from_secs(ROUTE_RENEW_INTERVAL_SECS);
+                    }
+                    Err(err) => {
+                        consecutive_renew_failures = consecutive_renew_failures.saturating_add(1);
+                        let err_str = err.to_string();
+                        tracing::warn!(
+                            target: "nexus::proxy",
+                            event = "proxy.route.renew_failed",
+                            harness = "pi",
+                            session_id = %record.session_id,
+                            binding_id = %record.binding_id,
+                            consecutive_failures = consecutive_renew_failures,
+                            error = %err_str,
+                            "Pi proxy route lease renewal failed"
+                        );
+                        if err_str.contains("proxy_route_expired")
+                            || err_str.contains("proxy_route_unknown")
+                        {
+                            let next_revision = record.ownership_revision.saturating_add(1);
+                            let rebind_payload = json!({
+                                "binding": {
+                                    "bindingId": record.binding_id,
+                                    "agentId": record.agent_id,
+                                    "sessionId": record.session_id,
+                                    "runtimeId": record.runtime_id,
+                                    "incarnation": record.incarnation,
+                                    "launchGeneration": record.launch_generation,
+                                    "harness": "pi",
+                                    "accountRef": record.account_ref,
+                                },
+                                "routeToken": record.route_token,
+                                "nativeInstanceDigest": record.native_instance_digest,
+                                "priorCoreEpoch": record.core_epoch,
+                                "ownershipRevision": next_revision,
+                                "firstRequestWitnessId": record.first_request_witness_id,
+                                "leaseExpiresAtMs": system_clock_ms().saturating_add(ROUTE_LEASE_MS),
+                            });
+                            match bg_client.rebind(&record.instance_id, &rebind_payload).await {
+                                Ok(_) => {
+                                    consecutive_renew_failures = 0;
+                                    record.ownership_revision = next_revision;
+                                    if let Err(save_err) = save_route_record(&record_path, &record) {
+                                        tracing::warn!(
+                                            target: "nexus::proxy",
+                                            event = "proxy.route.persist_failed",
+                                            harness = "pi",
+                                            session_id = %record.session_id,
+                                            error = %save_err.message,
+                                            "failed to persist rebound Pi proxy route record"
+                                        );
+                                    }
+                                    tracing::info!(
+                                        target: "nexus::proxy",
+                                        event = "proxy.route.rebound",
+                                        harness = "pi",
+                                        session_id = %record.session_id,
+                                        binding_id = %record.binding_id,
+                                        ownership_revision = next_revision,
+                                        "rebound expired Pi proxy route"
+                                    );
+                                    next_renew = tokio::time::Instant::now()
+                                        + Duration::from_secs(ROUTE_RENEW_INTERVAL_SECS);
+                                    continue;
+                                }
+                                Err(rebind_err) => {
+                                    tracing::warn!(
+                                        target: "nexus::proxy",
+                                        event = "proxy.route.rebind_failed",
+                                        harness = "pi",
+                                        session_id = %record.session_id,
+                                        binding_id = %record.binding_id,
+                                        error = %rebind_err,
+                                        "Pi proxy route rebind recovery failed; retrying"
+                                    );
+                                }
+                            }
+                        }
+                        if consecutive_renew_failures > 2 {
+                            tracing::error!(
+                                target: "nexus::proxy",
+                                event = "proxy.route.degraded",
+                                outcome = "fail",
+                                needs_attention = true,
+                                harness = "pi",
+                                session_id = %record.session_id,
+                                binding_id = %record.binding_id,
+                                consecutive_failures = consecutive_renew_failures,
+                                error = %err_str,
+                                "Pi proxy route lease renewal failed more than 2 consecutive times"
+                            );
+                        }
+                        next_renew = tokio::time::Instant::now() + Duration::from_secs(2);
+                    }
+                }
             }
         }
     })
@@ -536,30 +670,37 @@ pub async fn prepare_pi_proxy_route(
     );
     let source_dir = resolve_source_pi_agent_dir();
     write_pi_proxy_agent_dir(source_dir.as_deref(), &agent_dir, &base_url)?;
+    let account_ref =
+        crate::daemon::account_launch::lookup_account_ref(&state.store, agent_id, "pi").await;
 
+    let mut launch_payload = json!({
+        "binding": {
+            "bindingId": binding_id,
+            "agentId": agent_id,
+            "sessionId": session_id,
+            "runtimeId": runtime_id,
+            "incarnation": 1,
+            "launchGeneration": 1,
+            "harness": "pi",
+            "accountRef": account_ref,
+        },
+        "routeToken": route_token,
+        "protocol": "openai.chat",
+        "routeSuffix": "pi",
+        "ownershipRevision": 1,
+        "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
+        "nativeInstanceDigest": null,
+    });
+    super::insert_standing_instructions(
+        &mut launch_payload,
+        std::path::Path::new(&state.nexus_home()),
+        session_id,
+    );
     client
-        .launch(
-            &instance_id,
-            &json!({
-                "binding": {
-                    "bindingId": binding_id,
-                    "agentId": agent_id,
-                    "sessionId": session_id,
-                    "runtimeId": runtime_id,
-                    "incarnation": 1,
-                    "launchGeneration": 1,
-                    "harness": "pi",
-                },
-                "routeToken": route_token,
-                "protocol": "openai.chat",
-                "routeSuffix": "pi",
-                "ownershipRevision": 1,
-                "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
-                "nativeInstanceDigest": null,
-            }),
-        )
+        .launch(&instance_id, &launch_payload)
         .await
         .map_err(|err| {
+            // SAFE-IGNORE: best-effort cleanup of temp Pi agent dir while propagating launch error.
             let _ = std::fs::remove_dir_all(&agent_dir);
             refusal("proxy_unavailable", &format!("proxy launch failed: {err}"))
         })?;
@@ -576,6 +717,7 @@ pub async fn prepare_pi_proxy_route(
         )
         .await
         .map_err(|err| {
+            // SAFE-IGNORE: best-effort cleanup of temp Pi agent dir while propagating renew error.
             let _ = std::fs::remove_dir_all(&agent_dir);
             refusal("proxy_unavailable", &format!("proxy renew failed: {err}"))
         })?;
@@ -588,6 +730,7 @@ pub async fn prepare_pi_proxy_route(
         runtime_id: runtime_id.to_owned(),
         incarnation: 1,
         launch_generation: 1,
+        account_ref,
         route_token,
         native_instance_digest: native_digest,
         core_epoch: client.core_epoch(),
@@ -614,18 +757,46 @@ pub async fn prepare_pi_proxy_route(
 
 /// Restore a live headed-Pi proxy route after a daemon warm restart via Control v1 `rebind`
 /// (preserving the same route token already injected into the surviving Pi PTY).
+/// Return whether a persisted Pi proxy route record exists for `session_id`.
+pub fn has_persisted_pi_proxy_route(nexus_home: &str, session_id: &str) -> bool {
+    route_record_path(nexus_home, session_id).is_ok_and(|path| path.is_file())
+}
+
+pub fn clear_persisted_pi_proxy_route(nexus_home: &str, session_id: &str) {
+    if let Ok(path) = route_record_path(nexus_home, session_id) {
+        // SAFE-IGNORE: best-effort cleanup of stale persisted route file.
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 pub async fn restore_pi_proxy_route(
     state: &AppState,
     agent_id: &str,
     session_id: &str,
     runtime_id: &str,
 ) -> Result<PiProxyRoute, ContractError> {
+    rebind_pi_route_inner(state, Some((agent_id, runtime_id)), session_id).await
+}
+
+/// Rebind an active Pi proxy route after a supervised `nexus-proxy` child restart.
+pub async fn rebind_pi_proxy_route_on_restart(
+    state: &AppState,
+    session_id: &str,
+) -> Result<PiProxyRoute, ContractError> {
+    rebind_pi_route_inner(state, None, session_id).await
+}
+
+async fn rebind_pi_route_inner(
+    state: &AppState,
+    expected_owner: Option<(&str, &str)>,
+    session_id: &str,
+) -> Result<PiProxyRoute, ContractError> {
     let record_path = route_record_path(state.nexus_home(), session_id)?;
     let mut record = load_route_record(&record_path)?;
-    if record.agent_id != agent_id
-        || record.session_id != session_id
-        || record.runtime_id != runtime_id
-    {
+    let owner_mismatch = expected_owner.is_some_and(|(agent_id, runtime_id)| {
+        record.agent_id != agent_id || record.runtime_id != runtime_id
+    });
+    if record.session_id != session_id || owner_mismatch {
         return Err(refusal(
             "proxy_binding_conflict",
             "persisted Pi proxy route ownership does not match the adopted session.",
@@ -642,38 +813,58 @@ pub async fn restore_pi_proxy_route(
         ));
     }
 
+    if !record
+        .base_url
+        .starts_with(&format!("http://127.0.0.1:{}/", ready.model_port))
+    {
+        return Err(refusal(
+            "proxy_port_changed",
+            "Persisted Pi proxy route port does not match the active proxy model port.",
+        ));
+    }
+
     let client = Arc::new(ready.client);
     let next_revision = record.ownership_revision.saturating_add(1);
     let now_ms = system_clock_ms();
 
-    client
-        .rebind(
-            &ready.instance_id,
-            &json!({
-                "binding": {
-                    "bindingId": record.binding_id,
-                    "agentId": record.agent_id,
-                    "sessionId": record.session_id,
-                    "runtimeId": record.runtime_id,
-                    "incarnation": record.incarnation,
-                    "launchGeneration": record.launch_generation,
-                    "harness": "pi",
-                },
-                "routeToken": record.route_token,
-                "protocol": "openai.chat",
-                "routeSuffix": "pi",
-                "ownershipRevision": next_revision,
-                "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
-                "nativeInstanceDigest": record.native_instance_digest,
-                "firstRequestWitnessId": record.first_request_witness_id,
-            }),
-        )
+    let mut rebind_payload = json!({
+        "binding": {
+            "bindingId": record.binding_id,
+            "agentId": record.agent_id,
+            "sessionId": record.session_id,
+            "runtimeId": record.runtime_id,
+            "incarnation": record.incarnation,
+            "launchGeneration": record.launch_generation,
+            "harness": "pi",
+            "accountRef": record.account_ref,
+        },
+        "routeToken": record.route_token,
+        "nativeInstanceDigest": record.native_instance_digest,
+        "priorCoreEpoch": record.core_epoch,
+        "ownershipRevision": next_revision,
+        "firstRequestWitnessId": record.first_request_witness_id,
+        "leaseExpiresAtMs": now_ms.saturating_add(ROUTE_LEASE_MS),
+    });
+    super::insert_standing_instructions(
+        &mut rebind_payload,
+        Path::new(state.nexus_home()),
+        session_id,
+    );
+
+    let reply = client
+        .rebind(&ready.instance_id, &rebind_payload)
         .await
         .map_err(|err| refusal("proxy_unavailable", &format!("proxy rebind failed: {err}")))?;
 
     record.instance_id = ready.instance_id.clone();
     record.core_epoch = client.core_epoch();
     record.ownership_revision = next_revision;
+    if let Some(witness_id) = reply
+        .get("firstRequestWitnessId")
+        .and_then(|v| v.as_str())
+    {
+        record.first_request_witness_id = Some(witness_id.to_owned());
+    }
     save_route_record(&record_path, &record)?;
 
     let base_url = record.base_url.clone();
@@ -703,6 +894,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("t1309-pi-agent-dir-{}", std::process::id()));
         let src = tmp.join("src");
         let dst = tmp.join("dst");
+        // SAFE-IGNORE: test scratch cleanup before/after tempdir assertions.
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&src).unwrap();
         let orig = r#"{"providers":{"anthropic":{"baseUrl":"https://api.anthropic.com","headers":{"x-test":"1"}}}}"#;
@@ -724,6 +916,7 @@ mod tests {
             "http://127.0.0.1:41999/a/aaaa/pi/openai-codex"
         );
         assert_eq!(std::fs::read_to_string(src.join("models.json")).unwrap(), orig);
+        // SAFE-IGNORE: test scratch cleanup before/after tempdir assertions.
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -732,6 +925,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("t1309-pi-bad-{}", std::process::id()));
         let src = tmp.join("src");
         let dst = tmp.join("dst");
+        // SAFE-IGNORE: test scratch cleanup before/after tempdir assertions.
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(
@@ -742,6 +936,7 @@ mod tests {
         let err = write_pi_proxy_agent_dir(Some(&src), &dst, "http://127.0.0.1:41999/a/aaaa/pi")
             .unwrap_err();
         assert!(err.message.contains("proxy_route_unenforceable"), "{err:?}");
+        // SAFE-IGNORE: test scratch cleanup before/after tempdir assertions.
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

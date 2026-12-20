@@ -6,16 +6,35 @@ import WebSocket, { WebSocketServer, type RawData } from "ws";
 
 import {
   MAX_PEER_FRAME_BYTES,
+  PEER_RELAY_AUTH_ERROR_HEADER,
+  PEER_RELAY_AUTH_HEADER,
+  PEER_RELAY_AUTH_SCHEME_NODE_V1,
+  PEER_RELAY_NODE_AUTH_MAX_SKEW_MS,
+  PEER_RELAY_NODE_ID_HEADER,
+  PEER_RELAY_NODE_KEY_EPOCH_HEADER,
+  PEER_RELAY_NODE_NONCE_HEADER,
+  PEER_RELAY_NODE_NONCE_REGEX,
+  PEER_RELAY_NODE_PREV_SIG_HEADER,
+  PEER_RELAY_NODE_PUBKEY_HEADER,
+  PEER_RELAY_NODE_SIG_HEADER,
+  PEER_RELAY_NODE_TS_HEADER,
+  PEER_RELAY_TIME_HEADER,
   PEER_RELAY_WS_PATH,
   RELAY_SESSION_ID_REGEX,
   RELAY_SLOT_REGEX,
+  canonicalPeerRelayAuthStatement,
+  isValidNodeUuid,
 } from "./protocol";
+import { computeSpkiFingerprint, verifyNodeStatement } from "./nodeIdentity";
 import {
+  PEER_RELAY_NODE_MEMBER_PREFIX,
   PEER_RELAY_TOKEN_PREFIX,
   authenticatePeerRelayMember,
   createPeerRelayMember,
   listPeerRelayMembers,
   revokePeerRelayMember,
+  revokePeerRelayNode,
+  verifyAndEnrollPeerRelayNode,
   type PeerRelayMemberRow,
 } from "./store";
 
@@ -30,9 +49,11 @@ export { PEER_RELAY_WS_PATH };
  * - Slot IDs (`x-nexus-relay-slot`) are secret capabilities (base64url, >= 22 chars / 128-bit)
  *   carried inside peer invites; possession of a slot ID allows a dialer (`connect`) to
  *   request a spliced stream with the listener holding that slot.
- * - Listeners (`listen` and `accept`) must authenticate with an unrevoked relay member token
+ * - Listeners (`listen` and `accept`) authenticate either with their own Ed25519 node identity
+ *   (`x-nexus-relay-auth: node-v1`, TOFU-enrolled automatically on first use in `peer_relay_nodes`
+ *   with zero per-node timestamps) or with an unrevoked relay member token
  *   (`Authorization: Bearer nxrelay_<secret>`), stored as SHA-256 hashes and verified via
- *   `timingSafeEqual`. `accept` must belong to the same member that owns the slot.
+ *   `timingSafeEqual`. `accept` must belong to the same member/node that owns the slot.
  * - Abuse bounds: disabled by default (`NEXUS_PEER_RELAY=1` opt-in), max frame size
  *   (`MAX_PEER_FRAME_BYTES`), max listeners per member (4) and global listener cap (128,
  *   including pending upgrades), max concurrent sessions per member (16), max pending dialers
@@ -41,19 +62,13 @@ export { PEER_RELAY_WS_PATH };
  *   dialer accept timeout (10 s, close 4408), idle timeout (60 s), per-session token-bucket rate
  *   cap (2 MiB/s sustained, 4 MiB burst, close 4429), max total sessions (256).
  *
- * Pure relay deployment runbook (`node.egregorelabs.io`, node name `egregore`, no agents):
+ * Pure relay deployment runbook (`relay.example.com`, no agents):
  * - Environment:
  *     `NEXUS_PEER_RELAY=1`
- *     `NEXUS_NODE_NAME=egregore`
- *     `NEXUS_PUBLIC_URL=https://node.egregorelabs.io`
- *     `HOST=0.0.0.0` (bound on the internal Docker network only; never expose 4100 publicly)
- * - Traefik router rule (no path stripping):
- *     ``Host(`node.egregorelabs.io`) && Path(`/api/v1/peer/relay`)``
- * - Provisioning a relay member from inside the VPS over direct loopback (after
- *   bootstrapping an admin cookie session on loopback via `POST /api/login`):
- *     `curl -sS -X POST http://127.0.0.1:4100/api/v1/relay/members \`
- *     `  -b cookies.txt -H "x-nexus-csrf: $CSRF" -H "content-type: application/json" \`
- *     `  -d '{"label":"owner-laptop"}'`
+ *     `NEXUS_PUBLIC_URL=https://relay.example.com`
+ *     `HOST=0.0.0.0` (bound on the internal network only; never expose 4100 publicly)
+ * - Optional private token-only relay mode: set `NEXUS_PEER_RELAY_REQUIRE_TOKEN=1` to require
+ *   explicit `POST /api/v1/relay/members` tokens and disable automatic node-identity enrollment.
  */
 
 export const RELAY_ROLE_HEADER = "x-nexus-relay-role";
@@ -106,6 +121,7 @@ export interface ResolvedPeerRelayLimits {
 export interface PeerRelayOptions {
   db: () => Promise<Client> | Client;
   enabled?: boolean;
+  requireToken?: boolean;
   wss?: WebSocketServer;
   now?: () => number;
   limits?: PeerRelayLimits;
@@ -208,7 +224,7 @@ export function resolvePeerRelayLimits(limits: PeerRelayLimits = {}): ResolvedPe
     maxGlobalPendingBytes: Math.max(1, limits.maxGlobalPendingBytes ?? 16 * 1024 * 1024),
     maxOutboundBufferedBytes: Math.max(1, limits.maxOutboundBufferedBytes ?? 8 * 1024 * 1024),
     dialerAcceptTimeoutMs: Math.max(10, limits.dialerAcceptTimeoutMs ?? 10_000),
-    idleTimeoutMs: Math.max(50, limits.idleTimeoutMs ?? 30_000),
+    idleTimeoutMs: Math.max(50, limits.idleTimeoutMs ?? 90_000),
     pingIntervalMs: Math.max(50, limits.pingIntervalMs ?? 10_000),
     rateLimitBytesPerSec,
     rateLimitBurstBytes,
@@ -240,6 +256,7 @@ export function emptyPeerRelayStats(enabled = false): PeerRelayStats {
 
 export class PeerRelay {
   readonly enabled: boolean;
+  readonly requireToken: boolean;
   readonly limits: ResolvedPeerRelayLimits;
   private readonly getDb: () => Promise<Client> | Client;
   private readonly now: () => number;
@@ -261,6 +278,7 @@ export class PeerRelay {
   private readonly revokedMemberIds = new Set<string>();
   private readonly revokingMembers = new Map<string, number>();
   private readonly memberRevocationGen = new Map<string, number>();
+  private readonly seenNodeNonces = new Map<string, number>();
   private totalPendingBufferedBytes = 0;
   private readonly stats: PeerRelayStats;
   private sweepTimer?: ReturnType<typeof setInterval>;
@@ -268,6 +286,8 @@ export class PeerRelay {
 
   constructor(options: PeerRelayOptions) {
     this.enabled = options.enabled ?? (process.env.NEXUS_PEER_RELAY === "1");
+    this.requireToken =
+      options.requireToken ?? (process.env.NEXUS_PEER_RELAY_REQUIRE_TOKEN === "1");
     this.limits = resolvePeerRelayLimits(options.limits);
     this.getDb = options.db;
     this.now = options.now ?? Date.now;
@@ -373,7 +393,12 @@ export class PeerRelay {
     let member: PeerRelayMemberRow | undefined;
     try {
       const db = await this.getDb();
-      member = await revokePeerRelayMember(db, memberId, this.now());
+      if (trimmed.startsWith(PEER_RELAY_NODE_MEMBER_PREFIX)) {
+        const nodeId = trimmed.slice(PEER_RELAY_NODE_MEMBER_PREFIX.length);
+        member = await revokePeerRelayNode(db, nodeId, this.now());
+      } else {
+        member = await revokePeerRelayMember(db, memberId, this.now());
+      }
       if (member) {
         this.revokedMemberIds.add(member.memberId);
         this.bumpMemberRevocationGen(member.memberId);
@@ -473,17 +498,179 @@ export class PeerRelay {
     rejectUpgrade(socket, 400, "Bad Request");
   }
 
+  private async authenticateUpgradeMember(
+    req: IncomingMessage,
+    role: "listen" | "accept",
+    target: string,
+  ): Promise<
+    | { ok: true; member: PeerRelayMemberRow }
+    | { ok: false; status: number; text: string; headers?: Record<string, string> }
+  > {
+    const token = extractBearerToken(req.headers.authorization);
+    if (token) {
+      let member: PeerRelayMemberRow | null;
+      try {
+        const db = await this.getDb();
+        member = await this.authenticateMemberFn(db, token, role);
+      } catch {
+        return { ok: false, status: 503, text: "Service Unavailable" };
+      }
+      if (!member || this.isMemberRevoked(member.memberId)) {
+        return { ok: false, status: 401, text: "Unauthorized" };
+      }
+      return { ok: true, member };
+    }
+
+    if (this.requireToken) {
+      return {
+        ok: false,
+        status: 401,
+        text: "Unauthorized",
+        headers: { [PEER_RELAY_AUTH_ERROR_HEADER]: "token_required" },
+      };
+    }
+
+    const scheme = readHeader(req, PEER_RELAY_AUTH_HEADER)?.toLowerCase();
+    if (scheme !== PEER_RELAY_AUTH_SCHEME_NODE_V1) {
+      return { ok: false, status: 401, text: "Unauthorized" };
+    }
+
+    const nodeId = readHeader(req, PEER_RELAY_NODE_ID_HEADER)?.toLowerCase();
+    const rawEpoch = readHeader(req, PEER_RELAY_NODE_KEY_EPOCH_HEADER);
+    const pubkey = readHeader(req, PEER_RELAY_NODE_PUBKEY_HEADER);
+    const rawTs = readHeader(req, PEER_RELAY_NODE_TS_HEADER);
+    const nonce = readHeader(req, PEER_RELAY_NODE_NONCE_HEADER);
+    const sig = readHeader(req, PEER_RELAY_NODE_SIG_HEADER);
+    const prevSig = readHeader(req, PEER_RELAY_NODE_PREV_SIG_HEADER);
+
+    const keyEpoch = rawEpoch && /^[1-9][0-9]{0,8}$/.test(rawEpoch) ? Number(rawEpoch) : NaN;
+    const ts = rawTs && /^-?[0-9]{1,16}$/.test(rawTs) ? Number(rawTs) : NaN;
+    if (
+      !nodeId ||
+      !isValidNodeUuid(nodeId) ||
+      !Number.isSafeInteger(keyEpoch) ||
+      keyEpoch < 1 ||
+      !pubkey ||
+      !Number.isSafeInteger(ts) ||
+      !nonce ||
+      !PEER_RELAY_NODE_NONCE_REGEX.test(nonce) ||
+      !sig
+    ) {
+      return {
+        ok: false,
+        status: 401,
+        text: "Unauthorized",
+        headers: { [PEER_RELAY_AUTH_ERROR_HEADER]: "invalid_node_auth" },
+      };
+    }
+
+    const now = this.now();
+    if (Math.abs(now - ts) > PEER_RELAY_NODE_AUTH_MAX_SKEW_MS) {
+      return {
+        ok: false,
+        status: 401,
+        text: "Unauthorized",
+        headers: {
+          [PEER_RELAY_AUTH_ERROR_HEADER]: "clock_skew",
+          [PEER_RELAY_TIME_HEADER]: String(now),
+        },
+      };
+    }
+
+    let fingerprint: string;
+    try {
+      fingerprint = computeSpkiFingerprint(pubkey);
+    } catch {
+      return {
+        ok: false,
+        status: 401,
+        text: "Unauthorized",
+        headers: { [PEER_RELAY_AUTH_ERROR_HEADER]: "invalid_pubkey" },
+      };
+    }
+
+    const statement = canonicalPeerRelayAuthStatement({
+      role,
+      target,
+      nodeId,
+      keyEpoch,
+      ts,
+      nonce,
+    });
+    if (!verifyNodeStatement(statement, sig, pubkey)) {
+      return {
+        ok: false,
+        status: 401,
+        text: "Unauthorized",
+        headers: { [PEER_RELAY_AUTH_ERROR_HEADER]: "invalid_signature" },
+      };
+    }
+
+    this.pruneSeenNodeNonces(now);
+    const nonceKey = `${nodeId}:${nonce}`;
+    if (this.seenNodeNonces.has(nonceKey)) {
+      return {
+        ok: false,
+        status: 401,
+        text: "Unauthorized",
+        headers: { [PEER_RELAY_AUTH_ERROR_HEADER]: "replayed_nonce" },
+      };
+    }
+    this.seenNodeNonces.set(nonceKey, now + PEER_RELAY_NODE_AUTH_MAX_SKEW_MS);
+
+    let enrolled: Awaited<ReturnType<typeof verifyAndEnrollPeerRelayNode>>;
+    try {
+      const db = await this.getDb();
+      enrolled = await verifyAndEnrollPeerRelayNode(db, {
+        nodeId,
+        fingerprint,
+        publicKeySpkiB64: pubkey,
+        keyEpoch,
+        ts,
+        nonce,
+        ...(prevSig ? { previousKeySignatureB64: prevSig } : {}),
+      });
+    } catch {
+      return { ok: false, status: 503, text: "Service Unavailable" };
+    }
+    if (!enrolled.ok) {
+      return {
+        ok: false,
+        status: enrolled.status,
+        text: enrolled.status === 403 ? "Forbidden" : "Unauthorized",
+        headers: { [PEER_RELAY_AUTH_ERROR_HEADER]: enrolled.reason.replace(/\s+/g, "_") },
+      };
+    }
+    if (this.isMemberRevoked(enrolled.member.memberId)) {
+      return {
+        ok: false,
+        status: 403,
+        text: "Forbidden",
+        headers: { [PEER_RELAY_AUTH_ERROR_HEADER]: "relay_node_revoked" },
+      };
+    }
+    return { ok: true, member: enrolled.member };
+  }
+
+  private pruneSeenNodeNonces(now: number): void {
+    const MAX_SEEN_NONCES = 16_384;
+    for (const [key, expiresAt] of this.seenNodeNonces) {
+      if (expiresAt <= now) {
+        this.seenNodeNonces.delete(key);
+      }
+    }
+    while (this.seenNodeNonces.size >= MAX_SEEN_NONCES) {
+      const oldest = this.seenNodeNonces.keys().next().value;
+      if (oldest === undefined) break;
+      this.seenNodeNonces.delete(oldest);
+    }
+  }
+
   private async handleListenUpgrade(
     req: IncomingMessage,
     socket: Duplex,
     head: Buffer,
   ): Promise<void> {
-    const token = extractBearerToken(req.headers.authorization);
-    if (!token) {
-      this.stats.totalAuthFailures += 1;
-      rejectUpgrade(socket, 401, "Unauthorized");
-      return;
-    }
     const slot = readHeader(req, RELAY_SLOT_HEADER);
     if (!slot || !RELAY_SLOT_REGEX.test(slot)) {
       rejectUpgrade(socket, 400, "Bad Request");
@@ -493,14 +680,7 @@ export class PeerRelay {
       return;
     }
 
-    let member: PeerRelayMemberRow | null;
-    try {
-      const db = await this.getDb();
-      member = await this.authenticateMemberFn(db, token, "listen");
-    } catch {
-      rejectUpgrade(socket, 503, "Service Unavailable");
-      return;
-    }
+    const auth = await this.authenticateUpgradeMember(req, "listen", slot);
     if (this.stopped || !this.listeners || !this.pendingListeners) {
       rejectUpgrade(socket, 503, "Service Unavailable");
       return;
@@ -508,11 +688,14 @@ export class PeerRelay {
     if (socket.destroyed || !socket.readable || !socket.writable) {
       return;
     }
-    if (!member || this.isMemberRevoked(member.memberId)) {
-      this.stats.totalAuthFailures += 1;
-      rejectUpgrade(socket, 401, "Unauthorized");
+    if (!auth.ok) {
+      if (auth.status === 401 || auth.status === 403) {
+        this.stats.totalAuthFailures += 1;
+      }
+      rejectUpgrade(socket, auth.status, auth.text, auth.headers);
       return;
     }
+    const member = auth.member;
 
     const existing = this.listeners.get(slot);
     if (existing && existing.memberId !== member.memberId) {
@@ -822,12 +1005,6 @@ export class PeerRelay {
     socket: Duplex,
     head: Buffer,
   ): Promise<void> {
-    const token = extractBearerToken(req.headers.authorization);
-    if (!token) {
-      this.stats.totalAuthFailures += 1;
-      rejectUpgrade(socket, 401, "Unauthorized");
-      return;
-    }
     const sessionId = readHeader(req, RELAY_SESSION_HEADER);
     if (!sessionId || !RELAY_SESSION_ID_REGEX.test(sessionId)) {
       rejectUpgrade(socket, 400, "Bad Request");
@@ -837,14 +1014,7 @@ export class PeerRelay {
       return;
     }
 
-    let member: PeerRelayMemberRow | null;
-    try {
-      const db = await this.getDb();
-      member = await this.authenticateMemberFn(db, token, "accept");
-    } catch {
-      rejectUpgrade(socket, 503, "Service Unavailable");
-      return;
-    }
+    const auth = await this.authenticateUpgradeMember(req, "accept", sessionId);
     if (this.stopped || !this.pendingSessions || !this.activeSessions) {
       rejectUpgrade(socket, 503, "Service Unavailable");
       return;
@@ -852,11 +1022,14 @@ export class PeerRelay {
     if (socket.destroyed || !socket.readable || !socket.writable) {
       return;
     }
-    if (!member || this.isMemberRevoked(member.memberId)) {
-      this.stats.totalAuthFailures += 1;
-      rejectUpgrade(socket, 401, "Unauthorized");
+    if (!auth.ok) {
+      if (auth.status === 401 || auth.status === 403) {
+        this.stats.totalAuthFailures += 1;
+      }
+      rejectUpgrade(socket, auth.status, auth.text, auth.headers);
       return;
     }
+    const member = auth.member;
 
     const pending = this.pendingSessions.get(sessionId);
     if (!pending) {
@@ -1391,9 +1564,23 @@ function propagateClose(ws: WebSocket, code: number, reason?: Buffer | string): 
   }
 }
 
-function rejectUpgrade(socket: Duplex, status: number, text: string): void {
+function rejectUpgrade(
+  socket: Duplex,
+  status: number,
+  text: string,
+  extraHeaders?: Record<string, string>,
+): void {
   try {
-    socket.write(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    let extra = "";
+    if (extraHeaders) {
+      for (const [key, value] of Object.entries(extraHeaders)) {
+        const cleanVal = String(value).replace(/[\r\n]/g, "");
+        extra += `${key}: ${cleanVal}\r\n`;
+      }
+    }
+    socket.write(
+      `HTTP/1.1 ${status} ${text}\r\n${extra}Connection: close\r\nContent-Length: 0\r\n\r\n`,
+    );
   } catch {
     /* ignore */
   }

@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 2,
+  "id": "mcp-hub",
+  "package": "@egregore/nexus-mcp-hub",
+  "displayName": "MCP Hub",
+  "summary": "Shared local MCP provider router and per-agent tool grant broker",
+  "version": "0.3.0",
+  "tier": "standard",
+  "cliSubcommand": null,
+  "commands": [],
+  "binary": "bin/nexus-mcp-hub",
+  "stateDir": "mcp-hub",
+  "requires": {
+    "minNexusVersion": "0.2.5"
+  },
+  "dependencies": [],
+  "storage": {
+    "prefix": "mcphub_",
+    "volatile": false,
+    "tables": {
+      "mcphub_schema_version": { "retention": "keep" },
+      "mcphub_providers": { "retention": "keep" },
+      "mcphub_focus": { "retention": "keep" },
+      "mcphub_audit": { "retention": "14d", "timestampColumn": "recorded_at_ms" }
+    },
+    "ownedFiles": [],
+    "exports": [],
+    "consumes": [
+      {
+        "plugin": "core",
+        "name": "core_shared_sessions_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": false
+      }
+    ]
+  },
+  "provides": [],
+  "lifecycleStates": [],
+  "lifecycle": {
+    "onEnable": [],
+    "onUpgrade": [],
+    "onDisable": [],
+    "onRemove": []
+  },
+  "capabilities": ["mcp.hub"],
+  "files": {
+    "bin/nexus-mcp-hub": "__REPLACE_WITH_64_HEX_SHA256__"
+  }
+}

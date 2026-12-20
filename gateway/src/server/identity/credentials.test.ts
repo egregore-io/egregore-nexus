@@ -4,6 +4,10 @@
 // sha256 of the secret is stored. Rows written before the table existed migrate in and keep
 // verifying.
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { createClient, type Client } from "@libsql/client";
 import { afterEach, describe, expect, it } from "vitest";
@@ -11,10 +15,12 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { CommandIntentSender } from "../api/http";
 import { resolveGatewayCaller, type GatewayIdentityDeps } from "../auth/requestIdentity";
 import { initSchema } from "../conversation/store";
-import { readRemoteAccessPolicy, resolveActiveDeviceSession } from "../devices/store";
-import { migrateGatewayStore } from "../store/migrations";
+import { readRemoteAccessPolicy, resolveActiveDeviceSession, updateRemoteAccessPolicy } from "../devices/store";
+import { applyDomain2DurableTestSchema } from "../../test/domain2DurableTestDb";
+import { Kind, Locality, Tier } from "@shared/types";
 import {
   currentBearer,
+  issueBearerToken,
   issueOperatorBearerToken,
   refreshBearerToken,
   revokeBearerToken,
@@ -29,8 +35,10 @@ import {
 import { currentHuman, registerHuman, revokeHumanSession } from "./human";
 
 const dbs: Client[] = [];
+const tempDirs: string[] = [];
 afterEach(() => {
   for (const db of dbs.splice(0)) db.close();
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -39,6 +47,7 @@ async function freshDb(): Promise<Client> {
   const db = createClient({ url: ":memory:" });
   dbs.push(db);
   await initSchema(db);
+  await applyDomain2DurableTestSchema(db);
   return db;
 }
 
@@ -71,7 +80,7 @@ describe("credentials module", () => {
     expect(human.token).toMatch(/^nx_human_[A-Za-z0-9_-]{32,}$/);
     expect(script.token).toMatch(/^nx_script_[A-Za-z0-9_-]{32,}$/);
     const row = (await db.execute({
-      sql: "SELECT secret_hash, scopes_json, expires_at FROM credentials WHERE credential_id = ?",
+      sql: "SELECT secret_hash, scopes_json, expires_at FROM gateway_credentials WHERE credential_id = ?",
       args: [script.credential.credentialId],
     })).rows[0]!;
     expect(row.secret_hash).toBe(sha256(script.token));
@@ -122,14 +131,14 @@ describe("no plaintext secret in any table", () => {
       { name: "alex", password: "pw-disposable" },
       { db, commands, now: () => 5_000, genId: () => "ck_plain_client_key_1" },
     );
-    const sessions = await db.execute("SELECT * FROM human_session");
+    const sessions = await db.execute("SELECT * FROM gateway_human_session");
     expect(sessions.rows).toHaveLength(1);
     const cells = JSON.stringify(Object.values(sessions.rows[0]!));
     expect(cells).not.toContain(login.cookieToken);
     expect(cells).not.toContain("ck_plain_client_key_1");
     expect(await everyStoredValue(db)).not.toContain(login.cookieToken);
     const cred = (await db.execute({
-      sql: "SELECT kind, expires_at, secret_hash FROM credentials WHERE secret_hash = ?",
+      sql: "SELECT kind, expires_at, secret_hash FROM gateway_credentials WHERE secret_hash = ?",
       args: [sha256(login.cookieToken)],
     })).rows[0]!;
     expect(cred.kind).toBe("human");
@@ -192,6 +201,77 @@ describe("bearer on credentials", () => {
     expect(await currentBearer(other.accessToken, deps)).toBeNull();
     await expect(refreshBearerToken(other.refreshToken, deps)).rejects.toMatchObject({ status: 401 });
   });
+
+  it("grants rotated local-operator bearer a bounded grace window while keeping reuse/revoke/non-operator strict", async () => {
+    const db = await freshDb();
+    let clock = 100_000;
+    const deps = { db, now: () => clock, localOperatorRotationGraceMs: 60_000 };
+
+    // 1. Local operator proactive rotation keeps old access token valid for 60s for read-only
+    //    grace callers (allowRotatedGrace: true), while strict/mutation callers reject immediately.
+    const issued = await issueOperatorBearerToken({ name: "lens", scopes: ["agent:read"], ttlMs: 15 * 60_000 }, deps);
+    clock = 100_000 + 12 * 60_000;
+    const rotated = await refreshBearerToken(issued.refreshToken, deps);
+    expect(await currentBearer(rotated.accessToken, deps)).toMatchObject({ name: "lens", tokenId: rotated.tokenId });
+    expect(await currentBearer(issued.accessToken, deps)).toBeNull();
+    expect(await currentBearer(issued.accessToken, deps, { allowRotatedGrace: true })).toMatchObject({
+      name: "lens",
+      tokenId: issued.tokenId,
+    });
+
+    // Still valid 59.999s after rotation for read-only grace, rejected at 60s
+    clock += 59_999;
+    expect(await currentBearer(issued.accessToken, deps, { allowRotatedGrace: true })).toMatchObject({
+      name: "lens",
+      tokenId: issued.tokenId,
+    });
+    clock += 1;
+    expect(await currentBearer(issued.accessToken, deps, { allowRotatedGrace: true })).toBeNull();
+    expect(await currentBearer(rotated.accessToken, deps)).toMatchObject({ name: "lens", tokenId: rotated.tokenId });
+
+    // 2. Grace window never extends past original expiresAt
+    const shortLived = await issueOperatorBearerToken({ name: "short", scopes: ["agent:read"], ttlMs: 10_000 }, deps);
+    const shortRotated = await refreshBearerToken(shortLived.refreshToken, deps);
+    expect(await currentBearer(shortLived.accessToken, deps, { allowRotatedGrace: true })).toMatchObject({ name: "short" });
+    clock += 10_000;
+    expect(await currentBearer(shortLived.accessToken, deps, { allowRotatedGrace: true })).toBeNull();
+    expect(await currentBearer(shortRotated.accessToken, deps)).toMatchObject({ name: "short" });
+
+    // 3. Replaying spent refresh token immediately burns both old grace-window access token and new access token
+    const replayCase = await issueOperatorBearerToken({ name: "rep", scopes: ["agent:read"], ttlMs: 15 * 60_000 }, deps);
+    const replayNext = await refreshBearerToken(replayCase.refreshToken, deps);
+    expect(await currentBearer(replayCase.accessToken, deps, { allowRotatedGrace: true })).toMatchObject({ name: "rep" });
+    await expect(refreshBearerToken(replayCase.refreshToken, deps)).rejects.toMatchObject({ status: 401 });
+    expect(await currentBearer(replayCase.accessToken, deps, { allowRotatedGrace: true })).toBeNull();
+    expect(await currentBearer(replayNext.accessToken, deps)).toBeNull();
+
+    // 4. Explicit revokeBearerToken revokes immediately during grace window
+    const revCase = await issueOperatorBearerToken({ name: "rev", scopes: ["agent:read"], ttlMs: 15 * 60_000 }, deps);
+    await refreshBearerToken(revCase.refreshToken, deps);
+    expect(await currentBearer(revCase.accessToken, deps, { allowRotatedGrace: true })).toMatchObject({ name: "rev" });
+    await revokeBearerToken(revCase.tokenId, deps);
+    expect(await currentBearer(revCase.accessToken, deps, { allowRotatedGrace: true })).toBeNull();
+
+    // 5. External/non-local-operator bearer still revokes immediately on refresh (zero grace window)
+    const ext = await issueBearerToken(
+      {
+        actor: {
+          name: "outside",
+          project: "default",
+          kind: Kind.Human,
+          locality: Locality.External,
+          tier: Tier.Admin,
+          scopes: ["agent:read"],
+        },
+        scopes: ["agent:read"],
+        ttlMs: 15 * 60_000,
+      },
+      deps,
+    );
+    const extNext = await refreshBearerToken(ext.refreshToken, deps);
+    expect(await currentBearer(ext.accessToken, deps, { allowRotatedGrace: true })).toBeNull();
+    expect(await currentBearer(extNext.accessToken, deps)).toMatchObject({ name: "outside" });
+  });
 });
 
 describe("tokens issued before the migration keep verifying", () => {
@@ -199,28 +279,28 @@ describe("tokens issued before the migration keep verifying", () => {
     const db = await freshDb();
     // Put the store back in its pre-credentials shape and write rows the way the old code did.
     await db.execute("DROP TRIGGER IF EXISTS trg_device_sessions_revoke_credential");
-    await db.execute("DELETE FROM credentials");
+    await db.execute("DELETE FROM gateway_credentials");
     const cookie = "legacy_plain_cookie_value";
     const access = "nx_at_legacy_access_value";
     const refresh = "nx_rt_legacy_refresh_value";
     const device = "nx_dev_legacy_device_value_0123456789";
     await db.execute({
-      sql: `INSERT INTO human_user
+      sql: `INSERT INTO gateway_human_user
               (name_key, name, password_hash, client_key, project, daemon_session_id, created_at, updated_at, human_user_id)
             VALUES ('legacy', 'Legacy', 'x', 'ck_legacy_plain', 'default', 's_legacy', 1, 1, 'hu_0123456789abcdef01234567')`,
     });
     await db.execute(
-      `INSERT OR IGNORE INTO principals (principal_id, kind, access, created_at)
+      `INSERT OR IGNORE INTO gateway_principals (principal_id, kind, access, created_at)
        VALUES ('h_0123456789abcdef01234567', 'local.human', 'admin', 1)`,
     );
     await db.execute({
-      sql: `INSERT INTO human_session
+      sql: `INSERT INTO gateway_human_session
               (cookie_token, name, client_key, project, daemon_session_id, created_at, human_user_id, principal_id, session_locality)
             VALUES (?, 'Legacy', 'ck_legacy_plain', 'default', 's_legacy', 1, 'hu_0123456789abcdef01234567', 'h_0123456789abcdef01234567', 'local')`,
       args: [cookie],
     });
     await db.execute({
-      sql: `INSERT INTO rest_bearer_token
+      sql: `INSERT INTO gateway_rest_bearer_token
               (token_id, family_id, actor_name, actor_project, actor_kind, actor_tier, actor_session_id,
                actor_agent_id, actor_runtime_id, actor_client_key, scopes_json, access_hash, refresh_hash,
                expires_at, refresh_expires_at, revoked_at, last_used_at, created_at)
@@ -230,14 +310,14 @@ describe("tokens issued before the migration keep verifying", () => {
     });
     const policy = await readRemoteAccessPolicy(db);
     await db.execute(
-      `INSERT INTO owner_devices
+      `INSERT INTO gateway_owner_devices
          (device_id, label, device_kind, auth_kind, public_key_spki_b64, credential_id, key_epoch, grant_revision,
           status, resources_json, operate_expires_at, created_at, approved_at, last_seen_at, revoked_at, revoked_reason)
        VALUES ('dev_legacy', 'Legacy phone', 'phone', 'webauthn_es256', 'spki', 'cred_legacy', 1, 1, 'active',
                '{"agentIds":[],"threadIds":[],"projectIds":[]}', NULL, 1, 1, NULL, NULL, NULL)`,
     );
     await db.execute({
-      sql: `INSERT INTO device_sessions
+      sql: `INSERT INTO gateway_device_sessions
               (session_id, token_hash, device_id, key_epoch, policy_revision, expires_at, revoked_at, created_at, last_seen_at, last_activity_at)
             VALUES ('dvs_legacy', ?, 'dev_legacy', 1, ?, ?, NULL, ?, ?, ?)`,
       args: [sha256(device), policy.policyRevision, Date.now() + 600_000, Date.now(), Date.now(), Date.now()],
@@ -247,7 +327,7 @@ describe("tokens issued before the migration keep verifying", () => {
 
   it("copies legacy cookie, bearer and device rows into credentials and verifies each", async () => {
     const { db, cookie, access, refresh, device } = await legacyStore();
-    await migrateGatewayStore(db);
+    await migrateLegacyCredentials(db);
 
     expect(await currentHuman(cookie, { db })).toMatchObject({
       name: "Legacy",
@@ -268,33 +348,52 @@ describe("tokens issued before the migration keep verifying", () => {
 
   it("leaves no plaintext cookie or client key behind and is idempotent", async () => {
     const { db, cookie } = await legacyStore();
-    await migrateGatewayStore(db);
-    await migrateGatewayStore(db);
     await migrateLegacyCredentials(db);
-    const sessions = JSON.stringify((await db.execute("SELECT * FROM human_session")).rows.map((r) => Object.values(r)));
+    await migrateLegacyCredentials(db);
+    const sessions = JSON.stringify((await db.execute("SELECT * FROM gateway_human_session")).rows.map((r) => Object.values(r)));
     expect(sessions).not.toContain(cookie);
     expect(sessions).not.toContain("ck_legacy_plain");
     expect(await everyStoredValue(db)).not.toContain(cookie);
-    expect(Number((await db.execute("SELECT COUNT(*) AS n FROM credentials WHERE kind = 'human'")).rows[0]!.n)).toBe(1);
-    expect(Number((await db.execute("SELECT COUNT(*) AS n FROM rest_bearer_token")).rows[0]!.n)).toBe(0);
+    expect(Number((await db.execute("SELECT COUNT(*) AS n FROM gateway_credentials WHERE kind = 'human'")).rows[0]!.n)).toBe(1);
+    expect(Number((await db.execute("SELECT COUNT(*) AS n FROM gateway_rest_bearer_token")).rows[0]!.n)).toBe(0);
     expect(await currentHuman(cookie, { db })).not.toBeNull();
   });
 
   it("a revoked legacy token stays revoked after migration", async () => {
     const { db, access, device } = await legacyStore();
-    await db.execute("UPDATE rest_bearer_token SET revoked_at = 5 WHERE token_id = 'bt_legacy'");
-    await db.execute("UPDATE device_sessions SET revoked_at = 5 WHERE session_id = 'dvs_legacy'");
-    await migrateGatewayStore(db);
+    await db.execute("UPDATE gateway_rest_bearer_token SET revoked_at = 5 WHERE token_id = 'bt_legacy'");
+    await db.execute("UPDATE gateway_device_sessions SET revoked_at = 5 WHERE session_id = 'dvs_legacy'");
+    await migrateLegacyCredentials(db);
     expect(await currentBearer(access, { db, now: Date.now })).toBeNull();
     expect(await resolveActiveDeviceSession(db, { token: device, enforceRemoteAccessEnabled: false })).toMatchObject({ ok: false });
   });
 
-  it("device revocation done only on device_sessions also revokes the credential", async () => {
-    const { db, device } = await legacyStore();
-    await migrateGatewayStore(db); // re-installs the trigger
-    await db.execute("UPDATE device_sessions SET revoked_at = 9 WHERE session_id = 'dvs_legacy'");
+  it("bulk remote-access disable atomically revokes both gateway_device_sessions and gateway_credentials without SQLite triggers", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nexus-cred-revoke-"));
+    tempDirs.push(dir);
+    const db = createClient({ url: pathToFileURL(join(dir, "gateway.db")).href });
+    dbs.push(db);
+    await initSchema(db);
+    await applyDomain2DurableTestSchema(db);
+    const device = "nx_dev_legacy_device_value_0123456789";
+    const policy = await readRemoteAccessPolicy(db);
+    await db.execute(
+      `INSERT INTO gateway_owner_devices
+         (device_id, label, device_kind, auth_kind, public_key_spki_b64, credential_id, key_epoch, grant_revision,
+          status, resources_json, operate_expires_at, created_at, approved_at, last_seen_at, revoked_at, revoked_reason)
+       VALUES ('dev_legacy', 'Legacy phone', 'phone', 'webauthn_es256', 'spki', 'cred_legacy', 1, 1, 'active',
+               '{"agentIds":[],"threadIds":[],"projectIds":[]}', NULL, 1, 1, NULL, NULL, NULL)`,
+    );
+    await db.execute({
+      sql: `INSERT INTO gateway_device_sessions
+              (session_id, token_hash, device_id, key_epoch, policy_revision, expires_at, revoked_at, created_at, last_seen_at, last_activity_at)
+            VALUES ('dvs_legacy', ?, 'dev_legacy', 1, ?, ?, NULL, ?, ?, ?)`,
+      args: [sha256(device), policy.policyRevision, Date.now() + 600_000, Date.now(), Date.now(), Date.now()],
+    });
+    await migrateLegacyCredentials(db);
+    await updateRemoteAccessPolicy(db, { enabled: false, now: 9 });
     const row = (await db.execute({
-      sql: "SELECT revoked_at FROM credentials WHERE secret_hash = ?",
+      sql: "SELECT revoked_at FROM gateway_credentials WHERE secret_hash = ?",
       args: [sha256(device)],
     })).rows[0]!;
     expect(Number(row.revoked_at)).toBe(9);
@@ -353,7 +452,7 @@ describe("requestIdentity resolves each kind with today's identity fields", () =
     const db = await freshDb();
     const device = "nx_dev_legacy_device_value_0123456789";
     await db.execute(
-      `INSERT INTO owner_devices
+      `INSERT INTO gateway_owner_devices
          (device_id, label, device_kind, auth_kind, public_key_spki_b64, credential_id, key_epoch, grant_revision,
           status, resources_json, operate_expires_at, created_at, approved_at, last_seen_at, revoked_at, revoked_reason)
        VALUES ('dev_legacy', 'Legacy phone', 'phone', 'webauthn_es256', 'spki', 'cred_legacy', 1, 1, 'active',
@@ -362,7 +461,7 @@ describe("requestIdentity resolves each kind with today's identity fields", () =
     const policy = await readRemoteAccessPolicy(db);
     const now = Date.now();
     await db.execute({
-      sql: `INSERT INTO device_sessions
+      sql: `INSERT INTO gateway_device_sessions
               (session_id, token_hash, device_id, key_epoch, policy_revision, expires_at, revoked_at, created_at, last_seen_at, last_activity_at)
             VALUES ('dvs_legacy', ?, 'dev_legacy', 1, ?, ?, NULL, ?, ?, ?)`,
       args: [sha256(device), policy.policyRevision, now + 600_000, now, now, now],

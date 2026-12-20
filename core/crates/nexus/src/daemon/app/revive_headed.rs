@@ -104,163 +104,24 @@ fn rootless_acp_open_allowed(
     })
 }
 
-/// Retained observations are restore hints only, never live model evidence.
-/// An inconclusive replacement claim is terminal rather than permission to use
-/// the provider's startup default on a second attempt.
-fn retained_acp_resume_model(
-    row: &SessionRow,
-    stored: &nexus_store::types::AgentRuntimeRow,
+/// Build an ACP resume model hint ONLY from an explicit user-picked model (T-536).
+/// Passively observed `model_report.configured` values and native rollout `turn_context`
+/// models are never turned into `CODEX_CONFIG.model` overrides, and a missing/mismatched
+/// observed model never refuses resume: the harness's own default applies instead.
+fn explicit_acp_resume_model(
     native_root: &str,
     profile: &nexus_agent::adapter::AdapterModelReportingProfile,
-    allow_row_only_transport: bool,
+    explicit_model: Option<&str>,
 ) -> Result<Option<nexus_agent::adapter::ResumeConfiguredModel>, ContractError> {
-    retained_acp_resume_model_with_codex_homes(
-        row,
-        stored,
-        native_root,
-        profile,
-        allow_row_only_transport,
-        &[],
-    )
-}
-
-fn confirm_codex_model_from_rollout(
-    native_root: &str,
-    codex_rollout_homes: &[std::path::PathBuf],
-) -> Option<nexus_agent::adapter::ResumeConfiguredModel> {
-    for home in codex_rollout_homes {
-        if let Some(rollout_path) =
-            nexus_harness_codex::rollout_trim::find_codex_rollout_path(home, native_root)
-        {
-            if let Some(model_id) =
-                nexus_harness_codex::rollout_trim::latest_rollout_turn_context_model(&rollout_path)
-            {
-                if let Ok(model) =
-                    nexus_agent::adapter::ResumeConfiguredModel::new(native_root.into(), model_id)
-                {
-                    return Some(model);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn retained_acp_resume_model_with_codex_homes(
-    row: &SessionRow,
-    stored: &nexus_store::types::AgentRuntimeRow,
-    native_root: &str,
-    profile: &nexus_agent::adapter::AdapterModelReportingProfile,
-    allow_row_only_transport: bool,
-    codex_rollout_homes: &[std::path::PathBuf],
-) -> Result<Option<nexus_agent::adapter::ResumeConfiguredModel>, ContractError> {
-    use nexus_agent::adapter::AcpModelMetadataDialect;
-    use nexus_contracts::{ModelEvidenceCapability, ModelEvidenceSlot, ModelUnknownReason};
-    let refused =
-        || pty_err("retained configured-model resume authority is unconfirmed; resume refused");
     if !profile.restores_configured_model() {
         return Ok(None);
     }
-    let no_history = stored.model_report.is_none()
-        && stored.model_report_revision == 0
-        && stored.model_observer_token.is_none()
-        && stored.model_observer_sequence == 0;
-    // Only an unsplit row with no evidence may resume its exact old root
-    // before ACP transport has been recorded. A model hint always needs ACP.
-    let row_only_no_history = allow_row_only_transport
-        && no_history
-        && row.transport.is_none()
-        && stored.transport.is_none();
-    if stored.runtime_id != row.session_id.0
-        || row.agent_id.as_deref() != Some(stored.agent_id.as_str())
-        || stored.harness != harness_from_token(row.agent.as_deref()).as_str()
-        || stored.cwd != row.cwd
-        || (stored.transport.as_deref() != Some("acp") && !row_only_no_history)
-        // Fresh publication records canonical runtime ACP, while a cold
-        // self-registered compatibility row can legitimately remain NULL.
-        // Only that NULL/ACP case is compatible; positive conflicting/unknown
-        // transport tokens still fail, with all A/S/harness/root/history fences.
-        || row.transport.as_deref().is_some_and(|transport| transport != "acp")
-        || row.harness_session_id.as_deref() != Some(native_root)
-        || profile.configured() != ModelEvidenceCapability::Supported
-    {
-        return Err(refused());
-    }
-    if no_history {
-        return Ok(None); // Genuine no-history runtime, not an erased replacement claim.
-    }
-    let is_codex_acp =
-        stored.harness == "codex" && profile.backend().as_str() == "codex.acp";
-    let report = match stored.model_report.as_ref() {
-        Some(report) => report,
-        None => {
-            if is_codex_acp {
-                if let Some(model) =
-                    confirm_codex_model_from_rollout(native_root, codex_rollout_homes)
-                {
-                    return Ok(Some(model));
-                }
-            }
-            return Err(refused());
-        }
+    let Some(model_id) = explicit_model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return Ok(None);
     };
-    let is_headed_codex_report =
-        is_codex_acp && report.backend.as_str() == "codex.appserver";
-    if report.validate().is_err()
-        || (&report.backend != profile.backend() && !is_headed_codex_report)
-        || stored.model_report_revision <= 0
-        || report.report_revision != stored.model_report_revision as u64
-        || report.observer_active != stored.model_observer_token.is_some()
-        || (report.observer_active && stored.model_observer_sequence <= 0)
-        || (!report.observer_active && stored.model_observer_sequence != 0)
-    {
-        return Err(refused());
-    }
-    let observation = match &report.configured {
-        ModelEvidenceSlot::Observed {
-            capability: ModelEvidenceCapability::Supported,
-            observation,
-        } => observation,
-        ModelEvidenceSlot::Unknown {
-            capability: ModelEvidenceCapability::Supported,
-            reason: Some(ModelUnknownReason::AwaitingNativeMetadata),
-        } => return Ok(None),
-        // ObserverReplaced marks a claimed but unconfirmed restore. Claim/revoke
-        // cannot silently turn a previously selected model into "no history".
-        // For Codex, we may still confirm the exact model from the native rollout's
-        // latest turn_context when a matching rollout file is present.
-        _ => {
-            if is_codex_acp {
-                if let Some(model) =
-                    confirm_codex_model_from_rollout(native_root, codex_rollout_homes)
-                {
-                    return Ok(Some(model));
-                }
-            }
-            return Err(refused());
-        }
-    };
-    let expected_source = match profile.dialect() {
-        AcpModelMetadataDialect::ConfigOptions { source } => source,
-        AcpModelMetadataDialect::ConfigOptionsAndLegacyModels {
-            config_options_source,
-            ..
-        } => config_options_source,
-    };
-    let source_matches = &observation.source == expected_source
-        || (is_headed_codex_report
-            && observation.source.as_str() == "codex.appserver.thread");
-    if !source_matches
-        || observation.native_session_id.as_deref() != Some(native_root)
-    {
-        return Err(refused());
-    }
-    nexus_agent::adapter::ResumeConfiguredModel::new(
-        native_root.into(),
-        observation.model_id.clone(),
-    )
-    .map(Some)
-    .map_err(|_| refused())
+    nexus_agent::adapter::ResumeConfiguredModel::new(native_root.into(), model_id.into())
+        .map(Some)
+        .map_err(|e| pty_err(&e.to_string()))
 }
 
 pub(crate) enum PlanRejection {
@@ -427,7 +288,7 @@ impl PlanMeta {
             .as_deref()
             .unwrap_or(&self.row.session_id.0)
     }
-    fn agent_id(&self) -> &str {
+    pub(super) fn agent_id(&self) -> &str {
         self.row.agent_id.as_deref().unwrap_or(self.name())
     }
     pub(super) fn target<'a>(
@@ -718,6 +579,20 @@ impl AppState {
         requested_key: Option<&str>,
         authority: EnsureAuthority,
     ) -> Result<(SessionId, EnsureOutcome), ContractError> {
+        self.ensure_via_two_stage_with_queue_wait(row, requested_key, authority, None)
+            .await
+    }
+
+    pub(crate) async fn ensure_via_two_stage_with_queue_wait(
+        &self,
+        row: SessionRow,
+        requested_key: Option<&str>,
+        authority: EnsureAuthority,
+        queue_wait_ms: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Result<(SessionId, EnsureOutcome), ContractError> {
+        self.plugin_manager
+            .ensure_boot_migrations_ready(std::time::Duration::from_secs(30))
+            .await?;
         if authority == EnsureAuthority::AutomaticWake
             && self.hold_automatic_supervision(&row).await?
         {
@@ -730,6 +605,7 @@ impl AppState {
         );
         // Capture intent before waiting behind another resurrection. A newer operator stop
         // must invalidate an older explicit-resume request, even if it was queued here.
+        let gate_started = std::time::Instant::now();
         let lease = self.acquire_revive_gate(&row).await;
         let revocation_epoch = lease.revocation_epoch();
         drop(lease);
@@ -738,8 +614,20 @@ impl AppState {
             .acquire_spawn(&key, &self.startup_revive.shutdown)
             .await
             .ok_or_else(|| pty_err(OPERATOR_STOPPED_REVIVE_MESSAGE))?;
-        self.ensure_via_two_stage_holding_spawn(row, requested_key, authority, revocation_epoch)
-            .await
+        if let Some(counter) = &queue_wait_ms {
+            counter.fetch_add(
+                gate_started.elapsed().as_millis() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        self.ensure_via_two_stage_holding_spawn_timed(
+            row,
+            requested_key,
+            authority,
+            revocation_epoch,
+            queue_wait_ms,
+        )
+        .await
     }
 
     pub(super) async fn ensure_via_two_stage_holding_spawn(
@@ -747,8 +635,29 @@ impl AppState {
         row: SessionRow,
         requested_key: Option<&str>,
         authority: EnsureAuthority,
-        mut revocation_epoch: u64,
+        revocation_epoch: u64,
     ) -> Result<(SessionId, EnsureOutcome), ContractError> {
+        self.ensure_via_two_stage_holding_spawn_timed(
+            row,
+            requested_key,
+            authority,
+            revocation_epoch,
+            None,
+        )
+        .await
+    }
+
+    async fn ensure_via_two_stage_holding_spawn_timed(
+        &self,
+        row: SessionRow,
+        requested_key: Option<&str>,
+        authority: EnsureAuthority,
+        mut revocation_epoch: u64,
+        queue_wait_ms: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Result<(SessionId, EnsureOutcome), ContractError> {
+        self.plugin_manager
+            .ensure_boot_migrations_ready(std::time::Duration::from_secs(30))
+            .await?;
         let sid = row.session_id.clone();
         let mut lease = self.acquire_revive_gate(&row).await;
         let mut hold_logged = false;
@@ -758,12 +667,19 @@ impl AppState {
             // The original planner owns live/thread identity proof. It probes a cold branch
             // before reserving observers or preparing sidecars and returns Hold separately.
             drop(lease);
+            let permit_wait_started = std::time::Instant::now();
             let permit = tokio::select! {
                 biased;
                 _ = self.startup_revive.shutdown.cancelled() => return Err(pty_err(OPERATOR_STOPPED_REVIVE_MESSAGE)),
                 p = self.startup_revive.concurrency.clone().acquire_owned() => p.map_err(pty_err)?,
             };
             lease = self.acquire_revive_gate(&row).await;
+            if let Some(counter) = &queue_wait_ms {
+                counter.fetch_add(
+                    permit_wait_started.elapsed().as_millis() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
             self.check_revive_wait(&lease, &row, revocation_epoch, authority)
                 .await?;
             // On explicit operator resume, never let a wedged/unresponsive backend short-circuit
@@ -1054,7 +970,8 @@ impl AppState {
             harness_registry_by_id(&kind).revive_readiness(),
         )
         .await
-        .unwrap_or(Err("revive_prerequisite_unavailable"))
+        .unwrap_or(Err("revive_prerequisite_unavailable"))?;
+        Ok(())
     }
 
     pub(super) async fn commit_native_obs(
@@ -1196,16 +1113,19 @@ impl AppState {
                         "explicit ACP resume requires a stored native conversation; refusing session/new",
                     )));
                 }
-                // Non-restoring adapters retain their native resume/open policy.
                 // Rootless cold registration uses the pre-existing ACP route only
                 // when no native/configured history would be discarded.
-                let needs_history = native_root.is_none()
-                    || prep
-                        .profile()
-                        .is_some_and(|profile| profile.restores_configured_model());
-                let stored = if needs_history {
+                let stored = if native_root.is_none() {
                     nexus_store::repos::AgentRuntimes::new(&self.store)
                         .find_by_runtime_id(&sid.0)
+                        .await
+                        .map_err(|e| PlanRejection::Ineligible(e.to_contract_error()))?
+                } else {
+                    None
+                };
+                let codex_state = if fresh_kind.as_str() == "codex" && native_root.is_some() {
+                    nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&self.store)
+                        .find_by_runtime_id(&fresh_row.session_id)
                         .await
                         .map_err(|e| PlanRejection::Ineligible(e.to_contract_error()))?
                 } else {
@@ -1214,14 +1134,8 @@ impl AppState {
                 let codex_rollout_homes: Vec<std::path::PathBuf> =
                     if fresh_kind.as_str() == "codex" && native_root.is_some() {
                         let mut homes = Vec::new();
-                        if let Ok(Some(sc)) =
-                            nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&self.store)
-                                .find_by_runtime_id(&fresh_row.session_id)
-                                .await
-                        {
-                            if let Some(h) = sc.codex_home {
-                                homes.push(h);
-                            }
+                        if let Some(h) = codex_state.as_ref().and_then(|sc| sc.codex_home.clone()) {
+                            homes.push(h);
                         }
                         if let Ok(env_home) = std::env::var("CODEX_HOME") {
                             let p = std::path::PathBuf::from(env_home.trim());
@@ -1240,19 +1154,13 @@ impl AppState {
                         Vec::new()
                     };
                 let resume_model = if let Some(native_root) = native_root.as_deref() {
-                    let mut selected_row = fresh_row.clone();
-                    selected_row.harness_session_id = Some(native_root.into());
-                    match (prep.profile(), stored.as_ref()) {
-                        (Some(profile), Some(stored)) if profile.restores_configured_model() => {
-                            retained_acp_resume_model_with_codex_homes(
-                                &selected_row,
-                                stored,
-                                native_root,
-                                profile,
-                                !self.store.has_split_authority(),
-                                &codex_rollout_homes,
-                            )
-                            .map_err(PlanRejection::Ineligible)?
+                    match prep.profile() {
+                        Some(profile) if profile.restores_configured_model() => {
+                            let explicit_model = codex_state
+                                .as_ref()
+                                .and_then(|sc| sc.explicit_model.as_deref());
+                            explicit_acp_resume_model(native_root, profile, explicit_model)
+                                .map_err(PlanRejection::Ineligible)?
                         }
                         _ => None,
                     }
@@ -1606,14 +1514,33 @@ impl AppState {
                         }
                     }
                 }
-                let adopt_existing_mux = verified_upstream_sock.is_some();
-                let adopt_server_dir = verified_upstream_sock
+                let mut adopt_existing_mux = verified_upstream_sock.is_some();
+                let mut adopt_server_dir = verified_upstream_sock
                     .as_ref()
                     .and_then(|sock| sock.parent().map(std::path::Path::to_path_buf));
-                if let Some(codex_sock) = verified_upstream_sock {
-                    if let Some(derived_sdir) = derive_codex_state_dir_from_socket(&codex_sock, sid)
+                if adopt_existing_mux
+                    && crate::daemon::proxy_control::codex_route::has_persisted_codex_proxy_route(
+                        self.nexus_home(),
+                        &sid.0,
+                    )
+                {
+                    let codex_agent_id = row.agent_id.as_deref().unwrap_or(&sid.0);
+                    if !self
+                        .adopted_headed_proxy_route_is_live("codex", codex_agent_id, sid)
+                        .await
                     {
-                        sdir = derived_sdir.to_string_lossy().into_owned();
+                        self.retire_dead_port_headed_mux("codex", sid).await;
+                        adopt_existing_mux = false;
+                        adopt_server_dir = None;
+                    }
+                }
+                if adopt_existing_mux {
+                    if let Some(codex_sock) = verified_upstream_sock {
+                        if let Some(derived_sdir) =
+                            derive_codex_state_dir_from_socket(&codex_sock, sid)
+                        {
+                            sdir = derived_sdir.to_string_lossy().into_owned();
+                        }
                     }
                 }
                 let (rep, obs) = self
@@ -1768,7 +1695,14 @@ impl AppState {
                     .map_err(PlanRejection::Ineligible)?;
                 match sup.probe_mux_owner(sid).await {
                     nexus_mux::MuxOwnerProbe::LiveVerified { .. } => {
-                        return Ok(RevivePlan::AdoptMux(meta(cwd, None)));
+                        let m = meta(cwd.clone(), None);
+                        if self
+                            .adopted_headed_proxy_route_is_live(kind.as_str(), m.agent_id(), sid)
+                            .await
+                        {
+                            return Ok(RevivePlan::AdoptMux(m));
+                        }
+                        self.retire_dead_port_headed_mux(kind.as_str(), sid).await;
                     }
                     nexus_mux::MuxOwnerProbe::LiveUnresponsive {
                         socket_path,
@@ -2005,7 +1939,7 @@ impl AppState {
                 prep,
                 obs,
                 cwd,
-                env,
+                mut env,
                 resume_model,
                 fallback,
                 extra_workspace_dirs,
@@ -2016,6 +1950,22 @@ impl AppState {
                     .as_ref()
                     .ok_or_else(|| SpawnRuntimeError::Other(pty_err("missing concrete agent")))?;
                 let mcp_hub = m.mcp_hub.clone();
+                let headless_proxy_attached = match self
+                    .prepare_headless_proxy_env_with_resume_key(
+                        &m.kind,
+                        m.agent_id(),
+                        &m.row.session_id,
+                        &mut env,
+                        m.row.harness_session_id.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(attached) => attached,
+                    Err(error) => {
+                        m.revoke_mcp_hub_now().await;
+                        return Err(SpawnRuntimeError::Other(error));
+                    }
+                };
                 let res = agent
                     .spawn_unpublished_session_with_cleanup_evidence(
                         m.row.session_id.clone(),
@@ -2037,6 +1987,10 @@ impl AppState {
                 match res {
                     Ok(u) => Ok(Some(UnpublishedRuntime::Acp(m, u, obs))),
                     Err(failure) => {
+                        if headless_proxy_attached {
+                            self.detach_headless_proxy_route(m.kind.as_str(), &m.row.session_id)
+                                .await;
+                        }
                         m.revoke_mcp_hub_now().await;
                         if failure.native_owner_absent {
                             Err(SpawnRuntimeError::NativeAbsent(failure.error))
@@ -2078,6 +2032,98 @@ impl AppState {
                 } else {
                     m.mcp_hub.clone()
                 };
+                let mut codex_proxy_attached = false;
+                let legacy_headed_provider = if !adopt_existing_mux && !tid.trim().is_empty() {
+                    homes
+                        .iter()
+                        .find_map(|home| {
+                            nexus_harness_codex::rollout_trim::find_codex_rollout_path(home, &tid)
+                                .and_then(|p| {
+                                    nexus_harness_codex::rollout_trim::rollout_session_meta_model_provider(
+                                        &p,
+                                    )
+                                })
+                        })
+                        .filter(|p| p != "nexus_proxy")
+                } else {
+                    None
+                };
+                if !adopt_existing_mux
+                    && legacy_headed_provider.is_some()
+                    && !crate::daemon::proxy_control::policy::is_strict_proxy_route("codex")
+                {
+                    self.delivery_confirmation
+                        .set_session_proxy_routed(&m.row.session_id.0, false);
+                    tracing::warn!(
+                        target: "nexus::proxy",
+                        event = "proxy.codex.legacy_provider_pinned",
+                        harness = "codex",
+                        agent_id = %m.agent_id(),
+                        session_id = %m.row.session_id.0,
+                        recorded_provider = %legacy_headed_provider.as_deref().unwrap_or("openai"),
+                        "Headed Codex thread was created under a legacy model_provider and cannot switch to nexus_proxy on cold resume; skipping proxy override (start a fresh Codex session to route through nexus-proxy)"
+                    );
+                } else if !adopt_existing_mux {
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "codex",
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::codex_route::prepare_codex_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
+                    )
+                    .await
+                    {
+                        Ok(Some(route)) => {
+                            supervisor.attach_codex_proxy_route(m.row.session_id.clone(), route);
+                            self.delivery_confirmation
+                                .set_session_proxy_routed(&m.row.session_id.0, true);
+                            codex_proxy_attached = true;
+                        }
+                        Ok(None) => {
+                            self.delivery_confirmation
+                                .set_session_proxy_routed(&m.row.session_id.0, false);
+                        }
+                        Err(error) => {
+                            m.revoke_mcp_hub_now().await;
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
+                } else if crate::daemon::proxy_control::codex_route::has_persisted_codex_proxy_route(
+                    self.nexus_home(),
+                    &m.row.session_id.0,
+                ) {
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "codex",
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::codex_route::restore_codex_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
+                    )
+                    .await
+                    {
+                        Ok(Some(route)) => {
+                            supervisor.attach_codex_proxy_route(m.row.session_id.clone(), route);
+                            codex_proxy_attached = true;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            m.revoke_mcp_hub_now().await;
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
+                }
                 match supervisor
                     .spawn_unpublished_codex_appserver_with_mcp_hub(
                         m.target(&rep, size),
@@ -2097,6 +2143,15 @@ impl AppState {
                 {
                     Ok(u) => Ok(Some(UnpublishedRuntime::CodexAppServer(m, u, obs))),
                     Err(err) => {
+                        if codex_proxy_attached {
+                            if let Some(route) =
+                                supervisor.detach_codex_proxy_route(&m.row.session_id)
+                            {
+                                if !adopt_existing_mux {
+                                    let _ = route.retire().await;
+                                }
+                            }
+                        }
                         m.revoke_mcp_hub_now().await;
                         Err(map_pty_spawn_error(err))
                     }
@@ -2106,23 +2161,29 @@ impl AppState {
                 let mcp_hub = m.mcp_hub.clone();
                 let supervisor = sup()?;
                 let mut opencode_proxy_attached = false;
-                if crate::daemon::proxy_control::opencode_route::proxy_opencode_enabled() {
-                    match crate::daemon::proxy_control::opencode_route::prepare_opencode_proxy_route(
-                        self,
-                        m.agent_id(),
-                        &m.row.session_id.0,
-                        &m.row.session_id.0,
-                    )
-                    .await
-                    {
-                        Ok(route) => {
-                            supervisor.attach_opencode_proxy_route(m.row.session_id.clone(), route);
-                            opencode_proxy_attached = true;
-                        }
-                        Err(error) => {
-                            m.revoke_mcp_hub_now().await;
-                            return Err(SpawnRuntimeError::Other(error));
-                        }
+                match crate::daemon::proxy_control::policy::try_prepare_route(
+                    "opencode",
+                    m.agent_id(),
+                    &m.row.session_id.0,
+                    || {
+                        crate::daemon::proxy_control::opencode_route::prepare_opencode_proxy_route(
+                            self,
+                            m.agent_id(),
+                            &m.row.session_id.0,
+                            &m.row.session_id.0,
+                        )
+                    },
+                )
+                .await
+                {
+                    Ok(Some(route)) => {
+                        supervisor.attach_opencode_proxy_route(m.row.session_id.clone(), route);
+                        opencode_proxy_attached = true;
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        m.revoke_mcp_hub_now().await;
+                        return Err(SpawnRuntimeError::Other(error));
                     }
                 }
                 match supervisor
@@ -2162,86 +2223,138 @@ impl AppState {
                 let supervisor = sup()?;
                 let mut claude_proxy_attached = false;
                 let mut agy_proxy_attached = false;
+                let mut codex_proxy_attached = false;
                 let mut hermes_proxy_attached = false;
                 let mut pi_proxy_attached = false;
-                if m.kind.as_str() == "claude"
-                    && crate::daemon::proxy_control::claude_route::proxy_claude_enabled()
-                {
-                    match crate::daemon::proxy_control::claude_route::prepare_claude_proxy_route(
-                        self,
+                if m.kind.as_str() == "claude" {
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "claude",
                         m.agent_id(),
                         &m.row.session_id.0,
-                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::claude_route::prepare_claude_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
                     )
                     .await
                     {
-                        Ok(route) => {
+                        Ok(Some(route)) => {
                             supervisor.attach_claude_proxy_route(m.row.session_id.clone(), route);
                             claude_proxy_attached = true;
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             m.revoke_mcp_hub_now().await;
                             return Err(SpawnRuntimeError::Other(error));
                         }
                     }
                 }
-                if m.kind.as_str() == "agy"
-                    && crate::daemon::proxy_control::agy_route::proxy_agy_enabled()
-                {
-                    match crate::daemon::proxy_control::agy_route::prepare_agy_proxy_route(
-                        self,
+                if m.kind.as_str() == "agy" {
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "agy",
                         m.agent_id(),
                         &m.row.session_id.0,
-                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::agy_route::prepare_agy_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
                     )
                     .await
                     {
-                        Ok(route) => {
+                        Ok(Some(route)) => {
                             supervisor.attach_agy_proxy_route(m.row.session_id.clone(), route);
                             agy_proxy_attached = true;
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             m.revoke_mcp_hub_now().await;
                             return Err(SpawnRuntimeError::Other(error));
                         }
                     }
                 }
-                if m.kind.as_str() == "hermes"
-                    && crate::daemon::proxy_control::hermes_route::proxy_hermes_enabled()
-                {
-                    match crate::daemon::proxy_control::hermes_route::prepare_hermes_proxy_route(
-                        self,
+                if m.kind.as_str() == "codex" {
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "codex",
                         m.agent_id(),
                         &m.row.session_id.0,
-                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::codex_route::prepare_codex_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
                     )
                     .await
                     {
-                        Ok(route) => {
+                        Ok(Some(route)) => {
+                            supervisor.attach_codex_proxy_route(m.row.session_id.clone(), route);
+                            codex_proxy_attached = true;
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            m.revoke_mcp_hub_now().await;
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
+                }
+                if m.kind.as_str() == "hermes" {
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "hermes",
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::hermes_route::prepare_hermes_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
+                    )
+                    .await
+                    {
+                        Ok(Some(route)) => {
                             supervisor.attach_hermes_proxy_route(m.row.session_id.clone(), route);
                             hermes_proxy_attached = true;
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             m.revoke_mcp_hub_now().await;
                             return Err(SpawnRuntimeError::Other(error));
                         }
                     }
                 }
-                if m.kind.as_str() == "pi"
-                    && crate::daemon::proxy_control::pi_route::proxy_pi_enabled()
-                {
-                    match crate::daemon::proxy_control::pi_route::prepare_pi_proxy_route(
-                        self,
+                if m.kind.as_str() == "pi" {
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "pi",
                         m.agent_id(),
                         &m.row.session_id.0,
-                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::pi_route::prepare_pi_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
                     )
                     .await
                     {
-                        Ok(route) => {
+                        Ok(Some(route)) => {
                             supervisor.attach_pi_proxy_route(m.row.session_id.clone(), route);
                             pi_proxy_attached = true;
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             m.revoke_mcp_hub_now().await;
                             return Err(SpawnRuntimeError::Other(error));
@@ -2277,6 +2390,13 @@ impl AppState {
                                 let _ = route.retire().await;
                             }
                         }
+                        if codex_proxy_attached {
+                            if let Some(route) =
+                                supervisor.detach_codex_proxy_route(&m.row.session_id)
+                            {
+                                let _ = route.retire().await;
+                            }
+                        }
                         if hermes_proxy_attached {
                             if let Some(route) =
                                 supervisor.detach_hermes_proxy_route(&m.row.session_id)
@@ -2300,90 +2420,170 @@ impl AppState {
                 let supervisor = sup()?;
                 let mut claude_proxy_attached = false;
                 let mut agy_proxy_attached = false;
+                let mut codex_proxy_attached = false;
                 let mut hermes_proxy_attached = false;
                 let mut pi_proxy_attached = false;
                 if m.kind.as_str() == "claude"
-                    && crate::daemon::proxy_control::claude_route::proxy_claude_enabled()
+                    && crate::daemon::proxy_control::claude_route::has_persisted_claude_proxy_route(
+                        self.nexus_home(),
+                        &m.row.session_id.0,
+                    )
                 {
-                    match crate::daemon::proxy_control::claude_route::restore_proxy_route(
-                        self,
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "claude",
                         m.agent_id(),
                         &m.row.session_id.0,
-                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::claude_route::restore_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
                     )
                     .await
                     {
-                        Ok(route) => {
+                        Ok(Some(route)) => {
                             supervisor.attach_claude_proxy_route(m.row.session_id.clone(), route);
                             claude_proxy_attached = true;
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             return Err(SpawnRuntimeError::Other(error));
                         }
                     }
                 }
                 if m.kind.as_str() == "agy"
-                    && crate::daemon::proxy_control::agy_route::proxy_agy_enabled()
+                    && crate::daemon::proxy_control::agy_route::has_persisted_agy_proxy_route(
+                        self.nexus_home(),
+                        &m.row.session_id.0,
+                    )
                 {
-                    match crate::daemon::proxy_control::agy_route::restore_agy_proxy_route(
-                        self,
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "agy",
                         m.agent_id(),
                         &m.row.session_id.0,
-                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::agy_route::restore_agy_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
                     )
                     .await
                     {
-                        Ok(route) => {
+                        Ok(Some(route)) => {
                             supervisor.attach_agy_proxy_route(m.row.session_id.clone(), route);
                             agy_proxy_attached = true;
                         }
+                        Ok(None) => {}
+                        Err(error) => {
+                            return Err(SpawnRuntimeError::Other(error));
+                        }
+                    }
+                }
+                if m.kind.as_str() == "codex"
+                    && crate::daemon::proxy_control::codex_route::has_persisted_codex_proxy_route(
+                        self.nexus_home(),
+                        &m.row.session_id.0,
+                    )
+                {
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "codex",
+                        m.agent_id(),
+                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::codex_route::restore_codex_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
+                    )
+                    .await
+                    {
+                        Ok(Some(route)) => {
+                            supervisor.attach_codex_proxy_route(m.row.session_id.clone(), route);
+                            codex_proxy_attached = true;
+                        }
+                        Ok(None) => {}
                         Err(error) => {
                             return Err(SpawnRuntimeError::Other(error));
                         }
                     }
                 }
                 if m.kind.as_str() == "hermes"
-                    && crate::daemon::proxy_control::hermes_route::proxy_hermes_enabled()
+                    && crate::daemon::proxy_control::hermes_route::has_persisted_hermes_proxy_route(
+                        self.nexus_home(),
+                        &m.row.session_id.0,
+                    )
                 {
-                    match crate::daemon::proxy_control::hermes_route::restore_hermes_proxy_route(
-                        self,
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "hermes",
                         m.agent_id(),
                         &m.row.session_id.0,
-                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::hermes_route::restore_hermes_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
                     )
                     .await
                     {
-                        Ok(route) => {
+                        Ok(Some(route)) => {
                             supervisor.attach_hermes_proxy_route(m.row.session_id.clone(), route);
                             hermes_proxy_attached = true;
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             return Err(SpawnRuntimeError::Other(error));
                         }
                     }
                 }
                 if m.kind.as_str() == "pi"
-                    && crate::daemon::proxy_control::pi_route::proxy_pi_enabled()
+                    && crate::daemon::proxy_control::pi_route::has_persisted_pi_proxy_route(
+                        self.nexus_home(),
+                        &m.row.session_id.0,
+                    )
                 {
-                    match crate::daemon::proxy_control::pi_route::restore_pi_proxy_route(
-                        self,
+                    match crate::daemon::proxy_control::policy::try_prepare_route(
+                        "pi",
                         m.agent_id(),
                         &m.row.session_id.0,
-                        &m.row.session_id.0,
+                        || {
+                            crate::daemon::proxy_control::pi_route::restore_pi_proxy_route(
+                                self,
+                                m.agent_id(),
+                                &m.row.session_id.0,
+                                &m.row.session_id.0,
+                            )
+                        },
                     )
                     .await
                     {
-                        Ok(route) => {
+                        Ok(Some(route)) => {
                             supervisor.attach_pi_proxy_route(m.row.session_id.clone(), route);
                             pi_proxy_attached = true;
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             return Err(SpawnRuntimeError::Other(error));
                         }
                     }
                 }
                 match supervisor
-                    .prepare_adopted_mux(&m.row.session_id, headed_runtime_kind(&m.kind))
+                    .prepare_adopted_mux(
+                        &m.row.session_id,
+                        headed_runtime_kind(&m.kind),
+                        Some(m.kind.as_str()),
+                    )
                     .await
                 {
                     Ok(u) => Ok(Some(UnpublishedRuntime::AdoptedMux(m, u))),
@@ -2393,6 +2593,9 @@ impl AppState {
                         }
                         if agy_proxy_attached {
                             let _ = supervisor.detach_agy_proxy_route(&m.row.session_id);
+                        }
+                        if codex_proxy_attached {
+                            let _ = supervisor.detach_codex_proxy_route(&m.row.session_id);
                         }
                         if hermes_proxy_attached {
                             let _ = supervisor.detach_hermes_proxy_route(&m.row.session_id);
@@ -2475,49 +2678,121 @@ impl AppState {
             }
         }
         let _transition = self.store.lock_presence_transition().await;
-        let current_row = Sessions::new(&self.store)
-            .find_by_session_id(&meta.row.session_id)
-            .await
-            .map_err(|e| e.to_contract_error())?
-            .ok_or_else(refused)?;
-        if current_row.agent_id != prior.compatibility.agent_id
-            || current_row.agent != prior.compatibility.agent
-            || current_row.project != prior.compatibility.project
-            || current_row.cwd != prior.compatibility.cwd
-            || current_row.transport != prior.compatibility.transport
-            || current_row.harness_session_id != prior.compatibility.harness_session_id
-            || self
-                .agent_concrete
-                .as_ref()
-                .is_some_and(|agent| agent.is_live(&meta.row.session_id))
-        {
+        let mut prior_capsule = prior.capsule.clone();
+        for attempt in 0..2 {
+            let current_row = Sessions::new(&self.store)
+                .find_by_session_id(&meta.row.session_id)
+                .await
+                .map_err(|e| e.to_contract_error())?
+                .ok_or_else(|| {
+                    tracing::warn!(
+                        session_id = %meta.row.session_id.0,
+                        reason = "session_row_missing",
+                        "owned native ACP identity publication refused"
+                    );
+                    refused()
+                })?;
+            if current_row.agent_id != prior.compatibility.agent_id
+                || current_row.agent != prior.compatibility.agent
+                || current_row.project != prior.compatibility.project
+                || current_row.cwd != prior.compatibility.cwd
+                || current_row.transport != prior.compatibility.transport
+                || current_row.harness_session_id != prior.compatibility.harness_session_id
+                || self
+                    .agent_concrete
+                    .as_ref()
+                    .is_some_and(|agent| agent.is_live(&meta.row.session_id))
+            {
+                tracing::warn!(
+                    session_id = %meta.row.session_id.0,
+                    reason = "session_row_compatibility_changed",
+                    "owned native ACP identity publication refused"
+                );
+                return Err(refused());
+            }
+            let runtime = AgentRuntimes::new(&self.store)
+                .find_by_runtime_id(&meta.row.session_id.0)
+                .await
+                .map_err(|e| e.to_contract_error())?
+                .ok_or_else(|| {
+                    tracing::warn!(
+                        session_id = %meta.row.session_id.0,
+                        reason = "runtime_row_missing",
+                        "owned native ACP identity publication refused"
+                    );
+                    refused()
+                })?;
+            if observation.is_some_and(|observed| !observed.owns_runtime_observer(&runtime))
+                || (observation.is_none() && runtime.model_observer_token.is_some())
+            {
+                tracing::warn!(
+                    session_id = %meta.row.session_id.0,
+                    reason = "observer_ownership_mismatch",
+                    "owned native ACP identity publication refused"
+                );
+                return Err(refused());
+            }
+            let committed = AgentRuntimes::new(&self.store)
+                .commit_owned_acp_identity(
+                    &runtime,
+                    prior_capsule.as_ref(),
+                    &current_row,
+                    native_root,
+                    unpublished.used_fresh_fallback(),
+                )
+                .await
+                .map_err(|e| e.to_contract_error())?;
+            if committed && !observation.is_some_and(|observed| !observed.owns_runtime_observer(&runtime)) {
+                return Ok(());
+            }
+            if attempt == 0 && observation.is_some() {
+                if let Some(fresh) = AgentRuntimes::new(&self.store)
+                    .find_by_runtime_id(&meta.row.session_id.0)
+                    .await
+                    .map_err(|e| e.to_contract_error())?
+                {
+                    let same_owner =
+                        observation.is_some_and(|observed| observed.owns_runtime_observer(&fresh));
+                    let telemetry_bumped = fresh.model_report_revision != runtime.model_report_revision
+                        || fresh.model_observer_sequence != runtime.model_observer_sequence;
+                    if same_owner && telemetry_bumped {
+                        if let Some(fc) = nexus_store::repos::IdentitySessions::new(&self.store)
+                            .find(&meta.row.session_id.0)
+                            .await
+                            .map_err(|e| e.to_contract_error())?
+                        {
+                            if fc.native_resume_key.as_deref() == Some(native_root)
+                                && fc.agent_id == fresh.agent_id
+                                && fc.harness == fresh.harness
+                                && fc.cwd == fresh.cwd
+                                && fc.project == current_row.project
+                            {
+                                prior_capsule = Some(fc);
+                            }
+                        }
+                        tracing::info!(
+                            session_id = %meta.row.session_id.0,
+                            prev_rev = runtime.model_report_revision,
+                            next_rev = fresh.model_report_revision,
+                            prev_seq = runtime.model_observer_sequence,
+                            next_seq = fresh.model_observer_sequence,
+                            "retrying owned ACP identity publication after same-owner telemetry bump"
+                        );
+                        continue;
+                    }
+                }
+            }
+            tracing::warn!(
+                session_id = %meta.row.session_id.0,
+                committed,
+                attempt,
+                model_report_revision = runtime.model_report_revision,
+                model_observer_sequence = runtime.model_observer_sequence,
+                "owned native ACP identity publication could not be confirmed"
+            );
             return Err(refused());
         }
-        let runtime = AgentRuntimes::new(&self.store)
-            .find_by_runtime_id(&meta.row.session_id.0)
-            .await
-            .map_err(|e| e.to_contract_error())?
-            .ok_or_else(refused)?;
-        if observation.is_some_and(|observed| !observed.owns_runtime_observer(&runtime))
-            || (observation.is_none() && runtime.model_observer_token.is_some())
-        {
-            return Err(refused());
-        }
-        if !AgentRuntimes::new(&self.store)
-            .commit_owned_acp_identity(
-                &runtime,
-                prior.capsule.as_ref(),
-                &prior.compatibility,
-                native_root,
-                unpublished.used_fresh_fallback(),
-            )
-            .await
-            .map_err(|e| e.to_contract_error())?
-            || observation.is_some_and(|observed| !observed.owns_runtime_observer(&runtime))
-        {
-            return Err(refused());
-        }
-        Ok(())
+        Err(refused())
     }
 
     pub(super) async fn bind_published_runtime_locked(
@@ -3000,6 +3275,102 @@ impl AppState {
             return Ok(());
         }
         Err(NexusError::Invalid(format!("native resume key {requested_key:?} does not match selected runtime {} (stored: {stored:?})", row.session_id.0)).to_contract_error())
+    }
+
+    /// T-1751: Check whether a surviving headed mux process with a persisted proxy route can be
+    /// safely adopted without stranding it on a dead proxy port or unknown route (`409`).
+    /// Returns `true` if the session has no persisted proxy route OR if rebind succeeds on the
+    /// exact same loopback model port; returns `false` if rebind fails or the harness is now
+    /// direct-routed so the caller can stop the stale mux and respawn cleanly.
+    pub async fn adopted_headed_proxy_route_is_live(
+        &self,
+        harness: &str,
+        agent_id: &str,
+        sid: &SessionId,
+    ) -> bool {
+        use crate::daemon::proxy_control::{
+            agy_route, claude_route, codex_route, hermes_route, pi_route, policy,
+        };
+        let home = self.nexus_home();
+        let has_persisted = match harness {
+            "claude" => claude_route::has_persisted_claude_proxy_route(home, &sid.0),
+            "agy" => agy_route::has_persisted_agy_proxy_route(home, &sid.0),
+            "codex" => codex_route::has_persisted_codex_proxy_route(home, &sid.0),
+            "hermes" => hermes_route::has_persisted_hermes_proxy_route(home, &sid.0),
+            "pi" => pi_route::has_persisted_pi_proxy_route(home, &sid.0),
+            _ => false,
+        };
+        if !has_persisted {
+            return true;
+        }
+        if !policy::should_attempt_proxy_route(harness) {
+            tracing::warn!(
+                target: "nexus::proxy",
+                event = "proxy.route.adopt_restarted_dead_port",
+                harness,
+                session_id = %sid.0,
+                reason = "proxy routing disabled for harness",
+                "adopted headed session has a persisted proxy route but proxy routing is disabled; restarting session cleanly"
+            );
+            return false;
+        }
+        let rebind_err = match harness {
+            "claude" => claude_route::restore_proxy_route(self, agent_id, &sid.0, &sid.0)
+                .await
+                .err(),
+            "agy" => agy_route::restore_agy_proxy_route(self, agent_id, &sid.0, &sid.0)
+                .await
+                .err(),
+            "codex" => codex_route::restore_codex_proxy_route(self, agent_id, &sid.0, &sid.0)
+                .await
+                .err(),
+            "hermes" => hermes_route::restore_hermes_proxy_route(self, agent_id, &sid.0, &sid.0)
+                .await
+                .err(),
+            "pi" => pi_route::restore_pi_proxy_route(self, agent_id, &sid.0, &sid.0)
+                .await
+                .err(),
+            _ => None,
+        };
+        if let Some(err) = rebind_err {
+            tracing::warn!(
+                target: "nexus::proxy",
+                event = "proxy.route.adopt_restarted_dead_port",
+                harness,
+                session_id = %sid.0,
+                reason = %err.message,
+                "adopted headed session failed proxy route rebind; stopping stale mux to respawn on fresh route"
+            );
+            return false;
+        }
+        true
+    }
+
+    pub(super) async fn retire_dead_port_headed_mux(&self, harness: &str, sid: &SessionId) {
+        use crate::daemon::proxy_control::{
+            agy_route, claude_route, codex_route, hermes_route, pi_route,
+        };
+        let home = self.nexus_home();
+        if let Ok(mux) = nexus_pty::MuxHarness::adopt(std::path::Path::new(home), &sid.0).await {
+            if let Err(err) = mux.kill() {
+                tracing::warn!(
+                    target: "nexus::proxy",
+                    event = "proxy.route.adopt_kill_failed",
+                    harness,
+                    session_id = %sid.0,
+                    error = %err,
+                    "failed to stop stale dead-port mux child before respawn"
+                );
+            }
+        }
+        match harness {
+            "claude" => claude_route::clear_persisted_claude_proxy_route(home, &sid.0),
+            "agy" => agy_route::clear_persisted_agy_proxy_route(home, &sid.0),
+            "codex" => codex_route::clear_persisted_codex_proxy_route(home, &sid.0),
+            "hermes" => hermes_route::clear_persisted_hermes_proxy_route(home, &sid.0),
+            "pi" => pi_route::clear_persisted_pi_proxy_route(home, &sid.0),
+            _ => {}
+        }
     }
 }
 

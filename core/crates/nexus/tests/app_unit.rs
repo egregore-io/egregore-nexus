@@ -457,6 +457,7 @@ async fn first_failed_bootstrap_revive_keeps_delivery_pending() {
         },
         created_at: now(),
         auto_reply: false,
+        relay: None,
     };
     Messages::new(&store).insert(&message).await.unwrap();
     Inbox::new(&store)
@@ -542,6 +543,7 @@ async fn third_failed_bootstrap_revive_moves_delivery_to_dlq() {
         },
         created_at: now(),
         auto_reply: false,
+        relay: None,
     };
     Messages::new(&store).insert(&message).await.unwrap();
     Inbox::new(&store)
@@ -611,6 +613,7 @@ async fn respawn_pending_agents_preserves_dead_recipient_failure_in_dlq() {
         },
         created_at: now(),
         auto_reply: false,
+        relay: None,
     };
     nexus_store::repos::Messages::new(&store)
         .insert(&message)

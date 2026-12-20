@@ -174,3 +174,19 @@ fn registry() -> &'static HashMap<String, &'static dyn HarnessContract> {
 pub fn harness_registry_by_id(id: &HarnessId) -> &'static dyn HarnessContract {
     registry().get(id.as_str()).copied().unwrap_or(&OTHER)
 }
+
+/// Inspect harness output across all registered harness contracts for a held-conversation
+/// conflict (e.g. a background copy of the same native session blocking resume) (`T-1520`).
+pub fn detect_held_conversation_in_output(
+    output: &str,
+) -> Option<nexus_harness_core::HeldConversationConflict> {
+    if output.trim().is_empty() {
+        return None;
+    }
+    for contract in registry().values() {
+        if let Some(conflict) = contract.detect_held_conversation(output) {
+            return Some(conflict);
+        }
+    }
+    None
+}

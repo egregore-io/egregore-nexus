@@ -155,6 +155,17 @@ pub trait AntigravityHookObservationSink: Send + Sync {
     /// Resolve any deferred/pending model-reporting source asynchronously off any activity mutex
     /// before the forwarder queries `model_byte_floor` and reads `transcript_full.jsonl`.
     async fn resolve_pending_model_source(&self, _brain_root: Option<&Path>) {}
+
+    /// Observe the launch-local `statusline.json` fallback snapshot written by `agy`'s `statusLine`.
+    fn observe_statusline(&self, _snapshot: &crate::native::statusline::AntigravityStatuslineSnapshot) {}
+
+    /// Whether the currently bound root conversation is idle and eligible to rotate to a new
+    /// verified root `SessionStart`. Returns `false` while the active root has an open foreground
+    /// turn or non-idle background work so nested/auxiliary `agy` calls cannot hijack the root
+    /// (`T-1763`).
+    fn can_rotate_root(&self) -> bool {
+        true
+    }
 }
 
 /// Forward newly appended Antigravity native bridge records once (without optional observers).
@@ -246,20 +257,15 @@ pub async fn forward_once_with_observations_in_brain_root(
     let stored_retired: &[String] = state_ref
         .map(|s| s.retired_roots.as_slice())
         .unwrap_or(&[]);
+    let initial_root_busy = hooks.as_ref().is_some_and(|h| !h.can_rotate_root());
     let mut final_old_drain: Option<(&str, Vec<&AntigravityHookRecord>, Vec<AntigravityTranscriptRecord>)> =
         None;
     if let Some(old_conv) = state_ref
         .and_then(|s| s.antigravity_session_id.as_deref())
         .filter(|id| crate::native::bridge::validate_conversation_id(id))
     {
-        if let Some((_rotate_idx, _new_conv)) = hook_records
-            .iter()
-            .enumerate()
-            .find_map(|(idx, r)| {
-                verified_root_conversation_id(r)
-                    .filter(|cid| *cid != old_conv && !stored_retired.iter().any(|retired| retired == cid))
-                    .map(|cid| (idx, cid))
-            })
+        if first_legitimate_root_rotation(&hook_records, old_conv, stored_retired, initial_root_busy)
+            .is_some()
         {
             // Collect all valid hooks for the outgoing root in this batch (including any late
             // Stop arriving after the new root's first hook) so its final drain settles turn-end
@@ -426,6 +432,7 @@ pub async fn forward_once_with_observations_in_brain_root(
         &paths,
         &hook_records,
         brain_root,
+        initial_root_busy,
     )
     .await?;
 
@@ -662,6 +669,17 @@ pub async fn forward_once_with_observations_in_brain_root(
                 Some(next_prompt_sha256.as_deref()),
             )
             .await?;
+        }
+    }
+
+    if let Some(hooks) = hooks.as_deref() {
+        let statusline_path = paths.statusline_path.clone();
+        if let Ok(Ok(Some(snapshot))) = tokio::task::spawn_blocking(move || {
+            crate::native::statusline::read_snapshot(&statusline_path)
+        })
+        .await
+        {
+            hooks.observe_statusline(&snapshot);
         }
     }
 
@@ -1351,6 +1369,78 @@ fn verified_root_conversation_id(record: &AntigravityHookRecord) -> Option<&str>
     (record.root_conversation_id.as_deref() == Some(conv_id)).then_some(conv_id)
 }
 
+fn update_root_busy_from_hook(record: &AntigravityHookRecord, root_busy: &mut bool) {
+    match record.event.as_deref() {
+        Some("PreInvocation") => *root_busy = true,
+        Some("Stop") => *root_busy = record.fully_idle == Some(false),
+        _ => {}
+    }
+}
+
+/// Returns `true` when the currently active root (`root_id`) has a same-batch teardown
+/// `Stop(fullyIdle != Some(false))` after `after_idx` with no subsequent activity on `root_id`,
+/// AND `candidate_id` did not already finish (`Stop`) before that teardown (which would indicate
+/// a nested auxiliary invocation that ran entirely inside `root_id`'s open turn).
+pub fn root_tears_down_idle_later_in_batch(
+    hook_records: &[AntigravityHookRecord],
+    after_idx: usize,
+    root_id: &str,
+    candidate_id: &str,
+) -> bool {
+    let mut final_idle_stop_idx: Option<usize> = None;
+    for (idx, r) in hook_records.iter().enumerate().skip(after_idx + 1) {
+        if !r.valid || r.conversation_id.as_deref() != Some(root_id) {
+            continue;
+        }
+        match r.event.as_deref() {
+            Some("Stop") if r.fully_idle != Some(false) => {
+                final_idle_stop_idx = Some(idx);
+            }
+            Some("Stop") | Some("PreInvocation") | Some("SessionStart") => {
+                final_idle_stop_idx = None;
+            }
+            _ => {}
+        }
+    }
+    let Some(stop_idx) = final_idle_stop_idx else {
+        return false;
+    };
+    let candidate_stopped_before_teardown = hook_records[after_idx..stop_idx].iter().any(|r| {
+        r.valid
+            && r.conversation_id.as_deref() == Some(candidate_id)
+            && r.event.as_deref() == Some("Stop")
+    });
+    !candidate_stopped_before_teardown
+}
+
+fn first_legitimate_root_rotation<'a>(
+    hook_records: &'a [AntigravityHookRecord],
+    old_conv: &str,
+    stored_retired: &[String],
+    initial_root_busy: bool,
+) -> Option<(usize, &'a str)> {
+    let mut root_busy = initial_root_busy;
+    for (idx, r) in hook_records.iter().enumerate() {
+        if !r.valid {
+            continue;
+        }
+        if r.conversation_id.as_deref() == Some(old_conv) {
+            update_root_busy_from_hook(r, &mut root_busy);
+            continue;
+        }
+        if let Some(cid) = verified_root_conversation_id(r) {
+            if cid != old_conv
+                && !stored_retired.iter().any(|retired| retired == cid)
+                && (!root_busy
+                    || root_tears_down_idle_later_in_batch(hook_records, idx, old_conv, cid))
+            {
+                return Some((idx, cid));
+            }
+        }
+    }
+    None
+}
+
 async fn resolve_transcript_tail(
     repo: &AntigravityRuntimeStateRepo<'_>,
     session: &SessionId,
@@ -1358,6 +1448,7 @@ async fn resolve_transcript_tail(
     paths: &AntigravityNativeBridgePaths,
     hook_records: &[AntigravityHookRecord],
     brain_root: Option<&Path>,
+    initial_root_busy: bool,
 ) -> Result<ResolvedTail, NexusError> {
     let placeholder_path = paths.bridge_dir.join("transcript.jsonl");
     let stored_session = state
@@ -1372,21 +1463,44 @@ async fn resolve_transcript_tail(
     // Any verified root hook (`rootConversationId == conversationId`) rotates the active root
     // conversation forward (e.g. account switch, `/new`, fresh conversation after a 429, or
     // recovering after a daemon upgrade where `hook_cursor` was already past the new root's
-    // `SessionStart`). Once rotated away from, a root is added to `retired_roots` and can never
-    // become current again, so a late Stop from an old root in the same batch or a later poll
-    // never rotates the new root back.
+    // `SessionStart`), EXCEPT when the active root is currently busy (open turn or
+    // `fullyIdle == false`), in which case a foreign `SessionStart` is a nested/auxiliary call
+    // (`T-1763`). Once rotated away from, a root is added to `retired_roots` and can never
+    // become current again.
     let mut current_root = stored_session.clone();
     let mut retired_roots = state.map(|s| s.retired_roots.clone()).unwrap_or_default();
     let mut rotated = false;
-    for record in hook_records {
+    let mut root_busy = current_root.is_some() && initial_root_busy;
+    for (idx, record) in hook_records.iter().enumerate() {
+        if !record.valid {
+            continue;
+        }
+        if current_root.is_some() && record.conversation_id.as_deref() == current_root.as_deref() {
+            update_root_busy_from_hook(record, &mut root_busy);
+            continue;
+        }
         if let Some(cid) = verified_root_conversation_id(record) {
             if current_root.as_deref() != Some(cid)
                 && !retired_roots.iter().any(|retired| retired == cid)
             {
+                if let Some(active_root) = current_root.as_deref() {
+                    if root_busy
+                        && !root_tears_down_idle_later_in_batch(
+                            hook_records,
+                            idx,
+                            active_root,
+                            cid,
+                        )
+                    {
+                        continue;
+                    }
+                }
                 if let Some(prev) = current_root.replace(cid.to_owned()) {
                     crate::storage::record_retired_root(&mut retired_roots, &prev);
                     rotated = true;
                 }
+                root_busy = false;
+                update_root_busy_from_hook(record, &mut root_busy);
             }
         }
     }

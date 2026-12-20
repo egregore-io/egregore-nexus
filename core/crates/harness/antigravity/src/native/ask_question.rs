@@ -143,9 +143,10 @@ pub fn detect_agy_ask_question_screen(screen: &str) -> Option<DetectedScreenElic
     }
 
     // Bottom-anchored footer scan: below the `AskQuestionModel` nav footer, allow ONLY optional
-    // horizontal rules and at most one `agy` bottom status bar line (total <= 3 lines). Never
-    // allow an ordinary composer (`> ` / `❯ `), fenced line, or freeform transcript prose below.
-    let bottom_scan_start = non_empty.len().saturating_sub(4);
+    // horizontal rules and at most two `agy` bottom status bar lines (`esc to cancel` + agy 1.6.1
+    // docked mode status bar; total <= 4 lines). Never allow an ordinary composer (`> ` / `❯ `),
+    // fenced line, or freeform transcript prose below.
+    let bottom_scan_start = non_empty.len().saturating_sub(5);
     let mut nav_match: Option<(usize, ParsedNavFooter)> = None;
     for pos in (bottom_scan_start..non_empty.len()).rev() {
         let entry = non_empty[pos];
@@ -160,7 +161,7 @@ pub fn detect_agy_ask_question_screen(screen: &str) -> Option<DetectedScreenElic
     let (nav_ne_idx, footer) = nav_match?;
 
     let below = &non_empty[nav_ne_idx + 1..];
-    if below.len() > 3 {
+    if below.len() > 4 {
         return None;
     }
     let mut status_bar_count = 0usize;
@@ -173,7 +174,7 @@ pub fn detect_agy_ask_question_screen(screen: &str) -> Option<DetectedScreenElic
         }
         if is_agy_bottom_status_bar_line(entry.trimmed) {
             status_bar_count += 1;
-            if status_bar_count > 1 {
+            if status_bar_count > 2 {
                 return None;
             }
             continue;
@@ -1281,7 +1282,9 @@ fn is_agy_bottom_status_bar_line(trimmed: &str) -> bool {
         return false;
     }
     let lower = trimmed.to_ascii_lowercase();
-    lower.starts_with("esc to cancel") || lower.starts_with("? for shortcuts")
+    lower.starts_with("esc to cancel")
+        || lower.starts_with("? for shortcuts")
+        || crate::native::approval::is_agy_mode_status_bar_line(trimmed)
 }
 
 fn is_code_fence_line(trimmed: &str) -> bool {

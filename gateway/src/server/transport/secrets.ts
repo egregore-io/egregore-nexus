@@ -14,7 +14,7 @@ export async function setTransportSecret(
   const cleanKey = validSecretKey(key);
   if (!value) throw new Error("transport secret value is required");
   await db.execute({
-    sql: `INSERT INTO transport_secrets (key, value, updated_at) VALUES (?, ?, ?)
+    sql: `INSERT INTO gateway_transport_secrets (key, value, updated_at) VALUES (?, ?, ?)
           ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
     args: [cleanKey, value, now],
   });
@@ -27,10 +27,24 @@ export async function removeTransportSecret(
 ): Promise<{ key: string; removed: boolean }> {
   const cleanKey = validSecretKey(key);
   const result = await db.execute({
-    sql: "DELETE FROM transport_secrets WHERE key = ?",
+    sql: "DELETE FROM gateway_transport_secrets WHERE key = ?",
     args: [cleanKey],
   });
   return { key: cleanKey, removed: result.rowsAffected > 0 };
+}
+
+/**
+ * List stored transport secret keys only (T-1530). Never selects or returns
+ * secret values, lengths, hashes, or previews.
+ */
+export async function listTransportSecretKeys(db: Client): Promise<string[]> {
+  const result = await db.execute("SELECT key FROM gateway_transport_secrets ORDER BY key ASC");
+  const keys: string[] = [];
+  for (const row of result.rows) {
+    const k = typeof row.key === "string" ? row.key.trim() : "";
+    if (k) keys.push(k);
+  }
+  return keys;
 }
 
 export async function resolveTransportSecret(
@@ -38,7 +52,7 @@ export async function resolveTransportSecret(
   key: string,
 ): Promise<string | undefined> {
   const result = await db.execute({
-    sql: "SELECT value FROM transport_secrets WHERE key = ? LIMIT 1",
+    sql: "SELECT value FROM gateway_transport_secrets WHERE key = ? LIMIT 1",
     args: [validSecretKey(key)],
   });
   const value = result.rows[0]?.value;

@@ -86,7 +86,7 @@ pub async fn sync_launch_config_hub_grants(
             target: grant.target.clone(),
             effect,
             actor: "launch-config".to_string(),
-            note: Some("T-1103 launchConfig sync".to_string()),
+            note: Some("launchConfig sync".to_string()),
             expected_revision: None,
         };
         let _ = crate::daemon::mcp_hub_client::hub_set_grant(nexus_home, &req).await?;

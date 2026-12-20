@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { GatewayChangeBus } from "../changeBus";
 import { migrateGatewayStore } from "../migrations";
+import { applyGatewayDurableTestSchema } from "../tests/durableTestSchema";
 import {
   encodeMessageCursor,
   insertCanonicalMessage,
@@ -33,6 +34,7 @@ describe("Gateway canonical message repository", () => {
   beforeEach(async () => {
     db = createClient({ url: ":memory:" });
     await migrateGatewayStore(db);
+    await applyGatewayDurableTestSchema(db);
   });
 
   it("pages latest, before and after in stable display order without overlap", async () => {

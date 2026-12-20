@@ -12,6 +12,8 @@ import { linkImIdentity } from "@server/im/identityLinks";
 import { addImPolicyRule } from "@server/im/policy";
 import { applyCanonicalProjection } from "@server/projection/apply";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { subscribeGatewayLogs, type StructuredLogRecord } from "@server/logging/nexusLogsDb";
 import { bindLane } from "@server/store/repos/lane-bindings";
 import {
   createTransportHost,
@@ -32,18 +34,18 @@ afterEach(async () => {
 
 describe("transport host IM routing", { timeout: process.platform === "win32" ? 60_000 : 5_000 }, () => {
   it("bug iii: denies first private contact by default, binds no DM lane and logs no text", async () => {
-    const { db, ingress } = await runningHost("dm-first-contact");
-    await eventually(async () => expect(await imLogCodes(db)).toContain("im.dm_denied"));
+    const { db, ingress, logs } = await runningHost("dm-first-contact");
+    await eventually(async () => expect(imLogCodes(logs)).toContain("im.dm_denied"));
     expect(ingress).not.toHaveBeenCalled();
-    expect(await count(db, "transport_lane_bindings")).toBe(0);
-    const logs = await db.execute("SELECT data FROM logs WHERE message = 'im.dm_denied'");
-    expect(JSON.stringify(logs.rows)).not.toContain("hello privately");
-    expect(JSON.stringify(logs.rows)).not.toContain("Private User");
+    expect(await count(db, "gateway_transport_lane_bindings")).toBe(0);
+    const deniedLogs = logs.filter((entry) => entry.data?.code === "im.dm_denied");
+    expect(JSON.stringify(deniedLogs)).not.toContain("hello privately");
+    expect(JSON.stringify(deniedLogs)).not.toContain("Private User");
   });
 
   it("admits a DM after one allow rule for the linked human, still as an external guest, and routes the reply back", async () => {
     const { db, ingress } = await runningHost("dm-first-contact", async (db) => {
-      await db.execute("INSERT INTO principals VALUES ('h_owner','local.human','admin',1)");
+      await db.execute("INSERT INTO gateway_principals VALUES ('h_owner','local.human','admin',1)");
       await linkImIdentity(db, { provider: "fake", imUserId: "private-user", principalId: "h_owner", linkedBy: "operator" });
       await addImPolicyRule(db, { subject: "principal:h_owner", resource: "im:fake/dm", action: "deliver", effect: "allow" });
     });
@@ -62,30 +64,30 @@ describe("transport host IM routing", { timeout: process.platform === "win32" ? 
       payload: { messageId: "m_private_reply", scope: "dm", toName: event.principal.principalId, body: "private reply" },
     });
     await eventually(async () => {
-      const result = await db.execute("SELECT external_chat_id, state FROM transport_outbox WHERE message_id = 'm_private_reply'");
+      const result = await db.execute("SELECT external_chat_id, state FROM gateway_transport_outbox WHERE message_id = 'm_private_reply'");
       expect(result.rows[0]).toMatchObject({ external_chat_id: "private-chat-1", state: "delivered" });
     });
   });
 
   it("drops a sibling agent's IM message in a mapped room before dedupe or delivery", async () => {
-    const { db, ingress } = await runningHost("happy", async (db) => {
+    const { db, ingress, logs } = await runningHost("happy", async (db) => {
       await bindLane(db, { provider: "fake", externalChatId: "group-1", laneKind: "thread", laneName: "design" });
       await createImAccount(db, { accountId: "acct_sibling", adapter: "fake", provider: "fake",
         agentId: "a_sibling", agentName: "sibling", imUserId: "user-1" });
     });
-    await eventually(async () => expect(await imLogCodes(db)).toContain("im.sibling"));
+    await eventually(async () => expect(imLogCodes(logs)).toContain("im.sibling"));
     expect(ingress).not.toHaveBeenCalled();
-    expect(await count(db, "transport_ingress")).toBe(0);
+    expect(await count(db, "gateway_transport_ingress")).toBe(0);
   });
 
   it("drops the IM echo of a message this Gateway already sent", async () => {
-    const { db, ingress } = await runningHost("happy", async (db) => {
+    const { ingress, logs } = await runningHost("happy", async (db) => {
       await bindLane(db, { provider: "fake", externalChatId: "group-1", laneKind: "thread", laneName: "design" });
-      await db.execute(`INSERT INTO transport_outbox (obligation_id, message_id, provider, external_chat_id,
+      await db.execute(`INSERT INTO gateway_transport_outbox (obligation_id, message_id, provider, external_chat_id,
         lane_kind, lane_name, text, state, external_message_id, created_at, settled_at)
         VALUES ('ob_sent','m_sent','fake','group-1','thread','design','hi','delivered','ingress-1',1,2)`);
     });
-    await eventually(async () => expect(await imLogCodes(db)).toContain("im.own_echo"));
+    await eventually(async () => expect(imLogCodes(logs)).toContain("im.own_echo"));
     expect(ingress).not.toHaveBeenCalled();
   });
 
@@ -108,21 +110,26 @@ describe("transport host IM routing", { timeout: process.platform === "win32" ? 
   });
 
   it("drops a mapped room member that a deny rule narrows out", async () => {
-    const { db, ingress } = await runningHost("happy", async (db) => {
+    const { ingress, logs } = await runningHost("happy", async (db) => {
       await bindLane(db, { provider: "fake", externalChatId: "group-1", laneKind: "thread", laneName: "design" });
       await addImPolicyRule(db, { subject: "im:fake:user-1", resource: "im:fake/group-1", action: "deliver", effect: "deny" });
     });
-    await eventually(async () => expect(await imLogCodes(db)).toContain("im.policy_denied"));
+    await eventually(async () => expect(imLogCodes(logs)).toContain("im.policy_denied"));
     expect(ingress).not.toHaveBeenCalled();
   });
 });
+
+const unsubscribers: Array<() => void> = [];
 
 async function runningHost(scenario: string, prepare?: (db: Client) => Promise<void>) {
   const fixture = await hostFixture(scenario);
   const db = createClient({ url: `file:${fixture.dbPath}` });
   clients.push(db);
   await migrateGatewayStore(db);
+  await applyGatewayDurableTestSchema(db);
   await prepare?.(db);
+  const logs: StructuredLogRecord[] = [];
+  unsubscribers.push(subscribeGatewayLogs((rec) => logs.push(rec)));
   const ingress = vi.fn<(event: TransportIngressEvent) => Promise<void>>(async () => undefined);
   const host = createTransportHost({
     nexusHome: fixture.home, db: () => db, onIngress: ingress, backoffBaseMs: 5,
@@ -130,12 +137,13 @@ async function runningHost(scenario: string, prepare?: (db: Client) => Promise<v
   hosts.push(host);
   await host.start();
   await eventually(() => expect(host.states()).toContainEqual({ name: "fake", state: "running" }));
-  return { db, ingress, host };
+  return { db, ingress, host, logs };
 }
 
-async function imLogCodes(db: Client): Promise<string[]> {
-  const rows = await db.execute("SELECT message FROM logs WHERE scope = 'im' ORDER BY seq");
-  return rows.rows.map((row) => String(row.message));
+function imLogCodes(logs: readonly StructuredLogRecord[]): string[] {
+  return logs
+    .filter((entry) => entry.event === "gateway.im.event" && typeof entry.data?.code === "string")
+    .map((entry) => String(entry.data!.code));
 }
 
 async function count(db: Client, table: string): Promise<number> {

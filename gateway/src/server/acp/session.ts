@@ -32,6 +32,31 @@ export function createSessionAcpBackend(options: CommandIngressOptions = {}): Se
 const object = z.record(z.string(), z.unknown());
 const nativeSession = object.refine(value => typeof value.sessionId === "string" && value.sessionId.length > 0);
 export const QUEUE_MODEL_SWITCH = "_nexus/session/queue_model_switch";
+export const SESSION_FORK = "session/fork";
+export const NEXUS_SESSION_FORK = "_nexus/session/fork";
+export const NEXUS_SESSION_REWIND = "_nexus/session/rewind";
+export const NEXUS_SESSION_BACKGROUND_TASK = "_nexus/session/background_task";
+export const NEXUS_SESSION_BACKGROUND_TASKS_LIST = "_nexus/session/background_tasks/list";
+export const NEXUS_SESSION_BACKGROUND_TASKS_FOREGROUND = "_nexus/session/background_tasks/foreground";
+export const NEXUS_SESSION_BACKGROUND_TASKS_STOP = "_nexus/session/background_tasks/stop";
+const backgroundCapabilitiesSchema = z.object({
+  canBackground: z.boolean(),
+  canList: z.boolean(),
+  canForeground: z.boolean(),
+  canStop: z.boolean(),
+  backgroundReason: z.string().nullable().optional(),
+  foregroundReason: z.string().nullable().optional(),
+  stopReason: z.string().nullable().optional(),
+}).passthrough();
+const historyCapabilitiesSchema = z.object({
+  canFork: z.boolean(),
+  canRewind: z.boolean(),
+  forkReason: z.string().nullable().optional(),
+  rewindReason: z.string().nullable().optional(),
+  restoresFiles: z.boolean(),
+  granularity: z.enum(["message", "turn"]),
+  rewindInPlace: z.boolean().optional(),
+}).passthrough();
 const effortAvailabilitySchema = z.enum(["available", "unavailable", "unsupported"]);
 const catalogEffortAvailabilitySchema = z.enum(["available", "unavailable"]);
 const catalogSchema = z.object({
@@ -62,6 +87,8 @@ const stateSchema = z.object({
   backend: z.enum(["acp", "headed", "unsupported"]), revision: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
   initialize: object.nullable(), session: nativeSession.nullable(), methods: z.array(z.string()),
   nativeSessionId: z.string().min(1).nullish(), modelCatalog: catalogSchema.nullish(), reportedActive: reportedModel.nullish(), reason: z.string().nullish(), modelSwitch: object.nullish(),
+  historyCapabilities: historyCapabilitiesSchema.nullish(),
+  backgroundCapabilities: backgroundCapabilitiesSchema.nullish(),
   // Core's live managed-connection incarnation: string when live, null when none, absent for
   // non-engine adapters. Only an exact string equal to captured evidence proves currency.
   nativeConnection: z.string().min(1).max(256).nullable().optional(),
@@ -83,7 +110,19 @@ export function projectSessionModels(value: ReturnType<typeof parseSessionAcpSta
   const hasThoughtLevelSelector = configOptions.some((option): option is Record<string, unknown> =>
     option !== null && typeof option === "object" && !Array.isArray(option) && option.category === "thought_level");
   const legacy = value.session?.models;
-  const kind = report?.backend === "claude.transcript" ? "responseReported" : report?.backend === "codex.appserver" ? "configured" : undefined;
+  const storedBackend =
+    report?.backend === "claude.transcript" ||
+    report?.backend === "antigravity.transcript" ||
+    report?.backend === "codex.appserver";
+  // T-1763: prefer the harness's selected (`configured`) model over per-response fallback
+  // whenever `configured` is observed (statusLine / Codex thread / ACP config).
+  const kind = !storedBackend
+    ? undefined
+    : report?.configured?.status === "observed"
+      ? "configured"
+      : report?.backend === "codex.appserver"
+        ? "configured"
+        : "responseReported";
   const slot = kind && report?.[kind];
   const observation = report?.observerActive && slot?.status === "observed" ? slot.observation : undefined;
   // Old peers omit nativeSessionId. An explicit null means the current native root is unknown.
@@ -114,11 +153,25 @@ export function projectSessionModels(value: ReturnType<typeof parseSessionAcpSta
     ...(legacy === undefined ? {} : { models: legacy }),
     // Configuration is not evidence of the model used to generate an actual response.
     reportedActive, methods: value.methods,
+    ...(value.historyCapabilities ? { historyCapabilities: value.historyCapabilities } : {}),
+    ...(value.backgroundCapabilities ? { backgroundCapabilities: value.backgroundCapabilities } : {}),
     ...(!reportedActive && storedReport?.reason ? { reportedActiveReason: storedReport.reason } : {}),
   };
 }
 
-export const ACP_CONFIG_METHODS = ["session/set_config_option", "session/set_mode", "session/cancel", QUEUE_MODEL_SWITCH] as const;
+export const ACP_CONFIG_METHODS = [
+  "session/set_config_option",
+  "session/set_mode",
+  "session/cancel",
+  QUEUE_MODEL_SWITCH,
+  SESSION_FORK,
+  NEXUS_SESSION_FORK,
+  NEXUS_SESSION_REWIND,
+  NEXUS_SESSION_BACKGROUND_TASK,
+  NEXUS_SESSION_BACKGROUND_TASKS_LIST,
+  NEXUS_SESSION_BACKGROUND_TASKS_FOREGROUND,
+  NEXUS_SESSION_BACKGROUND_TASKS_STOP,
+] as const;
 export const ACP_READ_METHODS = ["initialize", "_nexus/session/state"] as const;
 const rpcId = z.union([z.string(), z.number().int().min(-Number.MAX_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER), z.null()]);
 const rpcRequest = z.object({ jsonrpc: z.literal("2.0"), id: rpcId.optional(), method: z.string().min(1), params: object.optional() }).strict();
@@ -161,6 +214,20 @@ export function parseAcpRequest(value: unknown, binding: AcpBinding) {
   }
   if (request.method === "session/set_mode" && (typeof params.modeId !== "string" || !params.modeId)) {
     throw new AcpRequestError(-32602, "modeId is required", id);
+  }
+  if (
+    request.method === NEXUS_SESSION_BACKGROUND_TASK &&
+    params.toolCallId !== undefined &&
+    (typeof params.toolCallId !== "string" || !params.toolCallId.trim())
+  ) {
+    throw new AcpRequestError(-32602, "toolCallId must be a non-empty string when provided", id);
+  }
+  if (
+    (request.method === NEXUS_SESSION_BACKGROUND_TASKS_FOREGROUND ||
+      request.method === NEXUS_SESSION_BACKGROUND_TASKS_STOP) &&
+    (typeof params.taskId !== "string" || !params.taskId.trim())
+  ) {
+    throw new AcpRequestError(-32602, "taskId is required", id);
   }
   return { ...request, params };
 }

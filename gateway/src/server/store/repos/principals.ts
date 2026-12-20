@@ -41,7 +41,7 @@ export async function principalById(
 ): Promise<PrincipalRow | undefined> {
   const result = await db.execute({
     sql: `SELECT principal_id, kind, access, created_at
-          FROM principals WHERE principal_id = ? LIMIT 1`,
+          FROM gateway_principals WHERE principal_id = ? LIMIT 1`,
     args: [principalId],
   });
   return result.rows[0] ? mapPrincipal(result.rows[0]) : undefined;
@@ -53,8 +53,8 @@ export async function principalByAlias(
 ): Promise<PrincipalRow | undefined> {
   const result = await db.execute({
     sql: `SELECT p.principal_id, p.kind, p.access, p.created_at
-          FROM principal_aliases AS a
-          JOIN principals AS p ON p.principal_id = a.principal_id
+          FROM gateway_principal_aliases AS a
+          JOIN gateway_principals AS p ON p.principal_id = a.principal_id
           WHERE a.alias = ? LIMIT 1`,
     args: [alias],
   });
@@ -73,14 +73,16 @@ export async function bindHumanPrincipal(
   await db.batch(
     [
       {
-        sql: `INSERT OR IGNORE INTO principals
+        sql: `INSERT INTO gateway_principals
                 (principal_id, kind, access, created_at)
-              VALUES (?, 'local.human', 'admin', ?)`,
+              VALUES (?, 'local.human', 'admin', ?)
+              ON CONFLICT(principal_id) DO NOTHING`,
         args: [principalId, createdAt],
       },
       {
-        sql: `INSERT OR IGNORE INTO principal_aliases (principal_id, alias)
-              VALUES (?, ?)`,
+        sql: `INSERT INTO gateway_principal_aliases (principal_id, alias)
+              VALUES (?, ?)
+              ON CONFLICT(alias) DO NOTHING`,
         args: [principalId, alias],
       },
     ],
@@ -119,15 +121,17 @@ export async function upsertSubjectBinding(
   await db.batch(
     [
       {
-        sql: `INSERT OR IGNORE INTO principals
+        sql: `INSERT INTO gateway_principals
                 (principal_id, kind, access, created_at)
-              VALUES (?, ?, 'guest', ?)`,
+              VALUES (?, ?, 'guest', ?)
+              ON CONFLICT(principal_id) DO NOTHING`,
         args: [principalId, kind, createdAt],
       },
       {
-        sql: `INSERT OR IGNORE INTO subject_bindings
+        sql: `INSERT INTO gateway_subject_bindings
                 (provider, external_user_id, principal_id, display_name, created_at)
-              VALUES (?, ?, ?, ?, ?)`,
+              VALUES (?, ?, ?, ?, ?)
+              ON CONFLICT(provider, external_user_id) DO NOTHING`,
         args: [provider, externalUserId, principalId, input.displayName ?? null, createdAt],
       },
     ],
@@ -148,8 +152,8 @@ async function subjectPrincipal(
 ): Promise<PrincipalRow | undefined> {
   const result = await db.execute({
     sql: `SELECT p.principal_id, p.kind, p.access, p.created_at
-          FROM subject_bindings AS b
-          JOIN principals AS p ON p.principal_id = b.principal_id
+          FROM gateway_subject_bindings AS b
+          JOIN gateway_principals AS p ON p.principal_id = b.principal_id
           WHERE b.provider = ? AND b.external_user_id = ? LIMIT 1`,
     args: [provider, externalUserId],
   });
@@ -164,7 +168,7 @@ async function updateSubjectDisplayName(
 ): Promise<void> {
   if (displayName === undefined) return;
   await db.execute({
-    sql: `UPDATE subject_bindings SET display_name = ?
+    sql: `UPDATE gateway_subject_bindings SET display_name = ?
           WHERE provider = ? AND external_user_id = ?`,
     args: [displayName, provider, externalUserId],
   });

@@ -309,7 +309,7 @@ fn acp_context_preserves_zero_overage_and_rejects_malformed_or_unsafe_values() {
     ] {
         assert!(matches!(context(raw), NativeTelemetryValue::Invalid));
     }
-    for (used, remaining) in [(0, Some(100.0)), (240000, None)] {
+    for (used, remaining) in [(0, Some(100.0)), (240000, Some(0.0))] {
         let NativeTelemetryValue::Observed(value) = context(json!({"used":used,"size":200000}))
         else {
             panic!("zero and native overage are not unavailable")

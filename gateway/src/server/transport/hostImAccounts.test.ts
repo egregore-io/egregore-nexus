@@ -12,6 +12,8 @@ import { ensureOperatorLinkPrincipal, linkImIdentity, LOCAL_OPERATOR_LINK_PRINCI
 import { mapImRoom } from "@server/im/rooms";
 import { applyCanonicalProjection } from "@server/projection/apply";
 import { createGatewayStore } from "@server/store/client";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
+import { subscribeGatewayLogs, type StructuredLogRecord } from "@server/logging/nexusLogsDb";
 import {
   createTransportHost,
   imIngressSendRequest,
@@ -44,7 +46,7 @@ describe.skipIf(process.platform === "win32")("transport host protocol 2 (IM acc
 
     await post(db, "m_design_1", "design", "nimbus", "first post in design");
     await eventually(async () => {
-      const row = (await db.execute("SELECT external_chat_id, state FROM transport_outbox WHERE message_id = 'm_design_1'")).rows[0];
+      const row = (await db.execute("SELECT external_chat_id, state FROM gateway_transport_outbox WHERE message_id = 'm_design_1'")).rows[0];
       expect(row).toMatchObject({ external_chat_id: "C_design", state: "delivered" });
     });
     const delivered = (await frames()).filter((frame) => frame.t === "transport/deliver");
@@ -52,7 +54,7 @@ describe.skipIf(process.platform === "win32")("transport host protocol 2 (IM acc
     expect(delivered[0]).toMatchObject({ externalChatId: "C_design", text: "first post in design", as: { name: "nimbus" } });
     expect(delivered[0]!.idempotencyKey).toBe(delivered[0]!.obligationId);
     expect((await frames()).filter((frame) => frame.t === "transport/query" && frame.op === "ensureRoom")).toHaveLength(1);
-    const room = (await db.execute("SELECT thread_name, created_by FROM im_rooms WHERE room_id = 'C_design'")).rows[0];
+    const room = (await db.execute("SELECT thread_name, created_by FROM gateway_im_rooms WHERE room_id = 'C_design'")).rows[0];
     expect(room).toMatchObject({ thread_name: "design", created_by: "im:auto" });
 
     // The next post routes through the binding the mapping wrote: no second ensureRoom.
@@ -70,7 +72,7 @@ describe.skipIf(process.platform === "win32")("transport host protocol 2 (IM acc
     await post(db, "m_other", "random", "nimbus", "not mirrored");
     await post(db, "m_listed", "design", "nimbus", "mirrored");
     await eventually(async () => expect((await frames()).filter((frame) => frame.t === "transport/deliver")).toHaveLength(1));
-    expect((await db.execute("SELECT COUNT(*) AS n FROM transport_outbox WHERE message_id = 'm_other'")).rows[0]!.n).toBe(0);
+    expect((await db.execute("SELECT COUNT(*) AS n FROM gateway_transport_outbox WHERE message_id = 'm_other'")).rows[0]!.n).toBe(0);
   });
 
   it("translates @operator to the linked Slack member on the way out", async () => {
@@ -108,7 +110,7 @@ describe.skipIf(process.platform === "win32")("transport host protocol 2 (IM acc
   });
 
   it("drops traffic sent before the account was enabled, and unmapped channels", async () => {
-    const { db, ingress } = await accountHost({
+    const { ingress, logs } = await accountHost({
       config: {
         ingress: [
           { ingressId: "C_design:1.0", chatId: "C_design", roomKind: "channel", sentAt: 1,
@@ -120,7 +122,7 @@ describe.skipIf(process.platform === "win32")("transport host protocol 2 (IM acc
       prepare: (db) => mapImRoom(db, { provider: "slack", roomId: "C_design", threadName: "design", createdBy: "owner" }).then(() => undefined),
     });
     await eventually(async () => {
-      const codes = (await db.execute("SELECT message FROM logs WHERE scope = 'im'")).rows.map((row) => String(row.message));
+      const codes = logs.filter((entry) => entry.event === "gateway.im.event").map((entry) => String(entry.data?.code ?? ""));
       expect(codes).toEqual(expect.arrayContaining(["im.before_enabled", "im.unmapped"]));
     });
     expect(ingress).not.toHaveBeenCalled();
@@ -135,14 +137,14 @@ describe.skipIf(process.platform === "win32")("transport host protocol 2 (IM acc
   });
 
   it("a retry hands the obligation back without settling it, frees the slot, and a later drain delivers it once", async () => {
-    const { db, frames, host } = await accountHost({ config: { mirrorThreads: true, deliver: ["retry", "receipt"] } });
+    const { db, frames, host, logs } = await accountHost({ config: { mirrorThreads: true, deliver: ["retry", "receipt"] } });
     await post(db, "m_retry", "design", "nimbus", "retried");
     await eventually(async () => {
-      const row = (await db.execute("SELECT state, attempted_at FROM transport_outbox WHERE message_id = 'm_retry'")).rows[0];
+      const row = (await db.execute("SELECT state, attempted_at FROM gateway_transport_outbox WHERE message_id = 'm_retry'")).rows[0];
       expect(row).toMatchObject({ state: "delivered" });
     }, 8000);
     expect((await frames()).filter((frame) => frame.t === "transport/deliver")).toHaveLength(2);
-    const codes = (await db.execute("SELECT message FROM logs WHERE scope = 'im'")).rows.map((row) => String(row.message));
+    const codes = logs.filter((entry) => entry.event === "gateway.im.event").map((entry) => String(entry.data?.code ?? ""));
     expect(codes).toContain("im.delivery_retry");
     expect(host.states()).toContainEqual({ name: "fake-v2:slack-main", state: "running" });
   });
@@ -151,7 +153,7 @@ describe.skipIf(process.platform === "win32")("transport host protocol 2 (IM acc
     const first = await accountHost({ config: { mirrorThreads: true, deliver: ["uncertain"] } });
     await post(first.db, "m_unc", "design", "nimbus", "maybe posted");
     await eventually(async () => expect((await first.db.execute(
-      "SELECT state FROM transport_outbox WHERE message_id = 'm_unc'")).rows[0]).toMatchObject({ state: "uncertain" }));
+      "SELECT state FROM gateway_transport_outbox WHERE message_id = 'm_unc'")).rows[0]).toMatchObject({ state: "uncertain" }));
     await post(first.db, "m_silent_marker", "design", "nimbus", "control");
     await eventually(async () => expect((await first.frames()).filter((frame) => frame.t === "transport/deliver")).toHaveLength(2));
     expect((await first.frames()).filter((frame) => frame.t === "transport/deliver" && frame.text === "maybe posted")).toHaveLength(1);
@@ -161,10 +163,10 @@ describe.skipIf(process.platform === "win32")("transport host protocol 2 (IM acc
     const { db, host, frames } = await accountHost({ config: { mirrorThreads: true, deliver: ["silent"] } });
     await post(db, "m_cut", "design", "nimbus", "cut off");
     await eventually(async () => expect((await frames()).filter((frame) => frame.t === "transport/deliver")).toHaveLength(1));
-    expect((await db.execute("SELECT attempted_at FROM transport_outbox WHERE message_id = 'm_cut'")).rows[0]!.attempted_at).not.toBeNull();
+    expect((await db.execute("SELECT attempted_at FROM gateway_transport_outbox WHERE message_id = 'm_cut'")).rows[0]!.attempted_at).not.toBeNull();
     await host.reconcileImAccounts("slack-main");
     await eventually(async () => expect((await db.execute(
-      "SELECT state FROM transport_outbox WHERE message_id = 'm_cut'")).rows[0]).toMatchObject({ state: "uncertain" }), 8000);
+      "SELECT state FROM gateway_transport_outbox WHERE message_id = 'm_cut'")).rows[0]).toMatchObject({ state: "uncertain" }), 8000);
     expect((await frames()).filter((frame) => frame.t === "transport/deliver" && frame.text === "cut off")).toHaveLength(1);
   });
 
@@ -194,7 +196,7 @@ describe.skipIf(process.platform === "win32")("transport host protocol 2 (IM acc
       // A pair that predates the exclusivity rule: seeded after slack-main exists (the rule
       // itself would refuse creating it), before the host starts.
       afterCreate: async (db) => {
-        await db.execute(`INSERT INTO im_accounts (account_id, adapter, provider, workspace, agent_id, agent_name, mode,
+        await db.execute(`INSERT INTO gateway_im_accounts (account_id, adapter, provider, workspace, agent_id, agent_name, mode,
           secret_key, config_json, enabled, state, created_at, updated_at)
           VALUES ('legacy-t2', 'fake-v2', 'slack', 'T2', 'a_legacy', 'legacy', 'relay', 'im/legacy-t2/session', '{}', 0, 'stopped', 1, 1)`);
       },
@@ -223,7 +225,7 @@ describe.skipIf(process.platform === "win32")("transport host protocol 2 (IM acc
     const delivered = (await frames()).filter((frame) => frame.t === "transport/deliver");
     expect(delivered.map((frame) => frame.text)).toEqual(["indigo is allowed"]);
     expect((await frames()).filter((frame) => frame.t === "transport/query")).toHaveLength(0);
-    const states = (await db.execute("SELECT message_id, state FROM transport_outbox ORDER BY message_id")).rows
+    const states = (await db.execute("SELECT message_id, state FROM gateway_transport_outbox ORDER BY message_id")).rows
       .map((row) => [String(row.message_id), String(row.state)]);
     expect(states).toEqual([["m_indigo_mapped", "delivered"], ["m_nimbus_mapped", "rejected"], ["m_nimbus_new", "rejected"]]);
   });
@@ -231,7 +233,7 @@ describe.skipIf(process.platform === "win32")("transport host protocol 2 (IM acc
   it("disables a protocol 2 adapter that tries to bind a lane", async () => {
     const { db, host } = await accountHost({ config: { bindLane: true }, expectReady: false });
     await eventually(() => expect(host.states()).toContainEqual({ name: "fake-v2:slack-main", state: "disabled" }));
-    expect((await db.execute("SELECT COUNT(*) AS n FROM transport_lane_bindings")).rows[0]!.n).toBe(0);
+    expect((await db.execute("SELECT COUNT(*) AS n FROM gateway_transport_lane_bindings")).rows[0]!.n).toBe(0);
   });
 
   it("accepts a burst of small frames in one chunk", async () => {
@@ -279,7 +281,11 @@ async function accountHost(input: {
   // The production store serializes every operation (SerializedGatewayClient): projection
   // transactions and host writes never overlap. The raw client would hit SQLITE_BUSY.
   const db = await createGatewayStore({ url: `file:${join(root, "gateway.db")}` });
+  await applyGatewayDurableTestSchema(db);
   clients.push(db);
+  const logs: StructuredLogRecord[] = [];
+  const unsub = subscribeGatewayLogs((rec) => logs.push(rec));
+  hosts.push({ stop: async () => { unsub(); } } as unknown as TransportHost);
   await input.prepare?.(db);
   await createImAccount(db, { accountId: "slack-main", adapter: "fake-v2", provider: "slack", agentId: "nexus-slack-relay",
     agentName: "nexus", mode: "relay", config: input.config, ...(input.workspace ? { workspace: input.workspace } : {}) });
@@ -300,7 +306,7 @@ async function accountHost(input: {
   }
   const frames = async () => (await readFile(recordPath, "utf8")).split("\n").filter(Boolean)
     .map((line) => JSON.parse(line) as Record<string, any>);
-  return { db, host, ingress, frames };
+  return { db, host, ingress, frames, logs };
 }
 
 async function eventually(assertion: () => void | Promise<void>, timeoutMs = 3000) {

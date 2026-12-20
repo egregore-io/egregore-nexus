@@ -5,6 +5,7 @@ import path from "node:path";
 import net from "node:net";
 import type { GatewayCallerIdentity } from "../api/http";
 import { ACP_SEAM_OPEN_FIELD, connectAcpChannel, type AcpChannelSelector, type DaemonAcpChannel } from "../acp/daemonChannel";
+import { currentTraceId, emitGatewayLog, mintTraceId } from "../logging/nexusLogsDb";
 
 const PROTOCOL_VERSION = 1;
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
@@ -128,8 +129,13 @@ export interface ResolvedLocalCaller {
   project: string;
   sessionId: string;
   kind: DaemonCallerKind;
+  senderKind?: string;
   locality: DaemonCallerLocality;
   tier: DaemonCallerTier;
+  identityTier?: string | null;
+  tierVersion?: number;
+  keyId?: string | null;
+  scopes?: string[] | null;
 }
 
 export type ResolvedDaemonReplyTarget =
@@ -384,9 +390,10 @@ export async function openDaemonAcpChannel(
   options.signal?.throwIfAborted();
   const endpoint = await readEndpoint(options.nexusHome ?? resolveNexusHome(), options.signal);
   options.signal?.throwIfAborted();
+  const traceId = currentTraceId();
   const request: DaemonIpcRequest = {
     version: PROTOCOL_VERSION, token: endpoint.token,
-    requestId: options.requestId ?? `acp_${randomUUID()}`, caller,
+    requestId: options.requestId ?? (traceId ? `${traceId}:${randomUUID().slice(0, 8)}` : `acp_${randomUUID()}`), caller,
     call: { mode: "query", method: "agent.acp.channel.open", params: { protocolVersion: 1, ...target, access: "control", ...(options.intent === undefined ? {} : { intent: options.intent }),
       ...(options.contextDescriptor ? { [ACP_SEAM_OPEN_FIELD]: true } : {}) } },
   };
@@ -464,34 +471,73 @@ async function callDaemon<T>(
   options: DaemonIpcCallOptions,
 ): Promise<T> {
   options.signal?.throwIfAborted();
+  const startedAt = Date.now();
   const nexusHome = options.nexusHome ?? resolveNexusHome();
   const endpoint = await readEndpoint(nexusHome, options.signal);
-  const requestId = options.requestId ?? `rpc_${randomUUID()}`;
-  const response = await exchange(endpoint, {
-    version: PROTOCOL_VERSION,
-    token: endpoint.token,
-    requestId,
-    caller,
-    call,
-  }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS, options.signal);
-  if (response.version !== PROTOCOL_VERSION) {
-    throw new DaemonIpcError(
-      `unsupported daemon IPC response version ${response.version}; expected ${PROTOCOL_VERSION}`,
+  const traceId = currentTraceId() ?? mintTraceId();
+  const requestId = options.requestId ?? `${traceId}:${randomUUID().slice(0, 8)}`;
+  const operation = call.mode === "query" ? call.method : call.kind;
+  try {
+    const response = await exchange(endpoint, {
+      version: PROTOCOL_VERSION,
+      token: endpoint.token,
+      requestId,
+      caller,
+      call,
+    }, options.timeoutMs ?? DEFAULT_TIMEOUT_MS, options.signal);
+    if (response.version !== PROTOCOL_VERSION) {
+      throw new DaemonIpcError(
+        `unsupported daemon IPC response version ${response.version}; expected ${PROTOCOL_VERSION}`,
+      );
+    }
+    if (response.requestId !== requestId) {
+      throw new DaemonIpcError(
+        `daemon IPC response id mismatch: expected ${requestId}, received ${response.requestId}`,
+      );
+    }
+    if (response.error) {
+      throw new DaemonIpcError(
+        response.error.message,
+        response.error.code,
+        response.error.data,
+      );
+    }
+    emitGatewayLog(
+      {
+        level: "info",
+        event: "gateway.ipc.call",
+        summary: `daemon IPC ${call.mode}:${operation} ok`,
+        outcome: "ok",
+        trace_id: traceId,
+        duration_ms: Date.now() - startedAt,
+        agent: caller.name,
+        session_id: caller.sessionId,
+        data: { mode: call.mode, operation },
+      },
+      { nexusHome },
     );
-  }
-  if (response.requestId !== requestId) {
-    throw new DaemonIpcError(
-      `daemon IPC response id mismatch: expected ${requestId}, received ${response.requestId}`,
+    return response.result as T;
+  } catch (err) {
+    emitGatewayLog(
+      {
+        level: "warn",
+        event: "gateway.ipc.call",
+        summary: `daemon IPC ${call.mode}:${operation} failed`,
+        outcome: "fail",
+        trace_id: traceId,
+        duration_ms: Date.now() - startedAt,
+        agent: caller.name,
+        session_id: caller.sessionId,
+        error: {
+          kind: err instanceof Error ? err.name : "DaemonIpcError",
+          message: err instanceof Error ? err.message : String(err),
+        },
+        data: { mode: call.mode, operation },
+      },
+      { nexusHome },
     );
+    throw err;
   }
-  if (response.error) {
-    throw new DaemonIpcError(
-      response.error.message,
-      response.error.code,
-      response.error.data,
-    );
-  }
-  return response.result as T;
 }
 
 async function readEndpoint(nexusHome: string, signal?: AbortSignal): Promise<DaemonIpcEndpoint> {

@@ -92,6 +92,7 @@ impl AppState {
     pub(crate) async fn restart_runtime(
         &self,
         session: &SessionId,
+        launch_config: Option<&nexus_contracts::LaunchConfig>,
     ) -> Result<nexus_contracts::SwitchModeResponse, ContractError> {
         let row = Sessions::new(&self.store)
             .find_by_session_id(session)
@@ -100,11 +101,34 @@ impl AppState {
             .ok_or_else(|| {
                 NexusError::NotFound(format!("switch target session {session}")).to_contract_error()
             })?;
+        let mut launch_cfg_guard = if let Some(cfg) = launch_config {
+            let agent_id = row.agent_id.as_deref().ok_or_else(|| {
+                NexusError::Invalid(format!(
+                    "cannot apply launchConfig on restart of {session}: target has no durable agent identity"
+                ))
+                .to_contract_error()
+            })?;
+            Some(
+                crate::daemon::launch_config::apply_launch_config_before_spawn(
+                    std::path::Path::new(&self.nexus_home),
+                    session,
+                    agent_id,
+                    cfg,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
         let req = nexus_contracts::SwitchModeRequest {
             session_id: session.clone(),
             headless: row.transport.as_deref() == Some("acp"),
         };
-        self.switch_runtime_mode_inner(req, true).await
+        let resp = self.switch_runtime_mode_inner(req, true).await?;
+        if let Some(ref mut guard) = launch_cfg_guard {
+            guard.commit();
+        }
+        Ok(resp)
     }
 
     async fn switch_runtime_mode_inner(
@@ -436,24 +460,19 @@ impl AppState {
             })();
             let pre_check = match pre_check {
                 Ok(()) => {
-                    let pre_roots: Vec<(String, u32)> = AgentRuntimes::new(&self.store)
+                    let pre_os_pid = AgentRuntimes::new(&self.store)
                         .find_by_runtime_id(&session.0)
                         .await
                         .map_err(|error| error.to_contract_error())?
                         .and_then(|rt| rt.os_pid)
                         .and_then(|pid| u32::try_from(pid).ok())
-                        .filter(|pid| *pid > 0)
-                        .map(|pid| vec![(session.0.clone(), pid)])
-                        .unwrap_or_default();
-                    if self
-                        .subagents
-                        .snapshot_for_runtime(&session.0, &pre_roots)
-                        .iter()
-                        .any(|sub| sub.live)
-                    {
-                        Err(conflict(
-                            "live subagents are running; wait until the agent and its subagents are idle",
-                        ))
+                        .filter(|pid| *pid > 0);
+                    if crate::daemon::idle::has_live_background_work(
+                        &self.subagents,
+                        &session.0,
+                        pre_os_pid,
+                    ) {
+                        Err(conflict(crate::daemon::idle::BACKGROUND_WORK_BUSY_CONFLICT))
                     } else {
                         Ok(())
                     }
@@ -571,15 +590,13 @@ impl AppState {
                 "invalid Antigravity conversation id {native_key:?}"
             )));
         }
-        let runtime_roots: Vec<(String, u32)> = AgentRuntimes::new(&self.store)
+        let runtime_os_pid = AgentRuntimes::new(&self.store)
             .find_by_runtime_id(&session.0)
             .await
             .map_err(|error| error.to_contract_error())?
             .and_then(|rt| rt.os_pid)
             .and_then(|pid| u32::try_from(pid).ok())
-            .filter(|pid| *pid > 0)
-            .map(|pid| vec![(session.0.clone(), pid)])
-            .unwrap_or_default();
+            .filter(|pid| *pid > 0);
 
         let same_mode_stopped = currently_headless == req.headless && !currently_live;
         if currently_headless == req.headless && currently_live && !force_cycle {
@@ -601,15 +618,12 @@ impl AppState {
                     "a bus delivery or operator prompt is held; wait until the agent is idle",
                 ));
             }
-            if self
-                .subagents
-                .snapshot_for_runtime(&session.0, &runtime_roots)
-                .iter()
-                .any(|sub| sub.live)
-            {
-                return Err(conflict(
-                    "live subagents are running; wait until the agent and its subagents are idle",
-                ));
+            if crate::daemon::idle::has_live_background_work(
+                &self.subagents,
+                &session.0,
+                runtime_os_pid,
+            ) {
+                return Err(conflict(crate::daemon::idle::BACKGROUND_WORK_BUSY_CONFLICT));
             }
             let revocation_epoch = lease.revocation_epoch();
             drop(lease);
@@ -681,15 +695,12 @@ impl AppState {
                 "a bus delivery or operator prompt is held; wait until the agent is idle",
             ));
         }
-        if self
-            .subagents
-            .snapshot_for_runtime(&session.0, &runtime_roots)
-            .iter()
-            .any(|sub| sub.live)
-        {
-            return Err(conflict(
-                "live subagents are running; wait until the agent and its subagents are idle",
-            ));
+        if crate::daemon::idle::has_live_background_work(
+            &self.subagents,
+            &session.0,
+            runtime_os_pid,
+        ) {
+            return Err(conflict(crate::daemon::idle::BACKGROUND_WORK_BUSY_CONFLICT));
         }
         if self.startup_revive.shutdown.is_cancelled()
             || lease.revocation_epoch() != initial_revocation_epoch

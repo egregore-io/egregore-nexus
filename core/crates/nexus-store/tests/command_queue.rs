@@ -1365,3 +1365,86 @@ async fn queue_entries_uses_index_without_scanning_history_and_preserves_order()
         ]
     );
 }
+
+#[tokio::test]
+async fn active_index_and_bounded_subscribe_reaping() {
+    let store = Store::open(":memory:").await.unwrap();
+    store.migrate().await.unwrap();
+    let intents = CommandIntents::new(&store);
+
+    // Seed old terminal subscribe/unsubscribe/subscription_next rows plus one active prompt.
+    for i in 0..6 {
+        let kind = match i % 3 {
+            0 => command_kinds::inbox::SUBSCRIBE,
+            1 => command_kinds::inbox::UNSUBSCRIBE,
+            _ => command_kinds::inbox::SUBSCRIPTION_NEXT,
+        };
+        store
+            .identity_conn()
+            .execute(
+                "INSERT INTO command_intents (command_id, kind, status, project, caller_name, request_json, created_at, completed_at)
+                 VALUES (?1, ?2, 'done', 'p', 'c', '{}', 100, 100)",
+                libsql::params![format!("cmd_sub_{i}"), kind],
+            )
+            .await
+            .unwrap();
+    }
+    store
+        .identity_conn()
+        .execute(
+            "INSERT INTO command_intents (command_id, kind, status, project, caller_name, request_json, created_at)
+             VALUES ('cmd_active_prompt', ?1, 'pending', 'p', 'c', '{}', 200)",
+            libsql::params![command_kinds::harness::PROMPT],
+        )
+        .await
+        .unwrap();
+
+    // Verify claim_candidates predicate uses the active partial index, not full kind history.
+    let mut rows = store
+        .identity_conn()
+        .query(
+            "EXPLAIN QUERY PLAN
+             SELECT command_id FROM command_intents
+             WHERE kind = ?1
+               AND status IN ('pending', 'claimed')
+               AND (status = 'pending' OR lease_until <= ?2)
+             ORDER BY created_at ASC",
+            libsql::params![command_kinds::harness::PROMPT, 300i64],
+        )
+        .await
+        .unwrap();
+    let mut plan = Vec::new();
+    while let Some(row) = rows.next().await.unwrap() {
+        plan.push(row.get::<String>(3).unwrap());
+    }
+    assert!(
+        plan.iter().any(|d| d.contains("idx_command_intents_kind_active")),
+        "expected idx_command_intents_kind_active in plan {plan:?}"
+    );
+
+    // Bounded reap cleans up terminal subscribe/unsubscribe/subscription_next rows while honoring limit.
+    let first = intents
+        .reap_terminal_subscription_next_older_than(150, 4)
+        .await
+        .unwrap();
+    assert_eq!(first, 4);
+    let second = intents
+        .reap_terminal_subscription_next_older_than(150, 10)
+        .await
+        .unwrap();
+    assert_eq!(second, 2);
+
+    // Pending prompt row remains untouched.
+    let remaining: i64 = store
+        .identity_conn()
+        .query("SELECT COUNT(*) FROM command_intents", ())
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(remaining, 1);
+}

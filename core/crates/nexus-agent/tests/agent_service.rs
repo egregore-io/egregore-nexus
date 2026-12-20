@@ -110,6 +110,8 @@ fn dm(from: &str, kind: Kind, body: &str) -> BatchMessage {
         body: body.into(),
         truncated: false,
         auto_reply: false,
+        relay: None,
+        relay: None,
     }
 }
 

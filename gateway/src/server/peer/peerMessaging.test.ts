@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { createServer } from "node:http";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -40,14 +41,25 @@ async function waitFor(predicate: () => boolean | Promise<boolean>): Promise<voi
 }
 
 async function seedAgent(db: Client, agentId: string, name: string): Promise<void> {
-  await db.execute({ sql: `INSERT INTO identities
-    (agent_id,name,owner,role,tier,metadata_json,updated_at) VALUES (?,?,?,'agent','agent',?,?)`,
-  args: [agentId, name, "owner", JSON.stringify({ kind: "local.agent" }), Date.now()] });
+  const now = Date.now();
+  await db.execute({
+    sql: `INSERT OR REPLACE INTO identities_directory_v1
+          (agent_id, name, tier, status, active_session_id, updated_at)
+          VALUES (?, ?, 'agent', 'online', NULL, ?)`,
+    args: [agentId, name, now],
+  });
+  await db.execute({
+    sql: `INSERT OR REPLACE INTO identities_metadata_v1
+          (agent_id, metadata_json, revision, updated_at)
+          VALUES (?, ?, 1, ?)`,
+    args: [agentId, JSON.stringify({ kind: "local.agent", owner: "owner", role: "agent" }), now],
+  });
 }
 
 async function node(name: string) {
   const directory = await mkdtemp(join(tmpdir(), `nexus-t994-${name}-`));
   const db = await createGatewayStore({ url: pathToFileURL(join(directory, "peer.sqlite")).href });
+  await applyGatewayDurableTestSchema(db);
   const bus = new GatewayChangeBus();
   const received: Array<{ request: SendRequest & { expectedThreadId?: string }; caller?: GatewayCallerIdentity }> = [];
   const threads = new Map<string, string>();
@@ -67,7 +79,14 @@ async function node(name: string) {
         if (threads.has(thread)) throw new GatewayError(409, "thread already exists");
         const threadId = `thread_${name}_${thread}`;
         threads.set(thread, threadId);
-        await project("thread.declared", { threadId, name: thread, createdAt: Date.now() });
+        const now = Date.now();
+        await db.execute({
+          sql: `INSERT OR REPLACE INTO core_shared_threads_v1
+                (thread_id, name, project, archived_at, created_at, updated_at)
+                VALUES (?, ?, 'default', NULL, ?, ?)`,
+          args: [threadId, thread, now, now],
+        });
+        await project("thread.declared", { threadId, name: thread, createdAt: now });
         return null as T;
       }
       if (kind === COMMAND_KINDS.threadAddMember) {
@@ -79,7 +98,7 @@ async function node(name: string) {
       const key = options?.idempotencyKey;
       if (key && idempotency.has(key)) return { messageId: idempotency.get(key)! } as T;
       if (request.to.verb === "dm" && request.to.agentId) {
-        const rows = await db.execute({ sql: "SELECT agent_id FROM identities WHERE agent_id=?", args: [request.to.agentId] });
+        const rows = await db.execute({ sql: "SELECT agent_id FROM identities_directory_v1 WHERE agent_id=?", args: [request.to.agentId] });
         if (!rows.rows.length) throw new GatewayError(404, "exact agent no longer exists");
       }
       const threadId = request.to.verb === "post" ? threads.get(request.to.thread) : undefined;
@@ -130,8 +149,8 @@ async function connect(desk: Node, box: Node, mode: PeerLinkMode = "talk"): Prom
   await desk.manager.syncLocalRosterNow(true);
   await box.manager.syncLocalRosterNow(true);
   // A retired grants table must not be consulted for messaging or thread sharing.
-  await desk.db.execute("DROP TABLE peer_grants");
-  await box.db.execute("DROP TABLE peer_grants");
+  await desk.db.execute("DROP TABLE IF EXISTS gateway_peer_grants");
+  await box.db.execute("DROP TABLE IF EXISTS gateway_peer_grants");
 }
 
 describe("linked-node messaging without peer grants", () => {
@@ -140,7 +159,7 @@ describe("linked-node messaging without peer grants", () => {
     const box = await node("box");
     await seedAgent(box.db, "agent_box_claude", "claude");
     await connect(desk, box);
-    await desk.db.execute("DELETE FROM peer_remote_agents");
+    await desk.db.execute("DELETE FROM gateway_peer_remote_agents");
     const ack = await desk.bridge.trySendRemoteDm({ to: { verb: "dm", name: "claude@box" }, body: "hello by name" }, caller("timber", "agent_desk_timber"));
     expect(ack?.messageId).toBeTruthy();
     expect(box.received[0]).toMatchObject({ request: { to: { agentId: "agent_box_claude" }, body: "hello by name" },
@@ -157,13 +176,13 @@ describe("linked-node messaging without peer grants", () => {
     const box = await node("box");
     await seedAgent(desk.db, "agent_original_timber", "timber");
     await connect(desk, box);
-    await box.db.execute("DELETE FROM peer_remote_agents");
+    await box.db.execute("DELETE FROM gateway_peer_remote_agents");
     const link = (await getPeerLink(box.db, "desk"))!;
     const reply: SendRequest = { to: { verb: "dm", name: "timber@desk", agentId: "agent_original_timber" }, body: "reply" };
     const options = { peerWitness: { linkId: link.linkId, nodeId: link.remoteNodeId } };
     expect(await box.bridge.trySendRemoteDm(reply, caller("claude", "agent_box_claude"), "reply-1", options)).toHaveProperty("messageId");
     expect(desk.received[0]?.request.to).toMatchObject({ agentId: "agent_original_timber", name: "timber" });
-    await desk.db.execute("DELETE FROM identities WHERE agent_id='agent_original_timber'");
+    await desk.db.execute("DELETE FROM identities_directory_v1 WHERE agent_id='agent_original_timber'");
     await seedAgent(desk.db, "agent_replacement_timber", "timber");
     await expect(box.bridge.trySendRemoteDm(reply, caller("claude", "agent_box_claude"), "reply-2", options))
       .rejects.toMatchObject({ code: "dm_target_not_found" });
@@ -184,7 +203,7 @@ describe("linked-node messaging without peer grants", () => {
       caller: caller("owner"), body: { to: { verb: "dm", name: "claude@box" }, body: "original human message" },
     }, deps(desk));
     expect(sent.status).toBe(201);
-    const parent = (await box.db.execute("SELECT message_id,from_name,from_agent_id FROM bus_messages WHERE body='original human message'")).rows[0]!;
+    const parent = (await box.db.execute("SELECT message_id,from_name,from_agent_id FROM gateway_peer_messages WHERE body='original human message'")).rows[0]!;
     expect(parent.from_name).toBe("owner@desk");
     expect(parent.from_agent_id).toBeNull();
     const request = { method: "POST", path: "/api/v1/messages", query: {},
@@ -193,7 +212,7 @@ describe("linked-node messaging without peer grants", () => {
     const reply = await handle(request, deps(box));
     expect(reply.status).toBe(201);
     expect(await handle(request, deps(box))).toEqual(reply);
-    const arrived = (await desk.db.execute("SELECT from_name,from_agent_id,to_name,to_agent_id FROM bus_messages WHERE body='reply to original human'")).rows;
+    const arrived = (await desk.db.execute("SELECT from_name,from_agent_id,to_name,to_agent_id FROM gateway_peer_messages WHERE body='reply to original human'")).rows;
     expect(arrived).toHaveLength(1);
     expect(arrived[0]).toMatchObject({ from_name: "claude@box", from_agent_id: "agent_box_claude",
       to_name: "owner", to_agent_id: null });
@@ -244,7 +263,7 @@ describe("linked-node messaging without peer grants", () => {
       .rejects.toMatchObject({ code: "forbidden_origin" });
     await expect(desk.manager.callRpc("box", PEER_BUS_RPC_METHODS.dmSend, { ...frame, to: "claude", via: ["desk", "box"] }))
       .rejects.toMatchObject({ code: "loop_detected" });
-    await box.db.execute("UPDATE peer_links SET generation=generation+1 WHERE node_name='desk'");
+    await box.db.execute("UPDATE gateway_peer_links SET generation=generation+1 WHERE node_name='desk'");
     await expect(desk.manager.callRpc("box", PEER_BUS_RPC_METHODS.dmSend, { ...frame, to: "claude" }))
       .rejects.toMatchObject({ code: "forbidden" });
     expect(box.received).toHaveLength(0);

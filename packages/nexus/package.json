@@ -16,7 +16,7 @@
   },
   "scripts": {
     "prepack": "node scripts/check-version.mjs",
-    "postinstall": "node scripts/pin-gateway-node.mjs"
+    "postinstall": "node scripts/pin-gateway-node.mjs && node scripts/provision-runtime.mjs"
   },
   "files": [
     "bin/nexus.mjs",
@@ -26,6 +26,7 @@
     "lib/private-file.d.mts",
     "scripts/check-version.mjs",
     "scripts/pin-gateway-node.mjs",
+    "scripts/provision-runtime.mjs",
     "README.md"
   ],
   "engines": {

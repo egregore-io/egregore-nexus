@@ -176,10 +176,39 @@ export class ProcessingService {
       // A native SQLite connection owns only this lifetime lock. exec() avoids keeping libSQL
       // statement handles alive after the processing service releases ownership.
       owner.exec(`
-        CREATE TABLE IF NOT EXISTS processing_owner (singleton INTEGER PRIMARY KEY CHECK(singleton=1));
+        CREATE TABLE IF NOT EXISTS gateway_processing_owner (singleton INTEGER PRIMARY KEY CHECK(singleton=1));
         BEGIN IMMEDIATE;
-        INSERT OR IGNORE INTO processing_owner VALUES(1);
+        INSERT INTO gateway_processing_owner VALUES(1) ON CONFLICT(singleton) DO NOTHING;
       `);
+      // T-1868 Slice 3b: even after a crash or lock release, refuse waking legacy jobs while a
+      // durable cutover generation fence is active (draining / fenced / cutover_complete).
+      // Startup succeeds only when no fence exists or explicit rollback recorded 'rolled_back'.
+      const fenceTable = owner
+        .prepare(
+          "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'gateway_cutover_generation_fence' LIMIT 1",
+        )
+        .get() as { ok?: number } | undefined;
+      if (fenceTable?.ok === 1) {
+        const fenceRow = owner
+          .prepare("SELECT phase FROM gateway_cutover_generation_fence WHERE singleton = 1 LIMIT 1")
+          .get() as { phase?: string } | undefined;
+        if (fenceRow && fenceRow.phase !== "rolled_back") {
+          throw new ProcessingAdapterError("unavailable");
+        }
+      }
+      const unresolvedTable = owner
+        .prepare(
+          "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'gateway_cutover_unresolved_effects' LIMIT 1",
+        )
+        .get() as { ok?: number } | undefined;
+      if (unresolvedTable?.ok === 1) {
+        const unresolved = owner
+          .prepare("SELECT COUNT(*) AS n FROM gateway_cutover_unresolved_effects")
+          .get() as { n: number };
+        if (Number(unresolved.n) > 0) {
+          throw new ProcessingAdapterError("unavailable");
+        }
+      }
       this.owner = owner;
       await this.store.listJobs(); await this.store.listHandoffs();
       if (this.stopping) throw new ProcessingAdapterError("unavailable");

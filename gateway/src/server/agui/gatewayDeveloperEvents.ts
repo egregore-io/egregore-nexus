@@ -1,8 +1,14 @@
-import type { Client, Row } from "@libsql/client";
+import type { Client } from "@libsql/client";
 
 import { DeveloperEventKind, type DeveloperEventEnvelope } from "@shared/types";
 import { getGatewayStore } from "@server/store/client";
 import { gatewayChangeBus, type GatewayChangeBus } from "@server/store/changeBus";
+import {
+  getBoundGatewayStreamDb,
+  getSharedGatewayStreamDb,
+  type GatewayStreamDb,
+  type StreamDeveloperEvent,
+} from "@server/store/streamDb";
 
 const THREAD_TOPIC_PREFIX = "sys.message.thread.";
 const DM_TOPIC_PREFIX = "sys.dm.";
@@ -32,6 +38,7 @@ export interface GatewayDeveloperEventSource {
 
 export interface GatewayDeveloperEventSourceOptions {
   db?: () => Promise<Client>;
+  streamDb?: GatewayStreamDb | (() => GatewayStreamDb | Promise<GatewayStreamDb>);
   changeBus?: GatewayChangeBus;
   onRead?: (topic: string, afterSeq: number) => void;
 }
@@ -62,11 +69,31 @@ interface Subscriber {
 export function createGatewayDeveloperEventSource(
   options: GatewayDeveloperEventSourceOptions = {},
 ): GatewayDeveloperEventSource {
-  const db = options.db ?? getGatewayStore;
+  const db = options.db;
   const changeBus = options.changeBus ?? gatewayChangeBus;
   const readers = new Map<string, ReturnType<typeof createReader>>();
   let subscriberSeq = 0;
   let closed = false;
+
+  const resolveStreamDb = async (): Promise<GatewayStreamDb> => {
+    if (options.streamDb) {
+      return typeof options.streamDb === "function" ? await options.streamDb() : options.streamDb;
+    }
+    if (db) {
+      const client = await db();
+      const bound = getBoundGatewayStreamDb(client);
+      if (bound) return bound;
+    } else {
+      try {
+        const client = await getGatewayStore();
+        const bound = getBoundGatewayStreamDb(client);
+        if (bound) return bound;
+      } catch {
+        // Fall through to shared stream.db.
+      }
+    }
+    return getSharedGatewayStreamDb();
+  };
 
   function createReader(descriptor: TopicDescriptor) {
     const subscribers = new Map<number, Subscriber>();
@@ -98,7 +125,7 @@ export function createGatewayDeveloperEventSource(
         if (readable.length > 0) {
           const cursor = Math.min(...readable.map((subscriber) => subscriber.cursor));
           options.onRead?.(descriptor.topic, cursor);
-          const events = await readEvents(await db(), descriptor, cursor);
+          const events = readEvents(await resolveStreamDb(), descriptor, cursor);
           for (const event of events) {
             for (const subscriber of included) {
               if (subscriber.closed || subscriber.paused || event.seq <= subscriber.cursor) continue;
@@ -230,70 +257,121 @@ function describeTopic(topic: string): TopicDescriptor {
   throw new Error(`${topic} is not a Gateway message topic`);
 }
 
-async function readEvents(
-  db: Client,
+function readEvents(
+  streamDb: GatewayStreamDb,
   descriptor: TopicDescriptor,
   afterSeq: number,
-): Promise<DeveloperEventEnvelope[]> {
-  const targetClause = descriptor.kind === "thread"
-    ? "kind = 'thread' AND (thread_id = ? OR to_name = ?)"
-    : "kind = 'dm' AND (from_name = ? OR to_name = ?)";
-  const result = await db.execute({
-    sql: `SELECT rowid, message_id, from_name, from_agent_id, to_agent_id, provenance_json, metadata_json, created_at
-          FROM bus_messages
-          WHERE rowid > ? AND ${targetClause}
-          ORDER BY rowid ASC LIMIT ?`,
-    args: [afterSeq, descriptor.name, descriptor.name, READ_LIMIT],
-  });
-  return result.rows.map((row) => eventFromRow(row, descriptor));
+): DeveloperEventEnvelope[] {
+  const rows = streamDb.readDeveloperEvents(descriptor.topic, afterSeq, READ_LIMIT);
+  return rows.map((row) => eventFromStreamRow(row));
 }
 
-function peerDeliveryFailureRecipientName(row: Row): string | undefined {
-  if (row.from_name !== "peer.delivery.failure" || row.from_agent_id !== null || row.to_agent_id !== null) {
+function peerDeliveryFailureRecipientName(payload: Record<string, unknown>): string | undefined {
+  if (
+    payload.fromName !== "peer.delivery.failure"
+    || (payload.fromAgentId !== null && payload.fromAgentId !== undefined)
+    || (payload.toAgentId !== null && payload.toAgentId !== undefined)
+  ) {
     return undefined;
   }
-  try {
-    const provenance = typeof row.provenance_json === "string"
-      ? (JSON.parse(row.provenance_json) as Record<string, unknown> | null)
+  const provenance =
+    payload.provenance && typeof payload.provenance === "object" && !Array.isArray(payload.provenance)
+      ? (payload.provenance as Record<string, unknown>)
       : null;
-    if (provenance?.kind !== "notification" || provenance?.locality !== "trusted") return undefined;
-    const metadata = typeof row.metadata_json === "string"
-      ? (JSON.parse(row.metadata_json) as Record<string, unknown> | null)
+  if (provenance?.kind !== "notification" || provenance?.locality !== "trusted") return undefined;
+  const metadata =
+    payload.metadata && typeof payload.metadata === "object" && !Array.isArray(payload.metadata)
+      ? (payload.metadata as Record<string, unknown>)
       : null;
-    const failure = metadata?.peerDeliveryFailure as Record<string, unknown> | undefined;
-    const name = failure?.failedRecipientName;
-    return typeof name === "string" && name.trim().length > 0 ? name.trim() : undefined;
-  } catch {
-    return undefined;
-  }
+  const failure = metadata?.peerDeliveryFailure as Record<string, unknown> | undefined;
+  const name = failure?.failedRecipientName;
+  return typeof name === "string" && name.trim().length > 0 ? name.trim() : undefined;
 }
 
-function eventFromRow(row: Row, descriptor: TopicDescriptor): DeveloperEventEnvelope {
-  const seq = Number(row.rowid);
-  const ts = Number(row.created_at);
-  const from = row.from_name === null || row.from_name === undefined
-    ? undefined
-    : String(row.from_name);
-  if (descriptor.kind === "dm") {
-    const failureRecipient = peerDeliveryFailureRecipientName(row);
-    if (failureRecipient) {
-      return {
-        kind: DeveloperEventKind.Message,
-        topic: descriptor.topic,
-        seq,
+/**
+ * Record metadata-only developer event envelopes into Gateway-owned `stream.db`
+ * (`stream_developer_events`) with strictly monotonic `seq` numbers.
+ * Never persists message bodies and never queries `core_shared_thread_messages_v1`.
+ */
+export function recordDeveloperMessageEvents(
+  streamDb: GatewayStreamDb,
+  payload: Record<string, unknown>,
+  occurredAt: number,
+): void {
+  const scope = typeof payload.scope === "string" ? payload.scope : "";
+  const messageId = typeof payload.messageId === "string" ? payload.messageId : "";
+  if (!messageId) return;
+  const ts = typeof payload.createdAt === "number" && Number.isSafeInteger(payload.createdAt) && payload.createdAt >= 0
+    ? payload.createdAt
+    : Math.max(0, Math.floor(occurredAt));
+  const recordedAt = Math.max(0, Math.floor(occurredAt));
+  const fromName = typeof payload.fromName === "string" && payload.fromName.length > 0
+    ? payload.fromName
+    : null;
+  const toName = typeof payload.toName === "string" && payload.toName.length > 0
+    ? payload.toName
+    : null;
+  const threadId = typeof payload.threadId === "string" && payload.threadId.length > 0
+    ? payload.threadId
+    : null;
+
+  if (scope === "thread") {
+    const names = new Set<string>();
+    if (toName) names.add(toName);
+    if (threadId) names.add(threadId);
+    for (const name of names) {
+      streamDb.appendDeveloperEvent({
+        topic: `${THREAD_TOPIC_PREFIX}${name}`,
+        kind: "thread",
+        targetName: name,
+        fromName,
+        messageId,
         ts,
-        dm: failureRecipient,
-        messageId: String(row.message_id),
-      };
+        recordedAt,
+      });
+    }
+    return;
+  }
+
+  if (scope === "dm") {
+    const failureRecipient = peerDeliveryFailureRecipientName(payload);
+    if (failureRecipient && toName) {
+      streamDb.appendDeveloperEvent({
+        topic: `${DM_TOPIC_PREFIX}${toName}`,
+        kind: "dm",
+        targetName: failureRecipient,
+        fromName: null,
+        messageId,
+        ts,
+        recordedAt,
+      });
+      return;
+    }
+    const participants = new Set<string>();
+    if (toName) participants.add(toName);
+    if (fromName) participants.add(fromName);
+    for (const participant of participants) {
+      streamDb.appendDeveloperEvent({
+        topic: `${DM_TOPIC_PREFIX}${participant}`,
+        kind: "dm",
+        targetName: participant,
+        fromName,
+        messageId,
+        ts,
+        recordedAt,
+      });
     }
   }
+}
+
+function eventFromStreamRow(row: StreamDeveloperEvent): DeveloperEventEnvelope {
   return {
     kind: DeveloperEventKind.Message,
-    topic: descriptor.topic,
-    seq,
-    ts,
-    ...(descriptor.kind === "thread" ? { thread: descriptor.name } : { dm: descriptor.name }),
-    ...(from ? { from } : {}),
-    messageId: String(row.message_id),
+    topic: row.topic,
+    seq: row.seq,
+    ts: row.ts,
+    ...(row.kind === "thread" ? { thread: row.targetName } : { dm: row.targetName }),
+    ...(row.fromName ? { from: row.fromName } : {}),
+    messageId: row.messageId,
   };
 }

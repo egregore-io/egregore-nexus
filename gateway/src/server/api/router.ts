@@ -15,7 +15,10 @@
 import type { ApiRequest, ApiResponse, ApiDeps, Handler, HandlerCtx } from "./http";
 import { extractPreconditionDetails, fail, GatewayError, ok, ValidationError } from "./http";
 import * as h from "./handlers";
+import * as accountsH from "./accountsHandlers";
+import * as pluginsH from "./pluginsHandlers";
 import * as im from "./imHandlers";
+import { createPluginAccountsProvider } from "@server/accounts/provider";
 import { ACP_CONFIG_METHODS, ACP_READ_METHODS } from "../acp/session";
 import { COMMAND_KINDS } from "@server/command/ingress";
 import { HOOK_EVENTS } from "@server/hooks/events";
@@ -85,6 +88,28 @@ const ROUTES: Route[] = [
     method: "POST", pattern: "/bus/" + operation,
     projection: { command: "bus." + operation }, handler: h.consumerOperation(operation),
   })),
+  // T-1866 / T-1858: local-operator-only zero-restart plugin lifecycle surface
+  { method: "GET", pattern: "/plugins", projection: { read: "plugins.list" }, handler: pluginsH.listPlugins },
+  { method: "POST", pattern: "/plugins/:id/enable", projection: { command: "plugins.enable" }, handler: pluginsH.enablePlugin },
+  { method: "POST", pattern: "/plugins/:id/disable", projection: { command: "plugins.disable" }, handler: pluginsH.disablePlugin },
+  { method: "POST", pattern: "/plugins/:id/upgrade", projection: { command: "plugins.upgrade" }, handler: pluginsH.upgradePlugin },
+  { method: "POST", pattern: "/plugins/:id/remove", projection: { command: "plugins.remove" }, handler: pluginsH.removePlugin },
+  // T-1310 §9.3 + T-1811: neutral provider-agnostic accounts, sign-in & identity attachment surface
+  { method: "GET", pattern: "/accounts", projection: { read: "accounts.list" }, handler: accountsH.listAccounts },
+  { method: "GET", pattern: "/accounts/login/harnesses", projection: { read: "accounts.login.harnesses" }, handler: accountsH.listLoginHarnesses },
+  { method: "POST", pattern: "/accounts/login/start", projection: { command: "accounts.login.start" }, handler: accountsH.startAccountLogin },
+  { method: "GET", pattern: "/accounts/login/:loginId", projection: { read: "accounts.login.status" }, handler: accountsH.getAccountLoginStatus },
+  { method: "POST", pattern: "/accounts/login/:loginId/cancel", projection: { command: "accounts.login.cancel" }, handler: accountsH.cancelAccountLogin },
+  { method: "GET", pattern: "/accounts/:id", projection: { read: "accounts.get" }, handler: accountsH.getAccount },
+  { method: "PATCH", pattern: "/accounts/:id/label", projection: { command: "accounts.rename" }, handler: accountsH.renameAccountLabel },
+  { method: "PATCH", pattern: "/accounts/:id/proxy", projection: { command: "accounts.setProxy" }, handler: accountsH.setAccountProxy },
+  { method: "POST", pattern: "/accounts/:id/pause", projection: { command: "accounts.pause" }, handler: accountsH.pauseAccount },
+  { method: "POST", pattern: "/accounts/:id/resume", projection: { command: "accounts.resume" }, handler: accountsH.resumeAccount },
+  { method: "POST", pattern: "/accounts/:id/refresh-usage", projection: { command: "accounts.refreshUsage" }, handler: accountsH.refreshAccountUsage },
+  { method: "GET", pattern: "/identities/:agentId/proxy", projection: { read: "identities.proxy.get" }, handler: accountsH.getIdentityProxy },
+  { method: "PATCH", pattern: "/identities/:agentId/proxy", projection: { command: "identities.proxy.set" }, handler: accountsH.setIdentityProxy },
+  { method: "POST", pattern: "/identities/:agentId/accounts/attach", projection: { command: "identities.accounts.attach" }, handler: accountsH.attachIdentityAccount },
+  { method: "DELETE", pattern: "/identities/:agentId/accounts/:harness", projection: { command: "identities.accounts.detach" }, handler: accountsH.detachIdentityAccount },
   { method: "GET", pattern: "/health/live", auth: false, projection: { read: "health.live" },
     handler: async () => ok({ status: "ok" }) },
   // health (unauthenticated probe)
@@ -106,6 +131,7 @@ const ROUTES: Route[] = [
           body: {
             status: "ok",
             store: deps.canonicalDb ? "gateway" : "legacy",
+            permissionsVersion: 1,
             ...(projection ? { projection } : {}),
             ...(hooks ? { hooks } : {}),
             ...(storageDiagnostics ? storageDiagnostics : {}),
@@ -155,12 +181,14 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: "/threads/:name/header", projection: { read: "thread.header" }, handler: h.getThreadHeader },
   { method: "GET", pattern: "/threads/:name/history", projection: { read: "thread.history" }, handler: h.getThreadHistory },
   { method: "GET", pattern: "/threads/:name/members", projection: { read: "thread.members" }, handler: h.getThreadMembers },
+  { method: "GET", pattern: "/dms/recency", projection: { read: "history" }, handler: h.getDmRecency },
   { method: "GET", pattern: "/dms/:name/history", projection: { read: "dm.history" }, handler: h.getDmHistory },
   { method: "GET", pattern: "/history", projection: { read: "history" }, handler: h.getHistory },
   { method: "GET", pattern: "/members", projection: { read: "member.list" }, handler: h.getMembers },
   { method: "GET", pattern: "/search", projection: { read: "search.messages" }, handler: h.getSearch },
   { method: "GET", pattern: "/topics", projection: { read: "topic.list" }, handler: h.getTopics },
   { method: "GET", pattern: "/notifications", projection: { read: "notification.list" }, handler: h.getNotifications },
+  { method: "GET", pattern: "/notifications/feed", projection: { read: "notification.feed" }, handler: h.getNotificationsFeed },
   { method: "GET", pattern: "/routing-rules", projection: { read: "routing_rules.list" }, handler: h.getRoutingRules },
   { method: "GET", pattern: "/projects", projection: { read: "project.list" }, handler: h.getProjects },
   { method: "GET", pattern: "/whoami", projection: { read: "identity.whoami" }, handler: h.getWhoami },
@@ -168,6 +196,7 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: "/messages/:id", projection: { read: "message.get" }, handler: h.getMessage },
   { method: "GET", pattern: "/sessions/:id/metadata", projection: { read: "metadata.get" }, handler: h.getSessionMetadata },
   { method: "GET", pattern: "/threads/:name/metadata", projection: { read: "metadata.get" }, handler: h.getThreadMetadata },
+  { method: "GET", pattern: "/agents/:id/activity", projection: { read: "agent.activity_history" }, handler: h.getAgentActivityHistory },
   { method: "GET", pattern: "/agents/:id/metadata", projection: { read: "metadata.get" }, handler: h.getAgentMetadata },
   { method: "GET", pattern: "/agents/:id", projection: { read: "agent.show" }, handler: h.getAgent },
   { method: "GET", pattern: "/agents/:id/lifecycle/:commandId", projection: { read: "agent.lifecycle.status" }, handler: h.getAgentLifecycleStatus },
@@ -179,6 +208,8 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: "/agents/:id/recovery", projection: { read: "recoverySnapshot" }, handler: h.getAgentRecoverySnapshot },
   { method: "GET", pattern: "/agents/:id/runtimes", projection: { read: "agent.runtimes" }, handler: h.getAgentRuntimes },
   { method: "GET", pattern: "/runtimes", projection: { read: "agent.runtimes" }, handler: h.getRuntimes },
+  { method: "GET", pattern: "/subagents/recent", projection: { read: "subagents.recent" }, handler: h.getRecentSubagents },
+  { method: "GET", pattern: "/sessions/:id/subagents", projection: { read: "subagents.recent" }, handler: h.getSessionSubagents },
   { method: "GET", pattern: "/hooks", projection: { read: "hooks.list" }, handler: h.getHooks },
   { method: "GET", pattern: "/hooks/public-key", projection: { read: "hooks.publicKey" }, handler: h.getHookPublicKey },
   { method: "GET", pattern: "/hooks/audit", projection: { read: "hooks.audit" }, handler: h.getHookAudit },
@@ -186,6 +217,7 @@ const ROUTES: Route[] = [
   // ── writes / ops (command ingress) ──
   { method: "POST", pattern: "/notify", auth: false, projection: { command: COMMAND_KINDS.notificationNotify }, handler: h.postNotify },
   { method: "POST", pattern: "/notifications", projection: { command: COMMAND_KINDS.notificationSend, status: 201 }, handler: h.postNotification },
+  { method: "POST", pattern: "/notifications/read", projection: { command: "notification.mark_read" }, handler: h.postNotificationsRead },
   { method: "POST", pattern: "/messages", projection: { command: COMMAND_KINDS.messagePostSend }, handler: h.postMessage },
   { method: "PATCH", pattern: "/messages/:id/metadata", projection: { command: COMMAND_KINDS.metadataSet }, handler: h.patchMessageMetadata },
   { method: "PATCH", pattern: "/sessions/:id/metadata", projection: { command: COMMAND_KINDS.metadataSet }, handler: h.patchSessionMetadata },
@@ -228,6 +260,9 @@ const ROUTES: Route[] = [
   { method: "POST", pattern: "/admin/channel", projection: { command: COMMAND_KINDS.adminChannel }, handler: h.postAdminChannel },
   { method: "POST", pattern: "/admin/route", projection: { command: COMMAND_KINDS.adminRoute }, handler: h.postAdminRoute },
   { method: "POST", pattern: "/admin/monitor", projection: { command: COMMAND_KINDS.adminMonitor }, handler: h.postAdminMonitor },
+  { method: "GET", pattern: "/admin/secrets", projection: { read: "gateway.admin.secrets.list" }, handler: h.getAdminSecrets },
+  { method: "GET", pattern: "/admin/proxy/activity", projection: { read: "gateway.admin.proxy.activity" }, handler: h.getAdminProxyActivity },
+  { method: "GET", pattern: "/admin/proxy/policy", projection: { read: "gateway.admin.proxy.policy" }, handler: h.getAdminProxyPolicy },
   { method: "POST", pattern: "/admin/transport/secrets", projection: { command: "gateway.transport.secret.set" }, handler: h.postTransportSecret },
   { method: "DELETE", pattern: "/admin/transport/secrets/:key", projection: { command: "gateway.transport.secret.rm" }, handler: h.deleteTransportSecret },
   // ── IM messaging core (local human operator only; tokens from user env/config, no SecretStore in 1.0) ──
@@ -248,6 +283,7 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: "/admin/im/policy", projection: { read: "gateway.im.policy" }, handler: im.getImPolicy },
   { method: "POST", pattern: "/admin/im/policy", projection: { command: "gateway.im.policy.add", status: 201 }, handler: im.postImPolicy },
   { method: "DELETE", pattern: "/admin/im/policy/:id", projection: { command: "gateway.im.policy.rm" }, handler: im.deleteImPolicy },
+  { method: "GET", pattern: "/admin/memory", projection: { read: "gateway.admin.memory.usage" }, handler: h.getAdminMemoryUsage },
   { method: "GET", pattern: "/admin/settings/agent-memory", projection: { read: "local.settings.agentMemory.get" }, handler: h.getAdminAgentMemory },
   { method: "PUT", pattern: "/admin/settings/agent-memory", projection: { command: "local.settings.agentMemory.set" }, handler: h.putAdminAgentMemory },
   { method: "GET", pattern: "/admin/settings/agent-memory/agents/:agentId", projection: { read: "local.settings.agentMemory.getAgent" }, handler: h.getAdminAgentMemoryAgent },
@@ -261,6 +297,8 @@ const ROUTES: Route[] = [
   { method: "GET", pattern: "/links/invites", projection: { read: "peer.link.invites.list" }, handler: h.getLinkInvites },
   { method: "POST", pattern: "/links/invites", projection: { command: "gateway.peer.invite.create", status: 201 }, handler: h.postLinkInvite },
   { method: "DELETE", pattern: "/links/invites/:inviteId", projection: { command: "gateway.peer.invite.revoke" }, handler: h.deleteLinkInvite },
+  { method: "GET", pattern: "/links/relay", projection: { read: "peer.link.relay.get" }, handler: h.getLinkRelay },
+  { method: "PUT", pattern: "/links/relay", projection: { command: "gateway.peer.relay.configure" }, handler: h.putLinkRelay },
   { method: "POST", pattern: "/links/accept/preview", projection: { read: "peer.invite.preview" }, handler: h.postLinkAcceptPreview },
   { method: "POST", pattern: "/links/accept", projection: { command: "gateway.peer.invite.accept", status: 201 }, handler: h.postLinkAccept },
   { method: "GET", pattern: "/links/:node", projection: { read: "peer.link.detail" }, handler: h.getLinkDetail },
@@ -371,10 +409,13 @@ function restPath(pattern: string): string {
 }
 
 async function getCapabilities({ deps }: HandlerCtx) {
-  const sendNow = await deps.sendNowAvailable?.().catch(() => false) === true;
+  const [sendNow, agentAvatar] = await Promise.all([
+    deps.sendNowAvailable?.().catch(() => false).then((v) => v === true) ?? Promise.resolve(false),
+    deps.agentAvatarAvailable?.().catch(() => false).then((v) => v === true) ?? Promise.resolve(false),
+  ]);
   return ok({
     version: 1,
-    features: { sendNow },
+    features: { sendNow, agentAvatar },
     principle: "REST is a projection of the daemon command/read spine",
     protocol: {
       gateway: "0.1.6",
@@ -394,6 +435,13 @@ async function getCapabilities({ deps }: HandlerCtx) {
         notify: { version: 1, idempotency: true },
         hooks: { version: 1, events: [...HOOK_EVENTS] },
         transports: { version: 1, providers: [...(deps.transportStates?.() ?? [])] },
+        permissions: {
+          version: 1,
+          module: "permissions",
+          authorize: true,
+          minNexusVersion: "8.3.4",
+        },
+        accountsProvider: (deps.accountsProvider ?? createPluginAccountsProvider()).capability(),
       },
     },
     routes: restCapabilityRoutes(),

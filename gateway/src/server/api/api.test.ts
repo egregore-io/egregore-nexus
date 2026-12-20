@@ -28,7 +28,7 @@ import {
   type HookDiagnosticsReader,
   type MessagePostSender,
 } from "./http";
-import { seedDb } from "@drizzle/__mocks__/seedDb";
+import { seedDb } from "@drizzle/fixtures/seedDb";
 import type { ReadDb } from "@drizzle/client";
 import { COMMAND_KINDS } from "@server/command/ingress";
 import { HOOK_EVENTS } from "@server/hooks/events";
@@ -1786,6 +1786,35 @@ describe("public API — EXTENDED surface dispatches to command ingress", () => 
     ]);
   });
 
+  it("POST /api/v1/agents forwards launchConfig.instructions for owner operator", async () => {
+    const commands = makeCommandSpy();
+    const launchConfig = {
+      version: 1,
+      instructions: {
+        text: "# Team Rules\nRCA before edits.",
+        sha256: "0123456789abcdef",
+        roleId: "builder",
+        projectId: "proj_nexus",
+      },
+    };
+    const res = await handle(
+      req({
+        method: "POST",
+        path: "/api/v1/agents",
+        body: { kind: "claude", name: "worker-1", launchConfig },
+      }),
+      deps(undefined, commands),
+    );
+    expect([200, 201]).toContain(res.status);
+    expect(commands.calls).toEqual([
+      {
+        kind: COMMAND_KINDS.adminSpawn,
+        req: { kind: "claude", name: "worker-1", launchConfig },
+        caller: API_CALLER,
+      },
+    ]);
+  });
+
   it.each(
     ["claude", "codex", "opencode", "hermes"].flatMap((kind) =>
       [false, true].map((headless) => ({ kind, headless })),
@@ -2478,6 +2507,20 @@ describe("public API — EXTENDED surface dispatches to command ingress", () => 
     }
   });
 
+  it("reports Agent avatar metadata support only after a positive live daemon capability", async () => {
+    const request = req({ method: "GET", path: "/api/v1/capabilities" });
+    const unavailable = async () => { throw new Error("method not found"); };
+    for (const [agentAvatarAvailable, agentAvatar] of [
+      [undefined, false],
+      [unavailable, false],
+      [async () => false, false],
+      [async () => true, true],
+    ] as const) {
+      const capabilities = await handle(request, { ...deps(), agentAvatarAvailable });
+      expect(capabilities.body).toMatchObject({ features: { agentAvatar } });
+    }
+  });
+
   it("GET /api/v1/capabilities + /api/v1/openapi disclose the REST command spine", async () => {
     const registeredRoutes = restCapabilityRoutes();
     const capabilities = await handle(
@@ -2511,6 +2554,12 @@ describe("public API — EXTENDED surface dispatches to command ingress", () => 
             events: [...HOOK_EVENTS],
           },
           transports: { version: 1, providers: [] },
+          permissions: {
+            version: 1,
+            module: "permissions",
+            authorize: true,
+            minNexusVersion: "8.3.4",
+          },
         },
       },
       routes: expect.arrayContaining([

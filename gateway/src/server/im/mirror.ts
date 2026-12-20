@@ -33,7 +33,7 @@ export async function assignPendingRoom(
   input: { provider: string; accountId: string; threadName: string; roomId: string },
 ): Promise<number> {
   const result = await db.execute({
-    sql: `UPDATE transport_outbox SET external_chat_id = ?
+    sql: `UPDATE gateway_transport_outbox SET external_chat_id = ?
           WHERE provider = ? AND account_id = ? AND lane_kind = 'thread' AND lane_name = ?
             AND external_chat_id = '' AND state = 'pending'`,
     args: [input.roomId, input.provider, input.accountId, input.threadName],
@@ -48,7 +48,7 @@ export async function roomIdForThread(
   threadName: string,
 ): Promise<string | undefined> {
   const rows = await db.execute({
-    sql: `SELECT room_id FROM im_rooms WHERE provider = ? AND thread_name = ?
+    sql: `SELECT room_id FROM gateway_im_rooms WHERE provider = ? AND thread_name = ?
           ORDER BY created_at, room_id LIMIT 1`,
     args: [provider, threadName],
   });
@@ -62,7 +62,7 @@ export async function rejectPendingRoomRows(
   now = Date.now(),
 ): Promise<number> {
   const result = await db.execute({
-    sql: `UPDATE transport_outbox SET state = 'rejected', settled_at = ?
+    sql: `UPDATE gateway_transport_outbox SET state = 'rejected', settled_at = ?
           WHERE provider = ? AND account_id = ? AND lane_kind = 'thread' AND lane_name = ?
             AND external_chat_id = '' AND state = 'pending'`,
     args: [now, input.provider, input.accountId, input.threadName],

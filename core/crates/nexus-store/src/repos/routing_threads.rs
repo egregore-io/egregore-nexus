@@ -47,23 +47,20 @@ impl<'a> RoutingThreads<'a> {
         created_by: Option<&str>,
         created_at: Option<i64>,
     ) -> Result<(), NexusError> {
+        let ts = now();
+        let created = created_at.unwrap_or(ts);
         self.store
             .identity_conn()
             .execute(
                 "INSERT INTO routing_threads
-                 (thread_id, name, project, created_by, created_at, archived_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, NULL)
+                 (thread_id, name, project, created_by, created_at, archived_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)
                  ON CONFLICT(thread_id) DO UPDATE SET
                    name = excluded.name,
                    project = excluded.project,
-                   created_by = COALESCE(routing_threads.created_by, excluded.created_by)",
-                params![
-                    thread_id.0.clone(),
-                    name,
-                    project,
-                    created_by,
-                    created_at.unwrap_or_else(now)
-                ],
+                   created_by = COALESCE(routing_threads.created_by, excluded.created_by),
+                   updated_at = excluded.updated_at",
+                params![thread_id.0.clone(), name, project, created_by, created, ts],
             )
             .await
             .map_err(store_err)?;
@@ -74,8 +71,8 @@ impl<'a> RoutingThreads<'a> {
         self.store
             .identity_conn()
             .execute(
-                "UPDATE routing_threads SET name = ?2 WHERE thread_id = ?1",
-                params![thread_id.0.clone(), name],
+                "UPDATE routing_threads SET name = ?2, updated_at = ?3 WHERE thread_id = ?1",
+                params![thread_id.0.clone(), name, now()],
             )
             .await
             .map_err(store_err)?;
@@ -83,12 +80,14 @@ impl<'a> RoutingThreads<'a> {
     }
 
     pub async fn archive(&self, thread_id: &ThreadId) -> Result<(), NexusError> {
+        let ts = now();
         self.store
             .identity_conn()
             .execute(
-                "UPDATE routing_threads SET archived_at = COALESCE(archived_at, ?2)
+                "UPDATE routing_threads
+                 SET archived_at = COALESCE(archived_at, ?2), updated_at = ?2
                  WHERE thread_id = ?1",
-                params![thread_id.0.clone(), now()],
+                params![thread_id.0.clone(), ts],
             )
             .await
             .map_err(store_err)?;
@@ -121,21 +120,55 @@ impl<'a> RoutingThreads<'a> {
         session_name: &str,
         agent_id: Option<&str>,
     ) -> Result<(), NexusError> {
+        let ts = now();
+        if let Some(aid) = agent_id {
+            // Re-joining after a rename must reactivate the existing stable agent row rather than
+            // colliding with idx_routing_thread_members_agent.
+            let updated = self
+                .store
+                .identity_conn()
+                .execute(
+                    "UPDATE routing_thread_members
+                     SET session_name = ?2,
+                         joined_at = CASE WHEN left_at IS NOT NULL THEN ?4 ELSE joined_at END,
+                         left_at = NULL
+                     WHERE thread_id = ?1 AND agent_id = ?3",
+                    params![thread_id.0.clone(), session_name, aid, ts],
+                )
+                .await
+                .map_err(store_err)?;
+            if updated > 0 {
+                return Ok(());
+            }
+        }
         self.store
             .identity_conn()
             .execute(
                 "INSERT INTO routing_thread_members
-                 (thread_id, session_name, agent_id, joined_at)
-                 VALUES (?1, ?2, ?3, ?4)
+                 (thread_id, session_name, agent_id, joined_at, left_at)
+                 VALUES (?1, ?2, ?3, ?4, NULL)
                  ON CONFLICT(thread_id, session_name) DO UPDATE SET
-                   agent_id = COALESCE(excluded.agent_id, routing_thread_members.agent_id)",
-                params![thread_id.0.clone(), session_name, agent_id, now()],
+                   agent_id = CASE
+                     WHEN routing_thread_members.left_at IS NOT NULL THEN excluded.agent_id
+                     ELSE COALESCE(excluded.agent_id, routing_thread_members.agent_id)
+                   END,
+                   joined_at = CASE
+                     WHEN routing_thread_members.left_at IS NOT NULL THEN excluded.joined_at
+                     ELSE routing_thread_members.joined_at
+                   END,
+                   left_at = NULL
+                 WHERE routing_thread_members.left_at IS NULL
+                    OR routing_thread_members.agent_id IS NULL
+                    OR excluded.agent_id IS NOT NULL",
+                params![thread_id.0.clone(), session_name, agent_id, ts],
             )
             .await
             .map_err(store_err)?;
         Ok(())
     }
 
+    /// Record a soft departure (`left_at`) so `core_shared_thread_members_v1` preserves membership
+    /// history while excluding departed members from active fan-out and thread-history reads.
     pub async fn remove_member(
         &self,
         thread_id: &ThreadId,
@@ -145,10 +178,11 @@ impl<'a> RoutingThreads<'a> {
         self.store
             .identity_conn()
             .execute(
-                "DELETE FROM routing_thread_members
-                 WHERE thread_id = ?1 AND (session_name = ?2 OR
+                "UPDATE routing_thread_members
+                 SET left_at = COALESCE(left_at, ?4)
+                 WHERE thread_id = ?1 AND left_at IS NULL AND (session_name = ?2 OR
                    (?3 IS NOT NULL AND agent_id = ?3))",
-                params![thread_id.0.clone(), session_name, agent_id],
+                params![thread_id.0.clone(), session_name, agent_id, now()],
             )
             .await
             .map_err(store_err)?;
@@ -164,8 +198,9 @@ impl<'a> RoutingThreads<'a> {
             .await
     }
 
-    /// Remove every routing membership matching the stable identity and/or legacy display name.
-    /// Callers with an explicit stable id pass no name so stale aliases cannot widen deletion.
+    /// Soft-remove every active routing membership matching the stable identity and/or legacy
+    /// display name. Callers with an explicit stable id pass no name so stale aliases cannot widen
+    /// removal.
     pub async fn remove_member_all_ref(
         &self,
         session_name: Option<&str>,
@@ -174,14 +209,84 @@ impl<'a> RoutingThreads<'a> {
         self.store
             .identity_conn()
             .execute(
-                "DELETE FROM routing_thread_members
-                 WHERE (?1 IS NOT NULL AND session_name = ?1)
-                    OR (?2 IS NOT NULL AND agent_id = ?2)",
-                params![session_name, agent_id],
+                "UPDATE routing_thread_members
+                 SET left_at = COALESCE(left_at, ?3)
+                 WHERE left_at IS NULL
+                   AND ((?1 IS NOT NULL AND session_name = ?1)
+                     OR (?2 IS NOT NULL AND agent_id = ?2))",
+                params![session_name, agent_id, now()],
             )
             .await
             .map_err(store_err)?;
         Ok(())
+    }
+
+    /// Look up a durable thread strictly by immutable `thread_id` (zero name-collision risk).
+    pub async fn find_by_id(
+        &self,
+        thread_id: &str,
+    ) -> Result<Option<RoutingThreadRow>, NexusError> {
+        let key = thread_id.trim();
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
+                "SELECT thread_id, name, project, created_by, created_at, archived_at
+                 FROM routing_threads
+                 WHERE thread_id = ?1
+                 LIMIT 1",
+                params![key],
+            )
+            .await
+            .map_err(store_err)?;
+        let Some(row) = rows.next().await.map_err(store_err)? else {
+            return Ok(None);
+        };
+        Ok(Some(RoutingThreadRow {
+            thread_id: ThreadId(get_text(&row, 0)?),
+            name: get_text(&row, 1)?,
+            project: get_text(&row, 2)?,
+            created_by: get_opt_text(&row, 3)?,
+            created_at: get_opt_int(&row, 4)?.unwrap_or(0),
+            archived_at: get_opt_int(&row, 5)?,
+        }))
+    }
+
+    /// Look up a durable thread by exact `thread_id` or global `name` in `routing_threads`.
+    pub async fn find_by_name_or_id(
+        &self,
+        name_or_id: &str,
+    ) -> Result<Option<RoutingThreadRow>, NexusError> {
+        let key = name_or_id.trim();
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
+                "SELECT thread_id, name, project, created_by, created_at, archived_at
+                 FROM routing_threads
+                 WHERE thread_id = ?1 OR name = ?1
+                 LIMIT 1",
+                params![key],
+            )
+            .await
+            .map_err(store_err)?;
+        let Some(row) = rows.next().await.map_err(store_err)? else {
+            return Ok(None);
+        };
+        Ok(Some(RoutingThreadRow {
+            thread_id: ThreadId(get_text(&row, 0)?),
+            name: get_text(&row, 1)?,
+            project: get_text(&row, 2)?,
+            created_by: get_opt_text(&row, 3)?,
+            created_at: get_opt_int(&row, 4)?.unwrap_or(0),
+            archived_at: get_opt_int(&row, 5)?,
+        }))
     }
 
     pub async fn list_active(&self) -> Result<Vec<RoutingThreadRow>, NexusError> {
@@ -218,7 +323,7 @@ impl<'a> RoutingThreads<'a> {
             .identity_conn()
             .query(
                 "SELECT session_name, agent_id, joined_at
-                 FROM routing_thread_members WHERE thread_id = ?1
+                 FROM routing_thread_members WHERE thread_id = ?1 AND left_at IS NULL
                  ORDER BY joined_at, session_name",
                 params![thread_id.0.clone()],
             )

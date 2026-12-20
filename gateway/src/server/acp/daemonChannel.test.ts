@@ -51,7 +51,7 @@ async function fixture(reply?: (request: DaemonIpcRequest, socket: net.Socket) =
 }
 
 describe("owned raw daemon ACP channel", () => {
-  it("opens once with boot credentials, validates ACK then preserves coalesced raw frames", async () => {
+  it("opens once with boot gateway_credentials, validates ACK then preserves coalesced raw frames", async () => {
     const fx = await fixture();
     try {
       const channel = await openDaemonAcpChannel(target, caller, { nexusHome: fx.home });

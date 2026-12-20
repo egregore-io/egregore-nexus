@@ -224,10 +224,15 @@ impl LiveBrokerClient {
     }
 
     async fn gateway_client(&self) -> Result<Option<GatewayReadClient>, HubError> {
-        let gateway_path = self.nexus_home.join("gateway.json");
+        let gateway_path = crate::cli::plugin_registry::gateway_discovery_path(&self.nexus_home);
         let exists = tokio::fs::try_exists(&gateway_path)
             .await
-            .map_err(|err| HubError::Upstream(format!("failed checking gateway.json: {err}")))?;
+            .map_err(|err| {
+                HubError::Upstream(format!(
+                    "failed checking Gateway discovery {}: {err}",
+                    gateway_path.display()
+                ))
+            })?;
         if !exists {
             return Ok(None);
         }
@@ -436,6 +441,125 @@ impl BrokerClient for LiveBrokerClient {
             )
             .await?;
         serde_json::to_value(res).map_err(json_ser_err)
+    }
+}
+
+#[async_trait]
+impl nexus_mcp_hub::types::PluginToolsBridge for LiveBrokerClient {
+    async fn list_granted_plugin_tools(
+        &self,
+        caller: &VerifiedCaller,
+    ) -> Result<Vec<nexus_mcp_hub::types::ToolSpec>, HubError> {
+        let ipc_caller = self.ipc_caller(caller)?;
+        let req = DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: String::new(),
+            request_id: format!("mcphub-list-{}", Uuid::new_v4()),
+            caller: Some(ipc_caller),
+            call: DaemonIpcCall::Query {
+                method: "plugin.mcp.list_tools".to_string(),
+                params: serde_json::json!({}),
+            },
+        };
+        let resp = self
+            .call_daemon_ipc_preconnect_resilient(req, self.timeout)
+            .await?;
+        if let Some(err) = resp.error {
+            return Err(map_contract_error(ContractError {
+                code: err.code,
+                message: err.message,
+            }));
+        }
+        let tools = resp
+            .result
+            .as_ref()
+            .and_then(|v| v.get("tools"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut out = Vec::with_capacity(tools.len());
+        for item in tools {
+            let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let plugin_id = item
+                .get("pluginId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("plugin")
+                .to_string();
+            let description = item
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let input_schema = item
+                .get("inputSchema")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({ "type": "object" }));
+            let (provider_id, tool_id) = match name.split_once("__") {
+                Some((p, t)) => (p.to_string(), t.to_string()),
+                None => (plugin_id.clone(), name.to_string()),
+            };
+            out.push(nexus_mcp_hub::types::ToolSpec {
+                provider_id: provider_id.clone(),
+                id: tool_id.clone(),
+                wire_name: name.to_string(),
+                title: None,
+                description,
+                input_schema,
+                output_schema: None,
+                effect: nexus_mcp_hub::types::ToolEffect::Write,
+                annotations: None,
+                resource_scope: Some(format!("mcp:{provider_id}/{tool_id}")),
+                timeout_ms: nexus_mcp_hub::types::DEFAULT_TOOL_TIMEOUT_MS,
+            });
+        }
+        Ok(out)
+    }
+
+    async fn call_granted_plugin_tool(
+        &self,
+        caller: &VerifiedCaller,
+        wire_name: &str,
+        arguments: Value,
+    ) -> Result<nexus_mcp_hub::types::ToolCallOutcome, HubError> {
+        let ipc_caller = self.ipc_caller(caller)?;
+        let req = DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: String::new(),
+            request_id: format!("mcphub-call-{}", Uuid::new_v4()),
+            caller: Some(ipc_caller),
+            call: DaemonIpcCall::Query {
+                method: "plugin.mcp.call_tool".to_string(),
+                params: serde_json::json!({
+                    "tool": wire_name,
+                    "arguments": arguments,
+                }),
+            },
+        };
+        let resp = self
+            .call_daemon_ipc_preconnect_resilient(req, self.timeout)
+            .await?;
+        if let Some(err) = resp.error {
+            if err.code == codes::FORBIDDEN {
+                return Err(HubError::PermissionDenied(err.message));
+            }
+            if err.code == codes::NOT_FOUND {
+                return Err(HubError::UnknownTool(err.message));
+            }
+            return Err(map_contract_error(ContractError {
+                code: err.code,
+                message: err.message,
+            }));
+        }
+        let val = resp
+            .result
+            .as_ref()
+            .and_then(|v| v.get("result"))
+            .cloned()
+            .or(resp.result)
+            .unwrap_or(Value::Null);
+        Ok(nexus_mcp_hub::types::ToolCallOutcome::ok_json(val))
     }
 }
 

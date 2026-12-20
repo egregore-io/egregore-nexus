@@ -193,6 +193,7 @@ class DaemonPushConnection {
   #buffer = Buffer.alloc(0);
   #connected = false;
   #turnObservationSupported = false;
+  #queueEventsSupported = false;
   #rawEventQueueRequested = true;
   #rawEventQueueSupported = false;
   #closed = false;
@@ -203,6 +204,7 @@ class DaemonPushConnection {
   #subscriptions = new Map();
   #projectionHandlers = new Set();
   #rawLiveHandlers = new Set();
+  #queueEventHandlers = new Set();
   #heldProjectionFrames = [];
   #heldProjectionBytes = 0;
   #projectionReplayNeeded = false;
@@ -236,6 +238,14 @@ class DaemonPushConnection {
 
   get rawEventQueueSupported() {
     return this.#rawEventQueueSupported;
+  }
+
+  get queueEventsSupported() {
+    return this.#connected && this.#queueEventsSupported;
+  }
+
+  get turnObservationSupported() {
+    return this.#connected && this.#turnObservationSupported;
   }
 
   subscribe(subscription, handlers) {
@@ -273,6 +283,20 @@ class DaemonPushConnection {
   subscribeRawLive(handlers) {
     this.#rawLiveHandlers.add(handlers);
     return () => this.#rawLiveHandlers.delete(handlers);
+  }
+
+  subscribeQueueEvents(handlers) {
+    this.#queueEventHandlers.add(handlers);
+    if (this.#connected && (this.#queueEventsSupported || this.#turnObservationSupported)) {
+      const info = {
+        queueEventsSupported: this.#queueEventsSupported,
+        turnObservationSupported: this.#turnObservationSupported,
+      };
+      queueMicrotask(() => {
+        if (this.#queueEventHandlers.has(handlers)) handlers.onReady?.(info);
+      });
+    }
+    return () => this.#queueEventHandlers.delete(handlers);
   }
 
   subscribeProjections(handlers) {
@@ -448,6 +472,7 @@ class DaemonPushConnection {
   async #openSocket() {
     if (this.#closed) return "closed";
     this.#turnObservationSupported = false;
+    this.#queueEventsSupported = false;
     this.#rawEventQueueSupported = false;
     return new Promise((resolve, reject) => {
       const socket = createConnection({ path: this.#manifest.path });
@@ -493,6 +518,8 @@ class DaemonPushConnection {
           this.#daemonBootId = frame.daemonBootId;
           const hadTurnObservation = this.#turnObservationSupported;
           this.#turnObservationSupported = frame.turnObservation === true;
+          this.#queueEventsSupported =
+            frame.queueEvents === true || frame.queue_events === true;
           this.#rawEventQueueSupported =
             frame.rawEventQueue === true || frame.raw_event_queue === true;
           if (this.#turnObservationSupported && !hadTurnObservation) {
@@ -503,6 +530,12 @@ class DaemonPushConnection {
             }
           }
           protocolReady = true;
+          for (const handlers of [...this.#queueEventHandlers]) {
+            handlers.onReady?.({
+              queueEventsSupported: this.#queueEventsSupported,
+              turnObservationSupported: this.#turnObservationSupported,
+            });
+          }
           const hookReadiness = this.#hookReadiness;
           if (hookReadiness && hookReadiness.registration === helloHookProvider) {
             hookReadiness.resolve();
@@ -545,7 +578,11 @@ class DaemonPushConnection {
         if (renegotiating) this.#renegotiatingSocket = undefined;
         this.#connected = false;
         this.#turnObservationSupported = false;
+        this.#queueEventsSupported = false;
         this.#rawEventQueueSupported = false;
+        for (const handlers of [...this.#queueEventHandlers]) {
+          handlers.onDisconnected?.();
+        }
         this.#agentHookSocket = undefined; clearTimeout(this.#agentHookTimer);
         this.#agentHook?.onError(new Error("agent_hook_disconnected"));
         this.#socket = undefined;
@@ -623,7 +660,13 @@ class DaemonPushConnection {
       const reportError = (error) => {
         if (this.#agentHook !== hook || this.#socket !== socket) return;
         // Consumer diagnostics must not interrupt framing or reject dispatch cleanup.
-        try { hook.onError(error); } catch {}
+        try {
+          hook.onError(error);
+        } catch (diagErr) {
+          process.stderr.write(
+            `[gateway:relay] agent.hook onError threw: ${diagErr instanceof Error ? diagErr.message : String(diagErr)}\n`,
+          );
+        }
       };
       const bytes = Buffer.byteLength(JSON.stringify(frame), "utf8");
       if (bytes > 8 * 1024 * 1024 || hook.pending >= 16 || hook.bytes + bytes > 16 * 1024 * 1024) {
@@ -659,6 +702,12 @@ class DaemonPushConnection {
     }
     if (RAW_LIVE_FRAME_TYPES.has(frame.t)) {
       for (const handlers of [...this.#rawLiveHandlers]) handlers.onFrame?.(frame);
+      return;
+    }
+    if (frame.t === "queue.changed") {
+      for (const handlers of [...this.#queueEventHandlers]) {
+        handlers.onChanged?.(frame);
+      }
       return;
     }
     if (frame.t === "session.model_state") {

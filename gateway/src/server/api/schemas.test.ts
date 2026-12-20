@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { spawnSchema } from "./schemas";
+import { agentLifecycleSchema, spawnSchema } from "./schemas";
 
 describe("spawnSchema harness ids", () => {
   it("accepts an unknown valid harness id", () => {
@@ -182,6 +182,75 @@ describe("spawnSchema launchConfig", () => {
           version: 1,
           settings: deep as Record<string, unknown>,
         },
+      }).success,
+    ).toBe(false);
+  });
+
+  it("accepts bounded launchConfig.instructions and rejects empty, NUL, oversized, or bad sha256", () => {
+    const valid = {
+      kind: "claude",
+      launchConfig: {
+        version: 1,
+        instructions: {
+          text: "# Team Rules\nAlways run RCA first.",
+          sha256: "abcdef0123456789",
+          roleId: "builder",
+          projectId: "proj-1",
+          versionTag: "v1",
+        },
+      },
+    };
+    expect(spawnSchema.parse(valid)).toStrictEqual(valid);
+
+    expect(
+      spawnSchema.safeParse({
+        kind: "claude",
+        launchConfig: { version: 1, instructions: { text: "   " } },
+      }).success,
+    ).toBe(false);
+
+    expect(
+      spawnSchema.safeParse({
+        kind: "claude",
+        launchConfig: { version: 1, instructions: { text: "ok\0bad" } },
+      }).success,
+    ).toBe(false);
+
+    expect(
+      spawnSchema.safeParse({
+        kind: "claude",
+        launchConfig: { version: 1, instructions: { text: "x".repeat(70 * 1024) } },
+      }).success,
+    ).toBe(false);
+
+    expect(
+      spawnSchema.safeParse({
+        kind: "claude",
+        launchConfig: { version: 1, instructions: { text: "ok", sha256: "not-hex!" } },
+      }).success,
+    ).toBe(false);
+  });
+
+  it("accepts optional launchConfig on agentLifecycleSchema resume/restart and rejects on stop/recover", () => {
+    const launchConfig = {
+      version: 1 as const,
+      instructions: { text: "Follow team rules.", roleId: "reviewer" },
+    };
+    expect(
+      agentLifecycleSchema.parse({ sessionId: "s_1", action: "resume", launchConfig }),
+    ).toStrictEqual({ sessionId: "s_1", action: "resume", launchConfig });
+    expect(
+      agentLifecycleSchema.parse({ sessionId: "s_1", action: "restart", launchConfig }),
+    ).toStrictEqual({ sessionId: "s_1", action: "restart", launchConfig });
+    expect(
+      agentLifecycleSchema.safeParse({ sessionId: "s_1", action: "stop", launchConfig }).success,
+    ).toBe(false);
+    expect(
+      agentLifecycleSchema.safeParse({
+        sessionId: "s_1",
+        action: "recover",
+        expectedRevision: 1,
+        launchConfig,
       }).success,
     ).toBe(false);
   });

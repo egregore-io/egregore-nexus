@@ -72,8 +72,10 @@ impl ModelObservationSink for ClaudeResponseObserver {
     }
     fn observe(&self, update: nexus_contracts::model_report::NativeModelUpdate) -> bool {
         use nexus_contracts::model_report::{ModelEvidenceField, ModelEvidenceValue};
-        let activates = update.field == ModelEvidenceField::ResponseReported
-            && matches!(&update.value, ModelEvidenceValue::Observed(_));
+        let activates = matches!(
+            update.field,
+            ModelEvidenceField::Configured | ModelEvidenceField::ResponseReported
+        ) && matches!(&update.value, ModelEvidenceValue::Observed(_));
         let root = update.native_session_id.clone();
         if !self.handle.observe(update) {
             return false;
@@ -113,8 +115,10 @@ impl ModelObservationSink for AntigravityResponseObserver {
     }
     fn observe(&self, update: nexus_contracts::model_report::NativeModelUpdate) -> bool {
         use nexus_contracts::model_report::{ModelEvidenceField, ModelEvidenceValue};
-        let activates = update.field == ModelEvidenceField::ResponseReported
-            && matches!(&update.value, ModelEvidenceValue::Observed(_));
+        let activates = matches!(
+            update.field,
+            ModelEvidenceField::Configured | ModelEvidenceField::ResponseReported
+        ) && matches!(&update.value, ModelEvidenceValue::Observed(_));
         let root = update.native_session_id.clone();
         if !self.handle.observe(update) {
             return false;

@@ -57,9 +57,31 @@ pub struct McpHubLaunchConfig {
     pub token: String,
     /// Global MCP server names migrated to the hub that should be suppressed launch-locally.
     pub suppressed_servers: Vec<String>,
+    /// Neutral list of granted read-only plugin MCP tool names to auto-approve on Nexus's own Hub
+    /// entry (populated dynamically at launch; empty in zero-plugin deployments).
+    pub auto_approve_tools: Vec<String>,
+}
+
+fn is_safe_mcp_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        && name.as_bytes()[0].is_ascii_alphanumeric()
 }
 
 impl McpHubLaunchConfig {
+    /// Return deterministically sorted, deduplicated, safe read-only plugin MCP tool names to
+    /// auto-approve on Nexus's own Hub entry.
+    pub fn auto_approve_tools_for_launch(&self) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        for raw in &self.auto_approve_tools {
+            let trimmed = raw.trim();
+            if is_safe_mcp_tool_name(trimmed) {
+                seen.insert(trimmed.to_string());
+            }
+        }
+        seen.into_iter().collect()
+    }
     /// Return deterministically sorted, deduplicated, trimmed, non-empty server names to suppress
     /// launch-locally, never suppressing the canonical `"nexus-bus"` entry itself.
     pub fn suppressed_servers_for_launch(&self) -> Vec<String> {

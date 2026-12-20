@@ -57,7 +57,7 @@ use super::translate::{tool_call_observations, translate_codex, user_message_tex
 use super::turn_completion::{CodexTurnTracker, RolloutUserMessageRow};
 
 /// Observation-only event emitted for lineage-verified `NotificationRoute::Child(thread_id)`
-/// lifecycle changes.
+/// lifecycle changes and main-thread background command/tool items (T-1184).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodexChildEvent {
     Started {
@@ -69,6 +69,14 @@ pub enum CodexChildEvent {
     },
     Ended {
         thread_id: String,
+    },
+    BackgroundTaskStarted {
+        item_id: String,
+        title: Option<String>,
+        started_at_ms: Option<i64>,
+    },
+    BackgroundTaskEnded {
+        item_id: String,
     },
 }
 
@@ -936,6 +944,8 @@ pub fn spawn_codex_forwarder_with_hooks(
         // Codex command-output deltas repeat while a process streams. Publish the pre phase once
         // per native item id; terminal item/completed rows still publish their post phase.
         let mut started_tool_items = BoundedStringSet::new(MAX_TRACKED_CODEX_STREAM_ITEMS);
+        // Active main-thread command/tool items tracked for shared background-work idleness (T-1184).
+        let mut live_bg_items = TrackedMainBackgroundItems::new(MAX_TRACKED_CODEX_STREAM_ITEMS);
         // Remember sanitized command titles from `item/started` (`commandExecution`) so subsequent
         // `item/commandExecution/outputDelta` updates carry the actual command title while running.
         let mut started_command_titles = BoundedStringMap::new(MAX_TRACKED_CODEX_STREAM_ITEMS);
@@ -1139,6 +1149,13 @@ pub fn spawn_codex_forwarder_with_hooks(
 
             record_started_or_completed_command_title(
                 &mut started_command_titles,
+                &n.method,
+                &n.params,
+            );
+            observe_main_background_item(
+                &session,
+                child_observer.as_deref(),
+                &mut live_bg_items,
                 &n.method,
                 &n.params,
             );
@@ -1508,6 +1525,181 @@ fn record_started_or_completed_command_title(
         }
     } else if method == method::ITEM_COMPLETED {
         titles.remove(id);
+    }
+}
+
+struct TrackedMainBackgroundItems {
+    entries: HashMap<String, Option<String>>,
+    order: VecDeque<String>,
+    cap: usize,
+}
+
+impl TrackedMainBackgroundItems {
+    fn new(cap: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    fn insert(&mut self, item_id: String, turn_id: Option<String>) -> Vec<String> {
+        let mut evicted = Vec::new();
+        if self.entries.insert(item_id.clone(), turn_id).is_none() {
+            self.order.push_back(item_id);
+        }
+        while self.entries.len() > self.cap {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.remove(&oldest).is_some() {
+                evicted.push(oldest);
+            }
+        }
+        evicted
+    }
+
+    fn remove(&mut self, item_id: &str) -> bool {
+        if self.entries.remove(item_id).is_none() {
+            return false;
+        }
+        if self.order.len() > self.cap.saturating_mul(2) {
+            self.order.retain(|item| self.entries.contains_key(item));
+        }
+        true
+    }
+
+    fn drain_for_turn(&mut self, turn_id: Option<&str>) -> Vec<String> {
+        let Some(target) = turn_id else {
+            return self.drain_all();
+        };
+        let mut drained = Vec::new();
+        let mut kept = VecDeque::new();
+        while let Some(id) = self.order.pop_front() {
+            match self.entries.get(&id) {
+                Some(Some(recorded)) if recorded == target => {
+                    self.entries.remove(&id);
+                    drained.push(id);
+                }
+                Some(None) => {
+                    self.entries.remove(&id);
+                    drained.push(id);
+                }
+                Some(Some(_)) => {
+                    kept.push_back(id);
+                }
+                None => {}
+            }
+        }
+        self.order = kept;
+        drained
+    }
+
+    fn drain_all(&mut self) -> Vec<String> {
+        let mut drained = Vec::new();
+        while let Some(id) = self.order.pop_front() {
+            if self.entries.remove(&id).is_some() {
+                drained.push(id);
+            }
+        }
+        for (id, _) in self.entries.drain() {
+            drained.push(id);
+        }
+        drained
+    }
+}
+
+fn observe_main_background_item(
+    session: &SessionId,
+    observer: Option<&dyn CodexChildObserver>,
+    live_bg_items: &mut TrackedMainBackgroundItems,
+    method_name: &str,
+    params: &Value,
+) {
+    let Some(observer) = observer else {
+        return;
+    };
+    let end_items = |items: Vec<String>| {
+        for id in items {
+            observer.observe_child(session, CodexChildEvent::BackgroundTaskEnded { item_id: id });
+        }
+    };
+    match method_name {
+        method::THREAD_ARCHIVED | method::THREAD_CLOSED | method::LEGACY_TURN_ABORTED => {
+            end_items(live_bg_items.drain_all());
+            return;
+        }
+        method::THREAD_STATUS_CHANGED => {
+            if matches!(
+                params.pointer("/status/type").and_then(Value::as_str),
+                Some("idle" | "systemError" | "notLoaded")
+            ) {
+                end_items(live_bg_items.drain_all());
+            }
+            return;
+        }
+        m if (m == method::TURN_FAILED || m == "turn/failed") => {
+            if !turn_error_will_retry(params) {
+                end_items(live_bg_items.drain_all());
+            }
+            return;
+        }
+        method::TURN_COMPLETED | method::LEGACY_TASK_COMPLETE => {
+            end_items(live_bg_items.drain_for_turn(notification_turn_id(params)));
+            return;
+        }
+        _ => {}
+    }
+    let Some(item) = params.get("item") else {
+        return;
+    };
+    let Some(item_id) = item
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return;
+    };
+    if method_name == method::ITEM_STARTED {
+        let item_type = item.get("type").and_then(Value::as_str);
+        if matches!(
+            item_type,
+            Some(
+                "commandExecution"
+                    | "CommandExecution"
+                    | "mcpToolCall"
+                    | "McpToolCall"
+                    | "dynamicToolCall"
+                    | "DynamicToolCall"
+            )
+        ) {
+            let title = item
+                .get("command")
+                .or_else(|| item.get("tool"))
+                .or_else(|| item.get("name"))
+                .and_then(Value::as_str)
+                .map(sanitize_tool_str)
+                .and_then(|raw| bound_child_task(&raw));
+            let turn_id = notification_turn_id(params).map(str::to_string);
+            let evicted = live_bg_items.insert(item_id.to_string(), turn_id);
+            end_items(evicted);
+            observer.observe_child(
+                session,
+                CodexChildEvent::BackgroundTaskStarted {
+                    item_id: item_id.to_string(),
+                    title,
+                    started_at_ms: i64::try_from(now_ms()).ok(),
+                },
+            );
+        }
+    } else if method_name == method::ITEM_COMPLETED && live_bg_items.remove(item_id) {
+        observer.observe_child(
+            session,
+            CodexChildEvent::BackgroundTaskEnded {
+                item_id: item_id.to_string(),
+            },
+        );
     }
 }
 
@@ -2111,7 +2303,9 @@ fn ensure_codex_event_id(
                 }
             }
         }
-        AgentUpdateKind::Commands | AgentUpdateKind::Compaction => {}
+        AgentUpdateKind::Commands
+        | AgentUpdateKind::Compaction
+        | AgentUpdateKind::DeliveryStatus => {}
         AgentUpdateKind::ToolCall | AgentUpdateKind::Plan | AgentUpdateKind::TurnEnd => {
             *fallback_block = None;
         }

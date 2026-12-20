@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .evidence import KIND, recording_identity, source_identity, validate_binding, validate_evidence
 from .native import EvidenceRecorder, load_native, native_call
+from .pipeline_codec import normalize_wire_row
 from .protocol import decode_json, encode_response, fields, identifier, require
 from .storage import check_ancestors, check_path, read_json
 
@@ -100,7 +101,7 @@ def read_history(root: Path, binding: dict, query: dict) -> dict:
         for key in ('has_before', 'has_after'):
             require(type(result.get(key)) is bool, 'corrupt_evidence')
         page.update(nativeVersion={"fileIdentity": identity, "branchId": 'main', "revision": revision},
-                    records=result['rows'],
+                    records=[normalize_wire_row(row) for row in result['rows']],
                     before=cursor_encode(source, identity, result.get('before_cursor'), revision),
                     after=cursor_encode(source, identity, result.get('after_cursor'), revision),
                     has_before=result['has_before'], has_after=result['has_after'])

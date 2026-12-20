@@ -57,8 +57,11 @@ pub(crate) struct HeadedBinding {
 
 struct HeadedBindingState {
     current: bool,
-    // One ephemeral attachment owner per binding; never a durable queue or history.
+    // One ephemeral external attachment owner per binding; never a durable queue or history.
     sender: Option<nexus_contracts::AcpSender>,
+    // Ephemeral daemon-internal dispatch attachments; revoked on binding retirement without
+    // evicting an active external ACP client or sibling queued-prompt watcher.
+    internal_senders: Vec<nexus_contracts::AcpSender>,
 }
 
 impl std::ops::Deref for HeadedBinding {
@@ -120,6 +123,9 @@ impl HeadedBinding {
         if let Some(sender) = live.sender.take() {
             sender.revoke();
         }
+        for sender in live.internal_senders.drain(..) {
+            sender.revoke();
+        }
         self.input.invalidate_observation_owner();
     }
 }
@@ -170,17 +176,74 @@ impl super::headed_acp::HeadedTurnPort for CapturedHeadedTurns {
         text: &str,
         observer: Arc<dyn TurnAcceptanceObserver>,
     ) -> Result<nexus_contracts::OperatorPromptAdmission, String> {
+        self.admit_prompt_with_kind(
+            text,
+            observer,
+            crate::daemon::headed_acp::HeadedPromptKind::Operator,
+        )
+        .await
+    }
+
+    async fn admit_prompt_with_kind(
+        &self,
+        text: &str,
+        observer: Arc<dyn TurnAcceptanceObserver>,
+        kind: crate::daemon::headed_acp::HeadedPromptKind,
+    ) -> Result<nexus_contracts::OperatorPromptAdmission, String> {
+        use crate::daemon::headed_acp::HeadedPromptKind;
         self.check()?;
         let input = self.binding.input.clone();
         let _active_turn = self.active_turns.begin(&self.session);
-        if !input.accepts_prompt_while_busy() {
-            crate::daemon::input_priority::as_operator_prompt(
-                send_turn_observed_with_prompt_retries(input, text, observer, None),
-            )
-            .await?;
-            return Ok(nexus_contracts::OperatorPromptAdmission::Submitted);
+        match kind {
+            HeadedPromptKind::Operator => {
+                if !input.accepts_prompt_while_busy() {
+                    crate::daemon::input_priority::as_operator_prompt(
+                        send_turn_observed_with_prompt_retries(input, text, observer, None),
+                    )
+                    .await?;
+                    return Ok(nexus_contracts::OperatorPromptAdmission::Submitted);
+                }
+                input.admit_operator_prompt(text, observer).await
+            }
+            HeadedPromptKind::Bus => {
+                if input.turn_completion_evidence() == TurnCompletionEvidence::InputAcceptedOnly {
+                    return Err(format!(
+                        "native harness {} cannot observe context acceptance; this delivery path is \
+                         unsupported for durable v0.1 settlement",
+                        self.session.0
+                    ));
+                }
+                let context = BusTurnContext::new(self.session.clone(), Vec::new(), None);
+                send_turn_observed_with_prompt_retries(input, text, observer, Some(&context))
+                    .await?;
+                Ok(nexus_contracts::OperatorPromptAdmission::Submitted)
+            }
+            HeadedPromptKind::BusQueued => {
+                if !input.accepts_prompt_while_busy() {
+                    let context = BusTurnContext::new(self.session.clone(), Vec::new(), None);
+                    send_turn_observed_with_prompt_retries(input, text, observer, Some(&context))
+                        .await?;
+                    return Ok(nexus_contracts::OperatorPromptAdmission::Submitted);
+                }
+                match input.submit_bus_prompt_observed(text, observer).await? {
+                    nexus_contracts::BusPromptAdmission::Submitted => {
+                        Ok(nexus_contracts::OperatorPromptAdmission::Submitted)
+                    }
+                    nexus_contracts::BusPromptAdmission::NativeQueued(_) => {
+                        Ok(nexus_contracts::OperatorPromptAdmission::NativeQueued)
+                    }
+                }
+            }
+            HeadedPromptKind::Steer => {
+                if input.accepts_prompt_while_busy() {
+                    input.submit_prompt_observed(text, observer, true).await?;
+                } else {
+                    input.interrupt_active_turn().await?;
+                    send_turn_observed_with_prompt_retries(input, text, observer, None).await?;
+                }
+                Ok(nexus_contracts::OperatorPromptAdmission::Submitted)
+            }
         }
-        input.admit_operator_prompt(text, observer).await
     }
 
     async fn interrupt(&self) -> Result<(), String> {
@@ -253,6 +316,18 @@ impl CapturedHarnessInput {
         }
     }
 
+    /// Bind an acquired daemon-internal dispatch attachment to this registration so retirement
+    /// revokes it without evicting an active external client attachment.
+    pub(crate) fn own_internal_attachment(&self, attachment: &nexus_contracts::AcpAttachment) {
+        let mut live = self.0.live.lock().unwrap();
+        live.internal_senders.retain(|sender| !sender.is_revoked());
+        if !live.current {
+            attachment.revoke();
+        } else if !attachment.is_revoked() {
+            live.internal_senders.push(attachment.sender());
+        }
+    }
+
     pub(crate) async fn acp_call(
         &self,
         method: &str,
@@ -308,6 +383,7 @@ impl PtyTransport {
                 live: Mutex::new(HeadedBindingState {
                     current: true,
                     sender: None,
+                    internal_senders: Vec::new(),
                 }),
             }),
         );
@@ -396,6 +472,14 @@ impl PtyTransport {
     /// (deliver via the ACP agent). O(1); no I/O.
     pub fn is_bound(&self, session: &SessionId) -> bool {
         self.sessions.lock().unwrap().contains_key(session)
+    }
+
+    pub(crate) fn uses_native_plugin_bridge(&self, session: &SessionId) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .get(session)
+            .is_some_and(|binding| binding.input.uses_native_plugin_bridge())
     }
 
     /// The harness backend bound for `recipient`, or a "no harness bound" port error. Shared by
@@ -690,7 +774,7 @@ fn prompt_not_ready_reason(reason: &str) -> bool {
 
 /// Operator prompt errors keep their published meaning: a full native queue was refused before
 /// any write; an uncertain delivery may have reached the agent and is never retried.
-fn operator_prompt_error(error: String) -> ContractError {
+pub(crate) fn operator_prompt_error(error: String) -> ContractError {
     let code = if error == super::claude_native_forwarder::CLAUDE_NATIVE_QUEUE_FULL
         || error == super::antigravity_native_forwarder::ANTIGRAVITY_NATIVE_QUEUE_FULL
     {
@@ -713,7 +797,7 @@ fn contract_harness_error(error: String) -> ContractError {
     }
 }
 
-fn inject_harness_error(recipient: &SessionId, error: String) -> InjectError {
+pub(crate) fn inject_harness_error(recipient: &SessionId, error: String) -> InjectError {
     if let Some(reason) = nexus_pty::parse_headed_operator_action_deferred(&error) {
         return InjectError::OperatorActionHold {
             session: recipient.clone(),

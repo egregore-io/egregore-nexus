@@ -126,7 +126,7 @@ export function makeAcpSessionRegistry(deps: AcpSessionRegistryDeps) {
         tx = await db.transaction("write");
         await checkStore(tx);
         const lookup = {
-          sql: `SELECT * FROM acp_context_aliases WHERE owner_namespace=? AND owner_id=? AND project=? AND backend_id=? AND native_context_id=? AND runtime_id=? AND session_id=? AND native_owner_generation=?`,
+          sql: `SELECT * FROM gateway_acp_context_aliases WHERE owner_namespace=? AND owner_id=? AND project=? AND backend_id=? AND native_context_id=? AND runtime_id=? AND session_id=? AND native_owner_generation=?`,
           args: [owner.namespace, owner.id, owner.project, descriptor.backendId, descriptor.nativeContextId, descriptor.runtimeId, descriptor.sessionId, descriptor.nativeOwnerGeneration],
         };
         const existing = await tx.execute(lookup);
@@ -138,7 +138,7 @@ export function makeAcpSessionRegistry(deps: AcpSessionRegistryDeps) {
           if (existing.rows.length !== 0) throw new AcpContextRegistryError();
           const alias = `acp_${randomUUID()}`; const createdAt = Date.now();
           const inserted = await tx.execute({
-            sql: `INSERT INTO acp_context_aliases(alias,owner_namespace,owner_id,project,agent_id,backend_id,runtime_id,session_id,native_owner_generation,native_context_id,provenance,created_at)
+            sql: `INSERT INTO gateway_acp_context_aliases(alias,owner_namespace,owner_id,project,agent_id,backend_id,runtime_id,session_id,native_owner_generation,native_context_id,provenance,created_at)
                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
             args: [alias, owner.namespace, owner.id, owner.project, descriptor.agentId, descriptor.backendId, descriptor.runtimeId, descriptor.sessionId, descriptor.nativeOwnerGeneration, descriptor.nativeContextId, descriptor.provenance, createdAt],
           });
@@ -162,7 +162,7 @@ export function makeAcpSessionRegistry(deps: AcpSessionRegistryDeps) {
         const owner = await check(target, "resolve");
         await checkStore(); await check(target, "resolve", owner);
         const found = await db.execute({
-          sql: `SELECT * FROM acp_context_aliases WHERE alias=? AND owner_namespace=? AND owner_id=? AND project=?`,
+          sql: `SELECT * FROM gateway_acp_context_aliases WHERE alias=? AND owner_namespace=? AND owner_id=? AND project=?`,
           args: [alias, owner.namespace, owner.id, owner.project],
         });
         if (found.rows.length !== 1) throw new AcpContextRegistryError();

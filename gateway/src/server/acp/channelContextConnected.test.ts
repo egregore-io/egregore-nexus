@@ -18,7 +18,7 @@ import { ACP_CONTEXT_ALIAS_METHOD, ACP_CONTEXT_RESOLVE_METHOD, ACP_INTERNAL_PREF
 import { createSessionAcpBackend } from "./session";
 import { parseAcpWire } from "./wire";
 
-// Opt-in native test binary; no system daemon, provider account or host credentials. Same
+// Opt-in native test binary; no system daemon, provider account or host gateway_credentials. Same
 // binary as channelConnected.test.ts, its context-descriptor fixture: an engine-backed driver
 // built with a harness id and public secondary creation granted in the disposable home.
 const binary = process.env.ACP_CHANNEL_CORE_FIXTURE;
@@ -199,7 +199,7 @@ describe.skipIf(!binary)("native Core → Gateway ACP context alias proof", () =
       const alias = params.alias as string;
 
       // (h) One row, closed shape, owned by this bearer family, carrying no secret.
-      const rows = (await f.db.execute("SELECT * FROM acp_context_aliases")).rows;
+      const rows = (await f.db.execute("SELECT * FROM gateway_acp_context_aliases")).rows;
       expect(rows).toHaveLength(1);
       const row = rows[0]!;
       expect(Object.keys(row).sort()).toEqual(ALIAS_COLUMNS);
@@ -248,8 +248,8 @@ describe.skipIf(!binary)("native Core → Gateway ACP context alias proof", () =
       expect(foreign.raw).not.toContain("fake-session-1-secondary-2");
 
       // (h) Still exactly one row for the first alias; one per owner in total.
-      expect((await f.db.execute({ sql: "SELECT COUNT(*) AS n FROM acp_context_aliases WHERE alias=?", args: [alias] })).rows[0]!.n).toBe(1);
-      expect((await f.db.execute("SELECT COUNT(*) AS n FROM acp_context_aliases")).rows[0]!.n).toBe(2);
+      expect((await f.db.execute({ sql: "SELECT COUNT(*) AS n FROM gateway_acp_context_aliases WHERE alias=?", args: [alias] })).rows[0]!.n).toBe(1);
+      expect((await f.db.execute("SELECT COUNT(*) AS n FROM gateway_acp_context_aliases")).rows[0]!.n).toBe(2);
       // (b) No server-only frame ever reached either client; (c) no second notice arrived.
       expect(internal([...a.frames, ...b!.frames])).toEqual([]);
       expect(aliasNotices(a.frames)).toHaveLength(1);
@@ -273,7 +273,7 @@ describe.skipIf(!binary)("native Core → Gateway ACP context alias proof", () =
       await create(one, f.workspace);
       await vi.waitFor(() => expect(aliasNotices(one.frames)).toHaveLength(1), { timeout: 15_000 });
       const alias = JSON.parse(aliasNotices(one.frames)[0]!).params.alias as string;
-      const [row] = (await f.db.execute("SELECT * FROM acp_context_aliases")).rows;
+      const [row] = (await f.db.execute("SELECT * FROM gateway_acp_context_aliases")).rows;
       const metadata = { alias, agentId: f.binding.agentId, backendId: "fixture-backend", createdAt: row!.created_at };
       await closed(one.ws);
 
@@ -304,13 +304,13 @@ describe.skipIf(!binary)("native Core → Gateway ACP context alias proof", () =
       // Owner A with a credential that still satisfies connect but lacks agent:attach, so it
       // cannot create. No product path narrows a bearer family's scopes (issue fixes them and
       // refresh copies them), so the proof narrows the family's stored token row directly.
-      await f.db.execute({ sql: "UPDATE credentials SET scopes_json=? WHERE kind='bearer' AND json_extract(metadata_json, '$.family_id')=?", args: [JSON.stringify(["agent:configure", "agent:read", "message:send"]), owner.familyId] });
+      await f.db.execute({ sql: "UPDATE gateway_credentials SET scopes_json=? WHERE kind='bearer' AND json_extract(metadata_json, '$.family_id')=?", args: [JSON.stringify(["agent:configure", "agent:read", "message:send"]), owner.familyId] });
       const narrow = await reconnect(owner.accessToken);
       expect((await resolve(narrow, '"narrow"', alias)).value.result).toEqual(metadata);
       narrow.ws.send(newSession(f.workspace));
       await vi.waitFor(() => expect(narrow.ws.readyState).toBe(WebSocket.CLOSED), { timeout: 15_000 });
       expect(responseTo(narrow.frames, NEW_ID)).toBeUndefined();
-      expect((await f.db.execute("SELECT COUNT(*) AS n FROM acp_context_aliases")).rows[0]!.n).toBe(2);
+      expect((await f.db.execute("SELECT COUNT(*) AS n FROM gateway_acp_context_aliases")).rows[0]!.n).toBe(2);
 
       // A restarted Core: new process, Bridge and native connection. The old binding is stale.
       await f.restart();
@@ -324,7 +324,7 @@ describe.skipIf(!binary)("native Core → Gateway ACP context alias proof", () =
       await vi.waitFor(() => expect(aliasNotices(fresh.frames)).toHaveLength(1), { timeout: 15_000 });
       const current = JSON.parse(aliasNotices(fresh.frames)[0]!).params.alias as string;
       expect((await resolve(fresh, '"current"', current)).value.result?.alias).toBe(current);
-      const generations = (await f.db.execute("SELECT native_owner_generation AS g FROM acp_context_aliases")).rows.map(r => r.g);
+      const generations = (await f.db.execute("SELECT native_owner_generation AS g FROM gateway_acp_context_aliases")).rows.map(r => r.g);
       expect(generations).toHaveLength(3); expect(new Set(generations).size).toBe(2);
       expect(internal([...one.frames, ...two.frames, ...other.frames, ...narrow.frames, ...after.frames, ...fresh.frames])).toEqual([]);
       expect(f.logs).toEqual([]);
@@ -377,7 +377,7 @@ describe.skipIf(!binary)("native Core → Gateway ACP context alias proof", () =
     const f = await fixture(true, { seam: false });
     try {
       await expect(f.connect((await f.issue()).accessToken)).rejects.toThrow("upgrade refused");
-      expect((await f.db.execute("SELECT COUNT(*) AS n FROM acp_context_aliases")).rows[0]!.n).toBe(0);
+      expect((await f.db.execute("SELECT COUNT(*) AS n FROM gateway_acp_context_aliases")).rows[0]!.n).toBe(0);
     } finally { await f.close(); }
   }, 120_000);
 });

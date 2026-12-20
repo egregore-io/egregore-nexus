@@ -25,7 +25,13 @@ use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+mod account_bindings;
+mod local_bridge;
 mod peer_visibility_group;
+mod plugin_control;
+mod plugin_db;
+mod plugin_mcp;
+mod session_bindings;
 
 use crate::daemon::AppState;
 use crate::local_operator::{
@@ -149,6 +155,8 @@ pub struct DaemonStoreStatusSnapshot {
     pub startup_revive: Option<nexus_contracts::StartupReviveStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<crate::daemon::memory::DaemonMemoryReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlinked_agents: Vec<crate::daemon::account_launch::UnlinkedAgent>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -661,10 +669,69 @@ where
     }
     let shutdown = matches!(&request.call, DaemonIpcCall::Query { method, .. }
         if method == "local.daemon.shutdown");
-    let response = tokio::select! {
-        response=handle_request_inner(&state,&expected_token,request,&provenance,probe.as_ref(),boot_secrets.as_deref())=>response,
-        _=state.acp_channel_shutdown.cancelled()=>return Ok(()),
+    let ipc_started = std::time::Instant::now();
+    let (ipc_mode, ipc_op) = match &request.call {
+        DaemonIpcCall::Query { method, .. } => ("query", method.clone()),
+        DaemonIpcCall::Command { kind, .. } => ("command", kind.clone()),
+        DaemonIpcCall::Enqueue { kind, .. } => ("enqueue", kind.clone()),
     };
+    let trace_id = extract_ipc_trace_id(&request).unwrap_or_else(nexus_common::new_trace_id);
+    let client_message_id = extract_ipc_param_str(&request, &["clientMessageId", "client_message_id"]);
+    let ipc_agent = extract_ipc_param_str(&request, &["agent", "agentId", "agent_id", "to", "name"])
+        .or_else(|| request.caller.as_ref().and_then(|c| c.name.clone()));
+    let ipc_session = extract_ipc_param_str(&request, &["sessionId", "session_id", "session"])
+        .or_else(|| request.caller.as_ref().and_then(|c| c.session_id.clone()));
+    let ipc_span = tracing::info_span!(
+        target: "nexus::ipc",
+        "daemon_ipc",
+        trace_id = %trace_id,
+        request_id = %request.request_id,
+        client_message_id = client_message_id.as_deref().unwrap_or(""),
+        agent = ipc_agent.as_deref().unwrap_or(""),
+        session_id = ipc_session.as_deref().unwrap_or("")
+    );
+    let response = {
+        use tracing::Instrument as _;
+        tokio::select! {
+            response=handle_request_inner(&state,&expected_token,request,&provenance,probe.as_ref(),boot_secrets.as_deref()).instrument(ipc_span.clone())=>response,
+            _=state.acp_channel_shutdown.cancelled()=>return Ok(()),
+        }
+    };
+    let duration_ms = ipc_started.elapsed().as_millis() as u64;
+    {
+        let _enter = ipc_span.enter();
+        if let Some(err) = response.error.as_ref() {
+            tracing::warn!(
+                target: "nexus::ipc",
+                event = "daemon.ipc.call",
+                outcome = "fail",
+                trace_id = %trace_id,
+                client_message_id = client_message_id.as_deref().unwrap_or(""),
+                agent = ipc_agent.as_deref().unwrap_or(""),
+                session_id = ipc_session.as_deref().unwrap_or(""),
+                mode = ipc_mode,
+                operation = %ipc_op,
+                duration_ms,
+                error_code = err.code,
+                error = %err.message,
+                "daemon IPC call failed"
+            );
+        } else {
+            tracing::info!(
+                target: "nexus::ipc",
+                event = "daemon.ipc.call",
+                outcome = "ok",
+                trace_id = %trace_id,
+                client_message_id = client_message_id.as_deref().unwrap_or(""),
+                agent = ipc_agent.as_deref().unwrap_or(""),
+                session_id = ipc_session.as_deref().unwrap_or(""),
+                mode = ipc_mode,
+                operation = %ipc_op,
+                duration_ms,
+                "daemon IPC call completed"
+            );
+        }
+    }
     let written = tokio::select! {
         result=write_response_frame(&mut stream,&response)=>result,
         _=state.acp_channel_shutdown.cancelled()=>return Ok(()),
@@ -675,6 +742,40 @@ where
         state.request_shutdown();
     }
     written
+}
+
+fn ipc_call_params(request: &DaemonIpcRequest) -> &serde_json::Value {
+    match &request.call {
+        DaemonIpcCall::Query { params, .. }
+        | DaemonIpcCall::Command { params, .. }
+        | DaemonIpcCall::Enqueue { params, .. } => params,
+    }
+}
+
+fn extract_ipc_param_str(request: &DaemonIpcRequest, keys: &[&str]) -> Option<String> {
+    let params = ipc_call_params(request);
+    for key in keys {
+        if let Some(val) = params.get(key).and_then(|v| v.as_str()).map(str::trim) {
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_ipc_trace_id(request: &DaemonIpcRequest) -> Option<String> {
+    if let Some(found) = extract_ipc_param_str(request, &["traceId", "trace_id"]) {
+        return Some(found);
+    }
+    let req_id = request.request_id.trim();
+    if req_id.starts_with("tr_") {
+        let base = req_id.split(':').next().unwrap_or(req_id).trim();
+        if !base.is_empty() {
+            return Some(base.to_string());
+        }
+    }
+    None
 }
 
 /// Error ACKs own the same shutdown boundary as successful ordinary exchanges. A peer which
@@ -1144,6 +1245,24 @@ async fn handle_query(
     if method == "local.peerVisibility.resolveGroup" {
         return peer_visibility_group::handle_query(state, request_id, caller, params).await;
     }
+    if session_bindings::is_session_binding_method(&method) {
+        return session_bindings::handle_query(state, request_id, caller, &method, params).await;
+    }
+    if account_bindings::is_account_binding_method(&method) {
+        return account_bindings::handle_query(state, request_id, caller, &method, params).await;
+    }
+    if plugin_db::is_plugin_db_method(&method) {
+        return plugin_db::handle_query(state, request_id, caller, &method, params).await;
+    }
+    if plugin_control::is_plugin_control_method(&method) {
+        return plugin_control::handle_query(state, request_id, caller, &method, params).await;
+    }
+    if plugin_mcp::is_plugin_mcp_method(&method) {
+        return plugin_mcp::handle_query(state, request_id, caller, &method, params).await;
+    }
+    if local_bridge::is_local_bridge_method(&method) {
+        return local_bridge::handle_query(state, request_id, caller, &method, params).await;
+    }
     if method == "local.daemon.shutdown" {
         if !caller.as_ref().is_some_and(is_local_operator) {
             return failure(
@@ -1201,8 +1320,14 @@ async fn handle_query(
     if method == "local.daemon.sendNowCapability" {
         return DaemonIpcResponse::success(request_id, json!({"available": true}));
     }
+    if method == "local.daemon.agentAvatarCapability" {
+        return DaemonIpcResponse::success(request_id, json!({"available": true}));
+    }
     if method == "local.runtime.subagents" {
         return handle_local_runtime_subagents_query(state, request_id, caller).await;
+    }
+    if method == "local.runtime.subagentsRecent" {
+        return handle_local_runtime_subagents_recent_query(state, request_id, caller, params).await;
     }
     if method == "local.daemon.storeStatus" {
         return handle_local_daemon_status_query(state, request_id, caller).await;
@@ -2058,6 +2183,19 @@ async fn handle_local_session_queue_read(
                                 snapshot.turn_active = false
                             }
                             nexus_contracts::TurnState::NativeOpen => snapshot.turn_active = true,
+                            nexus_contracts::TurnState::Unknown
+                                if state.agent.is_idle_for_queue(&sid) =>
+                            {
+                                if snapshot.turn_active {
+                                    tracing::info!(
+                                        target: "nexus::queue",
+                                        session_id = %sid,
+                                        reason = "cleared_stale_turn_active_for_idle_acp_session",
+                                        "cleared stale turn_active on queue snapshot for idle ACP session (T-1422)"
+                                    );
+                                }
+                                snapshot.turn_active = false;
+                            }
                             _ => {}
                         }
                         snapshot.observation = Some(
@@ -2494,6 +2632,18 @@ async fn handle_local_daemon_status_query(
         .collect();
     let startup_revive = state.startup_revive_status().await;
     let memory = Some(crate::daemon::memory::collect_daemon_memory_report(state).await);
+    let unlinked_agents = match crate::daemon::account_launch::find_unlinked_agents(
+        &state.store,
+        Path::new(state.nexus_home()),
+    )
+    .await
+    {
+        Ok(list) => list,
+        Err(error) => {
+            tracing::warn!(error = %error, "failed collecting unlinked agents for daemon status");
+            Vec::new()
+        }
+    };
     let node_id = nexus_common::derive_node_id().ok();
     let snapshot = DaemonStoreStatusSnapshot {
         node_id,
@@ -2504,6 +2654,7 @@ async fn handle_local_daemon_status_query(
         transport_pairs,
         startup_revive,
         memory,
+        unlinked_agents,
     };
     match serde_json::to_value(snapshot) {
         Ok(value) => DaemonIpcResponse::success(request_id, value),
@@ -2917,6 +3068,26 @@ async fn handle_local_caller_resolve_query(
                 Ok(parsed) => parsed,
                 Err(error) => return store_failure(request_id, error.to_contract_error()),
             };
+            let binding = match resolved.agent_id.as_ref() {
+                Some(aid) => nexus_store::repos::SessionBindings::new(&state.store)
+                    .get(&aid.0)
+                    .await
+                    .ok()
+                    .flatten(),
+                None => None,
+            };
+            let sender_kind = match kind {
+                Kind::Human => "user",
+                Kind::App => "system",
+                Kind::Agent => {
+                    if resolved.tier == Tier::System {
+                        "system"
+                    } else {
+                        "agent"
+                    }
+                }
+                Kind::Notification => "system",
+            };
             DaemonIpcResponse::success(
                 request_id,
                 json!({
@@ -2925,8 +3096,13 @@ async fn handle_local_caller_resolve_query(
                     "project": resolved.project,
                     "sessionId": resolved.session.0,
                     "kind": kind,
+                    "senderKind": sender_kind,
                     "locality": locality,
                     "tier": resolved.tier,
+                    "identityTier": binding.as_ref().map(|b| b.tier),
+                    "tierVersion": binding.as_ref().map(|b| b.tier_version).unwrap_or(0),
+                    "keyId": binding.as_ref().and_then(|b| b.key_id.clone()),
+                    "scopes": binding.as_ref().map(|b| b.scopes.clone()),
                 }),
             )
         }
@@ -2934,7 +3110,7 @@ async fn handle_local_caller_resolve_query(
     }
 }
 
-async fn resolve_registered_client_key(
+pub(super) async fn resolve_registered_client_key(
     store: &nexus_store::Store,
     identity: &dyn nexus_contracts::IdentityPort,
     client_key: &str,
@@ -2954,12 +3130,36 @@ async fn resolve_registered_client_key(
                 .ok_or_else(|| {
                     unauthorized("daemon IPC caller stored agent id is not registered")
                 })?;
+            let mut resolved_tier = Tier::from_stored(session.tier.as_str());
+            // T-1333 Seam 3: consult neutral session_bindings on every request for live
+            // archive/key revocation and operator-signed tier updates.
+            if let Some(binding) = nexus_store::repos::SessionBindings::new(store)
+                .get(&agent.agent_id)
+                .await
+                .map_err(|error| error.to_contract_error())?
+            {
+                if binding.status == nexus_store::repos::SessionBindingStatus::Archived {
+                    return Err(unauthorized(
+                        "daemon IPC caller agent identity is archived",
+                    ));
+                }
+                if let Some(ref presented_key) = principal_id {
+                    if binding.is_key_revoked(presented_key) {
+                        return Err(unauthorized(
+                            "daemon IPC caller credential key has been revoked",
+                        ));
+                    }
+                }
+                if binding.tier_version > 0 {
+                    resolved_tier = binding.effective_tier();
+                }
+            }
             Caller {
                 agent_id: Some(AgentId(agent.agent_id)),
                 session: session.session_id.clone(),
                 name: agent.name.unwrap_or_else(|| session.display_name()),
                 project: agent.project,
-                tier: Tier::from_stored(session.tier.as_str()),
+                tier: resolved_tier,
                 locality: session
                     .entity_kind()
                     .map_err(|error| error.to_contract_error())?
@@ -3344,6 +3544,46 @@ async fn handle_local_runtime_subagents_query(
         .await
         .unwrap_or_default();
     DaemonIpcResponse::success(request_id, json!({ "byRuntimeId": by_runtime_id }))
+}
+
+async fn handle_local_runtime_subagents_recent_query(
+    state: &AppState,
+    request_id: String,
+    caller: Option<DaemonIpcCaller>,
+    params: Value,
+) -> DaemonIpcResponse {
+    if !has_ipc_operator_authority(state, caller.as_ref(), is_local_operator_or_gateway_service)
+        .await
+    {
+        return failure(
+            request_id,
+            codes::UNAUTHORIZED,
+            "runtime subagents recent query requires local operator authority",
+        );
+    }
+    let agent_id = params
+        .get("agentId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let runtime_id = params
+        .get("runtimeId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let limit = params
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| usize::try_from(n).unwrap_or(50))
+        .unwrap_or(50);
+    let subagents = state.subagents.recent_snapshot(
+        agent_id.as_deref(),
+        runtime_id.as_deref(),
+        limit,
+    );
+    DaemonIpcResponse::success(request_id, json!({ "subagents": subagents }))
 }
 
 #[allow(clippy::too_many_arguments)]

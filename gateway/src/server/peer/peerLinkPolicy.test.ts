@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { createServer } from "node:http";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -40,6 +41,7 @@ afterEach(async () => {
 async function fixture(name = "home") {
   const dir = await mkdtemp(join(tmpdir(), `nexus-t994-${name}-`));
   const db = await createGatewayStore({ url: pathToFileURL(join(dir, "gateway.sqlite")).href });
+  await applyGatewayDurableTestSchema(db);
   const manager = new PeerLinkManager({
     db: () => db,
     localNodeName: name,
@@ -113,7 +115,7 @@ describe("linked-node messaging policy", () => {
     });
     await expect(manager.createInvite({ node: "remote", mode: "talk" }))
       .rejects.toMatchObject({ code: "node_identity_unavailable", status: 503 });
-    expect((await db.execute("SELECT invite_id FROM peer_invites")).rows).toEqual([]);
+    expect((await db.execute("SELECT invite_id FROM gateway_peer_invites")).rows).toEqual([]);
     await manager.stop();
   });
 
@@ -143,7 +145,7 @@ describe("linked-node messaging policy", () => {
     const { db } = await fixture();
     const link = await linked(db);
     await upsertPeerGrant(db, { node: "remote", subjectKind: "agent", subjectId: "a_local", capabilities: ["dm"] });
-    await db.execute("UPDATE peer_grants SET revoked_at=1");
+    await db.execute("UPDATE gateway_peer_grants SET revoked_at=1");
     const agent = { peerNode: "remote", agentId: "a_local", expectedGeneration: link.generation };
     expect(await isPeerAuthorizedForAgent(db, { ...agent, capability: "dm" })).toBe(true);
     expect(await isPeerAuthorizedForAgent(db, { ...agent, capability: "session.read" })).toBe(false);
@@ -202,11 +204,11 @@ describe("linked-node messaging policy", () => {
     expect(await consumeInboundPeerInvite(db, invitation.token, "remote", 1001, "home")).not.toBeNull();
     expect(await consumeInboundPeerInvite(db, invitation.token, "remote", 1002, "home")).toBeNull();
     await setPeerLinkApproval(db, "remote", "pending");
-    await db.execute({ sql: "UPDATE peer_invites SET revoked_at=1003 WHERE invite_id=?", args: [invitation.invite.inviteId] });
+    await db.execute({ sql: "UPDATE gateway_peer_invites SET revoked_at=1003 WHERE invite_id=?", args: [invitation.invite.inviteId] });
     await approveConsumedPeerInviteLinks(db, 1004);
     expect((await getPeerLink(db, "remote"))?.approvalState).toBe("pending");
-    await db.execute({ sql: "UPDATE peer_invites SET revoked_at=NULL WHERE invite_id=?", args: [invitation.invite.inviteId] });
-    await db.execute("UPDATE peer_links SET token_hash='rotated' WHERE node_name='remote'");
+    await db.execute({ sql: "UPDATE gateway_peer_invites SET revoked_at=NULL WHERE invite_id=?", args: [invitation.invite.inviteId] });
+    await db.execute("UPDATE gateway_peer_links SET token_hash='rotated' WHERE node_name='remote'");
     await approveConsumedPeerInviteLinks(db, 1005);
     expect((await getPeerLink(db, "remote"))?.approvalState).toBe("pending");
     expect(await authenticateInboundPeerToken(db, invitation.token, "remote", 1005, "home")).toBeNull();
@@ -223,7 +225,7 @@ describe("linked-node messaging policy", () => {
     expect(await commitFencedPeerThreadShare(db, { ...input, expectedLocalThreadId: "replacement" })).toEqual({ ok: false, reason: "thread_identity_mismatch" });
     expect(await commitFencedPeerThreadShare(db, { ...input, remoteThreadId: "replacement" })).toEqual({ ok: false, reason: "share_identity_mismatch" });
     expect(await commitFencedPeerThreadShare(db, { ...input, expectedLinkMode: "owner" })).toEqual({ ok: false, reason: "link_invalidated" });
-    await db.execute("UPDATE peer_shared_threads SET unshared_at=2");
+    await db.execute("UPDATE gateway_peer_shared_threads SET unshared_at=2");
     expect(await commitFencedPeerThreadShare(db, input)).toEqual({ ok: false, reason: "thread_unshared" });
   });
 

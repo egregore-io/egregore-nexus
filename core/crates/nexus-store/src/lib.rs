@@ -13,18 +13,40 @@
 pub mod client_key;
 pub mod command_kinds;
 pub mod daemon_store;
+pub mod delivery_retention;
 mod error;
 pub mod events;
+pub mod logs_db;
 pub mod migrate;
 pub mod peer_caller;
+pub mod plugin_db;
 pub mod repos;
+pub mod retention;
 pub mod search_index;
 pub mod state;
 pub mod types;
 
-pub use daemon_store::DaemonStore;
+pub use daemon_store::{
+    derive_transport_path, DaemonStore, TransportReconcileReport, CORE_SHARED_READ_VIEWS,
+};
+pub use logs_db::{
+    append_emergency_spool, nexus_logs_db_path, nexus_logs_dir, retention_failure_log_record,
+    retention_log_record, spawn_logs_db_writer, spawn_logs_db_writer_with_config, ArchiveStats,
+    LogQuery, LogRetentionConfig, LogsDb, LogsDbWriterHandle, RetentionStats,
+};
 #[doc(hidden)]
 pub use migrate::{migrate_identity_with_fault, MigrationFault};
+pub use plugin_db::{
+    is_core_protected_table, validate_table_prefix, validate_table_prefix_for_tier,
+    AuthorizerDenial, PluginBatchMode, PluginBatchResult, PluginDbEngine, PluginDbError,
+    PluginDbPolicy, PluginQueryResult, PluginStorageTier, PluginTableInfo, PluginWriteBudget,
+    SqlParam, SqlStatement, PLUGIN_CREDENTIAL_PREFIX, PRIVILEGED_ONLY_PREFIXES,
+    RESERVED_PLUGIN_PREFIXES,
+};
 pub use repos::{RemoteDevicePolicyRow, RemoteDeviceResources, RemoteDeviceRow};
+pub use retention::{
+    RetentionClass, RetentionRegistry, DEFAULT_PRUNE_BATCH_LIMIT, RETENTION_14D_MS,
+    RETENTION_24H_MS,
+};
 pub use search_index::SearchHit;
-pub use state::{Store, StoreLocation, WriteTxn};
+pub use state::{Store, StoreLocation, StoreOpenProfile, WriteTxn};

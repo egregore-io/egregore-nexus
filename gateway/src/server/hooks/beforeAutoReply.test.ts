@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +10,7 @@ import { sendSchema, spawnSchema } from "../api/schemas";
 import { applyCanonicalProjection } from "../projection/apply";
 import { canonicalAgentShow, canonicalMessageById, canonicalThreadHistory } from "../read/canonical";
 import { createGatewayStore } from "../store/client";
+import { applyDurableHooksTestSchema } from "./test-fixtures/durableHooksSchema";
 import {
   AutoReplyMode,
   BeforeAutoReplyAction,
@@ -158,6 +160,7 @@ describe("Gateway before_auto_reply hook & autoReply surface", () => {
     const root = await mkdtemp(join(tmpdir(), "nexus-ar-hook-svc-"));
     const hooks = join(root, "gateway", "hooks.d");
     const db = await createGatewayStore({ url: `file:${join(root, "gateway.db")}` });
+    await applyDurableHooksTestSchema(db);
     let evaluate: ((request: HookEvaluationRequest) => Promise<HookEvaluationResponse>) | undefined;
     const connection: ServiceConn = {
       ready: Promise.resolve(),
@@ -255,6 +258,7 @@ describe("Gateway before_auto_reply hook & autoReply surface", () => {
 
     const root = await mkdtemp(join(tmpdir(), "nexus-ar-proj-"));
     const db = await createGatewayStore({ url: `file:${join(root, "gateway.db")}` });
+    await applyDurableHooksTestSchema(db);
     try {
       await db.batch([
         "INSERT INTO identities VALUES ('a_acp','acp-bot',NULL,'agent','agent','{}',1)",

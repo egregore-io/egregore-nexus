@@ -503,6 +503,7 @@ async fn gateway_stream_drains_catchup_then_live_agent_update() {
             resume: "store".to_string(),
             catchup_boundary: true,
             turn_observation: true,
+            queue_events: true,
         }
     );
     assert_eq!(
@@ -599,6 +600,7 @@ async fn gateway_stream_raw_lane_is_reserved_with_store_gap() {
             resume: "store".to_string(),
             catchup_boundary: true,
             turn_observation: true,
+            queue_events: true,
         }
     );
     assert_eq!(
@@ -666,6 +668,7 @@ async fn gateway_stream_emits_catchup_end_on_empty_agent_lane_before_live() {
             resume: "store".to_string(),
             catchup_boundary: true,
             turn_observation: true,
+            queue_events: true,
         }
     );
     assert_eq!(
@@ -762,6 +765,7 @@ async fn gateway_stream_drains_catchup_then_live_developer_tool_call_event() {
             resume: "store".to_string(),
             catchup_boundary: true,
             turn_observation: true,
+            queue_events: true,
         }
     );
     assert_eq!(
@@ -939,6 +943,7 @@ async fn gateway_stream_reports_ephemeral_gap_for_dropped_developer_event_cursor
             resume: "store".to_string(),
             catchup_boundary: true,
             turn_observation: true,
+            queue_events: true,
         }
     );
     assert_eq!(
@@ -1499,4 +1504,243 @@ async fn hermes_bridge_model_state_publisher_with_gateway_stream_and_reentrancy(
     drop(bridge);
     drop((client_read, client_write));
     let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn pushes_queue_changed_frames_on_command_intent_transitions_without_polling() {
+    use nexus_store::repos::{CommandIntents, NewCommandIntent};
+
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let publisher = GatewayStreamPublisher::new(32);
+    let (client, server) = duplex(16_384);
+    let server_task = tokio::spawn(serve_gateway_stream_connection(
+        server,
+        Arc::clone(&store),
+        publisher.clone(),
+        "queue-secret".to_string(),
+        "boot_queue_push".to_string(),
+    ));
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    write_gateway_client_frame(
+        &mut client_write,
+        &GatewayStreamClientFrame::Hello {
+            version: 1,
+            token: "queue-secret".to_string(),
+            subscriptions: vec![],
+            hooks: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ready = read_gateway_stream_frame_named(&mut client_read, "queue ready").await;
+    assert_eq!(
+        ready,
+        GatewayStreamFrame::Ready {
+            version: 1,
+            daemon_boot_id: "boot_queue_push".to_string(),
+            resume: "store".to_string(),
+            catchup_boundary: true,
+            turn_observation: true,
+            queue_events: true,
+        }
+    );
+
+    let intents = CommandIntents::new(&store);
+    intents
+        .insert_pending(NewCommandIntent {
+            command_id: "cmd_push_1".into(),
+            kind: "harness.prompt".into(),
+            project: "default".into(),
+            caller_name: "operator".into(),
+            caller_session_id: Some("local-operator".into()),
+            caller_agent_id: None,
+            caller_runtime_id: None,
+            caller_client_key: None,
+            caller_principal_id: None,
+            caller_kind: Some("human".into()),
+            caller_tier: Some("admin".into()),
+            idempotency_key: Some("idem_push_1".into()),
+            request_json: r#"{"name":"alice","text":"hello"}"#.into(),
+            created_at: 1_000,
+        })
+        .await
+        .unwrap();
+
+    let first = timeout(
+        Duration::from_secs(2),
+        read_gateway_stream_frame_named(&mut client_read, "queue.changed after insert"),
+    )
+    .await
+    .expect("expected queue.changed push after insert");
+    let seq1 = match first {
+        GatewayStreamFrame::QueueChanged { latest_seq } => latest_seq,
+        other => panic!("expected QueueChanged after insert, got {other:?}"),
+    };
+    assert!(seq1 >= 1);
+
+    // Claiming and completing the command must also push strictly increasing latest_seq values.
+    let claimed = intents
+        .claim_next(1_100, 30_000)
+        .await
+        .unwrap()
+        .expect("claim must succeed");
+    assert_eq!(claimed.command_id, "cmd_push_1");
+    assert_eq!(claimed.status, "claimed");
+    let second = timeout(
+        Duration::from_secs(2),
+        read_gateway_stream_frame_named(&mut client_read, "queue.changed after claim"),
+    )
+    .await
+    .expect("expected queue.changed push after claim");
+    let seq2 = match second {
+        GatewayStreamFrame::QueueChanged { latest_seq } => latest_seq,
+        other => panic!("expected QueueChanged after claim, got {other:?}"),
+    };
+    assert!(seq2 > seq1, "expected seq2 ({seq2}) > seq1 ({seq1})");
+
+    intents
+        .mark_done("cmd_push_1", r#"{"ok":true}"#, 1_200)
+        .await
+        .unwrap();
+    let third = timeout(
+        Duration::from_secs(2),
+        read_gateway_stream_frame_named(&mut client_read, "queue.changed after done"),
+    )
+    .await
+    .expect("expected queue.changed push after done");
+    let seq3 = match third {
+        GatewayStreamFrame::QueueChanged { latest_seq } => latest_seq,
+        other => panic!("expected QueueChanged after done, got {other:?}"),
+    };
+    assert!(seq3 > seq2, "expected seq3 ({seq3}) > seq2 ({seq2})");
+
+    drop((client_read, client_write));
+    server_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn queue_epoch_captured_before_ready_does_not_absorb_commits_during_replay_and_propagates_read_errors() {
+    use nexus_store::repos::{CommandIntents, NewCommandIntent};
+
+    // Part A: commit landing immediately after Ready (while hello catch-up replay runs) MUST NOT
+    // be absorbed into the connection's baseline seq — QueueChanged MUST be pushed!
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let replay_session = SessionId("s_replay".into());
+    let chunk_payload = json!({ "chunk": "x".repeat(512) }).to_string();
+    for _ in 0..80 {
+        StreamEvents::new(&store)
+            .append(&replay_session, "text", &chunk_payload)
+            .await
+            .unwrap();
+    }
+    let publisher = GatewayStreamPublisher::new(32);
+    let (client, server) = duplex(1024);
+    let server_task = tokio::spawn(serve_gateway_stream_connection(
+        server,
+        Arc::clone(&store),
+        publisher.clone(),
+        "replay-secret".to_string(),
+        "boot_replay_queue".to_string(),
+    ));
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    write_gateway_client_frame(
+        &mut client_write,
+        &GatewayStreamClientFrame::Hello {
+            version: 1,
+            token: "replay-secret".to_string(),
+            subscriptions: vec![GatewayStreamSubscription {
+                lane: GatewayStreamLane::Agent,
+                session_id: "s_replay".to_string(),
+                after_id: 0,
+            }],
+            hooks: None,
+        },
+    )
+    .await
+    .unwrap();
+    let ready = read_gateway_stream_frame_named(&mut client_read, "replay ready").await;
+    assert!(matches!(
+        ready,
+        GatewayStreamFrame::Ready {
+            queue_events: true,
+            ..
+        }
+    ));
+
+    // Insert a command intent NOW — while the server is still blocked mid-replay of hello catch-up!
+    CommandIntents::new(&store)
+        .insert_pending(NewCommandIntent {
+            command_id: "cmd_during_replay".into(),
+            kind: "harness.prompt".into(),
+            project: "default".into(),
+            caller_name: "operator".into(),
+            caller_session_id: Some("local-operator".into()),
+            caller_agent_id: None,
+            caller_runtime_id: None,
+            caller_client_key: None,
+            caller_principal_id: None,
+            caller_kind: Some("human".into()),
+            caller_tier: Some("admin".into()),
+            idempotency_key: Some("idem_during_replay".into()),
+            request_json: r#"{"name":"alice","text":"during replay"}"#.into(),
+            created_at: 2_000,
+        })
+        .await
+        .unwrap();
+
+    // Drain catch-up frames and assert QueueChanged { latest_seq >= 1 } arrives right after!
+    let pushed_seq = timeout(Duration::from_secs(3), async {
+        loop {
+            match read_gateway_stream_frame_named(&mut client_read, "drain replay").await {
+                GatewayStreamFrame::QueueChanged { latest_seq } => break latest_seq,
+                GatewayStreamFrame::AgentUpdate { .. } | GatewayStreamFrame::CatchupEnd { .. } => {}
+                other => panic!("unexpected frame while draining replay: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("commit during hello replay must still push QueueChanged");
+    assert!(pushed_seq >= 1);
+
+    drop((client_read, client_write));
+    server_task.await.unwrap().unwrap();
+
+    // Part B: DB error reading command_intent_events MUST propagate as Err (never return 0).
+    let broken_store = Arc::new(Store::open(":memory:").await.unwrap());
+    broken_store.migrate().await.unwrap();
+    broken_store
+        .identity_conn()
+        .execute("DROP TABLE command_intent_events", ())
+        .await
+        .unwrap();
+    let (client2, server2) = duplex(4096);
+    let broken_task = tokio::spawn(serve_gateway_stream_connection(
+        server2,
+        Arc::clone(&broken_store),
+        GatewayStreamPublisher::new(16),
+        "err-secret".to_string(),
+        "boot_err".to_string(),
+    ));
+    let (_r2, mut w2) = tokio::io::split(client2);
+    write_gateway_client_frame(
+        &mut w2,
+        &GatewayStreamClientFrame::Hello {
+            version: 1,
+            token: "err-secret".to_string(),
+            subscriptions: vec![],
+            hooks: None,
+        },
+    )
+    .await
+    .unwrap();
+    let err = broken_task
+        .await
+        .unwrap()
+        .expect_err("missing command_intent_events must fail connection instead of returning 0");
+    assert!(
+        err.to_string().contains("command_intent_events"),
+        "expected command_intent_events error, got: {err}"
+    );
 }

@@ -1,11 +1,21 @@
-import type { Client } from "@libsql/client";
+import type {
+  Client,
+  InArgs,
+  InStatement,
+  Replicated,
+  ResultSet,
+  Transaction,
+  TransactionMode,
+} from "@libsql/client";
 
 import {
   sharedDaemonPushConnector,
   type DaemonPushConnection,
 } from "../agui/daemonPushRelay.mjs";
 import {
+  AsyncSerialGate,
   getGatewayStore,
+  isSerializedGatewayClient,
   readSqliteStorageMetrics,
   runIncrementalVacuumBatch,
   type SqliteAutoVacuumMode,
@@ -29,11 +39,15 @@ import {
   type GatewayNowStore,
 } from "../now/index";
 import {
+  durableTopicForKind,
   getDurableEventsStats,
   pruneDurableEventsBatch,
 } from "../store/repos/durableEvents";
 import {
-  getProjectionCursor,
+  acquireLegacyConsumerOwnership,
+  type LegacyConsumerOwnerLease,
+} from "../store/legacyConsumerFence";
+import {
   getProjectionEventsMetrics,
   pruneProjectionEventsBatch,
   type PruneScanCursor,
@@ -43,13 +57,19 @@ import {
   sanitizeStatusErrorClass,
   type SafeStatusErrorClass,
 } from "../store/storageErrors";
+import { emitGatewayLog } from "../logging/nexusLogsDb";
 import {
   GatewayProjectionConsumer,
   type DurableObligationSummary,
   type ProjectionFrame,
   type ProjectionSkippedFailure,
 } from "./consumer";
-import type { CanonicalProjectionEvent } from "./apply";
+import {
+  PROJECTION_RAW_CLIENT,
+  readDurableProjectionCursor,
+  type CanonicalProjectionEvent,
+} from "./apply";
+import { bindGatewayStreamDb, getSharedGatewayStreamDb } from "../store/streamDb";
 import {
   HotCacheConsumerRunner,
   type HotCacheStore,
@@ -95,6 +115,7 @@ const FLEET_ROSTER_EVENT_KINDS: ReadonlySet<CanonicalProjectionEvent["kind"]> = 
 
 export interface GatewayStorageDiagnostics {
   dbBytes: number;
+  walBytes?: number | null;
   freelistBytes: number;
   autoVacuum: SqliteAutoVacuumMode;
   reclaimNeedsVacuum: boolean;
@@ -205,10 +226,132 @@ export interface GatewayProjectionServiceOptions {
   skipClassAProjectionEventLog?: boolean;
   /** Optional listener invoked after a Class B durable event commits into `durable_events`. */
   onDurableEventCommitted?: DurableEventCommittedListener;
+  /** Optional explicit `processing_owner` SQLite lock path for cutover fence enforcement. */
+  ownerLockPath?: string;
 }
 
 /** One projection subscription for the Gateway process, independent of browsers and requests. */
+/**
+ * Serialize concurrent DB work within a `GatewayProjectionService` instance
+ * (live projection pump, background retention pruning, member reconciliation)
+ * when the caller supplies a raw `@libsql/client` `Client` rather than the
+ * already-serialized Gateway store client (`SerializedGatewayClient`).
+ *
+ * Raw `@libsql/client` detaches its connection on `transaction()` and lazily
+ * opens a second handle with `busy_timeout = 0` for overlapping calls, which
+ * immediately triggers `SQLITE_BUSY` whenever retention and live projection
+ * writes overlap. Serializing FIFO at the service boundary avoids `SQLITE_BUSY`
+ * while still forwarding every call through `raw` (preserving spies/mocks) and
+ * skipping double-gating when `raw` is already a `SerializedGatewayClient`.
+ */
+function createServiceSerializedClient(raw: Client): Client {
+  if (isSerializedGatewayClient(raw)) return raw;
+  const gate = new AsyncSerialGate();
+  return {
+    execute(stmt: InStatement, args?: InArgs): Promise<ResultSet> {
+      return gate.run(() =>
+        typeof stmt === "string" ? raw.execute(stmt, args) : raw.execute(stmt),
+      );
+    },
+    batch(
+      stmts: Array<InStatement | [string, InArgs?]>,
+      mode?: TransactionMode,
+    ): Promise<Array<ResultSet>> {
+      return gate.run(() => raw.batch(stmts, mode));
+    },
+    migrate(stmts: InStatement[]): Promise<ResultSet[]> {
+      return gate.run(() => raw.migrate(stmts));
+    },
+    async transaction(mode?: TransactionMode): Promise<Transaction> {
+      const release = await gate.acquire();
+      let rawTx: Transaction;
+      try {
+        rawTx = await raw.transaction(mode);
+      } catch (error) {
+        release();
+        throw error;
+      }
+      return {
+        execute(stmt: InStatement, args?: InArgs): Promise<ResultSet> {
+          return typeof stmt === "string" && args !== undefined
+            ? rawTx.execute({ sql: stmt, args })
+            : rawTx.execute(stmt);
+        },
+        batch(stmts: Array<InStatement | [string, InArgs?]>): Promise<Array<ResultSet>> {
+          const normalized = stmts.map((entry): InStatement =>
+            Array.isArray(entry) ? { sql: entry[0], args: entry[1] ?? [] } : entry,
+          );
+          return rawTx.batch(normalized);
+        },
+        executeMultiple(sql: string): Promise<void> {
+          return rawTx.executeMultiple(sql);
+        },
+        async commit(): Promise<void> {
+          try {
+            await rawTx.commit();
+          } catch (error) {
+            try {
+              rawTx.close();
+            } catch {
+              // Best-effort close before releasing the gate.
+            }
+            throw error;
+          } finally {
+            release();
+          }
+        },
+        async rollback(): Promise<void> {
+          try {
+            await rawTx.rollback();
+          } catch (error) {
+            try {
+              rawTx.close();
+            } catch {
+              // Best-effort close before releasing the gate.
+            }
+            throw error;
+          } finally {
+            release();
+          }
+        },
+        close(): void {
+          try {
+            rawTx.close();
+          } finally {
+            release();
+          }
+        },
+        get closed(): boolean {
+          return rawTx.closed;
+        },
+      };
+    },
+    executeMultiple(sql: string): Promise<void> {
+      return gate.run(() => raw.executeMultiple(sql));
+    },
+    sync(): Promise<Replicated> {
+      return gate.run(() => raw.sync());
+    },
+    close(): void {
+      raw.close();
+    },
+    reconnect(): void {
+      raw.reconnect();
+    },
+    get closed(): boolean {
+      return raw.closed;
+    },
+    get protocol(): string {
+      return raw.protocol;
+    },
+    [PROJECTION_RAW_CLIENT]: raw,
+  } as Client;
+}
+
 export class GatewayProjectionService {
+  private readonly db: Client;
+  private readonly ownerLockPath?: string;
+  private ownerLease?: LegacyConsumerOwnerLease;
   private started?: Promise<void>;
   private unsubscribe?: () => void;
   private unsubscribeRawLive?: () => void;
@@ -267,11 +410,13 @@ export class GatewayProjectionService {
   };
 
   constructor(
-    private readonly db: Client,
+    db: Client,
     private readonly connection: GatewayProjectionConnection,
     private readonly changeBus: GatewayChangeBus = gatewayChangeBus,
     options: GatewayProjectionServiceOptions = {},
   ) {
+    this.db = createServiceSerializedClient(db);
+    this.ownerLockPath = options.ownerLockPath;
     this.now = options.now ?? Date.now;
     this.retryInitialDelayMs = Math.max(1, options.retryInitialDelayMs ?? DEFAULT_RETRY_INITIAL_DELAY_MS);
     this.retryMaxDelayMs = Math.max(
@@ -326,7 +471,7 @@ export class GatewayProjectionService {
       reclaimedPagesTotal: 0,
       lastPruneError: null,
     };
-    this.consumer = new GatewayProjectionConsumer(db, {
+    this.consumer = new GatewayProjectionConsumer(this.db, {
       ack: (ack) => Promise.resolve(connection.ackProjection(ack)),
     }, {
       skipClassAProjectionEventLog: options.skipClassAProjectionEventLog ?? true,
@@ -397,13 +542,30 @@ export class GatewayProjectionService {
   }
 
   start(): Promise<void> {
-    this.started ??= this.startOnce();
+    if (!this.started) {
+      const pending = this.startOnce().catch((error) => {
+        if (this.started === pending) this.started = undefined;
+        this.ownerLease?.release();
+        this.ownerLease = undefined;
+        throw error;
+      });
+      this.started = pending;
+    }
     return this.started;
   }
 
   private async startOnce(): Promise<void> {
+    this.ownerLease = await acquireLegacyConsumerOwnership({
+      db: this.db,
+      ...(this.ownerLockPath ? { ownerLockPath: this.ownerLockPath } : {}),
+    });
+    if (this.closed) {
+      this.ownerLease.release();
+      this.ownerLease = undefined;
+      return;
+    }
     try {
-      const cursor = await getProjectionCursor(this.db, "daemon");
+      const cursor = await readDurableProjectionCursor(this.db, "daemon");
       if (cursor && this.state.daemonEpoch === null) {
         this.state.daemonEpoch = cursor.daemonEpoch;
         this.state.throughSeq = cursor.throughSeq;
@@ -689,6 +851,7 @@ export class GatewayProjectionService {
       getProjectionEventsMetrics(this.db),
     ]);
     this.storageMetrics.dbBytes = storage.dbBytes;
+    this.storageMetrics.walBytes = storage.walBytes ?? null;
     this.storageMetrics.freelistBytes = storage.freelistBytes;
     this.storageMetrics.autoVacuum = storage.autoVacuum;
     this.storageMetrics.reclaimNeedsVacuum =
@@ -735,6 +898,9 @@ export class GatewayProjectionService {
     const result = await reconcileDurableAgents(this.db, this.fetchDurableAgentIds, {
       now: this.now,
       shouldAbort: () => this.closed,
+      onDropAgent: (agentId) => {
+        this.nowStore?.removeIdentity(agentId, this.now(), true);
+      },
     });
     if (!this.closed && result.status === "ok" && result.droppedAgentIds.length > 0) {
       this.changeBus.publish("runtime-snapshots");
@@ -789,6 +955,7 @@ export class GatewayProjectionService {
 
   private async executeStartupDurableDrain(): Promise<void> {
     try {
+      this.ownerLease?.assertStillAllowed();
       const summary = await this.consumer.drainDurableObligations({
         includeFailed: true,
         shouldStop: () => this.closed,
@@ -919,6 +1086,7 @@ export class GatewayProjectionService {
     if (this.hasPendingDurableObligations) {
       if (this.closed && this.state.status === "degraded") return;
       try {
+        this.ownerLease?.assertStillAllowed();
         const summary = await this.consumer.drainDurableObligations({
           includeFailed: false,
           shouldStop: () => this.closed,
@@ -1012,10 +1180,10 @@ export class GatewayProjectionService {
       listProjectedRemoteAgents(this.db).catch(() => []),
       this.db
         .execute(
-          `SELECT t.thread_id, t.name, tm.agent_id, i.name AS agent_name
-           FROM thread_members tm
-           JOIN threads t ON t.thread_id = tm.thread_id
-           LEFT JOIN identities i ON i.agent_id = tm.agent_id
+          `SELECT t.thread_id, t.name, tm.agent_id, COALESCE(d.name, tm.session_name) AS agent_name
+           FROM core_shared_thread_members_v1 tm
+           JOIN core_shared_threads_v1 t ON t.thread_id = tm.thread_id
+           LEFT JOIN identities_directory_v1 d ON d.agent_id = tm.agent_id
            WHERE tm.left_at IS NULL`,
         )
         .catch(() => ({ rows: [] })),
@@ -1047,33 +1215,53 @@ export class GatewayProjectionService {
   private async hydrateNowStoreFromDbFallback(): Promise<void> {
     if (!this.nowStore || this.nowStore.hydrated) return;
     const [idRows, rtRows] = await Promise.all([
-      this.db.execute("SELECT agent_id, name, owner, role, tier, metadata_json, updated_at FROM identities"),
       this.db.execute(
-        `SELECT runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key,
-                status, started_at, updated_at, model_report_revision, model_report_json,
-                supervision_revision, supervision_report_json
-         FROM runtime_descriptors`,
+        `SELECT d.agent_id, d.name, d.tier, d.updated_at, m.metadata_json
+         FROM identities_directory_v1 d
+         LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id`,
+      ),
+      this.db.execute(
+        `SELECT r.runtime_id, r.agent_id,
+                COALESCE(
+                  r.session_id,
+                  CASE WHEN lower(COALESCE(r.status, 'stopped')) NOT IN ('stopped', 'offline')
+                       THEN d.active_session_id
+                       ELSE NULL END
+                ) AS session_id,
+                r.harness, r.mode, r.backend, s.cwd,
+                r.status, r.started_at, r.updated_at,
+                r.model_report_revision, r.model_report_json,
+                r.supervision_revision, r.supervision_report_json
+         FROM core_shared_runtime_status_v1 r
+         LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
+         LEFT JOIN core_shared_sessions_v1 s ON s.session_id = r.runtime_id`,
       ),
     ]);
     if (this.nowStore.hydrated || this.closed) return;
     for (const row of idRows.rows) {
       let metadata: Record<string, unknown> = {};
       try {
-        metadata = JSON.parse(String(row.metadata_json)) as Record<string, unknown>;
+        if (row.metadata_json) {
+          metadata = JSON.parse(String(row.metadata_json)) as Record<string, unknown>;
+        }
       } catch {
         metadata = {};
       }
+      const numericUpdated = Number(row.updated_at);
+      const updatedAt = Number.isFinite(numericUpdated)
+        ? numericUpdated
+        : Date.parse(String(row.updated_at ?? "")) || this.now();
       this.nowStore.upsertIdentity(
         {
           agentId: String(row.agent_id),
           name: row.name ? String(row.name) : undefined,
-          owner: row.owner ? String(row.owner) : undefined,
-          role: row.role ? String(row.role) : undefined,
+          owner: typeof metadata.owner === "string" ? metadata.owner : undefined,
+          role: typeof metadata.role === "string" ? metadata.role : undefined,
           tier: row.tier ? String(row.tier) : undefined,
           metadata,
           accessGrants: metadata.accessGrants,
         },
-        Number(row.updated_at ?? this.now()),
+        updatedAt,
         false,
       );
     }
@@ -1082,10 +1270,36 @@ export class GatewayProjectionService {
       let supervisionReport: unknown;
       try {
         if (row.model_report_json) modelReport = JSON.parse(String(row.model_report_json));
-      } catch {}
+      } catch (err) {
+        emitGatewayLog({
+          level: "warn",
+          event: "projection.hydrate.invalid_json",
+          summary: `failed to parse model_report_json during runtime hydration: ${formatErrorForLog(err)}`,
+          outcome: "fail",
+          agent: String(row.agent_id),
+          session_id: row.session_id ? String(row.session_id) : undefined,
+          data: {
+            column: "model_report_json",
+            runtime_id: String(row.runtime_id),
+          },
+        });
+      }
       try {
         if (row.supervision_report_json) supervisionReport = JSON.parse(String(row.supervision_report_json));
-      } catch {}
+      } catch (err) {
+        emitGatewayLog({
+          level: "warn",
+          event: "projection.hydrate.invalid_json",
+          summary: `failed to parse supervision_report_json during runtime hydration: ${formatErrorForLog(err)}`,
+          outcome: "fail",
+          agent: String(row.agent_id),
+          session_id: row.session_id ? String(row.session_id) : undefined,
+          data: {
+            column: "supervision_report_json",
+            runtime_id: String(row.runtime_id),
+          },
+        });
+      }
       const status = String(row.status ?? "stopped");
       this.nowStore.upsertRuntime(
         {
@@ -1232,24 +1446,15 @@ export class GatewayProjectionService {
         this.nowStore.bumpAuthRevision("evt.grant.audit");
       }
     }
-    const rowRes = await this.db
-      .execute({
-        sql: `SELECT de.seq, de.topic, dq.durable_epoch
-              FROM durable_events de
-              JOIN durable_queue_meta dq ON dq.id = 1
-              WHERE de.event_id = ? LIMIT 1`,
-        args: [event.eventId],
-      })
-      .catch(() => ({ rows: [] }));
-    const row = rowRes.rows[0];
-    if (row) {
+    const durableTopic = durableTopicForKind(event.kind);
+    if (durableTopic) {
       const committed = {
-        seq: Number(row.seq),
-        durableEpoch: String(row.durable_epoch),
+        seq: event.seq,
+        durableEpoch: event.daemonEpoch,
         eventId: event.eventId,
         daemonEpoch: event.daemonEpoch,
         daemonSeq: event.seq,
-        topic: String(row.topic),
+        topic: durableTopic,
         kind: event.kind,
         occurredAt: event.occurredAt,
         payload,
@@ -1291,6 +1496,8 @@ export class GatewayProjectionService {
       this.hotCacheConsumer = undefined;
     }
     await Promise.allSettled([this.pumping, this.reconcileRunning, this.pruneRunning]);
+    this.ownerLease?.release();
+    this.ownerLease = undefined;
   }
 }
 
@@ -1333,6 +1540,11 @@ function projectionChangeKeys(event: CanonicalProjectionEvent): string[] {
     addKey(keys, "runtime", payload.runtimeId);
     addKey(keys, "agent-runtimes", payload.agentId);
     return keys;
+  }
+  if (event.kind === "delivery.settled") {
+    if (!event.payload || typeof event.payload !== "object" || Array.isArray(event.payload)) return [];
+    const state = (event.payload as Record<string, unknown>).state;
+    return state === "error" || state === "unknown" ? ["notifications"] : [];
   }
   if (event.kind !== "message.accepted" && event.kind !== "notification.emitted") return [];
   if (!event.payload || typeof event.payload !== "object" || Array.isArray(event.payload)) return [];
@@ -1385,7 +1597,7 @@ async function publishProjectionPushEvents(
     if (startedAt === undefined) {
       const row = (
         await db.execute({
-          sql: "SELECT started_at, updated_at FROM runtime_descriptors WHERE runtime_id = ? LIMIT 1",
+          sql: "SELECT started_at, updated_at FROM core_shared_runtime_status_v1 WHERE runtime_id = ? LIMIT 1",
           args: [runtimeId],
         })
       ).rows[0];
@@ -1428,7 +1640,18 @@ async function publishProjectionPushEvents(
       ? undefined
       : (
           await db.execute({
-            sql: "SELECT agent_id, session_id, started_at, updated_at FROM runtime_descriptors WHERE runtime_id = ? LIMIT 1",
+            sql: `SELECT r.agent_id,
+                         COALESCE(
+                           r.session_id,
+                           CASE WHEN lower(COALESCE(r.status, 'stopped')) NOT IN ('stopped', 'offline')
+                                THEN d.active_session_id
+                                ELSE NULL END
+                         ) AS session_id,
+                         r.started_at, r.updated_at
+                  FROM core_shared_runtime_status_v1 r
+                  LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
+                  WHERE r.runtime_id = ?
+                  LIMIT 1`,
             args: [runtimeId],
           })
         ).rows[0];
@@ -1532,7 +1755,14 @@ export function startGatewayProjectionService(
     endpointRetryTimer.unref?.();
     return Promise.resolve(undefined);
   }
-  processService = startProcessService(options, connection);
+  const pending = startProcessService(options, connection).catch((error) => {
+    if (processService === pending) {
+      processService = undefined;
+      activeService = undefined;
+    }
+    throw error;
+  });
+  processService = pending;
   return processService;
 }
 
@@ -1565,9 +1795,13 @@ async function startProcessService(
     resyncProjections: () => connection.resyncProjections?.(),
     close: () => undefined,
   };
+  const storeClient = await getGatewayStore();
+  if (process.env.VITEST !== "true") {
+    bindGatewayStreamDb(storeClient, getSharedGatewayStreamDb());
+  }
   const hotCache = options.hotCache ?? getGatewayHotCache();
   const service = new GatewayProjectionService(
-    await getGatewayStore(),
+    storeClient,
     projectionConnection,
     gatewayChangeBus,
     {

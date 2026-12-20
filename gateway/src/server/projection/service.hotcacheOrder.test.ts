@@ -9,8 +9,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { removeTempPath } from "../../test/removeTempPath";
-import { migrateGatewayStore } from "../store/migrations";
+import { bootstrapGatewayCutoverTestDb } from "../read/tests/sharedViewTestSchema";
 import { HotCacheStore } from "../recording/hotCacheSqlite";
+import { getInMemoryProjectionCursor, getInMemoryProjectionGaps } from "./apply";
 import type { ProjectionFrame } from "./consumer";
 import { GatewayProjectionService } from "./service";
 
@@ -37,7 +38,7 @@ describe("projection order across the hot-cache and Class A paths", () => {
     const dbPath = join(tmpdir(), `nexus-gateway-order-${randomUUID()}.db`);
     const db = createClient({ url: `file:${dbPath}` });
     clients.push(db); paths.push(dbPath);
-    await migrateGatewayStore(db);
+    await bootstrapGatewayCutoverTestDb(db);
     let receive!: (frame: ProjectionFrame) => void;
     const acks: number[] = [];
     const service = new GatewayProjectionService(db, {
@@ -55,8 +56,8 @@ describe("projection order across the hot-cache and Class A paths", () => {
     receive(message(1));
     receive(identity(2));
     await new Promise((resolve) => setTimeout(resolve, 1000));
-    expect((await db.execute("SELECT after_seq, through_seq, reason FROM projection_gaps")).rows.map(r => ({ ...r }))).toEqual([]);
-    expect((await db.execute("SELECT through_seq FROM projection_cursors")).rows[0]?.through_seq).toBe(2);
+    expect(getInMemoryProjectionGaps(db)).toEqual([]);
+    expect(getInMemoryProjectionCursor(db, "daemon")?.throughSeq).toBe(2);
     expect(acks).toEqual([1, 2]);
   });
 
@@ -64,8 +65,8 @@ describe("projection order across the hot-cache and Class A paths", () => {
     const { db, acks, receive } = await start();
     for (let seq = 1; seq <= 40; seq++) receive(seq % 3 === 0 ? identity(seq) : message(seq));
     await new Promise((resolve) => setTimeout(resolve, 2500));
-    expect((await db.execute("SELECT count(*) AS n FROM projection_gaps")).rows[0]?.n).toBe(0);
-    expect((await db.execute("SELECT through_seq FROM projection_cursors")).rows[0]?.through_seq).toBe(40);
+    expect(getInMemoryProjectionGaps(db)).toHaveLength(0);
+    expect(getInMemoryProjectionCursor(db, "daemon")?.throughSeq).toBe(40);
     expect(acks).toEqual(Array.from({ length: 40 }, (_, i) => i + 1));
   });
 });

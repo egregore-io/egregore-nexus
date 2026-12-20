@@ -22,6 +22,14 @@ Ownership, human typing, draft preservation, questions and composer readiness st
 fence native writes. An actual subagent transcript/details view remains deferred,
 even if its footer advertises Escape to return. Delivery never navigates that view.
 
+Agy tray admission releases the composer lane. The bus obligation stays in
+dispatch until the native acceptance receipt, and only correlated model evidence
+confirms in-context delivery. A tall running-task tray can extend past the normal
+12-row tail when the closed composer, timestamped task rows, divider and busy
+footer are intact. Unknown screens never authorize a blind paste. Each pre-entry
+retry records a reason. The fifth consecutive deferral of one head also emits a
+delivery_stalled lifecycle event. Retries continue without a synthetic receipt.
+
 Headless ACP retains ordered messages in the Nexus queue until its authoritative
 main prompt boundary, draining multiple waiting bus messages as one nexus-batch.
 Subagent display/count is not a delivery gate. A provider that retains a parent
@@ -80,3 +88,27 @@ queue admission and drain facts, and the emitted key/RPC class. Do not retain
 transcript bodies or credentials in the report. A synthetic fake cannot certify
 provider behavior. No test prompt, interrupt or live service change is authorized
 by this document.
+
+## Proxy receipts
+
+A successful transport write is a dispatch. A proxy sighting with a client message ID
+confirms that ID within its session, even if an older dispatch is pending. Log any
+disagreement. An anonymous sighting alone cannot confirm a particular message.
+
+For an ordinary serialized ACP prompt, the daemon may fill a missing ID from the
+oldest unconfirmed write on that session and binding. Require a matching stop epoch,
+a sighting at or after submission and matching direct user text. The private proxy
+field `userTextSha256` hashes UTF-8 after trimming and collapsing horizontal spaces,
+tabs and NBSP per line and joining nonblank lines with LF. The fingerprint stays
+out of logs and downstream events. Never search past the head for matching text.
+For headed Claude an ordinary prompt is eligible only when it is the sole
+unsettled candidate on that binding. Pure system-reminder blocks can accompany
+one user text block. Images, tool results and additional user blocks disable
+inference. Discard retired attempts and earlier binding epochs before comparing
+IDs. Steers and other reorderable queues require independent identity evidence. Headed Claude also reports native receipts. Exact matches take
+precedence over normalized whitespace, and an extracted image marker alone cannot
+identify an attachment.
+
+A confirmed command advances only its own attempt. Retry the guarded update after
+claim settlement when a receipt arrived first. Replaying a stale queue snapshot
+must not make the confirmed item editable again.

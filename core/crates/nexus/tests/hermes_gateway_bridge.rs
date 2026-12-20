@@ -320,6 +320,7 @@ async fn hermes_gateway_bridge_delivers_batch_and_acks_on_surface() {
             body: "hello hermes".into(),
             truncated: false,
             auto_reply: false,
+            relay: None,
         }],
         threads: Vec::new(),
         dm_message_ids: vec![MessageId("m1".into())],

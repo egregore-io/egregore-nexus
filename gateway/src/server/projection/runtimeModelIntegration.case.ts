@@ -11,7 +11,7 @@ import { migrateGatewayStore } from "../store/migrations";
 import { parseRuntimeModelReport } from "./modelReport";
 import type { ProjectionFrame } from "./consumer";
 import { GatewayProjectionService } from "./service";
-import { openRuntimeModelSocket } from "./runtimeModelSocket.support";
+import { openRuntimeModelSocket } from "./tests/runtimeModelSocket";
 
 const payload = z.object({
   runtimeId: z.string().min(1), agentId: z.string().min(1), harness: z.string().min(1),

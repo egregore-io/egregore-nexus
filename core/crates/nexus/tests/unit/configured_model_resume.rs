@@ -57,70 +57,25 @@ fn fixture() -> (SessionRow, AgentRuntimeRow) {
 }
 
 #[test]
-fn retained_native_resume_hint_accepts_inactive_bound_observation() {
-    let (row, stored) = fixture();
-    let hint = retained_acp_resume_model(
-        &row,
-        &stored,
-        "native-root",
-        &nexus_harness_codex::CodexAdapter::model_reporting_profile(),
-        false,
-    )
-    .unwrap()
-    .unwrap();
+fn explicit_acp_resume_model_only_restores_explicit_user_picks() {
+    let profile = nexus_harness_codex::CodexAdapter::model_reporting_profile();
+    assert!(
+        explicit_acp_resume_model("native-root", &profile, None)
+            .unwrap()
+            .is_none(),
+        "no explicit pick must leave CODEX_CONFIG.model unset so harness default applies"
+    );
+    assert!(
+        explicit_acp_resume_model("native-root", &profile, Some("   "))
+            .unwrap()
+            .is_none(),
+        "blank explicit pick must leave CODEX_CONFIG.model unset"
+    );
+    let hint = explicit_acp_resume_model("native-root", &profile, Some("restored-sol"))
+        .unwrap()
+        .unwrap();
     assert_eq!(hint.native_session_id(), "native-root");
     assert_eq!(hint.model_id(), "restored-sol");
-    let mut legacy = row.clone();
-    legacy.transport = None;
-    assert_eq!(
-        retained_acp_resume_model(
-            &legacy,
-            &stored,
-            "native-root",
-            &nexus_harness_codex::CodexAdapter::model_reporting_profile(),
-            false,
-        )
-        .unwrap()
-        .unwrap()
-        .model_id(),
-        "restored-sol",
-        "canonical ACP plus exact native history permits stale NULL compatibility transport"
-    );
-    for conflicting in ["pty", "codex-appserver", "opencode-plugin", "unknown"] {
-        let mut foreign = stored.clone();
-        foreign.transport = Some(conflicting.into());
-        assert!(retained_acp_resume_model(
-            &legacy,
-            &foreign,
-            "native-root",
-            &nexus_harness_codex::CodexAdapter::model_reporting_profile(),
-            false,
-        )
-        .is_err());
-    }
-    let mut conflicting_row = legacy.clone();
-    conflicting_row.transport = Some("unknown".into());
-    assert!(retained_acp_resume_model(
-        &conflicting_row,
-        &stored,
-        "native-root",
-        &nexus_harness_codex::CodexAdapter::model_reporting_profile(),
-        false,
-    )
-    .is_err());
-    let mut interrupted = stored.clone();
-    interrupted.model_report.as_mut().unwrap().configured = ModelEvidenceSlot::Unknown {
-        capability: ModelEvidenceCapability::Supported,
-        reason: Some(nexus_contracts::ModelUnknownReason::ObserverReplaced),
-    };
-    assert!(retained_acp_resume_model(
-        &legacy,
-        &interrupted,
-        "native-root",
-        &nexus_harness_codex::CodexAdapter::model_reporting_profile(),
-        false,
-    )
-    .is_err());
     let no_opt_in = nexus_agent::adapter::AdapterModelReportingProfile::new(
         nexus_contracts::ModelReportBackend::new("codex.acp").unwrap(),
         ModelEvidenceCapability::Supported,
@@ -133,82 +88,21 @@ fn retained_native_resume_hint_accepts_inactive_bound_observation() {
     )
     .unwrap();
     assert!(
-        retained_acp_resume_model(&row, &stored, "native-root", &no_opt_in, false)
+        explicit_acp_resume_model("native-root", &no_opt_in, Some("restored-sol"))
             .unwrap()
             .is_none(),
         "reporting alone never enables restoration"
     );
-    assert!(
-        !stored.model_report.as_ref().unwrap().observer_active,
-        "stopped evidence stays inactive, never rewritten as current"
-    );
-}
-
-#[test]
-fn retained_native_resume_hint_rejects_foreign_unobserved_or_stale_authority() {
-    let (row, original) = fixture();
-    let profile = nexus_harness_codex::CodexAdapter::model_reporting_profile();
-    let valid = |row: &SessionRow, stored: &AgentRuntimeRow| {
-        matches!(
-            retained_acp_resume_model(row, stored, "native-root", &profile, false),
-            Ok(Some(_))
-        )
-    };
-    for mutate in [
-        |s: &mut AgentRuntimeRow| s.agent_id = "foreign".into(),
-        |s: &mut AgentRuntimeRow| s.runtime_id = "s_foreign".into(),
-        |s: &mut AgentRuntimeRow| s.harness = "claude".into(),
-        |s: &mut AgentRuntimeRow| s.transport = Some("pty".into()),
-        |s: &mut AgentRuntimeRow| s.model_report_revision = 9,
-        |s: &mut AgentRuntimeRow| s.model_observer_token = Some("unrelated-owner".into()),
-        |s: &mut AgentRuntimeRow| s.model_observer_sequence = 2,
-        |s: &mut AgentRuntimeRow| s.model_report = None,
-        |s: &mut AgentRuntimeRow| {
-            s.model_report.as_mut().unwrap().configured = ModelEvidenceSlot::Unknown {
-                capability: ModelEvidenceCapability::Supported,
-                reason: None,
-            }
-        },
-        |s: &mut AgentRuntimeRow| {
-            s.model_report.as_mut().unwrap().backend =
-                nexus_contracts::ModelReportBackend::new("claude.acp").unwrap()
-        },
-    ] {
-        let mut stored = original.clone();
-        mutate(&mut stored);
-        assert!(!valid(&row, &stored));
-    }
-    let mut wrong_row = row.clone();
-    wrong_row.harness_session_id = Some("foreign-native".into());
-    assert!(!valid(&wrong_row, &original));
-    for (root, source, model) in [
-        ("foreign-native", "codex.acp.config_options", "restored-sol"),
-        ("native-root", "foreign.source", "restored-sol"),
-        ("native-root", "codex.acp.config_options", ""),
-    ] {
-        let mut stored = original.clone();
-        let ModelEvidenceSlot::Observed { observation, .. } =
-            &mut stored.model_report.as_mut().unwrap().configured
-        else {
-            unreachable!()
-        };
-        observation.native_session_id = Some(root.into());
-        observation.source = nexus_contracts::ModelObservationSource::new(source).unwrap();
-        observation.model_id = model.into();
-        assert!(!valid(&row, &stored));
-    }
 }
 
 #[test]
 fn legacy_row_root_is_the_same_root_used_for_capture_and_native_load() {
-    let (row, stored) = fixture();
+    let (row, _stored) = fixture();
     let root = selected_acp_resume_root(&row, None).unwrap().unwrap();
-    let hint = retained_acp_resume_model(
-        &row,
-        &stored,
+    let hint = explicit_acp_resume_model(
         &root,
         &nexus_harness_codex::CodexAdapter::model_reporting_profile(),
-        false,
+        Some("restored-sol"),
     )
     .unwrap()
     .unwrap();
@@ -225,42 +119,6 @@ fn legacy_row_root_is_the_same_root_used_for_capture_and_native_load() {
             .unwrap()
             .unwrap(),
         root
-    );
-}
-
-#[test]
-fn no_history_and_ordinary_awaiting_metadata_are_not_failed_restore_claims() {
-    let (row, mut stored) = fixture();
-    let profile = nexus_harness_codex::CodexAdapter::model_reporting_profile();
-    stored.model_report = None;
-    stored.model_report_revision = 0;
-    assert!(
-        retained_acp_resume_model(&row, &stored, "native-root", &profile, false)
-            .unwrap()
-            .is_none()
-    );
-    let mut legacy = row.clone();
-    legacy.transport = None;
-    stored.transport = None;
-    assert!(retained_acp_resume_model(&legacy, &stored, "native-root", &profile, false).is_err());
-    assert!(
-        retained_acp_resume_model(&legacy, &stored, "native-root", &profile, true)
-            .unwrap()
-            .is_none()
-    );
-    let (_, original) = fixture();
-    stored = original;
-    stored.transport = None;
-    assert!(retained_acp_resume_model(&legacy, &stored, "native-root", &profile, true).is_err());
-    stored.transport = row.transport.clone();
-    stored.model_report.as_mut().unwrap().configured = ModelEvidenceSlot::Unknown {
-        capability: ModelEvidenceCapability::Supported,
-        reason: Some(nexus_contracts::ModelUnknownReason::AwaitingNativeMetadata),
-    };
-    assert!(
-        retained_acp_resume_model(&row, &stored, "native-root", &profile, false)
-            .unwrap()
-            .is_none()
     );
 }
 
@@ -338,7 +196,7 @@ async fn resume_store_fixture() -> (
 }
 
 #[tokio::test]
-async fn failed_restore_claim_and_buffered_native_astra_refuse_second_store_planner_attempt() {
+async fn failed_restore_claim_and_buffered_native_astra_never_pin_observed_model() {
     use nexus_contracts::model_report::{
         ModelEvidenceField, ModelEvidenceValue, ModelObservationSink, NativeModelUpdate,
     };
@@ -347,10 +205,6 @@ async fn failed_restore_claim_and_buffered_native_astra_refuse_second_store_plan
         let (store, reporting, row, profile) = resume_store_fixture().await;
         let repo = AgentRuntimes::new(&store);
         let before = repo.find_by_runtime_id("s_resume").await.unwrap().unwrap();
-        let first = retained_acp_resume_model(&row, &before, "native-root", &profile, false)
-            .unwrap()
-            .unwrap();
-        assert_eq!(first.model_id(), "restored-sol");
         let claim = reporting
             .reserve_adapter_for_resume(
                 nexus_contracts::AgentId("a_resume".into()),
@@ -396,10 +250,13 @@ async fn failed_restore_claim_and_buffered_native_astra_refuse_second_store_plan
         ));
         assert!(after_failure.model_observer_token.is_none());
         assert!(!after_failure.model_report.as_ref().unwrap().observer_active);
+        // Under T-536, an observed/ObserverReplaced report never blocks resume and
+        // never injects CODEX_CONFIG.model unless an explicit user pick exists.
         assert!(
-            retained_acp_resume_model(&row, &after_failure, "native-root", &profile, false)
-                .is_err(),
-            "second planner must refuse BEFORE spawning Astra or session/new"
+            explicit_acp_resume_model("native-root", &profile, None)
+                .unwrap()
+                .is_none(),
+            "without an explicit pick, resume must allow harness default instead of refusing"
         );
         reporting
             .shutdown(std::time::Duration::from_secs(2))
@@ -2203,85 +2060,41 @@ async fn fu2_explicit_expected_key_refuses_unobserved_rootless_and_accepts_obser
     }
 }
 
-#[test]
-fn headed_codex_to_headless_acp_confirms_model_from_appserver_report_and_rollout() {
-    let (mut row, mut stored) = fixture();
+#[tokio::test]
+async fn headless_codex_resume_ignores_observed_report_and_rollout_unless_explicit_pick() {
+    use nexus_harness_codex::storage::CodexRuntimeStateRepo;
+
+    let (store, reporting, row, profile) = resume_store_fixture().await;
     let thread_id = "019f575c-727f-77c0-a93d-65d4c1181537";
-    row.harness_session_id = Some(thread_id.into());
-    row.transport = Some("acp".into());
-    stored.transport = Some("acp".into());
-    stored.model_report_revision = 119714;
-    stored.model_report = Some(
-        serde_json::from_value(serde_json::json!({
-            "backend": "codex.appserver",
-            "observerActive": false,
-            "reportRevision": 119714,
-            "configured": {
-                "status": "observed",
-                "capability": "supported",
-                "observation": {
-                    "modelId": "gpt-6.3-astra",
-                    "providerId": "openai",
-                    "source": "codex.appserver.thread",
-                    "observedAt": 1797100894714u64,
-                    "nativeSessionId": thread_id
-                }
-            },
-            "turnSelected": {"status": "unknown", "capability": "unverified"},
-            "responseReported": {"status": "unknown", "capability": "unverified"}
-        }))
-        .unwrap(),
-    );
+    let repo = CodexRuntimeStateRepo::new(&store);
 
-    let profile = nexus_harness_codex::CodexAdapter::model_reporting_profile();
-    let hint = retained_acp_resume_model(&row, &stored, thread_id, &profile, false)
-        .expect("headed codex appserver report must confirm model on headless ACP switch")
-        .expect("confirmed model expected");
-    assert_eq!(hint.native_session_id(), thread_id);
-    assert_eq!(hint.model_id(), "gpt-6.3-astra");
-
-    // Inconclusive headed report (ObserverReplaced) falls back to the native rollout turn_context
-    // when a matching rollout exists, and fails closed when no rollout evidence exists.
-    let mut inconclusive = stored.clone();
-    inconclusive.model_report.as_mut().unwrap().configured = ModelEvidenceSlot::Unknown {
-        capability: ModelEvidenceCapability::Supported,
-        reason: Some(nexus_contracts::ModelUnknownReason::ObserverReplaced),
-    };
+    // No explicit pick persisted -> even though store has observed model_report.configured
+    // ("restored-sol"), explicit_model is None and resume must NOT pin a model.
+    assert_eq!(repo.find_explicit_model(&row.session_id).await.unwrap(), None);
     assert!(
-        retained_acp_resume_model_with_codex_homes(
-            &row,
-            &inconclusive,
-            thread_id,
-            &profile,
-            false,
-            &[],
-        )
-        .is_err(),
-        "must fail closed when neither report nor rollout provides model evidence"
+        explicit_acp_resume_model(thread_id, &profile, None)
+            .unwrap()
+            .is_none()
     );
 
-    let tmp = tempfile::tempdir().unwrap();
-    let sessions = tmp.path().join("sessions/2026/07/13");
-    std::fs::create_dir_all(&sessions).unwrap();
-    let rollout_path = sessions.join(format!("rollout-2026-07-13T01-25-04-{thread_id}.jsonl"));
-    std::fs::write(
-        &rollout_path,
-        concat!(
-            "{\"type\":\"session_meta\",\"payload\":{\"id\":\"019f575c-727f-77c0-a93d-65d4c1181537\"}}\n",
-            "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.3-astra\",\"effort\":\"high\"}}\n",
-        ),
-    )
-    .unwrap();
-    let from_rollout = retained_acp_resume_model_with_codex_homes(
-        &row,
-        &inconclusive,
-        thread_id,
-        &profile,
-        false,
-        &[tmp.path().to_path_buf()],
-    )
-    .expect("rollout turn_context must confirm model when headed report is inconclusive")
-    .expect("rollout model expected");
-    assert_eq!(from_rollout.native_session_id(), thread_id);
-    assert_eq!(from_rollout.model_id(), "gpt-6.3-astra");
+    // Persisting an explicit user pick (with optional [effort] suffix) normalizes and survives resume.
+    repo.set_explicit_model(&row.session_id, Some("gpt-5.4-mini[high]"))
+        .await
+        .unwrap();
+    let stored_pick = repo.find_explicit_model(&row.session_id).await.unwrap();
+    assert_eq!(stored_pick.as_deref(), Some("gpt-5.4-mini"));
+    let hint = explicit_acp_resume_model(thread_id, &profile, stored_pick.as_deref())
+        .unwrap()
+        .expect("explicit user pick must produce resume hint");
+    assert_eq!(hint.native_session_id(), thread_id);
+    assert_eq!(hint.model_id(), "gpt-5.4-mini");
+
+    // Clearing explicit pick restores harness-default behavior.
+    repo.set_explicit_model(&row.session_id, None).await.unwrap();
+    assert_eq!(repo.find_explicit_model(&row.session_id).await.unwrap(), None);
+
+    reporting
+        .shutdown(std::time::Duration::from_secs(2))
+        .await
+        .unwrap();
 }

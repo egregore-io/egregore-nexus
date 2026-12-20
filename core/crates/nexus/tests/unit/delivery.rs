@@ -824,7 +824,7 @@ async fn multiline_quoted_and_tabbed_text_matches_after_line_normalisation() {
     // Claude's pasted-content envelope around the same text also matches.
     let enveloped = format!("<pasted_content id=\"p1\">\n{observed}\n</pasted_content id=\"p1\">");
     assert!(matches_submitted_prompt(expected, &enveloped));
-    // Rewritten or whitespace-collapsed text never confirms an untagged prompt receipt.
+    // The strict matcher still distinguishes the authored whitespace.
     let collapsed = "first line\n    \"quoted\" and 'single'\n    indented tabbed";
     assert!(!matches_submitted_prompt(expected, collapsed));
     assert!(!matches_submitted_prompt(
@@ -839,7 +839,7 @@ async fn multiline_quoted_and_tabbed_text_matches_after_line_normalisation() {
         completion
             .accept_transcript_inputs(&[transcript_row(collapsed, 10)])
             .await;
-        assert!(!pending.was_accepted());
+        assert!(pending.was_accepted());
         completion
             .accept_transcript_inputs(&[transcript_row(&enveloped, 20)])
             .await;
@@ -857,6 +857,104 @@ async fn multiline_quoted_and_tabbed_text_matches_after_line_normalisation() {
         .await;
     assert!(hooked.was_accepted());
     assert_eq!(observer.count.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn expanded_tabs_respect_enter_hook_and_transcript_fences() {
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let observer = Arc::new(CountAcceptance::default());
+    let pending = completion.register_accepted_input("review\tthis\nconfig", observer.clone());
+    let expanded = "review    this\nconfig";
+    completion.hold_receipts_until_enter(expanded, Arc::new(|| false));
+    completion
+        .accept_transcript_inputs(&[transcript_row(expanded, 5)])
+        .await;
+    assert!(!pending.was_accepted());
+    completion.release_receipts_after_enter(expanded);
+    let submit = native_hook("UserPromptSubmit", expanded, 1);
+    completion.observe_hooks(&[submit.clone()], Some(1), true);
+    assert!(completion.accept_native_user_input(&submit).await);
+    assert!(!pending.was_accepted());
+    completion
+        .accept_transcript_inputs(&[
+            transcript_row("review this config", 10),
+            transcript_row("review that\nconfig", 20),
+        ])
+        .await;
+    assert!(!pending.was_accepted());
+    completion
+        .accept_transcript_inputs(&[transcript_row(expanded, 30)])
+        .await;
+    assert!(pending.was_accepted());
+    assert_eq!(observer.count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn image_marker_does_not_identify_the_authored_attachment() {
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let observer = Arc::new(CountAcceptance::default());
+    let pending = completion.register_accepted_input("review /tmp/a.png", observer.clone());
+    let rewritten = "[Image #1]review";
+    let submit = native_hook("UserPromptSubmit", rewritten, 1);
+    completion.observe_hooks(&[submit], Some(1), true);
+    assert!(!pending.has_bound_receipt());
+    completion
+        .accept_transcript_inputs(&[transcript_row(rewritten, 10)])
+        .await;
+    assert!(!pending.was_accepted());
+    assert_eq!(observer.count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn exact_receipt_wins_over_a_whitespace_collision() {
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let observer = Arc::new(CountAcceptance::default());
+    let tab = completion.register_accepted_input("review\tthis", observer.clone());
+    let spaces = completion.register_accepted_input("review    this", observer.clone());
+    let submit = native_hook("UserPromptSubmit", "review    this", 1);
+    completion.observe_hooks(&[submit.clone()], Some(1), true);
+    assert!(spaces.has_bound_receipt());
+    assert!(!tab.has_bound_receipt());
+    completion
+        .accept_transcript_inputs(&[transcript_row("review    this", 10)])
+        .await;
+    assert!(spaces.was_accepted());
+    assert!(!tab.was_accepted());
+    assert_eq!(observer.count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn unhooked_exact_row_beats_hooked_normalized_candidate() {
+    let completion = Arc::new(ClaudeTurnCompletion::new(Some("native".into()), None));
+    let tab_observer = Arc::new(CountAcceptance::default());
+    let spaces_observer = Arc::new(CountAcceptance::default());
+    let tab = completion.register_accepted_input("review\tthis", tab_observer.clone());
+    let spaces = completion.register_accepted_input("review    this", spaces_observer.clone());
+
+    let submit = native_hook("UserPromptSubmit", "review\tthis", 1);
+    completion.observe_hooks(&[submit], Some(1), true);
+    assert!(tab.has_bound_receipt());
+    assert!(!spaces.has_bound_receipt());
+
+    // The first row and its replay can credit only the exact registration.
+    let row = transcript_row("review    this", 10);
+    for _ in 0..2 {
+        completion
+            .accept_transcript_inputs(std::slice::from_ref(&row))
+            .await;
+        assert!(spaces.was_accepted());
+        assert!(!tab.was_accepted());
+        assert_eq!(spaces_observer.count.load(Ordering::SeqCst), 1);
+        assert_eq!(tab_observer.count.load(Ordering::SeqCst), 0);
+    }
+
+    // A distinct row may still credit the hooked registration by normalization.
+    completion
+        .accept_transcript_inputs(&[transcript_row("review this", 20)])
+        .await;
+    assert!(tab.was_accepted());
+    assert_eq!(tab_observer.count.load(Ordering::SeqCst), 1);
+    assert_eq!(spaces_observer.count.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

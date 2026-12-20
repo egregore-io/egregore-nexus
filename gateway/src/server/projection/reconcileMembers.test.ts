@@ -8,41 +8,58 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { handleWs } from "../agui/ws.mjs";
 import type { DaemonIpcRequest } from "../daemon/ipc";
-import { canonicalMembers, canonicalRuntimes, canonicalThreads } from "../read/canonical";
+import { createGatewayNowStore } from "../now/nowStore.mjs";
+import { canonicalMembers, canonicalRuntimes } from "../read/canonical";
+import {
+  bootstrapGatewayCutoverTestDb,
+  seedSharedIdentity,
+  seedSharedMessage,
+  seedSharedRuntime,
+  seedSharedThread,
+  seedSharedThreadMember,
+  seedSharedTopic,
+  seedSharedTopicSubscription,
+} from "../read/tests/sharedViewTestSchema";
 import { gatewayChangeBus, GatewayChangeBus } from "../store/changeBus";
-import { migrateGatewayStore } from "../store/migrations";
 import type { ProjectionFrame } from "./consumer";
 import { fetchDaemonDurableAgentIds, reconcileDurableAgents } from "./reconcileMembers";
 import { GatewayProjectionService } from "./service";
 
 async function seedReconcileFixture(db: Client) {
-  await migrateGatewayStore(db);
-  await db.batch([
-    `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at) VALUES
-      ('a_orbit', 'orbit', NULL, 'agent', 'agent', '{"project":"default","kind":"agent"}', 100),
-      ('a_live', 'alpha', NULL, 'agent', 'agent', '{"project":"default","kind":"agent"}', 100),
-      ('a_offline', 'grace', NULL, 'agent', 'agent', '{"project":"ops","kind":"local.agent"}', 100),
-      ('a_human_meta', 'operator', NULL, 'admin', 'admin', '{"project":"default","kind":"human"}', 100),
-      ('a_human_role', 'owner', NULL, 'human', 'admin', '{}', 100),
-      ('local-operator', 'Local Operator', NULL, NULL, 'admin', '{}', 100)`,
-    `INSERT INTO runtime_descriptors
-      (runtime_id, agent_id, session_id, harness, mode, status, updated_at) VALUES
-      ('s_012345678667b818eb37376aa5a3c47f', 'a_orbit', 's_012345678667b818eb37376aa5a3c47f', 'codex', 'headless', 'stopped', 100),
-      ('r_live', 'a_live', 's_live', 'codex', 'headed', 'online', 100),
-      ('r_offline', 'a_offline', 's_offline', 'claude', 'headless', 'stopped', 100)`,
-    `INSERT INTO threads (thread_id, name, archived_at, created_at, updated_at) VALUES
-      ('t_main', 'main', NULL, 100, 100)`,
-    `INSERT INTO thread_members (thread_id, agent_id, joined_at, left_at) VALUES
-      ('t_main', 'a_orbit', 100, NULL),
-      ('t_main', 'a_live', 100, NULL)`,
-    `INSERT INTO topics (topic, created_at, updated_at) VALUES ('builds', 100, 100)`,
-    `INSERT INTO topic_subscriptions (topic, agent_id, group_name, cursor, created_at, updated_at) VALUES
-      ('builds', 'a_orbit', NULL, '0', 100, 100),
-      ('builds', 'a_live', NULL, '0', 100, 100)`,
-    `INSERT INTO bus_messages
-      (message_id, kind, from_name, from_agent_id, body, provenance_json, created_at) VALUES
-      ('m_orbit_history', 'dm', 'orbit', 'a_orbit', 'retained orbit message', '{}', 100)`,
-  ], "write");
+  await bootstrapGatewayCutoverTestDb(db);
+  await seedSharedIdentity(db, { agentId: "a_orbit", name: "orbit", tier: "agent", metadata: { project: "default", kind: "agent", role: "agent" }, updatedAt: 100 });
+  await seedSharedIdentity(db, { agentId: "a_live", name: "alpha", tier: "agent", metadata: { project: "default", kind: "agent", role: "agent" }, updatedAt: 100 });
+  await seedSharedIdentity(db, { agentId: "a_offline", name: "grace", tier: "agent", metadata: { project: "ops", kind: "local.agent", role: "agent" }, updatedAt: 100 });
+  await seedSharedIdentity(db, { agentId: "a_human_meta", name: "operator", tier: "admin", metadata: { project: "default", kind: "human", role: "admin" }, updatedAt: 100 });
+  await seedSharedIdentity(db, { agentId: "a_human_role", name: "owner", tier: "admin", metadata: { role: "human" }, updatedAt: 100 });
+  await seedSharedIdentity(db, { agentId: "local-operator", name: "Local Operator", tier: "admin", metadata: {}, updatedAt: 100 });
+
+  await seedSharedRuntime(db, { runtimeId: "s_012345678667b818eb37376aa5a3c47f", agentId: "a_orbit", sessionId: "s_012345678667b818eb37376aa5a3c47f", harness: "codex", mode: "headless", status: "stopped", updatedAt: 100 });
+  await seedSharedRuntime(db, { runtimeId: "r_live", agentId: "a_live", sessionId: "s_live", harness: "codex", mode: "headed", status: "online", updatedAt: 100 });
+  await seedSharedRuntime(db, { runtimeId: "r_offline", agentId: "a_offline", sessionId: "s_offline", harness: "claude", mode: "headless", status: "stopped", updatedAt: 100 });
+
+  await seedSharedThread(db, { threadId: "t_main", name: "main", createdAt: 100, updatedAt: 100 });
+  await seedSharedThreadMember(db, { threadId: "t_main", agentId: "a_orbit", joinedAt: 100 });
+  await seedSharedThreadMember(db, { threadId: "t_main", agentId: "a_live", joinedAt: 100 });
+
+  await seedSharedTopic(db, { topic: "builds", createdAt: 100, updatedAt: 100 });
+  await seedSharedTopicSubscription(db, { topic: "builds", agentId: "a_orbit", cursor: "0", createdAt: 100, updatedAt: 100 });
+  await seedSharedTopicSubscription(db, { topic: "builds", agentId: "a_live", cursor: "0", createdAt: 100, updatedAt: 100 });
+
+  await seedSharedMessage(db, { messageId: "m_orbit_history", kind: "thread", threadId: "t_orbit", fromName: "orbit", fromAgentId: "a_orbit", toName: "t_orbit", body: "retained orbit message", createdAt: 100 });
+}
+
+function hydrateNowStoreFixture(nowStore: ReturnType<typeof createGatewayNowStore>) {
+  nowStore.upsertIdentity({ agentId: "a_orbit", name: "orbit", tier: "agent", metadata: { project: "default", kind: "agent" } }, 100, false);
+  nowStore.upsertIdentity({ agentId: "a_live", name: "alpha", tier: "agent", metadata: { project: "default", kind: "agent" } }, 100, false);
+  nowStore.upsertIdentity({ agentId: "a_offline", name: "grace", tier: "agent", metadata: { project: "ops", kind: "local.agent" } }, 100, false);
+  nowStore.upsertIdentity({ agentId: "a_human_meta", name: "operator", tier: "admin", metadata: { project: "default", kind: "human" } }, 100, false);
+  nowStore.upsertIdentity({ agentId: "a_human_role", name: "owner", tier: "admin", role: "human", metadata: {} }, 100, false);
+  nowStore.upsertIdentity({ agentId: "local-operator", name: "Local Operator", tier: "admin", metadata: {} }, 100, false);
+  nowStore.upsertRuntime({ runtimeId: "s_012345678667b818eb37376aa5a3c47f", agentId: "a_orbit", sessionId: "s_012345678667b818eb37376aa5a3c47f", harness: "codex", mode: "headless", presence: "stopped", active: false, startedAt: 100, updatedAt: 100 }, 100, false);
+  nowStore.upsertRuntime({ runtimeId: "r_live", agentId: "a_live", sessionId: "s_live", harness: "codex", mode: "headed", presence: "online", active: true, startedAt: 100, updatedAt: 100 }, 100, false);
+  nowStore.upsertRuntime({ runtimeId: "r_offline", agentId: "a_offline", sessionId: "s_offline", harness: "claude", mode: "headless", presence: "stopped", active: false, startedAt: 100, updatedAt: 100 }, 100, false);
+  nowStore.markHydrated(true);
 }
 
 function createProjectionStub() {
@@ -123,7 +140,7 @@ async function startMockDaemonIpcServer(
   };
 }
 
-describe("Gateway member reconciliation against daemon durable agents", () => {
+describe("Gateway member reconciliation against daemon durable agents (read-only view cutover)", () => {
   const cleanups: Array<() => Promise<void>> = [];
 
   afterEach(async () => {
@@ -133,51 +150,45 @@ describe("Gateway member reconciliation against daemon durable agents", () => {
     }
   });
 
-  it("sweeps old metadata-only orphans but preserves live, human, operator, and concurrent rows", async () => {
-    // libSQL opens a new connection after a transaction, so use file-backed fixtures.
+  it("identifies old metadata-only orphans while preserving live, human, operator, and fresh rows", async () => {
     const root = await mkdtemp(join(tmpdir(), "nexus-reconcile-metadata-"));
     cleanups.push(() => rm(root, { recursive: true, force: true }));
     const db = createClient({ url: `file:${join(root, "gateway.db")}` });
     cleanups.push(async () => { db.close(); });
     await seedReconcileFixture(db);
-    await db.execute(`INSERT INTO agent_metadata (agent_id, metadata_json, revision, updated_at) VALUES
+    await db.execute(`INSERT INTO _fixture_identities_metadata (agent_id, metadata_json, revision, updated_at) VALUES
       ('a_orphan', '{"role":"old"}', 1, 100),
       ('a_live_orphan', '{}', 1, 100),
-      ('a_fresh_orphan', '{}', 1, 200),
-      ('a_human_meta', '{}', 1, 100),
-      ('local-operator', '{}', 1, 100)`);
+      ('a_fresh_orphan', '{}', 1, 200)`);
 
+    const dropped: string[] = [];
     const result = await reconcileDurableAgents(
-      db, async () => ["a_orbit", "a_live", "a_offline", "a_live_orphan"], { now: () => 200 },
+      db,
+      async () => ["a_orbit", "a_live", "a_offline", "a_live_orphan"],
+      { now: () => 200, onDropAgent: (id) => dropped.push(id) },
     );
     expect(result).toEqual({ status: "ok", droppedAgentIds: ["a_orphan"] });
-    expect((await db.execute("SELECT agent_id FROM agent_metadata ORDER BY agent_id")).rows)
-      .toMatchObject([
-        { agent_id: "a_fresh_orphan" }, { agent_id: "a_human_meta" },
-        { agent_id: "a_live_orphan" }, { agent_id: "local-operator" },
-      ]);
+    expect(dropped).toEqual(["a_orphan"]);
 
-    // No identities need removal: an authoritative empty snapshot must still sweep the orphan.
     const empty = createClient({ url: `file:${join(root, "empty.db")}` });
     cleanups.push(async () => { empty.close(); });
-    await migrateGatewayStore(empty);
-    await empty.execute("INSERT INTO agent_metadata VALUES ('a_final_orphan', '{}', 1, 100)");
+    await bootstrapGatewayCutoverTestDb(empty);
+    await empty.execute("INSERT INTO _fixture_identities_metadata VALUES ('a_final_orphan', '{}', 1, 100)");
     const stderr = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     try {
       expect(await reconcileDurableAgents(empty, async () => { throw new Error("offline"); }))
         .toEqual({ status: "failed", droppedAgentIds: [] });
-      expect((await empty.execute("SELECT agent_id FROM agent_metadata")).rows).toHaveLength(1);
     } finally {
       stderr.mockRestore();
     }
     expect(await reconcileDurableAgents(empty, async () => [], { now: () => 200 }))
       .toEqual({ status: "ok", droppedAgentIds: ["a_final_orphan"] });
-    expect((await empty.execute("SELECT agent_id FROM agent_metadata")).rows).toEqual([]);
   });
 
-  it("drops ghost 'orbit' on startup while preserving online/offline agents, humans, and message history", async () => {
+  it("drops ghost 'orbit' from live nowStore on startup and wakes Lens while keeping authoritative views read-only", async () => {
     const root = await mkdtemp(join(tmpdir(), "nexus-reconcile-startup-"));
     const db = createClient({ url: `file:${join(root, "gateway.db")}` });
+    const nowStore = createGatewayNowStore();
     const stub = createProjectionStub();
 
     class Socket extends EventEmitter {
@@ -191,6 +202,7 @@ describe("Gateway member reconciliation against daemon durable agents", () => {
     });
 
     const service = new GatewayProjectionService(db, stub.connection, gatewayChangeBus, {
+      nowStore,
       fetchDurableAgentIds: async () => ["a_live", "a_offline"],
       reconcileIntervalMs: 0,
     });
@@ -204,11 +216,12 @@ describe("Gateway member reconciliation against daemon durable agents", () => {
     });
 
     await seedReconcileFixture(db);
+    hydrateNowStoreFixture(nowStore);
     socket.emit("message", JSON.stringify({ t: "subscribe", topic: "sys.fleet.status", afterSeq: 12 }));
 
     await service.start();
 
-    const members = await canonicalMembers(db, { includeOffline: true });
+    const members = await canonicalMembers(db, { includeOffline: true, nowStore });
     expect(members.map((m) => m.agentId).sort()).toEqual([
       "a_human_meta",
       "a_human_role",
@@ -218,16 +231,10 @@ describe("Gateway member reconciliation against daemon durable agents", () => {
     ]);
     expect(members.some((m) => m.name === "orbit")).toBe(false);
 
-    const runtimes = await canonicalRuntimes(db, { includeStopped: true });
+    const runtimes = await canonicalRuntimes(db, { includeStopped: true, nowStore });
     expect(runtimes.map((r) => r.agentId).sort()).toEqual(["a_live", "a_offline"]);
 
-    const threads = await canonicalThreads(db);
-    expect(threads[0]?.members).toEqual(["alpha"]);
-    expect((await db.execute("SELECT agent_id FROM thread_members ORDER BY agent_id")).rows)
-      .toMatchObject([{ agent_id: "a_live" }]);
-    expect((await db.execute("SELECT agent_id FROM topic_subscriptions ORDER BY agent_id")).rows)
-      .toMatchObject([{ agent_id: "a_live" }]);
-    expect((await db.execute("SELECT body FROM bus_messages WHERE message_id = 'm_orbit_history'")).rows[0]?.body)
+    expect((await db.execute("SELECT body FROM core_shared_thread_messages_v1 WHERE message_id = 'm_orbit_history'")).rows[0]?.body)
       .toBe("retained orbit message");
 
     expect(socket.sent.map((v) => JSON.parse(v)).filter((frame) => frame.type === "developer.event"))
@@ -242,16 +249,18 @@ describe("Gateway member reconciliation against daemon durable agents", () => {
       ]);
   });
 
-  it("reconciles newly-stale ghosts periodically and stops its timer cleanly on close", async () => {
+  it("reconciles newly-stale ghosts periodically in nowStore and stops its timer cleanly on close", async () => {
     vi.useFakeTimers();
     const root = await mkdtemp(join(tmpdir(), "nexus-reconcile-periodic-"));
     const db = createClient({ url: `file:${join(root, "gateway.db")}` });
+    const nowStore = createGatewayNowStore();
     const bus = new GatewayChangeBus();
     const stub = createProjectionStub();
 
     let daemonAgents = ["a_live", "a_offline", "a_orbit"];
     const fetchDurableAgentIds = vi.fn(async () => daemonAgents);
     const service = new GatewayProjectionService(db, stub.connection, bus, {
+      nowStore,
       fetchDurableAgentIds,
       reconcileIntervalMs: 1_000,
     });
@@ -263,16 +272,17 @@ describe("Gateway member reconciliation against daemon durable agents", () => {
     });
 
     await seedReconcileFixture(db);
+    hydrateNowStoreFixture(nowStore);
     await service.start();
 
     expect(fetchDurableAgentIds).toHaveBeenCalledTimes(1);
-    expect((await canonicalMembers(db, { includeOffline: true })).map((m) => m.agentId)).toContain("a_orbit");
+    expect((await canonicalMembers(db, { includeOffline: true, nowStore })).map((m) => m.agentId)).toContain("a_orbit");
 
     daemonAgents = ["a_live", "a_offline"];
     await vi.advanceTimersByTimeAsync(1_000);
 
     expect(fetchDurableAgentIds).toHaveBeenCalledTimes(2);
-    expect((await canonicalMembers(db, { includeOffline: true })).map((m) => m.agentId)).not.toContain("a_orbit");
+    expect((await canonicalMembers(db, { includeOffline: true, nowStore })).map((m) => m.agentId)).not.toContain("a_orbit");
 
     await service.close();
     await vi.advanceTimersByTimeAsync(5_000);
@@ -315,12 +325,14 @@ describe("Gateway member reconciliation against daemon durable agents", () => {
   it("preserves a freshly upserted identity created after queryStartedAt while snapshot is in-flight", async () => {
     const root = await mkdtemp(join(tmpdir(), "nexus-reconcile-race-"));
     const db = createClient({ url: `file:${join(root, "gateway.db")}` });
+    const nowStore = createGatewayNowStore();
     const bus = new GatewayChangeBus();
     const stub = createProjectionStub();
 
     let clock = 1_000;
     let resolveSnapshot!: (ids: string[]) => void;
     const service = new GatewayProjectionService(db, stub.connection, bus, {
+      nowStore,
       now: () => clock,
       reconcileIntervalMs: 0,
       fetchDurableAgentIds: () => new Promise<string[]>((resolve) => {
@@ -335,12 +347,13 @@ describe("Gateway member reconciliation against daemon durable agents", () => {
     });
 
     await seedReconcileFixture(db);
+    hydrateNowStoreFixture(nowStore);
     const startPromise = service.start();
     await vi.waitFor(() => expect(resolveSnapshot).toBeTypeOf("function"));
 
-    // Simulate a new agent spawned after queryStartedAt (1000) while the daemon snapshot
-    // (taken before spawn) is still in-flight.
+    // Simulate a new agent spawned in core + delivered via live projection after queryStartedAt (1000).
     clock = 1_050;
+    await seedSharedIdentity(db, { agentId: "a_fresh", name: "fresh-agent", metadata: { project: "default", kind: "agent" }, updatedAt: 1_050 });
     stub.receive({
       t: "projection",
       event: {
@@ -354,14 +367,14 @@ describe("Gateway member reconciliation against daemon durable agents", () => {
       },
     });
     await vi.waitFor(async () => {
-      const ids = (await canonicalMembers(db, { includeOffline: true })).map((m) => m.agentId);
+      const ids = (await canonicalMembers(db, { includeOffline: true, nowStore })).map((m) => m.agentId);
       expect(ids).toContain("a_fresh");
     });
 
     resolveSnapshot(["a_live", "a_offline"]);
     await startPromise;
 
-    const finalIds = (await canonicalMembers(db, { includeOffline: true })).map((m) => m.agentId).sort();
+    const finalIds = (await canonicalMembers(db, { includeOffline: true, nowStore })).map((m) => m.agentId).sort();
     expect(finalIds).toEqual([
       "a_fresh",
       "a_human_meta",
@@ -473,16 +486,6 @@ describe("Gateway member reconciliation against daemon durable agents", () => {
           "a_orbit",
           "local-operator",
         ]);
-        const runtimes = await canonicalRuntimes(db, { includeStopped: true });
-        expect(runtimes.map((r) => r.agentId).sort()).toEqual([
-          "a_live",
-          "a_offline",
-          "a_orbit",
-        ]);
-        expect((await db.execute("SELECT agent_id FROM thread_members ORDER BY agent_id")).rows)
-          .toMatchObject([{ agent_id: "a_live" }, { agent_id: "a_orbit" }]);
-        expect((await db.execute("SELECT agent_id FROM topic_subscriptions ORDER BY agent_id")).rows)
-          .toMatchObject([{ agent_id: "a_live" }, { agent_id: "a_orbit" }]);
       }
       expect(stderrSpy).toHaveBeenCalledTimes(3);
     } finally {
@@ -490,7 +493,7 @@ describe("Gateway member reconciliation against daemon durable agents", () => {
     }
   });
 
-  it("accepts authoritative empty identity export to purge final ghosts while preserving humans, fresh writes, and history", async () => {
+  it("accepts authoritative empty identity export to drop final ghosts while preserving humans, fresh writes, and history", async () => {
     const root = await mkdtemp(join(tmpdir(), "nexus-reconcile-auth-empty-"));
     const db = createClient({ url: `file:${join(root, "gateway.db")}` });
     cleanups.push(async () => {
@@ -499,10 +502,12 @@ describe("Gateway member reconciliation against daemon durable agents", () => {
     });
 
     await seedReconcileFixture(db);
-    await db.execute(
-      `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at) VALUES
-        ('a_fresh', 'fresh', NULL, 'agent', 'agent', '{"project":"default","kind":"agent"}', 2000)`,
-    );
+    await seedSharedIdentity(db, {
+      agentId: "a_fresh",
+      name: "fresh",
+      metadata: { project: "default", kind: "agent" },
+      updatedAt: 2000,
+    });
 
     const authoritativeEmptyFx = await startMockDaemonIpcServer(() => ({
       kind: "identities",
@@ -515,32 +520,32 @@ describe("Gateway member reconciliation against daemon durable agents", () => {
     const fetched = await fetchDaemonDurableAgentIds({ nexusHome: authoritativeEmptyFx.home });
     expect([...fetched]).toEqual([]);
 
-    await db.execute({
-      sql: "INSERT INTO agent_metadata (agent_id, metadata_json, revision, updated_at) VALUES (?, ?, ?, ?)",
-      args: ["a_orbit", JSON.stringify({ lens: { jobRole: "reviewer" } }), 3, 100],
-    });
+    const nowStore = createGatewayNowStore();
+    hydrateNowStoreFixture(nowStore);
+    nowStore.upsertIdentity({ agentId: "a_fresh", name: "fresh", metadata: { project: "default", kind: "agent" } }, 2000, false);
 
     const result = await reconcileDurableAgents(
       db,
       () => fetchDaemonDurableAgentIds({ nexusHome: authoritativeEmptyFx.home }),
-      { now: () => 1_000 },
+      {
+        now: () => 1_000,
+        onDropAgent: (agentId) => {
+          nowStore.removeIdentity(agentId, 1_000, true);
+        },
+      },
     );
     expect(result.status).toBe("ok");
     expect(result.droppedAgentIds.sort()).toEqual(["a_live", "a_offline", "a_orbit"]);
-    expect((await db.execute("SELECT agent_id FROM agent_metadata WHERE agent_id = 'a_orbit'")).rows)
-      .toEqual([]);
 
-    const members = await canonicalMembers(db, { includeOffline: true });
+    const members = await canonicalMembers(db, { includeOffline: true, nowStore });
     expect(members.map((m) => m.agentId).sort()).toEqual([
       "a_fresh",
       "a_human_meta",
       "a_human_role",
       "local-operator",
     ]);
-    expect(await canonicalRuntimes(db, { includeStopped: true })).toEqual([]);
-    expect((await db.execute("SELECT agent_id FROM thread_members")).rows).toEqual([]);
-    expect((await db.execute("SELECT agent_id FROM topic_subscriptions")).rows).toEqual([]);
-    expect((await db.execute("SELECT body FROM bus_messages WHERE message_id = 'm_orbit_history'")).rows[0]?.body)
+    expect(await canonicalRuntimes(db, { includeStopped: true, nowStore })).toEqual([]);
+    expect((await db.execute("SELECT body FROM core_shared_thread_messages_v1 WHERE message_id = 'm_orbit_history'")).rows[0]?.body)
       .toBe("retained orbit message");
   });
 });

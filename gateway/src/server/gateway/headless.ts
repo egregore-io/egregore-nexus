@@ -94,6 +94,7 @@ import { publishGatewayTransportHost } from "../transport/registry";
 import { createCommandIngressSubmitter } from "../command/ingress";
 import { fetchDaemonActiveThread, PeerBusBridge } from "../peer/busBridge";
 import { PeerLinkManager } from "../peer/manager";
+import { resolveHeadlessAllowTalkLinks } from "../peer/relayConfig";
 import { loadOrCreateNodeSigningIdentity, resolveNexusHome } from "../peer/nodeIdentity";
 import { PeerRelay } from "../peer/relay";
 import {
@@ -118,6 +119,12 @@ import {
   stopGatewayHotCache,
 } from "../recording/hotCacheRuntime";
 import { sessionFanout } from "../stream/sessionFanout";
+import {
+  emitGatewayLog,
+  extractOrMintTraceId,
+  NEXUS_TRACE_HEADER,
+  withTraceContext,
+} from "../logging/nexusLogsDb";
 
 let activeCommandQueueHub:
   | {
@@ -312,9 +319,12 @@ const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
   },
   stopTransports: async (host) => host?.stop(),
   startPeerLinks: async () => {
+    const nexusHome = resolveNexusHome();
     const manager = new PeerLinkManager({
       db: getGatewayStore,
-      nexusHome: resolveNexusHome(),
+      nexusHome,
+      allowTalkMode: resolveHeadlessAllowTalkLinks(nexusHome),
+      nodeSigningIdentity: () => loadOrCreateNodeSigningIdentity({ nexusHome }),
       publicUrl: process.env.NEXUS_PUBLIC_URL?.trim() || process.env.NEXUS_WEB_PUBLIC_URL?.trim() || undefined,
       relayUrl: process.env.NEXUS_PEER_RELAY_URL?.trim() || undefined,
       relayToken: process.env.NEXUS_PEER_RELAY_TOKEN?.trim() || undefined,
@@ -933,25 +943,135 @@ async function handleNodeRequest(
         return;
       }
     }
-    const response = await runWithSocketLocality(
-      {
-        remoteAddress: req.socket?.remoteAddress ?? null,
-        forwarded: hasForwardedProxyHeaders(req.headers),
-      },
-      async () => {
-        const request = await nodeRequestToFetch(req, abort.signal);
-        return handleHeadlessGatewayRequest(request, dispatchers);
-      },
-    );
+    const traceId = extractOrMintTraceId(req.headers);
+    const startedAt = Date.now();
+    const reqMethod = req.method ?? "GET";
+    const reqPath = (req.url ?? "/").split("?")[0] ?? "/";
+    let response: Response;
+    try {
+      response = await withTraceContext(traceId, () =>
+        runWithSocketLocality(
+          {
+            remoteAddress: req.socket?.remoteAddress ?? null,
+            forwarded: hasForwardedProxyHeaders(req.headers),
+          },
+          async () => {
+            const request = await nodeRequestToFetch(req, abort.signal);
+            return handleHeadlessGatewayRequest(request, dispatchers);
+          },
+        ),
+      );
+    } catch (innerErr) {
+      if (isClientDisconnectError(innerErr, req, res, abort.signal)) {
+        return;
+      }
+      emitGatewayLog({
+        level: "error",
+        event: "gateway.http.error",
+        summary: `unhandled gateway HTTP error on ${reqMethod} ${reqPath}`,
+        outcome: "fail",
+        trace_id: traceId,
+        duration_ms: Date.now() - startedAt,
+        error: {
+          kind: innerErr instanceof Error ? innerErr.name : "Error",
+          message: innerErr instanceof Error ? innerErr.message : String(innerErr),
+          http_status: 500,
+        },
+        data: {
+          method: reqMethod,
+          path: reqPath,
+        },
+      });
+      if (isResponseClosed(res) || res.headersSent) return;
+      const message = innerErr instanceof Error ? innerErr.message : "gateway request failed";
+      await writeFetchResponse(res, json({ error: { code: "internal_error", message } }, 500));
+      return;
+    }
+    const durationMs = Date.now() - startedAt;
+    const isLogIngestSelf = reqMethod.toUpperCase() === "POST" && reqPath === "/api/v1/logs";
+    const isSseStream = reqPath.endsWith("/stream");
+    if (!isLogIngestSelf && !isSseStream) {
+      emitGatewayLog({
+        level: response.status >= 500 ? "error" : "info",
+        event: "gateway.http.request",
+        summary: `${reqMethod} ${reqPath} -> ${response.status} (${durationMs}ms)`,
+        outcome: response.status >= 500 ? "fail" : "ok",
+        trace_id: traceId,
+        duration_ms: durationMs,
+        data: {
+          method: reqMethod,
+          path: reqPath,
+          status: response.status,
+        },
+      });
+    }
+    if (!res.headersSent && !isResponseClosed(res)) {
+      res.setHeader(NEXUS_TRACE_HEADER, traceId);
+    }
     await writeFetchResponse(res, response);
   } catch (err) {
-    if (res.destroyed) return;
+    if (isClientDisconnectError(err, req, res, abort.signal)) {
+      return;
+    }
+    const fallbackTraceId = extractOrMintTraceId(req.headers);
+    emitGatewayLog({
+      level: "error",
+      event: "gateway.http.error",
+      summary: `unhandled gateway HTTP error on ${req.method ?? "GET"} ${(req.url ?? "/").split("?")[0]}`,
+      outcome: "fail",
+      trace_id: fallbackTraceId,
+      error: {
+        kind: err instanceof Error ? err.name : "Error",
+        message: err instanceof Error ? err.message : String(err),
+        http_status: 500,
+      },
+      data: {
+        method: req.method ?? "GET",
+        path: (req.url ?? "/").split("?")[0],
+      },
+    });
+    if (isResponseClosed(res) || res.headersSent) return;
     const message = err instanceof Error ? err.message : "gateway request failed";
     await writeFetchResponse(res, json({ error: { code: "internal_error", message } }, 500));
   } finally {
     req.removeListener("aborted", abortRequest);
     res.removeListener("close", abortResponse);
   }
+}
+
+export function isResponseClosed(
+  res: Pick<ServerResponse, "destroyed" | "writableEnded" | "writableFinished"> & {
+    socket?: { destroyed?: boolean } | null;
+  },
+): boolean {
+  return Boolean(
+    res.destroyed || res.writableEnded || res.writableFinished || res.socket?.destroyed,
+  );
+}
+
+export function isClientDisconnectError(
+  err: unknown,
+  req: Pick<IncomingMessage, "destroyed">,
+  res: Pick<ServerResponse, "destroyed" | "writableEnded">,
+  signal: AbortSignal,
+): boolean {
+  if (!(signal.aborted || req.destroyed || res.destroyed || res.writableEnded)) {
+    return false;
+  }
+  const code = (err as { code?: unknown } | null)?.code;
+  const name = err instanceof Error ? err.name : "";
+  const message = err instanceof Error ? err.message : "";
+  return (
+    code === "ERR_STREAM_PREMATURE_CLOSE" ||
+    code === "ERR_STREAM_DESTROYED" ||
+    code === "ERR_STREAM_WRITE_AFTER_END" ||
+    code === "ECONNRESET" ||
+    code === "EPIPE" ||
+    code === "ABORT_ERR" ||
+    name === "AbortError" ||
+    message === "Premature close" ||
+    message === "Cannot pipe to a closed or destroyed stream"
+  );
 }
 
 async function nodeRequestToFetch(req: IncomingMessage, signal: AbortSignal): Promise<Request> {
@@ -979,19 +1099,29 @@ async function nodeRequestToFetch(req: IncomingMessage, signal: AbortSignal): Pr
 }
 
 async function writeFetchResponse(res: ServerResponse, response: Response): Promise<void> {
-  res.statusCode = response.status;
-  const setCookies =
-    (response.headers as Headers & { getSetCookie?: () => string[] })
-      .getSetCookie?.() ?? [];
-  response.headers.forEach((value, key) => {
-    if (key.toLowerCase() === "set-cookie") return;
-    res.setHeader(key, value);
-  });
-  if (setCookies.length > 0) {
-    res.setHeader("set-cookie", setCookies);
+  if (isResponseClosed(res)) {
+    await response.body?.cancel().catch(() => {});
+    return;
+  }
+  if (!res.headersSent) {
+    res.statusCode = response.status;
+    const setCookies =
+      (response.headers as Headers & { getSetCookie?: () => string[] })
+        .getSetCookie?.() ?? [];
+    response.headers.forEach((value, key) => {
+      if (key.toLowerCase() === "set-cookie") return;
+      res.setHeader(key, value);
+    });
+    if (setCookies.length > 0) {
+      res.setHeader("set-cookie", setCookies);
+    }
   }
   if (!response.body) {
-    res.end();
+    if (!isResponseClosed(res)) res.end();
+    return;
+  }
+  if (isResponseClosed(res)) {
+    await response.body.cancel().catch(() => {});
     return;
   }
 

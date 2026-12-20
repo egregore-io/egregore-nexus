@@ -23,6 +23,7 @@ fn sample_hub() -> McpHubLaunchConfig {
         hub_url: "http://127.0.0.1:4102/mcp".into(),
         token: "tok_test_bus_autoapprove".into(),
         suppressed_servers: vec!["playwright".into()],
+        auto_approve_tools: Vec::new(),
     }
 }
 
@@ -44,6 +45,7 @@ fn codex_acp_auto_approves_only_nexus_bus_tools_in_codex_config() {
             hub_grants: Vec::new(),
             skills: Vec::new(),
             settings: None,
+            instructions: None,
         }),
         ..LaunchCtx::default()
     };

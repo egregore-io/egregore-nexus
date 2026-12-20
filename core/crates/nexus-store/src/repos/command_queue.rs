@@ -370,7 +370,11 @@ impl<'a> CommandQueue<'a> {
             QueueEffect::CompleteCancelled => {
                 self.store.events().command_intent_completed().signal()
             }
-            QueueEffect::None => {}
+            QueueEffect::None => {
+                if outcome.status < 300 {
+                    self.store.notify_command_queue_changed();
+                }
+            }
         }
         Ok(outcome)
     }

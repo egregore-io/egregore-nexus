@@ -929,6 +929,34 @@ impl Agent {
         } else {
             None
         };
+        let memory_limits = resolved_memory.scope_limits();
+        let (hook_context, account_ref, expected_account, env, env_remove) = {
+            let mut env = env;
+            let mut env_remove = resolved_memory.unset_env;
+            match host {
+                Some(host) => {
+                    for key in &host.account.env_unset {
+                        env.retain(|(k, _)| k != key);
+                        if !env_remove.iter().any(|k| k == key) {
+                            env_remove.push(key.clone());
+                        }
+                    }
+                    for (key, value) in &host.account.env_overrides {
+                        env.retain(|(k, _)| k != key);
+                        env_remove.retain(|k| k != key);
+                        env.push((key.clone(), value.clone()));
+                    }
+                    (
+                        Some(host.hooks),
+                        host.account.account_ref,
+                        host.account.expected_account,
+                        env,
+                        env_remove,
+                    )
+                }
+                None => (None, None, None, env, env_remove),
+            }
+        };
         let ctx = LaunchCtx {
             cwd,
             resume_configured_model: resume_model,
@@ -938,13 +966,15 @@ impl Agent {
             env,
             bus_name: Some(name.to_string()),
             bus_project: Some(project.to_string()),
-            hook_context: host.map(|host| host.hooks),
-            memory_limits: resolved_memory.scope_limits(),
-            env_remove: resolved_memory.unset_env,
+            hook_context,
+            memory_limits,
+            env_remove,
             mcp_hub,
             extra_workspace_dirs,
             initial_session_mode,
             launch_config,
+            account_ref,
+            expected_account,
             ..Default::default()
         };
         let adapter = match &pending.0 {
@@ -1548,6 +1578,7 @@ async fn settle_bus_at_first_model_event<G: Send + 'static>(
     let has_bus_batch = bus_batch.is_some();
     let (receipt_tx, receipt_rx) = tokio::sync::oneshot::channel();
     let session = recipient.clone();
+    let post_settle_events = events.clone();
     let mut turn = tokio::spawn(async move {
         let (result, outcome, final_text) = relay_turn(
             adapter,
@@ -1646,12 +1677,38 @@ async fn settle_bus_at_first_model_event<G: Send + 'static>(
                     }
                     Ok((Ok(()), None)) => {}
                     Ok((Err(error), completed)) => {
+                        let error_message = error.to_string();
                         tracing::warn!(
-                            target: "nexus_agent::inject",
-                            session = %session,
-                            error = %error,
+                            target: "nexus::delivery",
+                            session_id = %session,
+                            delivery_tier = "acp",
+                            error = %error_message,
                             "ACP turn ended with an error after its bus input was delivered"
                         );
+                        post_settle_events
+                            .emit(WsEvent::AgentUpdate {
+                                session_id: session.clone(),
+                                kind: AgentUpdateKind::DeliveryStatus,
+                                data: serde_json::json!({
+                                    "kind": "turn_error",
+                                    "tier": "acp",
+                                    "state": "failed",
+                                    "sessionId": session.0,
+                                    "reason": error_message,
+                                    "ts": nexus_common::now(),
+                                }),
+                            })
+                            .await;
+                        post_settle_events
+                            .emit(WsEvent::AgentUpdate {
+                                session_id: session.clone(),
+                                kind: AgentUpdateKind::TurnEnd,
+                                data: serde_json::json!({
+                                    "outcome": "error",
+                                    "message": error_message,
+                                }),
+                            })
+                            .await;
                         if let (Some(completed), Some(observer)) =
                             (completed, bus_turn_observer.get())
                         {
@@ -2276,6 +2333,15 @@ impl AgentTurnExecutionPort for Agent {
             })
     }
 
+    fn is_idle_for_queue(&self, recipient: &SessionId) -> bool {
+        if self.active_turns.sessions().iter().any(|s| s == recipient) {
+            return false;
+        }
+        self.adapter_for(recipient)
+            .map(|adapter| !adapter.is_turn_busy() && adapter.is_idle_for_teardown())
+            .unwrap_or(false)
+    }
+
     async fn wait_for_turn_completion(&self, recipient: &SessionId) -> Result<(), ContractError> {
         self.active_turns.wait_for_completion(recipient).await;
         if let Ok(adapter) = self.adapter_for(recipient) {
@@ -2750,11 +2816,56 @@ impl AgentTurnExecutionPort for Agent {
     }
 
     async fn compact(&self, recipient: &SessionId) -> Result<(), ContractError> {
-        self.adapter_for(recipient)
-            .map_err(to_contract)?
-            .compact()
+        let adapter = self.adapter_for(recipient).map_err(to_contract)?;
+        struct AbortDrainOnDrop(Arc<Mutex<Option<tokio::task::AbortHandle>>>);
+        impl Drop for AbortDrainOnDrop {
+            fn drop(&mut self) {
+                if let Some(handle) = self.0.lock().unwrap().take() {
+                    handle.abort();
+                }
+            }
+        }
+        let drain_slot: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(None));
+        let drain_abort = Arc::new(Mutex::new(None));
+        let _abort_drain = AbortDrainOnDrop(Arc::clone(&drain_abort));
+        let on_turn_owned = {
+            let drain_slot = Arc::clone(&drain_slot);
+            let drain_abort = Arc::clone(&drain_abort);
+            let events = Arc::clone(&self.events);
+            let session_id = recipient.clone();
+            Box::new(
+                move |mut rx: tokio::sync::mpsc::UnboundedReceiver<StreamEvent>| {
+                    let handle = tokio::spawn(async move {
+                        while let Some(ev) = rx.recv().await {
+                            if ev.kind == AgentUpdateKind::Compaction {
+                                events
+                                    .emit(WsEvent::AgentUpdate {
+                                        session_id: session_id.clone(),
+                                        kind: ev.kind,
+                                        data: ev.data,
+                                    })
+                                    .await;
+                            }
+                        }
+                    });
+                    *drain_abort.lock().unwrap() = Some(handle.abort_handle());
+                    *drain_slot.lock().unwrap() = Some(handle);
+                },
+            )
+        };
+
+        let result = adapter
+            .compact_with_owned_live_relay(on_turn_owned)
             .await
-            .map_err(|error| error.into_contract_error(recipient))
+            .map_err(|error| error.into_contract_error(recipient));
+
+        let drain = drain_slot.lock().unwrap().take();
+        if let Some(handle) = drain {
+            let _ = handle.await;
+            *drain_abort.lock().unwrap() = None;
+        }
+        result
     }
 
     async fn queue_prompt_observed(

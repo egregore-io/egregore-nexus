@@ -17,6 +17,7 @@ import { parseEntityKind } from "@server/identity/entityKind";
 export interface MessagePostTailOptions {
   after: number;
   afterRowid?: number;
+  afterMessageId?: string;
   project?: string;
   selfName?: string;
   selfAgentId?: string;
@@ -26,6 +27,7 @@ export interface MessagePostTailOptions {
 export interface MessagePostCursor {
   createdAt: number;
   rowid: number;
+  messageId?: string;
 }
 
 export type MessagePostMessage = Message & {
@@ -261,7 +263,7 @@ export async function messagesForTargetAfter(
   return rows.map(rowToMessage);
 }
 
-/** Gateway-owned equivalent used by production stream readers after canonical cutover. */
+/** Gateway-owned equivalent over authoritative `core_shared_thread_messages_v1`. */
 export async function canonicalMessagesForTargetAfter(
   db: Client,
   target: SendTarget,
@@ -269,12 +271,13 @@ export async function canonicalMessagesForTargetAfter(
 ): Promise<MessagePostMessage[]> {
   const clause = canonicalSqlTarget(target, opts.selfName, opts.selfAgentId);
   const limit = Math.max(1, Math.min(200, Math.trunc(opts.limit ?? 100)));
+  const afterMessageId = opts.afterMessageId ?? "";
   const result = await db.execute({
-    sql: `SELECT rowid, * FROM bus_messages
+    sql: `SELECT * FROM core_shared_thread_messages_v1
           WHERE ${clause.sql}
-            AND (created_at > ? OR (created_at = ? AND rowid > ?))
-          ORDER BY created_at ASC, rowid ASC LIMIT ?`,
-    args: [...clause.args, opts.after, opts.after, opts.afterRowid ?? 0, limit],
+            AND (created_at > ? OR (created_at = ? AND message_id > ?))
+          ORDER BY created_at ASC, message_id ASC LIMIT ?`,
+    args: [...clause.args, opts.after, opts.after, afterMessageId, limit],
   });
   return result.rows.map(canonicalRowToMessage);
 }
@@ -383,7 +386,7 @@ function canonicalRowToMessage(row: Row): MessagePostMessage {
     provenance,
     createdAt,
     ...(autoReply ? { autoReply: true } : {}),
-    cursor: { createdAt, rowid: Number(row.rowid) },
+    cursor: { createdAt, rowid: 0, messageId: String(row.message_id) },
   };
 }
 
@@ -450,14 +453,18 @@ function canonicalPollerKey(target: SendTarget, selfName?: string, selfAgentId?:
 }
 
 function cursorBefore(left: MessagePostCursor, right: MessagePostCursor): boolean {
-  return left.createdAt < right.createdAt ||
-    (left.createdAt === right.createdAt && left.rowid < right.rowid);
+  if (left.createdAt !== right.createdAt) return left.createdAt < right.createdAt;
+  if (left.messageId !== undefined && right.messageId !== undefined) {
+    return left.messageId < right.messageId;
+  }
+  return left.rowid < right.rowid;
 }
 
 function messageCursor(message: MessagePostMessage, previous: MessagePostCursor): MessagePostCursor {
   return message.cursor ?? {
     createdAt: Math.max(previous.createdAt, message.createdAt),
     rowid: 0,
+    ...(message.id ? { messageId: message.id } : {}),
   };
 }
 
@@ -547,6 +554,7 @@ export function createReadViewMessagePostRegistry(
           const rows = await fetchMessages(target, {
             after: cursor.createdAt,
             afterRowid: cursor.rowid,
+            ...(cursor.messageId !== undefined ? { afterMessageId: cursor.messageId } : {}),
             selfName,
             ...(selfAgentId ? { selfAgentId } : {}),
             project: undefined,

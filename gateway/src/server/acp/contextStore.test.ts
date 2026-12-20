@@ -50,12 +50,12 @@ it("initializes on a fresh disposable store and isolates independently allocated
 });
 
 it.each([
-  "UPDATE acp_context_schema SET version=2",
-  "UPDATE acp_context_instance SET instance_id='local-operator'",
-  "DELETE FROM acp_context_instance",
-  "DELETE FROM acp_context_schema",
-  "DROP TABLE acp_context_aliases",
-  "DROP INDEX idx_acp_context_native_identity",
+  "UPDATE gateway_acp_context_schema SET version=2",
+  "UPDATE gateway_acp_context_instance SET instance_id='local-operator'",
+  "DELETE FROM gateway_acp_context_instance",
+  "DELETE FROM gateway_acp_context_schema",
+  "DROP TABLE gateway_acp_context_aliases",
+  "DROP INDEX idx_gateway_acp_context_native_identity",
 ])("refuses unknown or corrupt extension without repairing/resetting it: %s", async sql => {
   const { db } = await fixture(); await initializeAcpContextStore(db); await db.execute(sql);
   const before = await db.execute("SELECT name,sql FROM sqlite_master WHERE name LIKE 'acp_context_%' OR name LIKE 'idx_acp_context_%' ORDER BY name");
@@ -71,7 +71,7 @@ it("rolls back all component tables and instance allocation when creation fails"
       const tx = await target.transaction("write");
       return new Proxy(tx, { get(t, k) {
         if (k === "execute") return async (stmt: Parameters<Transaction["execute"]>[0]) => {
-          if (typeof stmt !== "string" && stmt.sql.includes("INSERT INTO acp_context_instance")) throw new Error("private path and credential");
+          if (typeof stmt !== "string" && stmt.sql.includes("INSERT INTO gateway_acp_context_instance")) throw new Error("private path and credential");
           return t.execute(stmt);
         };
         const value = Reflect.get(t, k); return typeof value === "function" ? value.bind(t) : value;

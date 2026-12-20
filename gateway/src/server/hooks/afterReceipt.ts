@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import type { Client } from "@libsql/client";
 import type {
@@ -27,7 +27,7 @@ import {
   type AfterCommitObligationRecord,
   type AfterCommitObligationState,
 } from "../store/repos/afterCommitObligations";
-import { isPlainObject, mergeHookMetadata } from "./merge";
+import { isPlainObject } from "./merge";
 import { HookAuditStore, type HookReceiptRecord, type MergeAttemptReservation } from "./store";
 import {
   HotCacheConsumerRunner,
@@ -78,6 +78,48 @@ export interface AfterReceiptProcessorOptions {
 
 const gatewayCaller: DaemonIpcCaller = GATEWAY_SERVICE_IPC_CALLER;
 
+/**
+ * Shared single-flight registry keyed by DB client so concurrent dispatchers
+ * (including overlapping processor instances sharing a client) cannot race on
+ * the same messageId while a merge RPC is still in flight.
+ */
+const sharedRunningByDb = new WeakMap<Client, Map<string, Promise<AfterReceiptStatus>>>();
+
+function getSharedRunningMap(db: Client): Map<string, Promise<AfterReceiptStatus>> {
+  let map = sharedRunningByDb.get(db);
+  if (!map) {
+    map = new Map<string, Promise<AfterReceiptStatus>>();
+    sharedRunningByDb.set(db, map);
+  }
+  return map;
+}
+
+interface LiveMergeOwnerState {
+  readonly pid: number;
+  readonly inFlight: Map<string, Promise<AfterReceiptStatus>>;
+}
+
+/**
+ * Live in-process owner registry for durable `gateway_hook_receipt_merge_inflight` leases.
+ * Allows staggered or concurrent dispatchers using distinct `Client` handles (including
+ * proxies or separate connections to the same DB) to observe an active in-flight merge
+ * and join its completion promise without polling, while still allowing crash recovery
+ * and clean processor replacement once an owner closes or dies.
+ */
+const liveMergeOwners = new Map<string, LiveMergeOwnerState>();
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    return code === "EPERM";
+  }
+}
+
 export function createDaemonHookMetadataMerger(options: { nexusHome?: string } = {}) {
   return (request: MessageMetadataMergeRequest): Promise<unknown> =>
     callDaemonQuery("hook.metadata.merge", request, gatewayCaller, {
@@ -87,6 +129,9 @@ export function createDaemonHookMetadataMerger(options: { nexusHome?: string } =
 
 export class AfterReceiptProcessor {
   readonly #audit: HookAuditStore;
+  readonly #ownerId = `ar_${process.pid}_${randomUUID()}`;
+  readonly #inFlightMerges = new Map<string, Promise<AfterReceiptStatus>>();
+  #inflightTableReady = false;
   readonly #now: () => number;
   readonly #admitted = new Set<Promise<unknown>>();
   readonly #running = new Map<string, Promise<AfterReceiptStatus>>();
@@ -130,6 +175,10 @@ export class AfterReceiptProcessor {
     this.#maxMergeProgressEntries = Number.isFinite(configuredCacheMax)
       ? Math.max(1, Math.trunc(configuredCacheMax))
       : MAX_MERGE_PROGRESS_ENTRIES;
+    liveMergeOwners.set(this.#ownerId, {
+      pid: process.pid,
+      inFlight: this.#inFlightMerges,
+    });
   }
 
   status(): HookReceiptStatus {
@@ -413,6 +462,7 @@ export class AfterReceiptProcessor {
       this.#hotCacheConsumer = undefined;
     }
     await this.settled();
+    liveMergeOwners.delete(this.#ownerId);
     this.#mergeProgress.clear();
   }
 
@@ -462,7 +512,12 @@ export class AfterReceiptProcessor {
     const patch = outcome.metadata ?? {};
     const executedBy = uniqueExecutions(outcome.executedBy ?? []);
     try {
-      await this.#completeGatewayMetadata(messageId, patch, executedBy);
+      await this.#completeGatewayMetadata(
+        messageId,
+        patch,
+        executedBy,
+        evaluation.originalMessage.metadata,
+      );
     } catch (error) {
       this.#recordFailure(error, "hook_receipt_error");
       await this.#safeFailReceipt(messageId, errorMessage(error));
@@ -476,37 +531,23 @@ export class AfterReceiptProcessor {
     messageId: string,
     hookPatch: Record<string, unknown>,
     executedBy: readonly HookExecutedBy[],
+    fallbackMetadata?: Record<string, unknown>,
   ): Promise<void> {
-    const tx = await this.db.transaction("write");
-    try {
-      const rows = await tx.execute({
-        sql: "SELECT metadata_json FROM bus_messages WHERE message_id = ?",
-        args: [messageId],
-      });
-      if (!rows.rows[0]) throw new Error(`canonical Gateway message is missing: ${messageId}`);
-      const base = parseObject(rows.rows[0].metadata_json);
-      const metadata = withExecutions(mergeHookMetadata(base, hookPatch), executedBy);
-      const daemonPatch = withExecutions(structuredClone(hookPatch), executedBy, base);
-      await tx.execute({
-        sql: "UPDATE bus_messages SET metadata_json = ? WHERE message_id = ?",
-        args: [JSON.stringify(metadata), messageId],
-      });
-      await tx.execute({
-        sql: `UPDATE hook_receipt_completion
-              SET state = 'merge_pending', completed_at = ?, metadata_patch_json = ?,
-                  executed_by_json = ?, last_error = NULL
-              WHERE message_id = ?`,
-        args: [this.#now(), JSON.stringify(daemonPatch), JSON.stringify(executedBy), messageId],
-      });
-      await tx.commit();
-    } catch (error) {
-      try {
-        await tx.rollback();
-      } catch {
-        // The original completion failure remains the useful error.
-      }
-      throw error;
-    }
+    // Read canonical thread metadata from Core's declared read-only view when present;
+    // for non-thread scopes (DM/topic, which are outside core_shared_thread_messages_v1),
+    // fall back to the authoritative metadata captured on message.accepted. Never SQL-write
+    // Core tables directly (daemon RPC `hook.metadata.merge` is the sole authoritative writer).
+    const rows = await this.db.execute({
+      sql: "SELECT metadata_json FROM core_shared_thread_messages_v1 WHERE message_id = ? LIMIT 1",
+      args: [messageId],
+    });
+    const base = rows.rows[0]
+      ? parseObject(rows.rows[0].metadata_json)
+      : isPlainObject(fallbackMetadata)
+        ? fallbackMetadata
+        : {};
+    const daemonPatch = withExecutions(structuredClone(hookPatch), executedBy, base);
+    await this.#audit.completeReceipt(messageId, this.#now(), daemonPatch, executedBy);
   }
 
   async #mergeDaemon(receipt: HookReceiptRecord): Promise<AfterReceiptStatus> {
@@ -515,6 +556,7 @@ export class AfterReceiptProcessor {
       this.#recordFailure(new Error("after_receipt metadata patch is missing"), "hook_merge_error");
       return "pending";
     }
+
     const progress = this.#mergeProgress.get(receipt.messageId);
     const priorMergeAttempts = Math.max(receipt.mergeAttempts, progress?.mergeAttempts ?? 0);
 
@@ -532,8 +574,18 @@ export class AfterReceiptProcessor {
     }
 
     // Strict RPC cap invariant: if this receipt already hit terminal abandon or exhausted its
-    // durable merge budget, NEVER invoke mergeDaemon again — only retry the durable abandon transition.
+    // durable merge budget, NEVER invoke mergeDaemon again. Before abandoning, check the durable
+    // in-flight merge lease: if a live dispatcher (even on a distinct DB handle) holds an active
+    // lease for this messageId, join its completion promise (event-driven, zero polling) instead
+    // of abandoning underneath its in-flight RPC.
     if (progress?.pendingAbandonReason !== undefined || priorMergeAttempts >= this.#maxMergeAttempts) {
+      const existingLease = await this.#inspectActiveMergeLease(receipt.messageId);
+      if (existingLease.active) {
+        if (existingLease.joinPromise) {
+          return await existingLease.joinPromise;
+        }
+        return "pending";
+      }
       const reason =
         progress?.pendingAbandonReason
         ?? `merge_retry_exhausted: hook_merge_error (attempts=${priorMergeAttempts})`;
@@ -562,6 +614,45 @@ export class AfterReceiptProcessor {
       return "abandoned";
     }
 
+    // Register in-flight promise BEFORE claiming the durable lease so any same-process
+    // handle inspecting gateway_hook_receipt_merge_inflight sees a live joinPromise immediately
+    // with zero microtask gap.
+    let resolveInFlight!: (status: AfterReceiptStatus) => void;
+    const inFlightPromise = new Promise<AfterReceiptStatus>((resolve) => {
+      resolveInFlight = resolve;
+    });
+    this.#inFlightMerges.set(receipt.messageId, inFlightPromise);
+
+    // Claim durable in-flight merge lease BEFORE incrementing merge_attempts so there is zero
+    // window where a staggered dispatcher can observe merge_attempts >= maxMergeAttempts without
+    // seeing our live lease.
+    const leaseClaimed = await this.#tryClaimMergeLease(receipt.messageId);
+    if (!leaseClaimed) {
+      if (this.#inFlightMerges.get(receipt.messageId) === inFlightPromise) {
+        this.#inFlightMerges.delete(receipt.messageId);
+      }
+      resolveInFlight("pending");
+      const contender = await this.#inspectActiveMergeLease(receipt.messageId);
+      if (contender.active && contender.joinPromise) {
+        return await contender.joinPromise;
+      }
+      return "pending";
+    }
+
+    let outcome: AfterReceiptStatus = "pending";
+    try {
+      outcome = await this.#executeLeasedMerge(receipt);
+      return outcome;
+    } finally {
+      await this.#releaseMergeLease(receipt.messageId);
+      if (this.#inFlightMerges.get(receipt.messageId) === inFlightPromise) {
+        this.#inFlightMerges.delete(receipt.messageId);
+      }
+      resolveInFlight(outcome);
+    }
+  }
+
+  async #executeLeasedMerge(receipt: HookReceiptRecord): Promise<AfterReceiptStatus> {
     // Durable pre-dispatch budget reservation: increment merge_attempts in SQLite BEFORE
     // issuing the native merge RPC so the budget survives post-response checkpoint failures
     // AND clean processor replacements. If reservation cannot persist (e.g. SQLITE_BUSY),
@@ -584,19 +675,7 @@ export class AfterReceiptProcessor {
         reservation.state === "merge_pending"
         && reservation.mergeAttempts >= this.#maxMergeAttempts
       ) {
-        const reason = `merge_retry_exhausted: hook_merge_error (attempts=${reservation.mergeAttempts})`;
-        this.#setMergeProgress(receipt.messageId, {
-          mergeAttempts: reservation.mergeAttempts,
-          pendingAbandonReason: reason,
-        });
-        const persisted = await this.#safeAbandonReceiptMerge(
-          receipt.messageId,
-          reason,
-          reservation.mergeAttempts,
-        );
-        if (!persisted) return "pending";
-        this.#mergeProgress.delete(receipt.messageId);
-        return "abandoned";
+        return "pending";
       }
       return "pending";
     }
@@ -607,7 +686,7 @@ export class AfterReceiptProcessor {
       await this.options.mergeDaemon({
         messageId: receipt.messageId,
         invocationId: receipt.invocationId,
-        metadata: receipt.metadataPatch,
+        metadata: receipt.metadataPatch!,
       });
     } catch (error) {
       if (isTerminalMessageNotFoundError(error, receipt.messageId)) {
@@ -691,6 +770,116 @@ export class AfterReceiptProcessor {
       // or pending terminal abandon transition; it is cleared once SQLite persists it.
     }
     this.#mergeProgress.set(messageId, progress);
+  }
+
+  async #ensureInflightTable(): Promise<boolean> {
+    if (this.#inflightTableReady) return true;
+    try {
+      await this.db.execute(
+        `CREATE TABLE IF NOT EXISTS gateway_hook_receipt_merge_inflight (
+           message_id TEXT PRIMARY KEY,
+           owner_id TEXT NOT NULL,
+           pid BIGINT NOT NULL,
+           acquired_at BIGINT NOT NULL
+         )`,
+      );
+      this.#inflightTableReady = true;
+      return true;
+    } catch (error) {
+      this.#recordFailure(error, "hook_merge_error", "merge.lease_init");
+      return false;
+    }
+  }
+
+  async #inspectActiveMergeLease(
+    messageId: string,
+  ): Promise<{ active: boolean; joinPromise?: Promise<AfterReceiptStatus> }> {
+    if (!(await this.#ensureInflightTable())) {
+      // Fail safe: if we cannot read lease state (e.g. SQLITE_BUSY), treat as active so we
+      // never abandon an in-flight merge under storage contention.
+      return { active: true };
+    }
+    try {
+      const res = await this.db.execute({
+        sql: "SELECT owner_id, pid FROM gateway_hook_receipt_merge_inflight WHERE message_id = ? LIMIT 1",
+        args: [messageId],
+      });
+      const row = res.rows[0];
+      if (!row) return { active: false };
+      const ownerId = String(row.owner_id ?? "");
+      const pid = Number(row.pid ?? 0);
+
+      if (pid === process.pid) {
+        // Same-process lease: active ONLY if a DIFFERENT owner currently has a live
+        // in-flight promise for this messageId. Any same-process row with no live
+        // in-flight promise (including a stale row left behind by a failed DELETE from
+        // this or another processor instance) is immediately reclaimable.
+        if (ownerId !== this.#ownerId) {
+          const localOwner = liveMergeOwners.get(ownerId);
+          const joinPromise = localOwner?.inFlight.get(messageId);
+          if (joinPromise) {
+            return { active: true, joinPromise };
+          }
+        }
+        await this.db.execute({
+          sql: "DELETE FROM gateway_hook_receipt_merge_inflight WHERE message_id = ? AND owner_id = ?",
+          args: [messageId, ownerId],
+        });
+        return { active: false };
+      }
+
+      // If another process on this host holds the lease and its PID is still alive, respect it.
+      if (isProcessAlive(pid)) {
+        return { active: true };
+      }
+
+      // Stale lease left behind by a crashed external process: reclaim cleanly for crash recovery.
+      await this.db.execute({
+        sql: "DELETE FROM gateway_hook_receipt_merge_inflight WHERE message_id = ? AND owner_id = ?",
+        args: [messageId, ownerId],
+      });
+      return { active: false };
+    } catch (error) {
+      this.#recordFailure(error, "hook_merge_error", "merge.lease_inspect", messageId);
+      return { active: true };
+    }
+  }
+
+  async #tryClaimMergeLease(messageId: string): Promise<boolean> {
+    if (!(await this.#ensureInflightTable())) return false;
+    try {
+      const res = await this.db.execute({
+        sql: `INSERT INTO gateway_hook_receipt_merge_inflight (message_id, owner_id, pid, acquired_at)
+              VALUES (?, ?, ?, ?)
+              ON CONFLICT(message_id) DO NOTHING`,
+        args: [messageId, this.#ownerId, process.pid, this.#now()],
+      });
+      if (Number(res.rowsAffected ?? 0) > 0) return true;
+      // Check if an existing row belongs to us or a dead owner.
+      const check = await this.#inspectActiveMergeLease(messageId);
+      if (check.active) return false;
+      const retry = await this.db.execute({
+        sql: `INSERT INTO gateway_hook_receipt_merge_inflight (message_id, owner_id, pid, acquired_at)
+              VALUES (?, ?, ?, ?)
+              ON CONFLICT(message_id) DO NOTHING`,
+        args: [messageId, this.#ownerId, process.pid, this.#now()],
+      });
+      return Number(retry.rowsAffected ?? 0) > 0;
+    } catch (error) {
+      this.#recordFailure(error, "hook_merge_error", "merge.lease_claim", messageId);
+      return false;
+    }
+  }
+
+  async #releaseMergeLease(messageId: string): Promise<void> {
+    try {
+      await this.db.execute({
+        sql: "DELETE FROM gateway_hook_receipt_merge_inflight WHERE message_id = ? AND owner_id = ?",
+        args: [messageId, this.#ownerId],
+      });
+    } catch {
+      // Best-effort cleanup; dead owner leases are automatically reclaimed on recovery.
+    }
   }
 
   async #safeReserveReceiptMergeAttempt(
@@ -871,10 +1060,29 @@ export class AfterReceiptProcessor {
   }
 
   #exclusive(messageId: string, run: () => Promise<AfterReceiptStatus>): Promise<AfterReceiptStatus> {
-    const existing = this.#running.get(messageId);
-    if (existing) return existing;
-    const active = run().finally(() => this.#running.delete(messageId));
+    const existingLocal = this.#running.get(messageId);
+    if (existingLocal) return existingLocal;
+    const sharedRunning = getSharedRunningMap(this.db);
+    const existingShared = sharedRunning.get(messageId);
+    if (existingShared) {
+      const joined = existingShared.finally(() => {
+        if (this.#running.get(messageId) === joined) {
+          this.#running.delete(messageId);
+        }
+      });
+      this.#running.set(messageId, joined);
+      return joined;
+    }
+    const active = run().finally(() => {
+      if (this.#running.get(messageId) === active) {
+        this.#running.delete(messageId);
+      }
+      if (sharedRunning.get(messageId) === active) {
+        sharedRunning.delete(messageId);
+      }
+    });
     this.#running.set(messageId, active);
+    sharedRunning.set(messageId, active);
     return active;
   }
 }

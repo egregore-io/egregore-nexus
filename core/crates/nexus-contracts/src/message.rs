@@ -52,6 +52,20 @@ pub struct Provenance {
     pub stamp: Option<ProvenanceStamp>,
 }
 
+/// Relay provenance metadata carried on messages relayed by a first-party surface
+/// (for example the Action Board relaying an operator's comment as a DM, `T-1734`).
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageRelay {
+    /// Relay surface identifier (e.g. `"action-board"`).
+    pub source: String,
+    /// Discussion reference on the relaying surface (e.g. `"D-118/TH-617"`).
+    pub thread: String,
+    /// Display name of the author whose comment is being relayed.
+    pub author: String,
+}
+
 /// The canonical, immutable message record (one per send, even on fan-out).
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -78,6 +92,9 @@ pub struct Message {
     /// True when emitted by the daemon auto-reply engine (`T-954`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_reply: bool,
+    /// Present when this message was relayed by an upstream surface such as the Action Board (`T-1734`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<MessageRelay>,
 }
 
 /// `read` request — fetch a full message by id (used to pull a truncated batch body,

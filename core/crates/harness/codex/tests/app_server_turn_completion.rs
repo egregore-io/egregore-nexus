@@ -99,6 +99,7 @@ fn batch() -> NexusBatch {
             body: "hold the realtime loop busy until turn completion".into(),
             truncated: false,
             auto_reply: false,
+            relay: None,
         }],
         dm_message_ids: vec![],
         thread_message_ids: vec![MessageId("m_codex_wait".into())],
@@ -721,6 +722,7 @@ async fn accepted_then_final_usage_limit_settles_store_error_without_delivery() 
             },
             created_at: 0,
             auto_reply: false,
+            relay: None,
         })
         .await
         .expect("insert message");

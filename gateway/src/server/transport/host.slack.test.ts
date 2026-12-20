@@ -15,6 +15,7 @@ import { createImAccount, setImAccountEnabled } from "@server/im/accounts";
 import { ensureOperatorLinkPrincipal, linkImIdentity, LOCAL_OPERATOR_LINK_PRINCIPAL_ID } from "@server/im/identityLinks";
 import { applyCanonicalProjection } from "@server/projection/apply";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { builtinImAdapterPath, createTransportHost, type TransportHost, type TransportIngressEvent } from "./host";
 
 const BOT = "xoxb-e2e-bot-token";
@@ -36,7 +37,7 @@ describe.skipIf(process.platform === "win32")("Slack bot bridge end to end (real
     expect(slack.created).toEqual(["release-notes"]);
     expect(slack.posts[0]).toMatchObject({ channel: "CREL", username: "nimbus", text: "<@U0OWNER> 0.1.8 notes are drafted" });
     await eventually(async () => {
-      const row = (await db.execute("SELECT state, external_message_id FROM transport_outbox WHERE message_id = 'm_rel_1'")).rows[0];
+      const row = (await db.execute("SELECT state, external_message_id FROM gateway_transport_outbox WHERE message_id = 'm_rel_1'")).rows[0];
       expect(row).toMatchObject({ state: "delivered", external_message_id: "CREL:1700000001.000001" });
     });
 
@@ -66,6 +67,7 @@ async function slackHost(apiBase: string) {
   const db: Client = createClient({ url: `file:${join(root, "gateway.db")}` });
   cleanups.push(() => db.close());
   await migrateGatewayStore(db);
+  await applyGatewayDurableTestSchema(db);
   await ensureOperatorLinkPrincipal(db);
   await linkImIdentity(db, { provider: "slack", imUserId: "U0OWNER", principalId: LOCAL_OPERATOR_LINK_PRINCIPAL_ID, linkedBy: "owner" });
   await createImAccount(db, { accountId: "slack", adapter: "slack", provider: "slack", agentId: "nexus-slack-relay",

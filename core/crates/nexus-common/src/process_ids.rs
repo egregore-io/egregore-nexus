@@ -166,3 +166,78 @@ pub fn parse_linux_proc_stat_identity(stat: &str, pid: u32) -> Option<ProcessIde
         is_live,
     })
 }
+
+/// Kernel evidence for a daemon child. No credentials or complete environment are retained.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RuntimeOwner {
+    pub home: std::path::PathBuf,
+    pub pid: u32,
+    pub pgid: u32,
+    pub start_ticks: u64,
+    pub boot_id: String,
+    pub cgroup: String,
+}
+
+impl RuntimeOwner {
+    #[cfg(target_os = "linux")]
+    pub fn observe(
+        ids: RuntimeProcessIds,
+        home: &std::path::Path,
+        registering: bool,
+    ) -> Option<Self> {
+        use std::os::unix::ffi::OsStrExt;
+        let pid = ids.os_pid;
+        if pid <= 1 || pid == std::process::id() || ids.os_pgid != pid {
+            return None;
+        }
+        let first = process_identity_for_pid(pid)?;
+        if first.ids != ids || !first.is_live {
+            return None;
+        }
+        let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+        if registering {
+            let stat = std::fs::read_to_string(proc.join("stat")).ok()?;
+            let parent = stat
+                .rsplit_once(") ")?
+                .1
+                .split_whitespace()
+                .nth(1)?
+                .parse::<u32>()
+                .ok()?;
+            if parent != std::process::id() {
+                return None;
+            }
+        }
+        let home = home.canonicalize().ok()?;
+        let env = std::fs::read(proc.join("environ")).ok()?;
+        let mut homes = env
+            .split(|b| *b == 0)
+            .filter_map(|e| e.strip_prefix(b"NEXUS_HOME="));
+        let child = std::path::Path::new(std::ffi::OsStr::from_bytes(homes.next()?));
+        if !child.is_absolute() || child.canonicalize().ok()? != home || homes.next().is_some() {
+            return None;
+        }
+        let cgroup = std::fs::read_to_string(proc.join("cgroup")).ok()?;
+        let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()?
+            .trim()
+            .to_owned();
+        if cgroup.trim().is_empty() || boot_id.is_empty() || first != process_identity_for_pid(pid)?
+        {
+            return None;
+        }
+        Some(Self {
+            home,
+            pid,
+            pgid: ids.os_pgid,
+            start_ticks: first.start_time_ticks?,
+            boot_id,
+            cgroup,
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn observe(_: RuntimeProcessIds, _: &std::path::Path, _: bool) -> Option<Self> {
+        None
+    }
+}

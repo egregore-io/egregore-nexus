@@ -10,6 +10,7 @@ pub mod agent_memory;
 pub mod config;
 pub mod credential;
 pub mod error;
+pub mod event_catalog;
 pub mod ids;
 pub mod input_receipt;
 pub mod keyring;
@@ -47,6 +48,13 @@ pub use config::{
 };
 pub use credential::hash_runtime_credential;
 pub use error::NexusError;
+pub use event_catalog::{
+    archive_month_bucket, check_and_record_binary_snapshot, event_matches_glob, format_rfc3339_ms,
+    new_trace_id, parse_time_spec, scrub_json_value, scrub_secrets, truncate_stderr_tail,
+    BinarySnapshot, EventCatalogEntry, LogErrorDetail, LogLevel, LogOutcome, StructuredLogRecord,
+    DEFAULT_LOG_ARCHIVE_DAYS, DEFAULT_LOG_RETENTION_DAYS, DEFAULT_LOG_WARN_ERROR_RETENTION_DAYS,
+    EVENT_CATALOG, LOG_SCHEMA_VERSION, MAX_STDERR_TAIL_BYTES,
+};
 pub use ids::{
     new_binding_id, new_message_id, new_project_id, new_session_id, new_source_token, new_thread_id,
 };
@@ -57,10 +65,15 @@ pub use keyring::{
 #[cfg(target_os = "linux")]
 pub use keyring::join_anonymous_session_keyring;
 pub use launch_config::{
-    launch_config_snapshot_path, load_launch_config_snapshot, materialize_managed_launch_skills,
-    remove_launch_config_snapshot, save_launch_config_snapshot,
+    format_standing_instructions_block, launch_config_snapshot_path, load_launch_config_snapshot,
+    materialize_managed_launch_skills, materialize_standing_instructions_file,
+    merge_standing_instructions_text, remove_launch_config_snapshot, save_launch_config_snapshot,
 };
-pub use log::init_tracing;
+pub use log::{
+    clear_structured_log_sink, emit_structured_log, init_tracing, register_structured_log_sink,
+    structured_log_identity, take_stderr_dropped_count, StructuredLogSink, DEFAULT_NEXUS_RUST_LOG,
+    DELIVERY_TARGET, PROXY_TARGET, STRUCTURED_EVENT_TARGET,
+};
 pub use mcp_hub::{
     is_loopback_http_url, mcp_hub_allow_stub_from_env, mcp_hub_discovery_path,
     mcp_hub_required_from_env, replace_file_atomically, write_private_file_atomic,

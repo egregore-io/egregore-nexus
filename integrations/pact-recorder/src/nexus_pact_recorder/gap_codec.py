@@ -7,7 +7,8 @@ import hashlib
 from typing import Any
 
 from .hook_codec import PROTOCOL as HOOK_PROTOCOL, encode_records as encode_hook_records, source_identity, validate_event
-from .pipeline_codec import MAX_RECORD_BYTES, _depth, _portable, _same, _token, validate_binding
+from .pipeline_codec import (MAX_RECORD_BYTES, _depth, _portable, _same, _token,
+                             strip_record_timestamp, validate_binding)
 from .protocol import decode_json, encode_response, fields, identifier, require
 
 GAP_KIND = "nexus.recording.gap.v1"
@@ -101,8 +102,9 @@ def decode_gap_record(record: Any, binding: dict) -> dict:
     require(type(payload["version"]) is int and payload["version"] == 1
             and _same(payload["binding"], binding), "corrupt_evidence")
     _token(payload["generation"])
+    canonical = strip_record_timestamp(record)
     gap = validate_gap(payload["gap"])
-    require(_same(encode_gap_record(binding, gap, payload["generation"]), record), "corrupt_evidence")
+    require(_same(encode_gap_record(binding, gap, payload["generation"]), canonical), "corrupt_evidence")
     return gap
 
 
@@ -240,8 +242,9 @@ def decode_gap_refill_record(record: Any, binding: dict) -> dict:
     require(type(payload["version"]) is int and payload["version"] == 1
             and _same(payload["binding"], binding), "corrupt_evidence")
     _token(payload["generation"])
+    canonical = strip_record_timestamp(record)
     refill = validate_gap_refill(payload["refill"])
-    require(_same(encode_gap_refill_manifest(binding, refill, payload["generation"]), record), "corrupt_evidence")
+    require(_same(encode_gap_refill_manifest(binding, refill, payload["generation"]), canonical), "corrupt_evidence")
     return refill
 
 

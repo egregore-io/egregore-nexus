@@ -241,7 +241,7 @@ fn decode(info: &Value, capacity: &Value, output_reserve: &Value, root: &str, at
                     })
                 };
                 let used_percent = capacity.map(|cap| (used as f64 / cap as f64 * 100.0).round());
-                let remaining = capacity.and_then(|cap| cap.checked_sub(used));
+                let remaining = capacity.map(|cap| cap.saturating_sub(used));
                 let value = ContextObservation {
                     metadata: metadata(root, at, crate::OPENCODE_MESSAGE_CONTEXT_SOURCE)?,
                     model: None,
@@ -254,8 +254,7 @@ fn decode(info: &Value, capacity: &Value, output_reserve: &Value, root: &str, at
                     remaining_tokens: remaining.and_then(token),
                     used_percent: used_percent.and_then(percent),
                     remaining_percent: used_percent
-                        .filter(|_| remaining.is_some())
-                        .and_then(|used| percent(100.0 - used)),
+                        .and_then(|used| percent((100.0 - used).clamp(0.0, 100.0))),
                     output_reserve_tokens: reserve,
                     compaction_count: None,
                     reset_id: None,

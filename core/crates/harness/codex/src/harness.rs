@@ -224,6 +224,24 @@ impl CodexAdapter {
                         Ok(())
                     })?;
                 }
+                if let Some(instr) = cfg.instructions.as_ref() {
+                    update_codex_config_env(&mut command, |object| {
+                        let existing = object
+                            .get("developer_instructions")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_owned);
+                        if let Some(merged) = nexus_common::merge_standing_instructions_text(
+                            existing.as_deref(),
+                            Some(instr),
+                        ) {
+                            object.insert(
+                                "developer_instructions".to_string(),
+                                serde_json::Value::String(merged),
+                            );
+                        }
+                        Ok(())
+                    })?;
+                }
                 if let Some(cwd) = ctx.cwd.as_deref() {
                     let skills_root = Path::new(cwd).join(".codex").join("skills");
                     nexus_common::materialize_managed_launch_skills(&skills_root, &cfg.skills)
@@ -546,7 +564,9 @@ fn add_mcp_hub_codex_config(
             serde_json::json!({
                 "url": hub.hub_url,
                 "bearer_token_env_var": nexus_common::NEXUS_MCP_TOKEN_ENV,
-                "tools": crate::app_server::supervisor::nexus_bus_tools_approval_json(),
+                "tools": crate::app_server::supervisor::nexus_hub_tools_approval_json_for(
+                    &hub.auto_approve_tools_for_launch(),
+                ),
             }),
         );
         for name in &suppressed {
@@ -827,7 +847,16 @@ impl Adapter for CodexAdapter {
     async fn compact(&self) -> Result<(), AdapterInjectError> {
         // The pinned codex-acp bridge recognizes this ACP session/prompt as a built-in command
         // and invokes Codex `thread/compact/start`; it never reaches the model as chat text.
-        self.engine.inject("/compact".to_string()).await
+        self.engine.compact_with_slash_command(None).await
+    }
+
+    async fn compact_with_owned_live_relay(
+        &self,
+        on_turn_owned: Box<dyn FnOnce(tokio::sync::mpsc::UnboundedReceiver<StreamEvent>) + Send>,
+    ) -> Result<(), AdapterInjectError> {
+        self.engine
+            .compact_with_slash_command(Some(on_turn_owned))
+            .await
     }
 
     async fn inject_with_accepted_event(

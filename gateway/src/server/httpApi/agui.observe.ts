@@ -554,7 +554,7 @@ export async function observeScoped(
       let agentId: string | undefined;
       if (streamDb) {
         const res = await streamDb.execute({
-          sql: "SELECT agent_id FROM identities WHERE agent_id = ? OR name = ? LIMIT 1",
+          sql: "SELECT agent_id FROM identities_directory_v1 WHERE agent_id = ? OR name = ? LIMIT 1",
           args: [dmTarget, dmTarget],
         }).catch(() => null);
         const found = res?.rows[0]?.agent_id;
@@ -572,7 +572,7 @@ export async function observeScoped(
       let threadId: string | undefined;
       if (streamDb) {
         const res = await streamDb.execute({
-          sql: "SELECT thread_id FROM threads WHERE (thread_id = ? OR name = ?) AND archived_at IS NULL LIMIT 1",
+          sql: "SELECT thread_id FROM core_shared_threads_v1 WHERE (thread_id = ? OR name = ?) AND archived_at IS NULL LIMIT 1",
           args: [threadTarget, threadTarget],
         }).catch(() => null);
         const found = res?.rows[0]?.thread_id;

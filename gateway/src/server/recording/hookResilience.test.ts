@@ -1078,4 +1078,49 @@ describe("Phase A recording hook resilience and secret-free diagnostics", () => 
       await health.close(async () => {}, 50).catch(() => {});
     }
   });
+
+  it("quarantines a permanently invalid_request poison event after bounded retries and commits healthy sibling events", async () => {
+    const stderr = captureStderr();
+    const committed: string[] = [];
+    let poisonAttempts = 0;
+
+    const health = new HookRecordingHealth(
+      gateway,
+      async raw => {
+        const id = (raw as { invocationId: string }).invocationId;
+        if (id === "a_poison") {
+          poisonAttempts++;
+          throw new ProcessingAdapterError("invalid_request", "invalid_request");
+        }
+        committed.push(id);
+      },
+      {
+        durableMode: true,
+        outageThreshold: 2,
+        cooldownMs: 10,
+        maxCooldownMs: 20,
+        minRetryDelayMs: 5,
+        maxInvalidEventAttempts: 3,
+      },
+    );
+    health.ready();
+
+    try {
+      health.enqueue(makeEvent("a_poison", laneA));
+      health.enqueue(makeEvent("a_after_poison", laneA));
+
+      await vi.waitFor(() => {
+        expect(committed).toContain("a_after_poison");
+      }, { interval: 10, timeout: 1_500 });
+
+      expect(poisonAttempts).toBe(3);
+      expect(committed).toEqual(["a_after_poison"]);
+      expect(health.status(laneA)).toMatchObject({ state: "active", error: null });
+      expect(
+        stderr.lines.some(line => line.includes("reason=poison_quarantined") && line.includes("invocation=a_poison")),
+      ).toBe(true);
+    } finally {
+      await health.close(async () => {}, 50).catch(() => {});
+    }
+  });
 });

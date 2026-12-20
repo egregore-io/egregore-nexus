@@ -47,8 +47,74 @@ use crate::native::bridge::{FLAT_HOOK_EVENTS, TOOL_HOOK_EVENTS};
 /// Maximum UTF-8 character length of an extracted command/tool display summary.
 pub const MAX_APPROVAL_SUMMARY_CHARS: usize = 300;
 
-/// Pinned Antigravity CLI version verified for headed approval detection.
-pub const AGY_PINNED_VENDOR_VERSION: &str = "1.5.18";
+/// Pinned Antigravity CLI version verified for headed approval detection (`T-1918`).
+pub const AGY_PINNED_VENDOR_VERSION: &str = "1.6.1";
+
+/// Antigravity CLI versions verified against the headed screen-approval fallback detector.
+pub const AGY_VERIFIED_SCREEN_VERSIONS: &[&str] = &["1.5.18", "1.5.20", "1.6.1"];
+
+/// Parse a `major.minor.patch` semver tuple from an `agy --version` string (e.g. `"1.6.1"`,
+/// `"agy 1.6.1"`, `"v1.6.1-rc1"`).
+pub fn parse_agy_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    for token in raw.split_whitespace() {
+        let cleaned = token
+            .trim_start_matches(['v', 'V'])
+            .split(['-', '+', ','])
+            .next()
+            .unwrap_or("");
+        let mut parts = cleaned.split('.');
+        let (Some(maj), Some(min), Some(pat), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if let (Ok(maj), Ok(min), Ok(pat)) = (maj.parse(), min.parse(), pat.parse()) {
+            return Some((maj, min, pat));
+        }
+    }
+    None
+}
+
+/// Fail when an installed `agy` version is newer than [`AGY_PINNED_VENDOR_VERSION`] (`T-1918`),
+/// preventing silent screen-detector drift after `agy` auto-updates.
+pub fn verify_agy_screen_detector_version(installed: &str) -> Result<(u64, u64, u64), String> {
+    let installed_ver = parse_agy_semver(installed).ok_or_else(|| {
+        format!(
+            "unable to parse installed agy version '{installed}' (verified versions: {})",
+            AGY_VERIFIED_SCREEN_VERSIONS.join(", ")
+        )
+    })?;
+    let max_verified = parse_agy_semver(AGY_PINNED_VENDOR_VERSION)
+        .expect("AGY_PINNED_VENDOR_VERSION must be valid semver");
+    if installed_ver > max_verified {
+        return Err(format!(
+            "installed agy {}.{}.{} is newer than the detector's maximum verified version {} (verified: {}); verify agy PreToolUse hook and screen fallback before bumping AGY_PINNED_VENDOR_VERSION",
+            installed_ver.0,
+            installed_ver.1,
+            installed_ver.2,
+            AGY_PINNED_VENDOR_VERSION,
+            AGY_VERIFIED_SCREEN_VERSIONS.join(", ")
+        ));
+    }
+    Ok(installed_ver)
+}
+
+/// Probe the installed `agy` binary version on `PATH`, if available.
+pub fn probe_installed_agy_version() -> Option<String> {
+    let output = std::process::Command::new("agy")
+        .arg("--version")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !stdout.is_empty() {
+        return Some(stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    (!stderr.is_empty()).then_some(stderr)
+}
 
 /// Visual chrome family and answer-back keystroke protocol for a headed `agy` approval prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -61,6 +127,10 @@ pub enum AgyApprovalKind {
     /// category header such as `MCP` + `> 1. Yes...` + `↑/↓ Navigate` + `esc to cancel`): approve
     /// with Enter (`\r`) ONLY when option 1 is focused, reject/cancel with Esc (`0x1b`).
     DirectMenu,
+    /// Generic attention fallback when `agy 1.6.1+`'s docked status bar displays `⚑ <N> needs you`
+    /// (`N >= 1`) but no structured approval or `ask_question` prompt was recognized (`T-1918`).
+    /// Never auto-approved and never sends PTY keystrokes; surfaces an "open terminal" card in Lens.
+    GenericNeedsYou,
 }
 
 impl AgyApprovalKind {
@@ -69,6 +139,7 @@ impl AgyApprovalKind {
         match self {
             Self::SubagentCard => "subagent_card",
             Self::DirectMenu => "direct_menu",
+            Self::GenericNeedsYou => "generic_needs_you",
         }
     }
 
@@ -77,6 +148,7 @@ impl AgyApprovalKind {
         match tag {
             "subagent_card" => Some(Self::SubagentCard),
             "direct_menu" => Some(Self::DirectMenu),
+            "generic_needs_you" => Some(Self::GenericNeedsYou),
             _ => None,
         }
     }
@@ -152,6 +224,10 @@ impl ScreenApprovalDetector for AgyScreenApprovalDetector {
         prompt_kind: &str,
         outcome: &PermissionDecisionOutcome,
     ) -> Vec<u8> {
+        // Generic "⚑ N needs you" attention cards NEVER send blind PTY keystrokes.
+        if AgyApprovalKind::from_str_tag(prompt_kind) == Some(AgyApprovalKind::GenericNeedsYou) {
+            return Vec::new();
+        }
         let is_approve = matches!(
             outcome,
             PermissionDecisionOutcome::Selected { option_id, .. }
@@ -161,7 +237,7 @@ impl ScreenApprovalDetector for AgyScreenApprovalDetector {
             match AgyApprovalKind::from_str_tag(prompt_kind) {
                 Some(AgyApprovalKind::SubagentCard) => vec![0x0b], // Ctrl+K approve
                 Some(AgyApprovalKind::DirectMenu) => b"\r".to_vec(), // Enter confirms focused option 1
-                None => Vec::new(),
+                Some(AgyApprovalKind::GenericNeedsYou) | None => Vec::new(),
             }
         } else {
             vec![0x1b] // Esc reject / cancel
@@ -224,12 +300,12 @@ pub struct DetectedAgyApproval {
 }
 
 impl DetectedAgyApproval {
-    /// Returns `true` iff an `allow_once` approve keystroke can be sent safely without risk of
-    /// selecting an unintended menu option (always `true` for `SubagentCard`; requires
-    /// `selected_option == Some(1)` for `DirectMenu`).
+    /// Returns `true` iff this detected prompt can be surfaced to Lens safely (`SubagentCard` and
+    /// `GenericNeedsYou` are always surfaceable — `GenericNeedsYou` never auto-approves or writes
+    /// keystrokes; `DirectMenu` requires `selected_option == Some(1)`).
     pub fn can_approve_directly(&self) -> bool {
         match self.kind {
-            AgyApprovalKind::SubagentCard => true,
+            AgyApprovalKind::SubagentCard | AgyApprovalKind::GenericNeedsYou => true,
             AgyApprovalKind::DirectMenu => self.selected_option == Some(1),
         }
     }
@@ -251,10 +327,16 @@ pub fn agy_hook_capabilities(mode: HarnessMode) -> HarnessHookCapabilities {
                 .collect();
             entries.push(HookCapabilityEntry {
                 kind: HookKind::Request,
+                event: "PreToolUse".to_string(),
+                support: CapabilitySupport::Native,
+                acp_mapping: AcpMapping::SessionRequestPermission,
+            });
+            entries.push(HookCapabilityEntry {
+                kind: HookKind::Request,
                 event: "session/request_permission".to_string(),
                 support: CapabilitySupport::Emulated {
                     boundary:
-                        "agy PTY approval chrome detector (DirectMenu Enter/Esc + SubagentCard Ctrl+K/Esc, non-atomic)"
+                        "agy PTY approval chrome fallback (DirectMenu Enter/Esc + SubagentCard Ctrl+K/Esc + GenericNeedsYou open-terminal card, non-atomic)"
                             .to_string(),
                 },
                 acp_mapping: AcpMapping::SessionRequestPermission,
@@ -355,6 +437,13 @@ pub fn detect_agy_approval_screen(screen: &str) -> Option<DetectedAgyApproval> {
     detect_bordered_subagent_card(&lines, &non_empty)
         .or_else(|| detect_unbordered_subagent_card(&lines, &non_empty))
         .or_else(|| detect_direct_permission_menu(&lines, &non_empty))
+        .or_else(|| {
+            if crate::native::ask_question::detect_agy_ask_question_screen(screen).is_none() {
+                detect_generic_needs_you_status_bar(&non_empty)
+            } else {
+                None
+            }
+        })
 }
 
 /// Detect real `agy 1.5.18` `┃`-bordered (`U+2503`) subagent approval card sitting directly above
@@ -603,16 +692,30 @@ fn detect_direct_permission_menu(
         return None;
     }
 
-    // Bottom-most non-rule line must be the `esc to cancel` / `esc to reject` status line
-    // (no composer below!). Fence-poisoning from truncated markdown diffs above the question is
-    // checked strictly at the header / enclosing-fence boundary below, while fence lines inside
-    // the structural chrome itself are always rejected immediately.
+    // Bottom-most non-rule line must be either `esc to cancel` / `esc to reject` (agy 1.5.18/20)
+    // OR `esc to cancel` / `esc to reject` directly above `agy 1.6.1`'s docked mode status bar
+    // (`auto · <model> · <effort> · ⚑ 1 needs you · alt+[ agents`), with no ordinary composer below.
     let mut status_ne_idx = non_empty.len() - 1;
     if is_horizontal_rule_line(non_empty[status_ne_idx].trimmed) {
         if status_ne_idx == 0 {
             return None;
         }
         status_ne_idx -= 1;
+    }
+    if !is_code_fence_line(non_empty[status_ne_idx].trimmed)
+        && !is_direct_menu_status_line(non_empty[status_ne_idx].trimmed)
+        && is_agy_mode_status_bar_line(non_empty[status_ne_idx].trimmed)
+    {
+        if status_ne_idx == 0 {
+            return None;
+        }
+        status_ne_idx -= 1;
+        if is_horizontal_rule_line(non_empty[status_ne_idx].trimmed) {
+            if status_ne_idx == 0 {
+                return None;
+            }
+            status_ne_idx -= 1;
+        }
     }
     let status_entry = non_empty[status_ne_idx];
     if is_code_fence_line(status_entry.trimmed) || !is_direct_menu_status_line(status_entry.trimmed)
@@ -761,11 +864,25 @@ fn detect_direct_permission_menu(
             if entry.in_fence {
                 return None;
             }
-            let cat = pos
-                .checked_sub(1)
-                .map(|p| non_empty[p])
-                .filter(|e| !e.in_fence && !is_horizontal_rule_line(e.trimmed))
-                .map(|e| e.trimmed);
+            // In agy 1.6.1, `Reason: ...` may sit between the category header (`Command`, `MCP`,
+            // etc.) and `Requesting permission for: ...`. Walk upward past at most 4 non-rule
+            // lines to find an allow-listed category header, falling back to the immediate line
+            // above if it is not a `Reason:` line.
+            let mut cat: Option<&str> = None;
+            let lookback_start = pos.saturating_sub(5);
+            for cpos in (lookback_start..pos).rev() {
+                let ce = non_empty[cpos];
+                if ce.in_fence || is_horizontal_rule_line(ce.trimmed) {
+                    break;
+                }
+                if is_direct_menu_category_header(ce.trimmed) {
+                    cat = Some(ce.trimmed);
+                    break;
+                }
+                if cpos + 1 == pos && !ce.trimmed.to_ascii_lowercase().starts_with("reason:") {
+                    cat = Some(ce.trimmed);
+                }
+            }
             header = Some(DirectMenuHeader::Requesting {
                 header_ne_idx: pos,
                 category_line: cat,
@@ -1100,11 +1217,142 @@ fn has_heavy_left_border(trimmed: &str) -> bool {
     trimmed.starts_with('┃')
 }
 
+/// Detect `agy 1.6.1+`'s docked bottom mode status bar, e.g.:
+/// `auto · gemini-4-neon · high · ⚑ 1 needs you · alt+[ agents`
+/// or `auto · gemini-4-neon · high · alt+[ agents`.
+pub(crate) fn is_agy_mode_status_bar_line(trimmed: &str) -> bool {
+    if trimmed.is_empty()
+        || trimmed.len() > 240
+        || trimmed.contains('"')
+        || trimmed.contains('\'')
+        || trimmed.contains('`')
+        || trimmed.starts_with('>')
+        || trimmed.starts_with('❯')
+        || trimmed.starts_with('›')
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with("- ")
+        || trimmed.starts_with("* ")
+    {
+        return false;
+    }
+    if !trimmed.contains('·') {
+        return false;
+    }
+    let segments: Vec<&str> = trimmed
+        .split('·')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.len() < 2 || segments.len() > 10 {
+        return false;
+    }
+    // Reject prose sentences embedded with interpuncts.
+    if segments
+        .iter()
+        .any(|s| s.contains(". ") || s.ends_with('?') || s.ends_with('!'))
+    {
+        return false;
+    }
+    let first_lower = segments[0].to_ascii_lowercase();
+    let known_mode = matches!(
+        first_lower.as_str(),
+        "auto"
+            | "plan"
+            | "accept-edits"
+            | "auto-approve"
+            | "review"
+            | "default"
+            | "ask"
+            | "normal"
+            | "yolo"
+            | "bypass"
+    );
+    let has_agents_shortcut = segments
+        .iter()
+        .any(|s| s.to_ascii_lowercase().contains("alt+[") && s.to_ascii_lowercase().contains("agent"));
+    let has_needs_you = segments.iter().any(|s| parse_needs_you_segment(s).is_some());
+    known_mode || has_agents_shortcut || has_needs_you
+}
+
+fn parse_needs_you_segment(seg: &str) -> Option<usize> {
+    let trimmed = seg.trim();
+    let after_flag = trimmed.strip_prefix('⚑')?.trim();
+    let lower = after_flag.to_ascii_lowercase();
+    let count_str = lower.strip_suffix("needs you")?.trim();
+    if count_str.is_empty() || !count_str.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let count = count_str.parse::<usize>().ok()?;
+    (count >= 1).then_some(count)
+}
+
+/// Extract `N >= 1` from an `agy 1.6.1+` docked status bar containing `⚑ <N> needs you`.
+pub fn extract_agy_needs_you_count(trimmed: &str) -> Option<usize> {
+    if !is_agy_mode_status_bar_line(trimmed) {
+        return None;
+    }
+    trimmed
+        .split('·')
+        .find_map(parse_needs_you_segment)
+}
+
+/// Last-resort generic attention fallback (`T-1918`): when no structured permission menu, subagent
+/// card, or `ask_question` prompt was recognized, detect `⚑ <N> needs you` (`N >= 1`) on `agy`'s
+/// bottom docked mode status bar and raise an "Agent needs you — open its terminal" card.
+fn detect_generic_needs_you_status_bar(
+    non_empty: &[IndexedLine<'_>],
+) -> Option<DetectedAgyApproval> {
+    if non_empty.is_empty() {
+        return None;
+    }
+    let mut idx = non_empty.len() - 1;
+    if is_horizontal_rule_line(non_empty[idx].trimmed) {
+        if idx == 0 {
+            return None;
+        }
+        idx -= 1;
+    }
+    let entry = non_empty[idx];
+    if entry.in_fence {
+        return None;
+    }
+    let count = extract_agy_needs_you_count(entry.trimmed)?;
+    let summary = if count == 1 {
+        "1 prompt waiting in terminal".to_string()
+    } else {
+        format!("{count} prompts waiting in terminal")
+    };
+    let fingerprint = compute_fingerprint(
+        AgyApprovalKind::GenericNeedsYou,
+        None,
+        "TerminalAttention",
+        Some(&format!("needs_you:{count}")),
+        None,
+    );
+    let mut hasher = Sha256::new();
+    hasher.update(format!("generic_needs_you:{count}").as_bytes());
+    let region_hash = hex_prefix_8(&hasher.finalize());
+
+    Some(DetectedAgyApproval {
+        kind: AgyApprovalKind::GenericNeedsYou,
+        subject: None,
+        tool: "TerminalAttention".to_string(),
+        command: Some(summary),
+        selected_option: None,
+        elevation_reason: None,
+        fingerprint,
+        region_hash,
+    })
+}
+
 fn is_agy_docked_bottom_chrome_line(trimmed: &str) -> bool {
     is_horizontal_rule_line(trimmed)
         || is_ordinary_composer_line(trimmed)
         || is_agy_subagent_status_line(trimmed)
         || is_agy_active_subagent_status_bar_line(trimmed)
+        || is_agy_mode_status_bar_line(trimmed)
 }
 
 fn verify_bordered_card_bottom_chrome(
@@ -1123,11 +1371,14 @@ fn verify_bordered_card_bottom_chrome(
     }
 
     // Any non-rule chrome below a bordered card (including an ordinary composer) MUST end with an
-    // active subagent status bar and contain a matching live `Blocked` subagent row above it.
+    // active subagent status bar (or agy 1.6.1 docked mode status bar) and contain a matching live
+    // `Blocked` subagent row above it.
     let Some(last) = non_rule.last() else {
         return false;
     };
-    if !is_agy_active_subagent_status_bar_line(last) {
+    let valid_bottom_bar = is_agy_active_subagent_status_bar_line(last)
+        || is_agy_mode_status_bar_line(last);
+    if !valid_bottom_bar {
         return false;
     }
 
@@ -1201,7 +1452,7 @@ fn has_positive_subagent_count(lower: &str) -> bool {
     for token in lower.split_whitespace() {
         let cleaned =
             token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '(' && c != ')');
-        if cleaned == "subagent(s)" {
+        if cleaned == "subagent(s)" || cleaned == "subagent" || cleaned == "subagents" {
             if let Some(count_tok) = prev {
                 let unpunctuated = count_tok.trim_matches(['·', '|', '(', ')']);
                 if !unpunctuated.is_empty()
@@ -1293,10 +1544,10 @@ fn strip_question_leading_icon(trimmed: &str) -> &str {
 
 fn parse_requesting_permission_header(trimmed: &str) -> Option<Option<&str>> {
     if trimmed.is_empty()
-        || trimmed.len() > 160
-        || trimmed.contains('"')
-        || trimmed.contains('\'')
-        || trimmed.contains('`')
+        || trimmed.len() > 360
+        || trimmed.starts_with('"')
+        || trimmed.starts_with('\'')
+        || trimmed.starts_with('`')
         || trimmed.starts_with('>')
         || trimmed.starts_with('❯')
     {
@@ -1308,6 +1559,12 @@ fn parse_requesting_permission_header(trimmed: &str) -> Option<Option<&str>> {
         || lower == "requested permission (editable):"
     {
         return Some(None);
+    }
+    if lower.starts_with("requesting permission for:") {
+        let rest = trimmed["requesting permission for:".len()..].trim();
+        if !rest.is_empty() {
+            return Some(Some(rest));
+        }
     }
     if lower.starts_with("requested permission:") {
         let rest = trimmed["requested permission:".len()..].trim();
@@ -1997,6 +2254,17 @@ pub fn agy_approval_options() -> Vec<PermissionOptionSpec> {
     ]
 }
 
+/// Attention-only option for generic `"⚑ N needs you"` fallback cards (`T-1918`): uses
+/// [`PermissionOptionKindSpec::Other`] so central auto-approve never auto-clicks it and
+/// dismissing it writes zero bytes to the PTY.
+pub fn agy_generic_needs_you_options() -> Vec<PermissionOptionSpec> {
+    vec![PermissionOptionSpec {
+        option_id: "acknowledge".to_string(),
+        name: "Open terminal / Dismiss".to_string(),
+        kind: PermissionOptionKindSpec::Other,
+    }]
+}
+
 /// Translate a [`DetectedAgyApproval`] into:
 /// 1. A strictly body-free [`HarnessHookRecord`] (`T-209` record-first).
 /// 2. A normalized [`PermissionRequestRecord`] (`T-118` one-shot responder).
@@ -2009,16 +2277,29 @@ pub fn agy_approval_to_acp_records(
     recorded_at_ms: u64,
     deadline_ms: Option<u64>,
 ) -> (HarnessHookRecord, PermissionRequestRecord, Value) {
-    let tool_call_id = format!("agy-approval-{request_id}");
-    let title = match (&detected.subject, &detected.command) {
-        (Some(subject), Some(cmd)) => {
-            sanitize_bounded(&format!("{subject} · {}: {cmd}", detected.tool), 160)
-        }
-        (None, Some(cmd)) => sanitize_bounded(&format!("{}: {cmd}", detected.tool), 160),
-        (Some(subject), None) => format!("{subject} needs approval for {}", detected.tool),
-        (None, None) => format!("Approval required for {}", detected.tool),
+    let is_generic_needs_you = detected.kind == AgyApprovalKind::GenericNeedsYou;
+    let tool_call_id = if is_generic_needs_you {
+        format!("agy-needs-you-{request_id}")
+    } else {
+        format!("agy-approval-{request_id}")
     };
-    let options = agy_approval_options();
+    let title = if is_generic_needs_you {
+        "Agent needs you — open its terminal".to_string()
+    } else {
+        match (&detected.subject, &detected.command) {
+            (Some(subject), Some(cmd)) => {
+                sanitize_bounded(&format!("{subject} · {}: {cmd}", detected.tool), 160)
+            }
+            (None, Some(cmd)) => sanitize_bounded(&format!("{}: {cmd}", detected.tool), 160),
+            (Some(subject), None) => format!("{subject} needs approval for {}", detected.tool),
+            (None, None) => format!("Approval required for {}", detected.tool),
+        }
+    };
+    let options = if is_generic_needs_you {
+        agy_generic_needs_you_options()
+    } else {
+        agy_approval_options()
+    };
     let acp_options: Vec<Value> = options
         .iter()
         .map(|opt| {
@@ -2048,6 +2329,10 @@ pub fn agy_approval_to_acp_records(
 
     let mut raw_input = serde_json::Map::new();
     raw_input.insert("tool".into(), Value::String(detected.tool.clone()));
+    if is_generic_needs_you {
+        raw_input.insert("openTerminalRequired".into(), Value::Bool(true));
+        raw_input.insert("reason".into(), Value::String("generic_needs_you".into()));
+    }
     if let Some(subject) = &detected.subject {
         raw_input.insert("subject".into(), Value::String(subject.clone()));
     }

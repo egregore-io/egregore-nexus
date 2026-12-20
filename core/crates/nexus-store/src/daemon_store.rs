@@ -1,20 +1,37 @@
-//! Daemon storage ownership split.
+//! Daemon storage ownership split (`T-1866` Slice 1, per `docs/nexus-storage-layout`).
 //!
-//! The daemon keeps one small file-backed identity/continuity store and one boot-scoped in-memory
-//! transport store. Gateway presentation/search/history tables are authoritative in Gateway and
-//! are deliberately absent from both daemon databases.
+//! The daemon opens two WAL SQLite files with independent writer locks:
+//! - `nexus.db`: persistent core continuity state, declared read-only core shared views, and all
+//!   plugin-prefixed tables (held hot in memory via `cache_size` and `mmap_size`). Core never
+//!   drops, migrates, reads, or interprets plugin-prefixed tables.
+//! - `transport.db`: file-backed core message transport (`messages`, `in_flight`, `reply_contexts`,
+//!   `settled_message_hook_metadata`) so in-flight messages survive daemon restarts while remaining
+//!   lock-isolated from persistent and plugin writes. Boot reconciliation runs in separate
+//!   per-file transactions: pre-restart `injecting` rows are marked terminal
+//!   `error`/`delivery_outcome_unknown` (never reset to `pending`, preventing double delivery),
+//!   and `pending` transport rows without a matching `pending` durable obligation are dropped so
+//!   boot recovery never double-restores or resurrects dead-lettered rows.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use nexus_common::NexusError;
+use libsql::params;
+use nexus_common::{now, NexusError};
 
-use crate::migrate::{IDENTITY_MODEL_REPORT_SCHEMA_NAME, TRANSPORT_SCHEMA_NAME};
+use crate::migrate::{
+    resolve_stream_db_path, IDENTITY_MODEL_REPORT_SCHEMA_NAME, TRANSPORT_SCHEMA_NAME,
+};
+use crate::repos::inbox::DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE;
+use crate::state::StoreOpenProfile;
 use crate::Store;
 
 pub const PERSISTENT_CONTINUITY_TABLES: &[&str] = &[
+    "account_attachment_versions",
+    "account_bindings",
     "agent_acl_grants",
     "agent_credentials",
+    "agent_proxy_overrides",
     "agent_runtimes",
     "agents",
     "bus_consumers",
@@ -28,6 +45,10 @@ pub const PERSISTENT_CONTINUITY_TABLES: &[&str] = &[
     "command_intent_events",
     "command_intents",
     "command_queue_mutations",
+    "core_thread_messages",
+    "core_delivery_receipts",
+    "core_delivery_receipt_resolutions",
+    "core_history_imports",
     "daemon_state",
     "delivery_obligations",
     "identity_sessions",
@@ -39,6 +60,7 @@ pub const PERSISTENT_CONTINUITY_TABLES: &[&str] = &[
     "retired_model_runtime_ids",
     "routing_thread_members",
     "routing_threads",
+    "session_bindings",
     "sources",
 ];
 
@@ -47,6 +69,8 @@ pub const VOLATILE_TRANSPORT_TABLES: &[&str] = &[
     "agent_groups",
     "developer_event_topics",
     "developer_events",
+    "history_outbox",
+    "history_outbox_quarantine",
     "in_flight",
     "inbox_subscription_batches",
     "inbox_subscriptions",
@@ -74,24 +98,194 @@ pub const GATEWAY_ONLY_PRODUCT_TABLES: &[&str] = &[
     "transcript_archive",
 ];
 
+/// Core-declared read-only shared views in `nexus.db` that plugins and the Gateway may consume via
+/// manifest `storage.consumes` (`plugin: "core"`) without accessing raw core tables.
+pub const CORE_SHARED_READ_VIEWS: &[&str] = &[
+    "core_shared_thread_messages_v1",
+    "core_shared_delivery_receipts_v1",
+    "core_shared_threads_v1",
+    "core_shared_thread_members_v1",
+    "core_shared_topics_v1",
+    "core_shared_topic_subscriptions_v1",
+    "core_shared_runtime_status_v1",
+    "core_shared_sessions_v1",
+    "core_shared_delivery_v1",
+];
+
 const IDENTITY_SCHEMA: &str = include_str!("../../../migrations/identity/0001_identity.sql");
 const TRANSPORT_SCHEMA: &str = include_str!("../../../migrations/transport/0001_transport.sql");
 
-/// The daemon's two explicit storage authorities.
+const CORE_SHARED_READ_VIEWS_SQL: &str = "
+CREATE VIEW IF NOT EXISTS core_shared_sessions_v1 AS
+SELECT
+  r.runtime_id AS session_id,
+  r.agent_id AS agent_id,
+  a.project AS project,
+  a.name AS name,
+  r.harness AS harness,
+  r.cwd AS cwd,
+  r.presence AS presence,
+  r.active AS active,
+  r.started_at AS started_at,
+  r.stopped_at AS stopped_at
+FROM agent_runtimes r
+LEFT JOIN agents a ON a.agent_id = r.agent_id;
+
+CREATE VIEW IF NOT EXISTS core_shared_delivery_v1 AS
+SELECT
+  message_id,
+  recipient_agent_id,
+  recipient_runtime_id,
+  state,
+  attempt,
+  created_at,
+  updated_at
+FROM delivery_obligations;
+
+CREATE VIEW IF NOT EXISTS core_shared_threads_v1 AS
+SELECT
+  thread_id,
+  name,
+  project,
+  archived_at,
+  created_at,
+  COALESCE(updated_at, archived_at, created_at) AS updated_at
+FROM routing_threads;
+
+CREATE VIEW IF NOT EXISTS core_shared_thread_members_v1 AS
+SELECT
+  thread_id,
+  agent_id,
+  session_name,
+  joined_at,
+  left_at
+FROM routing_thread_members;
+
+CREATE VIEW IF NOT EXISTS core_shared_topics_v1 AS
+SELECT
+  channel AS topic,
+  project,
+  owner,
+  COALESCE(created_at, 0) AS created_at,
+  COALESCE(updated_at, created_at, 0) AS updated_at
+FROM bus_channels
+WHERE kind = 'normal';
+
+CREATE VIEW IF NOT EXISTS core_shared_topic_subscriptions_v1 AS
+SELECT
+  s.channel AS topic,
+  s.consumer AS agent_id,
+  s.team AS group_name,
+  CAST(COALESCE(c.cursor, 0) AS TEXT) AS cursor,
+  COALESCE(s.subscribed_at, 0) AS created_at,
+  COALESCE(s.updated_at, s.subscribed_at, 0) AS updated_at
+FROM bus_subscribers s
+LEFT JOIN bus_consumers c ON c.consumer = s.consumer;
+
+DROP VIEW IF EXISTS core_shared_runtime_status_v1;
+CREATE VIEW core_shared_runtime_status_v1 AS
+SELECT
+  r.runtime_id AS runtime_id,
+  NULL AS session_id,
+  r.agent_id AS agent_id,
+  r.harness AS harness,
+  COALESCE(r.transport, 'pty') AS mode,
+  r.transport AS backend,
+  CASE
+    WHEN r.active = 1 AND r.stopped_at IS NULL THEN COALESCE(r.presence, 'online')
+    ELSE 'stopped'
+  END AS status,
+  r.started_at AS started_at,
+  COALESCE(r.stopped_at, r.last_heartbeat, r.started_at) AS updated_at,
+  r.launch_account_ref AS account_ref,
+  COALESCE(r.model_report_revision, 0) AS model_report_revision,
+  COALESCE(r.supervision_revision, 0) AS supervision_revision,
+  r.model_report_json AS model_report_json,
+  r.supervision_report_json AS supervision_report_json
+FROM agent_runtimes r;
+";
+
+/// Summary of idempotent boot-time reconciliation performed on `transport.db` against `nexus.db`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TransportReconcileReport {
+    /// Stale boot-ephemeral rows cleared from `live_sessions` and `sessions`.
+    pub cleared_live_sessions: u64,
+    /// Pre-restart `in_flight` rows in `injecting` whose durable obligation in `nexus.db` was
+    /// already fenced as `injecting` (or missing/settled) — marked terminal
+    /// `error`/`delivery_outcome_unknown` (never reset to `pending`, preventing double delivery).
+    pub marked_injecting_unknown: u64,
+    /// Pre-restart `in_flight` rows in `injecting` whose durable obligation in `nexus.db` is still
+    /// `pending` or `notified` (crashed after transport claim, BEFORE the identity fence was
+    /// written — never admitted to a harness) — safely requeued to `pending`.
+    pub requeued_pre_fence_injecting: u64,
+    /// Pending `in_flight` rows in `transport.db` with no matching `pending` or `notified` durable
+    /// obligation in `nexus.db` (settled, dead-lettered, injecting, or orphaned) dropped on boot.
+    pub dropped_orphan_in_flight: u64,
+    /// Orphan `messages` rows with zero remaining `in_flight` rows cleaned up (`on delivery`).
+    pub cleaned_delivered_messages: u64,
+}
+
+/// Derive the sibling `transport.db` location for a given `identity_path`.
+///
+/// - `":memory:"` keeps `":memory:"` for ephemeral unit tests.
+/// - `<dir>/nexus.db` maps to `<dir>/transport.db` (per `docs/nexus-storage-layout`).
+/// - Any other file name `<dir>/<stem>.db` maps to `<dir>/<stem>.transport.db` so parallel tests
+///   sharing `/tmp` never collide on one filename.
+pub fn derive_transport_path(identity_path: &str) -> String {
+    let trimmed = identity_path.trim();
+    if trimmed == ":memory:" {
+        return ":memory:".to_string();
+    }
+    let bare = trimmed.strip_prefix("file:").unwrap_or(trimmed);
+    let path = Path::new(bare);
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let derived = if file_name == "nexus.db" {
+        parent.join("transport.db")
+    } else if let Some(stem) = file_name.strip_suffix(".db") {
+        parent.join(format!("{stem}.transport.db"))
+    } else {
+        parent.join(format!("{file_name}.transport.db"))
+    };
+    derived.to_string_lossy().into_owned()
+}
+
+/// The daemon's two explicit WAL storage authorities (`nexus.db` and `transport.db`).
 pub struct DaemonStore {
     identity: Arc<Store>,
     transport: Arc<Store>,
+    identity_path: Option<PathBuf>,
+    transport_path: Option<PathBuf>,
+    reconcile_report: TransportReconcileReport,
 }
 
 impl DaemonStore {
-    /// Open the embedded identity file and a fresh anonymous transport database.
+    /// Open the persistent `nexus.db` authority and its sibling file-backed `transport.db`
+    /// authority, each in WAL mode with its own independent write lock.
     pub async fn open(identity_path: &str) -> Result<Self, NexusError> {
-        // Keep the compatibility stream schema anonymous on identity. Only transport may attach
-        // the configured named stream file; sharing it creates a cross-authority SQLite writer
-        // dependency inside transactions that already own separate async write gates.
-        let identity = Arc::new(Store::open_with_stream_path(identity_path, None).await?);
+        let transport_path = derive_transport_path(identity_path);
+        Self::open_with_transport(identity_path, &transport_path).await
+    }
+
+    /// Open `nexus.db` and `transport.db` at explicit paths (each with its own WAL lock).
+    pub async fn open_with_transport(
+        identity_path: &str,
+        transport_path: &str,
+    ) -> Result<Self, NexusError> {
+        // Keep the compatibility stream schema anonymous on identity. Only transport attaches
+        // `NEXUS_STREAM_DB_PATH` (read by Gateway's `streamStoreRelay.ts`), preserving the exact
+        // pre-0.3.0 stream relay behavior without coupling identity and transport write locks.
+        let identity = Arc::new(
+            Store::open_with_profile(identity_path, None, StoreOpenProfile::Persistent).await?,
+        );
         identity.migrate().await?;
-        prune_to_authority(&identity, PERSISTENT_CONTINUITY_TABLES).await?;
+        // Replace destructive unknown-table pruning with explicit core-authority cleanup:
+        // drop only known misplaced transport/gateway tables, NEVER plugin-prefixed tables!
+        prune_known_non_authoritative(
+            &identity,
+            &[VOLATILE_TRANSPORT_TABLES, GATEWAY_ONLY_PRODUCT_TABLES],
+        )
+        .await?;
         identity
             .conn
             .execute_batch(IDENTITY_SCHEMA)
@@ -105,41 +299,138 @@ impl DaemonStore {
             .await
             .map_err(store_error)?;
         identity
+            .conn
+            .execute_batch(include_str!("../../../migrations/0005_core_thread_messages.sql"))
+            .await
+            .map_err(store_error)?;
+        // T-1868 Slice 1b: idempotent column upgrades for existing nexus.db stores before
+        // publishing core_shared_*_v1 views.
+        ensure_column_if_missing(&identity, "routing_threads", "updated_at", "INTEGER").await?;
+        ensure_column_if_missing(&identity, "routing_thread_members", "left_at", "INTEGER").await?;
+        ensure_column_if_missing(&identity, "bus_channels", "updated_at", "INTEGER").await?;
+        ensure_column_if_missing(&identity, "bus_subscribers", "updated_at", "INTEGER").await?;
+        ensure_column_if_missing(
+            &identity,
+            "agent_runtimes",
+            "supervision_revision",
+            "INTEGER NOT NULL DEFAULT 0",
+        )
+        .await?;
+        ensure_column_if_missing(&identity, "agent_runtimes", "model_report_json", "TEXT")
+            .await?;
+        ensure_column_if_missing(
+            &identity,
+            "agent_runtimes",
+            "supervision_report_json",
+            "TEXT",
+        )
+        .await?;
+        ensure_column_if_missing(&identity, "agent_runtimes", "launch_account_ref", "TEXT")
+            .await?;
+        identity
+            .conn
+            .execute_batch(
+                "UPDATE routing_threads SET updated_at = COALESCE(archived_at, created_at) WHERE updated_at IS NULL;
+                 UPDATE bus_channels SET updated_at = COALESCE(created_at, 0) WHERE updated_at IS NULL;
+                 UPDATE bus_subscribers SET updated_at = COALESCE(subscribed_at, 0) WHERE updated_at IS NULL;",
+            )
+            .await
+            .map_err(store_error)?;
+        identity
+            .conn
+            .execute_batch(CORE_SHARED_READ_VIEWS_SQL)
+            .await
+            .map_err(store_error)?;
+        identity
             .mark_schema_variant(IDENTITY_MODEL_REPORT_SCHEMA_NAME)
             .await?;
 
-        let transport = Arc::new(Store::open(":memory:").await?);
+        let transport = Arc::new(
+            Store::open_with_profile(
+                transport_path,
+                resolve_stream_db_path(),
+                StoreOpenProfile::Transport,
+            )
+            .await?,
+        );
         transport.migrate().await?;
-        prune_to_authority(&transport, VOLATILE_TRANSPORT_TABLES).await?;
+        prune_known_non_authoritative(
+            &transport,
+            &[PERSISTENT_CONTINUITY_TABLES, GATEWAY_ONLY_PRODUCT_TABLES],
+        )
+        .await?;
         transport
             .conn
             .execute_batch(TRANSPORT_SCHEMA)
             .await
             .map_err(store_error)?;
-        // This database is always new. An individual requeue must not rewrite the
-        // message timestamp shared by other recipients of the same broadcast.
+        // Idempotent column ensure so file-backed `transport.db` reopens cleanly after restart.
+        ensure_column_if_missing(&transport, "in_flight", "bus_requeued_at", "INTEGER").await?;
+        transport.mark_schema_variant(TRANSPORT_SCHEMA_NAME).await?;
+
         transport
             .conn
-            .execute(
-                "ALTER TABLE in_flight ADD COLUMN bus_requeued_at INTEGER",
-                (),
-            )
+            .execute_batch(include_str!("../../../migrations/transport/0002_history_outbox.sql"))
             .await
             .map_err(store_error)?;
-        transport.mark_schema_variant(TRANSPORT_SCHEMA_NAME).await?;
+        ensure_column_if_missing(
+            &transport,
+            "history_outbox_quarantine",
+            "settled_at",
+            "BIGINT",
+        )
+        .await?;
+        let split = Store::with_identity_authority(&transport, identity.clone());
+        let mut recovered = 0;
+        loop {
+            let batch = crate::repos::thread_history::drain_batch(&split).await?;
+            if batch == 0 {
+                break;
+            }
+            recovered += batch;
+        }
+        tracing::info!(target: "nexus::boot", recovered, "history.outbox.recovered");
+        let reconcile_report = reconcile_transport_on_boot(&identity, &transport).await?;
+        if reconcile_report.cleared_live_sessions > 0
+            || reconcile_report.marked_injecting_unknown > 0
+            || reconcile_report.requeued_pre_fence_injecting > 0
+            || reconcile_report.dropped_orphan_in_flight > 0
+            || reconcile_report.cleaned_delivered_messages > 0
+        {
+            tracing::info!(
+                target: "nexus::boot",
+                cleared_live_sessions = reconcile_report.cleared_live_sessions,
+                marked_injecting_unknown = reconcile_report.marked_injecting_unknown,
+                requeued_pre_fence_injecting = reconcile_report.requeued_pre_fence_injecting,
+                dropped_orphan_in_flight = reconcile_report.dropped_orphan_in_flight,
+                cleaned_delivered_messages = reconcile_report.cleaned_delivered_messages,
+                "reconciled transport.db against nexus.db on daemon boot"
+            );
+        } else {
+            tracing::debug!(
+                target: "nexus::boot",
+                "reconciled transport.db against nexus.db on daemon boot (clean)"
+            );
+        }
+
+        let identity_pb = identity.db_path().map(Path::to_path_buf);
+        let transport_pb = transport.db_path().map(Path::to_path_buf);
 
         Ok(Self {
             identity,
             transport,
+            identity_path: identity_pb,
+            transport_path: transport_pb,
+            reconcile_report,
         })
     }
 
-    /// File-backed identity, resurrection and unsettled-delivery continuity.
+    /// Persistent `nexus.db` authority: core continuity, shared views, and all plugin tables.
     pub fn identity(&self) -> &Store {
         &self.identity
     }
 
-    /// Boot-scoped message routing, presence, queue and stream state.
+    /// File-backed `transport.db` authority: in-flight messages, delivery queues, reply contexts.
     pub fn transport(&self) -> &Store {
         &self.transport
     }
@@ -152,6 +443,18 @@ impl DaemonStore {
         self.transport.clone()
     }
 
+    pub fn identity_path(&self) -> Option<&Path> {
+        self.identity_path.as_deref()
+    }
+
+    pub fn transport_path(&self) -> Option<&Path> {
+        self.transport_path.as_deref()
+    }
+
+    pub fn reconcile_report(&self) -> TransportReconcileReport {
+        self.reconcile_report
+    }
+
     /// Transitional application handle: existing service constructors keep one `Store`, while
     /// migrated repositories select `identity_conn()` and transport repositories keep `conn`.
     pub fn compatibility_store(&self) -> Store {
@@ -159,9 +462,14 @@ impl DaemonStore {
     }
 }
 
-async fn prune_to_authority(store: &Store, authoritative: &[&str]) -> Result<(), NexusError> {
-    // Drop cross-table projection triggers before pruning either side of their dependency graph.
-    // Dropping the virtual table first removes all of its SQLite-owned shadow tables.
+/// Drop only explicitly known non-authoritative core/gateway tables, preserving all plugin-owned
+/// and unrecognized tables in `nexus.db`.
+async fn prune_known_non_authoritative(
+    store: &Store,
+    foreign_sets: &[&[&str]],
+) -> Result<(), NexusError> {
+    // Drop cross-table legacy core triggers before pruning known foreign core/gateway tables.
+    // Plugin triggers and views are never touched.
     store
         .conn
         .execute_batch(
@@ -175,7 +483,11 @@ async fn prune_to_authority(store: &Store, authoritative: &[&str]) -> Result<(),
         .await
         .map_err(store_error)?;
 
-    let keep = authoritative.iter().copied().collect::<HashSet<_>>();
+    let foreign: HashSet<&str> = foreign_sets
+        .iter()
+        .flat_map(|slice| slice.iter().copied())
+        .collect();
+
     let mut rows = store
         .conn
         .query(
@@ -188,7 +500,7 @@ async fn prune_to_authority(store: &Store, authoritative: &[&str]) -> Result<(),
     let mut drop_tables = Vec::new();
     while let Some(row) = rows.next().await.map_err(store_error)? {
         let table: String = row.get(0).map_err(store_error)?;
-        if table != "schema_migrations" && !keep.contains(table.as_str()) {
+        if table != "schema_migrations" && foreign.contains(table.as_str()) {
             drop_tables.push(table);
         }
     }
@@ -203,6 +515,255 @@ async fn prune_to_authority(store: &Store, authoritative: &[&str]) -> Result<(),
             .map_err(store_error)?;
     }
     Ok(())
+}
+
+async fn ensure_column_if_missing(
+    store: &Store,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<(), NexusError> {
+    let mut rows = store
+        .conn
+        .query(&format!("PRAGMA table_info(\"{table}\")"), ())
+        .await
+        .map_err(store_error)?;
+    let mut exists = false;
+    while let Some(row) = rows.next().await.map_err(store_error)? {
+        let name: String = row.get(1).map_err(store_error)?;
+        if name == column {
+            exists = true;
+            break;
+        }
+    }
+    drop(rows);
+    if !exists {
+        store
+            .conn
+            .execute(
+                &format!("ALTER TABLE \"{table}\" ADD COLUMN \"{column}\" {definition}"),
+                (),
+            )
+            .await
+            .map_err(store_error)?;
+    }
+    Ok(())
+}
+
+/// Idempotent boot reconciliation across `nexus.db` and `transport.db` (strictly separate per-file
+/// transactions — never a cross-file transaction):
+/// 1. Read unsettled requeueable (`state IN ('pending', 'notified')`) `delivery_obligations` keys
+///    from `nexus.db` (both `(message_id, recipient_agent_id)` and `(message_id, recipient_runtime_id)`).
+/// 2. In `transport.db`'s own write transaction:
+///    - Clear strictly boot-ephemeral live process presence (`live_sessions`, `sessions`).
+///    - For each pre-restart `in_flight` row in `state = 'injecting'`:
+///      - If a matching durable obligation in `nexus.db` is still `pending` or `notified`, the
+///        daemon crashed after the transport claim and BEFORE writing the durable identity fence
+///        (`delivery_obligations.state = 'injecting'`), so the message was never admitted to a
+///        harness → reset safely to `pending` so it is delivered.
+///      - Otherwise (obligation is `injecting`, or already settled/absent), the outcome is unknown
+///        → mark terminal `state = 'error'` with `error_code = 'delivery_outcome_unknown'` (NEVER
+///        `'pending'`), matching `delivery_recovery.rs` so a mid-injection crash never
+///        double-delivers.
+///    - Drop any `state = 'pending'` `in_flight` row that has no matching `pending` or `notified`
+///      obligation in `nexus.db` (already delivered, dead-lettered, injecting, or orphaned), and
+///      deduplicate duplicate pending rows for the same `(message_id, recipient)`.
+///    - Remove any `messages` row with zero remaining `in_flight` rows (`on delivery` cleanup).
+async fn reconcile_transport_on_boot(
+    identity: &Store,
+    transport: &Store,
+) -> Result<TransportReconcileReport, NexusError> {
+    // Separate read-only snapshot from nexus.db (no cross-file transaction).
+    // Include BOTH `pending` and `notified` obligations as requeueable, excluding archived agents
+    // whose obligations boot recovery dead-letters immediately.
+    let mut requeueable_by_agent: HashSet<(String, String)> = HashSet::new();
+    let mut requeueable_by_runtime: HashSet<(String, String)> = HashSet::new();
+    {
+        let mut rows = identity
+            .conn
+            .query(
+                "SELECT d.message_id, d.recipient_agent_id, d.recipient_runtime_id
+                 FROM delivery_obligations d
+                 LEFT JOIN session_bindings b ON b.agent_id = d.recipient_agent_id
+                 WHERE d.state IN ('pending', 'notified')
+                   AND COALESCE(b.status, '') != 'archived'",
+                (),
+            )
+            .await
+            .map_err(store_error)?;
+        while let Some(row) = rows.next().await.map_err(store_error)? {
+            let message_id: String = row.get(0).map_err(store_error)?;
+            let agent_id: String = row.get(1).map_err(store_error)?;
+            let runtime_id: Option<String> = row.get(2).map_err(store_error)?;
+            requeueable_by_agent.insert((message_id.clone(), agent_id));
+            if let Some(rt) = runtime_id {
+                requeueable_by_runtime.insert((message_id, rt));
+            }
+        }
+    }
+
+    let match_requeueable = |message_id: &Option<String>,
+                             recipient_agent_id: &Option<String>,
+                             recipient_session: &Option<String>|
+     -> Option<(String, String)> {
+        let mid = message_id.as_deref()?;
+        if let Some(aid) = recipient_agent_id.as_deref() {
+            let key = (mid.to_string(), aid.to_string());
+            if requeueable_by_agent.contains(&key) {
+                return Some(key);
+            }
+        }
+        if let Some(sid) = recipient_session.as_deref() {
+            let key = (mid.to_string(), sid.to_string());
+            if requeueable_by_agent.contains(&key) || requeueable_by_runtime.contains(&key) {
+                return Some(key);
+            }
+        }
+        None
+    };
+
+    let ts = now();
+    let tx = transport.begin_write_txn("transport_boot_reconcile").await?;
+    let res = async {
+        let cleared_live = tx.execute("DELETE FROM live_sessions", ()).await?
+            + tx.execute("DELETE FROM sessions", ()).await?;
+
+        // 1. Inspect pre-restart `injecting` rows against nexus.db durable obligations.
+        let mut pre_fence_ids: Vec<String> = Vec::new();
+        let mut unknown_ids: Vec<String> = Vec::new();
+        {
+            let mut rows = tx
+                .query(
+                    "SELECT in_flight_id, message_id, recipient_session, recipient_agent_id
+                     FROM in_flight
+                     WHERE state = 'injecting'
+                     ORDER BY rowid ASC",
+                    (),
+                )
+                .await?;
+            while let Some(row) = rows.next().await.map_err(store_error)? {
+                let in_flight_id: String = row.get(0).map_err(store_error)?;
+                let message_id: Option<String> = row.get(1).map_err(store_error)?;
+                let recipient_session: Option<String> = row.get(2).map_err(store_error)?;
+                let recipient_agent_id: Option<String> = row.get(3).map_err(store_error)?;
+                if match_requeueable(&message_id, &recipient_agent_id, &recipient_session).is_some()
+                {
+                    pre_fence_ids.push(in_flight_id);
+                } else {
+                    unknown_ids.push(in_flight_id);
+                }
+            }
+        }
+
+        let mut requeued_pre_fence_injecting = 0u64;
+        for id in pre_fence_ids {
+            requeued_pre_fence_injecting += tx
+                .execute(
+                    "UPDATE in_flight
+                     SET state = 'pending',
+                         attempt_started_at = NULL,
+                         failed_at = NULL,
+                         error_code = NULL,
+                         error_reason = NULL,
+                         error_details_json = NULL
+                     WHERE in_flight_id = ?1",
+                    params![id],
+                )
+                .await?;
+        }
+
+        let mut marked_injecting_unknown = 0u64;
+        for id in unknown_ids {
+            marked_injecting_unknown += tx
+                .execute(
+                    "UPDATE in_flight
+                     SET state = 'error',
+                         failed_at = COALESCE(failed_at, ?1),
+                         error_code = ?2,
+                         error_reason = COALESCE(
+                           error_reason,
+                           'daemon restarted before the native input receipt settled'
+                         )
+                     WHERE in_flight_id = ?3",
+                    params![ts, DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE, id],
+                )
+                .await?;
+        }
+
+        // 2. Drop any `pending` or `notified` transport row that has no matching active `pending`
+        //    or `notified` durable obligation in nexus.db (e.g., settled, dead-lettered, archived,
+        //    injecting, or orphaned), and deduplicate if multiple rows reference the same
+        //    `(message_id, recipient)`.
+        let mut orphan_ids: Vec<String> = Vec::new();
+        let mut kept_keys: HashSet<(String, String)> = HashSet::new();
+        {
+            let mut rows = tx
+                .query(
+                    "SELECT in_flight_id, message_id, recipient_session, recipient_agent_id
+                     FROM in_flight
+                     WHERE state IN ('pending', 'notified')
+                     ORDER BY rowid ASC",
+                    (),
+                )
+                .await?;
+            while let Some(row) = rows.next().await.map_err(store_error)? {
+                let in_flight_id: String = row.get(0).map_err(store_error)?;
+                let message_id: Option<String> = row.get(1).map_err(store_error)?;
+                let recipient_session: Option<String> = row.get(2).map_err(store_error)?;
+                let recipient_agent_id: Option<String> = row.get(3).map_err(store_error)?;
+
+                if let Some(key) =
+                    match_requeueable(&message_id, &recipient_agent_id, &recipient_session)
+                {
+                    if !kept_keys.insert(key) {
+                        orphan_ids.push(in_flight_id);
+                    }
+                } else {
+                    orphan_ids.push(in_flight_id);
+                }
+            }
+        }
+        let mut dropped_orphan_in_flight = 0u64;
+        for id in orphan_ids {
+            dropped_orphan_in_flight += tx
+                .execute(
+                    "DELETE FROM in_flight WHERE in_flight_id = ?1",
+                    params![id],
+                )
+                .await?;
+        }
+
+        // 3. Clean up messages that have zero remaining in_flight rows (`on delivery` cleanup).
+        let cleaned_delivered = tx
+            .execute(
+                "DELETE FROM messages
+                 WHERE NOT EXISTS (
+                   SELECT 1 FROM in_flight f WHERE f.message_id = messages.message_id
+                 )",
+                (),
+            )
+            .await?;
+
+        Ok::<TransportReconcileReport, NexusError>(TransportReconcileReport {
+            cleared_live_sessions: cleared_live,
+            marked_injecting_unknown,
+            requeued_pre_fence_injecting,
+            dropped_orphan_in_flight,
+            cleaned_delivered_messages: cleaned_delivered,
+        })
+    }
+    .await;
+
+    match res {
+        Ok(report) => {
+            tx.commit().await?;
+            Ok(report)
+        }
+        Err(err) => {
+            let _ = tx.rollback(&err).await;
+            Err(err)
+        }
+    }
 }
 
 fn store_error(error: libsql::Error) -> NexusError {

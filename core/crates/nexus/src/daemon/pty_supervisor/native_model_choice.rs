@@ -93,19 +93,36 @@ impl NativeModelChoice {
         (state.revision, state.facts(owner))
     }
 
-    pub(super) fn configured(&self, root: &str, screen: &ScreenModelBackend) -> Option<Value> {
-        let (fact, choice) = {
+    pub(super) fn configured(
+        &self,
+        root: &str,
+        screen: &ScreenModelBackend,
+        catalog: Option<&ModelCatalog>,
+    ) -> Option<Value> {
+        let pane = screen.contents_for_input()?;
+        let confirmed = {
             let state = self.state.lock().unwrap();
-            (state.confirmed.clone(), state.confirmed_choice.clone()?)
+            state
+                .confirmed_choice
+                .clone()
+                .map(|choice| (state.confirmed.clone(), choice))
         };
-        if fact["nativeSessionId"].as_str() != Some(root)
-            || !screen
-                .contents_for_input()
-                .is_some_and(|pane| choice.matches_footer(&pane))
-        {
-            return None;
+        if let Some((fact, choice)) = confirmed {
+            if fact["nativeSessionId"].as_str() == Some(root) && choice.matches_footer(&pane) {
+                return Some(fact);
+            }
         }
-        Some(fact)
+        // T-1763: read the harness's live selected model directly from `agy`'s terminal footer
+        // (e.g. `Gemini 4 Neon · medium`) even when no Nexus-queued model switch has run yet.
+        let choice = catalog?.match_footer(&pane)?;
+        Some(json!({
+            "kind": "configured",
+            "modelId": choice.model_id,
+            "effort": choice.effort,
+            "source": CONFIRMATION_SOURCE,
+            "observedAt": nexus_common::now(),
+            "nativeSessionId": root,
+        }))
     }
 
     pub(super) fn queue(

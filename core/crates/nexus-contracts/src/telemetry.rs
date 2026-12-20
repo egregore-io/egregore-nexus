@@ -496,6 +496,20 @@ fn validate_slot(
     }
 }
 
+fn validate_account_ref(value: &Option<String>) -> Result<(), Error> {
+    if let Some(account_ref) = value {
+        if account_ref.is_empty()
+            || account_ref.len() > 128
+            || !account_ref.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return Err(invalid(
+                "telemetry account_ref must be 1..=128 ASCII graphic characters",
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[typeshare]
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", try_from = "TokenUsageSlotWire")]
@@ -503,15 +517,18 @@ pub struct TokenUsageSlot {
     pub status: TelemetryAvailability,
     pub capability: ModelEvidenceCapability,
     pub observation: Option<TokenUsageObservation>,
+    pub account_ref: Option<String>,
 }
 checked_wire!(TokenUsageSlot, TokenUsageSlotWire,
-    {status: TelemetryAvailability, capability: ModelEvidenceCapability}, {observation: TokenUsageObservation});
+    {status: TelemetryAvailability, capability: ModelEvidenceCapability},
+    {observation: TokenUsageObservation, account_ref: String});
 impl TokenUsageSlot {
     pub fn validate(&self) -> Result<(), Error> {
         validate_slot(self.status, self.capability, self.observation.is_some())?;
         if let Some(value) = &self.observation {
             value.validate()?;
         }
+        validate_account_ref(&self.account_ref)?;
         Ok(())
     }
 }
@@ -543,15 +560,18 @@ pub struct AccountQuotaSlot {
     pub status: TelemetryAvailability,
     pub capability: ModelEvidenceCapability,
     pub observation: Option<AccountQuotaObservation>,
+    pub account_ref: Option<String>,
 }
 checked_wire!(AccountQuotaSlot, AccountQuotaSlotWire,
-    {status: TelemetryAvailability, capability: ModelEvidenceCapability}, {observation: AccountQuotaObservation});
+    {status: TelemetryAvailability, capability: ModelEvidenceCapability},
+    {observation: AccountQuotaObservation, account_ref: String});
 impl AccountQuotaSlot {
     pub fn validate(&self) -> Result<(), Error> {
         validate_slot(self.status, self.capability, self.observation.is_some())?;
         if let Some(value) = &self.observation {
             value.validate()?;
         }
+        validate_account_ref(&self.account_ref)?;
         Ok(())
     }
 }

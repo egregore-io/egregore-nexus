@@ -1,21 +1,30 @@
 //! Enrol registered headless ACP runtimes in the daemon-owned hook record and permission decision
 //! ports (`T-341` / `T-65` / `T-663` / `T-771` seam).
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nexus_agent::acp_host::{AcpHostFactory, CapturedAcpHost};
+use nexus_agent::acp_host::{AcpHostFactory, CapturedAcpAccount, CapturedAcpHost};
 use nexus_agent::adapter::engine::AcpHookContext;
 use nexus_common::NexusError;
 use nexus_contracts::{AgentId, ContractError, SessionId};
 use nexus_store::repos::{AgentRuntimes, Agents, Sessions};
 use nexus_store::Store;
 
+use crate::daemon::account_launch::{
+    resolve_launch_account_with_proxy_context, ProxyLaunchContext,
+};
 use crate::daemon::hook_decisions::{HeadlessAcpDecisionPort, HookDecisionBroker};
+use crate::daemon::plugin_runtime::PluginRuntime;
+use crate::daemon::pty_supervisor::PtySupervisor;
 
 pub(super) struct DaemonAcpHost {
     pub store: Arc<Store>,
     pub broker: Arc<HookDecisionBroker>,
+    pub nexus_home: PathBuf,
+    pub plugin_runtime: Arc<std::sync::RwLock<Option<Arc<PluginRuntime>>>>,
+    pub pty: Option<Arc<PtySupervisor>>,
 }
 
 #[async_trait]
@@ -60,6 +69,27 @@ impl AcpHostFactory for DaemonAcpHost {
                     .to_contract_error(),
             );
         }
+        let runtime_opt = self
+            .plugin_runtime
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone());
+        let harness = row.agent.as_deref().unwrap_or("");
+        let proxy_ctx = match self.pty.as_ref() {
+            Some(pty) => pty.prepared_proxy_launch_context(runtime, harness),
+            None => ProxyLaunchContext::Inactive,
+        };
+        let resolved_account = resolve_launch_account_with_proxy_context(
+            &self.store,
+            &self.nexus_home,
+            aid,
+            Some(&runtime.0),
+            harness,
+            runtime_opt.as_deref(),
+            proxy_ctx,
+        )
+        .await
+        .map_err(|e| e.to_contract_error())?;
         Ok(CapturedAcpHost {
             hooks: AcpHookContext {
                 agent_id: AgentId(aid.to_string()),
@@ -69,6 +99,12 @@ impl AcpHostFactory for DaemonAcpHost {
                     self.broker.clone(),
                     aid,
                 ))),
+            },
+            account: CapturedAcpAccount {
+                account_ref: resolved_account.account_ref,
+                expected_account: resolved_account.expected_handle,
+                env_overrides: resolved_account.env_overrides,
+                env_unset: resolved_account.env_unset,
             },
         })
     }

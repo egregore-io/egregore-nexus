@@ -21,3 +21,6 @@ acp = ["websockets==17.2"]
 where = ["src"]
 include = ["egregore.nexus*"]
 namespaces = true
+
+[tool.setuptools.package-data]
+"egregore.nexus.hooks" = ["recording_event_kinds.json"]

@@ -15,7 +15,7 @@ export async function insertNotification(
   notification: GatewayNotification,
 ): Promise<"inserted" | "duplicate"> {
   const result = await db.execute({
-    sql: `INSERT OR IGNORE INTO notifications
+    sql: `INSERT OR IGNORE INTO gateway_notifications
           (notification_id, message_id, source, target_json, summary, body, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?)`,
     args: [
@@ -36,7 +36,7 @@ export async function getNotification(
   notificationId: string,
 ): Promise<GatewayNotification | null> {
   const result = await db.execute({
-    sql: "SELECT * FROM notifications WHERE notification_id = ? LIMIT 1",
+    sql: "SELECT * FROM gateway_notifications WHERE notification_id = ? LIMIT 1",
     args: [notificationId],
   });
   return result.rows[0] ? mapNotification(result.rows[0]) : null;

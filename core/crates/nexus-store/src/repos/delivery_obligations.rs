@@ -4,7 +4,106 @@ use nexus_common::NexusError;
 use nexus_contracts::MessageId;
 
 use crate::error::store_err;
+use crate::state::WriteTxn;
 use crate::Store;
+
+pub const RECIPIENT_PURGED_ERROR_CODE: &str = "recipient_purged";
+pub const RECIPIENT_PURGED_ERROR_REASON: &str = "recipient agent was purged before delivery";
+pub const PURGED_AGENT_ORPHAN_MIGRATION_KEY: &str = "migration.t1778_purged_agent_orphans_v1";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurgedDeliveryObligation {
+    pub in_flight_id: Option<String>,
+    pub message_id: String,
+    pub recipient_agent_id: String,
+    pub recipient_runtime_id: Option<String>,
+    pub attempt: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrphanPurgeCleanupReport {
+    pub already_migrated: bool,
+    pub pruned_identity_sessions: u64,
+    pub settled_obligations: Vec<PurgedDeliveryObligation>,
+}
+
+pub(crate) async fn table_exists_in_txn(tx: &WriteTxn, table: &str) -> Result<bool, NexusError> {
+    let mut rows = tx
+        .query(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1 LIMIT 1",
+            params![table],
+        )
+        .await?;
+    Ok(rows.next().await.map_err(store_err)?.is_some())
+}
+
+/// Atomically dead-letter (when consumer-bus backed) and remove all unsettled
+/// `delivery_obligations` belonging to a purged agent/runtime inside an active
+/// identity write transaction, returning the settled tuples so the caller can
+/// project `delivery.settled` (`state = "error"`, `errorCode = "recipient_purged"`).
+pub(crate) async fn settle_purged_obligations_in_txn(
+    tx: &WriteTxn,
+    has_split_authority: bool,
+    agent_id: Option<&str>,
+    runtime_id: Option<&str>,
+    now_ms: i64,
+) -> Result<Vec<PurgedDeliveryObligation>, NexusError> {
+    if agent_id.is_none() && runtime_id.is_none() {
+        return Ok(Vec::new());
+    }
+    if !table_exists_in_txn(tx, "delivery_obligations").await? {
+        return Ok(Vec::new());
+    }
+    let mut rows = tx
+        .query(
+            "SELECT message_id, recipient_agent_id, recipient_runtime_id, attempt
+             FROM delivery_obligations
+             WHERE state NOT IN ('delivered', 'rejected')
+               AND ((?1 IS NOT NULL AND recipient_agent_id = ?1)
+                 OR (?2 IS NOT NULL AND recipient_runtime_id = ?2))
+             ORDER BY created_at, message_id, recipient_agent_id",
+            params![agent_id, runtime_id],
+        )
+        .await?;
+    let mut settled = Vec::new();
+    while let Some(row) = rows.next().await.map_err(store_err)? {
+        settled.push(PurgedDeliveryObligation {
+            in_flight_id: None,
+            message_id: row.get(0).map_err(store_err)?,
+            recipient_agent_id: row.get(1).map_err(store_err)?,
+            recipient_runtime_id: row.get(2).map_err(store_err)?,
+            attempt: row.get(3).map_err(store_err)?,
+        });
+    }
+    drop(rows);
+    if settled.is_empty() {
+        return Ok(settled);
+    }
+    if has_split_authority && table_exists_in_txn(tx, "bus_dead").await? {
+        tx.execute(
+            "INSERT OR IGNORE INTO bus_dead
+             SELECT b.seq, b.id, d.message_id, b.consumer, d.recipient_runtime_id,
+                    d.payload_json, d.dedupe_key, d.attempt, d.state, ?3, ?4
+             FROM delivery_obligations d
+             JOIN bus_positions b
+               ON d.message_id = b.message_id AND d.recipient_agent_id = b.consumer
+             WHERE d.state NOT IN ('delivered', 'rejected')
+               AND ((?1 IS NOT NULL AND d.recipient_agent_id = ?1)
+                 OR (?2 IS NOT NULL AND d.recipient_runtime_id = ?2))",
+            params![agent_id, runtime_id, now_ms, RECIPIENT_PURGED_ERROR_CODE],
+        )
+        .await?;
+    }
+    tx.execute(
+        "DELETE FROM delivery_obligations
+         WHERE state NOT IN ('delivered', 'rejected')
+           AND ((?1 IS NOT NULL AND recipient_agent_id = ?1)
+             OR (?2 IS NOT NULL AND recipient_runtime_id = ?2))",
+        params![agent_id, runtime_id],
+    )
+    .await?;
+    Ok(settled)
+}
 
 // The native transactional-batch API has no bindings. Only encoded JSON data
 // enters SQL text; cap its expansion before constructing the hexadecimal literal.
@@ -140,30 +239,46 @@ impl<'a> DeliveryObligations<'a> {
     }
 
     /// Release a write fence only after proven native nonadmission.
+    /// Preserves `recipient_runtime_id` so boot recovery never reconstructs a NULL-session
+    /// delivery row (T-1898); reattachment still rebinds via `recipient_agent_id` / active
+    /// `session_bindings`.
     pub(crate) async fn restore_not_submitted(
         &self,
         message: &str,
         runtime: &str,
     ) -> Result<(), NexusError> {
-        self.store
+        let changed = self
+            .store
             .execute_identity_parameterized_write(
                 "delivery_obligation_not_submitted",
-                "UPDATE delivery_obligations SET state = 'pending', updated_at = ?3
+                "UPDATE delivery_obligations
+             SET state = 'pending', updated_at = ?3
              WHERE message_id = ?1 AND recipient_runtime_id = ?2 AND state = 'injecting'",
                 params![message, runtime, nexus_common::now()],
             )
             .await?;
+        tracing::debug!(
+            target: "nexus_store::delivery",
+            event = "delivery.obligation.restored_not_submitted",
+            message_id = %message,
+            runtime_id = %runtime,
+            changed,
+            "restored delivery obligation to pending while preserving recipient_runtime_id"
+        );
         Ok(())
     }
 
     /// Undo a pre-entry claim that never crossed the harness boundary (so deferred retries
-    /// do not inflate `attempt`).
+    /// do not inflate `attempt`). Preserves `recipient_runtime_id` so boot recovery never
+    /// reconstructs a NULL-session delivery row (T-1898); reattachment still rebinds via
+    /// `recipient_agent_id` / active `session_bindings`.
     pub(crate) async fn restore_deferred_pre_entry(
         &self,
         message: &str,
         runtime: &str,
     ) -> Result<(), NexusError> {
-        self.store
+        let changed = self
+            .store
             .execute_identity_parameterized_write(
                 "delivery_obligation_deferred_pre_entry",
                 "UPDATE delivery_obligations
@@ -174,6 +289,14 @@ impl<'a> DeliveryObligations<'a> {
                 params![message, runtime, nexus_common::now()],
             )
             .await?;
+        tracing::debug!(
+            target: "nexus_store::delivery",
+            event = "delivery.obligation.restored_deferred_pre_entry",
+            message_id = %message,
+            runtime_id = %runtime,
+            changed,
+            "restored deferred delivery obligation to pending while preserving recipient_runtime_id"
+        );
         Ok(())
     }
 
@@ -206,6 +329,90 @@ impl<'a> DeliveryObligations<'a> {
             });
         }
         Ok(obligations)
+    }
+
+    pub async fn pending_for_agent(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<DeliveryObligationRow>, NexusError> {
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
+                "SELECT message_id, recipient_agent_id, recipient_runtime_id, payload_json,
+                        dedupe_key, attempt, state, created_at, updated_at
+                 FROM delivery_obligations
+                 WHERE recipient_agent_id = ?1
+                   AND state NOT IN ('delivered', 'rejected', 'queued')
+                 ORDER BY created_at, message_id",
+                params![agent_id],
+            )
+            .await
+            .map_err(store_err)?;
+        let mut obligations = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            obligations.push(DeliveryObligationRow {
+                message_id: row.get(0).map_err(store_err)?,
+                recipient_agent_id: row.get(1).map_err(store_err)?,
+                recipient_runtime_id: row.get(2).map_err(store_err)?,
+                payload_json: row.get(3).map_err(store_err)?,
+                dedupe_key: row.get(4).map_err(store_err)?,
+                attempt: row.get(5).map_err(store_err)?,
+                state: row.get(6).map_err(store_err)?,
+                created_at: row.get(7).map_err(store_err)?,
+                updated_at: row.get(8).map_err(store_err)?,
+            });
+        }
+        Ok(obligations)
+    }
+
+    /// Immediately dead-letter all unsettled obligations for an archived agent identity
+    /// (`reason = 'recipient_archived'`).
+    pub async fn dead_letter_for_archived_agent(
+        &self,
+        agent_id: &str,
+        now_ms: i64,
+    ) -> Result<u64, NexusError> {
+        let tx = self
+            .store
+            .begin_identity_write_txn("delivery_obligation_archive_dead_letter")
+            .await?;
+        let result: Result<u64, NexusError> = async {
+            if self.store.has_split_authority() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO bus_dead
+                     SELECT b.seq, b.id, d.message_id, b.consumer, d.recipient_runtime_id,
+                            d.payload_json, d.dedupe_key, d.attempt, d.state, ?2, 'recipient_archived'
+                     FROM delivery_obligations d
+                     JOIN bus_positions b
+                       ON d.message_id = b.message_id AND d.recipient_agent_id = b.consumer
+                     WHERE d.recipient_agent_id = ?1
+                       AND d.state NOT IN ('delivered', 'rejected')",
+                    params![agent_id, now_ms],
+                )
+                .await?;
+            }
+            let deleted = tx
+                .execute(
+                    "DELETE FROM delivery_obligations
+                     WHERE recipient_agent_id = ?1
+                       AND state NOT IN ('delivered', 'rejected')",
+                    params![agent_id],
+                )
+                .await?;
+            Ok(deleted)
+        }
+        .await;
+        match result {
+            Ok(count) => {
+                tx.commit().await?;
+                Ok(count)
+            }
+            Err(error) => match tx.rollback(&error).await {
+                Ok(()) => Err(error),
+                Err(rollback_err) => Err(rollback_err),
+            },
+        }
     }
 
     /// A transport commit failed: unlike an ACK this also cancels the admission receipt.
@@ -244,8 +451,12 @@ impl<'a> DeliveryObligations<'a> {
                 "delivery_obligation_remove_runtime",
                 "DELETE FROM delivery_obligations
                  WHERE state!='queued' AND message_id = ?1 AND (
-                   recipient_runtime_id = ?2 OR recipient_agent_id = (
+                   recipient_runtime_id = ?2
+                   OR recipient_agent_id = (
                      SELECT agent_id FROM agent_runtimes WHERE runtime_id = ?2 LIMIT 1
+                   )
+                   OR recipient_agent_id = (
+                     SELECT agent_id FROM session_bindings WHERE active_session_id = ?2 LIMIT 1
                    )
                  )",
                 params![message_id, recipient_runtime_id],
@@ -339,7 +550,7 @@ impl<'a> DeliveryObligations<'a> {
     ///
     /// The split daemon cannot atomically commit its file-backed continuity store and boot-scoped
     /// transport database. Pull ACK therefore uses the durable side as the acceptance boundary:
-    /// after the pending batch has been validated, one gated statement removes the exact
+    /// after the pending batch has been validated, one gated transaction records receipts and removes the exact
     /// recipient obligations, then the caller commits its volatile batch/in-flight
     /// rows. A crash anywhere after this durable commit cannot resurrect already-rendered messages on
     /// the next boot; a lost volatile commit remains safely retryable against the pending batch.
@@ -351,24 +562,242 @@ impl<'a> DeliveryObligations<'a> {
         if message_ids.is_empty() {
             return Ok(0);
         }
-        let ids_json = serde_json::to_string(
-            &message_ids
-                .iter()
-                .map(|message_id| message_id.0.as_str())
-                .collect::<Vec<_>>(),
-        )
-        .map_err(|error| NexusError::Store(error.to_string()))?;
-        self.store
-            .execute_identity_parameterized_write(
-                "delivery_obligation_pull_settlement",
-                "DELETE FROM delivery_obligations
-                 WHERE state!='queued' AND message_id IN (SELECT value FROM json_each(?1)) AND (
-                   recipient_runtime_id = ?2 OR recipient_agent_id = (
-                     SELECT agent_id FROM agent_runtimes WHERE runtime_id = ?2 LIMIT 1
+        // Resolve session-bound agent identity via the authoritative SessionBindings repo so
+        // callers passing a session_id != runtime_id still settle accurately without adding raw
+        // cross-boundary session_bindings SQL here.
+        let bound_agent_id = crate::repos::SessionBindings::new(self.store)
+            .find_by_session_id(recipient_runtime_id)
+            .await?
+            .map(|row| row.agent_id);
+        let bound_agent_val = match bound_agent_id {
+            Some(agent_id) => libsql::Value::Text(agent_id),
+            None => libsql::Value::Null,
+        };
+        let tx = self
+            .store
+            .begin_identity_write_txn("delivery_obligation_pull_settlement")
+            .await?;
+        let settled_at = nexus_common::now();
+        let result = async {
+            let mut total_deleted = 0u64;
+            for chunk in message_ids.chunks(128) {
+                let insert_placeholders = (0..chunk.len())
+                    .map(|idx| format!("?{}", idx + 4))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let delete_placeholders = (0..chunk.len())
+                    .map(|idx| format!("?{}", idx + 3))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let owner_clause = "(
+                   recipient_runtime_id = ?1
+                   OR recipient_agent_id = (
+                     SELECT agent_id FROM agent_runtimes WHERE runtime_id = ?1 LIMIT 1
                    )
-                 )",
-                params![ids_json, recipient_runtime_id],
+                   OR (?2 IS NOT NULL AND recipient_agent_id = ?2)
+                 )";
+                let mut insert_params: Vec<libsql::Value> = Vec::with_capacity(chunk.len() + 3);
+                insert_params.push(libsql::Value::Text(recipient_runtime_id.to_string()));
+                insert_params.push(bound_agent_val.clone());
+                insert_params.push(libsql::Value::Integer(settled_at));
+                insert_params.extend(chunk.iter().map(|id| libsql::Value::Text(id.0.clone())));
+                tx.execute(
+                    &format!(
+                        "INSERT INTO core_delivery_receipts
+                         (message_id,recipient_agent_id,stage,delivered_at,settled_at)
+                         SELECT message_id,recipient_agent_id,'delivered',?3,?3
+                         FROM delivery_obligations
+                         WHERE state!='queued' AND message_id IN ({insert_placeholders}) AND {owner_clause}
+                         ON CONFLICT(message_id,recipient_agent_id) DO UPDATE
+                           SET stage='delivered', delivered_at=excluded.delivered_at, settled_at=excluded.settled_at
+                           WHERE core_delivery_receipts.delivered_at IS NULL"
+                    ),
+                    libsql::params_from_iter(insert_params),
+                )
+                .await?;
+
+                let mut delete_params: Vec<libsql::Value> = Vec::with_capacity(chunk.len() + 2);
+                delete_params.push(libsql::Value::Text(recipient_runtime_id.to_string()));
+                delete_params.push(bound_agent_val.clone());
+                delete_params.extend(chunk.iter().map(|id| libsql::Value::Text(id.0.clone())));
+                total_deleted += tx
+                    .execute(
+                        &format!(
+                            "DELETE FROM delivery_obligations
+                             WHERE state!='queued' AND message_id IN ({delete_placeholders}) AND {owner_clause}"
+                        ),
+                        libsql::params_from_iter(delete_params),
+                    )
+                    .await?;
+            }
+            Ok::<u64, NexusError>(total_deleted)
+        }
+        .await;
+        match result {
+            Ok(changed) => {
+                tx.commit().await?;
+                Ok(changed)
+            }
+            Err(error) => {
+                tx.rollback(&error).await?;
+                Err(error)
+            }
+        }
+    }
+
+    /// Safe one-time migration (T-1778): prune orphaned `identity_sessions` rows whose
+    /// stable `agents` row was deleted by earlier purges, and settle orphaned unsettled
+    /// `delivery_obligations` whose recipient no longer exists in `agents`,
+    /// `session_bindings`, or `agent_runtimes`.
+    ///
+    /// Guarded by a durable `daemon_state` marker written in the same atomic transaction
+    /// so it executes at most once per store and never masks future unexpected anomalies.
+    pub async fn migrate_purged_agent_orphans_once(
+        &self,
+        now_ms: i64,
+    ) -> Result<OrphanPurgeCleanupReport, NexusError> {
+        if !self.store.has_split_authority() {
+            return Ok(OrphanPurgeCleanupReport {
+                already_migrated: true,
+                ..Default::default()
+            });
+        }
+        {
+            let mut check = self
+                .store
+                .identity_conn()
+                .query(
+                    "SELECT 1 FROM daemon_state WHERE key = ?1 LIMIT 1",
+                    params![PURGED_AGENT_ORPHAN_MIGRATION_KEY],
+                )
+                .await
+                .map_err(store_err)?;
+            if check.next().await.map_err(store_err)?.is_some() {
+                return Ok(OrphanPurgeCleanupReport {
+                    already_migrated: true,
+                    ..Default::default()
+                });
+            }
+        }
+
+        let tx = self
+            .store
+            .begin_identity_write_txn("t1778_purged_agent_orphan_migration")
+            .await?;
+        let result: Result<OrphanPurgeCleanupReport, NexusError> = async {
+            let mut recheck = tx
+                .query(
+                    "SELECT 1 FROM daemon_state WHERE key = ?1 LIMIT 1",
+                    params![PURGED_AGENT_ORPHAN_MIGRATION_KEY],
+                )
+                .await?;
+            if recheck.next().await.map_err(store_err)?.is_some() {
+                return Ok(OrphanPurgeCleanupReport {
+                    already_migrated: true,
+                    ..Default::default()
+                });
+            }
+            drop(recheck);
+
+            let pruned_identity_sessions = if table_exists_in_txn(&tx, "identity_sessions").await? {
+                tx.execute(
+                    "DELETE FROM identity_sessions
+                     WHERE NOT EXISTS (
+                       SELECT 1 FROM agents a WHERE a.agent_id = identity_sessions.agent_id
+                     )",
+                    (),
+                )
+                .await?
+            } else {
+                0
+            };
+
+            let mut settled_obligations = Vec::new();
+            if table_exists_in_txn(&tx, "delivery_obligations").await? {
+                let mut rows = tx
+                    .query(
+                        "SELECT d.message_id, d.recipient_agent_id, d.recipient_runtime_id, d.attempt
+                         FROM delivery_obligations d
+                         WHERE d.state NOT IN ('delivered', 'rejected')
+                           AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.agent_id = d.recipient_agent_id)
+                           AND NOT EXISTS (SELECT 1 FROM session_bindings b WHERE b.agent_id = d.recipient_agent_id)
+                           AND (d.recipient_runtime_id IS NULL
+                                OR NOT EXISTS (SELECT 1 FROM agent_runtimes r WHERE r.runtime_id = d.recipient_runtime_id))
+                         ORDER BY d.created_at, d.message_id, d.recipient_agent_id",
+                        (),
+                    )
+                    .await?;
+                while let Some(row) = rows.next().await.map_err(store_err)? {
+                    settled_obligations.push(PurgedDeliveryObligation {
+                        in_flight_id: None,
+                        message_id: row.get(0).map_err(store_err)?,
+                        recipient_agent_id: row.get(1).map_err(store_err)?,
+                        recipient_runtime_id: row.get(2).map_err(store_err)?,
+                        attempt: row.get(3).map_err(store_err)?,
+                    });
+                }
+                drop(rows);
+
+                if !settled_obligations.is_empty() {
+                    if table_exists_in_txn(&tx, "bus_dead").await? {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO bus_dead
+                             SELECT b.seq, b.id, d.message_id, b.consumer, d.recipient_runtime_id,
+                                    d.payload_json, d.dedupe_key, d.attempt, d.state, ?1, ?2
+                             FROM delivery_obligations d
+                             JOIN bus_positions b
+                               ON d.message_id = b.message_id AND d.recipient_agent_id = b.consumer
+                             WHERE d.state NOT IN ('delivered', 'rejected')
+                               AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.agent_id = d.recipient_agent_id)
+                               AND NOT EXISTS (SELECT 1 FROM session_bindings b2 WHERE b2.agent_id = d.recipient_agent_id)
+                               AND (d.recipient_runtime_id IS NULL
+                                    OR NOT EXISTS (SELECT 1 FROM agent_runtimes r WHERE r.runtime_id = d.recipient_runtime_id))",
+                            params![now_ms, RECIPIENT_PURGED_ERROR_CODE],
+                        )
+                        .await?;
+                    }
+                    tx.execute(
+                        "DELETE FROM delivery_obligations
+                         WHERE state NOT IN ('delivered', 'rejected')
+                           AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.agent_id = delivery_obligations.recipient_agent_id)
+                           AND NOT EXISTS (SELECT 1 FROM session_bindings b WHERE b.agent_id = delivery_obligations.recipient_agent_id)
+                           AND (recipient_runtime_id IS NULL
+                                OR NOT EXISTS (SELECT 1 FROM agent_runtimes r WHERE r.runtime_id = delivery_obligations.recipient_runtime_id))",
+                        (),
+                    )
+                    .await?;
+                }
+            }
+
+            let marker = serde_json::json!({
+                "prunedIdentitySessions": pruned_identity_sessions,
+                "settledObligations": settled_obligations.len(),
+                "migratedAt": now_ms,
+            })
+            .to_string();
+            tx.execute(
+                "INSERT INTO daemon_state (key, value, updated_at) VALUES (?1, ?2, ?3)",
+                params![PURGED_AGENT_ORPHAN_MIGRATION_KEY, marker, now_ms],
             )
-            .await
+            .await?;
+
+            Ok(OrphanPurgeCleanupReport {
+                already_migrated: false,
+                pruned_identity_sessions,
+                settled_obligations,
+            })
+        }
+        .await;
+
+        match result {
+            Ok(report) => {
+                tx.commit().await?;
+                Ok(report)
+            }
+            Err(error) => match tx.rollback(&error).await {
+                Ok(()) => Err(error),
+                Err(rollback_err) => Err(rollback_err),
+            },
+        }
     }
 }

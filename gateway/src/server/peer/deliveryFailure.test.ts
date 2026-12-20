@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { mkdtemp, rm } from "node:fs/promises";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -11,7 +12,7 @@ import { applyCanonicalProjection } from "@server/projection/apply";
 import { canonicalDmHistory } from "@server/read/canonical";
 import { GatewayChangeBus } from "@server/store/changeBus";
 import { createGatewayStore } from "@server/store/client";
-import { insertCanonicalMessage } from "@server/store/repos/messages";
+import { backfillOwnerPeerMessageIds, insertCanonicalMessage } from "@server/store/repos/messages";
 import { Kind, Locality, Tier } from "@shared/types";
 import { PeerBusBridge } from "./busBridge";
 import { PeerLinkError, PeerLinkManager } from "./manager";
@@ -25,6 +26,7 @@ async function fixture(name: string) {
   const folder = await mkdtemp(join(tmpdir(), "peer-failure-"));
   const url = pathToFileURL(join(folder, "gateway.sqlite")).href;
   let db = await createGatewayStore({ url });
+  await applyGatewayDurableTestSchema(db);
   const manager = new PeerLinkManager({
     db: () => db, localNodeName: name, nexusHome: folder, machineIdReader: () => `machine-${folder}`,
   });
@@ -98,7 +100,7 @@ async function origin(f: Awaited<ReturnType<typeof fixture>>, human = false) {
         deliveryId: "dm-original", remoteMessageId: "m-committed-at-receiver" } },
   });
   await f.db.execute({
-    sql: `INSERT INTO peer_dm_deliveries (origin_node,delivery_id,caller_key,peer_node,target_name,target_agent_id,remote_message_id,local_message_id,created_at)
+    sql: `INSERT INTO gateway_peer_dm_deliveries (origin_node,delivery_id,caller_key,peer_node,target_name,target_agent_id,remote_message_id,local_message_id,created_at)
       VALUES ('local','dm-original','a-original-sender','remote','receiver','a-receiver','m-committed-at-receiver','m-original',1)`, args: [],
   });
 }
@@ -114,7 +116,7 @@ async function settlement(f: Awaited<ReturnType<typeof fixture>>, state = "error
 
 async function inbound(f: Awaited<ReturnType<typeof fixture>>) {
   await f.db.execute({
-    sql: `INSERT INTO bus_messages (message_id,kind,to_agent_id,body,provenance_json,metadata_json,created_at)
+    sql: `INSERT INTO gateway_peer_messages (message_id,kind,to_agent_id,body,provenance_json,metadata_json,created_at)
       VALUES ('m-committed-at-receiver','dm','a-receiver','original payload','{}',?,1)`,
     args: [JSON.stringify({ peer: { originLinkId: f.link.linkId, originNodeId: f.link.remoteNodeId,
       originLinkGeneration: f.link.generation, originGeneration: 1, deliveryId: "dm-original" } })],
@@ -127,31 +129,32 @@ describe("committed peer DM receiver failure", () => {
     await settlement(f);
     await f.reopen();
     await settlement(f); // projection replay, not a second failure effect
-    const rows = await f.db.execute("SELECT * FROM peer_delivery_failures");
+    const rows = await f.db.execute("SELECT * FROM gateway_peer_delivery_failures");
     expect(rows.rows).toHaveLength(1);
     expect(JSON.parse(String(rows.rows[0]!.report_json))).toEqual(report());
     expect(String(rows.rows[0]!.report_json)).not.toContain("PRIVATE_PROVIDER");
-    expect((await f.db.execute("SELECT body FROM bus_messages")).rows[0]!.body).toBe("original payload");
+    expect((await f.db.execute("SELECT body FROM gateway_peer_messages")).rows[0]!.body).toBe("original payload");
   });
 
   it("rolls back the settlement and projection cursor if durable report admission fails", async () => {
     const f = await fixture("receiver"); await inbound(f);
-    await f.db.execute("CREATE TRIGGER refuse_report BEFORE INSERT ON peer_delivery_failures BEGIN SELECT RAISE(ABORT, 'held admission'); END");
+    await f.db.execute("CREATE TRIGGER refuse_report BEFORE INSERT ON gateway_peer_delivery_failures BEGIN SELECT RAISE(ABORT, 'held admission'); END");
     await expect(settlement(f)).rejects.toThrow();
-    expect((await f.db.execute("SELECT * FROM delivery_outcomes")).rows).toHaveLength(0);
+    expect((await f.db.execute("SELECT * FROM gateway_projection_cursors")).rows).toHaveLength(0);
+    expect((await f.db.execute("SELECT * FROM gateway_peer_delivery_failures")).rows).toHaveLength(0);
     await f.db.execute("DROP TRIGGER refuse_report");
     await settlement(f);
-    expect((await f.db.execute("SELECT * FROM peer_delivery_failures")).rows).toHaveLength(1);
+    expect((await f.db.execute("SELECT * FROM gateway_peer_delivery_failures")).rows).toHaveLength(1);
   });
 
   it("does not report success, local messages, notification failures or recipient mismatches", async () => {
     const f = await fixture("receiver"); await inbound(f);
     await settlement(f, "delivered");
-    await f.db.execute("UPDATE bus_messages SET kind = 'notification'");
+    await f.db.execute("UPDATE gateway_peer_messages SET kind = 'notification'");
     await settlement(f, "error", 2);
-    await f.db.execute("UPDATE bus_messages SET kind = 'dm', to_agent_id = 'replacement'");
+    await f.db.execute("UPDATE gateway_peer_messages SET kind = 'dm', to_agent_id = 'replacement'");
     await settlement(f, "error", 3);
-    expect((await f.db.execute("SELECT * FROM peer_delivery_failures")).rows).toHaveLength(0);
+    expect((await f.db.execute("SELECT * FROM gateway_peer_delivery_failures")).rows).toHaveLength(0);
   });
 
   it("waits for original receipt instead of inventing acceptance, then notifies the exact agent once by stable key", async () => {
@@ -168,7 +171,7 @@ describe("committed peer DM receiver failure", () => {
     expect(caller).toMatchObject({ kind: Kind.Notification, locality: Locality.Trusted, tier: Tier.Agent, access: "peer-delivery" });
     expect(caller?.agentId).toBeUndefined();
     expect(JSON.parse(String(request.body))).toMatchObject({ localMessageId: "m-original", remoteMessageId: report().remoteMessageId });
-    expect((await f.db.execute("SELECT remote_message_id FROM peer_dm_deliveries")).rows[0]!.remote_message_id).toBe(report().remoteMessageId);
+    expect((await f.db.execute("SELECT remote_message_id FROM gateway_peer_dm_deliveries")).rows[0]!.remote_message_id).toBe(report().remoteMessageId);
   });
 
   it("rejects wrong message, failed recipient, generation and replacement link proofs", async () => {
@@ -177,7 +180,7 @@ describe("committed peer DM receiver failure", () => {
       const r = { ...report(), ...change }; r.reportId = failureReportId(r);
       await expect(f.reporter.receive(r, f.ctx)).rejects.toBeInstanceOf(PeerLinkError);
     }
-    await f.db.execute("UPDATE peer_links SET link_id = 'replacement-link'");
+    await f.db.execute("UPDATE gateway_peer_links SET link_id = 'replacement-link'");
     await expect(f.reporter.receive(report(), f.ctx)).rejects.toMatchObject({ code: "receipt_pending" });
     expect(f.effects.size).toBe(0);
   });
@@ -187,7 +190,7 @@ describe("committed peer DM receiver failure", () => {
     const first = await f.reporter.receive(report(), f.ctx);
     expect(await f.reporter.receive(report(), f.ctx)).toEqual(first);
     expect(f.submissions).toHaveLength(0);
-    const notices = await f.db.execute("SELECT * FROM bus_messages WHERE from_name = 'peer.delivery.failure'");
+    const notices = await f.db.execute("SELECT * FROM gateway_peer_messages WHERE from_name = 'peer.delivery.failure'");
     expect(notices.rows).toHaveLength(1);
     expect(notices.rows[0]!.to_agent_id).toBeNull();
     expect(JSON.parse(String(notices.rows[0]!.provenance_json)).kind).toBe(Kind.Notification);
@@ -211,13 +214,21 @@ describe("committed peer DM receiver failure", () => {
     const result = await f.reporter.receive(report(), f.ctx);
     expect(result.ok).toBe(true);
     expect(f.submissions).toHaveLength(0);
-    const notices = await f.db.execute("SELECT * FROM bus_messages WHERE from_name = 'peer.delivery.failure'");
+    const notices = await f.db.execute("SELECT * FROM gateway_peer_messages WHERE from_name = 'peer.delivery.failure'");
     expect(notices.rows).toHaveLength(1);
   });
 
   it("re-review: the same verified owner sees a committed peer failure on the phone under a different display name", async () => {
     const f = await fixture("origin");
     await origin(f, true);
+    await f.db.execute(
+      `INSERT OR REPLACE INTO identities_directory_v1 (agent_id, name, tier, status, active_session_id, updated_at)
+       VALUES ('h_owner', 'Owner', 'admin', 'online', NULL, 2)`,
+    );
+    await f.db.execute(
+      `INSERT OR REPLACE INTO identities_metadata_v1 (agent_id, metadata_json, revision, updated_at)
+       VALUES ('h_owner', '{"kind":"local.human","role":"owner"}', 1, 2)`,
+    );
     await applyCanonicalProjection(f.db, {
       version: 1, daemonEpoch: "owner-upgrade", seq: 1, eventId: "owner-renamed",
       occurredAt: 2, kind: "identity.upserted",
@@ -226,6 +237,7 @@ describe("committed peer DM receiver failure", () => {
         role: "owner", tier: "admin",
       },
     });
+    await backfillOwnerPeerMessageIds(f.db, "h_owner");
     const receipt = await f.reporter.receive(report(), f.ctx);
     expect(receipt.ok).toBe(true);
     expect(f.submissions).toHaveLength(0);
@@ -259,6 +271,14 @@ describe("committed peer DM receiver failure", () => {
     ["desktop", false], ["phone", false], ["phone (destination committed; ACK lost)", true],
   ] as const)("a new peer DM from the verified %s owner has a phone-visible failure notice", async (source, ackLost) => {
     const f = await fixture("origin");
+    await f.db.execute(
+      `INSERT OR REPLACE INTO identities_directory_v1 (agent_id, name, tier, status, active_session_id, updated_at)
+       VALUES ('h_owner', 'Owner', 'admin', 'online', NULL, 2)`,
+    );
+    await f.db.execute(
+      `INSERT OR REPLACE INTO identities_metadata_v1 (agent_id, metadata_json, revision, updated_at)
+       VALUES ('h_owner', '{"kind":"local.human","role":"owner"}', 1, 2)`,
+    );
     await applyCanonicalProjection(f.db, {
       version: 1, daemonEpoch: "owner-before-send", seq: 1, eventId: "owner-before-send",
       occurredAt: 2, kind: "identity.upserted",
@@ -301,10 +321,10 @@ describe("committed peer DM receiver failure", () => {
     expect(sent.status).toBe(ackLost ? 504 : 201);
     if (ackLost) {
       expect(sent.body).toMatchObject({ error: { code: "peer_delivery_uncertain" } });
-      const bindings = await f.db.execute("SELECT sender_agent_id, remote_message_id FROM peer_dm_deliveries");
+      const bindings = await f.db.execute("SELECT sender_agent_id, remote_message_id FROM gateway_peer_dm_deliveries");
       expect(bindings.rows).toHaveLength(1);
       expect(bindings.rows[0]).toMatchObject({ sender_agent_id: "h_owner", remote_message_id: null });
-      expect((await f.db.execute("SELECT message_id FROM bus_messages")).rows).toHaveLength(0);
+      expect((await f.db.execute("SELECT message_id FROM gateway_peer_messages")).rows).toHaveLength(0);
     }
     expect(outgoing).toHaveBeenCalledTimes(1);
     const { deliveryId } = outgoing.mock.calls[0]![3] as { deliveryId: string };
@@ -338,11 +358,11 @@ describe("committed peer DM receiver failure", () => {
     receiver.reporter.start();
     await vi.waitFor(() => expect(sender.effects.size).toBe(1));
     await vi.waitFor(async () => { await receiver.reporter.flush(); expect(rpc.mock.calls.length).toBeGreaterThanOrEqual(2); });
-    await vi.waitFor(async () => expect((await receiver.db.execute("SELECT state FROM peer_delivery_failures")).rows[0]!.state).toBe("done"));
+    await vi.waitFor(async () => expect((await receiver.db.execute("SELECT state FROM gateway_peer_delivery_failures")).rows[0]!.state).toBe("done"));
     receiver.reporter.stop();
     expect(sender.effects.size).toBe(1);
     expect(rpc.mock.calls.every((call) => JSON.stringify(call[3]) === JSON.stringify(rpc.mock.calls[0]![3]))).toBe(true);
-    expect((await receiver.db.execute("SELECT COUNT(*) AS n FROM bus_messages")).rows[0]!.n).toBe(1);
+    expect((await receiver.db.execute("SELECT COUNT(*) AS n FROM gateway_peer_messages")).rows[0]!.n).toBe(1);
   });
 
   it("reconciles uncertain-receipt delivery failure when remote_message_id is NULL using strict bound provenance, stays idempotent, and rejects conflicts", async () => {
@@ -365,7 +385,7 @@ describe("committed peer DM receiver failure", () => {
       now: 1,
     });
     // No bus_messages row exists and remote_message_id is NULL (504 peer_delivery_uncertain path).
-    expect((await f.db.execute("SELECT COUNT(*) AS n FROM bus_messages")).rows[0]!.n).toBe(0);
+    expect((await f.db.execute("SELECT COUNT(*) AS n FROM gateway_peer_messages")).rows[0]!.n).toBe(0);
 
     // Wrong recipient, wrong generation, or wrong link must still fail closed.
     for (const change of [{ failedRecipientAgentId: "same-name-replacement" }, { originGeneration: 2 }]) {
@@ -386,7 +406,7 @@ describe("committed peer DM receiver failure", () => {
       remoteMessageId: report().remoteMessageId,
     });
     expect(parsedBody).not.toHaveProperty("uncertainReceipt");
-    expect((await f.db.execute("SELECT remote_message_id FROM peer_dm_deliveries WHERE delivery_id = 'dm-original'")).rows[0]!.remote_message_id)
+    expect((await f.db.execute("SELECT remote_message_id FROM gateway_peer_dm_deliveries WHERE delivery_id = 'dm-original'")).rows[0]!.remote_message_id)
       .toBe(report().remoteMessageId);
 
     // Replay of the exact same failure report is idempotent.
@@ -426,7 +446,7 @@ describe("committed peer DM receiver failure", () => {
     const first = await f.reporter.receive(report(), f.ctx);
     expect(await f.reporter.receive(report(), f.ctx)).toEqual(first);
     expect(f.submissions).toHaveLength(0);
-    const notices = await f.db.execute("SELECT * FROM bus_messages WHERE from_name = 'peer.delivery.failure'");
+    const notices = await f.db.execute("SELECT * FROM gateway_peer_messages WHERE from_name = 'peer.delivery.failure'");
     expect(notices.rows).toHaveLength(1);
     const noticeBody = JSON.parse(String(notices.rows[0]!.body));
     expect(noticeBody).toMatchObject({
@@ -463,7 +483,7 @@ describe("committed peer DM receiver failure", () => {
     await expect(f.reporter.receive(report(), f.ctx)).rejects.toThrow("simulated lost ACK after commit");
     expect(f.effects.size).toBe(1);
     expect(f.committedRequests.size).toBe(1);
-    expect((await f.db.execute("SELECT COUNT(*) AS n FROM bus_messages")).rows[0]!.n).toBe(0);
+    expect((await f.db.execute("SELECT COUNT(*) AS n FROM gateway_peer_messages")).rows[0]!.n).toBe(0);
 
     // (b) Original DM ACK commits canonical origin bus_messages row.
     await insertCanonicalMessage(f.db, {
@@ -487,7 +507,7 @@ describe("committed peer DM receiver failure", () => {
         },
       },
     });
-    expect((await f.db.execute("SELECT COUNT(*) AS n FROM bus_messages")).rows[0]!.n).toBe(1);
+    expect((await f.db.execute("SELECT COUNT(*) AS n FROM gateway_peer_messages")).rows[0]!.n).toBe(1);
 
     // (c) Reopen & replay the exact same failure report -> identical request_json, zero mismatch error, one notification.
     await f.reopen();
@@ -559,7 +579,7 @@ describe("committed peer DM receiver failure", () => {
       now: 100,
     });
     await f.db.execute({
-      sql: "UPDATE peer_dm_deliveries SET remote_message_id = ? WHERE delivery_id = ?",
+      sql: "UPDATE gateway_peer_dm_deliveries SET remote_message_id = ? WHERE delivery_id = ?",
       args: ["m-committed-at-receiver", "dm-original"],
     });
 
@@ -672,7 +692,7 @@ describe("committed peer DM receiver failure", () => {
         failedAt: 1,
       },
     });
-    expect((await receiver.db.execute("SELECT * FROM peer_delivery_failures")).rows).toHaveLength(0);
+    expect((await receiver.db.execute("SELECT * FROM gateway_peer_delivery_failures")).rows).toHaveLength(0);
 
     // Pre-injection terminal failure (target_dead, attempt=0) MUST enqueue a sanitized failure report.
     await applyCanonicalProjection(receiver.db, {
@@ -693,7 +713,7 @@ describe("committed peer DM receiver failure", () => {
         failedAt: 2,
       },
     });
-    const outboxRows = await receiver.db.execute("SELECT * FROM peer_delivery_failures");
+    const outboxRows = await receiver.db.execute("SELECT * FROM gateway_peer_delivery_failures");
     expect(outboxRows.rows).toHaveLength(1);
     const expectedReport = report(1, 0);
     expect(JSON.parse(String(outboxRows.rows[0]!.report_json))).toEqual(expectedReport);
@@ -710,7 +730,7 @@ describe("committed peer DM receiver failure", () => {
     receiver.reporter.start();
     await vi.waitFor(() => expect(sender.effects.size).toBe(1));
     await vi.waitFor(async () =>
-      expect((await receiver.db.execute("SELECT state FROM peer_delivery_failures")).rows[0]!.state).toBe("done"),
+      expect((await receiver.db.execute("SELECT state FROM gateway_peer_delivery_failures")).rows[0]!.state).toBe("done"),
     );
     receiver.reporter.stop();
     expect(sender.submissions[0]!.request.target).toEqual({ kind: "agent", agentId: "a-original-sender" });
@@ -773,7 +793,7 @@ describe("committed peer DM receiver failure", () => {
         mention: [],
       },
     });
-    const rows = await receiver.db.execute("SELECT * FROM peer_delivery_failures");
+    const rows = await receiver.db.execute("SELECT * FROM gateway_peer_delivery_failures");
     expect(rows.rows).toHaveLength(1);
     expect(JSON.parse(String(rows.rows[0]!.report_json))).toMatchObject({
       deliveryId: "dm-race",
@@ -886,6 +906,6 @@ describe("committed peer DM receiver failure", () => {
       },
     });
 
-    expect((await receiver.db.execute("SELECT * FROM peer_delivery_failures")).rows).toHaveLength(0);
+    expect((await receiver.db.execute("SELECT * FROM gateway_peer_delivery_failures")).rows).toHaveLength(0);
   });
 });

@@ -1,7 +1,7 @@
 //! Daemon boot cleanup for runtime process ids.
 //!
-//! The store persists `(pid, pgid)` for spawned runtime process groups. On boot the daemon uses
-//! that generic ledger to reap known daemon-owned or stopped process groups. Active headed and
+//! Only a recorded direct child with matching home, epoch and kernel evidence is eligible.
+//! A PID or process group alone never authorizes a signal. Active headed and
 //! app-server rows are intentionally excluded because their terminals can be adopted after a daemon
 //! restart; daemon-owned ACP stdio rows cannot be adopted and are reaped as orphans.
 
@@ -9,7 +9,7 @@ use std::time::Duration;
 
 #[cfg(target_os = "linux")]
 use nexus_common::process_ids::process_identity_for_pid;
-use nexus_common::process_ids::runtime_process_ids_for_pid;
+use nexus_common::process_ids::{probe_process_identity, ProcessIdentityProbe, RuntimeOwner};
 use nexus_common::{NexusError, RuntimeProcessIds};
 use nexus_store::repos::{AgentRuntimes, DaemonState};
 use nexus_store::Store;
@@ -24,10 +24,26 @@ pub struct RuntimeProcessSweepReport {
     pub failures: usize,
 }
 
-/// Reap process groups recorded in `agent_runtimes` that are no longer adoptable.
+/// Reap verified leaders recorded in `agent_runtimes` that are no longer adoptable.
 pub async fn reap_runtime_process_ledger(
     store: &Store,
 ) -> Result<RuntimeProcessSweepReport, NexusError> {
+    sweep_in_home(store, &crate::daemon::lifecycle::nexus_home()).await
+}
+
+async fn sweep_in_home(
+    store: &Store,
+    home: &std::path::Path,
+) -> Result<RuntimeProcessSweepReport, NexusError> {
+    let state = DaemonState::new(store);
+    let epoch = state.boot_epoch().await?.unwrap_or_default();
+    let verified_home = home.canonicalize().ok().filter(|resolved| {
+        store
+            .identity_home()
+            .and_then(|path| path.canonicalize().ok())
+            .as_ref()
+            == Some(resolved)
+    });
     let runtimes = AgentRuntimes::new(store)
         .list_boot_process_reap_candidates()
         .await?;
@@ -43,7 +59,7 @@ pub async fn reap_runtime_process_ledger(
         let Some(ids) = runtime.runtime_process_ids() else {
             continue;
         };
-        if !process_ids_match(ids) {
+        if gone(ids) {
             AgentRuntimes::new(store)
                 .clear_process_ids(&runtime.runtime_id)
                 .await?;
@@ -61,7 +77,15 @@ pub async fn reap_runtime_process_ledger(
         {
             continue;
         }
-        match terminate_process_group(ids) {
+        let proof = state.runtime_owner(&runtime.runtime_id, &epoch).await?;
+        let Some(owner) = proof.filter(|proof| Some(&proof.home) == verified_home.as_ref()) else {
+            tracing::warn!(target: nexus_common::STRUCTURED_EVENT_TARGET,
+                event = "daemon.boot.runtime_cleanup", outcome = "skipped",
+                runtime_id = %runtime.runtime_id, pid = ids.os_pid, %epoch,
+                home = %home.display(), "boot cleanup skipped: missing or foreign runtime owner");
+            continue;
+        };
+        match signal_owned(ids, &owner, &epoch, &runtime.runtime_id, false) {
             Ok(()) => report.groups_signalled += 1,
             Err(error) => {
                 report.failures += 1;
@@ -70,27 +94,27 @@ pub async fn reap_runtime_process_ledger(
                     pid = ids.os_pid,
                     pgid = ids.os_pgid,
                     error = %error,
-                    "failed to terminate runtime process group from durable ledger"
+                    "failed to terminate runtime leader from durable ledger"
                 );
                 continue;
             }
         }
         tokio::time::sleep(SWEEP_TERM_GRACE).await;
-        if process_ids_match(ids) {
-            if let Err(error) = kill_process_group(ids) {
+        if !gone(ids) && RuntimeOwner::observe(ids, home, false).is_some() {
+            if let Err(error) = signal_owned(ids, &owner, &epoch, &runtime.runtime_id, true) {
                 report.failures += 1;
                 tracing::warn!(
                     runtime_id = runtime.runtime_id,
                     pid = ids.os_pid,
                     pgid = ids.os_pgid,
                     error = %error,
-                    "failed to kill runtime process group from durable ledger"
+                    "failed to kill runtime leader from durable ledger"
                 );
                 continue;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        if !process_ids_match(ids) {
+        if gone(ids) {
             AgentRuntimes::new(store)
                 .clear_process_ids(&runtime.runtime_id)
                 .await?;
@@ -100,10 +124,12 @@ pub async fn reap_runtime_process_ledger(
     Ok(report)
 }
 
-fn process_ids_match(ids: RuntimeProcessIds) -> bool {
-    runtime_process_ids_for_pid(ids.os_pid)
-        .map(|current| current.os_pgid == ids.os_pgid)
-        .unwrap_or(false)
+fn gone(ids: RuntimeProcessIds) -> bool {
+    match probe_process_identity(ids.os_pid) {
+        ProcessIdentityProbe::NotFound => true,
+        ProcessIdentityProbe::Found(p) => p.ids != ids,
+        ProcessIdentityProbe::Unavailable(_) => false,
+    }
 }
 
 fn is_live_shared_codex_app_server_process(ids: RuntimeProcessIds) -> bool {
@@ -153,46 +179,45 @@ fn is_live_detached_adoptable_process(ids: RuntimeProcessIds) -> bool {
     }
 }
 
-fn terminate_process_group(ids: RuntimeProcessIds) -> std::io::Result<()> {
-    signal_process_group(ids.os_pgid, 15)
-}
-
-fn kill_process_group(ids: RuntimeProcessIds) -> std::io::Result<()> {
-    signal_process_group(ids.os_pgid, 9)
-}
-
-#[cfg(unix)]
-fn signal_process_group(pgid: u32, sig: i32) -> std::io::Result<()> {
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-        fn getpgrp() -> i32;
-    }
-    let pgid = i32::try_from(pgid).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("process group id {pgid} does not fit in i32"),
-        )
-    })?;
-    // SAFETY: getpgrp has no preconditions.
-    let current = unsafe { getpgrp() };
-    if pgid <= 0 || pgid == current {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("refusing to signal unsafe process group {pgid}"),
+// Pin one process before collecting evidence. A PGID can contain unrelated children.
+#[cfg(target_os = "linux")]
+fn signal_owned(
+    ids: RuntimeProcessIds,
+    owner: &RuntimeOwner,
+    epoch: &str,
+    runtime_id: &str,
+    force: bool,
+) -> std::io::Result<()> {
+    use rustix::process::{pidfd_open, pidfd_send_signal, Pid, PidfdFlags, Signal};
+    let pid = i32::try_from(ids.os_pid)
+        .ok()
+        .and_then(Pid::from_raw)
+        .ok_or_else(|| std::io::Error::other("invalid runtime pid"))?;
+    let handle = pidfd_open(pid, PidfdFlags::empty())?;
+    if RuntimeOwner::observe(ids, &owner.home, false).as_ref() != Some(owner) {
+        return Err(std::io::Error::other(
+            "runtime ownership evidence changed or unavailable",
         ));
     }
-    // SAFETY: kill(2) with a negative pid signals the process group whose id is abs(pid).
-    let rc = unsafe { kill(-pgid, sig) };
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(std::io::Error::last_os_error())
-    }
+    let signal = if force { Signal::KILL } else { Signal::TERM };
+    let result = pidfd_send_signal(&handle, signal);
+    tracing::warn!(target: nexus_common::STRUCTURED_EVENT_TARGET,
+        event = "daemon.boot.runtime_signal", outcome = if result.is_ok() { "sent" } else { "error" },
+        %runtime_id, %epoch, pid=ids.os_pid, pgid=ids.os_pgid, ?signal,
+        home=%owner.home.display(), boot_id=%owner.boot_id, start_ticks=owner.start_ticks,
+        cgroup=%owner.cgroup, sent=result.is_ok(), "boot cleanup runtime signal");
+    Ok(result?)
 }
 
-#[cfg(not(unix))]
-fn signal_process_group(_pgid: u32, _sig: i32) -> std::io::Result<()> {
-    Ok(())
+#[cfg(not(target_os = "linux"))]
+fn signal_owned(
+    _: RuntimeProcessIds,
+    _: &RuntimeOwner,
+    _: &str,
+    _: &str,
+    _: bool,
+) -> std::io::Result<()> {
+    Err(std::io::Error::other("runtime ownership unavailable"))
 }
 
 #[cfg(test)]
@@ -203,11 +228,17 @@ mod tests {
 
     #[tokio::test]
     #[cfg(target_os = "linux")]
-    async fn boot_sweep_reaps_recorded_acp_process_group_and_clears_ledger() {
+    async fn boot_sweep_reaps_only_verified_acp_leader_and_clears_ledger() {
         use std::process::Stdio;
 
-        let store = Store::open(":memory:").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nexus.db");
+        let store = Store::open(path.to_str().unwrap()).await.unwrap();
         store.migrate().await.unwrap();
+        DaemonState::new(&store)
+            .set_boot_epoch("boot_test", 1)
+            .await
+            .unwrap();
         Agents::new(&store)
             .create(NewAgent {
                 agent_id: "a_reap".to_string(),
@@ -234,10 +265,11 @@ mod tests {
             .await
             .unwrap();
 
-        let mut child = tokio::process::Command::new("sh");
+        let mut child = tokio::process::Command::new("sleep");
         child
-            .arg("-c")
-            .arg("sleep 60 & wait")
+            .arg("20")
+            .kill_on_drop(true)
+            .env("NEXUS_HOME", dir.path())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         child.process_group(0);
@@ -253,13 +285,56 @@ mod tests {
         assert_ne!(ids.os_pgid, current_pgrp);
         runtimes.set_process_ids("s_reap", ids).await.unwrap();
 
-        let report = reap_runtime_process_ledger(&store).await.unwrap();
+        let state = DaemonState::new(&store);
+        assert!(state
+            .runtime_owner("s_reap", "wrong")
+            .await
+            .unwrap()
+            .is_none());
+        let proof = state
+            .runtime_owner("s_reap", "boot_test")
+            .await
+            .unwrap()
+            .unwrap();
+        let mut wrong_ticks = proof.clone();
+        wrong_ticks.start_ticks += 1;
+        let mut wrong_cgroup = proof.clone();
+        wrong_cgroup.cgroup.push('x');
+        let mut wrong_boot = proof.clone();
+        wrong_boot.boot_id.push('x');
+        for bad in [wrong_ticks, wrong_cgroup, wrong_boot] {
+            assert!(signal_owned(ids, &bad, "boot_test", "s_reap", false).is_err());
+        }
+        let other = tempfile::tempdir().unwrap();
+        assert!(RuntimeOwner::observe(ids, other.path(), true).is_none());
+        let copy = other.path().join("nexus.db");
+        store
+            .identity_conn()
+            .execute("VACUUM INTO ?1", libsql::params![copy.to_str().unwrap()])
+            .await
+            .unwrap();
+        let second = Store::open(copy.to_str().unwrap()).await.unwrap();
+        second.migrate().await.unwrap();
+        let skipped = sweep_in_home(&second, other.path()).await.unwrap();
+        assert_eq!(skipped.candidates, 1);
+        assert_eq!(skipped.groups_signalled, 0);
+        assert!(child.try_wait().unwrap().is_none());
+        // A copied database accidentally opened with the original home also fails closed.
+        assert_eq!(
+            sweep_in_home(&second, dir.path())
+                .await
+                .unwrap()
+                .groups_signalled,
+            0
+        );
+        assert!(child.try_wait().unwrap().is_none());
+        let report = sweep_in_home(&store, dir.path()).await.unwrap();
 
         assert_eq!(report.candidates, 1);
         assert_eq!(report.groups_signalled, 1);
         assert_eq!(report.failures, 0);
         let _ = child.wait().await;
-        let cleanup = reap_runtime_process_ledger(&store).await.unwrap();
+        let cleanup = sweep_in_home(&store, dir.path()).await.unwrap();
         assert_eq!(report.cleared + cleanup.cleared, 1);
         assert!(
             runtime_process_ids_for_pid(pid).is_none(),

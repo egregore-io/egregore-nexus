@@ -1,4 +1,5 @@
 import { createServer, type Server } from "node:http";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import type { AddressInfo } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -50,6 +51,7 @@ afterEach(async () => {
 async function createNode(name: string): Promise<TwoNode> {
   const folder = await mkdtemp(join(tmpdir(), `nexus-t1084-sess-${name}-`));
   const db = await createGatewayStore({ url: pathToFileURL(join(folder, "peer.sqlite")).href });
+  await applyGatewayDurableTestSchema(db);
   const bus = new GatewayChangeBus();
   const pushEvents = createGatewayPushEvents();
   const manager = new PeerLinkManager({
