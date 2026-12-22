@@ -494,6 +494,48 @@ function getWriteDbLazy(): Promise<Client> {
   return writeDbPromise;
 }
 
+const RUNTIME_SUBAGENTS_CACHE_TTL_MS = 1_500;
+
+export function createCachedRuntimeSubagentsFetcher(
+  fetchUncached: () => Promise<Record<string, RuntimeSubagentSummary[]>>,
+  ttlMs: number = RUNTIME_SUBAGENTS_CACHE_TTL_MS,
+  nowFn: () => number = Date.now,
+): () => Promise<Record<string, RuntimeSubagentSummary[]>> {
+  let cached: { value: Record<string, RuntimeSubagentSummary[]>; expiresAt: number } | null = null;
+  let inflight: Promise<Record<string, RuntimeSubagentSummary[]>> | null = null;
+  return async () => {
+    const now = nowFn();
+    if (cached && now < cached.expiresAt) {
+      return cached.value;
+    }
+    if (inflight) {
+      return inflight;
+    }
+    const pending = fetchUncached()
+      .then((value) => {
+        cached = { value, expiresAt: nowFn() + ttlMs };
+        return value;
+      })
+      .catch(() => ({}))
+      .finally(() => {
+        if (inflight === pending) {
+          inflight = null;
+        }
+      });
+    inflight = pending;
+    return pending;
+  };
+}
+
+const cachedFetchRuntimeSubagents = createCachedRuntimeSubagentsFetcher(async () => {
+  const result = await callDaemonQuery<{
+    byRuntimeId?: Record<string, RuntimeSubagentSummary[]>;
+  }>("local.runtime.subagents", {}, { timeoutMs: 250, caller: GATEWAY_SERVICE_IPC_CALLER });
+  return result?.byRuntimeId && typeof result.byRuntimeId === "object"
+    ? result.byRuntimeId
+    : {};
+});
+
 const realDispatchDeps: DispatchDeps = {
   sendNowAvailable: async () =>
     (await callDaemonQuery<{ available?: unknown }>(
@@ -503,18 +545,7 @@ const realDispatchDeps: DispatchDeps = {
     (await callDaemonQuery<{ available?: unknown }>(
       "local.daemon.agentAvatarCapability", {}, { timeoutMs: 500, caller: GATEWAY_SERVICE_IPC_CALLER },
     ))?.available === true,
-  fetchRuntimeSubagents: async () => {
-    try {
-      const result = await callDaemonQuery<{
-        byRuntimeId?: Record<string, RuntimeSubagentSummary[]>;
-      }>("local.runtime.subagents", {}, { timeoutMs: 250, caller: GATEWAY_SERVICE_IPC_CALLER });
-      return result?.byRuntimeId && typeof result.byRuntimeId === "object"
-        ? result.byRuntimeId
-        : {};
-    } catch {
-      return {};
-    }
-  },
+  fetchRuntimeSubagents: cachedFetchRuntimeSubagents,
   fetchRecentSubagents: async (opts) => {
     try {
       const result = await callDaemonQuery<{
