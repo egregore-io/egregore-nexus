@@ -81,6 +81,12 @@ export interface AfterReceiptProcessorOptions {
   maxMergeProgressEntries?: number;
   /** Optional HotCacheStore for raw-first non-blocking after-receipt cursor consumption. */
   hotCache?: HotCacheStore;
+  /**
+   * Optional predicate returning whether at least one enabled `after_receipt` hook is currently
+   * registered. When `false`, `accept()` skips durable evaluation/completion/merge-lease writes
+   * (settling any pre-recorded after-commit obligation only if `obligationRecorded !== false`).
+   */
+  hasEnabledHooks?: () => boolean;
 }
 
 const gatewayCaller: DaemonIpcCaller = GATEWAY_SERVICE_IPC_CALLER;
@@ -236,10 +242,18 @@ export class AfterReceiptProcessor {
     await this.#hotCacheConsumer.start();
   }
 
-  accept(event: CanonicalProjectionEvent): Promise<AfterReceiptStatus> {
+  accept(
+    event: CanonicalProjectionEvent,
+    opts?: { obligationRecorded?: boolean },
+  ): Promise<AfterReceiptStatus> {
     if (event.kind !== "message.accepted") return Promise.resolve("ignored");
     if (this.#closed) return Promise.reject(new Error("after_receipt processor is closed"));
     if (isNonHookableNotificationEvent(event)) {
+      if (opts?.obligationRecorded === false) return Promise.resolve("ignored");
+      return this.#trackAdmitted(this.#settleNonHookableNotification(event));
+    }
+    if (this.options.hasEnabledHooks && !this.options.hasEnabledHooks()) {
+      if (opts?.obligationRecorded === false) return Promise.resolve("ignored");
       return this.#trackAdmitted(this.#settleNonHookableNotification(event));
     }
     const messageId = requiredString(event.payload, "messageId");

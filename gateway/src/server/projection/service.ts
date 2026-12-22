@@ -179,7 +179,15 @@ export {
 };
 
 export interface GatewayProjectionServiceOptions {
-  afterReceipt?: (event: CanonicalProjectionEvent) => Promise<unknown>;
+  afterReceipt?: (
+    event: CanonicalProjectionEvent,
+    meta?: { obligationRecorded?: boolean },
+  ) => Promise<unknown>;
+  /**
+   * Optional predicate returning whether any `after_receipt` hook is currently enabled.
+   * When `false`, `message.accepted` events skip recording `gateway_after_commit_obligations`.
+   */
+  hasAfterReceiptHooks?: () => boolean;
   now?: () => number;
   /** Initial backoff delay in ms after a storage/transient failure. Default: 250. */
   retryInitialDelayMs?: number;
@@ -478,6 +486,9 @@ export class GatewayProjectionService {
     }, {
       skipClassAProjectionEventLog: options.skipClassAProjectionEventLog ?? true,
       skipLegacyProjectionEventLog: () => this.connection.rawEventQueueSupported === true,
+      ...(options.hasAfterReceiptHooks
+        ? { shouldRecordAfterCommitObligation: () => options.hasAfterReceiptHooks!() }
+        : {}),
       afterCommit: async (event, result, context) => {
         if (result !== "applied") {
           if (context.epochChanged) {
@@ -489,7 +500,11 @@ export class GatewayProjectionService {
           return;
         }
         try {
-          if (event.kind === "message.accepted") await options.afterReceipt?.(event);
+          if (event.kind === "message.accepted") {
+            await options.afterReceipt?.(event, {
+              obligationRecorded: context.afterCommitObligationRecorded,
+            });
+          }
         } finally {
           if (isClassAProjectionKind(event.kind)) {
             this.nowStore?.applyClassAProjectionEvent(event, context);

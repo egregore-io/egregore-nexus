@@ -208,8 +208,17 @@ export class GatewayHookService {
     return this.registry.reload();
   }
 
-  afterReceipt(event: CanonicalProjectionEvent): Promise<unknown> {
-    return this.receiptProcessor.accept(event);
+  hasEnabledAfterReceiptHooks(): boolean {
+    return this.registry
+      .snapshot()
+      .hooks.some((hook) => hook.enabled && hook.event === "after_receipt");
+  }
+
+  afterReceipt(
+    event: CanonicalProjectionEvent,
+    opts?: { obligationRecorded?: boolean },
+  ): Promise<unknown> {
+    return this.receiptProcessor.accept(event, opts);
   }
 
   async evaluateBeforeSend(
@@ -506,6 +515,8 @@ export async function createGatewayHookService(
       nexusHome: options.nexusHome,
     }),
     generation: () => registry.snapshot().generation,
+    hasEnabledHooks: () =>
+      registry.snapshot().hooks.some((hook) => hook.enabled && hook.event === "after_receipt"),
     now,
     ...(options.retryInitialDelayMs !== undefined ? { retryInitialDelayMs: options.retryInitialDelayMs } : {}),
     ...(options.retryMaxDelayMs !== undefined ? { retryMaxDelayMs: options.retryMaxDelayMs } : {}),

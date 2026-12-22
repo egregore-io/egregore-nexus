@@ -179,6 +179,7 @@ export async function revokeCredential(
     sql: "UPDATE gateway_credentials SET revoked_at = COALESCE(revoked_at, ?) WHERE credential_id = ?",
     args: [now, credentialId],
   });
+  credentialTouchCache.get(db)?.delete(credentialId);
   return Number(res.rowsAffected) > 0;
 }
 
@@ -196,12 +197,49 @@ export async function revokeCredentialFamily(
   });
 }
 
+export const TOUCH_CREDENTIAL_THROTTLE_MS = 60_000;
+const TOUCH_CREDENTIAL_MAX_ENTRIES = 2048;
+
+/**
+ * Per-DB bounded in-memory throttle for bookkeeping `last_used_at` writes.
+ * Revocation and credential lookup never read `last_used_at` (they check `revoked_at` and
+ * `expires_at` directly), so skipping redundant `last_used_at` updates within 60s preserves
+ * auth and revocation semantics identically while eliminating per-HTTP-request writes.
+ */
+const credentialTouchCache = new WeakMap<CredentialDb, Map<string, number>>();
+
+function getTouchCache(db: CredentialDb): Map<string, number> {
+  let map = credentialTouchCache.get(db);
+  if (!map) {
+    map = new Map<string, number>();
+    credentialTouchCache.set(db, map);
+  }
+  return map;
+}
+
+function recordTouch(db: CredentialDb, credentialId: string, now: number): void {
+  const map = getTouchCache(db);
+  if (!map.has(credentialId) && map.size >= TOUCH_CREDENTIAL_MAX_ENTRIES) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest);
+  }
+  map.set(credentialId, now);
+}
+
 export async function touchCredential(
   db: CredentialDb,
   credentialId: string,
   now: number,
   expiresAt?: number,
 ): Promise<void> {
+  const lastTouchedAt = credentialTouchCache.get(db)?.get(credentialId);
+  if (
+    lastTouchedAt !== undefined &&
+    now >= lastTouchedAt &&
+    now - lastTouchedAt < TOUCH_CREDENTIAL_THROTTLE_MS
+  ) {
+    return;
+  }
   if (typeof expiresAt === "number" && Number.isFinite(expiresAt)) {
     await db.execute({
       sql: `UPDATE gateway_credentials
@@ -214,12 +252,14 @@ export async function touchCredential(
             WHERE credential_id = ?`,
       args: [now, expiresAt, expiresAt, credentialId],
     });
+    recordTouch(db, credentialId, now);
     return;
   }
   await db.execute({
     sql: "UPDATE gateway_credentials SET last_used_at = ? WHERE credential_id = ?",
     args: [now, credentialId],
   });
+  recordTouch(db, credentialId, now);
 }
 
 function toRow(row: Record<string, unknown>): CredentialRow {

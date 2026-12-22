@@ -81,6 +81,8 @@ export interface GatewayProjectionConsumerDiagnostics {
 
 export interface ProjectionAfterCommitContext {
   epochChanged: boolean;
+  /** Whether a durable `gateway_after_commit_obligations` row was recorded for this event. */
+  afterCommitObligationRecorded?: boolean;
 }
 
 export interface GatewayProjectionConsumerOptions {
@@ -89,6 +91,12 @@ export interface GatewayProjectionConsumerOptions {
     result: "applied" | "duplicate",
     context: ProjectionAfterCommitContext,
   ) => Promise<void>;
+  /**
+   * Optional predicate controlling whether a `message.accepted` event records a durable
+   * `gateway_after_commit_obligations` row (defaults to `true`). Evaluated once per event
+   * before `applyCanonicalProjection` commits.
+   */
+  shouldRecordAfterCommitObligation?: (event: CanonicalProjectionEvent) => boolean;
   now?: () => number;
   /**
    * Deprecated: transient afterCommit storage failures are never dropped or ACKed away;
@@ -463,9 +471,14 @@ export class GatewayProjectionConsumer {
     let attemptedEpochCommit = false;
     let epochChanged = false;
     let retiredEpoch = false;
+    const recordAfterCommitObligation =
+      event.kind === "message.accepted" &&
+      (this.options.shouldRecordAfterCommitObligation
+        ? this.options.shouldRecordAfterCommitObligation(event)
+        : true);
     try {
       result = await applyCanonicalProjection(this.db, event, {
-        recordAfterCommitObligation: true,
+        recordAfterCommitObligation,
         skipClassAProjectionEventLog: this.options.skipClassAProjectionEventLog ?? false,
         skipLegacyProjectionEventLog,
         onBeforeNewCommit: () => {
@@ -516,7 +529,10 @@ export class GatewayProjectionConsumer {
       return { outcome: "duplicate" };
     }
 
-    return this.settleEvent(event, result, { epochChanged });
+    return this.settleEvent(event, result, {
+      epochChanged,
+      afterCommitObligationRecorded: recordAfterCommitObligation,
+    });
   }
 
   private async settleEvent(
@@ -534,10 +550,13 @@ export class GatewayProjectionConsumer {
     const retryingUnfinishedAfterCommit =
       result === "duplicate"
       && (durableObligation !== null || this.pendingAfterCommit.has(event.eventId));
+    const hasDurableObligation =
+      event.kind === "message.accepted" &&
+      ((context.afterCommitObligationRecorded ?? true) || durableObligation !== null);
     if (result === "applied") {
       this.markPendingAfterCommit(
         event.eventId,
-        event.kind === "message.accepted" ? "durable" : "memory",
+        hasDurableObligation ? "durable" : "memory",
       );
     } else if (durableObligation !== null) {
       this.markPendingAfterCommit(event.eventId, "durable");
@@ -559,6 +578,7 @@ export class GatewayProjectionConsumer {
     try {
       await this.options.afterCommit?.(event, effectiveResult, {
         epochChanged: effectiveEpochChanged,
+        afterCommitObligationRecorded: hasDurableObligation,
       });
     } catch (error) {
       callbackError = error;
@@ -567,7 +587,7 @@ export class GatewayProjectionConsumer {
 
     if (!callbackFailed) {
       if (effectiveResult === "applied") {
-        if (event.kind === "message.accepted") {
+        if (hasDurableObligation) {
           // Separate obligation settlement DELETE errors from callback failures: if settlement
           // storage fails, retain pending ownership and rethrow WITHOUT ACKing.
           try {
@@ -587,12 +607,12 @@ export class GatewayProjectionConsumer {
       // frame with bounded backoff and visible degraded status until admission succeeds.
       if (effectiveResult === "applied") {
         const errorClass = sanitizeStatusErrorClass(callbackError, "projection_error");
-        if (event.kind === "message.accepted") {
+        if (hasDurableObligation) {
           await this.bestEffortRecordTransientFailure(event.eventId, errorClass);
         }
         this.markPendingAfterCommit(
           event.eventId,
-          event.kind === "message.accepted" ? "durable" : "memory",
+          hasDurableObligation ? "durable" : "memory",
         );
       }
       throw callbackError;
@@ -605,7 +625,7 @@ export class GatewayProjectionConsumer {
       afterCommitSkipped = true;
       afterCommitErrorClass = this.recordSkippedFailure("afterCommit", event, 1, callbackError);
       if (effectiveResult === "applied") {
-        if (event.kind === "message.accepted") {
+        if (hasDurableObligation) {
           try {
             await recordAfterCommitObligationFailure(
               this.db,

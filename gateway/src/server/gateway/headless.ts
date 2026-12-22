@@ -311,7 +311,12 @@ export interface HeadlessGatewayLifecycle {
   startHotCache?(): Promise<unknown>;
   readyHotCache?(): Promise<void> | void;
   stopHotCache?(): Promise<void>;
-  startHooks(): Promise<Pick<GatewayHookService, "afterReceipt"> | undefined>;
+  startHooks(): Promise<
+    (Pick<GatewayHookService, "afterReceipt"> & {
+      hasEnabledAfterReceiptHooks?: () => boolean;
+    })
+    | undefined
+  >;
   startProjection(options: GatewayProjectionServiceOptions): Promise<unknown>;
   stopProjection(): Promise<void>;
   stopHooks(): Promise<void>;
@@ -631,7 +636,11 @@ export async function createHeadlessGatewayServer(
   options?: { existingServer?: ReturnType<typeof createServer> },
 ) {
   await lifecycle.startHotCache?.();
-  let hooks: Pick<GatewayHookService, "afterReceipt"> | undefined;
+  let hooks:
+    | (Pick<GatewayHookService, "afterReceipt"> & {
+        hasEnabledAfterReceiptHooks?: () => boolean;
+      })
+    | undefined;
   let coreDeviceSyncRecovery: CoreDeviceAuthorityRecoveryCoordinator | undefined;
   let transportHost: TransportHost | undefined;
   let unpublishTransportHost: (() => void) | undefined;
@@ -662,8 +671,9 @@ export async function createHeadlessGatewayServer(
       unpublishTunnelRelay = publishGatewayTunnelRelay(tunnelRelay);
     }
     await lifecycle.startProjection({
-      afterReceipt: async (event) => {
-        if (hooks) await hooks.afterReceipt(event);
+      hasAfterReceiptHooks: () => hooks?.hasEnabledAfterReceiptHooks?.() ?? Boolean(hooks),
+      afterReceipt: async (event, meta) => {
+        if (hooks) await hooks.afterReceipt(event, meta);
         if (peerBusBridge) {
           try {
             await peerBusBridge.onLocalMessageAccepted(event);
