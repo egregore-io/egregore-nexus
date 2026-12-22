@@ -2329,6 +2329,14 @@ async fn route_request_inner(
                 .map_err(|e| contract_to_rpc(&e))?;
             Ok(serde_json::to_value(out).unwrap())
         }
+        "harness.availability" => {
+            let _c = require(caller)?;
+            let out = state
+                .harness_availability()
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
         "session.idle_status" => {
             let _c = require(caller)?;
             let r: super::authoritative_idle::SessionIdleStatusRequest = match p {

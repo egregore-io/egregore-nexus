@@ -3121,6 +3121,16 @@ export const postCatalogRefresh: Handler = async ({ deps, req }) => {
   );
 };
 
+export const getHarnessesAvailability: Handler = async ({ deps, req }) => {
+  return ok(
+    await requireCommands(deps).submit(
+      "harness.availability",
+      {},
+      req.caller,
+    ),
+  );
+};
+
 export const getSessionIdleStatus: Handler = async ({ deps, req, params }) => {
   const sessionId = params.sessionId?.trim();
   if (!sessionId) {

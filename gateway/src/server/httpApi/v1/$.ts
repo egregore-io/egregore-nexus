@@ -2824,7 +2824,8 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
     /^\/api\/v1\/agents\/[^/]+\/runtimes$/.test(path) ||
     /^\/api\/v1\/sessions\/[^/]+\/subagents$/.test(path) ||
     path === "/api/v1/runtimes" ||
-    path === "/api/v1/subagents/recent"
+    path === "/api/v1/subagents/recent" ||
+    path === "/api/v1/harnesses/availability"
   )) {
     return { action: "agent.read" };
   }

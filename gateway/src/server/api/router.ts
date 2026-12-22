@@ -270,6 +270,7 @@ const ROUTES: Route[] = [
   { method: "DELETE", pattern: "/dlq/:inFlightId", projection: { command: "admin.dlq.purge" }, handler: h.deleteDlqDismiss },
   { method: "POST", pattern: "/catalog/refresh", projection: { command: "admin.catalog.refresh" }, handler: h.postCatalogRefresh },
   { method: "GET", pattern: "/sessions/:sessionId/idle-status", projection: { read: "session.idle_status" }, handler: h.getSessionIdleStatus },
+  { method: "GET", pattern: "/harnesses/availability", projection: { read: "harness.availability" }, handler: h.getHarnessesAvailability },
   { method: "POST", pattern: "/admin/route", projection: { command: COMMAND_KINDS.adminRoute }, handler: h.postAdminRoute },
   { method: "POST", pattern: "/admin/monitor", projection: { command: COMMAND_KINDS.adminMonitor }, handler: h.postAdminMonitor },
   { method: "GET", pattern: "/admin/secrets", projection: { read: "gateway.admin.secrets.list" }, handler: h.getAdminSecrets },

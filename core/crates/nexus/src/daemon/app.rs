@@ -34,6 +34,7 @@ use std::sync::{Arc, Mutex};
 
 mod acp_host;
 pub mod agents_doctor;
+pub mod harness_availability;
 mod adoption;
 mod auto_reply;
 mod delivery_recovery;

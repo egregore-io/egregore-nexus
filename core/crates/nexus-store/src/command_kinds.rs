@@ -115,6 +115,8 @@ pub mod harness {
     pub const WARM: &str = "harness.warm";
     /// Trigger native context compaction on a harness session.
     pub const COMPACT: &str = "harness.compact";
+    /// Read host-local availability of built-in harnesses without starting any harness.
+    pub const AVAILABILITY: &str = "harness.availability";
 }
 
 /// Admin command kinds.

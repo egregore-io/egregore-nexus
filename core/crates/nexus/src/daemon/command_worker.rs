@@ -2468,6 +2468,7 @@ fn command_method(kind: &str) -> Option<&'static str> {
         command_kinds::admin::DLQ_PURGE => Some("admin.dlq.purge"),
         command_kinds::session::IDLE_STATUS => Some("session.idle_status"),
         command_kinds::session::IDLE_SUBSCRIBE => Some("session.idle.subscribe"),
+        command_kinds::harness::AVAILABILITY => Some("harness.availability"),
         command_kinds::agent::CREATE => Some("agent.create"),
         command_kinds::agent::GRANT_ACCESS => Some("agent.grantAccess"),
         command_kinds::agent::REVOKE_ACCESS => Some("agent.revokeAccess"),
