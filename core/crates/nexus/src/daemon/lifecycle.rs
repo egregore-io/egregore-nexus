@@ -515,6 +515,7 @@ async fn stop(args: StopArgs) -> Result<(), LifecycleError> {
     let paths = DaemonPaths::resolve();
     fs::create_dir_all(&paths.home)?;
     write_shutdown_attribution(&paths, "stop")?;
+    let home_for_keyring = paths.home.clone();
     #[cfg(target_os = "linux")]
     let kind = SystemdUserSupervisor {
         paths,
@@ -527,6 +528,7 @@ async fn stop(args: StopArgs) -> Result<(), LifecycleError> {
         supervisor.stop(args.force)?;
         supervisor.kind_label()
     };
+    let _ = nexus_common::remove_session_operator_secret(&home_for_keyring);
     println!("nexus daemon stop requested supervisor={kind}");
     Ok(())
 }
@@ -738,6 +740,7 @@ async fn uninstall_service() -> Result<(), LifecycleError> {
     }
     let supervisor = select_platform_supervisor(&paths, current_exe()?);
     supervisor.uninstall()?;
+    let _ = nexus_common::remove_session_operator_secret(&paths.home);
     println!(
         "nexus daemon service uninstalled ({})",
         supervisor.kind_label()

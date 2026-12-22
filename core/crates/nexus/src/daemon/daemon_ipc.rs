@@ -265,11 +265,13 @@ pub struct DaemonTransportPair {
     pub count: usize,
 }
 
-/// Owns the bound endpoint and removes its manifest/socket on daemon shutdown.
+/// Owns the bound endpoint and removes its manifest/socket and session keyring lease on shutdown.
 pub struct DaemonIpcHandle {
     endpoint: DaemonIpcEndpoint,
     manifest_path: PathBuf,
     task: Option<JoinHandle<()>>,
+    key_lease_task: Option<JoinHandle<()>>,
+    operator_secret_key_desc: Option<String>,
     state: AppState,
 }
 
@@ -277,6 +279,18 @@ impl DaemonIpcHandle {
     pub fn endpoint(&self) -> &DaemonIpcEndpoint {
         &self.endpoint
     }
+
+    fn cleanup_operator_secret_key(&mut self) {
+        if let Some(lease_task) = self.key_lease_task.take() {
+            lease_task.abort();
+        }
+        if let Some(desc) = self.operator_secret_key_desc.take() {
+            if let Err(error) = nexus_common::remove_session_operator_secret_by_desc(&desc) {
+                tracing::warn!(%error, "failed to remove operator secret key from @s session keyring");
+            }
+        }
+    }
+
     /// Normal daemon shutdown revokes live attachments and joins every accepted socket task
     /// within a bounded 2s grace window before aborting stuck listener tasks.
     pub async fn shutdown(self) {
@@ -288,6 +302,7 @@ impl DaemonIpcHandle {
     pub async fn shutdown_with_budget(mut self, budget: std::time::Duration) {
         self.state.acp_channel_registry.revoke();
         self.state.acp_channel_shutdown.cancel();
+        self.cleanup_operator_secret_key();
         if let Some(mut task) = self.task.take() {
             if budget.is_zero() || tokio::time::timeout(budget, &mut task).await.is_err() {
                 tracing::warn!(
@@ -307,6 +322,7 @@ impl Drop for DaemonIpcHandle {
         // Keep the listener's owned JoinSet alive to drain its revoked channels. Normal shutdown
         // explicitly awaits it; Drop cannot await, but must never abort away attachment cleanup.
         self.state.acp_channel_shutdown.cancel();
+        self.cleanup_operator_secret_key();
         cleanup_socket_path(&self.endpoint.path);
         let _ = std::fs::remove_file(&self.manifest_path);
     }
@@ -351,38 +367,90 @@ pub fn spawn_daemon_ipc_with_provenance_probe(
         node_id,
     };
     let operator_secret = generate_operator_secret();
-    match nexus_common::publish_session_operator_secret(nexus_home, &operator_secret) {
+    let key_desc = nexus_common::operator_secret_key_desc(nexus_home);
+    let published_key_desc = match nexus_common::publish_session_operator_secret_by_desc_with_ttl(
+        &key_desc,
+        &operator_secret,
+        nexus_common::DEFAULT_OPERATOR_SECRET_KEY_TTL_SECS,
+    ) {
         Ok(true) => {
-            tracing::debug!("published per-boot operator secret to @s session keyring");
+            tracing::debug!(
+                ttl_secs = nexus_common::DEFAULT_OPERATOR_SECRET_KEY_TTL_SECS,
+                "published per-boot operator secret lease to @s session keyring"
+            );
+            Some(key_desc)
         }
         Ok(false) => {
             tracing::debug!(
                 "session keyring unavailable or restricted; local.operator.token IPC remains active"
             );
+            None
         }
         Err(error) => {
             tracing::warn!(
                 %error,
                 "failed to publish operator secret to @s session keyring; local.operator.token IPC remains active"
             );
+            None
         }
-    }
+    };
     let boot_secrets = Arc::new(DaemonIpcBootSecrets {
         daemon_boot_id: endpoint.daemon_boot_id.clone(),
-        operator_secret,
+        operator_secret: operator_secret.clone(),
     });
     cleanup_socket_path(&endpoint.path);
-    let task = spawn_socket_listener(endpoint.clone(), state.clone(), probe, boot_secrets)?;
+    let task = match spawn_socket_listener(endpoint.clone(), state.clone(), probe, boot_secrets) {
+        Ok(task) => task,
+        Err(error) => {
+            if let Some(desc) = published_key_desc.as_deref() {
+                let _ = nexus_common::remove_session_operator_secret_by_desc(desc);
+            }
+            return Err(error);
+        }
+    };
     let manifest_path = daemon_ipc_endpoint_manifest_path(nexus_home);
     if let Err(error) = write_daemon_ipc_endpoint(&manifest_path, &endpoint) {
         task.abort();
         cleanup_socket_path(&endpoint.path);
+        if let Some(desc) = published_key_desc.as_deref() {
+            let _ = nexus_common::remove_session_operator_secret_by_desc(desc);
+        }
         return Err(error);
     }
+    let key_lease_task = published_key_desc.clone().map(|desc| {
+        let shutdown = state.acp_channel_shutdown.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+                nexus_common::DEFAULT_OPERATOR_SECRET_KEY_REFRESH_SECS,
+            ));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip the immediate initial tick (key was just published with a fresh TTL).
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = interval.tick() => {
+                        if let Err(error) = nexus_common::publish_session_operator_secret_by_desc_with_ttl(
+                            &desc,
+                            &operator_secret,
+                            nexus_common::DEFAULT_OPERATOR_SECRET_KEY_TTL_SECS,
+                        ) {
+                            tracing::debug!(
+                                %error,
+                                "failed to refresh operator secret lease in @s session keyring"
+                            );
+                        }
+                    }
+                }
+            }
+        })
+    });
     Ok(DaemonIpcHandle {
         endpoint,
         manifest_path,
         task: Some(task),
+        key_lease_task,
+        operator_secret_key_desc: published_key_desc,
         state,
     })
 }

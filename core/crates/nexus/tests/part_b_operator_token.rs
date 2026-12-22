@@ -500,6 +500,17 @@ async fn agent_and_non_operator_callers_are_denied_on_local_operator_token_and_c
     }
 
     clean_ipc.shutdown().await;
+
+    // 5. Daemon shutdown must unlink and invalidate the @s operator secret key immediately
+    //    so stopped or deleted homes never leave orphaned keys toward kernel.keys.maxkeys.
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            nexus_common::read_session_operator_secret(clean_temp.path()),
+            None,
+            "daemon shutdown must remove the @s operator secret key immediately"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]

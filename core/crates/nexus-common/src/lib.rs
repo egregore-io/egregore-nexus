@@ -60,7 +60,10 @@ pub use ids::{
 };
 pub use keyring::{
     isolate_child_session_keyring_for_pre_exec, operator_secret_key_desc,
-    publish_session_operator_secret, read_session_operator_secret,
+    publish_session_operator_secret, publish_session_operator_secret_by_desc_with_ttl,
+    publish_session_operator_secret_with_ttl, read_session_operator_secret,
+    remove_session_operator_secret, remove_session_operator_secret_by_desc,
+    DEFAULT_OPERATOR_SECRET_KEY_REFRESH_SECS, DEFAULT_OPERATOR_SECRET_KEY_TTL_SECS,
 };
 #[cfg(target_os = "linux")]
 pub use keyring::join_anonymous_session_keyring;

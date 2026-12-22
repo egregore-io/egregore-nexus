@@ -68,9 +68,49 @@ struct KeyringProbeOutput {
 #[cfg(target_os = "linux")]
 mod linux_keyctl {
     pub const KEYCTL_GET_KEYRING_ID: libc::c_long = 0;
+    pub const KEYCTL_REVOKE: libc::c_long = 3;
+    pub const KEYCTL_UNLINK: libc::c_long = 9;
     pub const KEYCTL_SEARCH: libc::c_long = 10;
     pub const KEYCTL_READ: libc::c_long = 11;
+    pub const KEYCTL_SET_TIMEOUT: libc::c_long = 15;
+    pub const KEYCTL_INVALIDATE: libc::c_long = 21;
     pub const KEY_SPEC_SESSION_KEYRING: libc::c_long = -3;
+
+    pub struct SessionKeyGuard(pub i32);
+
+    impl Drop for SessionKeyGuard {
+        fn drop(&mut self) {
+            unsafe {
+                // Invalidate FIRST while still possessing the key via @s, then unlink.
+                let inv = libc::syscall(
+                    libc::SYS_keyctl,
+                    KEYCTL_INVALIDATE,
+                    libc::c_long::from(self.0),
+                    0usize,
+                    0usize,
+                    0usize,
+                );
+                if inv < 0 {
+                    let _ = libc::syscall(
+                        libc::SYS_keyctl,
+                        KEYCTL_REVOKE,
+                        libc::c_long::from(self.0),
+                        0usize,
+                        0usize,
+                        0usize,
+                    );
+                }
+                let _ = libc::syscall(
+                    libc::SYS_keyctl,
+                    KEYCTL_UNLINK,
+                    libc::c_long::from(self.0),
+                    KEY_SPEC_SESSION_KEYRING,
+                    0usize,
+                    0usize,
+                );
+            }
+        }
+    }
 
     pub fn get_session_keyring_id(create: bool) -> std::io::Result<i32> {
         let rc = unsafe {
@@ -85,6 +125,16 @@ mod linux_keyctl {
         };
         if rc < 0 {
             return Err(std::io::Error::last_os_error());
+        }
+        unsafe {
+            let _ = libc::syscall(
+                libc::SYS_keyctl,
+                KEYCTL_SET_TIMEOUT,
+                rc,
+                60usize,
+                0usize,
+                0usize,
+            );
         }
         Ok(rc as i32)
     }
@@ -104,6 +154,16 @@ mod linux_keyctl {
         };
         if rc < 0 {
             return Err(std::io::Error::last_os_error());
+        }
+        unsafe {
+            let _ = libc::syscall(
+                libc::SYS_keyctl,
+                KEYCTL_SET_TIMEOUT,
+                rc,
+                60usize,
+                0usize,
+                0usize,
+            );
         }
         Ok(rc as i32)
     }
@@ -248,8 +308,10 @@ async fn child_helper() {
         #[cfg(target_os = "linux")]
         "keyring_probe" => {
             let child_ses_id = linux_keyctl::get_session_keyring_id(false).unwrap_or(-1);
+            let probe_desc = std::env::var("NEXUS_KEYRING_PROBE_DESC")
+                .unwrap_or_else(|_| "nexus-t1108-parent-secret".to_string());
             let (search_rc, search_errno) =
-                match linux_keyctl::search_session_user_key("nexus-t1108-parent-secret") {
+                match linux_keyctl::search_session_user_key(&probe_desc) {
                     Ok(key_id) => (i64::from(key_id), 0),
                     Err(errno) => (-1, errno),
                 };
@@ -277,7 +339,7 @@ fn spawn_harness_child(
     let exe = std::env::current_exe().expect("current_exe");
     let mut cmd = std::process::Command::new(exe);
     cmd.arg0(harness_arg0);
-    cmd.args(["t1108_child_helper", "--exact", "--nocapture"]);
+    cmd.args(["child_helper", "--exact", "--nocapture"]);
     cmd.env("NEXUS_T1108_CHILD_ROLE", role);
     cmd.env("NEXUS_T1108_OUT", out_path);
     if let Some(home) = nexus_home {
@@ -439,9 +501,11 @@ async fn red3_socket_rejects_caller_none_on_protected_command_before_durable_enq
 async fn red4_mux_spawned_child_gets_isolated_session_keyring() {
     let parent_ses_id =
         linux_keyctl::get_session_keyring_id(true).expect("parent session keyring");
+    let probe_desc = format!("nexus-mux-probe-{}", uuid::Uuid::new_v4().simple());
     let secret_key_id =
-        linux_keyctl::add_user_key_to_session("nexus-t1108-parent-secret", "super-secret-token")
+        linux_keyctl::add_user_key_to_session(&probe_desc, "super-secret-token")
             .expect("add secret key to parent session keyring");
+    let _secret_guard = linux_keyctl::SessionKeyGuard(secret_key_id);
     assert_eq!(
         linux_keyctl::read_key_string(secret_key_id).unwrap(),
         "super-secret-token"
@@ -459,12 +523,13 @@ async fn red4_mux_spawned_child_gets_isolated_session_keyring() {
         child_exe.to_string_lossy().into_owned(),
     );
     req.args = vec![
-        "t1108_child_helper".into(),
+        "child_helper".into(),
         "--exact".into(),
         "--nocapture".into(),
     ];
     req.env = vec![
         ("NEXUS_T1108_CHILD_ROLE".into(), "keyring_probe".into()),
+        ("NEXUS_KEYRING_PROBE_DESC".into(), probe_desc),
         (
             "NEXUS_T1108_OUT".into(),
             out_path.to_string_lossy().into_owned(),
@@ -809,15 +874,19 @@ async fn socket_peer_with_uid_mismatch_is_refused() {
 async fn pre_exec_keyring_isolation_gives_child_distinct_keyring() {
     let parent_ses_id =
         linux_keyctl::get_session_keyring_id(true).expect("parent session keyring");
-    linux_keyctl::add_user_key_to_session("nexus-t1108-parent-secret", "super-secret-token")
-        .expect("add secret key to parent session keyring");
+    let probe_desc = format!("nexus-preexec-probe-{}", uuid::Uuid::new_v4().simple());
+    let secret_key_id =
+        linux_keyctl::add_user_key_to_session(&probe_desc, "super-secret-token")
+            .expect("add secret key to parent session keyring");
+    let _secret_guard = linux_keyctl::SessionKeyGuard(secret_key_id);
 
     let temp = tempfile::tempdir().unwrap();
     let out_path = temp.path().join("pre-exec-keyring.json");
     let exe = std::env::current_exe().unwrap();
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(["t1108_child_helper", "--exact", "--nocapture"]);
+    cmd.args(["child_helper", "--exact", "--nocapture"]);
     cmd.env("NEXUS_T1108_CHILD_ROLE", "keyring_probe");
+    cmd.env("NEXUS_KEYRING_PROBE_DESC", &probe_desc);
     cmd.env("NEXUS_T1108_OUT", &out_path);
     unsafe {
         cmd.pre_exec(nexus_common::isolate_child_session_keyring_for_pre_exec);
