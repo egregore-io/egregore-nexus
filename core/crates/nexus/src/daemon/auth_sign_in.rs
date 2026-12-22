@@ -64,7 +64,7 @@ fn canonical_harness(harness: &str) -> String {
 }
 
 /// Canonical Lens sign-in deep-link URL for a harness/account when the upstream error or
-/// harness output does not include an explicit vendor `https://` OAuth URL (T-1915).
+/// harness output does not include an explicit vendor `https://` OAuth URL.
 pub fn lens_account_sign_in_url(harness: &str, account_ref: Option<&str>) -> String {
     let h = canonical_sign_in_harness(harness);
     if let Some(acc) = account_ref.map(str::trim).filter(|s| !s.is_empty()) {
@@ -72,6 +72,38 @@ pub fn lens_account_sign_in_url(harness: &str, account_ref: Option<&str>) -> Str
     } else {
         format!("lens://settings/accounts?action=sign_in&harness={h}")
     }
+}
+
+/// Validate that `url` matches Lens's exact internal account sign-in deep-link allowlist:
+/// `lens://settings/accounts?action=sign_in&harness=<agy|claude|codex|opencode|hermes>&accountId=acc_<26-char ULID>`
+/// with no extra query parameters, encoding, trailing slash, or fragment.
+pub fn is_valid_lens_account_sign_in_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("lens://settings/accounts?action=sign_in&harness=") else {
+        return false;
+    };
+    let Some((harness, account_id)) = rest.split_once("&accountId=") else {
+        return false;
+    };
+    if !matches!(harness, "agy" | "claude" | "codex" | "opencode" | "hermes") {
+        return false;
+    }
+    let Some(ulid) = account_id.strip_prefix("acc_") else {
+        return false;
+    };
+    let bytes = ulid.as_bytes();
+    if bytes.len() != 26 || !(b'0'..=b'7').contains(&bytes[0]) {
+        return false;
+    }
+    bytes.iter().all(|b| {
+        matches!(
+            b,
+            b'0'..=b'9' | b'A'..=b'H' | b'J'..=b'K' | b'M'..=b'N' | b'P'..=b'T' | b'V'..=b'Z'
+        )
+    })
+}
+
+fn is_raw_account_id(value: &str) -> bool {
+    value.trim().starts_with("acc_")
 }
 
 /// Canonical per-harness sign-in command (retained only for diagnostics; Lens sign-in cards
@@ -385,19 +417,23 @@ pub fn detect_sign_in_required(
     })
 }
 
-/// Format a concise human-readable sign-in reason including the agent name when known.
+/// Format a concise human-readable sign-in reason.
+///
+/// Uses the human-friendly account label (`"<Label> (<harness>) needs sign-in"`) and never
+/// surfaces a raw `acc_...` identifier in the reason text.
 pub fn format_sign_in_reason(
     agent_name: Option<&str>,
     harness: &str,
-    account_ref: Option<&str>,
+    account_label: Option<&str>,
 ) -> String {
+    let label = account_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_raw_account_id(s));
     let name = agent_name.map(str::trim).filter(|s| !s.is_empty());
-    let acc = account_ref.map(str::trim).filter(|s| !s.is_empty());
-    match (name, acc) {
-        (Some(n), Some(a)) => format!("{n} ({harness} · {a}) needs sign-in"),
-        (Some(n), None) => format!("{n} ({harness}) needs sign-in"),
-        (None, Some(a)) => format!("{harness} ({a}) needs sign-in"),
-        (None, None) => format!("{harness} needs sign-in"),
+    match (label, name) {
+        (Some(l), _) => format!("{l} ({harness}) needs sign-in"),
+        (None, Some(n)) => format!("{n} ({harness}) needs sign-in"),
+        (None, None) => format!("{harness} account needs sign-in"),
     }
 }
 
@@ -418,16 +454,17 @@ pub fn build_attention_request_args(req: &SignInRequirement) -> Vec<String> {
     build_account_attention_request_args(req, None, &single_agent, &single_session)
 }
 
-fn build_account_attention_request_args(
+/// Build the `lens-cli attention request` argv for an account sign-in requirement with an explicit
+/// account label, affected agents/sessions, system attribution, and allowlisted sign-in URL.
+pub fn build_account_attention_request_args(
     req: &SignInRequirement,
     account_label: Option<&str>,
     affected_agents: &[String],
     affected_sessions: &[String],
 ) -> Vec<String> {
-    let display_account = account_label
+    let clean_label = account_label
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| req.account_ref.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        .filter(|s| !s.is_empty() && !is_raw_account_id(s));
 
     let mut detail_parts = Vec::new();
     if affected_agents.len() > 1 {
@@ -439,8 +476,8 @@ fn build_account_attention_request_args(
     {
         detail_parts.push(format!("Agent: {name}"));
     }
-    if let Some(acc) = display_account {
-        detail_parts.push(format!("Account: {acc}"));
+    if let Some(label) = clean_label {
+        detail_parts.push(format!("Account: {label}"));
     }
     if let Some(code) = &req.device_code {
         detail_parts.push(format!("Device code: {code}"));
@@ -450,21 +487,21 @@ fn build_account_attention_request_args(
     }
     let detail = detail_parts.join(" · ");
 
-    let card_reason = if affected_agents.len() > 1 {
-        format_sign_in_reason(
-            Some(&affected_agents.join(", ")),
-            &req.harness,
-            display_account,
-        )
+    let card_reason = if clean_label.is_some() {
+        format_sign_in_reason(None, &req.harness, clean_label)
+    } else if affected_agents.len() > 1 {
+        format_sign_in_reason(Some(&affected_agents.join(", ")), &req.harness, None)
     } else {
-        req.reason.clone()
+        format_sign_in_reason(req.agent_name.as_deref(), &req.harness, None)
     };
 
     let metadata = json!({
+        "requesterKind": "system",
+        "source": "nexus",
         "harness": req.harness,
         "accountId": req.account_ref,
         "accountRef": req.account_ref,
-        "accountLabel": account_label,
+        "accountLabel": clean_label,
         "agentName": req.agent_name,
         "agentId": req.agent_id,
         "affectedAgents": affected_agents,
@@ -489,29 +526,22 @@ fn build_account_attention_request_args(
         req.dedupe_key.clone(),
         "--metadata".to_string(),
         metadata,
+        "--who".to_string(),
+        "nexus".to_string(),
     ];
     if !req.session_id.0.trim().is_empty() {
         args.push("--session-id".to_string());
         args.push(req.session_id.0.clone());
     }
-    if let Some(who) = req.agent_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        args.push("--who".to_string());
-        args.push(who.to_string());
-    }
     if !req.command.trim().is_empty() {
         args.push("--command".to_string());
         args.push(req.command.clone());
     }
-    // `lens attention request --sign-in-url` strictly requires an `http://` or `https://` URL.
-    // Never pass a `lens://` deep-link or empty string to `--sign-in-url` (which would cause
-    // `lens` to reject and drop the card); omit `--sign-in-url` so the action card still lands
-    // with the agent name and reason.
-    if let Some(url) = req
-        .sign_in_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
-    {
+    if let Some(url) = req.sign_in_url.as_deref().map(str::trim).filter(|u| {
+        u.starts_with("https://")
+            || u.starts_with("http://")
+            || is_valid_lens_account_sign_in_url(u)
+    }) {
         args.push("--sign-in-url".to_string());
         args.push(url.to_string());
     }
@@ -586,21 +616,15 @@ fn resolve_active_lens_data_home() -> Option<PathBuf> {
     None
 }
 
-fn spawn_lens_cli_attention(args: Vec<String>, who: Option<String>) {
+fn spawn_lens_cli_attention(args: Vec<String>) {
     let Some(lens_cli) = resolve_lens_cli_binary() else {
         return;
     };
     let lens_data_home = resolve_active_lens_data_home();
-    let lens_who = who
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("nexus-daemon")
-        .to_string();
     tokio::spawn(async move {
         let mut cmd = tokio::process::Command::new(&lens_cli);
         cmd.args(&args)
-            .env("LENS_WHO", &lens_who)
+            .env("LENS_WHO", "nexus")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -774,11 +798,23 @@ pub async fn report_sign_in_required(state: &AppState, req: SignInRequirement) -
 /// queue status alongside the Needs-you sign-in card.
 pub async fn report_sign_in_required_for_message(
     state: &AppState,
+    req: SignInRequirement,
+    client_message_id: Option<&str>,
+) -> (bool, Option<nexus_store::repos::RequeuedProviderPrompt>) {
+    report_sign_in_required_with_account_label(state, req, None, client_message_id).await
+}
+
+async fn report_sign_in_required_with_account_label(
+    state: &AppState,
     mut req: SignInRequirement,
+    explicit_account_label: Option<&str>,
     client_message_id: Option<&str>,
 ) -> (bool, Option<nexus_store::repos::RequeuedProviderPrompt>) {
     req.harness = canonical_sign_in_harness(&req.harness);
-    let mut account_label: Option<String> = None;
+    let mut account_label: Option<String> = explicit_account_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_raw_account_id(s))
+        .map(str::to_string);
 
     if !req.session_id.0.trim().is_empty() {
         if req.agent_name.is_none() || req.agent_id.is_none() {
@@ -804,13 +840,15 @@ pub async fn report_sign_in_required_for_message(
             if req.agent_id.is_none() && !rt.agent_id.trim().is_empty() {
                 req.agent_id = Some(rt.agent_id.clone());
             }
-            if let Some(handle) = rt
-                .account_login_handle
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                account_label = Some(handle.to_string());
+            if account_label.is_none() {
+                if let Some(handle) = rt
+                    .account_login_handle
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !is_raw_account_id(s))
+                {
+                    account_label = Some(handle.to_string());
+                }
             }
         }
     }
@@ -856,7 +894,7 @@ pub async fn report_sign_in_required_for_message(
         }
     }
 
-    let display_account = account_label.as_deref().or(req.account_ref.as_deref());
+    let display_account = account_label.as_deref();
     req.dedupe_key = sign_in_dedupe_key(&req.harness, req.account_ref.as_deref(), &req.session_id);
     if req
         .sign_in_url
@@ -945,6 +983,8 @@ pub async fn report_sign_in_required_for_message(
             data: json!({
                 "kind": "sign_in_required",
                 "state": "needs_sign_in",
+                "requesterKind": "system",
+                "source": "nexus",
                 "harness": req.harness,
                 "agentName": req.agent_name,
                 "agentId": req.agent_id,
@@ -964,15 +1004,12 @@ pub async fn report_sign_in_required_for_message(
         })
         .await;
 
-    spawn_lens_cli_attention(
-        build_account_attention_request_args(
-            &req,
-            account_label.as_deref(),
-            &affected_agents,
-            &affected_sessions,
-        ),
-        req.agent_name.clone(),
-    );
+    spawn_lens_cli_attention(build_account_attention_request_args(
+        &req,
+        account_label.as_deref(),
+        &affected_agents,
+        &affected_sessions,
+    ));
     (true, requeued)
 }
 
@@ -1067,22 +1104,22 @@ pub async fn clear_sign_in_if_active(state: &AppState, session_id: &SessionId, r
     }
 
     if let Some((_, first)) = cleared_entries.first() {
-        spawn_lens_cli_attention(
-            build_attention_resolve_args(&first.dedupe_key, resolution),
-            first.agent_name.clone(),
-        );
+        spawn_lens_cli_attention(build_attention_resolve_args(&first.dedupe_key, resolution));
     }
     true
 }
 
-/// Raise a Needs-you sign-in requirement from an account probe failure (`nexus-accounts` T-1736).
-/// Marks all live sessions bound to `(harness, account_id)` as `needs_setup`, emits
-/// `WsEvent::AgentUpdate`, and forwards a deduped Needs-you `sign_in` card (even when no session
-/// is currently active for that account).
+/// Raise a Needs-you sign-in requirement from an account probe failure.
+///
+/// Emits NO Needs-you card when zero agents are attached to `(harness, account_id)` (unattached
+/// signed-out accounts are shown in Accounts only). When one or more agents are attached, marks
+/// all live bound sessions as `needs_setup`, emits `WsEvent::AgentUpdate`, and forwards one
+/// deduped system-attributed Needs-you `sign_in` card naming the account label and harness.
 pub async fn report_sign_in_for_account(
     state: &AppState,
     harness: &str,
     account_id: &str,
+    account_label: Option<&str>,
     probe_reason: Option<&str>,
     sign_in_url: Option<String>,
     device_code: Option<String>,
@@ -1097,39 +1134,78 @@ pub async fn report_sign_in_for_account(
         .and_then(extract_safe_sign_in_url)
         .or_else(|| Some(lens_account_sign_in_url(&canonical, Some(account_id))));
     let resolved_code = device_code.or_else(|| probe_reason.and_then(extract_device_code));
-    let command = default_sign_in_command(&canonical).to_string();
+
+    let matching_bindings: Vec<nexus_store::repos::AccountBindingRow> =
+        match nexus_store::repos::AccountBindings::new(&state.store)
+            .list(Some(account_id))
+            .await
+        {
+            Ok(bindings) => bindings
+                .into_iter()
+                .filter(|b| canonical_harness(&b.harness) == canonical)
+                .collect(),
+            Err(_) => Vec::new(),
+        };
+
+    // Never raise a Needs-you card when no agent is attached to this account.
+    if matching_bindings.is_empty() {
+        return Vec::new();
+    }
+
+    let resolved_label = account_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_raw_account_id(s))
+        .map(str::to_string)
+        .or_else(|| {
+            matching_bindings.iter().find_map(|b| {
+                b.expected_handle
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !is_raw_account_id(s))
+                    .map(str::to_string)
+            })
+        });
 
     let mut affected = Vec::new();
-    if let Ok(bindings) = nexus_store::repos::AccountBindings::new(&state.store)
-        .list(Some(account_id))
-        .await
-    {
-        let runtimes = nexus_store::repos::AgentRuntimes::new(&state.store);
-        for binding in bindings {
-            if canonical_harness(&binding.harness) != canonical {
-                continue;
-            }
-            if let Ok(Some(rt)) = runtimes.active_for_agent(&binding.agent_id).await {
-                let sid = SessionId(rt.runtime_id.clone());
-                let req = SignInRequirement {
-                    harness: canonical.clone(),
-                    session_id: sid.clone(),
-                    agent_id: Some(binding.agent_id.clone()),
-                    agent_name: None,
-                    account_ref: Some(account_id.to_string()),
-                    reason: format_sign_in_reason(None, &canonical, Some(account_id)),
-                    sign_in_url: resolved_url.clone(),
-                    device_code: resolved_code.clone(),
-                    command: command.clone(),
-                    dedupe_key: sign_in_dedupe_key(&canonical, Some(account_id), &sid),
-                };
-                let _ = report_sign_in_required(state, req).await;
-                affected.push(rt.runtime_id);
-            }
+    let runtimes = nexus_store::repos::AgentRuntimes::new(&state.store);
+    for binding in &matching_bindings {
+        if let Ok(Some(rt)) = runtimes.active_for_agent(&binding.agent_id).await {
+            let sid = SessionId(rt.runtime_id.clone());
+            let req = SignInRequirement {
+                harness: canonical.clone(),
+                session_id: sid.clone(),
+                agent_id: Some(binding.agent_id.clone()),
+                agent_name: None,
+                account_ref: Some(account_id.to_string()),
+                reason: format_sign_in_reason(None, &canonical, resolved_label.as_deref()),
+                sign_in_url: resolved_url.clone(),
+                device_code: resolved_code.clone(),
+                command: String::new(),
+                dedupe_key: sign_in_dedupe_key(&canonical, Some(account_id), &sid),
+            };
+            let _ = report_sign_in_required_with_account_label(
+                state,
+                req,
+                resolved_label.as_deref(),
+                None,
+            )
+            .await;
+            affected.push(rt.runtime_id);
         }
     }
 
     if affected.is_empty() {
+        let agents_repo = nexus_store::repos::Agents::new(&state.store);
+        let mut attached_agents = Vec::new();
+        for binding in &matching_bindings {
+            if let Ok(Some(agent)) = agents_repo.find_by_id(&binding.agent_id).await {
+                if let Some(name) = agent.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    attached_agents.push(name.to_string());
+                }
+            }
+        }
+        attached_agents.sort();
+        attached_agents.dedup();
         let placeholder_sid = SessionId(String::new());
         let dedupe_key = sign_in_dedupe_key(&canonical, Some(account_id), &placeholder_sid);
         let fallback_req = SignInRequirement {
@@ -1138,13 +1214,18 @@ pub async fn report_sign_in_for_account(
             agent_id: None,
             agent_name: None,
             account_ref: Some(account_id.to_string()),
-            reason: format_sign_in_reason(None, &canonical, Some(account_id)),
+            reason: format_sign_in_reason(None, &canonical, resolved_label.as_deref()),
             sign_in_url: resolved_url,
             device_code: resolved_code,
-            command,
+            command: String::new(),
             dedupe_key,
         };
-        spawn_lens_cli_attention(build_attention_request_args(&fallback_req), None);
+        spawn_lens_cli_attention(build_account_attention_request_args(
+            &fallback_req,
+            resolved_label.as_deref(),
+            &attached_agents,
+            &[],
+        ));
     }
     affected
 }
@@ -1255,7 +1336,7 @@ pub async fn clear_sign_in_for_account(
         resumed.push(sid_str);
     }
 
-    spawn_lens_cli_attention(build_attention_resolve_args(&target_key, resolution), None);
+    spawn_lens_cli_attention(build_attention_resolve_args(&target_key, resolution));
     resumed
 }
 

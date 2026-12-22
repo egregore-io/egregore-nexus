@@ -68,12 +68,13 @@ fn detects_sign_in_across_all_five_harnesses_and_extracts_safe_url_and_device_co
         ),
     ];
 
+    const SAMPLE_ACCOUNT_ID: &str = "acc_01MA4YHMDMG13N000000000000";
     for (harness, text, expected_url, expected_code, _legacy_cmd) in cases {
         let req = detect_sign_in_required(
             harness,
             &sid,
             Some("a_test"),
-            Some("acc_01TEST"),
+            Some(SAMPLE_ACCOUNT_ID),
             Some(text),
             None,
             None,
@@ -82,19 +83,19 @@ fn detects_sign_in_across_all_five_harnesses_and_extracts_safe_url_and_device_co
         assert_eq!(req.harness, harness);
         let fallback_url = nexus::daemon::auth_sign_in::lens_account_sign_in_url(
             harness,
-            Some("acc_01TEST"),
+            Some(SAMPLE_ACCOUNT_ID),
         );
         let expected_effective_url = expected_url.unwrap_or(fallback_url.as_str());
         assert_eq!(req.sign_in_url.as_deref(), Some(expected_effective_url));
         assert_eq!(req.device_code.as_deref(), expected_code);
         assert!(
             req.command.is_empty(),
-            "T-1915: sign-in card must never ask operator to run a CLI command, got {:?}",
+            "sign-in card must never ask operator to run a CLI command, got {:?}",
             req.command
         );
         assert_eq!(
             req.dedupe_key,
-            sign_in_dedupe_key(harness, Some("acc_01TEST"), &sid)
+            sign_in_dedupe_key(harness, Some(SAMPLE_ACCOUNT_ID), &sid)
         );
 
         let req_args = build_attention_request_args(&req);
@@ -103,6 +104,18 @@ fn detects_sign_in_across_all_five_harnesses_and_extracts_safe_url_and_device_co
         assert!(!req_args.contains(&"--command".to_string()));
         assert!(req_args.contains(&"--sign-in-url".to_string()));
         assert!(req_args.contains(&expected_effective_url.to_string()));
+        assert!(req_args.windows(2).any(|w| w[0] == "--who" && w[1] == "nexus"));
+        let meta_raw = req_args
+            .windows(2)
+            .find(|w| w[0] == "--metadata")
+            .map(|w| w[1].as_str())
+            .expect("--metadata flag present");
+        let meta: serde_json::Value = serde_json::from_str(meta_raw).unwrap();
+        assert_eq!(meta["requesterKind"], "system");
+        assert_eq!(meta["source"], "nexus");
+        assert_eq!(meta["harness"], harness);
+        assert_eq!(meta["accountId"], SAMPLE_ACCOUNT_ID);
+        assert_eq!(meta["accountRef"], SAMPLE_ACCOUNT_ID);
 
         let res_args = build_attention_resolve_args(&req.dedupe_key, "Account verified");
         assert!(res_args.contains(&"resolve".to_string()));

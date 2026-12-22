@@ -1251,9 +1251,10 @@ async fn a6_oauth_token_revoked_raises_sign_in_card_requeues_prompt_and_auto_red
     let hold = state
         .provider_recovery_hold_for_session(&sid_coordinator.0)
         .expect("auth failure must hold prompt until operator sign-in");
-    assert!(
-        hold.reason.contains("Triage") && hold.reason.contains("operator@example.com"),
-        "sign-in reason must name both agent and account: {}",
+    assert_eq!(
+        hold.reason,
+        "operator@example.com (claude) needs sign-in",
+        "sign-in reason must name account label and harness without raw id: {}",
         hold.reason
     );
 

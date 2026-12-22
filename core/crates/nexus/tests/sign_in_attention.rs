@@ -229,27 +229,52 @@ with open({log_path:?}, "a", encoding="utf-8") as f:
     .expect("ingest proxy 401");
 
     let req_calls = wait_for_log_lines(&log_file, 4).await;
-    let find_call = |who: &str| {
+    let find_call = |agent_name: &str| {
         req_calls
             .iter()
-            .find(|c| c["who_env"].as_str() == Some(who))
-            .unwrap_or_else(|| panic!("missing lens-cli call for {who}: {req_calls:?}"))
+            .find(|c| {
+                let argv = c["argv"].as_array().unwrap();
+                argv.windows(2)
+                    .find(|w| w[0].as_str() == Some("--metadata"))
+                    .and_then(|w| w[1].as_str())
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                    .and_then(|m| m["agentName"].as_str().map(str::to_string))
+                    .as_deref()
+                    == Some(agent_name)
+            })
+            .unwrap_or_else(|| panic!("missing lens-cli call for {agent_name}: {req_calls:?}"))
     };
 
-    for (who, expected_url, expected_reason_sub) in [
+    for (agent_name, expected_url, expected_reason_sub) in [
         ("rover", Some("https://accounts.google.com/o/oauth2/v2/auth?client_id=agy123"), "rover (agy) needs sign-in"),
         ("triage", Some("https://claude.ai/oauth/authorize?client_id=cl456"), "triage (claude) needs sign-in"),
         ("kernel", Some("https://auth.openai.com/codex/device"), "kernel (codex) needs sign-in"),
-        ("vector", None, "vector (agy · acc_work) needs sign-in"),
+        ("vector", None, "vector (agy) needs sign-in"),
     ] {
-        let call = find_call(who);
+        let call = find_call(agent_name);
+        assert_eq!(
+            call["who_env"].as_str(),
+            Some("nexus"),
+            "daemon sign-in card must always set LENS_WHO=nexus, got: {call:?}"
+        );
         let argv: Vec<&str> = call["argv"]
             .as_array()
             .unwrap()
             .iter()
             .filter_map(|v| v.as_str())
             .collect();
-        assert!(argv.windows(2).any(|w| w == ["--who", who]), "missing --who {who}: {argv:?}");
+        assert!(
+            argv.windows(2).any(|w| w == ["--who", "nexus"]),
+            "missing --who nexus: {argv:?}"
+        );
+        let meta_raw = argv
+            .windows(2)
+            .find(|w| w[0] == "--metadata")
+            .map(|w| w[1])
+            .expect("missing --metadata");
+        let meta: serde_json::Value = serde_json::from_str(meta_raw).unwrap();
+        assert_eq!(meta["requesterKind"], "system");
+        assert_eq!(meta["source"], "nexus");
         match expected_url {
             Some(url) => assert!(
                 argv.windows(2).any(|w| w == ["--sign-in-url", url]),
@@ -257,7 +282,7 @@ with open({log_path:?}, "a", encoding="utf-8") as f:
             ),
             None => assert!(
                 !argv.contains(&"--sign-in-url"),
-                "non-http(s) URL must be omitted from --sign-in-url: {argv:?}"
+                "non-allowlisted URL must be omitted from --sign-in-url: {argv:?}"
             ),
         }
         assert!(
@@ -387,9 +412,9 @@ diff --git a/src/auth_sign_in.rs b/src/auth_sign_in.rs
     )
     .is_some());
 
-    // Non-http(s) fallback URLs (e.g. `lens://settings/accounts?...`) must NOT be passed to
-    // `--sign-in-url` (which `lens` rejects with "sign_in_url must be a valid http..."); omit
-    // `--sign-in-url` so the action card still lands with the agent name and is never dropped.
+    // Malformed / non-ULID lens:// fallback URLs must be omitted from `--sign-in-url`, while
+    // valid ULID `lens://settings/accounts?action=sign_in&harness=<h>&accountId=acc_<ULID>` links
+    // are passed verbatim with system attribution (`--who nexus`, `requesterKind: "system"`).
     let mut no_http_req = detect_sign_in_required(
         "agy",
         &SessionId("s_rover_agy".into()),
@@ -404,12 +429,64 @@ diff --git a/src/auth_sign_in.rs b/src/auth_sign_in.rs
     let no_http_args = build_attention_request_args(&no_http_req);
     assert!(
         !no_http_args.iter().any(|a| a == "--sign-in-url"),
-        "lens:// URL must be omitted from --sign-in-url so lens never drops the card: {no_http_args:?}"
+        "non-ULID lens:// URL must be omitted from --sign-in-url: {no_http_args:?}"
     );
     assert!(
-        no_http_args.windows(2).any(|w| w[0] == "--who" && w[1] == "rover"),
-        "action card without HTTP URL must still carry --who agent name: {no_http_args:?}"
+        no_http_args.windows(2).any(|w| w[0] == "--who" && w[1] == "nexus"),
+        "daemon sign-in card must be attributed to system ('nexus'), never an agent: {no_http_args:?}"
     );
+    let ulid = "acc_01MA4YHMDMG13N000000000000";
+    let ulid_req = detect_sign_in_required(
+        "agy",
+        &SessionId("s_rover_agy".into()),
+        Some("a_rover"),
+        Some(ulid),
+        None,
+        Some(401),
+        Some("auth"),
+    )
+    .expect("401 auth must detect sign-in");
+    let ulid_args = nexus::daemon::auth_sign_in::build_account_attention_request_args(
+        &ulid_req,
+        Some("Work Google"),
+        &["rover".to_string()],
+        &["s_rover_agy".to_string()],
+    );
+    let expected_deep_link =
+        format!("lens://settings/accounts?action=sign_in&harness=agy&accountId={ulid}");
+    assert!(
+        ulid_args
+            .windows(2)
+            .any(|w| w[0] == "--sign-in-url" && w[1] == expected_deep_link),
+        "valid ULID lens:// deep-link must be passed to --sign-in-url: {ulid_args:?}"
+    );
+    assert!(
+        ulid_args
+            .windows(2)
+            .any(|w| w[0] == "--reason" && w[1] == "Work Google (agy) needs sign-in"),
+        "reason must read '<Label> (<harness>) needs sign-in' without raw id: {ulid_args:?}"
+    );
+    assert!(
+        !ulid_args
+            .windows(2)
+            .any(|w| w[0] == "--reason" && w[1].contains("acc_")),
+        "reason must never expose a raw account id"
+    );
+
+    // Verify exact Lens allowlist validation helper directly.
+    assert!(nexus::daemon::auth_sign_in::is_valid_lens_account_sign_in_url(&expected_deep_link));
+    for bad in [
+        format!("{expected_deep_link}&extra=1"),
+        format!("{expected_deep_link}#frag"),
+        "lens://settings/accounts?action=sign_in&harness=unknown&accountId=acc_01MA4YHMDMG13N000000000000".to_string(),
+        "lens://settings/accounts?accountId=acc_01MA4YHMDMG13N000000000000&action=sign_in&harness=agy".to_string(),
+        "lens://settings/accounts?action=sign_in&harness=agy&accountId=acc_short".to_string(),
+    ] {
+        assert!(
+            !nexus::daemon::auth_sign_in::is_valid_lens_account_sign_in_url(&bad),
+            "must reject non-allowlisted deep-link: {bad}"
+        );
+    }
 
     // Sanity check build_attention_request_args rejects secret query params in URLs.
     let leaky = detect_sign_in_required(
@@ -427,4 +504,122 @@ diff --git a/src/auth_sign_in.rs b/src/auth_sign_in.rs
         !args.iter().any(|a| a.contains("SECRET123")),
         "raw secret query param must never enter attention args"
     );
+    // 6. Account probe gating: unattached signed-out account MUST NOT emit a Needs-you card;
+    //    attached account emits ONE system-attributed card with label + allowlisted lens:// URL.
+    let probe_account_id = "acc_01MA4YHMDMG13N000000000000";
+    let affected_unattached = nexus::daemon::auth_sign_in::report_sign_in_for_account(
+        &state,
+        "agy",
+        probe_account_id,
+        Some("Work Google"),
+        Some("OAuth session expired"),
+        None,
+        None,
+    )
+    .await;
+    assert!(affected_unattached.is_empty());
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let lines_after_unattached = fs::read_to_string(&log_file)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    assert_eq!(
+        lines_after_unattached, 8,
+        "unattached signed-out account must never raise a Needs-you card"
+    );
+
+    // Attach one agent to the account via AccountBindings::sync -> emits one system card.
+    {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        use ed25519_dalek::{Signer, SigningKey};
+        use nexus_store::repos::session_bindings::operator_key_fingerprint;
+        use nexus_store::repos::{
+            canonical_account_attachments_message, AccountBindingStatus, AccountBindings,
+            AccountProfileMode, ResolvedHarnessAccountInput, SignedAccountAttachmentsPayload,
+        };
+        use std::collections::BTreeMap;
+
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let pk = sk.verifying_key().to_bytes();
+        let mut by_h = BTreeMap::new();
+        by_h.insert("antigravity".into(), probe_account_id.to_string());
+        let mut signed = SignedAccountAttachmentsPayload {
+            by_harness: by_h,
+            version: 1,
+            updated_at: "2026-12-22T00:00:00Z".into(),
+            signed_by: operator_key_fingerprint(&pk),
+            signature: String::new(),
+        };
+        let msg = canonical_account_attachments_message("agt_rover", &signed).unwrap();
+        signed.signature = URL_SAFE_NO_PAD.encode(sk.sign(&msg).to_bytes());
+
+        let mut resolved = BTreeMap::new();
+        resolved.insert(
+            "antigravity".into(),
+            ResolvedHarnessAccountInput {
+                profile_mode: AccountProfileMode::HostDefault,
+                env_overrides: BTreeMap::new(),
+                env_unset: Vec::new(),
+                expected_handle: Some("work@example.com".into()),
+                proxy_url: None,
+                status: AccountBindingStatus::Active,
+            },
+        );
+        AccountBindings::new(&store)
+            .sync(
+                "agt_rover",
+                "accounts",
+                &signed,
+                &resolved,
+                &pk,
+                tmp.path(),
+                nexus_common::now(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let affected_attached = nexus::daemon::auth_sign_in::report_sign_in_for_account(
+        &state,
+        "agy",
+        probe_account_id,
+        Some("Work Google"),
+        Some("OAuth session expired"),
+        None,
+        None,
+    )
+    .await;
+    assert!(affected_attached.is_empty());
+    let all_with_probe = wait_for_log_lines(&log_file, 9).await;
+    let probe_call = all_with_probe.last().unwrap();
+    assert_eq!(probe_call["who_env"].as_str(), Some("nexus"));
+    let probe_argv: Vec<&str> = probe_call["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(probe_argv.windows(2).any(|w| w == ["--who", "nexus"]));
+    assert!(probe_argv
+        .windows(2)
+        .any(|w| w == ["--reason", "Work Google (agy) needs sign-in"]));
+    let expected_url =
+        format!("lens://settings/accounts?action=sign_in&harness=agy&accountId={probe_account_id}");
+    assert!(probe_argv
+        .windows(2)
+        .any(|w| w == ["--sign-in-url", expected_url.as_str()]));
+    let probe_meta_raw = probe_argv
+        .windows(2)
+        .find(|w| w[0] == "--metadata")
+        .map(|w| w[1])
+        .unwrap();
+    let probe_meta: serde_json::Value = serde_json::from_str(probe_meta_raw).unwrap();
+    assert_eq!(probe_meta["requesterKind"], "system");
+    assert_eq!(probe_meta["source"], "nexus");
+    assert_eq!(probe_meta["accountLabel"], "Work Google");
+    assert_eq!(probe_meta["accountId"], probe_account_id);
+    assert_eq!(probe_meta["accountRef"], probe_account_id);
+    assert_eq!(probe_meta["affectedAgents"], serde_json::json!(["rover"]));
 }

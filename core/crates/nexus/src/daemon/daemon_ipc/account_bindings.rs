@@ -136,6 +136,8 @@ struct ReportAuthProbeRequest {
     account_id: String,
     signed_in: bool,
     #[serde(default)]
+    account_label: Option<String>,
+    #[serde(default)]
     reason: Option<String>,
     #[serde(default)]
     sign_in_url: Option<String>,
@@ -528,6 +530,7 @@ pub(super) async fn handle_query(
                     state,
                     &req.harness,
                     account_id,
+                    req.account_label.as_deref(),
                     req.reason.as_deref(),
                     req.sign_in_url,
                     req.device_code,
