@@ -98,7 +98,27 @@ function resolveBundledBinary(nativeDir, exeName) {
   return null;
 }
 
-function resolveTemplateExeName(template, platform) {
+const WINDOWS_PRESERVED_EXTENSIONS = new Set([
+  ".exe",
+  ".com",
+  ".cmd",
+  ".bat",
+  ".ps1",
+  ".mjs",
+  ".cjs",
+  ".js",
+  ".sh",
+  ".py",
+]);
+
+function hasWindowsPreservedExtension(filename) {
+  const lower = filename.toLowerCase();
+  const dot = lower.lastIndexOf(".");
+  if (dot <= 0) return false;
+  return WINDOWS_PRESERVED_EXTENSIONS.has(lower.slice(dot));
+}
+
+export function resolveTemplateExeName(template, platform) {
   if (typeof template?.binary !== "string" || !template.binary.trim()) {
     return null;
   }
@@ -107,7 +127,7 @@ function resolveTemplateExeName(template, platform) {
     return null;
   }
   let exeName = basename(normalized);
-  if (platform === "win32" && !exeName.toLowerCase().endsWith(".exe")) {
+  if (platform === "win32" && !hasWindowsPreservedExtension(exeName)) {
     exeName = `${exeName}.exe`;
   }
   return SAFE_EXE_NAME_RE.test(exeName) ? exeName : null;
