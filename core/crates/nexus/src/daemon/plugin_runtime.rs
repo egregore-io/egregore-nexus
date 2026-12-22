@@ -101,6 +101,98 @@ struct SupervisedWorker {
     _stderr_task: tokio::task::JoinHandle<()>,
 }
 
+const BASE_PLUGIN_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "NEXUS_ACCOUNTS_SANDBOX_KEY_B64",
+    "NEXUS_ACCOUNTS_HOST_HOME",
+];
+
+/// Additional minimal Windows system/user environment variables required by spawned plugin
+/// workers (Winsock/SChannel/DLL loader, user home/temp/app directories, shell/extension
+/// resolution, and OS account identity) while keeping `env_clear()` strictly allowlisted.
+const WINDOWS_PLUGIN_ENV_ALLOWLIST: &[&str] = &[
+    "SystemRoot",
+    "WINDIR",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "ProgramData",
+    "TEMP",
+    "TMP",
+    "COMSPEC",
+    "PATHEXT",
+    "USERNAME",
+    "USERDOMAIN",
+    "COMPUTERNAME",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+    "OS",
+];
+
+fn plugin_subprocess_env_entries(
+    source_env: &[(String, String)],
+    windows: bool,
+    nexus_home: &Path,
+    plugin_id: &str,
+    db_token: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let find_var = |wanted: &str| -> Option<&str> {
+        source_env
+            .iter()
+            .rev()
+            .find(|(k, _)| {
+                if windows {
+                    k.eq_ignore_ascii_case(wanted)
+                } else {
+                    k == wanted
+                }
+            })
+            .map(|(_, v)| v.as_str())
+    };
+    for key in BASE_PLUGIN_ENV_ALLOWLIST {
+        if let Some(val) = find_var(key) {
+            out.push(((*key).to_string(), val.to_string()));
+        }
+    }
+    if windows {
+        for key in WINDOWS_PLUGIN_ENV_ALLOWLIST {
+            if let Some(val) = find_var(key) {
+                out.push(((*key).to_string(), val.to_string()));
+            }
+        }
+    }
+    out.push((
+        "NEXUS_HOME".to_string(),
+        nexus_home.to_string_lossy().into_owned(),
+    ));
+    out.push(("NEXUS_PLUGIN_ID".to_string(), plugin_id.to_string()));
+    if let Some(tok) = db_token {
+        out.push(("NEXUS_PLUGIN_DB_TOKEN".to_string(), tok.to_string()));
+    }
+    out
+}
+
+fn apply_plugin_subprocess_env(
+    cmd: &mut Command,
+    nexus_home: &Path,
+    plugin_id: &str,
+    db_token: Option<&str>,
+) {
+    cmd.env_clear();
+    let source_env: Vec<(String, String)> = std::env::vars().collect();
+    for (key, val) in
+        plugin_subprocess_env_entries(&source_env, cfg!(windows), nexus_home, plugin_id, db_token)
+    {
+        cmd.env(key, val);
+    }
+}
+
 impl SupervisedWorker {
     async fn spawn(
         binary_path: &Path,
@@ -110,28 +202,7 @@ impl SupervisedWorker {
     ) -> Result<Self, String> {
         let mut cmd = Command::new(binary_path);
         cmd.arg("--plugin-worker");
-        cmd.env_clear();
-        if let Ok(path) = std::env::var("PATH") {
-            cmd.env("PATH", path);
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            cmd.env("HOME", home);
-        }
-        for key in [
-            "XDG_RUNTIME_DIR",
-            "DBUS_SESSION_BUS_ADDRESS",
-            "NEXUS_ACCOUNTS_SANDBOX_KEY_B64",
-            "NEXUS_ACCOUNTS_HOST_HOME",
-        ] {
-            if let Ok(val) = std::env::var(key) {
-                cmd.env(key, val);
-            }
-        }
-        cmd.env("NEXUS_HOME", nexus_home);
-        cmd.env("NEXUS_PLUGIN_ID", plugin_id);
-        if let Some(tok) = db_token {
-            cmd.env("NEXUS_PLUGIN_DB_TOKEN", tok);
-        }
+        apply_plugin_subprocess_env(&mut cmd, nexus_home, plugin_id, db_token);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -732,28 +803,7 @@ async fn invoke_oneshot(
 ) -> Result<Value, String> {
     let mut cmd = Command::new(&binding.binary_path);
     cmd.args(["--plugin-rpc", &binding.binding.rpc]);
-    cmd.env_clear();
-    if let Ok(path) = std::env::var("PATH") {
-        cmd.env("PATH", path);
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        cmd.env("HOME", home);
-    }
-    for key in [
-        "XDG_RUNTIME_DIR",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "NEXUS_ACCOUNTS_SANDBOX_KEY_B64",
-        "NEXUS_ACCOUNTS_HOST_HOME",
-    ] {
-        if let Ok(val) = std::env::var(key) {
-            cmd.env(key, val);
-        }
-    }
-    cmd.env("NEXUS_HOME", nexus_home);
-    cmd.env("NEXUS_PLUGIN_ID", &binding.plugin_id);
-    if let Some(tok) = db_token {
-        cmd.env("NEXUS_PLUGIN_DB_TOKEN", tok);
-    }
+    apply_plugin_subprocess_env(&mut cmd, nexus_home, &binding.plugin_id, db_token);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -2186,5 +2236,56 @@ mod worker_restart_tests {
         assert!(timeout_err.contains("trace_id=tr_worker_timeout"), "err={timeout_err}");
 
         pool.stop_worker("proxy").await;
+    }
+
+    #[test]
+    fn plugin_subprocess_env_allowlist_preserves_unix_and_adds_required_windows_vars() {
+        let source = vec![
+            ("Path".to_string(), r"C:\Windows\System32".to_string()),
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            ("HOME".to_string(), "/home/alice".to_string()),
+            ("SystemRoot".to_string(), r"C:\Windows".to_string()),
+            ("windir".to_string(), r"C:\Windows".to_string()),
+            ("USERPROFILE".to_string(), r"C:\Users\alice".to_string()),
+            ("APPDATA".to_string(), r"C:\Users\alice\AppData\Roaming".to_string()),
+            ("LOCALAPPDATA".to_string(), r"C:\Users\alice\AppData\Local".to_string()),
+            ("TEMP".to_string(), r"C:\Users\alice\AppData\Local\Temp".to_string()),
+            ("TMP".to_string(), r"C:\Users\alice\AppData\Local\Temp".to_string()),
+            ("ComSpec".to_string(), r"C:\Windows\System32\cmd.exe".to_string()),
+            ("PATHEXT".to_string(), ".COM;.EXE;.BAT;.CMD".to_string()),
+            ("ANTHROPIC_API_KEY".to_string(), "sk-secret".to_string()),
+            ("NEXUS_CLIENT_KEY".to_string(), "nxk-secret".to_string()),
+        ];
+        let home = Path::new("/tmp/nexus-test-home");
+
+        // Unix keeps exact minimal allowlist and does NOT forward Windows-only or secret vars.
+        let unix_env: HashMap<String, String> =
+            plugin_subprocess_env_entries(&source, false, home, "mcp-hub", Some("tok-1"))
+                .into_iter()
+                .collect();
+        assert_eq!(unix_env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert_eq!(unix_env.get("HOME").map(String::as_str), Some("/home/alice"));
+        assert_eq!(unix_env.get("NEXUS_PLUGIN_ID").map(String::as_str), Some("mcp-hub"));
+        assert_eq!(unix_env.get("NEXUS_PLUGIN_DB_TOKEN").map(String::as_str), Some("tok-1"));
+        assert!(!unix_env.contains_key("SystemRoot"));
+        assert!(!unix_env.contains_key("USERPROFILE"));
+        assert!(!unix_env.contains_key("ANTHROPIC_API_KEY"));
+        assert!(!unix_env.contains_key("NEXUS_CLIENT_KEY"));
+
+        // Windows forwards required system/user vars (case-insensitively) and strips secrets.
+        let win_env: HashMap<String, String> =
+            plugin_subprocess_env_entries(&source, true, home, "identities", None)
+                .into_iter()
+                .collect();
+        assert_eq!(win_env.get("SystemRoot").map(String::as_str), Some(r"C:\Windows"));
+        assert_eq!(win_env.get("WINDIR").map(String::as_str), Some(r"C:\Windows"));
+        assert_eq!(win_env.get("USERPROFILE").map(String::as_str), Some(r"C:\Users\alice"));
+        assert_eq!(win_env.get("COMSPEC").map(String::as_str), Some(r"C:\Windows\System32\cmd.exe"));
+        assert_eq!(win_env.get("PATHEXT").map(String::as_str), Some(".COM;.EXE;.BAT;.CMD"));
+        assert_eq!(win_env.get("TEMP").map(String::as_str), Some(r"C:\Users\alice\AppData\Local\Temp"));
+        assert_eq!(win_env.get("NEXUS_PLUGIN_ID").map(String::as_str), Some("identities"));
+        assert!(!win_env.contains_key("NEXUS_PLUGIN_DB_TOKEN"));
+        assert!(!win_env.contains_key("ANTHROPIC_API_KEY"));
+        assert!(!win_env.contains_key("NEXUS_CLIENT_KEY"));
     }
 }
