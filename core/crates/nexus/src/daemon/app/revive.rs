@@ -1940,9 +1940,9 @@ impl AppState {
                 .unwrap_or("mux")
         };
         let fallback = (persisted == "tmux").then_some("legacy_backend_fallback_to_pty");
-        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+        let home = nexus_common::user_home_dir().unwrap_or_else(std::env::temp_dir);
         let seed = nexus_harness_codex::storage::codex_runtime_revive_seed(
-            &std::path::PathBuf::from(&home),
+            &home,
             &row.session_id,
             state.as_ref(),
             row.harness_session_id.as_deref(),

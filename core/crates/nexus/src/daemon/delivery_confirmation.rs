@@ -287,7 +287,7 @@ impl HarnessOrderProvider for ClaudeOrderProvider {
                 return Some(p);
             }
         }
-        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+        let home_dir = nexus_common::user_home_dir();
         if let (Some(home), Some(tid)) = (
             home_dir.as_ref(),
             harness_session_id.filter(|s| !s.trim().is_empty()),
@@ -357,7 +357,7 @@ impl HarnessOrderProvider for CodexOrderProvider {
         session_id: &str,
         harness_session_id: Option<&str>,
     ) -> Option<PathBuf> {
-        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+        let home_dir = nexus_common::user_home_dir();
         let mut homes = Vec::new();
         let session_codex_home = Path::new(nexus_home)
             .join("codex-sessions")
@@ -457,7 +457,7 @@ impl HarnessOrderProvider for AntigravityOrderProvider {
         if bridge_transcript.is_file() {
             return Some(bridge_transcript);
         }
-        let home_dir = std::env::var_os("HOME").map(PathBuf::from);
+        let home_dir = nexus_common::user_home_dir();
         if let (Some(home), Some(tid)) = (
             home_dir.as_ref(),
             harness_session_id.filter(|s| !s.trim().is_empty()),

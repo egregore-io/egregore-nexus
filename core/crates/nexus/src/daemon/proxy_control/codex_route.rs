@@ -88,11 +88,8 @@ pub fn candidate_codex_homes(
             push_unique_path(PathBuf::from(trimmed).join(".codex"));
         }
     }
-    if let Ok(val) = std::env::var("HOME") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            push_unique_path(PathBuf::from(trimmed).join(".codex"));
-        }
+    if let Some(home) = nexus_common::user_home_dir() {
+        push_unique_path(home.join(".codex"));
     }
     homes
 }

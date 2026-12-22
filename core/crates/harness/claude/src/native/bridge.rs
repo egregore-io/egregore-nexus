@@ -321,7 +321,7 @@ pub fn write_launch_settings_with_launch_config(
         write_mcp_hub_config_with_launch_config(paths, hub, launch_config)?;
     }
     let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = nexus_common::user_home_dir();
     let chain = discover_user_statusline_command(cwd, config_dir.as_deref(), home.as_deref());
     let mut nexus_settings = launch_settings_with_mcp_hub_and_statusline(
         paths,
@@ -492,7 +492,7 @@ pub fn write_launch_settings_with_mcp_hub_in_cwd(
         write_mcp_hub_config(paths, hub)?;
     }
     let config_dir = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = nexus_common::user_home_dir();
     let chain = discover_user_statusline_command(cwd, config_dir.as_deref(), home.as_deref());
     let settings = launch_settings_with_mcp_hub_and_statusline(
         paths,

@@ -2394,7 +2394,7 @@ pub fn resolve_machine_codex_home(
 #[doc(hidden)]
 pub fn resolve_machine_codex_home_from_env(session_dir: &Path) -> Result<PathBuf, String> {
     let codex_home = std::env::var_os("CODEX_HOME").map(PathBuf::from);
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = nexus_common::user_home_dir();
     resolve_machine_codex_home(session_dir, codex_home.as_deref(), home.as_deref())
 }
 
@@ -2739,9 +2739,7 @@ fn default_machine_codex_home_for_mcp_inspection() -> Option<PathBuf> {
     if let Some(codex_home) = std::env::var_os("CODEX_HOME").filter(|v| !v.is_empty()) {
         return Some(PathBuf::from(codex_home));
     }
-    std::env::var_os("HOME")
-        .filter(|v| !v.is_empty())
-        .map(|home| PathBuf::from(home).join(".codex"))
+    nexus_common::user_home_dir().map(|home| home.join(".codex"))
 }
 
 /// Preferred fallback MCP server name when `[mcp_servers.nexus-bus]` is already configured as

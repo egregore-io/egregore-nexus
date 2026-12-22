@@ -136,10 +136,7 @@ fn claude_projects_dir() -> Option<PathBuf> {
             return Some(PathBuf::from(trimmed).join("projects"));
         }
     }
-    std::env::var("HOME")
-        .ok()
-        .filter(|h| !h.trim().is_empty())
-        .map(|h| PathBuf::from(h).join(".claude").join("projects"))
+    nexus_common::user_home_dir().map(|h| h.join(".claude").join("projects"))
 }
 
 /// Execute harness-native fork when native artifacts or server endpoints are present.

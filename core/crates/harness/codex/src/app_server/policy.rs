@@ -128,7 +128,7 @@ fn machine_codex_home() -> Option<PathBuf> {
     std::env::var_os("CODEX_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".codex")))
+        .or_else(|| nexus_common::user_home_dir().map(|home| home.join(".codex")))
 }
 
 const POLICY_KEYS: [&str; 2] = ["approval_policy", "sandbox_mode"];

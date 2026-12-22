@@ -210,9 +210,8 @@ pub fn validate_conversation_id(id: &str) -> bool {
 
 /// Expected Antigravity provider brain directory under `$HOME` (`$HOME/.gemini/antigravity-cli/brain`).
 pub fn default_brain_root() -> Option<PathBuf> {
-    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| {
-        PathBuf::from(h)
-            .join(".gemini")
+    nexus_common::user_home_dir().map(|h| {
+        h.join(".gemini")
             .join("antigravity-cli")
             .join("brain")
     })
@@ -221,9 +220,8 @@ pub fn default_brain_root() -> Option<PathBuf> {
 /// Expected user Antigravity CLI settings path under `$HOME`
 /// (`$HOME/.gemini/antigravity-cli/settings.json`).
 pub fn default_user_settings_path() -> Option<PathBuf> {
-    std::env::var_os("HOME").filter(|h| !h.is_empty()).map(|h| {
-        PathBuf::from(h)
-            .join(".gemini")
+    nexus_common::user_home_dir().map(|h| {
+        h.join(".gemini")
             .join("antigravity-cli")
             .join(SETTINGS_FILE)
     })

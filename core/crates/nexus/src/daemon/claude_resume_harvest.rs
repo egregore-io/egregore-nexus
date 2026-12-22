@@ -88,9 +88,7 @@ pub async fn harvest_claude_resume_id_for_runtime(
 
 /// Default user home passed to Claude's revive seed when a sidecar row lacks `bridge_dir`.
 pub fn default_home() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    nexus_common::user_home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Human one-line reason for an unfilled runtime.

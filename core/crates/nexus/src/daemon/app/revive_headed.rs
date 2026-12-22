@@ -1229,8 +1229,8 @@ impl AppState {
                                 homes.push(p);
                             }
                         }
-                        if let Ok(user_home) = std::env::var("HOME") {
-                            let default_home = std::path::PathBuf::from(user_home).join(".codex");
+                        if let Some(user_home) = nexus_common::user_home_dir() {
+                            let default_home = user_home.join(".codex");
                             if !homes.contains(&default_home) {
                                 homes.push(default_home);
                             }

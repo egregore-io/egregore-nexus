@@ -237,13 +237,28 @@ impl Default for Config {
     }
 }
 
+/// Resolve the current user's home directory from `HOME` (Unix/POSIX) with `USERPROFILE`
+/// fallback (Windows). Returns `None` when neither variable is set and non-empty.
+pub fn user_home_dir() -> Option<PathBuf> {
+    resolve_user_home_from_values(
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+    )
+}
+
+fn resolve_user_home_from_values(
+    home: Option<&std::ffi::OsStr>,
+    userprofile: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    home.filter(|value| !value.is_empty())
+        .or_else(|| userprofile.filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+}
+
 /// Expand a leading `~` using explicit HOME or the OS user home (USERPROFILE on Windows).
 pub fn expand_tilde(path: &str) -> String {
     if path == "~" || path.starts_with("~/") {
-        let home = std::env::var_os("HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .or_else(std::env::home_dir);
+        let home = user_home_dir().or_else(std::env::home_dir);
         if let Some(home) = home {
             return if path == "~" {
                 home.to_string_lossy().into_owned()
@@ -459,4 +474,31 @@ fn expand_file_url_tilde(s: &str) -> String {
         return format!("file:{}", expand_tilde(rest));
     }
     s.to_string()
+}
+
+#[cfg(test)]
+mod user_home_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn resolves_home_first_then_userprofile_and_skips_empty() {
+        assert_eq!(
+            resolve_user_home_from_values(Some(OsStr::new("/home/alice")), Some(OsStr::new(r"C:\Users\alice"))),
+            Some(PathBuf::from("/home/alice"))
+        );
+        assert_eq!(
+            resolve_user_home_from_values(None, Some(OsStr::new(r"C:\Users\alice"))),
+            Some(PathBuf::from(r"C:\Users\alice"))
+        );
+        assert_eq!(
+            resolve_user_home_from_values(Some(OsStr::new("")), Some(OsStr::new(r"C:\Users\alice"))),
+            Some(PathBuf::from(r"C:\Users\alice"))
+        );
+        assert_eq!(resolve_user_home_from_values(None, None), None);
+        assert_eq!(
+            resolve_user_home_from_values(Some(OsStr::new("")), Some(OsStr::new(""))),
+            None
+        );
+    }
 }

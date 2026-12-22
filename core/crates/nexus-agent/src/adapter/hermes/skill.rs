@@ -86,7 +86,9 @@ fn hermes_home() -> PathBuf {
             return PathBuf::from(h);
         }
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let home = nexus_common::user_home_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| ".".to_string());
     Path::new(&home).join(".hermes")
 }
 

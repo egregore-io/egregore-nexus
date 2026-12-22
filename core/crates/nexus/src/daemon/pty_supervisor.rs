@@ -13851,7 +13851,7 @@ fn hermes_gateway_profile(
 fn default_hermes_source_home() -> Result<PathBuf, String> {
     let source_override = std::env::var_os("NEXUS_HERMES_SOURCE_HOME").map(PathBuf::from);
     let hermes_home = std::env::var_os("HERMES_HOME").map(PathBuf::from);
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = nexus_common::user_home_dir();
     resolve_machine_hermes_home(
         source_override.as_deref(),
         hermes_home.as_deref(),
@@ -14041,11 +14041,10 @@ fn claude_user_config_path(config_dir: Option<&str>, home: Option<&str>) -> Path
     if let Some(config_dir) = config_dir.filter(|value| !value.trim().is_empty()) {
         return PathBuf::from(config_dir).join(".claude.json");
     }
-    PathBuf::from(
-        home.filter(|value| !value.trim().is_empty())
-            .unwrap_or("/tmp"),
-    )
-    .join(".claude.json")
+    home.filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".claude.json")
 }
 
 /// Best-effort: ensure claude trusts `cwd` (skip the "trust this folder?" dialog) by merging a
@@ -14059,7 +14058,7 @@ fn seed_claude_trust(cwd: &str) {
     let _guard = LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
 
     let config_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
-    let home = std::env::var("HOME").ok();
+    let home = nexus_common::user_home_dir().map(|p| p.to_string_lossy().into_owned());
     let path = claude_user_config_path(config_dir.as_deref(), home.as_deref());
     let root: serde_json::Value = std::fs::read_to_string(&path)
         .ok()

@@ -222,7 +222,7 @@ impl AppState {
             let source_override =
                 std::env::var_os("NEXUS_HERMES_SOURCE_HOME").map(std::path::PathBuf::from);
             let selected = std::env::var_os("HERMES_HOME").map(std::path::PathBuf::from);
-            let machine_home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let machine_home = nexus_common::user_home_dir();
             if let Ok(home) = crate::daemon::pty_supervisor::resolve_machine_hermes_home(
                 source_override.as_deref(),
                 selected.as_deref(),

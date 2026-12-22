@@ -43,7 +43,7 @@ pub use agent_memory::{
 
 pub use config::{
     gateway_projection_delivery_mode_path, persist_gateway_projection_delivery_mode,
-    read_gateway_projection_delivery_mode, resolve_nexus_home, Config,
+    read_gateway_projection_delivery_mode, resolve_nexus_home, user_home_dir, Config,
     GatewayProjectionBacklogConfig, GatewayProjectionDeliveryMode, HookGatewayMode, PeerConfig,
 };
 pub use credential::hash_runtime_credential;

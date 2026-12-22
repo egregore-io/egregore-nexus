@@ -71,8 +71,7 @@ fn resolve_source_pi_agent_dir() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
+    nexus_common::user_home_dir()
         .filter(|h| h.is_absolute())
         .map(|h| h.join(".pi").join("agent"))
 }

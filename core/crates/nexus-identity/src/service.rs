@@ -312,10 +312,8 @@ you are the session named by receiver= — act only on work addressed to you.";
 
 /// Operator override file for the wake/register directive.
 fn startup_directive_path() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    std::path::PathBuf::from(home)
-        .join(".nexus")
-        .join("startup-directive.txt")
+    let home = nexus_common::user_home_dir().unwrap_or_else(std::env::temp_dir);
+    home.join(".nexus").join("startup-directive.txt")
 }
 
 /// Resolve the wake/register directive: if `~/.nexus/startup-directive.txt` exists and is
