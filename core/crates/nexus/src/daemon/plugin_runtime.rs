@@ -975,6 +975,8 @@ pub struct SessionCredentialsResult {
     pub expected_handle: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_mode: Option<String>,
+    #[serde(default)]
+    pub passthrough: bool,
 }
 
 /// Extension point runtime dispatcher backed by [`PluginManager`] and [`PluginWorkerPool`].
@@ -986,6 +988,8 @@ pub struct PluginRuntime {
     proxy_routing_ready: Arc<AtomicBool>,
     /// Optional live proxy base URL advertised when the local proxy supervisor is ready.
     proxy_base_url: Arc<RwLock<Option<String>>>,
+    /// Deduplication set for one-shot launch pass-through notices when accounts is degraded/unattached.
+    degraded_passthrough_notices: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
 }
 
 impl PluginRuntime {
@@ -998,7 +1002,27 @@ impl PluginRuntime {
             workers,
             proxy_routing_ready: Arc::new(AtomicBool::new(false)),
             proxy_base_url: Arc::new(RwLock::new(None)),
+            degraded_passthrough_notices: Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
         })
+    }
+
+    /// Record a launch pass-through notice key once; returns `true` only on the first occurrence.
+    pub fn record_degraded_passthrough_notice_once(&self, key: &str) -> bool {
+        let mut seen = self
+            .degraded_passthrough_notices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        seen.insert(key.to_string())
+    }
+
+    /// Number of distinct launch pass-through notices recorded on this runtime.
+    pub fn degraded_passthrough_notice_count(&self) -> usize {
+        self.degraded_passthrough_notices
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 
     /// Record whether the local proxy supervisor is live and ready to handle proxied traffic,
@@ -1219,6 +1243,14 @@ impl PluginRuntime {
                     }
                     if part.profile_mode.is_some() {
                         out.profile_mode = part.profile_mode;
+                    }
+                    out.passthrough |= part.passthrough;
+                    if !out.env_overrides.is_empty()
+                        || !out.env_set.is_empty()
+                        || out.credential_scope_id.is_some()
+                        || out.opaque_handle.is_some()
+                    {
+                        out.passthrough = false;
                     }
                 }
                 Err(err) => Self::handle_dispatch_error(&binding, err)?,
@@ -1611,6 +1643,16 @@ impl PluginRuntime {
         timeout: std::time::Duration,
     ) -> Result<(), ContractError> {
         self.manager.wait_and_check_point_ready(point, timeout).await
+    }
+
+    /// True once daemon post-IPC plugin storage migrations have settled.
+    pub fn is_boot_migrations_settled(&self) -> bool {
+        self.manager.is_boot_migrations_settled()
+    }
+
+    /// Plugins that failed boot activation or migration on this runtime.
+    pub fn failed_boot_plugins(&self) -> Vec<crate::daemon::plugin_manager::FailedBootPlugin> {
+        self.manager.failed_boot_plugins()
     }
 
     /// True when the `identities` plugin is enabled and serving the persistent `inbox.db`.

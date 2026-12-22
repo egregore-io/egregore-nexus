@@ -175,6 +175,133 @@ pub async fn resolve_launch_account_with_runtime(
 ///    `envSet` / `envUnset` without ever overriding `HOME`.
 /// 2. When NO plugin provides `session.credentials` (zero-plugin stock Nexus), falls through to
 ///    the existing legacy `resolve_launch_account_binding` with identical behavior.
+fn accounts_provider_binding_tables(nexus_home: &Path, rt: &crate::daemon::plugin_runtime::PluginRuntime) -> Vec<String> {
+    let mut tables = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut plugin_ids: Vec<String> = rt
+        .failed_boot_plugins()
+        .into_iter()
+        .map(|f| f.plugin_id)
+        .collect();
+    if let Some(pid) = find_enabled_plugin_id_by_capability(nexus_home, "accounts.provider") {
+        plugin_ids.push(pid);
+    }
+    for pid in plugin_ids {
+        let Ok(Some(rec)) = get_plugin(nexus_home, &pid) else {
+            continue;
+        };
+        if !rec
+            .manifest
+            .capabilities
+            .iter()
+            .any(|cap| cap == "accounts.provider")
+        {
+            continue;
+        }
+        if let Some(storage) = rec.manifest.storage.as_ref() {
+            let prefix = storage.prefix.trim();
+            if !prefix.is_empty()
+                && prefix
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            {
+                let tbl = format!("{prefix}bindings");
+                if seen.insert(tbl.clone()) {
+                    tables.push(tbl);
+                }
+            }
+        }
+    }
+    tables
+}
+
+/// Check whether `(agent_id, canonical_harness)` has an attached account binding in either the
+/// core `account_bindings` table or any registered `accounts.provider` plugin's bindings table.
+/// Fails closed (`true`) on unexpected storage errors so an attached account is never silently bypassed.
+async fn agent_has_attached_account_binding(
+    store: &Store,
+    nexus_home: &Path,
+    rt: &crate::daemon::plugin_runtime::PluginRuntime,
+    agent_id: &str,
+    canonical_harness: &str,
+) -> bool {
+    match AccountBindings::new(store)
+        .get_one(agent_id, canonical_harness)
+        .await
+    {
+        Ok(Some(_)) => return true,
+        Ok(None) => {}
+        Err(_) => return true,
+    }
+    for table in accounts_provider_binding_tables(nexus_home, rt) {
+        let sql = format!(
+            "SELECT 1 FROM {table} WHERE agent_id = ?1 AND (harness = ?2 OR harness = '') LIMIT 1"
+        );
+        match store.conn.query(&sql, [agent_id, canonical_harness]).await {
+            Ok(mut rows) => match rows.next().await {
+                Ok(Some(_)) => return true,
+                Ok(None) => {}
+                Err(_) => return true,
+            },
+            Err(err) => {
+                let msg = err.to_string().to_ascii_lowercase();
+                if !msg.contains("no such table") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True only when boot migrations have settled and every failed boot plugin fencing
+/// `session.credentials` declares the `accounts.provider` capability (never bypassing arbitrary
+/// custom fail-closed credential plugins).
+fn failed_session_credentials_plugins_are_accounts_only(
+    nexus_home: &Path,
+    rt: &crate::daemon::plugin_runtime::PluginRuntime,
+) -> bool {
+    if !rt.is_boot_migrations_settled() {
+        return false;
+    }
+    let failed: Vec<_> = rt
+        .failed_boot_plugins()
+        .into_iter()
+        .filter(|f| {
+            f.fail_closed_points
+                .contains(&crate::cli::plugin_registry::ExtensionPointKind::SessionCredentials)
+        })
+        .collect();
+    if failed.is_empty() {
+        return false;
+    }
+    failed.iter().all(|f| {
+        get_plugin(nexus_home, &f.plugin_id)
+            .ok()
+            .flatten()
+            .is_some_and(|rec| {
+                rec.manifest
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == "accounts.provider")
+            })
+    })
+}
+
+async fn resolve_passthrough_launch_account(
+    store: &Store,
+    agent_id: &str,
+) -> ResolvedLaunchAccount {
+    let mut resolved = ResolvedLaunchAccount::default();
+    if let Ok(Some(agent_proxy)) = AccountBindings::new(store)
+        .get_agent_proxy_override(agent_id)
+        .await
+    {
+        apply_proxy_env_overrides(&mut resolved.env_overrides, Some(&agent_proxy));
+    }
+    resolved
+}
+
 pub async fn resolve_launch_account_with_proxy_context(
     store: &Store,
     nexus_home: &Path,
@@ -185,17 +312,40 @@ pub async fn resolve_launch_account_with_proxy_context(
     proxy_context: ProxyLaunchContext,
 ) -> Result<ResolvedLaunchAccount, NexusError> {
     if let Some(rt) = plugin_runtime {
-        // Never race ahead of post-IPC plugin storage migrations, and NEVER fall through to
-        // legacy host defaults if the boot barrier times out or if an enabled fail-closed
-        // `session.credentials` plugin failed boot migration/activation!
-        rt.wait_and_check_point_ready(
-            crate::cli::plugin_registry::ExtensionPointKind::SessionCredentials,
-            std::time::Duration::from_secs(30),
-        )
-        .await
-        .map_err(|err| NexusError::Invalid(err.message))?;
+        let eff_harness = canonical_harness_name(harness).unwrap_or(harness);
+        // Wait for post-IPC plugin storage migrations and verify fail-closed boot fences.
+        // If an `accounts.provider` plugin failed boot activation and this launch has NO attached
+        // account binding, pass through to the harness's own native sign-in and emit one clear
+        // actionable notice. Any launch with an attached account (or any non-provider fail-closed
+        // plugin failure) still fails closed without falling back to host login.
+        if let Err(fence_err) = rt
+            .wait_and_check_point_ready(
+                crate::cli::plugin_registry::ExtensionPointKind::SessionCredentials,
+                std::time::Duration::from_secs(30),
+            )
+            .await
+        {
+            if failed_session_credentials_plugins_are_accounts_only(nexus_home, rt) {
+                let has_attached = canonical_harness_name(harness).is_ok()
+                    && agent_has_attached_account_binding(store, nexus_home, rt, agent_id, eff_harness).await;
+                if !has_attached {
+                    let notice_key = format!("session.credentials:degraded:{}", fence_err.message);
+                    if rt.record_degraded_passthrough_notice_once(&notice_key) {
+                        tracing::warn!(
+                            target: nexus_common::STRUCTURED_EVENT_TARGET,
+                            event = "agent.launch.accounts_plugin_degraded_passthrough",
+                            agent_id = agent_id,
+                            harness = eff_harness,
+                            reason = %fence_err.message,
+                            "accounts provider plugin failed boot activation; passing unattached launch through to native harness sign-in (unlock your OS keyring or run 'nexus plugins list' for details)"
+                        );
+                    }
+                    return Ok(resolve_passthrough_launch_account(store, agent_id).await);
+                }
+            }
+            return Err(NexusError::Invalid(fence_err.message));
+        }
         if rt.has_enabled_point(crate::cli::plugin_registry::ExtensionPointKind::SessionCredentials) {
-            let eff_harness = canonical_harness_name(harness).unwrap_or(harness);
             let decision = resolve_launch_proxy_decision(eff_harness, rt, &proxy_context);
 
             if decision.plugin_has_proxy_cap && !decision.proxy_routing_enabled {
@@ -228,7 +378,7 @@ pub async fn resolve_launch_account_with_proxy_context(
                         || first_err.message.contains("broken pipe")
                         || first_err.message.contains("worker exited") =>
                 {
-                    // T-1864: Right after host reboot, the accounts plugin worker (e.g. waiting
+                    // Right after host reboot, the provider plugin worker (e.g. waiting
                     // for Secret Service keyring) can exit transiently on the very first call.
                     // Retry once after a short backoff before failing the relaunch.
                     tracing::warn!(
@@ -244,8 +394,54 @@ pub async fn resolve_launch_account_with_proxy_context(
                         .await
                         .map_err(|err| NexusError::Invalid(err.message))?
                 }
+                Err(err) if err.message.contains("no account bound or adopted") => {
+                    let has_attached = canonical_harness_name(harness).is_ok()
+                        && agent_has_attached_account_binding(store, nexus_home, rt, agent_id, eff_harness).await;
+                    if !has_attached {
+                        if rt.record_degraded_passthrough_notice_once(
+                            "session.credentials:passthrough_unattached",
+                        ) {
+                            tracing::info!(
+                                target: nexus_common::STRUCTURED_EVENT_TARGET,
+                                event = "agent.launch.accounts_passthrough_unattached",
+                                agent_id = agent_id,
+                                harness = eff_harness,
+                                "no accounts configured for harness; passing launch through to native harness sign-in"
+                            );
+                        }
+                        return Ok(resolve_passthrough_launch_account(store, agent_id).await);
+                    }
+                    return Err(NexusError::Invalid(err.message));
+                }
                 Err(err) => return Err(NexusError::Invalid(err.message)),
             };
+
+            if creds.passthrough
+                && creds.opaque_handle.is_none()
+                && creds.credential_scope_id.is_none()
+                && creds.env_overrides.is_empty()
+                && creds.env_set.is_empty()
+            {
+                let has_attached = canonical_harness_name(harness).is_ok()
+                    && agent_has_attached_account_binding(store, nexus_home, rt, agent_id, eff_harness).await;
+                if !has_attached {
+                    if rt.record_degraded_passthrough_notice_once(
+                        "session.credentials:passthrough_unattached",
+                    ) {
+                        tracing::info!(
+                            target: nexus_common::STRUCTURED_EVENT_TARGET,
+                            event = "agent.launch.accounts_passthrough_unattached",
+                            agent_id = agent_id,
+                            harness = eff_harness,
+                            "no accounts configured for harness; passing launch through to native harness sign-in"
+                        );
+                    }
+                    return Ok(resolve_passthrough_launch_account(store, agent_id).await);
+                }
+                return Err(NexusError::Invalid(format!(
+                    "bound {eff_harness} account for agent '{agent_id}' returned no credentials; refusing fallback to host login"
+                )));
+            }
 
             let binding_row = AccountBindings::new(store)
                 .get_one(agent_id, eff_harness)
