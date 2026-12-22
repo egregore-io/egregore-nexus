@@ -61,9 +61,13 @@ pub struct ProxyDeliveryEvent {
     /// Upstream HTTP status code when an HTTP response was received.
     #[serde(default)]
     pub status: Option<u16>,
-    /// Structured error class: `rate_limit` | `auth` | `overload` | `server_error` | `timeout` | `network`.
+    /// Structured error class: `rate_limit` | `local_contention` | `auth` | `overload` | `server_error` | `timeout` | `network`.
     #[serde(default)]
     pub error_kind: Option<String>,
+    /// True when the wait or backoff came from local per-account concurrency-slot contention rather
+    /// than an upstream provider error.
+    #[serde(default)]
+    pub local_contention: Option<bool>,
     /// Parsed `Retry-After` delay in milliseconds when provided by upstream.
     #[serde(default)]
     pub retry_after_ms: Option<u64>,
@@ -155,9 +159,147 @@ pub fn sanitize_model_id(raw: Option<&str>) -> Option<&str> {
     }
 }
 
+/// Returns whether `harness` is verified to retry generic HTTP 429 rate-limit responses
+/// internally (both headed and headless), so a retryable pre-byte 429 is never a failed turn:
+/// - `claude` (`claude-code`): verified in the installed CLI runtime (Anthropic SDK
+///   `RateLimitError` + `retry-after-ms` / `CLAUDE_CODE_MAX_RETRIES`) and in
+///   `claude-agent-acp`, which spawns the same CLI binary via `@anthropic-ai/claude-agent-sdk`.
+/// - `codex`: verified in the installed `codex-cli` binary (`request_max_retries` /
+///   `stream_max_retries` + `retry_after` backoff) for both headed TUI and headless
+///   `codex app-server` (`willRetry: true` handling in `nexus-harness-codex`).
+/// - `agy` / `antigravity`, `opencode`, `hermes`, `pi`, and unknown harnesses return `false`
+///   (unverified or known to rotate/stop on some 429s) so their existing behavior stays unchanged.
+pub fn harness_self_retries_rate_limit(harness: &str) -> bool {
+    matches!(
+        harness.trim().to_ascii_lowercase().as_str(),
+        "claude" | "claude-code" | "codex"
+    )
+}
+
+fn is_local_slot_contention(event: &ProxyDeliveryEvent) -> bool {
+    event.local_contention == Some(true)
+        || event
+            .error_kind
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|k| k.eq_ignore_ascii_case("local_contention"))
+}
+
+fn is_hard_quota_exhaustion(event: &ProxyDeliveryEvent) -> bool {
+    let kind_norm = event
+        .error_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    if matches!(
+        kind_norm.as_deref(),
+        Some("quota_exhausted" | "usage_limit" | "resource_exhausted")
+    ) {
+        return true;
+    }
+    let Some(reason_lower) = event
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+    else {
+        return false;
+    };
+    [
+        "quota_exhausted",
+        "resource_exhausted",
+        "quota exceeded",
+        "quota limit",
+        "capacity exhausted",
+        "exhausted your capacity",
+        "out of quota",
+        "insufficient_quota",
+        "usage_limit_reached",
+        "usage limit",
+        "billing_disabled",
+        "spending limit",
+        "credit balance",
+        "daily limit",
+        "weekly limit",
+        "5-hour",
+        "7-day",
+        "model_capacity_exhausted",
+        "quota will reset",
+        "resets at",
+    ]
+    .iter()
+    .any(|needle| reason_lower.contains(needle))
+}
+
+fn is_retryable_rate_limit_proxy_error(event: &ProxyDeliveryEvent) -> bool {
+    if event.kind.trim() != "proxy_error"
+        || event.mid_stream == Some(true)
+        || is_hard_quota_exhaustion(event)
+    {
+        return false;
+    }
+    let kind_norm = event
+        .error_kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    if kind_norm.as_deref() == Some("rate_limit") {
+        return true;
+    }
+    event.status == Some(429)
+        && !matches!(
+            kind_norm.as_deref(),
+            Some("auth" | "network" | "timeout" | "server_error" | "overload")
+        )
+}
+
+async fn resolve_verified_event_harness(
+    state: &AppState,
+    session_id: &SessionId,
+    event: &ProxyDeliveryEvent,
+) -> Option<String> {
+    if let Some(h) = event
+        .harness
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(h.to_string());
+    }
+    if let Ok(Some(row)) = Sessions::new(&state.store)
+        .find_by_session_id(session_id)
+        .await
+    {
+        if let Some(h) = row.agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(h.to_string());
+        }
+    }
+    if let Ok(Some(rt)) = nexus_store::repos::AgentRuntimes::new(&state.store)
+        .find_by_runtime_id(&session_id.0)
+        .await
+    {
+        let h = rt.harness.trim();
+        if !h.is_empty() {
+            return Some(h.to_string());
+        }
+    }
+    None
+}
+
 fn human_reason(event: &ProxyDeliveryEvent) -> Option<String> {
     if let Some(reason) = event.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return Some(reason.to_string());
+    }
+    if is_local_slot_contention(event) {
+        let secs = event
+            .retry_after_ms
+            .or(event.wait_ms)
+            .map(|ms| ms.div_ceil(1000).max(1))
+            .unwrap_or(1);
+        return Some(format!("local account concurrency slot busy; retry in {secs}s"));
     }
     if event.kind == "rate_limit_wait" {
         let secs = event
@@ -574,14 +716,156 @@ pub async fn ingest_proxy_event(
         });
     }
 
+    let ts = event.ts.unwrap_or_else(nexus_common::now);
+    let reason = human_reason(&event);
+
+    // Local per-account concurrency-slot contention is never an upstream provider error,
+    // never marks quota_exhausted, and never requeues prompts.
+    if is_local_slot_contention(&event) {
+        let trace_id = event
+            .trace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(nexus_common::new_trace_id);
+        let wait_ms = event.wait_ms.or(event.retry_after_ms).unwrap_or(0);
+        state
+            .activity_liveness
+            .record_proxy_request_seen(&resolved_session_id, ts);
+        tracing::info!(
+            target: "nexus::proxy",
+            event = "proxy.slot.contention",
+            outcome = "waiting",
+            event_kind = "rate_limit_wait",
+            delivery_tier = %tier,
+            delivery_state = "waiting",
+            trace_id = %trace_id,
+            session_id = %resolved_session_id,
+            agent_id = agent_id.as_deref().unwrap_or(""),
+            client_message_id = event.client_message_id.as_deref().unwrap_or(""),
+            provider = event.provider.as_deref().unwrap_or(""),
+            harness = event.harness.as_deref().unwrap_or(""),
+            account_ref = event.account_ref.as_deref().unwrap_or(""),
+            retry_count = event.retry_count.unwrap_or(0),
+            wait_ms = wait_ms,
+            retry_after_ms = ?event.retry_after_ms,
+            reason = reason.as_deref().unwrap_or("local account concurrency slot busy; retry in 1s"),
+            "proxy local concurrency slot contention reported to daemon"
+        );
+        let mut data = json!({
+            "kind": "rate_limit_wait",
+            "tier": tier,
+            "state": "waiting",
+            "sessionId": resolved_session_id,
+            "errorKind": "local_contention",
+            "localContention": true,
+            "ts": ts,
+        });
+        if let Some(map) = data.as_object_mut() {
+            if let Some(aid) = agent_id.as_ref() {
+                map.insert("agentId".into(), json!(aid));
+            }
+            if let Some(cid) = event.client_message_id.as_deref().filter(|s| !s.is_empty()) {
+                map.insert("clientMessageId".into(), json!(cid));
+            }
+            if let Some(provider) = event.provider.as_deref().filter(|s| !s.is_empty()) {
+                map.insert("provider".into(), json!(provider));
+            }
+            if let Some(harness) = event.harness.as_deref().filter(|s| !s.is_empty()) {
+                map.insert("harness".into(), json!(harness));
+            }
+            if let Some(account_ref) = event.account_ref.as_deref().filter(|s| !s.is_empty()) {
+                map.insert("accountRef".into(), json!(account_ref));
+            }
+            if let Some(tid) = event.trace_id.as_deref().filter(|s| !s.is_empty()) {
+                map.insert("traceId".into(), json!(tid));
+            }
+            if let Some(retry_after_ms) = event.retry_after_ms {
+                map.insert("retryAfterMs".into(), json!(retry_after_ms));
+            }
+            if let Some(retry_count) = event.retry_count {
+                map.insert("retryCount".into(), json!(retry_count));
+            }
+            if let Some(w_ms) = event.wait_ms {
+                map.insert("waitMs".into(), json!(w_ms));
+            }
+            if let Some(r) = reason.as_deref() {
+                map.insert("reason".into(), json!(r));
+            }
+        }
+        state
+            .ws
+            .emit(WsEvent::AgentUpdate {
+                session_id: SessionId(resolved_session_id.clone()),
+                kind: AgentUpdateKind::DeliveryStatus,
+                data,
+            })
+            .await;
+        return Ok(ProxyDeliveryEventAck {
+            accepted: true,
+            session_id: resolved_session_id,
+            state: "waiting".to_string(),
+            confirmed_by: tier,
+        });
+    }
+
+    // Retryable pre-byte 429 on a harness verified to retry rate limits internally is never
+    // a failed delivery, does not requeue, and does not mark quota_exhausted.
+    if is_retryable_rate_limit_proxy_error(&event) {
+        let resolved_sid = SessionId(resolved_session_id.clone());
+        let verified_harness = resolve_verified_event_harness(state, &resolved_sid, &event).await;
+        if let Some(h) = verified_harness
+            .as_deref()
+            .filter(|h| harness_self_retries_rate_limit(h))
+        {
+            let trace_id = event
+                .trace_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(nexus_common::new_trace_id);
+            state
+                .activity_liveness
+                .record_proxy_request_seen(&resolved_session_id, ts);
+            tracing::info!(
+                target: "nexus::proxy",
+                event = "proxy.rate_limit.self_retry",
+                outcome = "waiting",
+                event_kind = kind,
+                delivery_tier = %tier,
+                delivery_state = "waiting",
+                trace_id = %trace_id,
+                session_id = %resolved_session_id,
+                agent_id = agent_id.as_deref().unwrap_or(""),
+                client_message_id = event.client_message_id.as_deref().unwrap_or(""),
+                harness = h,
+                provider = event.provider.as_deref().unwrap_or(""),
+                account_ref = event.account_ref.as_deref().unwrap_or(""),
+                status = ?event.status,
+                error_kind = event.error_kind.as_deref().unwrap_or("rate_limit"),
+                retry_after_ms = ?event.retry_after_ms,
+                retry_count = event.retry_count.unwrap_or(0),
+                wait_ms = event.wait_ms.unwrap_or(0),
+                reason = reason.as_deref().unwrap_or("rate limited; harness retrying"),
+                "retryable 429 suppressed for self-retrying harness"
+            );
+            return Ok(ProxyDeliveryEventAck {
+                accepted: true,
+                session_id: resolved_session_id,
+                state: "waiting".to_string(),
+                confirmed_by: tier,
+            });
+        }
+    }
+
     let delivery_state = match kind {
         "input_seen" => "sent",
         "pact_recorded" => "in_context",
         "rate_limit_wait" => "waiting",
         _ => "failed",
     };
-    let ts = event.ts.unwrap_or_else(nexus_common::now);
-    let reason = human_reason(&event);
 
     if kind == "rate_limit_wait" {
         state
@@ -2030,5 +2314,394 @@ mod tests {
         .await
         .expect_err("non-operator must be rejected");
         assert_eq!(err.code, nexus_contracts::codes::FORBIDDEN);
+    }
+
+    async fn seed_test_session(
+        store: &nexus_store::Store,
+        agent_id: &str,
+        session_id: &str,
+        name: &str,
+        harness: &str,
+        transport: &str,
+    ) {
+        nexus_store::repos::Agents::new(store)
+            .create(nexus_store::repos::NewAgent {
+                agent_id: agent_id.into(),
+                project: "default".into(),
+                name: Some(name.into()),
+                default_harness: Some(harness.into()),
+                role: None,
+                tier: Some("agent".into()),
+                owner: None,
+            })
+            .await
+            .unwrap();
+        nexus_store::repos::AgentRuntimes::new(store)
+            .create(nexus_store::repos::NewAgentRuntime {
+                runtime_id: session_id.into(),
+                agent_id: agent_id.into(),
+                harness: harness.into(),
+                cwd: Some("/tmp".into()),
+                transport: Some(transport.into()),
+                presence: Some("busy".into()),
+                active: true,
+            })
+            .await
+            .unwrap();
+        Sessions::new(store)
+            .create(nexus_store::repos::NewSession {
+                session_id: SessionId(session_id.into()),
+                kind: "agent".into(),
+                name: Some(name.into()),
+                project: "default".into(),
+                client_key: None,
+                agent: Some(harness.into()),
+                role: None,
+                tier: "agent".into(),
+                harness_session_id: None,
+                cwd: Some("/tmp".into()),
+                transport: Some(transport.into()),
+            })
+            .await
+            .unwrap();
+        Sessions::new(store)
+            .set_agent_id(&SessionId(session_id.into()), agent_id)
+            .await
+            .unwrap();
+        Sessions::new(store)
+            .set_presence(
+                &SessionId(session_id.into()),
+                nexus_contracts::enums::Presence::Busy,
+            )
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn self_retry_rate_limit_matrix_matches_verified_harnesses() {
+        assert!(harness_self_retries_rate_limit("claude"));
+        assert!(harness_self_retries_rate_limit("claude-code"));
+        assert!(harness_self_retries_rate_limit("Claude"));
+        assert!(harness_self_retries_rate_limit("codex"));
+        assert!(!harness_self_retries_rate_limit("agy"));
+        assert!(!harness_self_retries_rate_limit("antigravity"));
+        assert!(!harness_self_retries_rate_limit("opencode"));
+        assert!(!harness_self_retries_rate_limit("hermes"));
+        assert!(!harness_self_retries_rate_limit("pi"));
+        assert!(!harness_self_retries_rate_limit(""));
+        assert!(!harness_self_retries_rate_limit("unknown"));
+    }
+
+    #[tokio::test]
+    async fn retryable_429_on_self_retrying_harnesses_is_not_failed_not_requeued_not_quota_exhausted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(
+            nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        store.migrate().await.unwrap();
+        let state = AppState::wire(store.clone(), &nexus_common::Config::default());
+        let operator = Caller {
+            agent_id: None,
+            session: SessionId("s_op".into()),
+            name: "operator".into(),
+            project: "default".into(),
+            tier: Tier::Admin,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        };
+
+        for (harness, provider, transport, pass_harness_on_event) in [
+            ("claude", "anthropic", "pty", true),
+            ("claude", "anthropic", "acp", true),
+            ("claude", "anthropic", "pty", false),
+            ("codex", "openai", "pty", true),
+            ("codex", "openai", "acp", true),
+        ] {
+            let sid_str = format!(
+                "s_self_retry_{harness}_{transport}_{}",
+                if pass_harness_on_event { "explicit" } else { "db" }
+            );
+            let aid_str = format!("a_{sid_str}");
+            let cid = format!("cmsg_{sid_str}");
+            let cmd_id = format!("cmd_{sid_str}");
+            let sid = SessionId(sid_str.clone());
+
+            seed_test_session(&store, &aid_str, &sid_str, &sid_str, harness, transport).await;
+
+            let commands = nexus_store::repos::CommandIntents::new(&store);
+            commands
+                .insert_pending(nexus_store::repos::NewCommandIntent {
+                    command_id: cmd_id.clone(),
+                    kind: nexus_store::command_kinds::harness::PROMPT.into(),
+                    project: "default".into(),
+                    caller_name: "operator".into(),
+                    caller_session_id: None,
+                    caller_agent_id: None,
+                    caller_runtime_id: None,
+                    caller_client_key: None,
+                    caller_principal_id: None,
+                    caller_kind: Some("human".into()),
+                    caller_tier: Some("admin".into()),
+                    idempotency_key: Some(cid.clone()),
+                    request_json: json!({
+                        "name": sid_str,
+                        "agentId": aid_str,
+                        "expectedSessionId": sid_str,
+                        "clientMessageId": cid,
+                        "message": "keep going"
+                    })
+                    .to_string(),
+                    created_at: 1_000,
+                })
+                .await
+                .unwrap();
+            commands
+                .mark_done(
+                    &cmd_id,
+                    &json!({"delivered": false, "accepted": true, "receipt": "transport_written", "sessionId": sid_str, "clientMessageId": cid}).to_string(),
+                    1_100,
+                )
+                .await
+                .unwrap();
+
+            let mut rx = state.ws.subscribe();
+            let reason = format!("{provider} rate limited (429); retry in 1s");
+            let ack = ingest_proxy_event(
+                &state,
+                &operator,
+                ProxyDeliveryEvent {
+                    kind: "proxy_error".into(),
+                    tier: Some("proxy".into()),
+                    agent_id: Some(aid_str.clone()),
+                    session_id: Some(sid_str.clone()),
+                    client_message_id: Some(cid.clone()),
+                    provider: Some(provider.into()),
+                    harness: if pass_harness_on_event {
+                        Some(harness.into())
+                    } else {
+                        None
+                    },
+                    status: Some(429),
+                    error_kind: Some("rate_limit".into()),
+                    retry_after_ms: Some(1_000),
+                    retry_count: Some(0),
+                    wait_ms: Some(30_000),
+                    mid_stream: Some(false),
+                    retries_exhausted: Some(false),
+                    reason: Some(reason),
+                    ts: Some(2_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("retryable 429 must be accepted");
+
+            assert!(ack.accepted);
+            assert_eq!(
+                ack.state, "waiting",
+                "self-retrying harness ({harness}/{transport}) must not report failed state"
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "self-retrying harness ({harness}/{transport}) must not emit a failed WS delivery event"
+            );
+            assert!(
+                crate::daemon::quota_exhausted::active_for_session(&sid).is_none(),
+                "retryable 429 on {harness}/{transport} must not mark quota_exhausted"
+            );
+            assert!(
+                !state.is_prompt_retry_held(&sid),
+                "retryable 429 on {harness}/{transport} must not place a provider recovery hold"
+            );
+            assert_eq!(
+                commands.get(&cmd_id).await.unwrap().unwrap().status,
+                "done",
+                "retryable 429 on {harness}/{transport} must not requeue the prompt"
+            );
+            let srow = Sessions::new(&store).find_by_session_id(&sid).await.unwrap().unwrap();
+            assert_ne!(srow.presence.as_deref(), Some("quota_exhausted"));
+        }
+    }
+
+    #[tokio::test]
+    async fn local_slot_contention_never_fails_or_sets_quota_even_for_unverified_harness() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(
+            nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        store.migrate().await.unwrap();
+        let state = AppState::wire(store.clone(), &nexus_common::Config::default());
+        let operator = Caller {
+            agent_id: None,
+            session: SessionId("s_op".into()),
+            name: "operator".into(),
+            project: "default".into(),
+            tier: Tier::Admin,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        };
+        let sid = SessionId("s_agy_local_slot".into());
+        seed_test_session(
+            &store,
+            "a_agy_local_slot",
+            &sid.0,
+            "agy-local-slot",
+            "agy",
+            "acp",
+        )
+        .await;
+
+        let mut rx = state.ws.subscribe();
+        let ack = ingest_proxy_event(
+            &state,
+            &operator,
+            ProxyDeliveryEvent {
+                kind: "rate_limit_wait".into(),
+                tier: Some("proxy".into()),
+                agent_id: Some("a_agy_local_slot".into()),
+                session_id: Some(sid.0.clone()),
+                provider: Some("google".into()),
+                harness: Some("agy".into()),
+                status: None,
+                error_kind: Some("local_contention".into()),
+                local_contention: Some(true),
+                retry_after_ms: Some(1_000),
+                retry_count: Some(0),
+                wait_ms: Some(30_000),
+                reason: Some("local account concurrency slot busy; retry in 1s".into()),
+                ts: Some(3_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("local contention event must succeed");
+
+        assert_eq!(ack.state, "waiting");
+        assert!(crate::daemon::quota_exhausted::active_for_session(&sid).is_none());
+        let emitted = rx.recv().await.expect("expected waiting notification");
+        let params = emitted.params.expect("params");
+        assert_eq!(params["data"]["kind"], "rate_limit_wait");
+        assert_eq!(params["data"]["state"], "waiting");
+        assert_eq!(params["data"]["errorKind"], "local_contention");
+        assert_eq!(params["data"]["localContention"], true);
+    }
+
+    #[tokio::test]
+    async fn hard_quota_mid_stream_and_unverified_harness_429_still_report_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(
+            nexus_store::Store::open(dir.path().join("nexus.db").to_str().unwrap())
+                .await
+                .unwrap(),
+        );
+        store.migrate().await.unwrap();
+        let state = AppState::wire(store.clone(), &nexus_common::Config::default());
+        let operator = Caller {
+            agent_id: None,
+            session: SessionId("s_op".into()),
+            name: "operator".into(),
+            project: "default".into(),
+            tier: Tier::Admin,
+            locality: Locality::Local,
+            access: None,
+            principal_id: None,
+        };
+
+        // 1. Hard quota exhaustion on Claude still marks quota_exhausted and fails.
+        let sid_quota = SessionId("s_claude_hard_quota".into());
+        seed_test_session(
+            &store,
+            "a_claude_quota",
+            &sid_quota.0,
+            "claude-quota",
+            "claude",
+            "pty",
+        )
+        .await;
+        let ack_quota = ingest_proxy_event(
+            &state,
+            &operator,
+            ProxyDeliveryEvent {
+                kind: "proxy_error".into(),
+                agent_id: Some("a_claude_quota".into()),
+                session_id: Some(sid_quota.0.clone()),
+                provider: Some("anthropic".into()),
+                harness: Some("claude".into()),
+                status: Some(429),
+                error_kind: Some("rate_limit".into()),
+                reason: Some("Anthropic 5-hour usage limit reached; quota exhausted, resets at 6:00 PM".into()),
+                ts: Some(4_000),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack_quota.state, "failed");
+        assert!(crate::daemon::quota_exhausted::active_for_session(&sid_quota).is_some());
+        crate::daemon::quota_exhausted::clear_tracked_only(&sid_quota);
+
+        // 2. Mid-stream failure on Claude still reports failed.
+        let sid_mid = SessionId("s_claude_midstream".into());
+        let mut rx_mid = state.ws.subscribe();
+        let ack_mid = ingest_proxy_event(
+            &state,
+            &operator,
+            ProxyDeliveryEvent {
+                kind: "proxy_error".into(),
+                session_id: Some(sid_mid.0.clone()),
+                provider: Some("anthropic".into()),
+                harness: Some("claude".into()),
+                status: Some(429),
+                error_kind: Some("rate_limit".into()),
+                mid_stream: Some(true),
+                ts: Some(4_100),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack_mid.state, "failed");
+        let emitted_mid = rx_mid.recv().await.expect("expected mid-stream WS failure");
+        assert_eq!(emitted_mid.params.unwrap()["data"]["midStream"], true);
+        crate::daemon::quota_exhausted::clear_tracked_only(&sid_mid);
+
+        // 3. Unverified harness (agy) keeps existing upstream 429 behavior unchanged.
+        let sid_agy = SessionId("s_agy_upstream_429".into());
+        seed_test_session(
+            &store,
+            "a_agy_429",
+            &sid_agy.0,
+            "agy-429",
+            "agy",
+            "acp",
+        )
+        .await;
+        let ack_agy = ingest_proxy_event(
+            &state,
+            &operator,
+            ProxyDeliveryEvent {
+                kind: "proxy_error".into(),
+                agent_id: Some("a_agy_429".into()),
+                session_id: Some(sid_agy.0.clone()),
+                provider: Some("google".into()),
+                harness: Some("agy".into()),
+                status: Some(429),
+                error_kind: Some("rate_limit".into()),
+                retry_after_ms: Some(1_000),
+                ts: Some(4_200),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack_agy.state, "failed");
+        assert!(crate::daemon::quota_exhausted::active_for_session(&sid_agy).is_some());
+        crate::daemon::quota_exhausted::clear_tracked_only(&sid_agy);
     }
 }
