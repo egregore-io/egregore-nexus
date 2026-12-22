@@ -3498,11 +3498,40 @@ impl AcpEngine {
     /// Build a CLI probe with the same provider homes, identity scrubbing and cwd as ACP.
     /// The caller supplies probe arguments; never forward ACP arguments to a version check.
     pub fn cli_probe(&self, program: &str, cmd: &HarnessCommand) -> Command {
+        if cfg!(windows) && nexus_harness_core::is_windows_batch_shim(std::path::Path::new(program))
+        {
+            if let Ok(spec @ nexus_harness_core::WindowsCommandLaunch::Direct { .. }) =
+                nexus_harness_core::resolve_windows_cmd_launch_spec(
+                    program,
+                    &[],
+                    cmd.cwd.as_deref().map(std::path::Path::new),
+                    &cmd.env,
+                    true,
+                )
+            {
+                return self.child_command_from_spec(&spec, cmd);
+            }
+        }
         self.child_command(program, cmd)
+    }
+
+    fn child_command_from_spec(
+        &self,
+        spec: &nexus_harness_core::WindowsCommandLaunch,
+        cmd: &HarnessCommand,
+    ) -> Command {
+        let mut command = Command::from(nexus_harness_core::build_std_command(spec));
+        self.configure_child_command(&mut command, cmd);
+        command
     }
 
     fn child_command(&self, program: &str, cmd: &HarnessCommand) -> Command {
         let mut command = Command::new(program);
+        self.configure_child_command(&mut command, cmd);
+        command
+    }
+
+    fn configure_child_command(&self, command: &mut Command, cmd: &HarnessCommand) {
         #[cfg(target_os = "linux")]
         // SAFETY: the keyring helper issues one async-signal-safe SYS_keyctl syscall.
         unsafe {
@@ -3513,7 +3542,7 @@ impl AcpEngine {
         }
         // Reapply only the launch's explicit runtime identity and provider home, never a
         // stale Nexus identity from the daemon or the operator shell.
-        scrub_inherited_identity_env(&mut command);
+        scrub_inherited_identity_env(command);
         for key in &self.env_remove {
             command.env_remove(key);
         }
@@ -3521,7 +3550,6 @@ impl AcpEngine {
             command.env(key, value);
         }
         command.kill_on_drop(true);
-        command
     }
 
     /// Spawn `cmd`, wire the SDK client over its stdio, and complete the ACP `initialize`
@@ -3549,13 +3577,12 @@ impl AcpEngine {
             .map(|(_, v)| v.as_str())
             .filter(|v| !v.is_empty())
             .unwrap_or(harness_label);
-        let (spawn_program, spawn_args) =
+        let spawn_spec =
             resolve_acp_spawn_command(scope_label, cmd, &self.memory_limits).await?;
 
         let preview = cmd.preview();
-        let mut command = self.child_command(&spawn_program, cmd);
+        let mut command = self.child_command_from_spec(&spawn_spec, cmd);
         command
-            .args(&spawn_args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -7195,7 +7222,7 @@ async fn resolve_acp_spawn_command(
     harness_label: &str,
     cmd: &HarnessCommand,
     limits: &nexus_common::ScopeMemoryLimits,
-) -> Result<(String, Vec<String>), NexusError> {
+) -> Result<nexus_harness_core::WindowsCommandLaunch, NexusError> {
     validate_acp_scope_memory_limits(limits)?;
     if !limits.is_empty() {
         if let Some((program, args)) =
@@ -7210,10 +7237,17 @@ async fn resolve_acp_spawn_command(
             .await
             .map_err(NexusError::Adapter)?
         {
-            return Ok((program, args));
+            return Ok(nexus_harness_core::WindowsCommandLaunch::Direct { program, args });
         }
     }
-    Ok((cmd.program.clone(), cmd.args.clone()))
+    nexus_harness_core::resolve_windows_cmd_launch_spec(
+        &cmd.program,
+        &cmd.args,
+        cmd.cwd.as_deref().map(std::path::Path::new),
+        &cmd.env,
+        cfg!(windows),
+    )
+    .map_err(NexusError::Adapter)
 }
 
 #[cfg(all(test))]

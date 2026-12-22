@@ -288,10 +288,20 @@ impl ClaudeAdapter {
         if let Ok(executable) =
             resolve_claude_code_executable_in_context(launch_cwd, &command.env)
         {
+            // On Windows, Node 24's child_process.spawn without shell:true rejects `.cmd` shims
+            // with EINVAL. Unwrap npm `claude.cmd` to its target JS entry when present so
+            // `@anthropic-ai/claude-agent-sdk` receives a spawnable `.js`/`.exe` path.
+            let sdk_executable = if cfg!(windows)
+                && nexus_harness_core::is_windows_batch_shim(&executable)
+            {
+                nexus_harness_core::unwrap_npm_cmd_shim_target(&executable).unwrap_or(executable)
+            } else {
+                executable
+            };
             set_env_var(
                 &mut command.env,
                 CLAUDE_CODE_EXECUTABLE_ENV,
-                executable.to_string_lossy().into_owned(),
+                sdk_executable.to_string_lossy().into_owned(),
             );
         }
         let mut adapter = Self::with_command_and_context(command, ctx);
@@ -1547,9 +1557,17 @@ pub async fn verify_claude_code_executable_in_context(
     let reap_slice = (timeout / 5).min(Duration::from_millis(50));
     let work_deadline = deadline - reap_slice;
 
-    let mut cmd = tokio::process::Command::new(executable);
-    cmd.arg("--version")
-        .stdin(Stdio::null())
+    let version_args = vec!["--version".to_string()];
+    let launch_spec = nexus_harness_core::resolve_windows_cmd_launch_spec(
+        &executable.to_string_lossy(),
+        &version_args,
+        cwd,
+        env,
+        cfg!(windows),
+    )
+    .map_err(NexusError::Adapter)?;
+    let mut cmd = tokio::process::Command::from(nexus_harness_core::build_std_command(&launch_spec));
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(false);

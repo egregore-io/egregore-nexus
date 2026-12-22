@@ -248,8 +248,18 @@ pub async fn discover() -> Option<ModelCatalog> {
     let executable =
         nexus_harness_core::resolve_harness_executable_in_context(crate::HARNESS_ID, None, &[])
             .ok()?;
-    let mut command = tokio::process::Command::new(executable);
-    command.arg("models").kill_on_drop(true);
+    let model_args = vec!["models".to_string()];
+    let launch_spec = nexus_harness_core::resolve_windows_cmd_launch_spec(
+        &executable.to_string_lossy(),
+        &model_args,
+        None,
+        &[],
+        cfg!(windows),
+    )
+    .ok()?;
+    let mut command =
+        tokio::process::Command::from(nexus_harness_core::build_std_command(&launch_spec));
+    command.kill_on_drop(true);
     let output = tokio::time::timeout(Duration::from_secs(12), command.output())
         .await
         .ok()?

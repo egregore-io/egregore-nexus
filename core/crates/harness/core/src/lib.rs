@@ -29,12 +29,15 @@ pub use hooks::{
     HOOK_CONTRACT_SCHEMA_VERSION, MAX_SYNCHRONOUS_HOOK_DEADLINE_MS,
 };
 pub use native_executable::{
-    first_non_empty_env_in_context, harness_bin_env_vars, is_executable_file,
-    native_acp_adapter_names, resolve_acp_cmd_override, resolve_executable_in_context,
+    build_std_command, first_non_empty_env_in_context, harness_bin_env_vars, is_executable_file,
+    is_windows_batch_shim, native_acp_adapter_names, native_harness_program_candidates,
+    resolve_acp_cmd_override, resolve_executable_in_context,
     resolve_explicit_override_in_context, resolve_harness_executable_in_context,
     resolve_opencode_executable, resolve_opencode_executable_for,
-    resolve_opencode_executable_in_context, OpenCodeNativeTarget, AGY_BIN_ENV_VARS,
-    CLAUDE_BIN_ENV_VARS, CODEX_BIN_ENV_VARS, HERMES_BIN_ENV_VARS, OPENCODE_BIN_ENV_VARS,
+    resolve_opencode_executable_in_context, resolve_windows_cmd_launch,
+    resolve_windows_cmd_launch_spec, unwrap_npm_cmd_shim_target, OpenCodeNativeTarget,
+    WindowsCommandLaunch, AGY_BIN_ENV_VARS, CLAUDE_BIN_ENV_VARS, CODEX_BIN_ENV_VARS,
+    HERMES_BIN_ENV_VARS, OPENCODE_BIN_ENV_VARS,
 };
 pub use native_resume::{
     select_exact_native_resume_key, NativeResumeEvidence, NativeResumePlan, NativeResumeStore,

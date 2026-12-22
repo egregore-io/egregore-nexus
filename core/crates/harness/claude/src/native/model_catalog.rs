@@ -193,21 +193,33 @@ pub async fn discover_with_timeout(
 ) -> Option<ModelCatalog> {
     let executable =
         crate::resolve_claude_code_executable_in_context(ctx.cwd.as_deref(), &ctx.env).ok()?;
-    let mut command = tokio::process::Command::new(&executable);
+    let probe_args: Vec<String> = [
+        "--print",
+        "--verbose",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--no-session-persistence",
+        "--disable-slash-commands",
+        "--strict-mcp-config",
+        "--settings",
+        PROBE_SETTINGS_JSON,
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let launch_spec = nexus_harness_core::resolve_windows_cmd_launch_spec(
+        &executable.to_string_lossy(),
+        &probe_args,
+        ctx.cwd.as_deref(),
+        &ctx.env,
+        cfg!(windows),
+    )
+    .ok()?;
+    let mut command =
+        tokio::process::Command::from(nexus_harness_core::build_std_command(&launch_spec));
     command
-        .args([
-            "--print",
-            "--verbose",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--no-session-persistence",
-            "--disable-slash-commands",
-            "--strict-mcp-config",
-            "--settings",
-            PROBE_SETTINGS_JSON,
-        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

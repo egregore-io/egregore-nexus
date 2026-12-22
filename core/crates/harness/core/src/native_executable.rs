@@ -270,6 +270,323 @@ pub fn resolve_executable_in_context(
     ))
 }
 
+/// Return the ordered executable filename candidates for a built-in harness token on `platform`.
+///
+/// On Unix this is always the single native binary name. On Windows, `claude` and `agy` prefer a
+/// native `.exe` and fall back to npm's `.cmd` shim when installed globally via npm.
+pub fn native_harness_program_candidates(
+    harness: &str,
+    platform: NativeProcessPlatform,
+) -> Vec<&'static str> {
+    match (harness, platform) {
+        ("claude", NativeProcessPlatform::Windows) => vec!["claude.exe", "claude.cmd"],
+        ("agy", NativeProcessPlatform::Windows) => vec!["agy.exe", "agy.cmd"],
+        _ => native_harness_program(harness, platform)
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// Return whether `path` has a Windows batch shim extension (`.cmd` or `.bat`, case-insensitive).
+pub fn is_windows_batch_shim(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+const MAX_WINDOWS_SHIM_BYTES: u64 = 16 * 1024;
+
+fn strip_dp0_prefix(token: &str) -> Option<&str> {
+    let lower = token.to_ascii_lowercase();
+    for prefix in ["%~dp0\\", "%~dp0/", "%dp0%\\", "%dp0%/"] {
+        if lower.starts_with(prefix) {
+            return Some(&token[prefix.len()..]);
+        }
+    }
+    None
+}
+
+fn is_node_binary_token(token: &str) -> bool {
+    let Some(name) = token.trim().rsplit(['/', '\\']).next() else {
+        return true;
+    };
+    name.is_empty()
+        || name.eq_ignore_ascii_case("node")
+        || name.eq_ignore_ascii_case("node.exe")
+        || name.eq_ignore_ascii_case("nodejs")
+        || name.eq_ignore_ascii_case("nodejs.exe")
+}
+
+fn collect_windows_cmd_tokens(content: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let bytes = content.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            if i > start {
+                tokens.push(&content[start..i]);
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+        } else {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i > start {
+                tokens.push(&content[start..i]);
+            }
+        }
+    }
+    tokens
+}
+
+/// Unwrap a Windows npm `.cmd`/`.bat` shim to its referenced relative `node_modules` target
+/// file when present on disk.
+pub fn unwrap_npm_cmd_shim_target(shim_path: &Path) -> Option<PathBuf> {
+    let meta = std::fs::metadata(shim_path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_WINDOWS_SHIM_BYTES {
+        return None;
+    }
+    let shim_dir = shim_path.parent()?;
+    let content = std::fs::read_to_string(shim_path).ok()?;
+    for token in collect_windows_cmd_tokens(&content) {
+        let rel = if let Some(after) = strip_dp0_prefix(token) {
+            after
+        } else {
+            let lower = token.to_ascii_lowercase();
+            if lower.starts_with("node_modules/") || lower.starts_with("node_modules\\") {
+                token
+            } else if lower.starts_with("./node_modules/")
+                || lower.starts_with(".\\node_modules\\")
+                || lower.starts_with("./node_modules\\")
+                || lower.starts_with(".\\node_modules/")
+            {
+                &token[2..]
+            } else {
+                continue;
+            }
+        };
+        let cleaned = rel.trim();
+        if cleaned.is_empty() || cleaned.contains('%') || is_node_binary_token(cleaned) {
+            continue;
+        }
+        let mut candidate = shim_dir.to_path_buf();
+        let mut pushed = false;
+        for seg in cleaned.split(['/', '\\']) {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    candidate.push("..");
+                    pushed = true;
+                }
+                other => {
+                    candidate.push(other);
+                    pushed = true;
+                }
+            }
+        }
+        if pushed && candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_node_exe_for_shim(
+    shim_dir: &Path,
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+) -> Option<PathBuf> {
+    let local_node = shim_dir.join("node.exe");
+    if local_node.is_file() {
+        return Some(canonical_absolute_executable(local_node));
+    }
+    resolve_executable_in_context("node", &["node.exe", "node"], &[], cwd, env).ok()
+}
+
+fn has_unsafe_cmd_chars(value: &str) -> bool {
+    value.chars().any(|c| {
+        matches!(
+            c,
+            '\0' | '\r' | '\n' | '%' | '!' | '"' | '&' | '|' | '<' | '>' | '^'
+        )
+    })
+}
+
+/// Platform-safe launch plan produced by [`resolve_windows_cmd_launch_spec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WindowsCommandLaunch {
+    /// Direct process execution (no shell): used on Unix, for `.exe` binaries, and for
+    /// unwrapped npm `.cmd` shims (`node.exe <script.js> ...`).
+    Direct { program: String, args: Vec<String> },
+    /// Strictly validated `cmd.exe /d /s /c` fallback for non-npm `.cmd`/`.bat` shims.
+    /// `raw_command_line` MUST be passed via `CommandExt::raw_arg` on Windows so MSVCRT does
+    /// not backslash-escape the outer/inner quotes.
+    CmdExe {
+        comspec: String,
+        raw_command_line: String,
+    },
+}
+
+/// Build a `std::process::Command` from a [`WindowsCommandLaunch`], using `CommandExt::raw_arg`
+/// on Windows for `CmdExe` so `cmd.exe /d /s /c` receives unescaped quotes.
+pub fn build_std_command(spec: &WindowsCommandLaunch) -> std::process::Command {
+    match spec {
+        WindowsCommandLaunch::Direct { program, args } => {
+            let mut cmd = std::process::Command::new(program);
+            cmd.args(args);
+            cmd
+        }
+        WindowsCommandLaunch::CmdExe {
+            comspec,
+            raw_command_line,
+        } => {
+            let mut cmd = std::process::Command::new(comspec);
+            cmd.args(["/d", "/s", "/c"]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt as _;
+                cmd.raw_arg(raw_command_line);
+            }
+            #[cfg(not(windows))]
+            {
+                cmd.arg(raw_command_line);
+            }
+            cmd
+        }
+    }
+}
+
+fn build_safe_cmd_exe_fallback(
+    program: &str,
+    args: &[String],
+    env: &[(String, String)],
+) -> Result<WindowsCommandLaunch, String> {
+    if has_unsafe_cmd_chars(program) {
+        return Err(format!(
+            "refusing to launch Windows batch shim with unsafe shell characters in program path: {program:?}"
+        ));
+    }
+    for arg in args {
+        if has_unsafe_cmd_chars(arg) {
+            return Err(
+                "refusing to launch Windows batch shim with unsafe shell characters (NUL/CR/LF/%/!/\"/&/|/</>/^) in argument"
+                    .to_string(),
+            );
+        }
+    }
+    let comspec = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k.eq_ignore_ascii_case("COMSPEC"))
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::env::var("COMSPEC")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or_else(|| "cmd.exe".to_string());
+
+    let mut command_line = String::from("\"\"");
+    command_line.push_str(program);
+    command_line.push('"');
+    for arg in args {
+        command_line.push_str(" \"");
+        command_line.push_str(arg);
+        command_line.push('"');
+    }
+    command_line.push('"');
+    Ok(WindowsCommandLaunch::CmdExe {
+        comspec,
+        raw_command_line: command_line,
+    })
+}
+
+/// Prepare a [`WindowsCommandLaunch`] for spawning on `windows`, unwrapping npm `.cmd`/`.bat`
+/// shims directly into `node.exe <script>` (or a direct `.exe` target) to avoid `cmd.exe` shell
+/// parsing altogether, and falling back to strictly-validated `cmd.exe /d /s /c` (with
+/// `raw_arg` on Windows) only for non-npm batch shims.
+///
+/// On Unix (`windows == false`) or for non-`.cmd`/`.bat` executables, returns `Direct` unchanged.
+pub fn resolve_windows_cmd_launch_spec(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+    windows: bool,
+) -> Result<WindowsCommandLaunch, String> {
+    let path = Path::new(program);
+    if !windows || !is_windows_batch_shim(path) {
+        return Ok(WindowsCommandLaunch::Direct {
+            program: program.to_string(),
+            args: args.to_vec(),
+        });
+    }
+    if let Some(target) = unwrap_npm_cmd_shim_target(path) {
+        let ext = target
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if ext == "exe" {
+            return Ok(WindowsCommandLaunch::Direct {
+                program: target.to_string_lossy().into_owned(),
+                args: args.to_vec(),
+            });
+        }
+        if matches!(ext.as_str(), "js" | "mjs" | "cjs") {
+            let shim_dir = path.parent().unwrap_or_else(|| Path::new("."));
+            if let Some(node_exe) = resolve_node_exe_for_shim(shim_dir, cwd, env) {
+                let mut unwrapped_args = Vec::with_capacity(args.len() + 1);
+                unwrapped_args.push(target.to_string_lossy().into_owned());
+                unwrapped_args.extend(args.iter().cloned());
+                return Ok(WindowsCommandLaunch::Direct {
+                    program: node_exe.to_string_lossy().into_owned(),
+                    args: unwrapped_args,
+                });
+            }
+        }
+    }
+    build_safe_cmd_exe_fallback(program, args, env)
+}
+
+/// Convenience wrapper returning `(program, args)` for callers that only need argv inspection.
+/// Spawn callers should prefer [`resolve_windows_cmd_launch_spec`] + [`build_std_command`] so
+/// `CmdExe` uses `CommandExt::raw_arg` on Windows.
+pub fn resolve_windows_cmd_launch(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+    windows: bool,
+) -> Result<(String, Vec<String>), String> {
+    match resolve_windows_cmd_launch_spec(program, args, cwd, env, windows)? {
+        WindowsCommandLaunch::Direct { program, args } => Ok((program, args)),
+        WindowsCommandLaunch::CmdExe {
+            comspec,
+            raw_command_line,
+        } => Ok((
+            comspec,
+            vec!["/d".into(), "/s".into(), "/c".into(), raw_command_line],
+        )),
+    }
+}
+
 /// Resolve the user's installed executable for a built-in harness token (`claude`, `codex`,
 /// `opencode`, `agy`, `hermes`) in the intended launch context (`cwd` + `env`).
 pub fn resolve_harness_executable_in_context(
@@ -277,10 +594,12 @@ pub fn resolve_harness_executable_in_context(
     cwd: Option<&Path>,
     env: &[(String, String)],
 ) -> Result<PathBuf, String> {
-    let program = native_harness_program(harness, NativeProcessPlatform::current())
-        .ok_or_else(|| format!("harness `{harness}` has no built-in native executable"))?;
+    let candidates = native_harness_program_candidates(harness, NativeProcessPlatform::current());
+    if candidates.is_empty() {
+        return Err(format!("harness `{harness}` has no built-in native executable"));
+    }
     let overrides = harness_bin_env_vars(harness);
-    resolve_executable_in_context(harness, &[program], overrides, cwd, env)
+    resolve_executable_in_context(harness, &candidates, overrides, cwd, env)
 }
 
 /// Native OpenCode package target selected for the host OS and architecture.
@@ -599,5 +918,122 @@ fn not_found_message(target: OpenCodeNativeTarget, requested: Option<&str>) -> S
         format!(
             "OpenCode executable{requested} was not found on PATH; install opencode-ai or set NEXUS_OPENCODE_BIN"
         )
+    }
+}
+
+#[cfg(test)]
+mod windows_cmd_tests {
+    use super::*;
+
+    #[test]
+    fn candidates_include_cmd_fallback_for_claude_and_agy_on_windows_only() {
+        assert_eq!(
+            native_harness_program_candidates("claude", NativeProcessPlatform::Windows),
+            vec!["claude.exe", "claude.cmd"]
+        );
+        assert_eq!(
+            native_harness_program_candidates("agy", NativeProcessPlatform::Windows),
+            vec!["agy.exe", "agy.cmd"]
+        );
+        assert_eq!(
+            native_harness_program_candidates("claude", NativeProcessPlatform::Unix),
+            vec!["claude"]
+        );
+        assert_eq!(
+            native_harness_program_candidates("agy", NativeProcessPlatform::Unix),
+            vec!["agy"]
+        );
+        assert_eq!(
+            native_harness_program_candidates("codex", NativeProcessPlatform::Windows),
+            vec!["codex.exe"]
+        );
+    }
+
+    #[test]
+    fn npm_cmd_shim_unwraps_directly_to_node_exe_without_shell() {
+        let dir = std::env::temp_dir().join(format!("nexus-cmd-shim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cli_dir = dir.join("node_modules").join("@anthropic-ai").join("claude-code");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        let cli_js = cli_dir.join("cli.js");
+        std::fs::write(&cli_js, "console.log('ok');\n").unwrap();
+        let node_exe = dir.join("node.exe");
+        std::fs::write(&node_exe, "fake-node").unwrap();
+        let shim = dir.join("claude.cmd");
+        std::fs::write(
+            &shim,
+            "@ECHO off\r\n\"%~dp0\\node.exe\" \"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\cli.js\" %*\r\n",
+        )
+        .unwrap();
+
+        let args = vec!["--version".to_string(), "a & calc %TEMP%".to_string()];
+        let (prog, resolved_args) = resolve_windows_cmd_launch(
+            &shim.to_string_lossy(),
+            &args,
+            None,
+            &[],
+            true,
+        )
+        .expect("npm shim must unwrap directly to node.exe");
+        assert!(prog.ends_with("node.exe"), "prog={prog}");
+        assert_eq!(resolved_args.len(), 3);
+        assert!(resolved_args[0].ends_with("cli.js"));
+        assert_eq!(resolved_args[1], "--version");
+        assert_eq!(resolved_args[2], "a & calc %TEMP%");
+
+        // On Unix (windows=false), launch is left untouched.
+        let (unix_prog, unix_args) =
+            resolve_windows_cmd_launch(&shim.to_string_lossy(), &args, None, &[], false).unwrap();
+        assert_eq!(unix_prog, shim.to_string_lossy());
+        assert_eq!(unix_args, args);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_npm_cmd_fallback_quotes_safely_and_refuses_shell_injection() {
+        let env = vec![("COMSPEC".to_string(), r"C:\Windows\System32\cmd.exe".to_string())];
+        let (prog, args) = resolve_windows_cmd_launch(
+            r"C:\Tools\agy.cmd",
+            &["acp".to_string(), "--cwd".to_string(), r"C:\My Projects\demo".to_string()],
+            None,
+            &env,
+            true,
+        )
+        .expect("clean args must succeed");
+        assert_eq!(prog, r"C:\Windows\System32\cmd.exe");
+        assert_eq!(
+            args,
+            vec![
+                "/d",
+                "/s",
+                "/c",
+                r#"""C:\Tools\agy.cmd" "acp" "--cwd" "C:\My Projects\demo"""#,
+            ]
+        );
+
+        for bad in [
+            "foo\nbar",
+            "foo\rbar",
+            "foo\0bar",
+            "%USERPROFILE%",
+            "!SECRET!",
+            "a\"b",
+            "a & calc",
+            "a | calc",
+            "a > out",
+            "a < in",
+            "a ^ b",
+        ] {
+            let err = resolve_windows_cmd_launch_spec(
+                r"C:\Tools\agy.cmd",
+                &[bad.to_string()],
+                None,
+                &env,
+                true,
+            )
+            .expect_err("unsafe cmd.exe metacharacter must be refused");
+            assert!(err.contains("unsafe shell characters"), "err={err}");
+        }
     }
 }
