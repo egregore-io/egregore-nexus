@@ -51,10 +51,29 @@ export function isAgentMember(member: Pick<MemberRow, "kind" | "agent">): boolea
   }
 }
 
+/** Canonical T-940 kind (`agent | human | system`), mapping legacy `notification -> system` and `app -> human`. */
+export function canonicalKind(kind: Kind): Kind.Agent | Kind.Human | Kind.System {
+  switch (kind) {
+    case Kind.Agent:
+      return Kind.Agent;
+    case Kind.Human:
+    case Kind.App:
+      return Kind.Human;
+    case Kind.System:
+    case Kind.Notification:
+      return Kind.System;
+  }
+}
+
+export function isSystemKind(kind: Kind | string | undefined): boolean {
+  return kind === Kind.System || kind === Kind.Notification;
+}
+
 function parseNature(value: unknown): Kind {
   switch (value) {
     case Kind.Agent:
     case Kind.Human:
+    case Kind.System:
     case Kind.Notification:
     case Kind.App:
       return value;

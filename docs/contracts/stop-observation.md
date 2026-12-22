@@ -113,7 +113,7 @@ ACP response timestamp was not retained, so it is not an end-to-end idle measure
 Source controls and simulated-clock scheduling tests do not establish live latency. The
 target is well under 300 ms from UI Stop to authoritative idle display; it must be checked
 from paired release logs after qualification. Antigravity remains log-only on an existing
-agent, with Owner pressing Stop after installation. One normal disposable Codex session is
+agent, with the operator pressing Stop after installation. One normal disposable Codex session is
 authorized for a separate timing pair, using ordinary Nexus launch and existing auth,
 without copying credential files; its exact runtime window and cleanup remain separate
 from source qualification. No live latency result is claimed by this source change.

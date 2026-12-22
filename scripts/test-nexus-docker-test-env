@@ -37,8 +37,8 @@ for default in 6 8g 1024 4551; do
   grep -Fq "default: $default" "$TMP/help"
 done
 grep -Fq 'binutils' "$SCRIPT_DIR/../tools/docker/nexus-test.Dockerfile"
-NPM_CONFIG_CACHE="$TMP/npm-cache" "$SCRIPT_DIR/test-nexus-v015-scoped-registry"
-"$SCRIPT_DIR/test-nexus-v015-stage-harnesses"
+NPM_CONFIG_CACHE="$TMP/npm-cache" "$SCRIPT_DIR/test-nexus-scoped-registry"
+"$SCRIPT_DIR/test-nexus-stage-harnesses"
 
 # Preserve standalone topology and read-only host credential mounts.
 for token in \

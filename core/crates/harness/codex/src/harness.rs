@@ -54,6 +54,7 @@ pub struct CodexAdapter {
     ctx: LaunchCtx,
     preparation_error: Option<String>,
     require_model_catalog: bool,
+    codex_state_sync: Option<(std::path::PathBuf, std::path::PathBuf)>,
 }
 
 impl CodexAdapter {
@@ -105,12 +106,9 @@ impl CodexAdapter {
     /// working directory. The exact invocation is [`codex_command_in_context`] (overridable via
     /// env).
     pub fn new(mut ctx: LaunchCtx) -> Self {
-        // Install launch-local Nexus bootstrap files into Codex's project cwd: a SessionStart hook
-        // that idempotently registers the daemon-minted session, plus the `nexus-bus` skill as
-        // fallback/operator guidance. Scoped to this launch, not the user's global skills.
-        if let Some(cwd) = &ctx.cwd {
-            skill::install(cwd);
-        }
+        // Install shared Nexus bootstrap files in Nexus internal storage (NEVER writing into
+        // `ctx.cwd`, T-1865 Slice 4).
+        skill::install(ctx.cwd.as_deref().unwrap_or(""));
         if ctx.mcp_hub.is_some() {
             ctx.suppress_acp_mcp = true;
         }
@@ -129,6 +127,7 @@ impl CodexAdapter {
                 ),
             };
         command.env = ctx.env.clone();
+        let mut codex_state_sync: Option<(std::path::PathBuf, std::path::PathBuf)> = None;
         let preparation_error = (|| {
             let suppressed: &[String] = ctx
                 .mcp_hub
@@ -136,7 +135,11 @@ impl CodexAdapter {
                 .map(|h| h.suppressed_servers.as_slice())
                 .unwrap_or(&[]);
             if let Some(cfg) = ctx.launch_config.as_ref() {
-                cfg.validate(suppressed)?;
+                if ctx.mcp_hub.is_some() {
+                    cfg.validate(&[])?;
+                } else {
+                    cfg.validate(suppressed)?;
+                }
                 if let Some(caller_settings) = cfg.settings.as_ref() {
                     let sanitized = crate::headed::sanitize_caller_codex_settings(caller_settings);
                     update_codex_config_env(&mut command, |object| {
@@ -147,7 +150,10 @@ impl CodexAdapter {
                         Ok(())
                     })?;
                 }
-                if ctx.suppress_acp_mcp && !cfg.mcp_servers.is_empty() {
+                // Grants Slice 2b (virtual Hub router): when `ctx.mcp_hub` is `Some`, direct
+                // `cfg.mcp_servers` are adopted into the Hub (credentials vaulted there) and never
+                // written into `CODEX_CONFIG.mcp_servers`.
+                if ctx.mcp_hub.is_none() && ctx.suppress_acp_mcp && !cfg.mcp_servers.is_empty() {
                     update_codex_config_env(&mut command, |object| {
                         let mcp_servers = object
                             .entry("mcp_servers")
@@ -242,15 +248,74 @@ impl CodexAdapter {
                         Ok(())
                     })?;
                 }
-                if let Some(cwd) = ctx.cwd.as_deref() {
-                    let skills_root = Path::new(cwd).join(".codex").join("skills");
+            }
+            let session_id_segment = ctx
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "NEXUS_SESSION_ID")
+                .map(|(_, v)| v.trim().to_string())
+                .filter(|v| !v.is_empty());
+            let mut extra_skill_dirs: Vec<std::path::PathBuf> = Vec::new();
+            if let Some(cfg) = ctx.launch_config.as_ref() {
+                if !cfg.skills.is_empty() {
+                    let skills_root = session_id_segment
+                        .as_deref()
+                        .map(|sid| {
+                            nexus_common::resolve_nexus_home()
+                                .join("runtime")
+                                .join("codex-sessions")
+                                .join(sid)
+                                .join("skills")
+                        })
+                        .unwrap_or_else(skill::shared_skills_dir);
                     nexus_common::materialize_managed_launch_skills(&skills_root, &cfg.skills)
                         .map_err(|e| format!("materialize Codex launch skills: {e}"))?;
+                    extra_skill_dirs.push(skills_root);
                 }
             }
-            if let Some(cwd) = ctx.cwd.as_deref() {
-                add_launch_hooks(&mut command, cwd)?;
+            // Resolve ONE `CODEX_HOME` per session (T-1864 / T-1865):
+            // - When `CODEX_HOME` is already a Nexus-managed isolated home (e.g. `codex-home-proxied`
+            //   or a per-account isolated home), materialize `skills/` in-place with zero second layer.
+            // - When unset or host `~/.codex`, never write into host `~/.codex`; create one session
+            //   home under `<nexus_home>/codex-sessions/<sid>/codex-home` and snapshot `state_*.sqlite`
+            //   read-only via WAL-safe `VACUUM INTO` before spawning `codex-acp`.
+            let nexus_home = nexus_common::resolve_nexus_home();
+            let candidate_codex_home = command
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "CODEX_HOME")
+                .map(|(_, v)| std::path::PathBuf::from(v))
+                .or_else(|| std::env::var_os("CODEX_HOME").map(std::path::PathBuf::from));
+            let host_codex_home = std::env::var_os("NEXUS_ACCOUNTS_HOST_HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".codex"))
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .filter(|v| !v.is_empty())
+                        .map(|h| std::path::PathBuf::from(h).join(".codex"))
+                });
+            let extra_refs: Vec<&Path> = extra_skill_dirs.iter().map(Path::new).collect();
+            if let Ok(resolved) = skill::resolve_and_prepare_single_codex_home(
+                &nexus_home,
+                session_id_segment.as_deref(),
+                candidate_codex_home.as_deref(),
+                host_codex_home.as_deref(),
+                &extra_refs,
+            ) {
+                if let Some(source_home) = resolved.state_source_home {
+                    if source_home != resolved.codex_home {
+                        codex_state_sync = Some((source_home, resolved.codex_home.clone()));
+                    }
+                }
+                command.env.retain(|(k, _)| k != "CODEX_HOME");
+                command.env.push((
+                    "CODEX_HOME".to_string(),
+                    resolved.codex_home.to_string_lossy().into_owned(),
+                ));
             }
+            add_launch_hooks(&mut command, ctx.cwd.as_deref().unwrap_or(""))?;
             if let Some(hub) = ctx.mcp_hub.as_ref() {
                 add_mcp_hub_codex_config(&mut command, hub)?;
             }
@@ -264,7 +329,34 @@ impl CodexAdapter {
         let mut adapter = Self::with_command_and_context(command, ctx);
         adapter.preparation_error = preparation_error;
         adapter.require_model_catalog = true;
+        adapter.codex_state_sync = codex_state_sync;
         adapter
+    }
+
+    async fn sync_codex_state_if_needed(
+        &self,
+        target_thread_id: Option<&str>,
+    ) -> Result<(), NexusError> {
+        let Some((source_home, target_home)) = self.codex_state_sync.as_ref() else {
+            return Ok(());
+        };
+        if !source_home.is_dir() || source_home == target_home {
+            return Ok(());
+        }
+        crate::rollout_trim::sync_codex_state_sqlite_into_isolated_home(
+            source_home,
+            target_home,
+            target_thread_id,
+        )
+        .await
+        .map_err(|err| {
+            NexusError::Adapter(format!(
+                "sync CODEX_HOME state sqlite ({} -> {}): {err}",
+                source_home.display(),
+                target_home.display()
+            ))
+        })?;
+        Ok(())
     }
 
     async fn check_bundled_cli(&self) -> Result<(), NexusError> {
@@ -313,6 +405,7 @@ impl CodexAdapter {
             ctx,
             preparation_error: None,
             require_model_catalog: false,
+            codex_state_sync: None,
         }
     }
 
@@ -763,6 +856,7 @@ impl Adapter for CodexAdapter {
             return Err(NexusError::Adapter(error.clone()));
         }
         self.check_bundled_cli().await?;
+        self.sync_codex_state_if_needed(None).await?;
         self.engine.spawn_and_initialize(&self.command).await?;
         self.new_session_only().await
     }
@@ -770,6 +864,7 @@ impl Adapter for CodexAdapter {
     async fn resume(&self, resume_key: &str) -> Result<(), NexusError> {
         if self.preparation_error.is_none() {
             self.check_bundled_cli().await?;
+            self.sync_codex_state_if_needed(Some(resume_key)).await?;
         }
         if let Some(hint) = &self.ctx.resume_configured_model {
             let result = async {

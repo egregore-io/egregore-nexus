@@ -15,7 +15,7 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPT = ROOT / "scripts/nexus-v015-host-isolation-snapshot"
+SCRIPT = ROOT / "scripts/nexus-host-isolation-snapshot"
 TRACKED_FILES = (
     "daemon.pid",
     "daemon-ipc-endpoint.json",

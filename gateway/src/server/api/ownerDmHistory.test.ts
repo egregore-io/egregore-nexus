@@ -159,7 +159,7 @@ describe("durable human identity for phone owner DM history and live tail", () =
     try {
       await migrateGatewayStore(db);
 
-    const ownerId = "h_owner_owner_001";
+    const ownerId = "h_owner_local_001";
     const peerAgentId = "a_triage_001";
 
     // Project agent triage first.
@@ -201,11 +201,11 @@ describe("durable human identity for phone owner DM history and live tail", () =
       {
         sql: `INSERT INTO bus_messages
           (message_id, kind, from_name, from_agent_id, to_name, to_agent_id, body, provenance_json, created_at)
-          VALUES (?, 'dm', 'Operator', NULL, 'triage', ?, 'legacy phone hi', ?, 200)`,
+          VALUES (?, 'dm', 'Local Owner', NULL, 'triage', ?, 'legacy phone hi', ?, 200)`,
         args: [
           "m_legacy_out",
           peerAgentId,
-          JSON.stringify({ from: "Operator", kind: "human", locality: "external", access: "owner" }),
+          JSON.stringify({ from: "Local Owner", kind: "human", locality: "external", access: "owner" }),
         ],
       },
       {
@@ -230,7 +230,7 @@ describe("durable human identity for phone owner DM history and live tail", () =
       occurredAt: 250,
       payload: {
         agentId: ownerId,
-        name: "Operator",
+        name: "Local Owner",
         kind: "local.human",
         project: "default",
         role: "owner",
@@ -243,12 +243,12 @@ describe("durable human identity for phone owner DM history and live tail", () =
       {
         sql: `INSERT INTO bus_messages
           (message_id, kind, from_name, from_agent_id, to_name, to_agent_id, body, provenance_json, created_at)
-          VALUES (?, 'dm', 'Operator', ?, 'triage', ?, 'durable phone hi', ?, 300)`,
+          VALUES (?, 'dm', 'Local Owner', ?, 'triage', ?, 'durable phone hi', ?, 300)`,
         args: [
           "m_dur_out",
           ownerId,
           peerAgentId,
-          JSON.stringify({ from: "Operator", kind: "human", locality: "external", access: "owner" }),
+          JSON.stringify({ from: "Local Owner", kind: "human", locality: "external", access: "owner" }),
         ],
       },
       {
@@ -264,7 +264,7 @@ describe("durable human identity for phone owner DM history and live tail", () =
       },
     ], "write");
 
-    // Owner renames themselves from "Operator" to "Owner"; durable id stays `h_owner_owner_001`.
+    // Owner renames themselves from "Local Owner" to "Owner"; durable id stays `h_owner_local_001`.
     await applyCanonicalProjection(db, {
       version: 1,
       daemonEpoch: "boot_1",
@@ -349,7 +349,7 @@ describe("durable human identity for phone owner DM history and live tail", () =
     ]);
 
     // Pre-rename outgoing messages still render as `isYou: true` in the web console.
-    const paneRows = historyRowsToPaneMessages(phoneRows, { who: "Owner", glyph: "E" });
+    const paneRows = historyRowsToPaneMessages(phoneRows, { who: "Owner", glyph: "O" });
     expect(paneRows.map((r) => ({ id: r.id, isYou: Boolean(r.isYou), chip: r.chip }))).toEqual([
       { id: "m_legacy_out", isYou: true, chip: "you" },
       { id: "m_legacy_reply", isYou: false, chip: "agent" },
@@ -363,7 +363,7 @@ describe("durable human identity for phone owner DM history and live tail", () =
     const localRes = await getDmHistory({
       deps,
       params: { name: "triage" },
-      req: makeReq(makeLocalOperatorCaller("operator")),
+      req: makeReq(makeLocalOperatorCaller("local-operator")),
     });
     expect(localRes.status).toBe(200);
     expect((localRes.body as Array<{ messageId: string }>).map((r) => r.messageId)).toEqual([
@@ -437,7 +437,7 @@ describe("durable human identity for phone owner DM history and live tail", () =
     }, changeBus);
     try {
       await migrateGatewayStore(db);
-      const ownerId = "h_owner_owner_001";
+      const ownerId = "h_owner_local_001";
       const peerAgentId = "a_triage_001";
       await applyCanonicalProjection(db, {
         version: 1,

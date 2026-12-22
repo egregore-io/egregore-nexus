@@ -192,6 +192,8 @@ impl Fixture {
                     kind: Kind::Agent,
                     locality: Default::default(),
                     access: None,
+                    via: None,
+                    node: None,
                     thread: None,
                     topic: None,
                     stamp: None,
@@ -748,7 +750,7 @@ async fn claude_bus_submitted_with_bound_hook_retains_until_late_transcript() {
         Some(1),
         true,
     );
-    let bus_prompt = "<nexus-batch>  <nexus id=\"m_012345670401c04caba6f5641265e337\" from=\"pulse\" kind=\"agent\" scope=\"dm\" target=\"dm:s_triage\" receiver=\"s_triage\">audit posted</nexus>\n</nexus-batch>\n";
+    let bus_prompt = "<nexus-batch>  <nexus id=\"m_66666666666666666666666666666666\" from=\"pulse\" kind=\"agent\" scope=\"dm\" target=\"dm:s_triage\" receiver=\"s_triage\">audit posted</nexus>\n</nexus-batch>\n";
     let accepted = completion.register_bus_accepted_input(
         bus_prompt.to_string(),
         Arc::new(NoopBusAcceptance),

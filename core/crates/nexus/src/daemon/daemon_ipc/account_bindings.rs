@@ -40,6 +40,8 @@ pub(super) fn is_account_binding_method(method: &str) -> bool {
             | "local.accountBinding.get"
             | "account_binding.list"
             | "local.accountBinding.list"
+            | "account_binding.report_auth_probe"
+            | "local.accountBinding.reportAuthProbe"
             | "agent_proxy.get"
             | "local.agentProxy.get"
             | "agent_proxy.set"
@@ -125,6 +127,20 @@ struct GetAccountBindingsRequest {
 struct ListAccountBindingsRequest {
     #[serde(default)]
     account_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReportAuthProbeRequest {
+    harness: String,
+    account_id: String,
+    signed_in: bool,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    sign_in_url: Option<String>,
+    #[serde(default)]
+    device_code: Option<String>,
 }
 
 pub(super) async fn handle_query(
@@ -458,6 +474,74 @@ pub(super) async fn handle_query(
                 Err(error) => return store_failure(request_id, error.to_contract_error()),
             };
             DaemonIpcResponse::success(request_id, json!({ "bindings": bindings }))
+        }
+        "account_binding.report_auth_probe" | "local.accountBinding.reportAuthProbe" => {
+            if !is_strict_local_operator(caller.as_ref()) {
+                return failure(
+                    request_id,
+                    codes::FORBIDDEN,
+                    format!("{method} requires strict human local operator authority"),
+                );
+            }
+            let req: ReportAuthProbeRequest = match serde_json::from_value(params) {
+                Ok(req) => req,
+                Err(error) => {
+                    return failure(
+                        request_id,
+                        codes::INVALID_PARAMS,
+                        format!("invalid {method} params: {error}"),
+                    );
+                }
+            };
+            let account_id = req.account_id.trim();
+            if account_id.is_empty() || req.harness.trim().is_empty() {
+                return failure(
+                    request_id,
+                    codes::INVALID_PARAMS,
+                    "harness and accountId are required",
+                );
+            }
+            if req.signed_in {
+                let resolution = req
+                    .reason
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Account verified signed in");
+                let resumed = crate::daemon::auth_sign_in::clear_sign_in_for_account(
+                    state,
+                    &req.harness,
+                    account_id,
+                    resolution,
+                )
+                .await;
+                DaemonIpcResponse::success(
+                    request_id,
+                    json!({
+                        "ok": true,
+                        "signedIn": true,
+                        "resumedSessions": resumed,
+                    }),
+                )
+            } else {
+                let affected = crate::daemon::auth_sign_in::report_sign_in_for_account(
+                    state,
+                    &req.harness,
+                    account_id,
+                    req.reason.as_deref(),
+                    req.sign_in_url,
+                    req.device_code,
+                )
+                .await;
+                DaemonIpcResponse::success(
+                    request_id,
+                    json!({
+                        "ok": true,
+                        "signedIn": false,
+                        "affectedSessions": affected,
+                    }),
+                )
+            }
         }
         _ => failure(
             request_id,

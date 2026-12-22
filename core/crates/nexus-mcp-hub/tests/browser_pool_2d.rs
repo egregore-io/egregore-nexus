@@ -82,6 +82,8 @@ fn issue_caller(hub: &Arc<McpHub>, agent_id: &str, name: &str) -> String {
             role: "agent".into(),
             harness: Some("claude".into()),
             client_key: None,
+            tier: None,
+            tier_version: None,
         })
         .unwrap()
         .token

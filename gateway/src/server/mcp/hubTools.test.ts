@@ -1,5 +1,5 @@
 import { createClient, type Client } from "@libsql/client";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { initSchema } from "@server/conversation/store";
 import { issueBearerToken } from "@server/identity/bearer";
@@ -8,16 +8,13 @@ import { Kind, Locality, Tier } from "@shared/types";
 import { makeMcpDispatch } from "../../routes/api/mcp";
 import { makeDispatch as makeApiDispatch } from "../../routes/api/v1/$";
 import { createMcpHubClient } from "./hubClient";
-import { handleNetworkMcp } from "./http";
+import {
+  clearLocalHubGrantCacheForTests,
+  handleNetworkMcp,
+  setLocalHubRetryDelaysForTests,
+} from "./http";
 import { postMcpProvider } from "@server/api/handlers";
 import { FakeMcpHub } from "./test-fixtures/fakeMcpHub";
-import { createMemoryMcpAclStore, DEFAULT_MCP_ACL } from "./acl";
-
-/** Default ACL plus an explicit provide grant for a_alice (agents cannot provide by default). */
-const ALICE_MAY_PROVIDE = {
-  ...DEFAULT_MCP_ACL,
-  entries: [...DEFAULT_MCP_ACL.entries, { subject: "agent:a_alice", resource: "*", actions: ["provide" as const] }],
-};
 
 const ALICE: GatewayCallerIdentity = {
   id: "bearer:bt_alice", name: "alice", project: "default", kind: Kind.Agent,
@@ -26,9 +23,23 @@ const ALICE: GatewayCallerIdentity = {
 
 const SECRET_PATTERN = /nxmcp_|nxprov_|fake-admin-secret/;
 
+beforeEach(() => {
+  clearLocalHubGrantCacheForTests();
+  setLocalHubRetryDelaysForTests([1, 2]);
+});
+
+afterEach(() => {
+  clearLocalHubGrantCacheForTests();
+  setLocalHubRetryDelaysForTests(undefined);
+});
+
 function setup() {
   const hub = new FakeMcpHub();
-  const mcpHub = createMcpHubClient({ resolveEndpoint: async () => hub.endpoint(), fetch: hub.fetch as typeof fetch });
+  const mcpHub = createMcpHubClient({
+    resolveEndpoint: async () => hub.endpoint(),
+    fetch: hub.fetch as typeof fetch,
+    ipcCall: hub.ipcCall,
+  });
   const send = vi.fn(async () => ({ messageId: "m_1", fanout: 1 }));
   const deps: ApiDeps = {
     db: async () => { throw new Error("read DB must not be reached"); },
@@ -52,27 +63,97 @@ function rpc(method: string, params?: unknown) {
 }
 
 describe("/api/mcp with the MCP hub", () => {
-  it("serves existing bus tools without ACL, role, or hub work before the cutover", async () => {
+  it("routes bus tools (dm/post/reply/publish) through Hub grants.check and honors Hub denials", async () => {
     const t = setup();
-    const mcpAcl = createMemoryMcpAclStore();
-    const readAcl = vi.spyOn(mcpAcl, "get");
-    const mcpRoles = vi.fn(async () => undefined);
-    const deps = { ...t.deps, mcpHub: undefined, mcpAcl, mcpRoles };
+    t.hub.grantRules.push({ agentId: "a_alice", target: "nexus_bus/publish", effect: "deny" });
 
-    const list = await handleNetworkMcp(rpc("tools/list"), ALICE, deps);
+    const list = await handleNetworkMcp(rpc("tools/list"), ALICE, t.deps);
     const tools = (list.body as { result: { tools: Array<{ name: string }> } }).result.tools;
-    expect(tools.map((tool) => tool.name)).toEqual(["dm", "post", "reply", "publish"]);
+    expect(tools.map((tool) => tool.name)).toEqual(["dm", "post", "reply"]);
+    expect(t.hub.ipcCalls.some((c) => c.method === "grants.check" && c.params.providerId === "nexus_bus")).toBe(true);
 
-    const call = await handleNetworkMcp(
+    const dm = await handleNetworkMcp(
       rpc("tools/call", { name: "dm", arguments: { to: "bravo", message: "hi" } }),
       ALICE,
-      deps,
+      t.deps,
     );
-    expect(call.body).toMatchObject({ result: { isError: false } });
+    expect(dm.body).toMatchObject({ result: { isError: false } });
     expect(t.send).toHaveBeenCalledTimes(1);
-    expect(readAcl).not.toHaveBeenCalled();
-    expect(mcpRoles).not.toHaveBeenCalled();
-    expect(t.hub.calls).toHaveLength(0);
+
+    const denied = await handleNetworkMcp(
+      rpc("tools/call", { name: "publish", arguments: { topic: "news", message: "blocked" } }),
+      ALICE,
+      t.deps,
+    );
+    expect(denied.body).toMatchObject({ result: { isError: true, content: [{ text: "not allowed to call publish" }] } });
+    expect(t.send).toHaveBeenCalledTimes(1);
+  });
+
+  it("verifies _meta.hubForwardProof via Hub grants.verify_forward on bus tools and rejects invalid/mismatched proofs", async () => {
+    const t = setup();
+    t.hub.forwardProofs.set("nxfwd_good", {
+      proof: "nxfwd_good",
+      tool: "dm",
+      caller: { agentId: "a_alice", sessionId: "s_alice", name: "alice", project: "default" },
+    });
+    const okCall = await handleNetworkMcp(
+      rpc("tools/call", { name: "dm", arguments: { to: "bravo", message: "hi" }, _meta: { hubForwardProof: "nxfwd_good" } }),
+      ALICE,
+      t.deps,
+    );
+    expect(okCall.body).toMatchObject({ result: { isError: false } });
+    expect(t.hub.ipcCalls.some((c) => c.method === "grants.verify_forward" && c.params.tool === "dm")).toBe(true);
+
+    // Reusing single-use proof fails closed.
+    const replay = await handleNetworkMcp(
+      rpc("tools/call", { name: "dm", arguments: { to: "bravo", message: "hi" }, _meta: { hubForwardProof: "nxfwd_good" } }),
+      ALICE,
+      t.deps,
+    );
+    expect(replay.body).toMatchObject({ result: { isError: true } });
+
+    // Proof minted for another agent is rejected.
+    t.hub.forwardProofs.set("nxfwd_other", {
+      proof: "nxfwd_other",
+      tool: "post",
+      caller: { agentId: "a_bravo", sessionId: "s_bravo", name: "bravo", project: "default" },
+    });
+    const mismatch = await handleNetworkMcp(
+      rpc("tools/call", { name: "post", arguments: { thread: "t", message: "hi" }, _meta: { hubForwardProof: "nxfwd_other" } }),
+      ALICE,
+      t.deps,
+    );
+    expect(mismatch.body).toMatchObject({ result: { isError: true } });
+  });
+
+  it("retries local bus calls automatically across transient Hub restarts and preserves cached Hub denials while down", async () => {
+    const t = setup();
+    // 1. Transient restart (2 IPC failures then recovery): local dm succeeds via live Hub check.
+    t.hub.ipcFailuresRemaining = 2;
+    const recovered = await handleNetworkMcp(
+      rpc("tools/call", { name: "dm", arguments: { to: "bravo", message: "after restart" } }),
+      ALICE,
+      t.deps,
+    );
+    expect(recovered.body).toMatchObject({ result: { isError: false } });
+    expect(t.hub.ipcCalls.filter((c) => c.method === "grants.check")).toHaveLength(3);
+
+    // 2. Explicit Hub deny observed while Hub is up stays denied even if Hub later goes down.
+    t.hub.grantRules.push({ agentId: "a_alice", target: "nexus_bus/publish", effect: "deny" });
+    const deniedOnline = await handleNetworkMcp(
+      rpc("tools/call", { name: "publish", arguments: { topic: "t", message: "no" } }),
+      ALICE,
+      t.deps,
+    );
+    expect(deniedOnline.body).toMatchObject({ result: { isError: true } });
+
+    t.hub.down = true;
+    const deniedOffline = await handleNetworkMcp(
+      rpc("tools/call", { name: "publish", arguments: { topic: "t", message: "still no" } }),
+      ALICE,
+      t.deps,
+    );
+    expect(deniedOffline.body).toMatchObject({ result: { isError: true } });
   });
 
   it("tools/list merges the Gateway bus tools with namespaced hub tools, without hub bus duplicates", async () => {
@@ -163,7 +244,6 @@ describe("framework routes wire the hub seam", () => {
     const token = await agentBearer(db);
     const dispatch = makeApiDispatch({
       db: async () => db, now: () => 1_000_000, mcpHub: () => t.mcpHub,
-      mcpAcl: createMemoryMcpAclStore({ initial: ALICE_MAY_PROVIDE }),
     });
     const headers = { authorization: `Bearer ${token}`, "content-type": "application/json" };
 
@@ -186,7 +266,7 @@ describe("framework routes wire the hub seam", () => {
     expect(await del.text()).toBe("");
 
     const noHub = makeApiDispatch({
-      db: async () => db, now: () => 1_000_000, mcpAcl: createMemoryMcpAclStore({ initial: ALICE_MAY_PROVIDE }),
+      db: async () => db, now: () => 1_000_000,
     });
     const unavailable = await noHub(new Request("http://localhost/api/v1/mcp/providers", {
       method: "POST", headers, body: JSON.stringify({ providerId: "demo", displayName: "Demo" }),
@@ -267,7 +347,6 @@ describe("mcp:call and mcp:provide are granted independently", () => {
 
   it("mcp:provide alone manages providers but sees and calls no hub tools", async () => {
     const t = setup();
-    t.deps.mcpAcl = createMemoryMcpAclStore({ initial: ALICE_MAY_PROVIDE });
     const caller = { ...ALICE, scopes: ["mcp:provide"] };
     const reg = await postMcpProvider({
       deps: t.deps, params: {},
@@ -284,14 +363,24 @@ describe("mcp:call and mcp:provide are granted independently", () => {
 describe("remote Principals never use the hub through a local scope", () => {
   const REMOTE: GatewayCallerIdentity = { ...ALICE, locality: Locality.External, scopes: ["admin:*"] };
 
-  it("hides and refuses hub tools on /api/mcp", async () => {
+  it("hides and refuses hub tools and fails closed on bus tools when Hub denies or is down", async () => {
     const t = setup();
     await registerDemo(t, ["echo"]);
     const list = await handleNetworkMcp(rpc("tools/list"), REMOTE, t.deps);
     const names = (list.body as { result: { tools: Array<{ name: string }> } }).result.tools.map((x) => x.name);
     expect(names).not.toContain("demo__echo");
+    expect(names).not.toContain("dm");
     const call = await handleNetworkMcp(rpc("tools/call", { name: "demo__echo" }), REMOTE, t.deps);
     expect(call.body).toMatchObject({ result: { isError: true } });
+
+    // Remote caller fails closed immediately when Hub is down (no fail-open fallback).
+    t.hub.down = true;
+    const remoteDmDown = await handleNetworkMcp(
+      rpc("tools/call", { name: "dm", arguments: { to: "bravo", message: "blocked" } }),
+      REMOTE,
+      t.deps,
+    );
+    expect(remoteDmDown.body).toMatchObject({ error: { code: -32004 } });
   });
 
   it("refuses provider management on the REST routes", async () => {

@@ -102,6 +102,68 @@ export function parseSessionAcpState(value: unknown, binding: AcpBinding) {
   return parsed;
 }
 
+const MODEL_SWITCH_FAILURE_MESSAGES: Record<string, string> = {
+  native_binding_changed: "Session restarted or changed before the model switch completed.",
+  native_composer_not_ready: "Agent terminal composer was not ready for a model switch.",
+  native_composer_changed: "Terminal input changed before the model switch could be sent.",
+  native_model_command_canceled: "Model switch command was canceled in the terminal.",
+  native_model_command_not_visible: "Harness did not display the /model command.",
+  native_model_confirmation_lost: "Could not confirm the model change in the terminal.",
+  native_model_picker_canceled: "Model picker was dismissed before confirming.",
+  native_model_confirmation_timeout: "Timed out waiting for the harness to confirm the model switch.",
+  native_model_rejected: "Harness rejected the requested model.",
+  native_model_outcome_unknown: "Model switch outcome could not be confirmed.",
+  native_turn_still_open: "Agent is still busy with a turn; try again when idle.",
+  native_turn_unknown: "Agent state is not yet known after restart; send it a message first.",
+  native_hook_unobserved: "Agent hook log has not been observed yet; try again in a moment.",
+  native_hook_advanced: "Agent activity just updated; retry the model switch.",
+  native_turn_ambiguous: "Agent turn state is ambiguous; wait for the current turn to settle.",
+  native_awaiting_submit: "Agent is still submitting a prompt; try again when idle.",
+  native_input_lane_busy: "Agent terminal input is currently busy; try again in a moment.",
+};
+
+export function formatModelSwitchFailureMessage(reason: string): string {
+  const trimmed = reason.trim();
+  if (!trimmed) return "Model switch failed.";
+  const mapped = MODEL_SWITCH_FAILURE_MESSAGES[trimmed];
+  if (mapped) return mapped;
+  // Pass through already human-readable provider/harness messages verbatim.
+  if (/\s/.test(trimmed)) return trimmed;
+  return trimmed.replace(/^native_/, "").replace(/_/g, " ");
+}
+
+function enrichOutcomeFact(fact: unknown): unknown {
+  if (!fact || typeof fact !== "object" || Array.isArray(fact)) return fact;
+  const obj = fact as Record<string, unknown>;
+  if (typeof obj.message === "string") return fact;
+  const code =
+    typeof obj.stageGuard === "string" && obj.stageGuard.trim()
+      ? obj.stageGuard
+      : typeof obj.reason === "string" && obj.reason.trim()
+        ? obj.reason
+        : null;
+  if (!code) return fact;
+  return {
+    ...obj,
+    message: formatModelSwitchFailureMessage(code),
+  };
+}
+
+function enrichModelSwitch(raw: Record<string, unknown> | null | undefined): Record<string, unknown> | null | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return raw;
+  let next: Record<string, unknown> = raw;
+  for (const key of ["rejected", "notSent", "unconfirmed"] as const) {
+    if (key in raw && raw[key] !== undefined && raw[key] !== null) {
+      const enriched = enrichOutcomeFact(raw[key]);
+      if (enriched !== raw[key]) {
+        if (next === raw) next = { ...raw };
+        next[key] = enriched;
+      }
+    }
+  }
+  return next;
+}
+
 export function projectSessionModels(value: ReturnType<typeof parseSessionAcpState>, storedReport?: { report?: RuntimeModelReport; reason?: string }) {
   const report = storedReport?.report;
   const configOptions = Array.isArray(value.session?.configOptions) ? value.session.configOptions : [];
@@ -147,7 +209,7 @@ export function projectSessionModels(value: ReturnType<typeof parseSessionAcpSta
     effortAvailability,
     reason: available ? null : value.reason ?? (headed && !modelCatalog ? "headed_config_unsupported" : "native_model_catalog_unavailable"),
     ...(modelCatalog ? { modelCatalog } : {}),
-    ...(headed && value.modelSwitch !== undefined ? { modelSwitch: value.modelSwitch } : {}),
+    ...(headed && value.modelSwitch !== undefined ? { modelSwitch: enrichModelSwitch(value.modelSwitch) } : {}),
     configOptions, selectors,
     configured: selectors.map(option => ({ configId: option.id, value: option.currentValue })),
     ...(legacy === undefined ? {} : { models: legacy }),

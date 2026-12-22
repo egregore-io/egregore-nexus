@@ -120,6 +120,19 @@ pub enum ProviderKind {
     ManagedStdio,
     ManagedHttp,
     Dynamic,
+    Plugin,
+}
+
+impl ProviderKind {
+    pub fn as_source_str(self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+            Self::ManagedStdio => "managed_stdio",
+            Self::ManagedHttp => "managed_http",
+            Self::Dynamic => "dynamic",
+            Self::Plugin => "plugin",
+        }
+    }
 }
 
 /// Side-effect classification of a tool for audit and remote policy evaluation.
@@ -208,6 +221,10 @@ pub struct ProviderSummary {
     pub kind: ProviderKind,
     pub online: bool,
     pub tool_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_display_name: Option<String>,
 }
 
 /// Validated inbound `tools/call` request dispatched to a provider.
@@ -646,14 +663,25 @@ pub trait ToolAdmissionHook: Send + Sync {
     ) -> Result<ToolAdmissionDecision, HubError>;
 }
 
-/// Bridge from the first-party MCP Hub plugin to Nexus Core's `plugin.mcp.*` double-gating IPC
-/// (`T-1866` Slice 8).
+/// One tool registered into the Hub by an enabled Nexus plugin via `mcp.tools` (T-1923 Slice 2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginRegisteredTool {
+    pub plugin_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_display_name: Option<String>,
+    pub tool: ToolSpec,
+}
+
+/// Bridge from the first-party MCP Hub plugin to Nexus Core's `plugin.mcp.*` IPC
+/// (`T-1866` Slice 8, `T-1923` Slice 2).
 ///
 /// Architecture boundary:
-/// - Nexus Core owns ONLY the `mcp.tools` extension point dispatch and the Nexus grant decision
-///   (`plugin.mcp.list_tools` / `plugin.mcp.call_tool`).
-/// - The MCP Hub plugin hosts the single MCP server per Nexus-owned process and exposes tools
-///   registered by enabled plugins strictly after Nexus grants them to `caller`.
+/// - Nexus Core owns the `mcp.tools` extension point dispatch (`plugin.mcp.list_tools` /
+///   `plugin.mcp.call_tool`) to enabled plugins.
+/// - The MCP Hub plugin hosts the single MCP server per Nexus-owned process, exposes tools
+///   registered by enabled plugins with their owning `pluginId` / `pluginDisplayName`, and
+///   enforces Hub grants on every tool list and call.
 #[async_trait]
 pub trait PluginToolsBridge: Send + Sync {
     async fn list_granted_plugin_tools(
@@ -667,4 +695,10 @@ pub trait PluginToolsBridge: Send + Sync {
         wire_name: &str,
         arguments: Value,
     ) -> Result<ToolCallOutcome, HubError>;
+
+    /// Operator/control-plane catalog of all tools registered by enabled Nexus plugins, preserving
+    /// owning `plugin_id` and `plugin_display_name` for `/providers` and `/grants/effective`.
+    async fn list_all_plugin_tools_catalog(&self) -> Result<Vec<PluginRegisteredTool>, HubError> {
+        Ok(Vec::new())
+    }
 }

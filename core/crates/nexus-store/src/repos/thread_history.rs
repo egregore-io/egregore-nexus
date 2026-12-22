@@ -21,7 +21,25 @@ WHERE t.thread_id=excluded.thread_id AND t.body=excluded.body
  AND (t.to_agent_id=excluded.to_agent_id OR (t.to_agent_id IS NULL AND excluded.to_agent_id IS NULL))
  AND (t.topic=excluded.topic OR (t.topic IS NULL AND excluded.topic IS NULL))
  AND (t.summary=excluded.summary OR (t.summary IS NULL AND excluded.summary IS NULL))
- AND t.metadata_json=excluded.metadata_json AND t.mention_json=excluded.mention_json";
+ AND t.mention_json=excluded.mention_json";
+
+const INSERT_NON_THREAD: &str = "
+INSERT INTO core_non_thread_messages AS t
+(message_id,kind,from_name,from_agent_id,to_name,to_agent_id,thread_id,topic,summary,
+ body,provenance_json,created_at,metadata_json,mention_json,project,sender_session_id,idempotency_key)
+VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)
+ON CONFLICT(message_id) DO UPDATE SET message_id=excluded.message_id
+WHERE t.kind=excluded.kind
+ AND (t.thread_id=excluded.thread_id OR (t.thread_id IS NULL AND excluded.thread_id IS NULL))
+ AND t.body=excluded.body
+ AND t.created_at=excluded.created_at AND t.provenance_json=excluded.provenance_json
+ AND (t.from_name=excluded.from_name OR (t.from_name IS NULL AND excluded.from_name IS NULL))
+ AND (t.from_agent_id=excluded.from_agent_id OR (t.from_agent_id IS NULL AND excluded.from_agent_id IS NULL))
+ AND (t.to_name=excluded.to_name OR (t.to_name IS NULL AND excluded.to_name IS NULL))
+ AND (t.to_agent_id=excluded.to_agent_id OR (t.to_agent_id IS NULL AND excluded.to_agent_id IS NULL))
+ AND (t.topic=excluded.topic OR (t.topic IS NULL AND excluded.topic IS NULL))
+ AND (t.summary=excluded.summary OR (t.summary IS NULL AND excluded.summary IS NULL))
+ AND t.mention_json=excluded.mention_json";
 
 /// Called after admission or acknowledgement. A persistence outage cannot reverse
 /// successful transport, so leave the durable outbox for retry on sweep/boot.
@@ -34,6 +52,7 @@ pub async fn flush(store: &Store) {
 }
 
 pub(crate) async fn drain_batch(store: &Store) -> Result<u64, NexusError> {
+    let _history_guard = store.history_drain_lock().lock_owned().await;
     let mut batch = Vec::new();
     {
         let _guard = store.write_lock().lock_owned().await;
@@ -72,10 +91,24 @@ pub(crate) async fn drain_batch(store: &Store) -> Result<u64, NexusError> {
         for (seq, id, recipient, payload, at, runtime) in &batch {
             if let Some(raw) = payload {
                 let v: [serde_json::Value; 17] = serde_json::from_str(raw)
-                    .map_err(|_| NexusError::Store("invalid thread outbox".into()))?;
+                    .map_err(|_| NexusError::Store("invalid history outbox".into()))?;
+                let is_thread = v[1].as_str() == Some("thread");
+                let (insert_sql, target_table, conflict_msg) = if is_thread {
+                    (
+                        INSERT_THREAD,
+                        "core_thread_messages",
+                        "thread history differs on replay",
+                    )
+                } else {
+                    (
+                        INSERT_NON_THREAD,
+                        "core_non_thread_messages",
+                        "non-thread history differs on replay",
+                    )
+                };
                 let changed = tx
                     .execute(
-                        INSERT_THREAD,
+                        insert_sql,
                         params![
                             id.as_str(),
                             v[1].as_str(),
@@ -98,9 +131,57 @@ pub(crate) async fn drain_batch(store: &Store) -> Result<u64, NexusError> {
                     )
                     .await?;
                 if changed != 1 {
-                    return Err(NexusError::Conflict(
-                        "thread history differs on replay".into(),
-                    ));
+                    return Err(NexusError::Conflict(conflict_msg.into()));
+                }
+                // Reconcile mutable `metadata_json` on crash replay: immutable fields matched
+                // above, while `hook.metadata.merge` may have updated either the durable row or
+                // the replayed outbox payload across a crash boundary.
+                let outbox_meta_raw = v[12].as_str().unwrap_or("{}");
+                let select_meta_sql = format!(
+                    "SELECT metadata_json FROM {target_table} WHERE message_id = ?1 LIMIT 1"
+                );
+                let mut existing_rows = tx.query(&select_meta_sql, params![id.as_str()]).await?;
+                if let Some(existing_row) = existing_rows.next().await.map_err(store_err)? {
+                    let existing_meta_raw = get_text(&existing_row, 0)?;
+                    drop(existing_rows);
+                    if existing_meta_raw != outbox_meta_raw {
+                        let existing_meta: serde_json::Value =
+                            serde_json::from_str(&existing_meta_raw)
+                                .unwrap_or_else(|_| serde_json::json!({}));
+                        let outbox_meta: serde_json::Value = serde_json::from_str(outbox_meta_raw)
+                            .unwrap_or_else(|_| serde_json::json!({}));
+                        let existing_execs = executed_by_len(&existing_meta);
+                        let outbox_execs = executed_by_len(&outbox_meta);
+                        let reconciled = if existing_execs > outbox_execs {
+                            let mut base = outbox_meta;
+                            crate::repos::metadata::merge_hook_value(
+                                &mut base,
+                                &existing_meta,
+                                &mut Vec::new(),
+                            );
+                            base
+                        } else {
+                            let mut base = existing_meta;
+                            crate::repos::metadata::merge_hook_value(
+                                &mut base,
+                                &outbox_meta,
+                                &mut Vec::new(),
+                            );
+                            base
+                        };
+                        let reconciled_raw = serde_json::to_string(&reconciled)
+                            .map_err(|e| NexusError::Store(e.to_string()))?;
+                        if reconciled_raw != existing_meta_raw {
+                            let update_meta_sql = format!(
+                                "UPDATE {target_table} SET metadata_json = ?2 WHERE message_id = ?1"
+                            );
+                            tx.execute(
+                                &update_meta_sql,
+                                params![id.as_str(), reconciled_raw.as_str()],
+                            )
+                            .await?;
+                        }
+                    }
                 }
             } else {
                 let direct_recipient = recipient
@@ -335,6 +416,51 @@ pub async fn prune(
         tracing::info!(target: "nexus_store::history",threads,receipts,"history.retention.pruned");
     }
     Ok((threads, receipts))
+}
+
+/// Opt-in per-kind cleanup for `core_non_thread_messages` (`dm`, `topic`, `notification`) driven
+/// by `retention.json`. Outstanding `delivery_obligations` pin a message until settled.
+pub async fn prune_non_thread(
+    store: &Store,
+    dm_cutoff_ms: Option<i64>,
+    topic_cutoff_ms: Option<i64>,
+    notification_cutoff_ms: Option<i64>,
+    limit: u32,
+) -> Result<u64, NexusError> {
+    if limit == 0
+        || (dm_cutoff_ms.is_none() && topic_cutoff_ms.is_none() && notification_cutoff_ms.is_none())
+    {
+        return Ok(0);
+    }
+    let bound = i64::from(limit.min(512));
+    let mut total = 0u64;
+    for (kind, cutoff) in [
+        ("dm", dm_cutoff_ms),
+        ("topic", topic_cutoff_ms),
+        ("notification", notification_cutoff_ms),
+    ] {
+        let Some(cutoff) = cutoff else { continue };
+        let deleted = store
+            .execute_identity_parameterized_write(
+                "history_non_thread_prune",
+                "DELETE FROM core_non_thread_messages WHERE message_id IN (
+                  SELECT m.message_id FROM core_non_thread_messages m
+                  WHERE m.kind = ?1 AND m.created_at < ?2
+                    AND NOT EXISTS (SELECT 1 FROM delivery_obligations d WHERE d.message_id = m.message_id)
+                  ORDER BY m.created_at, m.message_id LIMIT ?3)",
+                params![kind, cutoff, bound],
+            )
+            .await?;
+        total += deleted;
+    }
+    if total > 0 {
+        tracing::info!(
+            target: "nexus_store::history",
+            non_thread_pruned = total,
+            "history.retention.non_thread_pruned"
+        );
+    }
+    Ok(total)
 }
 
 /// Read only committed receipts. Do not hold the writer while calling a plugin.
@@ -649,4 +775,13 @@ fn row_to_thread_message(row: &libsql::Row, offset: i32) -> Result<CoreThreadMes
         sender_session_id: get_opt_text(row, offset + 15)?,
         idempotency_key: get_opt_text(row, offset + 16)?,
     })
+}
+
+fn executed_by_len(metadata: &serde_json::Value) -> usize {
+    metadata
+        .get("_nexus")
+        .and_then(|v| v.get("hooks"))
+        .and_then(|v| v.get("executedBy"))
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len)
 }

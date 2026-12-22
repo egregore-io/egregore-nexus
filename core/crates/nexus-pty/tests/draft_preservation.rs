@@ -227,7 +227,7 @@ fn agy_empty_live_composer_with_dim_prompt_and_scrollback_user_message_is_empty(
     let (tx, _rx) = broadcast::channel(16);
     let model = ScreenModelBackend::wrap(Arc::new(MockTerminal { tx: tx.clone() }));
 
-    // Reproduces quartz's live Antigravity screenshot:
+    // Reproduces the live Antigravity screenshot:
     // - prior submitted user message in scrollback formatted as `────\n> <text>`
     // - sign-in update warning in scrollback (not a sign-in screen; live composer is rendered)
     // - live bottom composer with dimmed `> ` (SGR 2) and optional dimmed placeholder.

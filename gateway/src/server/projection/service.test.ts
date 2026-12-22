@@ -342,7 +342,7 @@ describe("Gateway projection service", () => {
     expect((await db.execute("SELECT through_seq FROM projection_cursors")).rows[0]?.through_seq).toBe(4);
   });
 
-  // T-1004 (pop-os, 25,705 gap rows): the daemon's backlog overflowed, so it declares the loss and
+  // T-1004 (local host, 25,705 gap rows): the daemon's backlog overflowed, so it declares the loss and
   // replays that same gap plus later events on every resync until the Gateway ACKs past the gap.
   it("recovers from a daemon-declared loss gap instead of resyncing forever", async () => {
     const db = await testDb();

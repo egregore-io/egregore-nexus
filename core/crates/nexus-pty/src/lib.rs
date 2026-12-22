@@ -21,9 +21,9 @@ mod tmux;
 #[cfg(any(windows, test))]
 pub use conpty::ConPtyBackend;
 pub use mux_backend::MuxHarness;
-pub use nexus_contracts::InputHealth;
+pub use nexus_contracts::{InputHealth, PromptReadiness};
 pub use nexus_harness_claude::native::model_catalog::{
-    command_surface, CommandSurface, SlashCommandStep,
+    command_surface, command_surface_with_draft, CommandSurface, SlashCommandStep,
 };
 #[doc(hidden)]
 pub use screen_model::ReaderPauseGate;
@@ -34,8 +34,8 @@ pub use screen_model::{
 pub use session::{PtyError, PtySession};
 pub use subagent_view::{SubagentExitKey, TerminalViewState};
 pub use tmux::{
-    codex_prompt_rendered, detect_codex_setup_screen, ComposerDraftState, ComposerInk,
-    TuiSubmitStrategy,
+    codex_prompt_rendered, detect_codex_quota_screen, detect_codex_setup_screen,
+    extract_quota_reset_hint, ComposerDraftState, ComposerInk, QuotaScreenHit, TuiSubmitStrategy,
 };
 
 use std::borrow::Cow;
@@ -779,6 +779,20 @@ pub trait HarnessInput: Send + Sync {
             InputHealth::Dead
         }
     }
+
+    /// Positive prompt/queue readiness check distinct from coarse [`InputHealth`] (T-1864).
+    ///
+    /// Backends with TUI parsers override this to require positive prompt/busy-tray evidence and
+    /// reject blocking dialogs; generic raw PTYs override to return `Unknown` when healthy.
+    fn check_prompt_readiness(&self) -> PromptReadiness {
+        match self.check_input_health() {
+            InputHealth::Healthy => PromptReadiness::Unknown("no_positive_prompt_evidence".into()),
+            InputHealth::Dead => PromptReadiness::NotReady("backend_dead".into()),
+            InputHealth::Unresponsive(reason) => {
+                PromptReadiness::NotReady(format!("unresponsive:{reason}"))
+            }
+        }
+    }
 }
 
 /// Raw byte stream reader returned by a [`TerminalBackend`] attachment.
@@ -1113,6 +1127,18 @@ impl HarnessInput for PtySession {
 
     fn check_input_health(&self) -> InputHealth {
         PtySession::check_input_health(self)
+    }
+
+    fn check_prompt_readiness(&self) -> PromptReadiness {
+        match PtySession::check_input_health(self) {
+            InputHealth::Healthy => {
+                PromptReadiness::Unknown("generic_pty_no_prompt_parser".into())
+            }
+            InputHealth::Dead => PromptReadiness::NotReady("backend_dead".into()),
+            InputHealth::Unresponsive(reason) => {
+                PromptReadiness::NotReady(format!("unresponsive:{reason}"))
+            }
+        }
     }
 }
 

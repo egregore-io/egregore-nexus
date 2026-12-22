@@ -195,7 +195,7 @@ fn admin_rename_req_fixture_matches_envelope_and_params() {
     assert_eq!(req.method, "admin.rename");
     let params: AdminRenameRequest = serde_json::from_value(req.params.unwrap()).unwrap();
     assert_eq!(params.source, "s_staged");
-    assert_eq!(params.target, "runner");
+    assert_eq!(params.target, "worker");
 }
 
 #[test]
@@ -206,7 +206,7 @@ fn admin_rename_res_fixture_matches_envelope_and_result() {
     let result: AdminRenameResponse = serde_json::from_value(resp.result.unwrap()).unwrap();
     assert_eq!(result.agent_id, AgentId("a_staged".into()));
     assert_eq!(result.session_id, Some(SessionId("s_staged".into())));
-    assert_eq!(result.name, "runner");
+    assert_eq!(result.name, "worker");
     assert_eq!(result.previous, None);
 }
 

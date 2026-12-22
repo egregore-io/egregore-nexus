@@ -414,6 +414,7 @@ mod agents {
             subagents: Vec::new(),
             turn_active: None,
             background_tasks: None,
+            account_login_handle: None,
         }
     }
 
@@ -559,6 +560,8 @@ mod batch {
                     body: "take the auth refactor today?".into(),
                     truncated: false,
                     auto_reply: false,
+                    via: None,
+                    node: None,
                     relay: None,
                 },
                 BatchMessage {
@@ -571,6 +574,8 @@ mod batch {
                     body: "rebase before you start.".into(),
                     truncated: false,
                     auto_reply: false,
+                    via: None,
+                    node: None,
                     relay: None,
                 },
             ],
@@ -1033,6 +1038,8 @@ mod message {
                 kind: Kind::Agent,
                 locality: Default::default(),
                 access: None,
+                via: None,
+                node: None,
                 thread: Some("backend".into()),
                 topic: None,
                 stamp: Some(ProvenanceStamp {
@@ -1075,6 +1082,8 @@ mod message {
                 kind: Kind::Human,
                 locality: Default::default(),
                 access: None,
+                via: None,
+                node: None,
                 thread: None,
                 topic: None,
                 stamp: None,

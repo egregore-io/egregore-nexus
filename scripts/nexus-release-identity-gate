@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/nexus-v010-release-identity-gate
+Usage: scripts/nexus-release-identity-gate
 
 Checks the canonical distribution version, license, and internal naming contract.
 EOF

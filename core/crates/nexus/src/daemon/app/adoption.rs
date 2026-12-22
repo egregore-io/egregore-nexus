@@ -63,9 +63,12 @@ impl AppState {
             let headed_runtime = headed_runtime_from_agent_token(Some(runtime.harness.as_str()));
             if let Some(supervisor) = &self.pty {
                 // Only adopt an already-bound backend or an existing live exact-owner mux session.
+                let mut adopted_manifest: Option<nexus_mux::MuxManifest> = None;
                 if supervisor.transport().is_harness_alive(&session) != Some(true) {
                     match supervisor.probe_mux_owner(&session).await {
-                        nexus_mux::MuxOwnerProbe::LiveVerified { .. } => {}
+                        nexus_mux::MuxOwnerProbe::LiveVerified { manifest, .. } => {
+                            adopted_manifest = Some(manifest);
+                        }
                         nexus_mux::MuxOwnerProbe::LiveUnresponsive {
                             socket_path,
                             manifest,
@@ -77,6 +80,7 @@ impl AppState {
                                 session = %session,
                                 pid = manifest.pid,
                                 child_pid = ?manifest.child_pid,
+                                mux_host_exe = ?manifest.resolved_host_exe(),
                                 scope_unit = ?manifest.scope_unit,
                                 peer_pid = ?peer_pid,
                                 socket_path = %socket_path,
@@ -109,6 +113,44 @@ impl AppState {
                         "failed to adopt active mux runtime; drain loop not started"
                     );
                     continue;
+                }
+                if let Err(error) = supervisor.stamp_bound_process_ledger(&session).await {
+                    tracing::warn!(
+                        target: "nexus::revive",
+                        session = %session,
+                        name = %row.display_name(),
+                        error = %error,
+                        "failed to stamp os_pid process ledger after PTY boot adoption"
+                    );
+                }
+                if let Some(stored_key) = row.client_key.as_deref() {
+                    let adopted_key = self
+                        .session_key_proofs
+                        .adopt_session_key_if_present(
+                            std::path::Path::new(&self.nexus_home),
+                            &session.0,
+                            stored_key,
+                        )
+                        .is_some();
+                    tracing::debug!(
+                        target: "nexus::auth",
+                        session = %session,
+                        adopted_key,
+                        "checked persisted ephemeral session key during PTY boot adoption"
+                    );
+                }
+                if let Some(manifest) = adopted_manifest.as_ref() {
+                    tracing::info!(
+                        target: "nexus::revive",
+                        session_id = %session,
+                        agent = %row.display_name(),
+                        harness = %runtime.harness,
+                        mux_host_pid = manifest.pid,
+                        child_pid = ?manifest.child_pid,
+                        mux_host_exe = ?manifest.resolved_host_exe(),
+                        mux_host_version = ?manifest.host_version,
+                        "adopted live mux-host PTY runtime and stamped process ledger"
+                    );
                 }
                 if let Some(
                     health @ (nexus_contracts::InputHealth::Dead

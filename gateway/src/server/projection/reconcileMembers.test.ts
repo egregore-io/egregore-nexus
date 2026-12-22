@@ -34,7 +34,7 @@ async function seedReconcileFixture(db: Client) {
   await seedSharedIdentity(db, { agentId: "a_human_role", name: "owner", tier: "admin", metadata: { role: "human" }, updatedAt: 100 });
   await seedSharedIdentity(db, { agentId: "local-operator", name: "Local Operator", tier: "admin", metadata: {}, updatedAt: 100 });
 
-  await seedSharedRuntime(db, { runtimeId: "s_012345678667b818eb37376aa5a3c47f", agentId: "a_orbit", sessionId: "s_012345678667b818eb37376aa5a3c47f", harness: "codex", mode: "headless", status: "stopped", updatedAt: 100 });
+  await seedSharedRuntime(db, { runtimeId: "s_77777777777777777777777777777777", agentId: "a_orbit", sessionId: "s_77777777777777777777777777777777", harness: "codex", mode: "headless", status: "stopped", updatedAt: 100 });
   await seedSharedRuntime(db, { runtimeId: "r_live", agentId: "a_live", sessionId: "s_live", harness: "codex", mode: "headed", status: "online", updatedAt: 100 });
   await seedSharedRuntime(db, { runtimeId: "r_offline", agentId: "a_offline", sessionId: "s_offline", harness: "claude", mode: "headless", status: "stopped", updatedAt: 100 });
 
@@ -56,7 +56,7 @@ function hydrateNowStoreFixture(nowStore: ReturnType<typeof createGatewayNowStor
   nowStore.upsertIdentity({ agentId: "a_human_meta", name: "operator", tier: "admin", metadata: { project: "default", kind: "human" } }, 100, false);
   nowStore.upsertIdentity({ agentId: "a_human_role", name: "owner", tier: "admin", role: "human", metadata: {} }, 100, false);
   nowStore.upsertIdentity({ agentId: "local-operator", name: "Local Operator", tier: "admin", metadata: {} }, 100, false);
-  nowStore.upsertRuntime({ runtimeId: "s_012345678667b818eb37376aa5a3c47f", agentId: "a_orbit", sessionId: "s_012345678667b818eb37376aa5a3c47f", harness: "codex", mode: "headless", presence: "stopped", active: false, startedAt: 100, updatedAt: 100 }, 100, false);
+  nowStore.upsertRuntime({ runtimeId: "s_77777777777777777777777777777777", agentId: "a_orbit", sessionId: "s_77777777777777777777777777777777", harness: "codex", mode: "headless", presence: "stopped", active: false, startedAt: 100, updatedAt: 100 }, 100, false);
   nowStore.upsertRuntime({ runtimeId: "r_live", agentId: "a_live", sessionId: "s_live", harness: "codex", mode: "headed", presence: "online", active: true, startedAt: 100, updatedAt: 100 }, 100, false);
   nowStore.upsertRuntime({ runtimeId: "r_offline", agentId: "a_offline", sessionId: "s_offline", harness: "claude", mode: "headless", presence: "stopped", active: false, startedAt: 100, updatedAt: 100 }, 100, false);
   nowStore.markHydrated(true);

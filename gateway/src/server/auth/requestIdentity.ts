@@ -1,13 +1,22 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { timingSafeEqual } from "node:crypto";
 import type { Client } from "@libsql/client";
 import { Kind, Locality, Tier } from "@shared/types";
 import type { GatewayCallerIdentity, PrincipalScope } from "../api/http";
 import {
+  DaemonIpcError,
   resolveLocalCallerByClientKey,
   verifyDaemonOperatorToken,
   type ResolvedLocalCaller,
 } from "../daemon/ipc";
+import { GatewayPluginDbError } from "../store/pluginDbClient";
 import { verifyGatewayLocalBusToken } from "../gateway/discovery";
+import {
+  gatewayMcpHub,
+  type HubBusReadTool,
+  type HubCallerGrantCheck,
+  type HubForwardGrantVerification,
+} from "../mcp/hubClient";
 import { currentHuman } from "../identity/human";
 import { currentBearer } from "../identity/bearer";
 import { currentScript } from "../identity/script";
@@ -32,8 +41,25 @@ import {
 
 export const LOCAL_IPC_TOKEN_HEADER = "x-nexus-local-ipc-token";
 export const LOCAL_CLIENT_KEY_HEADER = "x-nexus-client-key";
+export const HUB_GRANT_PROOF_HEADER = "x-nexus-hub-grant-proof";
 export const LOCAL_OPERATOR_TOKEN_HEADER = "x-nexus-operator-token";
 export const LOCAL_BUS_BRIDGE_SESSION_ID = "local-bus-cli";
+
+export function hubBusReadToolForPath(method: string, rawPath: string): HubBusReadTool | null {
+  if (method.toUpperCase() !== "GET") return null;
+  const path = rawPath.replace(/\/+$/, "") || "/";
+  if (path === "/api/v1/history") return "history";
+  if (path === "/api/v1/search") return "search";
+  if (/^\/api\/v1\/messages\/[^/]+$/.test(path)) return "read";
+  return null;
+}
+
+function constantTimeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+  return timingSafeEqual(bufA, bufB);
+}
 
 const FORWARDED_PROXY_HEADERS = [
   "x-forwarded-for",
@@ -116,6 +142,16 @@ export interface GatewayIdentityDeps {
   verifyLocalIpcToken?: (token: string) => Promise<boolean>;
   verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
   resolveLocalClientKey?: (clientKey: string) => Promise<ResolvedLocalCaller | null>;
+  verifyHubForwardGrant?: (
+    proof: string,
+    tool: HubBusReadTool,
+  ) => Promise<HubForwardGrantVerification>;
+  checkHubToolGrant?: (
+    agentId: string,
+    providerId: string,
+    toolId: string,
+    origin?: "local" | "remote",
+  ) => Promise<HubCallerGrantCheck>;
   remoteAddress?: string | null;
   requireLocalSocket?: boolean;
   remoteAccessEnabled?: () => Promise<boolean> | boolean;
@@ -162,11 +198,12 @@ export async function resolveGatewayCaller(
   const deviceCred = extractDeviceTokenFromRequest(request);
   const hasLocalIpcToken = request.headers.has(LOCAL_IPC_TOKEN_HEADER);
   const hasClientKey = request.headers.has(LOCAL_CLIENT_KEY_HEADER);
+  const hasHubGrantProof = request.headers.has(HUB_GRANT_PROOF_HEADER);
   const opHeader = request.headers.get(LOCAL_OPERATOR_TOKEN_HEADER);
   const hasOpHeader = request.headers.has(LOCAL_OPERATOR_TOKEN_HEADER);
   const hasOpBearer = Boolean(bearer && bearer.startsWith("nx_op_"));
 
-  if (hasLocalIpcToken || hasClientKey) {
+  if (hasLocalIpcToken || hasClientKey || hasHubGrantProof) {
     if (!policy.allowLocalIpc) {
       return unauthorized("local IPC auth is not permitted on this route");
     }
@@ -199,13 +236,24 @@ export async function resolveGatewayCaller(
       db = deps.canonicalDb
         ? await Promise.resolve().then(() => deps.canonicalDb!())
         : await deps.db();
-    } catch {
+    } catch (err) {
+      if (isTransientAuthStoreError(err)) {
+        return authStoreUnavailable("device session store temporarily unavailable");
+      }
       return unauthorized("device session store unavailable");
     }
-    const resolved = await resolveDeviceCallerFromToken(db, deviceCred.token, {
-      now: deps.now?.(),
-      enforceRemoteAccessEnabled: deps.remoteAccessEnabled === undefined,
-    }).catch(() => ({ kind: "invalid" as const }));
+    let resolved: Awaited<ReturnType<typeof resolveDeviceCallerFromToken>>;
+    try {
+      resolved = await resolveDeviceCallerFromToken(db, deviceCred.token, {
+        now: deps.now?.(),
+        enforceRemoteAccessEnabled: deps.remoteAccessEnabled === undefined,
+      });
+    } catch (err) {
+      if (isTransientAuthStoreError(err)) {
+        return authStoreUnavailable("device session verification temporarily unavailable");
+      }
+      resolved = { kind: "invalid" };
+    }
     if (resolved.kind === "disabled") {
       return remoteAccessDisabledRejection();
     }
@@ -218,18 +266,29 @@ export async function resolveGatewayCaller(
   }
 
   const directLoopback = isDirectLoopbackRequest(request, deps);
-  const human = cookie ? await identityFromToken(cookie, deps) : null;
-  if (human) {
-    if (!directLoopback && human.sessionLocality === "local") {
-      return { caller: { ...human, sessionLocality: "remote" } };
+  if (cookie) {
+    const humanOutcome = await resolveIdentityFromToken(cookie, deps);
+    if (humanOutcome.kind === "unavailable") {
+      return authStoreUnavailable(humanOutcome.message);
     }
-    return { caller: human };
+    if (humanOutcome.kind === "caller") {
+      const human = humanOutcome.caller;
+      if (!directLoopback && human.sessionLocality === "local") {
+        return { caller: { ...human, sessionLocality: "remote" } };
+      }
+      return { caller: human };
+    }
   }
   if (bearer) {
     const method = request.method.toUpperCase();
     const allowRotatedGrace = method === "GET" || method === "HEAD";
-    const caller = await identityFromBearer(bearer, deps, { allowRotatedGrace });
-    return caller ? { caller } : unauthorized("invalid bearer token");
+    const bearerOutcome = await resolveIdentityFromBearer(bearer, deps, { allowRotatedGrace });
+    if (bearerOutcome.kind === "unavailable") {
+      return authStoreUnavailable(bearerOutcome.message);
+    }
+    return bearerOutcome.kind === "caller"
+      ? { caller: bearerOutcome.caller }
+      : unauthorized("invalid bearer token");
   }
   if (policy.rejectInvalidExplicit && hasExplicitCredential(request)) return unauthorized("invalid explicit credential");
   if (policy.requireIdentity) return unauthorized("not logged in");
@@ -328,6 +387,78 @@ async function resolveLocalIpcCaller(
     return unauthorized("invalid local IPC token");
   }
 
+  let requestPathname = "";
+  try {
+    requestPathname = new URL(request.url).pathname;
+  } catch {
+    return unauthorized("invalid request URL");
+  }
+  const busReadTool = hubBusReadToolForPath(request.method, requestPathname);
+
+  if (request.headers.has(HUB_GRANT_PROOF_HEADER)) {
+    if (!busReadTool) {
+      return unauthorized("Hub grant proof auth is only permitted on bus read routes");
+    }
+    const proof = request.headers.get(HUB_GRANT_PROOF_HEADER)?.trim() ?? "";
+    if (!proof) {
+      return unauthorized("Hub grant proof is required");
+    }
+    const verifyForward =
+      deps.verifyHubForwardGrant ??
+      ((rawProof: string, tool: HubBusReadTool) =>
+        gatewayMcpHub().verifyForwardGrant(rawProof, tool));
+    let verified: HubForwardGrantVerification;
+    try {
+      verified = await verifyForward(proof, busReadTool);
+    } catch {
+      return hubUnavailable("MCP Hub is unavailable to verify forwarded bus read grant");
+    }
+    if (!verified.valid || !verified.caller) {
+      return unauthorized("invalid or expired Hub grant proof");
+    }
+    if (!verified.allowed) {
+      return forbidden(
+        `tool 'nexus_bus/${busReadTool}' is denied by MCP Hub grant policy${verified.reason ? ` (${verified.reason})` : ""}`,
+      );
+    }
+    const agentId = verified.caller.agentId.trim();
+    const sessionId = verified.caller.sessionId.trim();
+    const name = verified.caller.name.trim();
+    const project = verified.caller.project.trim() || "default";
+    const clientKey = verified.caller.clientKey?.trim() ?? "";
+    if (verified.caller.origin && verified.caller.origin !== "local") {
+      return forbidden("Hub grant proof auth is only permitted for local callers");
+    }
+    if (!agentId || !sessionId || !name || !clientKey) {
+      return unauthorized("Hub grant verification returned an incomplete caller identity");
+    }
+    if (request.headers.has(LOCAL_CLIENT_KEY_HEADER)) {
+      const presentedKey = request.headers.get(LOCAL_CLIENT_KEY_HEADER)?.trim() ?? "";
+      if (!constantTimeStringEqual(presentedKey, clientKey)) {
+        return unauthorized("client key does not match Hub-verified caller identity");
+      }
+    }
+    const kind = parseLocalCallerKind(verified.caller.senderKind);
+    const tier = tierFromToken(verified.caller.tier);
+    const scopes = resolveLocalCallerScopes(undefined, kind, tier);
+    return {
+      caller: {
+        id: agentId,
+        agentId,
+        name,
+        project,
+        kind,
+        locality: parseLocalCallerLocality(verified.caller.origin),
+        tier,
+        credentialFacet: "machine",
+        scopes,
+        sessionId,
+        runtimeId: sessionId,
+        clientKey,
+      },
+    };
+  }
+
   if (request.headers.has(LOCAL_CLIENT_KEY_HEADER)) {
     const clientKey = request.headers.get(LOCAL_CLIENT_KEY_HEADER)?.trim() ?? "";
     if (!clientKey) {
@@ -346,6 +477,35 @@ async function resolveLocalIpcCaller(
     const agentId = resolved.agentId?.trim() || undefined;
     const sessionId = resolved.sessionId?.trim() || undefined;
     const kind = parseLocalCallerKind(resolved.kind);
+    const locality = parseLocalCallerLocality(resolved.locality);
+    if (busReadTool) {
+      // Never trust a raw client key on its own for Gateway-owned bus reads: require an active
+      // MCP Hub grant for `(agentId, nexus_bus/<tool>)` and fail closed if the Hub denies or is
+      // unreachable.
+      if (!agentId) {
+        return forbidden("cannot verify MCP Hub grant without a durable agent id");
+      }
+      const checkGrant =
+        deps.checkHubToolGrant ??
+        ((aid: string, providerId: string, toolId: string, origin?: "local" | "remote") =>
+          gatewayMcpHub().checkToolGrant(aid, providerId, toolId, origin));
+      let grant: HubCallerGrantCheck;
+      try {
+        grant = await checkGrant(
+          agentId,
+          "nexus_bus",
+          busReadTool,
+          locality === Locality.Local ? "local" : "remote",
+        );
+      } catch {
+        return hubUnavailable("MCP Hub is unavailable to verify bus read grant");
+      }
+      if (!grant.allowed) {
+        return forbidden(
+          `tool 'nexus_bus/${busReadTool}' is denied by MCP Hub grant policy${grant.reason ? ` (${grant.reason})` : ""}`,
+        );
+      }
+    }
     const tier = tierFromToken(resolved.tier);
     const scopes = resolveLocalCallerScopes(resolved.scopes, kind, tier);
     return {
@@ -354,7 +514,7 @@ async function resolveLocalIpcCaller(
         name: resolved.name.trim(),
         project: resolved.project?.trim() || "default",
         kind,
-        locality: parseLocalCallerLocality(resolved.locality),
+        locality,
         tier,
         credentialFacet: "machine",
         scopes,
@@ -434,6 +594,19 @@ function unauthorized(message: string): GatewayIdentityResult {
   return { rejection: Response.json({ error: { code: "unauthorized", message } }, { status: 401 }) };
 }
 
+function forbidden(message: string): GatewayIdentityResult {
+  return { rejection: Response.json({ error: { code: "forbidden", message } }, { status: 403 }) };
+}
+
+function hubUnavailable(message: string): GatewayIdentityResult {
+  return {
+    rejection: Response.json(
+      { error: { code: "mcp_hub_unavailable", message } },
+      { status: 503 },
+    ),
+  };
+}
+
 function remoteAccessDisabledRejection(): GatewayIdentityResult {
   return {
     rejection: Response.json(
@@ -443,8 +616,109 @@ function remoteAccessDisabledRejection(): GatewayIdentityResult {
   };
 }
 
-async function identityFromToken(token: string, deps: GatewayIdentityDeps): Promise<GatewayCallerIdentity | null> {
-  try { return await currentHuman(token, { db: await deps.db(), now: deps.now }); } catch { return null; }
+function authStoreUnavailable(message: string): GatewayIdentityResult {
+  return {
+    rejection: Response.json(
+      { error: { code: "auth_store_unavailable", message } },
+      { status: 503, headers: { "retry-after": "1" } },
+    ),
+  };
+}
+
+/**
+ * Distinguishes transient credential-store / daemon-IPC / write-budget failures from genuine
+ * invalid/expired/revoked credentials so callers receive retryable HTTP 503 instead of a false 401.
+ */
+export function isTransientAuthStoreError(err: unknown): boolean {
+  if (err instanceof GatewayPluginDbError) {
+    return (
+      err.kind === "rate_limited" ||
+      err.kind === "timeout" ||
+      err.kind === "resource_exhausted" ||
+      err.kind === "transport" ||
+      err.kind === "store" ||
+      err.kind === "unauthorized"
+    );
+  }
+  if (err instanceof DaemonIpcError) {
+    return (
+      err.code === undefined ||
+      err.code === -32603 ||
+      err.code === -32000 ||
+      err.code === -32001 ||
+      err.code === -32004 ||
+      err.code === -32005
+    );
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /write interrupted|budget|rate limit|SQLITE_BUSY|SQLITE_LOCKED|database is locked|timed out|ECONNREFUSED|EPIPE|ECONNRESET|gateway_migrating|daemon IPC|plugin database/i.test(
+    msg,
+  );
+}
+
+type CredentialResolution =
+  | { kind: "caller"; caller: GatewayCallerIdentity }
+  | { kind: "invalid" }
+  | { kind: "unavailable"; message: string };
+
+async function resolveIdentityFromToken(
+  token: string,
+  deps: GatewayIdentityDeps,
+): Promise<CredentialResolution> {
+  try {
+    const caller = await currentHuman(token, { db: await deps.db(), now: deps.now });
+    return caller ? { kind: "caller", caller } : { kind: "invalid" };
+  } catch (err) {
+    if (isTransientAuthStoreError(err)) {
+      return { kind: "unavailable", message: "human session verification temporarily unavailable" };
+    }
+    return { kind: "invalid" };
+  }
+}
+
+async function resolveIdentityFromBearer(
+  token: string,
+  deps: GatewayIdentityDeps,
+  options?: { allowRotatedGrace?: boolean },
+): Promise<CredentialResolution> {
+  if (token.startsWith("nx_dev_")) {
+    try {
+      const db = deps.canonicalDb
+        ? await Promise.resolve().then(() => deps.canonicalDb!())
+        : await deps.db();
+      const res = await resolveDeviceCallerFromToken(db, token, { now: deps.now?.() });
+      return res.kind === "caller" ? { kind: "caller", caller: res.caller } : { kind: "invalid" };
+    } catch (err) {
+      if (isTransientAuthStoreError(err)) {
+        return { kind: "unavailable", message: "device credential verification temporarily unavailable" };
+      }
+      return { kind: "invalid" };
+    }
+  }
+  if (token.startsWith("nx_script_")) {
+    try {
+      const caller = await currentScript(token, { db: await deps.db(), now: deps.now ?? Date.now });
+      return caller ? { kind: "caller", caller } : { kind: "invalid" };
+    } catch (err) {
+      if (isTransientAuthStoreError(err)) {
+        return { kind: "unavailable", message: "script credential verification temporarily unavailable" };
+      }
+      return { kind: "invalid" };
+    }
+  }
+  try {
+    const caller = await currentBearer(
+      token,
+      { db: await deps.db(), now: deps.now ?? Date.now },
+      options,
+    );
+    return caller ? { kind: "caller", caller } : { kind: "invalid" };
+  } catch (err) {
+    if (isTransientAuthStoreError(err)) {
+      return { kind: "unavailable", message: "bearer credential verification temporarily unavailable" };
+    }
+    return { kind: "invalid" };
+  }
 }
 
 export async function identityFromBearer(
@@ -452,29 +726,8 @@ export async function identityFromBearer(
   deps: GatewayIdentityDeps,
   options?: { allowRotatedGrace?: boolean },
 ): Promise<GatewayCallerIdentity | null> {
-  if (token.startsWith("nx_dev_")) {
-    try {
-      const db = deps.canonicalDb
-        ? await Promise.resolve().then(() => deps.canonicalDb!())
-        : await deps.db();
-      const res = await resolveDeviceCallerFromToken(db, token, { now: deps.now?.() });
-      return res.kind === "caller" ? res.caller : null;
-    } catch {
-      return null;
-    }
-  }
-  if (token.startsWith("nx_script_")) {
-    try { return await currentScript(token, { db: await deps.db(), now: deps.now ?? Date.now }); } catch { return null; }
-  }
-  try {
-    return await currentBearer(
-      token,
-      { db: await deps.db(), now: deps.now ?? Date.now },
-      options,
-    );
-  } catch {
-    return null;
-  }
+  const res = await resolveIdentityFromBearer(token, deps, options);
+  return res.kind === "caller" ? res.caller : null;
 }
 
 export function hasExplicitCredential(request: Request): boolean {
@@ -482,6 +735,7 @@ export function hasExplicitCredential(request: Request): boolean {
   if (
     request.headers.has(LOCAL_IPC_TOKEN_HEADER) ||
     request.headers.has(LOCAL_CLIENT_KEY_HEADER) ||
+    request.headers.has(HUB_GRANT_PROOF_HEADER) ||
     request.headers.has(LOCAL_OPERATOR_TOKEN_HEADER)
   ) {
     return true;

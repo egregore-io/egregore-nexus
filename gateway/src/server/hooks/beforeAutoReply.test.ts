@@ -261,11 +261,16 @@ describe("Gateway before_auto_reply hook & autoReply surface", () => {
     await applyDurableHooksTestSchema(db);
     try {
       await db.batch([
-        "INSERT INTO identities VALUES ('a_acp','acp-bot',NULL,'agent','agent','{}',1)",
-        "INSERT INTO runtime_descriptors (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, updated_at) VALUES ('rt_acp','a_acp','s_acp','codex','headless','acp','/tmp','hs1','idle',1)",
-        "INSERT INTO identities VALUES ('a_pty','pty-bot',NULL,'agent','agent','{}',1)",
-        "INSERT INTO runtime_descriptors (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, updated_at) VALUES ('rt_pty','a_pty','s_pty','codex','headed','pty','/tmp','hs2','idle',1)",
-        "INSERT INTO threads VALUES ('t_dev','dev',NULL,1,1)",
+        "INSERT INTO identities_directory_v1 (agent_id, name, tier, status, active_session_id, updated_at) VALUES ('a_acp','acp-bot','agent','online','s_acp',1)",
+        "INSERT INTO identities_metadata_v1 (agent_id, metadata_json, revision, updated_at) VALUES ('a_acp','{}',1,1)",
+        "INSERT INTO core_shared_runtime_status_v1 (runtime_id, session_id, agent_id, harness, mode, backend, status, started_at, updated_at, account_ref, model_report_revision, supervision_revision) VALUES ('rt_acp','s_acp','a_acp','codex','headless','acp','idle',1,1,NULL,0,0)",
+        "INSERT INTO core_shared_sessions_v1 (session_id, agent_id, project, name, harness, cwd, presence, active, started_at, stopped_at) VALUES ('s_acp','a_acp',NULL,'acp-bot','codex','/tmp','idle',1,1,NULL)",
+        "INSERT INTO identities_directory_v1 (agent_id, name, tier, status, active_session_id, updated_at) VALUES ('a_pty','pty-bot','agent','online','s_pty',1)",
+        "INSERT INTO identities_metadata_v1 (agent_id, metadata_json, revision, updated_at) VALUES ('a_pty','{}',1,1)",
+        "INSERT INTO core_shared_runtime_status_v1 (runtime_id, session_id, agent_id, harness, mode, backend, status, started_at, updated_at, account_ref, model_report_revision, supervision_revision) VALUES ('rt_pty','s_pty','a_pty','codex','headed','pty','idle',1,1,NULL,0,0)",
+        "INSERT INTO core_shared_sessions_v1 (session_id, agent_id, project, name, harness, cwd, presence, active, started_at, stopped_at) VALUES ('s_pty','a_pty',NULL,'pty-bot','codex','/tmp','idle',1,1,NULL)",
+        "INSERT INTO core_shared_threads_v1 (thread_id, name, project, archived_at, created_at, updated_at) VALUES ('t_dev','dev',NULL,NULL,1,1)",
+        "INSERT INTO core_shared_thread_messages_v1 (message_id, kind, from_name, from_agent_id, to_name, to_agent_id, thread_id, topic, summary, body, provenance_json, created_at, metadata_json, mention_json, project) VALUES ('m_ar_proj','thread','acp-bot','a_acp','dev',NULL,'t_dev',NULL,NULL,'auto-reply response','{\"from\":\"acp-bot\",\"kind\":\"agent\",\"locality\":\"local\",\"thread\":\"dev\"}',100,'{\"auto_reply\":true}','[]',NULL)",
       ], "write");
 
       const acpShow = await canonicalAgentShow(db, "a_acp");

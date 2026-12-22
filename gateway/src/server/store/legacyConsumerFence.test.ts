@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -6,6 +6,7 @@ import { DatabaseSync } from "node:sqlite";
 import { createClient, type Client } from "@libsql/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { ProcessingService } from "../hooks/processingService";
 import { createGatewayHookService } from "../hooks/service";
 import { applyCanonicalProjection, type CanonicalProjectionEvent } from "../projection/apply";
 import {
@@ -20,7 +21,14 @@ import { CutoverDrainFence } from "./cutoverDrainFence";
 import {
   acquireLegacyConsumerOwnership,
   LegacyConsumerFenceError,
+  resolveLegacyOwnerLockPath,
 } from "./legacyConsumerFence";
+import {
+  createPluginDbClientAdapter,
+  getPluginDbAdapterMetadata,
+} from "./pluginDbClientAdapter";
+import type { GatewayPluginDbClient } from "./pluginDbClient";
+import { GatewayStreamDb } from "./streamDb";
 
 const tempDirs: string[] = [];
 
@@ -364,6 +372,163 @@ describe("legacy consumer startup fence (hooks + projection)", () => {
       lease.release();
     } finally {
       memDb.close();
+    }
+
+    // 5. Post-cutover PluginDbClientAdapter grants a no-op lease when no explicit lock path is
+    // requested, and FAILS CLOSED if an explicit ownerLockPath override is provided (cannot run
+    // PRAGMA database_list to verify inode-alias safety before opening a local SQLite lock file).
+    const pluginClient = createPluginDbClientAdapter({
+      async query() {
+        return { columns: [], rows: [], truncated: false };
+      },
+      async execute() {
+        return { totalChanges: 0, statementChanges: [0], elapsedMs: 0 };
+      },
+      async batch() {
+        return { totalChanges: 0, statementChanges: [], elapsedMs: 0 };
+      },
+    } as unknown as GatewayPluginDbClient);
+    const pluginLease = await acquireLegacyConsumerOwnership({ db: pluginClient, env: {} });
+    expect(pluginLease.ownerLockPath).toBeNull();
+    pluginLease.assertStillAllowed();
+    pluginLease.release();
+
+    await expect(
+      acquireLegacyConsumerOwnership({
+        db: pluginClient,
+        ownerLockPath: "/tmp/unverifiable-explicit-lock.sqlite3",
+        env: {},
+      }),
+    ).rejects.toMatchObject({
+      name: "LegacyConsumerFenceError",
+      code: "invalid_owner_lock_path",
+    });
+    await expect(
+      resolveLegacyOwnerLockPath({
+        db: pluginClient,
+        env: { NEXUS_GATEWAY_OWNER_LOCK_PATH: "/tmp/unverifiable-env-lock.sqlite3" },
+      }),
+    ).rejects.toMatchObject({
+      name: "LegacyConsumerFenceError",
+      code: "invalid_owner_lock_path",
+    });
+  });
+
+  it("refuses direct and hardlink owner-lock aliases to external NEXUS_STREAM_DB_PATH for both GatewayHookService and GatewayProjectionService (plus ProcessingService)", async () => {
+    const nexusHome = mkdtempSync(join(tmpdir(), "nexus-stream-alias-home-"));
+    const customStreamDir = mkdtempSync(join(tmpdir(), "nexus-stream-custom-"));
+    const hardlinkDir = mkdtempSync(join(tmpdir(), "nexus-stream-hardlink-"));
+    tempDirs.push(nexusHome, customStreamDir, hardlinkDir);
+    mkdirSync(join(nexusHome, "gateway"), { recursive: true });
+
+    const customStreamPath = join(customStreamDir, "stream.db");
+    const streamDb = new GatewayStreamDb({ dbPath: customStreamPath });
+    streamDb.close();
+
+    const hardlinkPath = join(hardlinkDir, "aliased-owner.lock");
+    linkSync(customStreamPath, hardlinkPath);
+
+    const adapter = createPluginDbClientAdapter(
+      {
+        async query() {
+          return { columns: [], rows: [], truncated: false };
+        },
+        async execute() {
+          return { totalChanges: 0, statementChanges: [0], elapsedMs: 0 };
+        },
+        async batch() {
+          return { totalChanges: 0, statementChanges: [], elapsedMs: 0 };
+        },
+      } as unknown as GatewayPluginDbClient,
+      { nexusHome },
+    );
+    expect(getPluginDbAdapterMetadata(adapter)?.nexusHome).toBe(nexusHome);
+
+    const streamEnvValue = `file:${customStreamPath}`;
+
+    // 1. Direct and hardlink aliases rejected via explicit env passed to acquireLegacyConsumerOwnership.
+    for (const aliasPath of [customStreamPath, hardlinkPath]) {
+      await expect(
+        acquireLegacyConsumerOwnership({
+          db: adapter,
+          env: {
+            NEXUS_STREAM_DB_PATH: streamEnvValue,
+            NEXUS_GATEWAY_OWNER_LOCK_PATH: aliasPath,
+          },
+        }),
+      ).rejects.toMatchObject({
+        name: "LegacyConsumerFenceError",
+        code: "invalid_owner_lock_path",
+      });
+    }
+
+    // 2. Direct and hardlink aliases rejected on real GatewayHookService, GatewayProjectionService,
+    // and ProcessingService when configured via process.env (exact production boot path).
+    const prevStreamEnv = process.env.NEXUS_STREAM_DB_PATH;
+    const prevLockEnv = process.env.NEXUS_GATEWAY_OWNER_LOCK_PATH;
+    try {
+      process.env.NEXUS_STREAM_DB_PATH = streamEnvValue;
+      for (const aliasPath of [customStreamPath, hardlinkPath]) {
+        process.env.NEXUS_GATEWAY_OWNER_LOCK_PATH = aliasPath;
+
+        await expect(
+          createGatewayHookService({
+            db: adapter,
+            nexusHome,
+            mergeDaemon: async () => undefined,
+          }),
+        ).rejects.toMatchObject({
+          name: "LegacyConsumerFenceError",
+          code: "invalid_owner_lock_path",
+        });
+
+        const projectionService = new GatewayProjectionService({
+          db: adapter,
+          changeBus: new GatewayChangeBus(),
+          connection: createNoopProjectionConnection(),
+          afterCommit: async () => undefined,
+        });
+        await expect(projectionService.start()).rejects.toMatchObject({
+          name: "LegacyConsumerFenceError",
+          code: "invalid_owner_lock_path",
+        });
+        await projectionService.close();
+
+        const processingService = new ProcessingService({
+          db: adapter,
+          ownershipUrl: `file:${aliasPath}`,
+          definitions: [
+            {
+              generation: "gen_ext_stream_alias",
+              events: ["agent.output"],
+              optional: { identity: "recorder", generation: "v1" },
+            },
+          ],
+        });
+        await expect(processingService.start()).rejects.toMatchObject({
+          name: "ProcessingAdapterError",
+          code: "invalid_request",
+        });
+        await processingService.close();
+      }
+    } finally {
+      if (prevStreamEnv === undefined) delete process.env.NEXUS_STREAM_DB_PATH;
+      else process.env.NEXUS_STREAM_DB_PATH = prevStreamEnv;
+      if (prevLockEnv === undefined) delete process.env.NEXUS_GATEWAY_OWNER_LOCK_PATH;
+      else process.env.NEXUS_GATEWAY_OWNER_LOCK_PATH = prevLockEnv;
+    }
+
+    // Verify stream.db was NEVER mutated with a gateway_processing_owner table.
+    const checkDb = new DatabaseSync(customStreamPath);
+    try {
+      const ownerTable = checkDb
+        .prepare(
+          "SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'gateway_processing_owner'",
+        )
+        .get() as { ok?: number } | undefined;
+      expect(ownerTable).toBeUndefined();
+    } finally {
+      checkDb.close();
     }
   });
 });

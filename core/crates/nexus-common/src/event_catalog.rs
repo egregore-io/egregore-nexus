@@ -599,7 +599,8 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
     EventCatalogEntry { event: "daemon.process.reaped", component: "daemon", default_level: "warn", description: "Orphaned runtime process group swept" },
     EventCatalogEntry { event: "daemon.timer.summary", component: "daemon", default_level: "info", description: "Periodic rollup of high-frequency background timers" },
     EventCatalogEntry { event: "daemon.timer.slow", component: "daemon", default_level: "warn", description: "Background timer tick exceeded duration threshold" },
-    EventCatalogEntry { event: "daemon.ipc.call", component: "daemon", default_level: "info", description: "Daemon IPC query, command, or enqueue completed with duration_ms and trace_id" },
+    EventCatalogEntry { event: "daemon.ipc.call", component: "daemon", default_level: "info", description: "Daemon IPC command, slow query, or failed call completed with duration_ms and trace_id" },
+    EventCatalogEntry { event: "daemon.ipc.summary", component: "daemon", default_level: "info", description: "Event-driven rollup of routine fast successful daemon IPC query calls" },
     EventCatalogEntry { event: "daemon.ipc.error", component: "daemon", default_level: "warn", description: "Daemon IPC or socket frame error" },
     // agent.*
     EventCatalogEntry { event: "agent.launch.start", component: "daemon", default_level: "info", description: "Agent launch requested" },
@@ -618,9 +619,12 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
     EventCatalogEntry { event: "agent.resume.start", component: "daemon", default_level: "info", description: "Agent resume or revive requested" },
     EventCatalogEntry { event: "agent.resume.ok", component: "daemon", default_level: "info", description: "Agent resumed and ready with duration_ms" },
     EventCatalogEntry { event: "agent.resume.fail", component: "daemon", default_level: "error", description: "Agent resume failed" },
+    EventCatalogEntry { event: "agent.resume.readiness_blocked", component: "daemon", default_level: "warn", description: "Explicit operator resume refused while harness readiness prerequisite is unavailable" },
     EventCatalogEntry { event: "agent.restart", component: "daemon", default_level: "info", description: "Agent restarted" },
     EventCatalogEntry { event: "agent.revive", component: "daemon", default_level: "info", description: "Agent revived across daemon restart" },
     EventCatalogEntry { event: "agent.crash_loop", component: "daemon", default_level: "error", description: "Agent entered crash-loop backoff" },
+    EventCatalogEntry { event: "agent.quota_exhausted", component: "daemon", default_level: "warn", description: "Agent hit provider quota or rate limit (TUI screen or proxy error); presence set to quota_exhausted" },
+    EventCatalogEntry { event: "agent.quota_exhausted.cleared", component: "daemon", default_level: "info", description: "Agent quota exhaustion cleared after prompt recovery or successful upstream usage" },
     // session.*
     EventCatalogEntry { event: "session.register", component: "daemon", default_level: "info", description: "Session registered with daemon" },
     EventCatalogEntry { event: "session.lose", component: "daemon", default_level: "warn", description: "Session lost or disconnected" },
@@ -660,8 +664,8 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
     EventCatalogEntry { event: "recording.hotcache.error", component: "gateway", default_level: "error", description: "Recording HotCache error" },
     EventCatalogEntry { event: "recording.write.ok", component: "gateway", default_level: "info", description: "Recording write committed with duration_ms and HotCache lag" },
     EventCatalogEntry { event: "recording.write.fail", component: "gateway", default_level: "error", description: "Recording write failed" },
-    // mcp-hub.* & gateway.*
-    EventCatalogEntry { event: "mcp_hub.tool.call", component: "mcp-hub", default_level: "info", description: "MCP Hub tool call completed with duration_ms, provider, tool, and outcome" },
+    // plugin mcp hub & gateway.*
+    EventCatalogEntry { event: "mcp_hub.tool.call", component: "plugin", default_level: "info", description: "MCP Hub tool call completed with duration_ms, provider, tool, and outcome" },
     EventCatalogEntry { event: "gateway.http.request", component: "gateway", default_level: "info", description: "Gateway HTTP API request completed with status and duration_ms" },
     EventCatalogEntry { event: "gateway.ipc.call", component: "gateway", default_level: "info", description: "Gateway daemon IPC call completed with duration_ms and outcome" },
     EventCatalogEntry { event: "gateway.transport.no_route", component: "gateway", default_level: "debug", description: "Transport message had no outbound lane binding or mirror route" },
@@ -689,6 +693,13 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
     EventCatalogEntry { event: "service.memory_limit.checked", component: "daemon", default_level: "info", description: "Memory limit drop-in verified" },
     // forwarder.* & store.*
     EventCatalogEntry { event: "forwarder.scan.summary", component: "daemon", default_level: "info", description: "Periodic rollup of forwarder child-stream scan stats (T-1043)" },
+    // T-1864 registry truth & crash auto-resume
+    EventCatalogEntry { event: "agent.crash.detected", component: "daemon", default_level: "warn", description: "Dead harness process detected; runtime moved to stopped/offline" },
+    EventCatalogEntry { event: "agent.crash.auto_resume.ok", component: "daemon", default_level: "info", description: "Crashed agent session auto-resumed cleanly" },
+    EventCatalogEntry { event: "agent.crash.auto_resume.retry", component: "daemon", default_level: "warn", description: "Crashed agent session auto-resume attempt failed; retrying with backoff" },
+    EventCatalogEntry { event: "agent.crash.auto_resume.exhausted", component: "daemon", default_level: "error", description: "Crashed agent session auto-resume retries exhausted" },
+    EventCatalogEntry { event: "presence.reconcile.drift", component: "daemon", default_level: "warn", description: "Periodic registry reconciliation repaired presence, os_pid, or mux adoption drift" },
+    EventCatalogEntry { event: "agents.doctor.run", component: "daemon", default_level: "info", description: "Registry truth check compared stored state against observed processes and prompt readiness" },
     EventCatalogEntry { event: "forwarder.scrub.run", component: "daemon", default_level: "info", description: "Full-prefix transcript scrub completed" },
     EventCatalogEntry { event: "forwarder.scrub.revoked", component: "daemon", default_level: "warn", description: "Transcript integrity scrub failed and revoked state" },
     EventCatalogEntry { event: "store.reap.summary", component: "daemon", default_level: "info", description: "Operational table reaper summary" },

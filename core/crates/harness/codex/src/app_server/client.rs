@@ -196,6 +196,11 @@ impl CodexAppServerClient {
     ) -> Result<super::raw_turn::RawTurnClient, super::raw_requests::RawRequestError> {
         super::raw_turn::RawTurnClient::capture(self)
     }
+
+    /// True once the underlying JSON-RPC WebSocket connection has closed.
+    pub fn is_closed(&self) -> bool {
+        self.rpc.is_closed()
+    }
     /// Connect to a Unix app-server socket and verify BOTH kernel `SO_PEERCRED` PID and Linux
     /// process incarnation (`start_time_ticks`) on the connected stream BEFORE sending any
     /// WebSocket upgrade or JSON-RPC frames (T-997 R3).

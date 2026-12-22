@@ -67,6 +67,8 @@ enum PreparedSendState {
         effective_caller: Caller,
         evaluated: EvaluatedSend,
         sender_kind: Option<Kind>,
+        sender_via: Option<String>,
+        sender_node: Option<String>,
         resolved: Resolved,
         expected_thread_id: Option<String>,
     },
@@ -255,7 +257,7 @@ impl Bus {
         expected_thread_id: Option<String>,
     ) -> Result<Ack, NexusError> {
         let prepared = self
-            .prepare_send_inner_checked(caller, req, sender_kind, expected_thread_id)
+            .prepare_send_inner_checked(caller, req, sender_kind, None, None, expected_thread_id)
             .await?;
         self.commit_prepared_inner(caller, prepared).await
     }
@@ -265,8 +267,10 @@ impl Bus {
         caller: &Caller,
         req: SendRequest,
         sender_kind: Option<Kind>,
+        sender_via: Option<String>,
+        sender_node: Option<String>,
     ) -> Result<PreparedBusSend, NexusError> {
-        self.prepare_send_inner_checked(caller, req, sender_kind, None)
+        self.prepare_send_inner_checked(caller, req, sender_kind, sender_via, sender_node, None)
             .await
     }
 
@@ -275,6 +279,8 @@ impl Bus {
         caller: &Caller,
         req: SendRequest,
         sender_kind: Option<Kind>,
+        sender_via: Option<String>,
+        sender_node: Option<String>,
         expected_thread_id: Option<String>,
     ) -> Result<PreparedBusSend, NexusError> {
         validate_send_request(&req).map_err(|e| NexusError::Invalid(e.message))?;
@@ -291,6 +297,8 @@ impl Bus {
                 caller,
                 req,
                 sender_kind,
+                sender_via,
+                sender_node,
                 resolved,
                 expected_thread_id,
             )
@@ -303,7 +311,9 @@ impl Bus {
         caller: &Caller,
         req: NotifySendRequest,
     ) -> Result<Ack, NexusError> {
-        let prepared = self.prepare_notify_inner(caller, req).await?;
+        let prepared = self
+            .prepare_notify_inner(caller, req, nexus_contracts::message::VerifiedMessageProvenance::default())
+            .await?;
         self.commit_prepared_inner(caller, prepared).await
     }
 
@@ -311,6 +321,7 @@ impl Bus {
         &self,
         caller: &Caller,
         req: NotifySendRequest,
+        provenance: nexus_contracts::message::VerifiedMessageProvenance,
     ) -> Result<PreparedBusSend, NexusError> {
         validate_send_body(&req.body).map_err(|e| NexusError::Invalid(e.message))?;
         if req
@@ -339,6 +350,12 @@ impl Bus {
         // transport does not add a second policy system after the target was accepted there.
         source_caller.tier = Tier::Admin;
         let hook_target = notify_hook_target(&req.target, &resolved);
+        // Defense-in-depth (T-940 / T-1225): a `notification.send` must never be stamped
+        // `Kind::Human`, even if an operator shell or legacy caller carries human provenance.
+        let notify_kind = match provenance.kind {
+            Some(Kind::Human) | None => Kind::Notification,
+            Some(other) => other,
+        };
         let (token, _commits_new_effect) = self
             .prepare_resolved(
                 caller,
@@ -353,7 +370,9 @@ impl Bus {
                     idempotency_key: req.idempotency_key,
                     auto_reply: false,
                 },
-                Some(Kind::Notification),
+                Some(notify_kind),
+                provenance.via,
+                provenance.node,
                 resolved,
                 None,
             )
@@ -361,12 +380,15 @@ impl Bus {
         Ok(PreparedBusSend::resolved(token))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn prepare_resolved(
         &self,
         authorized_caller: &Caller,
         effective_caller: &Caller,
         req: SendRequest,
         sender_kind: Option<Kind>,
+        sender_via: Option<String>,
+        sender_node: Option<String>,
         resolved: Resolved,
         expected_thread_id: Option<String>,
     ) -> Result<(String, bool), NexusError> {
@@ -394,6 +416,8 @@ impl Bus {
                     effective_caller: effective_caller.clone(),
                     evaluated,
                     sender_kind,
+                    sender_via,
+                    sender_node,
                     resolved,
                     expected_thread_id,
                 },
@@ -515,6 +539,8 @@ impl Bus {
                 effective_caller,
                 evaluated,
                 sender_kind,
+                sender_via,
+                sender_node,
                 resolved,
                 expected_thread_id,
                 ..
@@ -524,6 +550,8 @@ impl Bus {
                     evaluated.request,
                     evaluated.timing,
                     sender_kind,
+                    sender_via,
+                    sender_node,
                     resolved,
                     expected_thread_id,
                 )
@@ -562,12 +590,15 @@ impl Bus {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn commit_evaluated_send(
         &self,
         caller: &Caller,
         req: SendRequest,
         timing: DeliveryTiming,
         sender_kind: Option<Kind>,
+        sender_via: Option<String>,
+        sender_node: Option<String>,
         resolved: Resolved,
         expected_thread_id: Option<String>,
     ) -> Result<Ack, NexusError> {
@@ -633,6 +664,8 @@ impl Bus {
                         created_at,
                         idempotency_key.as_deref(),
                         sender_kind,
+                        sender_via.clone(),
+                        sender_node.clone(),
                         explicit_commit,
                     )
                     .await?;
@@ -689,6 +722,8 @@ impl Bus {
                         created_at,
                         idempotency_key.as_deref(),
                         sender_kind,
+                        sender_via.clone(),
+                        sender_node.clone(),
                         explicit_commit,
                     )
                     .await?;
@@ -749,6 +784,8 @@ impl Bus {
                         created_at,
                         idempotency_key.as_deref(),
                         sender_kind,
+                        sender_via.clone(),
+                        sender_node.clone(),
                         explicit_commit,
                     )
                     .await?;
@@ -787,6 +824,8 @@ impl Bus {
                         created_at,
                         idempotency_key.as_deref(),
                         sender_kind,
+                        sender_via.clone(),
+                        sender_node.clone(),
                         None,
                     )
                     .await?;
@@ -822,6 +861,8 @@ impl Bus {
                         created_at,
                         idempotency_key.as_deref(),
                         sender_kind,
+                        sender_via,
+                        sender_node,
                         None,
                     )
                     .await?;
@@ -871,6 +912,8 @@ impl Bus {
         created_at: i64,
         idempotency_key: Option<&str>,
         sender_kind: Option<Kind>,
+        sender_via: Option<String>,
+        sender_node: Option<String>,
         explicit_send_commit: Option<(Arc<dyn ExplicitSendObserver>, CommittedExplicitSend)>,
     ) -> Result<(MessageId, u32), NexusError> {
         let sender_kind = match sender_kind {
@@ -879,7 +922,7 @@ impl Bus {
         };
         let from_agent_id = match caller.agent_id.clone() {
             Some(id) => Some(id),
-            None if sender_kind != Kind::Notification && is_human_owner_caller(caller) => self
+            None if !sender_kind.is_system() && is_human_owner_caller(caller) => self
                 .router
                 .identity()
                 .ensure_owner_identity(&caller.project, &caller.name)
@@ -887,7 +930,7 @@ impl Bus {
                 .map_err(NexusError::from)?,
             None => None,
         };
-        let explicit_send_commit = (sender_kind != Kind::Notification)
+        let explicit_send_commit = (!sender_kind.is_system())
             .then_some(explicit_send_commit)
             .flatten();
         let result = broadcast_messages(
@@ -906,6 +949,8 @@ impl Bus {
             created_at,
             idempotency_key,
             sender_kind,
+            sender_via,
+            sender_node,
             from_agent_id,
             explicit_send_commit,
         )
@@ -1240,6 +1285,8 @@ impl Bus {
             kind: nexus_contracts::Kind::Notification,
             locality: Default::default(),
             access: None,
+            via: None,
+            node: None,
             thread: Some(thread_name.to_string()),
             topic: None,
             stamp: None,
@@ -1604,7 +1651,25 @@ impl BusPort for Bus {
         req: SendRequest,
         sender_kind: Option<Kind>,
     ) -> PortResult<PreparedBusSend> {
-        to_port(self.prepare_send_inner(caller, req, sender_kind).await)
+        to_port(self.prepare_send_inner(caller, req, sender_kind, None, None).await)
+    }
+
+    async fn prepare_send_with_provenance(
+        &self,
+        caller: &Caller,
+        req: SendRequest,
+        provenance: nexus_contracts::message::VerifiedMessageProvenance,
+    ) -> PortResult<PreparedBusSend> {
+        to_port(
+            self.prepare_send_inner(
+                caller,
+                req,
+                provenance.kind,
+                provenance.via,
+                provenance.node,
+            )
+            .await,
+        )
     }
 
     async fn prepare_notify(
@@ -1612,7 +1677,23 @@ impl BusPort for Bus {
         caller: &Caller,
         req: NotifySendRequest,
     ) -> PortResult<PreparedBusSend> {
-        to_port(self.prepare_notify_inner(caller, req).await)
+        to_port(
+            self.prepare_notify_inner(
+                caller,
+                req,
+                nexus_contracts::message::VerifiedMessageProvenance::default(),
+            )
+            .await,
+        )
+    }
+
+    async fn prepare_notify_with_provenance(
+        &self,
+        caller: &Caller,
+        req: NotifySendRequest,
+        provenance: nexus_contracts::message::VerifiedMessageProvenance,
+    ) -> PortResult<PreparedBusSend> {
+        to_port(self.prepare_notify_inner(caller, req, provenance).await)
     }
 
     async fn prepared_hold_agent(
@@ -1658,6 +1739,30 @@ impl BusPort for Bus {
             self.send_inner_checked(caller, req, sender_kind, expected_thread_id)
                 .await,
         )
+    }
+
+    async fn send_with_expected_thread_id_and_provenance(
+        &self,
+        caller: &Caller,
+        req: SendRequest,
+        expected_thread_id: Option<String>,
+        provenance: nexus_contracts::message::VerifiedMessageProvenance,
+    ) -> PortResult<Ack> {
+        let result = async {
+            let prepared = self
+                .prepare_send_inner_checked(
+                    caller,
+                    req,
+                    provenance.kind,
+                    provenance.via,
+                    provenance.node,
+                    expected_thread_id,
+                )
+                .await?;
+            self.commit_prepared_inner(caller, prepared).await
+        }
+        .await;
+        to_port(result)
     }
 
     async fn send_with_kind(

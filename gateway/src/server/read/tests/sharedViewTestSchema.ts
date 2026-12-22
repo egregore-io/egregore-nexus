@@ -51,6 +51,7 @@ const SHARED_VIEW_FIXTURE_STATEMENTS: readonly string[] = [
     started_at BIGINT,
     updated_at BIGINT,
     account_ref TEXT,
+    account_login_handle TEXT,
     model_report_revision BIGINT NOT NULL DEFAULT 0,
     model_report_json TEXT,
     supervision_revision BIGINT NOT NULL DEFAULT 0,
@@ -58,7 +59,7 @@ const SHARED_VIEW_FIXTURE_STATEMENTS: readonly string[] = [
   )`,
   `CREATE VIEW IF NOT EXISTS core_shared_runtime_status_v1 AS
    SELECT runtime_id, session_id, agent_id, harness, mode, backend, status,
-          started_at, updated_at, account_ref,
+          started_at, updated_at, account_ref, account_login_handle,
           model_report_revision, model_report_json,
           supervision_revision, supervision_report_json
    FROM _fixture_core_shared_runtime_status`,
@@ -404,6 +405,7 @@ export async function seedSharedRuntime(
     startedAt?: number | null;
     updatedAt?: number;
     accountRef?: string | null;
+    accountLoginHandle?: string | null;
     modelReportRevision?: number;
     modelReportJson?: string | null;
     supervisionRevision?: number;
@@ -418,10 +420,10 @@ export async function seedSharedRuntime(
   await db.execute({
     sql: `INSERT INTO _fixture_core_shared_runtime_status
           (runtime_id, session_id, agent_id, harness, mode, backend, status,
-           started_at, updated_at, account_ref,
+           started_at, updated_at, account_ref, account_login_handle,
            model_report_revision, model_report_json,
            supervision_revision, supervision_report_json)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(runtime_id) DO UPDATE SET
             session_id = excluded.session_id,
             agent_id = excluded.agent_id,
@@ -432,6 +434,7 @@ export async function seedSharedRuntime(
             started_at = excluded.started_at,
             updated_at = excluded.updated_at,
             account_ref = excluded.account_ref,
+            account_login_handle = excluded.account_login_handle,
             model_report_revision = excluded.model_report_revision,
             model_report_json = excluded.model_report_json,
             supervision_revision = excluded.supervision_revision,
@@ -447,6 +450,7 @@ export async function seedSharedRuntime(
       row.startedAt ?? null,
       updatedAt,
       row.accountRef ?? null,
+      row.accountLoginHandle ?? null,
       row.modelReportRevision ?? 0,
       row.modelReportJson ?? null,
       row.supervisionRevision ?? 0,

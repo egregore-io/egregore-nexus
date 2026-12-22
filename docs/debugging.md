@@ -244,7 +244,7 @@ unbounded waiters. There is no generic liveness shortcut: unknown transport stat
 resume retains the route-specific bound-thread comparison. An unbound adoptable pane still
 requires readiness, so its disappearance cannot authorize an unprobed cold spawn. Ordinary message-triggered resurrection uses the same prerequisite and keeps the
 original operator-revocation fence; a stop or replacement while waiting cannot later revive
-the old runtime. After a hold lasts thirty seconds, a canonical notification to triage is
+the old runtime. After a hold lasts thirty seconds, a canonical notification to the coordinator is
 retried until accepted, deduplicated by boot epoch and runtime. It names only the runtime and
 safe reason code. Restarting the daemon preserves pending recovery candidates.
 

@@ -64,6 +64,32 @@ pub struct PeerConfig {
     pub allow_talk_links: bool,
 }
 
+/// Opt-in node relay role (`[roles.relay]` in `~/.nexus/nexus.toml`).
+/// Any Nexus node can turn this role on to forward opaque tunnel/bus traffic without
+/// running a separate standalone relay service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RelayRoleConfig {
+    /// Enable the relay role on this Nexus node (default `false`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Public apex URL advertised to registered nodes (e.g. `https://node.egregorelabs.io`).
+    #[serde(default)]
+    pub public_url: Option<String>,
+    /// Optional TCP SNI passthrough port for relay-blind TLS tunneling (e.g. `4443`).
+    #[serde(default)]
+    pub sni_port: Option<u16>,
+    /// Require `nxrelay_` member bearer tokens on tunnel/bus registrations.
+    #[serde(default)]
+    pub require_token: bool,
+}
+
+/// Optional node roles (`[roles]` in `~/.nexus/nexus.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct RolesConfig {
+    #[serde(default)]
+    pub relay: RelayRoleConfig,
+}
+
 /// Capacity controls for the daemon's volatile Gateway projection backlog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayProjectionBacklogConfig {
@@ -148,6 +174,9 @@ pub struct Config {
     /// Peer-link node settings (`[peer]` in `~/.nexus/nexus.toml`).
     #[serde(default)]
     pub peer: PeerConfig,
+    /// Opt-in node roles (`[roles]` in `~/.nexus/nexus.toml`, e.g. `[roles.relay]`).
+    #[serde(default)]
+    pub roles: RolesConfig,
 }
 
 /// Resolve the Nexus home directory from `NEXUS_HOME` (when set and non-empty, tilde-expanded),
@@ -203,6 +232,7 @@ impl Default for Config {
             revive_crash_loop_window_ms: 15_000,
             agent_memory: crate::agent_memory::AgentMemorySettings::default(),
             peer: PeerConfig::default(),
+            roles: RolesConfig::default(),
         }
     }
 }

@@ -16,6 +16,7 @@ use serde::Serialize;
 
 use crate::daemon::lifecycle;
 use crate::gateway_lifecycle::{
+    gateway_exec_args_for_budget, gateway_memory_budget_mb, gateway_node_options_for_budget,
     gateway_status, resolve_installed_gateway, GatewayLifecycleError, GatewayPaths,
     GatewayRuntimeStatus,
 };
@@ -931,9 +932,11 @@ pub fn discover_bundled_recording_env(spec: &GatewayServiceSpec) -> Option<(Path
 }
 
 pub fn systemd_unit(spec: &GatewayServiceSpec) -> String {
+    let budget_mb = gateway_memory_budget_mb(&spec.home);
+    let exec_args = gateway_exec_args_for_budget(&spec.executable, &spec.args, budget_mb);
     let exec_start = std::iter::once(systemd_quote(&spec.executable))
         .chain(
-            spec.args
+            exec_args
                 .iter()
                 .map(|arg| systemd_quote_value(&arg.to_string_lossy())),
         )
@@ -953,10 +956,17 @@ pub fn systemd_unit(spec: &GatewayServiceSpec) -> String {
     } else {
         String::new()
     };
+    let node_options = gateway_node_options_for_budget(budget_mb);
+    let memory_env = format!(
+        "Environment={}\nEnvironment=MALLOC_ARENA_MAX=2\nEnvironment=NEXUS_GATEWAY_MEMORY_BUDGET_MB={}\n",
+        systemd_quote_value(&format!("NODE_OPTIONS={node_options}")),
+        budget_mb,
+    );
     format!(
-        "[Unit]\nDescription=Egregore Nexus Gateway\nRequires=nexus-daemon.service\nAfter=nexus-daemon.service\nPartOf=nexus-daemon.service\n\n[Service]\nType=simple\nExecStart={}\nEnvironment={}\nEnvironment=NEXUS_GATEWAY_DISCOVERY=write\n{}{}Restart=on-failure\nRestartSec=2\nStandardOutput={}\nStandardError={}\n\n[Install]\nWantedBy=default.target\n",
+        "[Unit]\nDescription=Egregore Nexus Gateway\nRequires=nexus-daemon.service\nAfter=nexus-daemon.service\nPartOf=nexus-daemon.service\n\n[Service]\nType=simple\nExecStart={}\nEnvironment={}\nEnvironment=NEXUS_GATEWAY_DISCOVERY=write\n{}{}{}Restart=on-failure\nRestartSec=2\nStandardOutput={}\nStandardError={}\n\n[Install]\nWantedBy=default.target\n",
         exec_start,
         systemd_quote_value(&format!("NEXUS_HOME={}", spec.home.display())),
+        memory_env,
         talk_env,
         recording_env,
         systemd_quote_value(&format!("append:{}", spec.log.display())),
@@ -965,9 +975,11 @@ pub fn systemd_unit(spec: &GatewayServiceSpec) -> String {
 }
 
 pub fn launchd_plist(spec: &GatewayServiceSpec) -> String {
+    let budget_mb = gateway_memory_budget_mb(&spec.home);
+    let exec_args = gateway_exec_args_for_budget(&spec.executable, &spec.args, budget_mb);
     let program_arguments = std::iter::once(spec.executable.to_string_lossy().into_owned())
         .chain(
-            spec.args
+            exec_args
                 .iter()
                 .map(|arg| arg.to_string_lossy().into_owned()),
         )
@@ -987,11 +999,18 @@ pub fn launchd_plist(spec: &GatewayServiceSpec) -> String {
     } else {
         String::new()
     };
+    let node_options = gateway_node_options_for_budget(budget_mb);
+    let memory_env = format!(
+        "<key>NODE_OPTIONS</key><string>{}</string><key>MALLOC_ARENA_MAX</key><string>2</string><key>NEXUS_GATEWAY_MEMORY_BUDGET_MB</key><string>{}</string>",
+        xml_escape(&node_options),
+        budget_mb,
+    );
     format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array>{}</array>\n<key>EnvironmentVariables</key><dict><key>NEXUS_HOME</key><string>{}</string><key>NEXUS_GATEWAY_DISCOVERY</key><string>write</string>{}{}</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>StandardOutPath</key><string>{}</string>\n<key>StandardErrorPath</key><string>{}</string>\n</dict></plist>\n",
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>{}</string>\n<key>ProgramArguments</key><array>{}</array>\n<key>EnvironmentVariables</key><dict><key>NEXUS_HOME</key><string>{}</string><key>NEXUS_GATEWAY_DISCOVERY</key><string>write</string>{}{}{}</dict>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n<key>StandardOutPath</key><string>{}</string>\n<key>StandardErrorPath</key><string>{}</string>\n</dict></plist>\n",
         LAUNCHD_LABEL,
         program_arguments,
         xml_escape(&spec.home.to_string_lossy()),
+        memory_env,
         talk_env,
         recording_env,
         xml_escape(&spec.log.to_string_lossy()),
@@ -1015,9 +1034,11 @@ pub fn windows_registration_script(spec: &GatewayServiceSpec) -> String {
 /// required hand-quoting the path, and PowerShell passes those quotes through literally, so `/S`
 /// stripped them back off and any installation path containing a space was split.
 pub fn windows_runner_script(spec: &GatewayServiceSpec) -> String {
+    let budget_mb = gateway_memory_budget_mb(&spec.home);
+    let exec_args = gateway_exec_args_for_budget(&spec.executable, &spec.args, budget_mb);
     let command_parts = std::iter::once(powershell_literal(&spec.executable.to_string_lossy()))
         .chain(
-            spec.args
+            exec_args
                 .iter()
                 .map(|arg| powershell_literal(&arg.to_string_lossy())),
         )
@@ -1029,9 +1050,16 @@ pub fn windows_runner_script(spec: &GatewayServiceSpec) -> String {
     } else {
         ""
     };
+    let node_options = gateway_node_options_for_budget(budget_mb);
+    let memory_env = format!(
+        "$env:NODE_OPTIONS = {}\n$env:MALLOC_ARENA_MAX = '2'\n$env:NEXUS_GATEWAY_MEMORY_BUDGET_MB = '{}'\n",
+        powershell_literal(&node_options),
+        budget_mb,
+    );
     format!(
-        "$env:NEXUS_HOME = {}\n$env:NEXUS_GATEWAY_DISCOVERY = 'write'\n{}{}\nexit $LASTEXITCODE\n",
+        "$env:NEXUS_HOME = {}\n$env:NEXUS_GATEWAY_DISCOVERY = 'write'\n{}{}{}\nexit $LASTEXITCODE\n",
         powershell_literal(&spec.home.to_string_lossy()),
+        memory_env,
         talk_env,
         invocation,
     )

@@ -33,7 +33,7 @@ pub struct ProvenanceStamp {
 pub struct Provenance {
     /// Sender name (the `from` attr of `<nexus …>`).
     pub from: String,
-    /// `agent` | `human` | `notification` (the `kind` attr).
+    /// `agent` | `human` | `system` (legacy: `notification` | `app`) — verified by daemon.
     pub kind: Kind,
     /// Entity origin, independent of its closed nature. Legacy messages default to local.
     #[serde(default)]
@@ -41,6 +41,14 @@ pub struct Provenance {
     /// Provider or policy-defined access label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<String>,
+    /// Verified surface/transport the message arrived through (T-940: `cli`, `cli-script`,
+    /// `systemd`, `mcp-hub`, `gateway`, `lens`, `webconsole`, `device`, `peer`, `notify`, …).
+    /// Stamped by the daemon from verified caller proof; never client-supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// Originating node identifier (`local` or remote peer node id), parallel to `locality` (T-940).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
     /// Thread NAME (omitted for DMs) — the `thread` attr.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thread: Option<String>,
@@ -95,6 +103,19 @@ pub struct Message {
     /// Present when this message was relayed by an upstream surface such as the Action Board (`T-1734`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<MessageRelay>,
+}
+
+/// Daemon-verified message provenance overrides threaded from verified IPC peer proof into the
+/// bus commit seam (T-940 / T-1225). Never deserialized from untrusted caller params.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedMessageProvenance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<Kind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
 }
 
 /// `read` request — fetch a full message by id (used to pull a truncated batch body,

@@ -186,8 +186,8 @@ fn manifest_current_validation_and_legacy_compat() {
             "bin/nexus-accounts": "a".repeat(64)
         }
     });
-    let first_manifest: PluginManifest = serde_json::from_value(legacy_json).unwrap();
-    assert!(validate_manifest(&first_manifest).is_ok());
+    let legacy_case: PluginManifest = serde_json::from_value(legacy_json).unwrap();
+    assert!(validate_manifest(&legacy_case).is_ok());
 
     // 2. Valid v2 manifest with ownedFiles=["inbox.db"], exports, consumes, provides, lifecycleStates.
     let mut m = base_manifest("identities", "0.3.0", "identities_");
@@ -880,6 +880,7 @@ async fn legacy_to_current_upgrade_and_boot_reconcile_auto_migrate_unmigrated_pl
         optional: false,
     });
     boot_m.lifecycle.on_enable = vec!["on-enable".into()];
+    boot_m.lifecycle.on_upgrade = vec!["on-upgrade".into()];
     let boot_pkg = build_plugin_pkg(
         dir.path(),
         "pkg-bootmig",
@@ -963,6 +964,17 @@ async fn legacy_to_current_upgrade_and_boot_reconcile_auto_migrate_unmigrated_pl
         "boot_reconcile must not re-run migration once durable completion marker is stamped"
     );
     assert!(!boot_marker.exists());
+
+    // Offline package upgrade must run before exposing the new storage views.
+    engine.mark_plugin_migration_completed("bootmig", "0.9.0").await.unwrap();
+    let deferred = state.plugin_manager.boot_reconcile_without_migrations().await.unwrap();
+    assert!(!deferred.loaded_plugins.contains(&"bootmig".to_string()));
+    assert!(!boot_marker.exists());
+    let upgraded = state.plugin_manager.boot_reconcile().await.unwrap();
+    assert!(upgraded.migrated_plugins.contains(&"bootmig".to_string()));
+    assert!(boot_marker.exists());
+    assert_eq!(engine.plugin_migration_completed("bootmig").await.unwrap().as_deref(), Some("1.0.0"));
+    fs::remove_file(&boot_marker).unwrap();
 
     // And if the marker is cleared while the plugin is already active in-memory, explicit
     // `plugin.enable` heals it instead of returning an early no-op!

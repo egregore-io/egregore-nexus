@@ -3,7 +3,7 @@ import type { SqlExecutor } from "./db";
 
 /**
  * Mention translation between Nexus `@name` and IM-native user mentions (Slack `<@U123>`), so
- * Owner gets real Slack notifications and agents see Nexus names. Only names Nexus knows are
+ * The operator gets real Slack notifications and agents see Nexus names. Only names Nexus knows are
  * translated: local IM accounts (their agent name) and identity links (the operator, aliases).
  */
 export interface ImMentionDirectory {

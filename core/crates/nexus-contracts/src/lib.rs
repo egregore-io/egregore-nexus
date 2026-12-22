@@ -119,10 +119,14 @@ pub use admin::{
     AdminRenameRequest, AdminRenameResponse, AssignProjectRequest, AssignProjectResponse,
     AssignRoleRequest, AssignRoleResponse, ChannelOp, ChannelRequest, DlqEntry, DlqListRequest,
     DlqListResponse, DlqMutationResponse, DlqPurgeRequest, DlqRequeueRequest, GrantTierRequest,
-    GrantTierResponse, McpGrantAuditEntry, McpGrantAuditRequest, McpGrantAuditResponse,
-    McpGrantEffect, McpGrantEffectiveProvider, McpGrantEffectiveRequest, McpGrantEffectiveResponse,
-    McpGrantEffectiveTool, McpGrantEntry, McpGrantListRequest, McpGrantListResponse,
-    McpGrantMutationResponse, McpGrantResetRequest, McpGrantResetResponse, McpGrantSetRequest,
+    GrantTierResponse, McpExternalGrantImport, McpGrantAuditEntry, McpGrantAuditRequest,
+    McpGrantAuditResponse, McpGrantEffect, McpGrantEffectiveProvider, McpGrantEffectiveRequest,
+    McpGrantEffectiveResponse, McpGrantEffectiveTool, McpGrantEntry, McpGrantGlobalProvider,
+    McpGrantGlobalRequest, McpGrantGlobalResponse, McpGrantGlobalTool, McpGrantListRequest,
+    McpGrantListResponse, McpGrantMigrateAuthorityRequest, McpGrantMigrateAuthorityResponse,
+    McpGrantMutationResponse, McpGrantResetRequest, McpGrantResetResponse,
+    McpGrantSetGlobalRequest, McpGrantSetGlobalResponse, McpGrantSetRequest,
+    McpNonHubServerInventoryEntry, McpOverriddenDenyRecord,
     MonitorRequest, RecoverRequest, RecoveryDesired, RecoverySnapshot, RecoverySnapshotRequest,
     RecoveryStatus, RemoveRequest, RemoveResponse, RestartRequest, ReviveRequest,
     RouteForwardRequest, SpawnIdentityPolicy, SpawnRequest, SpawnResponse,
@@ -182,7 +186,9 @@ pub use launch_config::{
     MAX_LAUNCH_SETTINGS_BYTES, MAX_LAUNCH_SETTINGS_DEPTH, MAX_LAUNCH_SKILLS,
     MAX_LAUNCH_SKILL_BYTES,
 };
-pub use message::{Message, MessageRelay, Provenance, ProvenanceStamp, ReadRequest};
+pub use message::{
+    Message, MessageRelay, Provenance, ProvenanceStamp, ReadRequest, VerifiedMessageProvenance,
+};
 pub use metadata::{
     MessageMetadataMergeRequest, MetadataEntityKind, MetadataGetRequest, MetadataResponse,
     MetadataSetRequest,
@@ -202,8 +208,8 @@ pub use ports::{
     BusTurnToken, BusyInputBehavior, Caller, CommittedExplicitSend, CompletedBusTurn,
     ContractError, DispatchPort, EventSink, ExplicitSendObserver, ExplicitSendTarget, IdentityPort,
     InjectError, InjectResult, InputHealth, NotifyPort, OperatorAction, PortResult,
-    PreparedBusSend, ProviderError, ProviderLimit, ProviderLimitReason, RealtimePort, ResetHint,
-    SearchPort,
+    PreparedBusSend, PromptReadiness, ProviderError, ProviderLimit, ProviderLimitReason,
+    RealtimePort, ResetHint, SearchPort,
 };
 pub use project::{Project, RegisterProjectRequest, RegisterProjectResponse};
 pub use prompt::{

@@ -96,7 +96,7 @@ fn locate_accounts_repo() -> Option<(PathBuf, PathBuf)> {
         .and_then(|p| p.parent())
         .and_then(|p| p.parent())
         .and_then(|p| p.parent())?;
-    for candidate in ["nexus-accounts-t1858-kernel", "nexus-accounts"] {
+    for candidate in ["nexus-accounts"] {
         let repo = project_root.join(candidate);
         let bin = repo.join("target/debug/nexus-accounts");
         let tpl = repo.join("nexus-plugin.json.template");
@@ -962,13 +962,16 @@ async fn real_accounts_plugin_migration_aead_supply_and_interop() {
         .expect("proxymock live db token");
 
     let proxy_repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../../nexus-proxy-t1866-s7-kernel");
+        .join("../../../../nexus-proxy");
     let proxy_repo = fs::canonicalize(&proxy_repo).unwrap_or(proxy_repo);
-    let node_bin = if PathBuf::from("/home/developer/.nvm/versions/node/v24.12.0/bin/node").is_file() {
-        PathBuf::from("/home/developer/.nvm/versions/node/v24.12.0/bin/node")
-    } else {
-        PathBuf::from("node")
-    };
+    let node_bin = std::env::var_os("NEXUS_NODE_BIN")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join(".nvm/versions/node/v24.12.0/bin/node"))
+                .filter(|p| p.is_file())
+        })
+        .unwrap_or_else(|| PathBuf::from("node"));
     if proxy_repo.join("src/model-http.mjs").is_file() {
         let e2e_script = format!(
             r#"
@@ -1057,7 +1060,7 @@ fn locate_identities_repo() -> Option<(PathBuf, PathBuf)> {
         .and_then(|p| p.parent())
         .and_then(|p| p.parent())
         .and_then(|p| p.parent())?;
-    for candidate in ["agent-identities-t1867-kernel", "agent-identities"] {
+    for candidate in ["agent-identities"] {
         let repo = project_root.join(candidate);
         let bin = repo.join("target/debug/nexus-identities");
         let tpl = repo.join("nexus-plugin.json.template");

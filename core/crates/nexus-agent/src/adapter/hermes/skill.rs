@@ -729,29 +729,34 @@ pub fn write_hermes_acp_managed_overlay_with_launch_config(
     }
 
     let mut mcp_overlay = serde_yaml::Mapping::new();
-    if let Some(cfg) = launch_config {
-        for (name, spec) in &cfg.mcp_servers {
-            let entry = match spec {
-                nexus_contracts::LaunchMcpServerSpec::Stdio { command, args, env } => {
-                    serde_json::json!({
-                        "command": command,
-                        "args": args,
-                        "env": env,
-                        "url": serde_json::Value::Null,
-                        "enabled": true,
-                    })
-                }
-                nexus_contracts::LaunchMcpServerSpec::Http { url, headers } => {
-                    serde_json::json!({
-                        "url": url,
-                        "headers": headers,
-                        "enabled": true,
-                    })
-                }
-            };
-            let yaml_entry = serde_yaml::to_value(entry)
-                .map_err(|e| format!("build Hermes managed custom mcp_servers.{name} YAML: {e}"))?;
-            mcp_overlay.insert(serde_yaml::Value::String(name.clone()), yaml_entry);
+    // Grants Slice 2b (virtual Hub router): when `hub` is `Some`, direct `launch_config.mcp_servers`
+    // are adopted into the Hub and never injected into the Hermes managed overlay.
+    if hub.is_none() {
+        if let Some(cfg) = launch_config {
+            for (name, spec) in &cfg.mcp_servers {
+                let entry = match spec {
+                    nexus_contracts::LaunchMcpServerSpec::Stdio { command, args, env } => {
+                        serde_json::json!({
+                            "command": command,
+                            "args": args,
+                            "env": env,
+                            "url": serde_json::Value::Null,
+                            "enabled": true,
+                        })
+                    }
+                    nexus_contracts::LaunchMcpServerSpec::Http { url, headers } => {
+                        serde_json::json!({
+                            "url": url,
+                            "headers": headers,
+                            "enabled": true,
+                        })
+                    }
+                };
+                let yaml_entry = serde_yaml::to_value(entry).map_err(|e| {
+                    format!("build Hermes managed custom mcp_servers.{name} YAML: {e}")
+                })?;
+                mcp_overlay.insert(serde_yaml::Value::String(name.clone()), yaml_entry);
+            }
         }
     }
     if let Some(hub) = hub {

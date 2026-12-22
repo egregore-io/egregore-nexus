@@ -646,7 +646,7 @@ fn titled_composer_top_border_masks_reply_dialog_markers_and_preserves_native_qu
     // Exact Claude Code 2.1.334 named-session layout: session title painted inside top border,
     // with the assistant reply above containing a DIALOG_MARKERS phrase ("permission request").
     let idle_titled_screen = "\
-  2. Ask @Plank to run ls /home/developer/Downloads/temp. It should run, and any permission request should appear in Lens.
+  2. Ask @Plank to run ls /home/operator/Downloads/temp. It should run, and any permission request should appear in Lens.
   3. Optional: ! nexus switch Plank --headed
 
 ✽ Crunched for 7s · done 10:35 AM

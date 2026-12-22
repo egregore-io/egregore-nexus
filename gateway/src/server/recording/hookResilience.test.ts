@@ -373,7 +373,7 @@ describe("Phase A recording hook resilience and secret-free diagnostics", () => 
         await health.drain();
         expect(health.status(laneC)).toMatchObject({ state: "active", error: null });
 
-        // 2. Prism's exact R1 multilane counterexample: A fails, B fails, A fails (plus B fails again).
+        // 2. Exact R1 multilane counterexample: A fails, B fails, A fails (plus B fails again).
         health.enqueue(makeEvent("a_fail_1", laneA));
         await health.drain();
         health.enqueue(makeEvent("b_fail_1", laneB));
@@ -661,7 +661,7 @@ describe("Phase A recording hook resilience and secret-free diagnostics", () => 
     await health.drain();
     expect(attempts).toEqual(["clock_fail_1"]);
 
-    // Simulate a 100 ms backward clock step (Prism's exact R2 counterexample).
+    // Simulate a 100 ms backward clock step (Exact R2 counterexample).
     now = 900;
     const requestedDelays: number[] = [];
     const actualSetTimeout = globalThis.setTimeout;

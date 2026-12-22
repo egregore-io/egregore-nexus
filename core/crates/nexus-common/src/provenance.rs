@@ -18,12 +18,7 @@ pub fn is_plain_user_dm(p: &Provenance) -> bool {
 }
 
 fn kind_token(k: Kind) -> &'static str {
-    match k {
-        Kind::Agent => "agent",
-        Kind::Human => "human",
-        Kind::Notification => "notification",
-        Kind::App => "app",
-    }
+    k.as_str()
 }
 
 /// Render one bus message into its in-band `<nexus …>` form (spec §6). The core user's plain DM
@@ -35,6 +30,12 @@ pub fn render_nexus(p: &Provenance, body: &str) -> String {
     }
     if let Some(t) = &p.topic {
         attrs.push_str(&format!(" topic=\"{t}\""));
+    }
+    if let Some(via) = &p.via {
+        attrs.push_str(&format!(" via=\"{}\"", escape_xml_attr(via)));
+    }
+    if let Some(node) = &p.node {
+        attrs.push_str(&format!(" node=\"{}\"", escape_xml_attr(node)));
     }
     format!("<nexus {attrs}>{body}</nexus>")
 }
@@ -72,6 +73,8 @@ pub fn render_injected_turn_for(batch: &NexusBatch, receiver: &str) -> String {
             kind: m.kind,
             locality: Default::default(),
             access: None,
+            via: m.via.clone(),
+            node: m.node.clone(),
             thread: m.thread.clone(),
             topic: m.topic.clone(),
             stamp: None,
@@ -151,6 +154,11 @@ fn render_batch_inner(batch: &NexusBatch, receiver: Option<&str>, native: bool) 
                 escape_xml_attr(&relay.source),
                 escape_xml_attr(&relay.author),
             ));
+        } else if let Some(via) = &m.via {
+            attrs.push_str(&format!(" via=\"{}\"", escape_xml_attr(via)));
+        }
+        if let Some(node) = &m.node {
+            attrs.push_str(&format!(" node=\"{}\"", escape_xml_attr(node)));
         }
         s.push_str(&format!("  <nexus {attrs}>{}</nexus>\n", m.body));
     }

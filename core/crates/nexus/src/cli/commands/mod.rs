@@ -9,6 +9,7 @@
 //! to, not a closed list.
 
 pub mod admin;
+pub mod admin_mint;
 pub mod admin_scripts;
 pub mod agents;
 pub mod attach;
@@ -22,8 +23,6 @@ pub mod link;
 pub mod listen;
 pub mod logs;
 pub mod mcp;
-pub mod mcp_hub;
-pub mod mcp_hub_broker;
 pub mod mcp_proxy;
 pub mod memory;
 pub mod notify;
@@ -52,14 +51,15 @@ pub mod parse {
         HarnessId::new(s.to_ascii_lowercase()).map_err(|e| e.to_string())
     }
 
-    /// Parse a session kind token (`agent`|`app`).
+    /// Parse a session kind token (`agent`|`human`|`system`|`app`).
     pub fn kind(s: &str) -> Result<Kind, String> {
         match s.to_ascii_lowercase().as_str() {
             "agent" => Ok(Kind::Agent),
             "app" => Ok(Kind::App),
             "human" => Ok(Kind::Human),
+            "system" => Ok(Kind::System),
             "notification" => Ok(Kind::Notification),
-            other => Err(format!("unknown kind '{other}' (agent|app)")),
+            other => Err(format!("unknown kind '{other}' (agent|human|system|app)")),
         }
     }
 

@@ -187,46 +187,160 @@ fn opencode_skill_md_contains_required_content() {
 fn opencode_install_writes_skill_and_script() {
     let _lock = SKIP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::isolated(None, false);
+    let nexus_home = temp_dir("opencode-install-home");
+    let prev_nexus_home = std::env::var("NEXUS_HOME").ok();
+    std::env::set_var("NEXUS_HOME", &nexus_home);
     let dir = temp_dir("opencode-install");
 
     opencode_skill::install(dir.to_str().unwrap());
 
-    let script = dir.join(".nexus/bootstrap-register.sh");
-    assert!(script.exists(), "bootstrap script should be written");
+    assert!(!dir.join(".nexus").exists(), "workspace .nexus must stay clean");
+    assert!(!dir.join(".opencode").exists(), "workspace .opencode must stay clean");
+    let script = opencode_skill::shared_bootstrap_script_path();
+    assert!(script.exists(), "internal bootstrap script should be written");
     let script_body = std::fs::read_to_string(&script).unwrap();
     assert!(script_body.contains("nexus register"));
     assert!(script_body.contains("NEXUS_CLIENT_KEY"));
-    assert!(dir.join(".opencode/skills/nexus-bus/SKILL.md").exists());
+    assert!(opencode_skill::shared_skills_dir()
+        .join("nexus-bus/SKILL.md")
+        .exists());
 
+    match prev_nexus_home {
+        Some(v) => std::env::set_var("NEXUS_HOME", v),
+        None => std::env::remove_var("NEXUS_HOME"),
+    }
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&nexus_home);
 }
 
 #[test]
 fn opencode_install_can_be_fully_skipped() {
     let _lock = SKIP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::isolated(None, false);
+    let nexus_home = temp_dir("opencode-skip-all-home");
+    let prev_nexus_home = std::env::var("NEXUS_HOME").ok();
+    std::env::set_var("NEXUS_HOME", &nexus_home);
     std::env::set_var("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL", "1");
     let dir = temp_dir("opencode-skip-all");
 
     opencode_skill::install(dir.to_str().unwrap());
 
-    assert!(!dir.join(".nexus/bootstrap-register.sh").exists());
-    assert!(!dir.join(".opencode/skills/nexus-bus/SKILL.md").exists());
+    assert!(!opencode_skill::shared_bootstrap_script_path().exists());
+    assert!(!opencode_skill::shared_skills_dir()
+        .join("nexus-bus/SKILL.md")
+        .exists());
+    assert!(!dir.join(".nexus").exists());
+    assert!(!dir.join(".opencode").exists());
+    match prev_nexus_home {
+        Some(v) => std::env::set_var("NEXUS_HOME", v),
+        None => std::env::remove_var("NEXUS_HOME"),
+    }
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&nexus_home);
 }
 
 #[test]
 fn opencode_hook_install_can_be_skipped_without_skipping_skill() {
     let _lock = SKIP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::isolated(None, false);
+    let nexus_home = temp_dir("opencode-skip-hook-home");
+    let prev_nexus_home = std::env::var("NEXUS_HOME").ok();
+    std::env::set_var("NEXUS_HOME", &nexus_home);
     std::env::set_var("NEXUS_SKIP_AGENT_HOOK_INSTALL", "1");
     let dir = temp_dir("opencode-skip-hook");
 
     opencode_skill::install(dir.to_str().unwrap());
 
-    assert!(!dir.join(".nexus/bootstrap-register.sh").exists());
-    assert!(dir.join(".opencode/skills/nexus-bus/SKILL.md").exists());
+    assert!(!opencode_skill::shared_bootstrap_script_path().exists());
+    assert!(opencode_skill::shared_skills_dir()
+        .join("nexus-bus/SKILL.md")
+        .exists());
+    assert!(!dir.join(".nexus").exists());
+    assert!(!dir.join(".opencode").exists());
+    match prev_nexus_home {
+        Some(v) => std::env::set_var("NEXUS_HOME", v),
+        None => std::env::remove_var("NEXUS_HOME"),
+    }
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&nexus_home);
+}
+
+#[test]
+fn opencode_acp_db_and_adapter_new_never_write_into_workspace_cwd() {
+    let _lock = SKIP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _env = EnvGuard::isolated(None, false);
+    let nexus_home = temp_dir("opencode-adapter-home");
+    let prev_nexus_home = std::env::var("NEXUS_HOME").ok();
+    std::env::set_var("NEXUS_HOME", &nexus_home);
+    let ws = temp_dir("opencode-adapter-ws");
+
+    let db_path = nexus_agent::adapter::opencode::resolve_acp_opencode_db_path(
+        ws.to_str().unwrap(),
+        Some("proj"),
+        Some("agent1"),
+    );
+    assert!(
+        db_path.starts_with(&nexus_home),
+        "OpenCode ACP DB must live inside NEXUS_HOME, got: {}",
+        db_path.display()
+    );
+    assert!(
+        !db_path.starts_with(&ws),
+        "OpenCode ACP DB must never live inside user workspace: {}",
+        db_path.display()
+    );
+
+    let adapter = nexus_agent::adapter::opencode::OpenCodeAdapter::new(LaunchCtx {
+        cwd: Some(ws.to_string_lossy().into_owned()),
+        bus_project: Some("proj".to_string()),
+        bus_name: Some("agent1".to_string()),
+        ..Default::default()
+    });
+    let env_db = adapter
+        .command()
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "OPENCODE_DB")
+        .map(|(_, v)| v.clone())
+        .expect("OPENCODE_DB should be set");
+    assert!(
+        std::path::Path::new(&env_db).starts_with(&nexus_home),
+        "OPENCODE_DB must live inside NEXUS_HOME, got: {env_db}"
+    );
+    assert_eq!(
+        std::fs::read_dir(&ws).unwrap().count(),
+        0,
+        "workspace cwd must have 0 files written by OpenCodeAdapter::new"
+    );
+    let oc_cfg_raw = adapter
+        .command()
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "OPENCODE_CONFIG_CONTENT")
+        .map(|(_, v)| v.clone())
+        .expect("OPENCODE_CONFIG_CONTENT must be set with skills.paths");
+    let oc_cfg: serde_json::Value = serde_json::from_str(&oc_cfg_raw).unwrap();
+    let skill_paths = oc_cfg["skills"]["paths"]
+        .as_array()
+        .expect("OPENCODE_CONFIG_CONTENT.skills.paths must be an array");
+    let expected_shared = opencode_skill::shared_skills_dir()
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        skill_paths
+            .iter()
+            .any(|v| v.as_str() == Some(expected_shared.as_str())),
+        "OPENCODE_CONFIG_CONTENT.skills.paths must include shared skills dir {expected_shared}, got: {skill_paths:?}"
+    );
+
+    match prev_nexus_home {
+        Some(v) => std::env::set_var("NEXUS_HOME", v),
+        None => std::env::remove_var("NEXUS_HOME"),
+    }
+    let _ = std::fs::remove_dir_all(&ws);
+    let _ = std::fs::remove_dir_all(&nexus_home);
 }
 
 #[test]

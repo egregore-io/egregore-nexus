@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 
 import { spawnSync } from "node:child_process";
-import { userInfo } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { materializeNativeBinary } from "../lib/native-package.mjs";
 import { pathGuidance } from "../lib/path-guidance.mjs";
 import { persistNpmPath } from "../lib/path-setup.mjs";
@@ -12,13 +12,50 @@ import { persistNpmPath } from "../lib/path-setup.mjs";
 // This must precede old updater verification, which has already captured this facade's
 // canonical native pathname. Native failures are installation failures, never PATH-guidance noise.
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
+let materializedBinary = null;
 try {
   // Workspace native templates have no release binaries yet. This narrowly recognized
   // source install must not fetch unpublished platform packages or compile a native CLI.
-  if (!isSourceWorkspaceInstall(packageRoot, process.env)) materializeNativeBinary({ packageRoot });
+  if (!isSourceWorkspaceInstall(packageRoot, process.env)) {
+    materializedBinary = materializeNativeBinary({ packageRoot });
+  }
 } catch (error) {
   process.stderr.write(`${error.message}\n`);
   process.exit(1);
+}
+
+// Reconcile any already-running daemon AFTER native binary materialization succeeds so
+// restarting onto the materialized binary never races with `materializeNativeBinary`.
+try {
+  if (
+    isGlobalInstall(process.env)
+    && process.env.NEXUS_SKIP_RUNTIME_PROVISION !== "1"
+    && materializedBinary
+  ) {
+    const nexusHome = process.env.NEXUS_HOME?.trim()
+      ? resolve(process.env.NEXUS_HOME.trim())
+      : join(process.env.HOME || process.env.USERPROFILE || homedir(), ".nexus");
+    const provisionScript = [
+      resolve(packageRoot, "..", "..", "..", "scripts", "provision-runtime.mjs"),
+      resolve(packageRoot, "..", "nexus", "scripts", "provision-runtime.mjs"),
+    ].find((p) => existsSync(p));
+    if (provisionScript) {
+      const mod = await import(pathToFileURL(provisionScript).href);
+      if (typeof mod.reconcileRunningDaemon === "function") {
+        let installedVersion = "";
+        try {
+          installedVersion = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8")).version ?? "";
+        } catch {}
+        mod.reconcileRunningDaemon({
+          nexusHome,
+          nativeBinary: materializedBinary,
+          installedVersion,
+        });
+      }
+    }
+  }
+} catch {
+  // Daemon reconciliation must never roll back a completed native installation.
 }
 
 try {

@@ -1,5 +1,5 @@
 /**
- * T-1234: the one permission module (Owner 12-10: bundled with the Gateway; the daemon stays a
+ * T-1234: the one permission module (bundled with the Gateway; the daemon stays a
  * broker). Every permission decision is `authorize(principal, action, context)`; callers name an
  * action and never re-derive tier, scope or locality rules themselves.
  *
@@ -43,8 +43,13 @@ export type Decision =
   | { allow: true }
   | { allow: false; status: 403; reason: "tier" | "locality" | "scope" | "link-admin"; message: string };
 
-/** The tier half of a rule; the daemon applies exactly this half (nexus-identity permissions.rs). */
+/** The tier half of a rule; the daemon applies exactly this half (nexus-identity permissions.rs).
+ *  T-940: a canonical `system` sender (`Kind.System` or legacy `Kind.Notification`) can never pass
+ *  an admin-only action even if a legacy caller carries `Tier.Admin`. */
 function passesTier(principal: GatewayCallerIdentity | undefined, rule: ActionRule): boolean {
+  if (principal?.kind === Kind.System || principal?.kind === Kind.Notification) {
+    return rule.tier === Tier.Agent || rule.userReach === true;
+  }
   return principalMeetsTier(principal, rule.tier)
     || (rule.userReach === true && tierHasUserReach(principal?.tier));
 }

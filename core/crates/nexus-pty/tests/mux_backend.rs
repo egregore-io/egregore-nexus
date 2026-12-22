@@ -5,9 +5,9 @@ use std::time::{Duration, Instant};
 
 use nexus_mux::transport::MuxListener;
 use nexus_mux::{
-    mux_socket_path, read_client_frame, write_host_frame, write_host_frame_v1, write_manifest,
+    mux_socket_path, read_client_frame, write_host_frame, write_legacy_host_frame, write_manifest,
     ClientFrame, HostFrame, MuxClient, MuxHello, MuxInitialSnapshot, MuxManifest, MuxScreen,
-    MuxStreamEvent, LEGACY_PROTOCOL_VERSION_V1, PROTOCOL_VERSION,
+    MuxStreamEvent, LEGACY_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use nexus_pty::{
     HumanInputTracker, InputHealth, MuxHarness, PtyError, ReaderPauseGate, RepaintWitness,
@@ -54,6 +54,8 @@ fn sample_manifest(tmp: &TempMuxDir, sid: &str, token: &str, pid: u32, child_pid
         cols: 80,
         rows: 24,
         created_at_ms: 1,
+        host_exe: None,
+        host_version: None,
     }
 }
 
@@ -669,6 +671,8 @@ async fn stale_handle_retires_and_never_touches_same_session_successor() {
         cols: 80,
         rows: 24,
         created_at_ms: 1,
+        host_exe: None,
+        host_version: None,
     };
     write_manifest(&tmp.path, &manifest_a).unwrap();
 
@@ -723,6 +727,8 @@ async fn stale_handle_retires_and_never_touches_same_session_successor() {
         cols: 100,
         rows: 30,
         created_at_ms: 2,
+        host_exe: None,
+        host_version: None,
     };
     let mut listener_b = MuxListener::bind(&manifest_b.socket_path).unwrap();
     let successor_touched = Arc::new(AtomicBool::new(false));
@@ -2382,7 +2388,7 @@ async fn current_client_against_legacy_mock_host_decodes_full_seed_and_fails_clo
     let sid = "s_r3_v1_host";
     let token = "tok-r3-v1";
     let mut manifest = sample_manifest(&tmp, sid, token, std::process::id(), 4701);
-    manifest.protocol_version = LEGACY_PROTOCOL_VERSION_V1;
+    manifest.protocol_version = LEGACY_PROTOCOL_VERSION;
     write_manifest(&tmp.path, &manifest).unwrap();
 
     let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2395,11 +2401,11 @@ async fn current_client_against_legacy_mock_host_decodes_full_seed_and_fails_clo
         let stream = listener.accept().await.unwrap();
         let (mut r, mut w) = tokio::io::split(stream);
         let _ = read_client_frame(&mut r).await.unwrap();
-        write_host_frame_v1(
+        write_legacy_host_frame(
             &mut w,
             &HostFrame::Hello {
                 session_id: sid.into(),
-                protocol_version: LEGACY_PROTOCOL_VERSION_V1,
+                protocol_version: LEGACY_PROTOCOL_VERSION,
                 cols: 80,
                 rows: 24,
                 child_pid: Some(4701),
@@ -2408,7 +2414,7 @@ async fn current_client_against_legacy_mock_host_decodes_full_seed_and_fails_clo
         )
         .await
         .unwrap();
-        write_host_frame_v1(
+        write_legacy_host_frame(
             &mut w,
             &HostFrame::Snapshot {
                 seq: 1,
@@ -2483,7 +2489,7 @@ async fn legacy_adopted_host_supports_ordinary_delivery_direct_viewer_and_declin
     let sid = "s_option_a_v1_host";
     let token = "tok-opt-a-v1";
     let mut manifest = sample_manifest(&tmp, sid, token, std::process::id(), 4702);
-    manifest.protocol_version = LEGACY_PROTOCOL_VERSION_V1;
+    manifest.protocol_version = LEGACY_PROTOCOL_VERSION;
     write_manifest(&tmp.path, &manifest).unwrap();
 
     let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2497,11 +2503,11 @@ async fn legacy_adopted_host_supports_ordinary_delivery_direct_viewer_and_declin
         let stream = listener.accept().await.unwrap();
         let (mut r, mut w) = tokio::io::split(stream);
         let _ = read_client_frame(&mut r).await.unwrap();
-        write_host_frame_v1(
+        write_legacy_host_frame(
             &mut w,
             &HostFrame::Hello {
                 session_id: sid.into(),
-                protocol_version: LEGACY_PROTOCOL_VERSION_V1,
+                protocol_version: LEGACY_PROTOCOL_VERSION,
                 cols: 80,
                 rows: 24,
                 child_pid: Some(4702),
@@ -2510,7 +2516,7 @@ async fn legacy_adopted_host_supports_ordinary_delivery_direct_viewer_and_declin
         )
         .await
         .unwrap();
-        write_host_frame_v1(
+        write_legacy_host_frame(
             &mut w,
             &HostFrame::Snapshot {
                 seq: 1,
@@ -2534,7 +2540,7 @@ async fn legacy_adopted_host_supports_ordinary_delivery_direct_viewer_and_declin
                     }
                 }
                 _ = &mut gap_rx => {
-                    let _ = write_host_frame_v1(
+                    let _ = write_legacy_host_frame(
                         &mut w,
                         &HostFrame::Output {
                             seq: 99,

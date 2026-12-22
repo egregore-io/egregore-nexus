@@ -94,6 +94,7 @@ fn write_mock_plugins(
             activated_binary: None,
             installed_at: 1,
             updated_at: 1,
+            last_failure: None,
             manifest: PluginManifest {
                 schema_version: 1,
                 id: "accounts".into(),
@@ -138,6 +139,7 @@ fn write_mock_plugins(
                 activated_binary: None,
                 installed_at: 1,
                 updated_at: 1,
+                last_failure: None,
                 manifest: PluginManifest {
                     schema_version: 1,
                     id: "identities".into(),
@@ -421,6 +423,7 @@ fn doctor_findings_reports_unlinked_agents_with_remediation() {
             name: "triage".into(),
             harness: "claude".into(),
         }],
+        failed_plugins: vec![],
         store_error: None,
     };
 

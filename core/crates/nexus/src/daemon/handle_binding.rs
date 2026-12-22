@@ -21,16 +21,106 @@ use crate::operator_provenance::{PeerProvenance, ProcessProvenanceProbe};
 
 const MAX_ANCESTOR_DEPTH: usize = 64;
 
-/// Why a bound handle was refused.
+/// Process-binding requirement derived from the session's durable runtime record (T-1241).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandleBindingRequirement {
+    /// Session is not a daemon-spawned OS process tree (e.g. human, operator, or external
+    /// `harness=other` pull session with `transport=None`).
+    Unbound,
+    /// Daemon-launched runtime with a live recorded root PID (and optional start_ticks to defeat
+    /// OS PID reuse), plus any auxiliary bound roots (e.g. a daemon-owned shared `codex
+    /// app-server` spawning tool/MCP children on behalf of a session whose primary `os_pid` is
+    /// its viewer).
+    LiveRoot {
+        root_pid: u32,
+        expected_start_ticks: Option<u64>,
+        auxiliary_roots: Vec<(u32, Option<u64>)>,
+    },
+    /// Daemon-managed agent session whose runtime is inactive/stopped or lacks a recorded live
+    /// root PID.
+    MissingOrStoppedRoot { session_id: String },
+}
+
+/// How a bound handle was admitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandleBindingOutcome {
+    /// Direct socket/pipe caller verified inside the runtime's process tree.
+    Direct,
+    /// Verified local Gateway or enabled `mcp.hub` plugin forwarder.
+    Forwarder,
+    /// No direct OS process-binding check applied (unbound session or in-process test).
+    Unbound,
+}
+
+/// Why a bound handle or session key proof was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HandleBindingDenied {
-    /// The socket peer is not the bound root or one of its descendants.
+    /// The socket/pipe peer is not the bound root or one of its descendants.
     NotDescendant { peer_pid: u32, root_pid: u32 },
-    /// The connection is a unix socket but the kernel gave no peer pid; a bound handle fails closed.
+    /// The connection is a Unix socket or Windows named pipe but the kernel gave no peer pid.
     MissingPeerPid,
+    /// The bound root process has exited; stale handles fail closed when ancestry is enforced.
+    BoundRootExited { root_pid: u32 },
+    /// The recorded root PID was reused by a newer OS process (`start_ticks` mismatch).
+    RootPidReused {
+        root_pid: u32,
+        expected_start_ticks: u64,
+        actual_start_ticks: u64,
+    },
+    /// Daemon-managed session has no active live root process to bind to.
+    MissingOrStoppedRoot { session_id: String },
+    /// Session requires an Ed25519 key proof, but the caller presented only a bare client key.
+    KeyProofMissing,
+    /// Ed25519 key proof timestamp is outside the freshness window.
+    KeyProofExpired,
+    /// Ed25519 key proof signature or binding did not verify.
+    KeyProofInvalid,
+    /// Ed25519 key proof `request_id` was replayed within the freshness window.
+    KeyProofReplayed,
 }
 
 impl HandleBindingDenied {
+    /// Stable snake_case telemetry reason token for `auth.identity.would_deny` / `denied` logs.
+    pub fn reason_code(&self) -> &'static str {
+        match self {
+            Self::NotDescendant { .. } => "not_descendant",
+            Self::MissingPeerPid => "missing_peer_pid",
+            Self::BoundRootExited { .. } => "bound_root_exited",
+            Self::RootPidReused { .. } => "root_pid_reused",
+            Self::MissingOrStoppedRoot { .. } => "missing_or_stopped_root",
+            Self::KeyProofMissing => "key_proof_missing",
+            Self::KeyProofExpired => "key_proof_expired",
+            Self::KeyProofInvalid => "key_proof_invalid",
+            Self::KeyProofReplayed => "key_proof_replayed",
+        }
+    }
+
+    /// Which T-1241 enforcement gap governs this denial (`"process_ancestry"` or `"session_key_proof"`).
+    pub fn gap_name(&self) -> &'static str {
+        match self {
+            Self::KeyProofMissing
+            | Self::KeyProofExpired
+            | Self::KeyProofInvalid
+            | Self::KeyProofReplayed => "session_key_proof",
+            _ => "process_ancestry",
+        }
+    }
+
+    /// Returns `true` for pre-existing T-1234 hard refusals that remain enforced even while all
+    /// new T-1241 gap switches are in log-only mode (`false`).
+    pub fn is_legacy_enforced(&self, provenance: &PeerProvenance) -> bool {
+        match self {
+            Self::NotDescendant { .. } => matches!(provenance, PeerProvenance::UnixSocket { .. }),
+            Self::MissingPeerPid => {
+                matches!(
+                    provenance,
+                    PeerProvenance::UnixSocket { .. } | PeerProvenance::Missing
+                )
+            }
+            _ => false,
+        }
+    }
+
     pub fn message(&self) -> String {
         match self {
             Self::NotDescendant { peer_pid, root_pid } => format!(
@@ -39,20 +129,45 @@ impl HandleBindingDenied {
             Self::MissingPeerPid => {
                 "session handle refused: unable to verify the calling process".to_string()
             }
+            Self::BoundRootExited { root_pid } => format!(
+                "session handle refused: bound runtime root process {root_pid} is no longer alive"
+            ),
+            Self::RootPidReused {
+                root_pid,
+                expected_start_ticks,
+                actual_start_ticks,
+            } => format!(
+                "session handle refused: runtime root pid {root_pid} was reused (expected start {expected_start_ticks}, actual {actual_start_ticks})"
+            ),
+            Self::MissingOrStoppedRoot { session_id } => format!(
+                "session handle refused: managed session '{session_id}' has no active live runtime process"
+            ),
+            Self::KeyProofMissing => {
+                "session handle refused: missing Ed25519 session key proof (bare NEXUS_CLIENT_KEY is not accepted)"
+                    .to_string()
+            }
+            Self::KeyProofExpired => {
+                "session handle refused: Ed25519 session key proof expired".to_string()
+            }
+            Self::KeyProofInvalid => {
+                "session handle refused: invalid Ed25519 session key proof".to_string()
+            }
+            Self::KeyProofReplayed => {
+                "session handle refused: replayed Ed25519 session key proof".to_string()
+            }
         }
     }
 }
 
-/// Peer pid for binding, or `None` when this connection kind has no pid source (in-process tests,
-/// Windows named pipes: unsupported stub, today's behaviour).
+/// Peer pid for binding, or `None` when this connection kind has no OS peer pid source.
 fn peer_pid_for_binding(provenance: &PeerProvenance) -> Result<Option<u32>, HandleBindingDenied> {
     match provenance {
-        PeerProvenance::UnixSocket { pid: Some(pid), .. } => Ok(Some(*pid)),
-        PeerProvenance::UnixSocket { pid: None, .. } | PeerProvenance::Missing => {
-            Err(HandleBindingDenied::MissingPeerPid)
-        }
-        PeerProvenance::WindowsNamedPipe { .. }
-        | PeerProvenance::CurrentProcess
+        PeerProvenance::UnixSocket { pid: Some(pid), .. }
+        | PeerProvenance::WindowsNamedPipe { pid: Some(pid) } => Ok(Some(*pid)),
+        PeerProvenance::UnixSocket { pid: None, .. }
+        | PeerProvenance::WindowsNamedPipe { pid: None }
+        | PeerProvenance::Missing => Err(HandleBindingDenied::MissingPeerPid),
+        PeerProvenance::CurrentProcess
         | PeerProvenance::Unknown
         | PeerProvenance::InProcessTest => Ok(None),
     }
@@ -87,24 +202,30 @@ fn is_gateway_service_process(pid: u32, probe: &dyn ProcessProvenanceProbe) -> b
         .is_some_and(|cgroup| cgroup.contains("nexus-gateway.service"))
 }
 
-/// The local MCP Hub runs as `nexus-mcp-hub.service`; parse `/proc/<pid>/cgroup` lines and
-/// require an exact `nexus-mcp-hub.service` unit segment so non-service `.scope` or spoofed
-/// units (e.g. `evil-nexus-mcp-hub.scope`) are never matched.
-fn is_mcp_hub_service_cgroup(cgroup: &str) -> bool {
+/// Match an exact systemd unit segment in `/proc/<pid>/cgroup` so non-service `.scope` or
+/// spoofed units are never matched.
+fn is_exact_service_cgroup(cgroup: &str, unit_name: &str) -> bool {
     cgroup.lines().any(|line| {
         let Some((_, path)) = line.rsplit_once(':') else {
             return false;
         };
-        path.split('/').any(|seg| seg == "nexus-mcp-hub.service")
+        path.split('/').any(|seg| seg == unit_name)
     })
 }
 
-fn is_mcp_hub_service_process(pid: u32, probe: &dyn ProcessProvenanceProbe) -> bool {
+fn is_mcp_hub_service_process(
+    pid: u32,
+    systemd_unit: Option<&str>,
+    probe: &dyn ProcessProvenanceProbe,
+) -> bool {
+    let Some(unit_name) = systemd_unit.filter(|u| !u.is_empty()) else {
+        return false;
+    };
     probe
         .inspect_process(pid)
         .ok()
         .and_then(|snapshot| snapshot.cgroup_text)
-        .is_some_and(|cgroup| is_mcp_hub_service_cgroup(&cgroup))
+        .is_some_and(|cgroup| is_exact_service_cgroup(&cgroup, unit_name))
 }
 
 /// Pid of the local Gateway process from its registered discovery record, when present.
@@ -142,37 +263,61 @@ fn is_mcp_hub_lock_held(hub_dir: &std::path::Path) -> bool {
     }
 }
 
-/// Pid of the local MCP Hub process from `<nexus_home>/mcp-hub/hub.json`, ONLY when
-/// `<nexus_home>/mcp-hub/hub.lock` is actively held by a live hub process.
+/// Capability-discovered identity of the enabled `mcp.hub` plugin forwarder (T-1923 Slice 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpHubPeerIdentity {
+    pub plugin_id: String,
+    pub pid: Option<u32>,
+    pub expected_exe: Option<std::path::PathBuf>,
+    pub systemd_unit: Option<String>,
+}
+
+/// Resolve the live, lock-verified PID, SHA-256-verified plugin binary path, and systemd unit
+/// name for the currently enabled `mcp.hub` capability plugin.
+pub fn mcp_hub_peer_identity(nexus_home: &std::path::Path) -> Option<McpHubPeerIdentity> {
+    let info = crate::cli::plugin_registry::find_enabled_mcp_hub_plugin(nexus_home)?;
+    let pid = if is_mcp_hub_lock_held(&info.state_dir) {
+        std::fs::read(&info.discovery_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
+            .and_then(|p| u32::try_from(p).ok())
+    } else {
+        None
+    };
+    Some(McpHubPeerIdentity {
+        plugin_id: info.plugin_id,
+        pid,
+        expected_exe: info.binary,
+        systemd_unit: Some(info.systemd_unit),
+    })
+}
+
+/// Pid of the enabled `mcp.hub` plugin process from its validated `stateDir/hub.json`, ONLY when
+/// `stateDir/hub.lock` is actively held by a live hub process.
 pub fn mcp_hub_pid(nexus_home: &std::path::Path) -> Option<u32> {
-    let hub_dir = nexus_home.join("mcp-hub");
-    if !is_mcp_hub_lock_held(&hub_dir) {
-        return None;
-    }
-    let bytes = std::fs::read(hub_dir.join("hub.json")).ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    u32::try_from(value.get("pid")?.as_u64()?).ok()
+    mcp_hub_peer_identity(nexus_home).and_then(|id| id.pid)
 }
 
 fn canonical_or_raw(path: &std::path::Path) -> std::path::PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Verify that `peer_pid` is the live, daemon-managed `nexus mcp-hub` forwarder.
+/// Verify that `peer_pid` is the live, verified `mcp.hub` plugin forwarder.
 ///
 /// Admits ONLY:
-/// 1. A process in the exact `nexus-mcp-hub.service` systemd unit cgroup, OR
-/// 2. The exact PID from `mcp-hub/hub.json` (verified under live `hub.lock`) whose `/proc/<pid>/exe`
-///    resolves to the same installed `nexus` binary as the daemon (`expected_exe`) AND whose
-///    non-empty `cmdline` has `argv[1] == "mcp-hub"`. Fails closed on empty/unreadable cmdline or
-///    unverified exe.
+/// 1. A process in the enabled `mcp.hub` plugin's exact systemd service unit cgroup, OR
+/// 2. The exact PID from the enabled `mcp.hub` plugin's `hub.json` (verified under live
+///    `hub.lock`) whose `/proc/<pid>/exe` resolves to the SHA-256-verified plugin binary
+///    (`expected_exe`). Fails closed on unverified exe or missing lock.
 fn is_verified_mcp_hub_process(
     peer_pid: u32,
     hub_pid: Option<u32>,
     expected_exe: Option<&std::path::Path>,
+    systemd_unit: Option<&str>,
     probe: &dyn ProcessProvenanceProbe,
 ) -> bool {
-    if is_mcp_hub_service_process(peer_pid, probe) {
+    if is_mcp_hub_service_process(peer_pid, systemd_unit, probe) {
         return true;
     }
     if hub_pid != Some(peer_pid) {
@@ -184,15 +329,7 @@ fn is_verified_mcp_hub_process(
     let Some(peer_exe) = probe.process_exe(peer_pid) else {
         return false;
     };
-    if canonical_or_raw(&peer_exe) != canonical_or_raw(expected_exe) {
-        return false;
-    }
-    probe
-        .inspect_process(peer_pid)
-        .ok()
-        .is_some_and(|snapshot| {
-            snapshot.cmdline.len() >= 2 && snapshot.cmdline[1] == "mcp-hub"
-        })
+    canonical_or_raw(&peer_exe) == canonical_or_raw(expected_exe)
 }
 
 /// Decide whether a connection may use a handle bound to `bound_root`.
@@ -212,22 +349,19 @@ pub fn verify_handle_binding(
         false,
         None,
         None,
+        None,
         probe,
     )
 }
 
 /// Decide whether a connection may use a handle bound to `bound_root`, additionally admitting the
-/// verified local `nexus mcp-hub` forwarder (T-1292).
-///
-/// Like the local Gateway, `nexus mcp-hub` is a shared daemon-managed process that authenticates
-/// callers via per-session `NEXUS_MCP_TOKEN` and holds the local daemon IPC token, so it sits
-/// outside any individual agent session's launched `os_pid` tree.
+/// verified local `mcp.hub` plugin forwarder (T-1292 / T-1923 Slice 1).
 pub fn verify_handle_binding_with_mcp_hub(
     provenance: &PeerProvenance,
     bound_root: Option<u32>,
     forwarder_pid: Option<u32>,
     hub_pid: Option<u32>,
-    expected_nexus_exe: Option<&std::path::Path>,
+    expected_hub_exe: Option<&std::path::Path>,
     probe: &dyn ProcessProvenanceProbe,
 ) -> Result<(), HandleBindingDenied> {
     verify_handle_binding_inner(
@@ -236,9 +370,129 @@ pub fn verify_handle_binding_with_mcp_hub(
         forwarder_pid,
         true,
         hub_pid,
-        expected_nexus_exe,
+        expected_hub_exe,
+        None,
         probe,
     )
+}
+
+/// Decide whether a connection may use a handle bound to `bound_root`, additionally admitting the
+/// capability-discovered `mcp.hub` plugin identity (`hub.json` PID + verified binary + unit).
+pub fn verify_handle_binding_with_mcp_hub_identity(
+    provenance: &PeerProvenance,
+    bound_root: Option<u32>,
+    forwarder_pid: Option<u32>,
+    hub_identity: Option<&McpHubPeerIdentity>,
+    probe: &dyn ProcessProvenanceProbe,
+) -> Result<(), HandleBindingDenied> {
+    verify_handle_binding_inner(
+        provenance,
+        bound_root,
+        forwarder_pid,
+        hub_identity.is_some(),
+        hub_identity.and_then(|id| id.pid),
+        hub_identity.and_then(|id| id.expected_exe.as_deref()),
+        hub_identity.and_then(|id| id.systemd_unit.as_deref()),
+        probe,
+    )
+}
+
+/// Check whether `peer_pid` is the verified local Gateway process (discovery PID or systemd unit).
+pub(crate) fn is_verified_gateway_peer(
+    peer_pid: u32,
+    forwarder_pid: Option<u32>,
+    probe: &dyn ProcessProvenanceProbe,
+) -> bool {
+    forwarder_pid == Some(peer_pid) || is_gateway_service_process(peer_pid, probe)
+}
+
+/// Check whether `peer_pid` is the verified enabled `mcp.hub` plugin forwarder.
+pub(crate) fn is_verified_mcp_hub_peer(
+    peer_pid: u32,
+    hub_identity: Option<&McpHubPeerIdentity>,
+    probe: &dyn ProcessProvenanceProbe,
+) -> bool {
+    let Some(id) = hub_identity else {
+        return false;
+    };
+    is_verified_mcp_hub_process(
+        peer_pid,
+        id.pid,
+        id.expected_exe.as_deref(),
+        id.systemd_unit.as_deref(),
+        probe,
+    )
+}
+
+/// Decide whether a connection satisfies a structured [`HandleBindingRequirement`] (T-1241).
+pub fn verify_handle_binding_for_requirement(
+    provenance: &PeerProvenance,
+    requirement: &HandleBindingRequirement,
+    forwarder_pid: Option<u32>,
+    allow_mcp_hub: bool,
+    hub_identity: Option<&McpHubPeerIdentity>,
+    probe: &dyn ProcessProvenanceProbe,
+) -> Result<HandleBindingOutcome, HandleBindingDenied> {
+    let Some(peer_pid) = peer_pid_for_binding(provenance)? else {
+        return Ok(HandleBindingOutcome::Unbound);
+    };
+    if is_verified_gateway_peer(peer_pid, forwarder_pid, probe)
+        || (allow_mcp_hub && is_verified_mcp_hub_peer(peer_pid, hub_identity, probe))
+    {
+        return Ok(HandleBindingOutcome::Forwarder);
+    }
+    match requirement {
+        HandleBindingRequirement::Unbound => Ok(HandleBindingOutcome::Unbound),
+        HandleBindingRequirement::MissingOrStoppedRoot { session_id } => {
+            Err(HandleBindingDenied::MissingOrStoppedRoot {
+                session_id: session_id.clone(),
+            })
+        }
+        HandleBindingRequirement::LiveRoot {
+            root_pid,
+            expected_start_ticks,
+            auxiliary_roots,
+        } => {
+            let primary_result =
+                verify_single_live_root(peer_pid, *root_pid, *expected_start_ticks, probe);
+            if primary_result.is_ok() {
+                return Ok(HandleBindingOutcome::Direct);
+            }
+            for &(aux_pid, aux_start_ticks) in auxiliary_roots {
+                if verify_single_live_root(peer_pid, aux_pid, aux_start_ticks, probe).is_ok() {
+                    return Ok(HandleBindingOutcome::Direct);
+                }
+            }
+            primary_result.map(|()| HandleBindingOutcome::Direct)
+        }
+    }
+}
+
+fn verify_single_live_root(
+    peer_pid: u32,
+    root_pid: u32,
+    expected_start_ticks: Option<u64>,
+    probe: &dyn ProcessProvenanceProbe,
+) -> Result<(), HandleBindingDenied> {
+    if probe.inspect_process(root_pid).is_err() {
+        return Err(HandleBindingDenied::BoundRootExited { root_pid });
+    }
+    if let Some(expected) = expected_start_ticks {
+        if let Some(actual) = probe.process_start_ticks(root_pid) {
+            if actual != expected {
+                return Err(HandleBindingDenied::RootPidReused {
+                    root_pid,
+                    expected_start_ticks: expected,
+                    actual_start_ticks: actual,
+                });
+            }
+        }
+    }
+    if descends_from(peer_pid, root_pid, probe) {
+        Ok(())
+    } else {
+        Err(HandleBindingDenied::NotDescendant { peer_pid, root_pid })
+    }
 }
 
 fn verify_handle_binding_inner(
@@ -247,7 +501,8 @@ fn verify_handle_binding_inner(
     forwarder_pid: Option<u32>,
     allow_mcp_hub: bool,
     hub_pid: Option<u32>,
-    expected_nexus_exe: Option<&std::path::Path>,
+    expected_hub_exe: Option<&std::path::Path>,
+    hub_systemd_unit: Option<&str>,
     probe: &dyn ProcessProvenanceProbe,
 ) -> Result<(), HandleBindingDenied> {
     let Some(root_pid) = bound_root else {
@@ -263,7 +518,13 @@ fn verify_handle_binding_inner(
     if forwarder_pid == Some(peer_pid)
         || is_gateway_service_process(peer_pid, probe)
         || (allow_mcp_hub
-            && is_verified_mcp_hub_process(peer_pid, hub_pid, expected_nexus_exe, probe))
+            && is_verified_mcp_hub_process(
+                peer_pid,
+                hub_pid,
+                expected_hub_exe,
+                hub_systemd_unit,
+                probe,
+            ))
         || descends_from(peer_pid, root_pid, probe)
     {
         return Ok(());

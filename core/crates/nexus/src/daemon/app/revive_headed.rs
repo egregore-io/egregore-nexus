@@ -550,7 +550,69 @@ impl AppState {
         aid: Option<&str>,
     ) -> bool {
         err.message == SUPERVISION_OWNED_REVIVE_MESSAGE
+            || err.message.starts_with(
+                crate::daemon::external_holder::EXTERNAL_HOLDER_INTERACTIVE_HOLD_MESSAGE,
+            )
             || self.is_operator_stopped_revive_error(err, rid, aid).await
+    }
+
+    /// Explicit operator takeover (T-1864): safely stop any non-Nexus process holding this
+    /// session's native conversation, clear active holder state, and revive inside Nexus.
+    pub async fn takeover_and_revive_session(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<nexus_contracts::SpawnResponse, ContractError> {
+        let row = Sessions::new(&self.store)
+            .find_by_session_id(session_id)
+            .await
+            .map_err(|e| e.to_contract_error())?
+            .ok_or_else(|| ContractError {
+                code: -32004,
+                message: format!("session {} not found for takeover", session_id),
+            })?;
+        let harness = row.agent.as_deref().unwrap_or("claude");
+        crate::daemon::external_holder::resolve_external_holders_before_revive(
+            self, &row, harness, true,
+        )
+        .await?;
+        let spawned = self.resume_registered_session(session_id, None).await?;
+        // T-1917 Slice 2: if this takeover session is not yet minted in `session_mints`, record
+        // its signed `MintReason::Takeover` mint via CAS succession (respecting log-only default:
+        // zero extra kills beyond T-1864 takeover when `enforce_session_succession` is false).
+        if let Some(agent_id) = row.agent_id.as_deref().filter(|s| !s.trim().is_empty()) {
+            let enforce_succession = self
+                .process_identity_policy
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .enforce_session_succession;
+            let already_minted = nexus_store::repos::SessionMints::new(&self.store)
+                .find_by_session_id(&session_id.0)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            if !already_minted {
+                let _ = self
+                    .session_mints
+                    .succeed_head(
+                        &self.store,
+                        crate::daemon::session_mint::SucceedHeadInput {
+                            session_id: session_id.0.clone(),
+                            agent_id: agent_id.to_string(),
+                            harness: harness.to_string(),
+                            reason: nexus_store::repos::MintReason::Takeover,
+                            continuity_kind: nexus_store::repos::MintContinuityKind::None,
+                            continuity_point: None,
+                            expected_prev_mint_id: None,
+                            client_key: row.client_key.clone(),
+                            minted_at_ms: None,
+                        },
+                        enforce_succession,
+                    )
+                    .await;
+            }
+        }
+        Ok(spawned)
     }
 
     /// Mirror `respawn_pending_agents`: preserve mail for degraded sessions (`not_responding` /
@@ -560,7 +622,7 @@ impl AppState {
     pub(crate) async fn handle_supervision_owned_wake(&self, row: &SessionRow) -> bool {
         if matches!(
             row.presence.as_deref(),
-            Some("not_responding") | Some("needs_setup")
+            Some("not_responding") | Some("needs_setup") | Some("quota_exhausted")
         ) {
             tracing::debug!(
                 target: "nexus::revive",
@@ -620,13 +682,13 @@ impl AppState {
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
-        self.ensure_via_two_stage_holding_spawn_timed(
+        Box::pin(self.ensure_via_two_stage_holding_spawn_timed(
             row,
             requested_key,
             authority,
             revocation_epoch,
             queue_wait_ms,
-        )
+        ))
         .await
     }
 
@@ -682,12 +744,16 @@ impl AppState {
             }
             self.check_revive_wait(&lease, &row, revocation_epoch, authority)
                 .await?;
-            // On explicit operator resume, never let a wedged/unresponsive backend short-circuit
-            // to `RevivePlan::AlreadyLive`: tear it down first so the planner replaces it cleanly.
+            // On explicit operator resume, never let a dead or wedged/unresponsive backend
+            // short-circuit to `RevivePlan::AlreadyLive`: tear it down first so the planner
+            // replaces it cleanly.
             if authority == EnsureAuthority::ExplicitOperatorResume
                 && matches!(
                     self.agent.check_harness_input_health(&sid),
-                    Some(nexus_contracts::InputHealth::Unresponsive(_))
+                    Some(
+                        nexus_contracts::InputHealth::Dead
+                            | nexus_contracts::InputHealth::Unresponsive(_)
+                    )
                 )
             {
                 self.teardown_harness_row(&row).await;
@@ -745,7 +811,20 @@ impl AppState {
                     }
                     break (plan, permit);
                 }
-                Err(PlanRejection::ReadinessHold(reason)) => reason,
+                Err(PlanRejection::ReadinessHold(reason)) => {
+                    if authority == EnsureAuthority::ExplicitOperatorResume {
+                        tracing::warn!(
+                            target: "nexus::revive",
+                            event = "agent.resume.readiness_blocked",
+                            outcome = "held",
+                            runtime_id = %sid.0,
+                            reason,
+                            "explicit operator resume refused: revive readiness prerequisite unavailable"
+                        );
+                        return Err(PlanRejection::ReadinessHold(reason).into_contract_error());
+                    }
+                    reason
+                }
                 Err(error) => return Err(error.into_contract_error()),
             };
             drop(permit);
@@ -1039,7 +1118,14 @@ impl AppState {
             mcp_hub: None,
             mcp_hub_guard: None,
         };
-        match revive_route(row.transport.as_deref()) {
+        let effective_transport =
+            crate::daemon::preferred_mode::resolve_effective_transport(
+                std::path::Path::new(&self.nexus_home),
+                row.agent_id.as_deref(),
+                row.transport.as_deref(),
+                row.agent.as_deref(),
+            );
+        match revive_route(effective_transport.as_deref()) {
             ReviveRoute::Acp => {
                 // Reload compatibility row and identity capsule strictly UNDER the lifecycle
                 // lease so a concurrent capsule/session rebind while waiting for the lease can
@@ -1884,6 +1970,7 @@ impl AppState {
                     meta.row.role.clone(),
                     meta.kind.as_str(),
                     Some(meta.client_key()),
+                    Some(std::path::Path::new(&meta.cwd)),
                 )
                 .await?;
             meta.mcp_hub_guard = Some(self.guard_issued_mcp_hub_token(meta.mcp_hub.as_ref()));
@@ -1911,6 +1998,26 @@ impl AppState {
             .prepare_revive_mcp_hub(&mut plan)
             .await
             .map_err(SpawnRuntimeError::Other)?;
+        // T-1864: detect non-Nexus processes holding the native conversation before spawning.
+        // Registered identities are Nexus-owned (automatic takeover with warn log); unregistered
+        // active interactive holders hold deliveries until operator takeover or holder exit.
+        let holder_check_target: Option<(&SessionRow, &str)> = match &plan {
+            RevivePlan::Acp(m, ..)
+            | RevivePlan::CodexAppServer(m, ..)
+            | RevivePlan::OpenCodePlugin(m, ..)
+            | RevivePlan::HeadedPty(m, ..) => Some((&m.row, m.kind.as_str())),
+            RevivePlan::AlreadyLive | RevivePlan::AdoptMux(_) => None,
+        };
+        if let Some((row, harness)) = holder_check_target {
+            if let Err(err) =
+                crate::daemon::external_holder::resolve_external_holders_before_revive(
+                    self, row, harness, false,
+                )
+                .await
+            {
+                return Err(SpawnRuntimeError::Other(err));
+            }
+        }
         let size = portable_pty::PtySize {
             rows: nexus_pty::DEFAULT_UNATTACHED_PTY_ROWS,
             cols: nexus_pty::DEFAULT_UNATTACHED_PTY_COLS,
@@ -2014,7 +2121,7 @@ impl AppState {
                 let supervisor = sup()?;
                 if let Some((stale_manifest, upstream_sock, proof)) = stale_v2_viewer {
                     supervisor
-                        .stop_verified_stale_v2_mux_owner_with_proof(
+                        .stop_verified_stale_mux_owner_with_proof(
                             &m.row.session_id,
                             &stale_manifest,
                             &upstream_sock,
@@ -2033,37 +2140,7 @@ impl AppState {
                     m.mcp_hub.clone()
                 };
                 let mut codex_proxy_attached = false;
-                let legacy_headed_provider = if !adopt_existing_mux && !tid.trim().is_empty() {
-                    homes
-                        .iter()
-                        .find_map(|home| {
-                            nexus_harness_codex::rollout_trim::find_codex_rollout_path(home, &tid)
-                                .and_then(|p| {
-                                    nexus_harness_codex::rollout_trim::rollout_session_meta_model_provider(
-                                        &p,
-                                    )
-                                })
-                        })
-                        .filter(|p| p != "nexus_proxy")
-                } else {
-                    None
-                };
-                if !adopt_existing_mux
-                    && legacy_headed_provider.is_some()
-                    && !crate::daemon::proxy_control::policy::is_strict_proxy_route("codex")
-                {
-                    self.delivery_confirmation
-                        .set_session_proxy_routed(&m.row.session_id.0, false);
-                    tracing::warn!(
-                        target: "nexus::proxy",
-                        event = "proxy.codex.legacy_provider_pinned",
-                        harness = "codex",
-                        agent_id = %m.agent_id(),
-                        session_id = %m.row.session_id.0,
-                        recorded_provider = %legacy_headed_provider.as_deref().unwrap_or("openai"),
-                        "Headed Codex thread was created under a legacy model_provider and cannot switch to nexus_proxy on cold resume; skipping proxy override (start a fresh Codex session to route through nexus-proxy)"
-                    );
-                } else if !adopt_existing_mux {
+                if !adopt_existing_mux {
                     match crate::daemon::proxy_control::policy::try_prepare_route(
                         "codex",
                         m.agent_id(),
@@ -2080,6 +2157,93 @@ impl AppState {
                     .await
                     {
                         Ok(Some(route)) => {
+                            // T-1864: Record explicit native store binding and migrate any legacy
+                            // Codex thread to `nexus_proxy` with a backup before cold resume — or
+                            // fail explicitly, never silently stay direct.
+                            if !tid.trim().is_empty() {
+                                let source_codex_home = homes
+                                    .iter()
+                                    .find(|home| {
+                                        nexus_harness_codex::rollout_trim::find_codex_rollout_path(
+                                            home, &tid,
+                                        )
+                                        .is_some()
+                                    })
+                                    .cloned()
+                                    .or_else(|| homes.first().cloned());
+                                if let Some(store_home) = source_codex_home.as_deref() {
+                                    let _ =
+                                        nexus_harness_codex::storage::CodexRuntimeStateRepo::new(
+                                            &self.store,
+                                        )
+                                        .upsert_native_store_binding(
+                                            &m.row.session_id,
+                                            Some(&tid),
+                                            store_home,
+                                        )
+                                        .await;
+                                    match nexus_harness_codex::rollout_trim::migrate_codex_thread_to_nexus_proxy(
+                                        store_home,
+                                        &tid,
+                                    )
+                                    .await
+                                    {
+                                        Ok(
+                                            nexus_harness_codex::rollout_trim::CodexProviderMigrationOutcome::Migrated {
+                                                from_provider,
+                                                rollout_path,
+                                                rollout_backup_path,
+                                                updated_sqlite_dbs,
+                                                ..
+                                            },
+                                        ) => {
+                                            tracing::info!(
+                                                target: "nexus::proxy",
+                                                event = "proxy.codex.legacy_provider_migrated",
+                                                harness = "codex",
+                                                agent_id = %m.agent_id(),
+                                                session_id = %m.row.session_id.0,
+                                                thread_id = %tid,
+                                                from_provider = %from_provider,
+                                                to_provider = "nexus_proxy",
+                                                rollout_path = %rollout_path.display(),
+                                                backup_path = %rollout_backup_path
+                                                    .as_ref()
+                                                    .map(|p| p.display().to_string())
+                                                    .unwrap_or_default(),
+                                                updated_sqlite_count = updated_sqlite_dbs.len(),
+                                                "migrated legacy headed Codex thread to nexus_proxy with backup before resume"
+                                            );
+                                        }
+                                        Ok(_) => {}
+                                        Err(err) => {
+                                            let _ = route.retire().await;
+                                            m.revoke_mcp_hub_now().await;
+                                            tracing::error!(
+                                                target: "nexus::proxy",
+                                                event = "proxy.codex.legacy_provider_migration_failed",
+                                                harness = "codex",
+                                                agent_id = %m.agent_id(),
+                                                session_id = %m.row.session_id.0,
+                                                thread_id = %tid,
+                                                codex_home = %store_home.display(),
+                                                error = %err,
+                                                "failed to migrate legacy headed Codex thread to nexus_proxy; refusing silent direct fallback"
+                                            );
+                                            self.delivery_confirmation
+                                                .set_session_proxy_routed(&m.row.session_id.0, false);
+                                            return Err(SpawnRuntimeError::Other(
+                                                nexus_contracts::ContractError {
+                                                    code: -32004,
+                                                    message: format!(
+                                                        "codex legacy model_provider migration to nexus_proxy failed (refusing silent direct fallback): {err}"
+                                                    ),
+                                                },
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
                             supervisor.attach_codex_proxy_route(m.row.session_id.clone(), route);
                             self.delivery_confirmation
                                 .set_session_proxy_routed(&m.row.session_id.0, true);
@@ -2986,6 +3150,12 @@ impl AppState {
                 }
                 self.make_live_agent_wakeable(&m.row.session_id, &m.row.project, m.row.paused)
                     .await;
+                crate::daemon::external_holder::emit_runtime_revived_cleanup(
+                    self,
+                    &m.row.session_id,
+                    m.row.agent_id.as_deref(),
+                )
+                .await;
                 let _ = self
                     .append_agent_lifecycle_for_session(&m.row.session_id, "resume")
                     .await;
@@ -3020,6 +3190,12 @@ impl AppState {
                     m.revoke_mcp_hub_now().await;
                     return Err(fail(err));
                 }
+                crate::daemon::external_holder::emit_runtime_revived_cleanup(
+                    self,
+                    &m.row.session_id,
+                    m.row.agent_id.as_deref(),
+                )
+                .await;
                 self.upgrade_legacy_tmux_capsule_backend(&m.row.session_id)
                     .await;
                 self.kick_setup_monitor();
@@ -3038,6 +3214,7 @@ impl AppState {
                     m.revoke_mcp_hub_now().await;
                     return Err(fail(pty_err(err)));
                 }
+                let _ = sup.stamp_bound_process_ledger(&m.row.session_id).await;
                 if let Err(err) = self
                     .attach_opencode_plugin_session_machinery(&m.row.session_id, &m.row.project)
                     .await
@@ -3049,6 +3226,12 @@ impl AppState {
                     m.revoke_mcp_hub_now().await;
                     return Err(fail(err));
                 }
+                crate::daemon::external_holder::emit_runtime_revived_cleanup(
+                    self,
+                    &m.row.session_id,
+                    m.row.agent_id.as_deref(),
+                )
+                .await;
                 self.upgrade_legacy_tmux_capsule_backend(&m.row.session_id)
                     .await;
                 m.disarm_mcp_hub_guard();
@@ -3066,6 +3249,7 @@ impl AppState {
                     m.revoke_mcp_hub_now().await;
                     return Err(fail(pty_err(err)));
                 }
+                let _ = sup.stamp_bound_process_ledger(&m.row.session_id).await;
                 if let Some(o) = gw.as_mut() {
                     if let Err(err) = self
                         .attach_pty_session_machinery_with_online_mode(
@@ -3097,6 +3281,12 @@ impl AppState {
                         )
                         .await;
                 }
+                crate::daemon::external_holder::emit_runtime_revived_cleanup(
+                    self,
+                    &m.row.session_id,
+                    m.row.agent_id.as_deref(),
+                )
+                .await;
                 self.upgrade_legacy_tmux_capsule_backend(&m.row.session_id)
                     .await;
                 m.disarm_mcp_hub_guard();
@@ -3107,6 +3297,23 @@ impl AppState {
             UnpublishedRuntime::AdoptedMux(m, u) => {
                 let sup = self.pty.as_ref().expect("checked");
                 sup.publish_adopted_mux(u).map_err(|e| fail(pty_err(e)))?;
+                let _ = sup.stamp_bound_process_ledger(&m.row.session_id).await;
+                if let Some(stored_key) = m.row.client_key.as_deref() {
+                    let adopted_key = self
+                        .session_key_proofs
+                        .adopt_session_key_if_present(
+                            std::path::Path::new(&self.nexus_home),
+                            &m.row.session_id.0,
+                            stored_key,
+                        )
+                        .is_some();
+                    tracing::debug!(
+                        target: "nexus::auth",
+                        session = %m.row.session_id,
+                        adopted_key,
+                        "checked persisted ephemeral session key during startup_revive mux adoption"
+                    );
+                }
                 let mut health = sup
                     .transport()
                     .check_harness_input_health(&m.row.session_id);
@@ -3346,7 +3553,7 @@ impl AppState {
         true
     }
 
-    pub(super) async fn retire_dead_port_headed_mux(&self, harness: &str, sid: &SessionId) {
+    pub(crate) async fn retire_dead_port_headed_mux(&self, harness: &str, sid: &SessionId) {
         use crate::daemon::proxy_control::{
             agy_route, claude_route, codex_route, hermes_route, pi_route,
         };

@@ -420,6 +420,8 @@ mod tests {
             cols: 80,
             rows: 24,
             created_at_ms: 1,
+            host_exe: None,
+            host_version: None,
         };
         nexus_mux::write_manifest(&nexus_home, &mux_manifest).unwrap();
         assert_eq!(local_attach_target_is_live(&mux_desc), Some(false));

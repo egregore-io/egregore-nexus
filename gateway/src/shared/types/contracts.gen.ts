@@ -375,6 +375,7 @@ export enum Presence {
 	Offline = "offline",
 	NeedsSetup = "needs_setup",
 	NotResponding = "not_responding",
+	QuotaExhausted = "quota_exhausted",
 }
 
 export enum TokenUsageScope {
@@ -573,6 +574,8 @@ export interface AgentRuntimeSummary {
 	turnActive?: boolean;
 	/** Number of live non-subagent background processes/tasks running on this runtime (T-1184). */
 	backgroundTasks?: number;
+	/** Observed live harness account login handle for this active runtime (T-1927). */
+	accountLoginHandle?: string | null;
 }
 
 /** One durable agent identity with its current runtime snapshot when available. */
@@ -749,6 +752,7 @@ export interface BatchCounts {
 export enum Kind {
 	Agent = "agent",
 	Human = "human",
+	System = "system",
 	Notification = "notification",
 	App = "app",
 }
@@ -794,6 +798,10 @@ export interface BatchMessage {
 	autoReply?: boolean;
 	/** Present when the message was relayed by an upstream surface such as the Action Board. */
 	relay?: MessageRelay;
+	/** Verified surface/transport the message arrived through (T-940). */
+	via?: string;
+	/** Originating node identifier (`local` or remote peer node id) (T-940). */
+	node?: string;
 }
 
 /** Channel op for `nexus admin channel <op> <topic>` (CLI §8). */
@@ -1292,7 +1300,7 @@ export enum Locality {
 /**
  * Privilege tier (overview §5). The human user sits above tiers and is not represented here.
  *
- * `System` (T-898, Owner 12-10) is the tier of an SDK program's system identity. It is separate
+ * `System` (system tier invariant) is the tier of an SDK program's system identity. It is separate
  * from `Agent` and `Admin`: it has the message-path reach an admin has (any thread, DMs across
  * policy groups) but none of the admin commands. Only `local.system.ensure` creates it; an
  * ordinary registration or a tier grant can never claim it.
@@ -1952,9 +1960,10 @@ export interface McpGrantEffectiveTool {
 	reason: string;
 	matchedTarget?: string;
 	isOverride: boolean;
+	wouldDeny?: boolean;
 }
 
-/** Effective decision summary for one provider. */
+/** Effective decision summary for one provider or plugin tool source. */
 export interface McpGrantEffectiveProvider {
 	providerId: string;
 	displayName: string;
@@ -1964,6 +1973,10 @@ export interface McpGrantEffectiveProvider {
 	reason: string;
 	matchedTarget?: string;
 	isOverride: boolean;
+	wouldDeny?: boolean;
+	source?: string;
+	pluginId?: string;
+	pluginDisplayName?: string;
 	tools: McpGrantEffectiveTool[];
 }
 
@@ -1978,6 +1991,7 @@ export interface McpGrantEntry {
 	agentName?: string;
 	target: string;
 	effect: McpGrantEffect;
+	originScope?: string;
 	updatedAt: number;
 	updatedBy: string;
 	note?: string;
@@ -1990,6 +2004,9 @@ export interface McpGrantEffectiveResponse {
 	agentName?: string;
 	origin: string;
 	defaultPolicy: string;
+	migrationVersion?: number;
+	enforceDenyAll?: boolean;
+	enforceDenyAllProviders?: string[];
 	overrides: McpGrantEntry[];
 	providers: McpGrantEffectiveProvider[];
 }
@@ -2004,6 +2021,9 @@ export interface McpGrantListRequest {
 export interface McpGrantListResponse {
 	revision: number;
 	defaultPolicy: string;
+	migrationVersion?: number;
+	enforceDenyAll?: boolean;
+	enforceDenyAllProviders?: string[];
 	updatedAt?: number;
 	grants: McpGrantEntry[];
 }
@@ -2121,6 +2141,10 @@ export interface Provenance {
 	locality?: Locality;
 	/** Provider or policy-defined access label. */
 	access?: string;
+	/** Verified surface/transport the message arrived through (T-940). */
+	via?: string;
+	/** Originating node identifier (`local` or remote peer node id) (T-940). */
+	node?: string;
 	/** Thread NAME (omitted for DMs) — the `thread` attr. */
 	thread?: string;
 	/** Topic name for pub/sub — the `topic` attr. */

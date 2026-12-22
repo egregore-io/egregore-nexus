@@ -316,10 +316,10 @@ describe("account sign-in, registered harnesses, and proxy settings", () => {
     expect(extractDeviceCode(ansiCodexOutput)).toBe("ABCD-EFGHI");
     expect(sanitizeLoginError("\x1b[31merror:\x1b[0m failed login")).toBe("error: failed login");
 
-    expect(validateProxyUrl("http://10.0.0.5:8080")).toBe("http://10.0.0.5:8080");
+    expect(validateProxyUrl("http://192.0.2.5:8080")).toBe("http://192.0.2.5:8080");
     expect(validateProxyUrl("socks5://127.0.0.1:1080")).toBe("socks5://127.0.0.1:1080");
-    expect(() => validateProxyUrl("http://user:pass@10.0.0.5:8080")).toThrow(/credentials/i);
-    expect(() => validateProxyUrl("ftp://10.0.0.5:21")).toThrow(/scheme/i);
+    expect(() => validateProxyUrl("http://user:pass@192.0.2.5:8080")).toThrow(/credentials/i);
+    expect(() => validateProxyUrl("ftp://192.0.2.5:21")).toThrow(/scheme/i);
 
     const scrubbed = sanitizeLoginError(
       "auth error Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig123456 and sk-ant-api03-SUPERSECRET123",
@@ -480,7 +480,7 @@ exit 0
       req("POST", "/api/v1/accounts/login/start", humanOperator, {
         harness: "claude",
         label: "Claude Work",
-        proxyUrl: "http://10.0.0.5:8080",
+        proxyUrl: "http://192.0.2.5:8080",
       }),
       deps,
     );
@@ -491,7 +491,7 @@ exit 0
     expect(cs.url).toBe("https://claude.com/cai/oauth/authorize?client_id=test&state=xyz");
     const claudeDone = await waitForState(deps, cs.loginId as string, "succeeded");
     expect((claudeDone.account as AccountView).expectedHandle).toBe("claude2@example.com");
-    expect((claudeDone.account as AccountView).proxyUrl).toBe("http://10.0.0.5:8080");
+    expect((claudeDone.account as AccountView).proxyUrl).toBe("http://192.0.2.5:8080");
 
     // 2. Codex port-1455 busy -> auto-fallback to device_code!
     const codexStart = await handle(
@@ -623,7 +623,7 @@ sleep 30
 
       const rProxy = await handle(
         req("PATCH", "/api/v1/identities/agt_01WORK/proxy", deniedCaller, {
-          proxyUrl: "http://10.0.0.1:8080",
+          proxyUrl: "http://192.0.2.1:8080",
         }),
         deps,
       );
@@ -658,7 +658,7 @@ sleep 30
 
     const accProxyRes = await handle(
       req("PATCH", "/api/v1/accounts/acc_LIVE1/proxy", humanOperator, {
-        proxyUrl: "http://10.0.0.1:8080",
+        proxyUrl: "http://192.0.2.8:8080",
       }),
       deps,
     );
@@ -673,7 +673,7 @@ sleep 30
     expect(inherited.body).toEqual({
       agentId: "agt_01WORK",
       proxyUrl: null,
-      effectiveProxyUrl: "http://10.0.0.1:8080",
+      effectiveProxyUrl: "http://192.0.2.8:8080",
       inheritedFromAccountId: "acc_LIVE1",
     });
 
@@ -695,7 +695,7 @@ sleep 30
     // Reject credentials in proxyUrl
     const badProxy = await handle(
       req("PATCH", "/api/v1/identities/agt_01WORK/proxy", humanOperator, {
-        proxyUrl: "http://user:secret@10.0.0.1:8080",
+        proxyUrl: "http://user:secret@192.0.2.8:8080",
       }),
       deps,
     );
@@ -705,7 +705,7 @@ sleep 30
   it("isolated binary e2e with real compiled nexus-accounts plugin binary (zero live ~/.nexus touch)", async () => {
     const compiledAccountsBin = path.resolve(
       process.cwd(),
-      "../../nexus-accounts-t1811-vector/target/debug/nexus-accounts",
+      "../../nexus-accounts/target/debug/nexus-accounts",
     );
     if (!fs.existsSync(compiledAccountsBin)) {
       // Skip only when sibling plugin binary wasn't built yet in standalone gateway CI.
@@ -812,7 +812,7 @@ exit 1
       req("POST", "/api/v1/accounts/login/start", humanOperator, {
         harness: "claude",
         label: "Claude E2E",
-        proxyUrl: "http://10.0.0.42:8080",
+        proxyUrl: "http://192.0.2.42:8080",
       }),
       deps,
     );
@@ -823,7 +823,7 @@ exit 1
     expect(acc.harness).toBe("claude");
     expect(acc.label).toBe("Claude E2E");
     expect(acc.expectedHandle).toBe("e2e-second@example.com");
-    expect(acc.proxyUrl).toBe("http://10.0.0.42:8080");
+    expect(acc.proxyUrl).toBe("http://192.0.2.42:8080");
     expect(acc.status).toBe("active");
 
     // Appears immediately in GET /api/v1/accounts

@@ -46,6 +46,7 @@ pub const PERSISTENT_CONTINUITY_TABLES: &[&str] = &[
     "command_intents",
     "command_queue_mutations",
     "core_thread_messages",
+    "core_non_thread_messages",
     "core_delivery_receipts",
     "core_delivery_receipt_resolutions",
     "core_history_imports",
@@ -198,6 +199,11 @@ SELECT
   r.started_at AS started_at,
   COALESCE(r.stopped_at, r.last_heartbeat, r.started_at) AS updated_at,
   r.launch_account_ref AS account_ref,
+  CASE
+    WHEN r.active = 1 AND r.stopped_at IS NULL AND lower(COALESCE(r.presence, 'online')) NOT IN ('stopped', 'offline', 'stale')
+      THEN r.account_login_handle
+    ELSE NULL
+  END AS account_login_handle,
   COALESCE(r.model_report_revision, 0) AS model_report_revision,
   COALESCE(r.supervision_revision, 0) AS supervision_revision,
   r.model_report_json AS model_report_json,
@@ -327,6 +333,8 @@ impl DaemonStore {
         .await?;
         ensure_column_if_missing(&identity, "agent_runtimes", "launch_account_ref", "TEXT")
             .await?;
+        ensure_column_if_missing(&identity, "agent_runtimes", "account_login_handle", "TEXT")
+            .await?;
         identity
             .conn
             .execute_batch(
@@ -341,6 +349,32 @@ impl DaemonStore {
             .execute_batch(CORE_SHARED_READ_VIEWS_SQL)
             .await
             .map_err(store_error)?;
+        identity
+            .conn
+            .execute_batch(crate::repos::SESSION_MINT_SCHEMA_SQL)
+            .await
+            .map_err(store_error)?;
+        identity
+            .conn
+            .execute_batch(crate::repos::SESSION_MINT_CHECKPOINT_SCHEMA_SQL)
+            .await
+            .map_err(store_error)?;
+        for col in [
+            "operator_override_pubkey",
+            "operator_override_sig",
+            "operator_override_reason",
+        ] {
+            if !identity.column_exists("session_mints", col).await? {
+                identity
+                    .conn
+                    .execute(
+                        &format!("ALTER TABLE session_mints ADD COLUMN {col} TEXT"),
+                        (),
+                    )
+                    .await
+                    .map_err(store_error)?;
+            }
+        }
         identity
             .mark_schema_variant(IDENTITY_MODEL_REPORT_SCHEMA_NAME)
             .await?;
@@ -758,6 +792,131 @@ async fn reconcile_transport_on_boot(
         Ok(report) => {
             tx.commit().await?;
             Ok(report)
+        }
+        Err(err) => {
+            let _ = tx.rollback(&err).await;
+            Err(err)
+        }
+    }
+}
+
+/// One-time `.72` upgrade binding parity (T-1926):
+///
+/// Pre-`.72` launches stripped `HOME` for isolated Antigravity bindings, so agents bound to an
+/// isolated Antigravity account actually ran on the host-default (`personal`) login. Before any
+/// `.72` launch enforces isolated `HOME`, rebind those mismatched `account_bindings` rows once
+/// to the `host_default` Antigravity account so no agent silently switches accounts on upgrade,
+/// and persist an audit record stamped `"system: T-1926 upgrade parity"` in `daemon_state`.
+/// One-time T-1926 upgrade binding-parity migration.
+///
+/// Pre-`.72` launches stripped `HOME` for isolated Antigravity bindings, so agents bound to an
+/// isolated Antigravity account actually ran on the host-default (`personal`) login. Before any
+/// `.72` launch enforces isolated `HOME`, rebind those mismatched `account_bindings` rows once
+/// to the `host_default` Antigravity account resolved via the `accounts.provider` plugin API so
+/// no agent silently switches accounts on upgrade, and persist an audit record stamped
+/// `"system: T-1926 upgrade parity"` in `daemon_state`.
+pub async fn reconcile_upgrade_binding_parity(
+    store: &Store,
+    target_antigravity_default_account_id: Option<&str>,
+) -> Result<(), NexusError> {
+    const MARKER_KEY: &str = "t1926.upgrade_binding_parity.v1";
+    const AUDIT_ACTOR: &str = "system: T-1926 upgrade parity";
+
+    let conn = store.identity_conn();
+    let mut done_rows = conn
+        .query("SELECT value FROM daemon_state WHERE key = ?1", [MARKER_KEY])
+        .await
+        .map_err(store_error)?;
+    if done_rows.next().await.map_err(store_error)?.is_some() {
+        return Ok(());
+    }
+    drop(done_rows);
+
+    let Some(target_acc) = target_antigravity_default_account_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+    else {
+        return Ok(());
+    };
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let now_iso = format!("{now_ms}ms");
+
+    let tx = store
+        .begin_identity_write_txn("t1926_upgrade_binding_parity")
+        .await?;
+    let outcome: Result<(), NexusError> = async {
+        let mut recheck = tx
+            .query("SELECT value FROM daemon_state WHERE key = ?1", [MARKER_KEY])
+            .await?;
+        if recheck.next().await.map_err(store_error)?.is_some() {
+            return Ok(());
+        }
+        drop(recheck);
+
+        let mut bad_rows = tx
+            .query(
+                "SELECT agent_id, account_id FROM account_bindings \
+                 WHERE harness = 'antigravity' AND profile_mode = 'isolated' \
+                   AND status = 'active' AND account_id != ?1",
+                [target_acc.as_str()],
+            )
+            .await?;
+        let mut to_rebind: Vec<(String, String)> = Vec::new();
+        while let Some(row) = bad_rows.next().await.map_err(store_error)? {
+            if let (Ok(agent_id), Ok(old_acc)) = (row.get::<String>(0), row.get::<String>(1)) {
+                to_rebind.push((agent_id, old_acc));
+            }
+        }
+        drop(bad_rows);
+
+        let mut changes: Vec<serde_json::Value> = Vec::new();
+        for (agent_id, old_acc) in to_rebind {
+            tx.execute(
+                "UPDATE account_bindings \
+                 SET account_id = ?1, profile_mode = 'host_default', \
+                     env_overrides_json = '{}', expected_handle = NULL, \
+                     signed_by = ?2, updated_at_iso = ?3, updated_at = ?4 \
+                 WHERE agent_id = ?5 AND harness = 'antigravity'",
+                (
+                    target_acc.as_str(),
+                    AUDIT_ACTOR,
+                    now_iso.as_str(),
+                    now_ms,
+                    agent_id.as_str(),
+                ),
+            )
+            .await?;
+            changes.push(serde_json::json!({
+                "agentId": agent_id,
+                "harness": "antigravity",
+                "oldAccountId": old_acc,
+                "newAccountId": target_acc,
+            }));
+        }
+
+        let audit_value = serde_json::json!({
+            "actor": AUDIT_ACTOR,
+            "appliedAt": now_iso,
+            "changes": changes,
+        })
+        .to_string();
+        tx.execute(
+            "INSERT OR REPLACE INTO daemon_state (key, value, updated_at) VALUES (?1, ?2, ?3)",
+            (MARKER_KEY, audit_value.as_str(), now_ms),
+        )
+        .await?;
+        Ok(())
+    }
+    .await;
+    match outcome {
+        Ok(()) => {
+            tx.commit().await?;
+            Ok(())
         }
         Err(err) => {
             let _ = tx.rollback(&err).await;

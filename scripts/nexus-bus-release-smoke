@@ -2,7 +2,7 @@
 """Automated end-to-end Nexus bus release smoke suite (T-1658).
 
 Mandatory pre-release gate for public Nexus bus stability. Runs two layers:
-  1. Focused deterministic suites (Gateway Vitest + Python pact-recorder) covering
+  1. Focused deterministic suites (Gateway Vitest + optional Python pact-recorder) covering
      send/queue/steer, delivery_status & compaction events, PACT recording poison
      quarantine, and local-operator bearer rotation overlap.
   2. Isolated-home live E2E smoke against a real `nexus` binary covering daemon boot,
@@ -190,7 +190,17 @@ def _unittest_ran_count(output: str) -> int:
 
 def run_pact_recorder_contracts(root: Path, pact_python: str | None = None) -> ScenarioResult:
     started = time.monotonic()
-    tests_dir = root / "integrations" / "pact-recorder" / "tests"
+    checkout = os.environ.get("PACT_RECORDER_ROOT")
+    recorder = (Path(checkout).resolve() if checkout else root) / "integrations" / "pact-recorder"
+    if not (checkout or pact_python or recorder.exists()):
+        return ScenarioResult(
+            id="pact-recorder-contracts",
+            layer="contracts",
+            status="skip",
+            duration_ms=0,
+            detail="optional recorder absent (set PACT_RECORDER_ROOT to check a checkout)",
+        )
+    tests_dir = recorder / "tests"
     if not tests_dir.is_dir():
         return ScenarioResult(
             id="pact-recorder-contracts",
@@ -199,10 +209,25 @@ def run_pact_recorder_contracts(root: Path, pact_python: str | None = None) -> S
             duration_ms=int((time.monotonic() - started) * 1000),
             detail=f"missing tests directory: {tests_dir}",
         )
-    py_exe = pact_python or sys.executable
+    # The pinned parity tests find the Nexus SDK and canonical contracts
+    # relative to their own file. Give them a disposable combined tree.
+    with tempfile.TemporaryDirectory(prefix="nexus-recorder-tests-") as stage:
+        combined = Path(stage)
+        for name in ("core", "sdk"):
+            (combined / name).symlink_to(root.resolve() / name, target_is_directory=True)
+        target = combined / "integrations" / "pact-recorder"
+        shutil.copytree(tests_dir, target / "tests", ignore=shutil.ignore_patterns("__pycache__"))
+        (target / "src").symlink_to((recorder / "src").resolve(), target_is_directory=True)
+        return _run_recorder_tests(combined, pact_python or sys.executable, started)
+
+
+def _run_recorder_tests(root: Path, py_exe: str, started: float) -> ScenarioResult:
+    recorder = root / "integrations" / "pact-recorder"
+    tests_dir = recorder / "tests"
     env = os.environ.copy()
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     py_paths = [
-        str(root / "integrations" / "pact-recorder" / "src"),
+        str(recorder / "src"),
         str(root / "sdk" / "python" / "src"),
         str(tests_dir),
     ]

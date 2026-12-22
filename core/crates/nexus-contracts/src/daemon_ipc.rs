@@ -91,6 +91,11 @@ pub enum DaemonIpcCall {
         params: serde_json::Value,
         #[serde(skip_serializing_if = "Option::is_none")]
         idempotency_key: Option<String>,
+        /// Explicit operator retry of a previously failed (`status = 'error'`) `harness.prompt`
+        /// with the same `idempotency_key` (`clientMessageId`). Non-error rows (`pending`,
+        /// `claimed`, `done`, `cancelled`) still deduplicate without creating duplicates.
+        #[serde(default, skip_serializing_if = "is_false")]
+        retry_failed: bool,
     },
     /// Execute a read-shaped method through the daemon's typed request router. Query calls never
     /// insert command-intent rows.
@@ -98,6 +103,10 @@ pub enum DaemonIpcCall {
         method: String,
         params: serde_json::Value,
     },
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// One bounded request frame sent to the daemon-owned local endpoint.

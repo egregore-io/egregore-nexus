@@ -36,7 +36,7 @@ source = {"commit": args.source_sha, "tree": args.source_tree,
           "authority": "external exact bq/buildbox archive receipt; archive has no Git metadata"}
 commands = [
     ["cargo", "test", "--manifest-path", str(root / "core/Cargo.toml"),
-     "-p", "egregore-nexus", "--test", "t636_native_recovery",
+     "-p", "egregore-nexus", "--test", "native_recovery",
      "--test", "startup_revive_reboot_e2e", "--no-run", "--message-format=json"],
     ["cargo", "test", "--manifest-path", str(root / "core/Cargo.toml"),
      "-p", "nexus-harness-codex", "--test", "app_server_supervisor",
@@ -71,7 +71,7 @@ for command in commands:
     if code:
         print("T636_ARTIFACT_BUILD_FAILED exit=" + str(code), flush=True)
         sys.exit(code)
-expected = {"nexus", "nexus_fake_codex_app_server", "t636_native_recovery",
+expected = {"nexus", "nexus_fake_codex_app_server", "native_recovery",
             "startup_revive_reboot_e2e", "app_server_supervisor", "fake_codex_app_server",
             "acp_engine", "fake_acp_agent", "nexus_model_fixture_acp"}
 if expected - artifacts.keys():

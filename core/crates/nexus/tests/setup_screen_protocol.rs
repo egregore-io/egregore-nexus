@@ -550,7 +550,7 @@ async fn setup_hold_blocks_writes_no_spin_and_resumes_lens_prompt_before_bus_dm(
         .unwrap();
     terminal.set_completion(completion);
 
-    // Seed a human operator session for Owner's Lens prompt.
+    // Seed a human operator session for Operator Lens prompt.
     Sessions::new(&store)
         .create(NewSession {
             session_id: SessionId("s_owner_operator".into()),
@@ -593,7 +593,7 @@ async fn setup_hold_blocks_writes_no_spin_and_resumes_lens_prompt_before_bus_dm(
         Some("needs_setup")
     );
 
-    // 1. Enqueue BOTH a bus DM from kane-sender AND Owner's Lens prompt (`harness.prompt`).
+    // 1. Enqueue BOTH a bus DM from kane-sender AND Operator Lens prompt (`harness.prompt`).
     let peer_caller = Caller {
         agent_id: Some(AgentId("a_peer_sender".into())),
         session: sender.clone(),
@@ -733,7 +733,7 @@ async fn setup_hold_blocks_writes_no_spin_and_resumes_lens_prompt_before_bus_dm(
     .expect("ready composer rendered");
     state.poll_setup_screens_once().await;
 
-    // Wait for BOTH Owner's Lens prompt and the held bus DM to be submitted.
+    // Wait for BOTH Operator Lens prompt and the held bus DM to be submitted.
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if terminal.submitted_order.lock().unwrap().len() >= 2 {
@@ -822,7 +822,7 @@ async fn pending_model_source_defers_immediately_on_theme_picker_without_poisoni
     state.ensure_agent_loop("default", "vector-pending").await;
     let worker = command_worker::spawn(state.clone());
 
-    // Enqueue BOTH a Bus DM and Owner's Lens prompt while model_source_state is Pending and the
+    // Enqueue BOTH a Bus DM and Operator Lens prompt while model_source_state is Pending and the
     // screen is still blank, then paint Claude's Theme Picker ~100ms later (proving both the
     // 200ms poll loop while Pending and the immediate pre-guard check defer cleanly).
     let peer_caller = Caller {
@@ -1764,6 +1764,8 @@ async fn codex_accepted_turn_clears_needs_setup_only_for_same_current_binding_di
             body: "ping".into(),
             truncated: false,
             auto_reply: false,
+            via: None,
+            node: None,
             relay: None,
         }],
         threads: Vec::new(),

@@ -43,6 +43,21 @@ struct SessionEntry {
     owner: CallerKey,
     agent_name: String,
     tx: broadcast::Sender<Value>,
+    // A client can list tools before opening GET /mcp. Only the latest
+    // invalidation matters because tools/list returns a complete catalog.
+    pending_catalog_change: Option<Value>,
+}
+
+impl SessionEntry {
+    fn notify_catalog_change(&mut self, note: Value) -> bool {
+        match self.tx.send(note) {
+            Ok(_) => true,
+            Err(err) => {
+                self.pending_catalog_change = Some(err.0);
+                false
+            }
+        }
+    }
 }
 
 /// Thread-safe table of active inbound MCP sessions and caller-keyed upstream session pins.
@@ -68,11 +83,12 @@ impl SessionTable {
     /// Create a new MCP session bound strictly to `caller` and return its `Mcp-Session-Id`.
     pub fn create(&self, caller: &VerifiedCaller) -> String {
         let mcp_session_id = format!("mcps_{}", Uuid::new_v4().simple());
-        let (tx, _rx) = broadcast::channel(64);
+        let (tx, _) = broadcast::channel(64);
         let entry = SessionEntry {
             owner: CallerKey::from(caller),
             agent_name: caller.name.clone(),
             tx,
+            pending_catalog_change: None,
         };
         self.sessions
             .write()
@@ -110,8 +126,8 @@ impl SessionTable {
         caller: &VerifiedCaller,
     ) -> Result<broadcast::Receiver<Value>, HubError> {
         let expected = CallerKey::from(caller);
-        let guard = self.sessions.read().expect("session table lock poisoned");
-        let entry = guard.get(mcp_session_id).ok_or_else(|| {
+        let mut guard = self.sessions.write().expect("session table lock poisoned");
+        let entry = guard.get_mut(mcp_session_id).ok_or_else(|| {
             HubError::SessionNotFound("unknown or expired Mcp-Session-Id".to_string())
         })?;
         if entry.owner != expected {
@@ -119,7 +135,11 @@ impl SessionTable {
                 "Mcp-Session-Id does not belong to the authenticated caller".to_string(),
             ));
         }
-        Ok(entry.tx.subscribe())
+        let receiver = entry.tx.subscribe();
+        if let Some(note) = entry.pending_catalog_change.take() {
+            entry.notify_catalog_change(note);
+        }
+        Ok(receiver)
     }
 
     /// Close one session after verifying caller ownership.
@@ -166,11 +186,11 @@ impl SessionTable {
             "jsonrpc": "2.0",
             "method": "notifications/tools/list_changed"
         });
-        let guard = self.sessions.read().expect("session table lock poisoned");
+        let mut guard = self.sessions.write().expect("session table lock poisoned");
         let mut sent = 0;
-        for entry in guard.values() {
+        for entry in guard.values_mut() {
             if entry.owner.agent_id == agent_key || entry.agent_name == agent_key {
-                if entry.tx.send(note.clone()).is_ok() {
+                if entry.notify_catalog_change(note.clone()) {
                     sent += 1;
                 }
             }
@@ -184,10 +204,10 @@ impl SessionTable {
             "jsonrpc": "2.0",
             "method": "notifications/tools/list_changed"
         });
-        let guard = self.sessions.read().expect("session table lock poisoned");
+        let mut guard = self.sessions.write().expect("session table lock poisoned");
         let mut sent = 0;
-        for entry in guard.values() {
-            if entry.tx.send(note.clone()).is_ok() {
+        for entry in guard.values_mut() {
+            if entry.notify_catalog_change(note.clone()) {
                 sent += 1;
             }
         }

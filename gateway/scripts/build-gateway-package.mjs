@@ -24,6 +24,8 @@ export function gatewayPackageBuildOptions(root = gatewayRoot) {
     outExtension: { ".js": ".mjs" },
     splitting: false,
     sourcemap: false,
+    minify: true,
+    keepNames: true,
     metafile: true,
     write: false,
     // libsql's JS wrapper and all other JS dependencies are bundled. Native addons remain

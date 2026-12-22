@@ -6,12 +6,34 @@
   "summary": "Shared local MCP provider router and per-agent tool grant broker",
   "version": "0.3.0",
   "tier": "standard",
-  "cliSubcommand": null,
-  "commands": [],
+  "cliSubcommand": "mcp-hub",
+  "commands": [
+    {
+      "name": "mcp-hub",
+      "description": "Manage the per-machine Nexus MCP Hub service and per-agent tool grants",
+      "tier": "admin",
+      "subcommands": [
+        { "name": "run", "description": "Run the MCP Hub server in the foreground", "tier": "operator" },
+        { "name": "doctor", "description": "Inspect MCP Hub configuration and vault health", "tier": "admin" },
+        { "name": "status", "description": "Show MCP Hub service registration and runtime health", "tier": "admin" },
+        { "name": "list", "description": "List per-agent MCP access grants", "tier": "admin" },
+        { "name": "effective", "description": "Explain effective MCP access for an agent", "tier": "admin" },
+        { "name": "audit", "description": "Show recent MCP grant audit entries", "tier": "admin" },
+        { "name": "grant", "description": "Grant an agent access to a plugin or tool", "tier": "operator" },
+        { "name": "revoke", "description": "Revoke an agent's access to a plugin or tool", "tier": "operator" },
+        { "name": "reset", "description": "Reset explicit per-agent MCP grant overrides", "tier": "operator" },
+        { "name": "install", "description": "Install and start the MCP Hub background service", "tier": "operator" },
+        { "name": "uninstall", "description": "Stop and remove the MCP Hub background service", "tier": "operator" },
+        { "name": "start", "description": "Start the installed MCP Hub service", "tier": "operator" },
+        { "name": "stop", "description": "Stop the installed MCP Hub service", "tier": "operator" },
+        { "name": "restart", "description": "Restart the installed MCP Hub service", "tier": "operator" }
+      ]
+    }
+  ],
   "binary": "bin/nexus-mcp-hub",
   "stateDir": "mcp-hub",
   "requires": {
-    "minNexusVersion": "0.2.5"
+    "minNexusVersion": "0.3.0"
   },
   "dependencies": [],
   "storage": {
@@ -35,7 +57,16 @@
       }
     ]
   },
-  "provides": [],
+  "provides": [
+    {
+      "point": "mcp.hub.control",
+      "rpc": "mcp.hub.control",
+      "transport": "worker",
+      "order": 100,
+      "timeoutMs": 5000,
+      "failMode": "closed"
+    }
+  ],
   "lifecycleStates": [],
   "lifecycle": {
     "onEnable": [],

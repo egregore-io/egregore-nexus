@@ -25,7 +25,7 @@ fn relayed_human_dm_renders_via_action_board_and_never_unwraps_plain() {
         },
         dms: vec![BatchMessage {
             id: MessageId("m_relay_1".into()),
-            from: "Operator".into(),
+            from: "Operator User".into(),
             kind: Kind::Human,
             scope: Scope::Dm,
             thread: None,
@@ -33,10 +33,12 @@ fn relayed_human_dm_renders_via_action_board_and_never_unwraps_plain() {
             body: envelope.into(),
             truncated: false,
             auto_reply: false,
+            via: None,
+            node: None,
             relay: Some(MessageRelay {
                 source: "action-board".into(),
                 thread: "D-118/TH-617".into(),
-                author: "Owner \"E\" <Tan>".into(),
+                author: "Operator \"O\" <User>".into(),
             }),
         }],
         threads: Vec::new(),
@@ -51,16 +53,16 @@ fn relayed_human_dm_renders_via_action_board_and_never_unwraps_plain() {
         "relayed human DM must never unwrap as bare text: {injected}"
     );
     assert!(
-        injected.contains(r#"via="action-board" author="Owner &quot;E&quot; &lt;Tan&gt;""#),
+        injected.contains(r#"via="action-board" author="Operator &quot;O&quot; &lt;User&gt;""#),
         "delivered <nexus> line must carry escaped via and author attributes: {injected}"
     );
     assert!(injected.contains(envelope));
 
     let native = render_identified_input_for(&relayed_batch, "s_kernel");
-    assert!(native.contains(r#"via="action-board" author="Owner &quot;E&quot; &lt;Tan&gt;""#));
+    assert!(native.contains(r#"via="action-board" author="Operator &quot;O&quot; &lt;User&gt;""#));
 
     let plain = render_batch(&relayed_batch);
-    assert!(plain.contains(r#"via="action-board" author="Owner &quot;E&quot; &lt;Tan&gt;""#));
+    assert!(plain.contains(r#"via="action-board" author="Operator &quot;O&quot; &lt;User&gt;""#));
 
     // Control check: an ordinary non-relayed local human DM still unwraps as bare text.
     let mut direct_batch = relayed_batch.clone();
@@ -89,18 +91,18 @@ async fn bus_send_persists_relay_metadata_and_drains_via_action_board_on_test_ho
     };
     let state = AppState::wire_pty(store.clone(), &cfg);
 
-    let operator_session = SessionId("s_owner_t1734".into());
-    let memory_agent_session = SessionId("s_kernel_t1734".into());
+    let operator_session = SessionId("s_owner_relay".into());
+    let memory_agent_session = SessionId("s_kernel_relay".into());
     Sessions::new(&store)
         .create(NewSession {
             session_id: operator_session.clone(),
-            name: Some("Operator".into()),
+            name: Some("Operator User".into()),
             agent: None,
             kind: "human".into(),
             role: None,
             tier: "admin".into(),
             harness_session_id: None,
-            client_key: Some("ck_owner_t1734".into()),
+            client_key: Some("ck_owner_relay".into()),
             cwd: None,
             project: "default".into(),
             transport: None,
@@ -116,7 +118,7 @@ async fn bus_send_persists_relay_metadata_and_drains_via_action_board_on_test_ho
             role: None,
             tier: "agent".into(),
             harness_session_id: None,
-            client_key: Some("ck_kernel_t1734".into()),
+            client_key: Some("ck_kernel_relay".into()),
             cwd: None,
             project: "default".into(),
             transport: Some("acp".into()),
@@ -127,7 +129,7 @@ async fn bus_send_persists_relay_metadata_and_drains_via_action_board_on_test_ho
     let caller = Caller {
         agent_id: None,
         session: operator_session,
-        name: "Operator".into(),
+        name: "Operator User".into(),
         project: "default".into(),
         tier: Tier::Admin,
         locality: Locality::Local,
@@ -142,7 +144,7 @@ async fn bus_send_persists_relay_metadata_and_drains_via_action_board_on_test_ho
         json!({
             "source": "action-board",
             "thread": "D-118/TH-617",
-            "author": "Operator",
+            "author": "Operator User",
         }),
     );
 
@@ -176,7 +178,7 @@ async fn bus_send_persists_relay_metadata_and_drains_via_action_board_on_test_ho
         Some(MessageRelay {
             source: "action-board".into(),
             thread: "D-118/TH-617".into(),
-            author: "Operator".into(),
+            author: "Operator User".into(),
         })
     );
 
@@ -193,7 +195,7 @@ async fn bus_send_persists_relay_metadata_and_drains_via_action_board_on_test_ho
         Some(&json!({
             "source": "action-board",
             "thread": "D-118/TH-617",
-            "author": "Operator",
+            "author": "Operator User",
         }))
     );
 
@@ -208,8 +210,8 @@ async fn bus_send_persists_relay_metadata_and_drains_via_action_board_on_test_ho
     let delivered_injected = render_injected_turn_for(&batch, &memory_agent_session.0);
     assert_eq!(delivered_injected, delivered_for);
     assert!(
-        delivered_injected.contains(r#"via="action-board" author="Operator""#),
-        "expected via=\"action-board\" author=\"Operator\" in delivered line:\n{delivered_injected}"
+        delivered_injected.contains(r#"via="action-board" author="Operator User""#),
+        "expected via=\"action-board\" author=\"Operator User\" in delivered line:\n{delivered_injected}"
     );
     assert!(delivered_injected.contains(envelope));
 }

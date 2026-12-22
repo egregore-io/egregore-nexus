@@ -127,15 +127,44 @@ export class ProcessingStore {
     });
     this.tail = result.then(() => {}, () => {}); return result.finally(() => { this.queued--; });
   }
-  private async jobs(tx: Transaction): Promise<StoredProcessingJob[]> {
-    await this.validateBudget(tx, false);
-    const rows = (await tx.execute("SELECT * FROM gateway_processing_jobs ORDER BY sequence")).rows;
-    if (rows.length > this.limits.mainItems) integrity(); return rows.map(row => read<StoredProcessingJob>(row, false));
+  private async readTable<T extends StoredProcessingJob | StoredProcessingSideWork>(
+    tx: Transaction,
+    side: boolean,
+  ): Promise<T[]> {
+    await this.validateBudget(tx, side);
+    const table = side ? "gateway_processing_handoffs" : "gateway_processing_jobs";
+    const maxItems = side ? this.limits.optionalItems : this.limits.mainItems;
+    const pageLimit = 250;
+    const all: T[] = [];
+    let afterSequence: number | undefined;
+    for (;;) {
+      const page = (await tx.execute(
+        afterSequence === undefined
+          ? {
+              sql: `SELECT * FROM ${table} ORDER BY sequence LIMIT ?`,
+              args: [pageLimit],
+            }
+          : {
+              sql: `SELECT * FROM ${table} WHERE sequence > ? ORDER BY sequence LIMIT ?`,
+              args: [afterSequence, pageLimit],
+            },
+      )).rows;
+      if (page.length === 0) break;
+      for (const row of page) {
+        all.push(read<T>(row, side));
+        if (all.length > maxItems) integrity();
+      }
+      const lastSeq = all[all.length - 1]!.sequence;
+      if (afterSequence !== undefined && lastSeq <= afterSequence) integrity();
+      afterSequence = lastSeq;
+    }
+    return all;
   }
-  private async sides(tx: Transaction): Promise<StoredProcessingSideWork[]> {
-    await this.validateBudget(tx, true);
-    const rows = (await tx.execute("SELECT * FROM gateway_processing_handoffs ORDER BY sequence")).rows;
-    if (rows.length > this.limits.optionalItems) integrity(); return rows.map(row => read<StoredProcessingSideWork>(row, true));
+  private jobs(tx: Transaction): Promise<StoredProcessingJob[]> {
+    return this.readTable<StoredProcessingJob>(tx, false);
+  }
+  private sides(tx: Transaction): Promise<StoredProcessingSideWork[]> {
+    return this.readTable<StoredProcessingSideWork>(tx, true);
   }
   private async validateBudget(tx: Transaction, side: boolean): Promise<void> {
     const table = side ? "gateway_processing_handoffs" : "gateway_processing_jobs"; const l = this.limits;
@@ -149,8 +178,12 @@ export class ProcessingStore {
       args: [side ? l.optionalLaneItems : l.laneItems, side ? l.optionalLaneBytes : l.laneBytes] });
     if (lane.rows.length) integrity();
   }
-  private async budget(tx: Transaction, record: ProcessingJob | ProcessingSideWork, replacing: boolean, side = false): Promise<boolean> {
-    const rows = side ? await this.sides(tx) : await this.jobs(tx);
+  private fitsBudget(
+    rows: readonly (StoredProcessingJob | StoredProcessingSideWork)[],
+    record: ProcessingJob | ProcessingSideWork,
+    replacing: boolean,
+    side = false,
+  ): boolean {
     const id = side ? (record as ProcessingSideWork).payload.handoffId : (record as ProcessingJob).request.invocationId;
     const lane = side ? `${destinationKey((record as ProcessingSideWork).payload.destination)}:${processingLane((record as ProcessingSideWork).payload)}` : processingLane((record as ProcessingJob).request);
     const remaining = rows.filter(row => side ? (row as StoredProcessingSideWork).payload.handoffId !== id : (row as StoredProcessingJob).request.invocationId !== id);
@@ -166,35 +199,53 @@ export class ProcessingStore {
       && sameLane.reduce((sum, row) => sum + cost(row), size) <= (side ? l.optionalLaneBytes : l.laneBytes)
       && (!replacing || remaining.length === rows.length - 1);
   }
-  private async write(tx: Transaction, record: ProcessingJob | ProcessingSideWork, replacing: boolean, side = false): Promise<void> {
-    if (!(await this.budget(tx, record, replacing, side))) throw new ProcessingAdapterError("backpressure");
+  private async write(
+    tx: Transaction,
+    record: ProcessingJob | ProcessingSideWork,
+    replacing: boolean,
+    side: boolean,
+    existingRows: readonly (StoredProcessingJob | StoredProcessingSideWork)[],
+  ): Promise<StoredProcessingJob | StoredProcessingSideWork> {
+    if (!this.fitsBudget(existingRows, record, replacing, side)) throw new ProcessingAdapterError("backpressure");
     const id = side ? (record as ProcessingSideWork).payload.handoffId : (record as ProcessingJob).request.invocationId;
     const lane = side ? `${destinationKey((record as ProcessingSideWork).payload.destination)}:${processingLane((record as ProcessingSideWork).payload)}` : processingLane((record as ProcessingJob).request);
     const table = side ? "gateway_processing_handoffs" : "gateway_processing_jobs"; const idColumn = side ? "handoff_id" : "invocation_id";
     const json = processingJson(record);
-    let nextSequence = 0;
-    if (!replacing) {
-      const seqRow = (await tx.execute(`SELECT COALESCE(MAX(sequence), 0) AS max_seq FROM ${table}`)).rows[0];
-      const maxSeq = Number(seqRow?.max_seq ?? 0);
+    let sequence = 0;
+    if (replacing) {
+      const existing = existingRows.find(row => side
+        ? (row as StoredProcessingSideWork).payload.handoffId === id
+        : (row as StoredProcessingJob).request.invocationId === id);
+      if (!existing) integrity();
+      sequence = existing.sequence;
+    } else {
+      const maxSeq = existingRows.reduce((max, row) => Math.max(max, row.sequence), 0);
       const prev = side ? this.lastSideSequence : this.lastJobSequence;
-      nextSequence = Math.max(maxSeq, prev) + 1;
+      sequence = Math.max(maxSeq, prev) + 1;
     }
     const result = await tx.execute({ sql: replacing ? `UPDATE ${table} SET record_json=?,record_digest=?,byte_count=? WHERE ${idColumn}=?`
       : `INSERT INTO ${table}(sequence,record_json,record_digest,byte_count,${idColumn},lane) VALUES(?,?,?,?,?,?)`,
-      args: replacing ? [json, digest(json), bytes(record, id, lane), id] : [nextSequence, json, digest(json), bytes(record, id, lane), id, lane] });
+      args: replacing ? [json, digest(json), bytes(record, id, lane), id] : [sequence, json, digest(json), bytes(record, id, lane), id, lane] });
     if (result.rowsAffected !== 1) integrity();
     if (!replacing) {
-      if (side) this.lastSideSequence = nextSequence;
-      else this.lastJobSequence = nextSequence;
+      if (side) this.lastSideSequence = sequence;
+      else this.lastJobSequence = sequence;
     }
+    return { ...record, sequence, lane } as StoredProcessingJob | StoredProcessingSideWork;
   }
   admit(raw: unknown): Promise<StoredProcessingJob> {
     const request = parseProcessingRequest(raw);
     return this.run(async tx => {
-      const existing = (await this.jobs(tx)).find(row => row.request.invocationId === request.invocationId);
+      const existingRows = await this.jobs(tx);
+      const existing = existingRows.find(row => row.request.invocationId === request.invocationId);
       if (existing) { if (identity(existing.request) !== identity(request)) throw new ProcessingAdapterError("identity_mismatch"); return existing; }
-      await this.write(tx, { request, workDigest: digest(identity(request)), attempts: 0, nextRetry: 0 }, false);
-      return (await this.jobs(tx)).find(row => row.request.invocationId === request.invocationId)!;
+      return (await this.write(
+        tx,
+        { request, workDigest: digest(identity(request)), attempts: 0, nextRetry: 0 },
+        false,
+        false,
+        existingRows,
+      )) as StoredProcessingJob;
     });
   }
   get(id: string): Promise<StoredProcessingJob | undefined> { return this.run(async tx => (await this.jobs(tx)).find(row => row.request.invocationId === id)); }
@@ -203,23 +254,26 @@ export class ProcessingStore {
   savePrepared(id: string, raw: unknown): Promise<void> {
     const prepared = validatePreparedProcessing(raw);
     return this.run(async tx => {
-      const row = (await this.jobs(tx)).find(row => row.request.invocationId === id); if (!row) integrity();
+      const existingRows = await this.jobs(tx);
+      const row = existingRows.find(job => job.request.invocationId === id); if (!row) integrity();
       const { sequence: _sequence, lane: _lane, ...record } = row;
       if (row.prepared) { if (processingJson(row.prepared) !== processingJson(prepared)) integrity(); return; }
-      await this.write(tx, validateJob({ ...record, prepared }), true);
+      await this.write(tx, validateJob({ ...record, prepared }), true, false, existingRows);
     });
   }
   updateJob(id: string, change: Pick<ProcessingJob, "attempts" | "nextRetry" | "error" | "terminal">): Promise<void> {
     return this.run(async tx => {
-      const row = (await this.jobs(tx)).find(row => row.request.invocationId === id); if (!row) integrity();
+      const existingRows = await this.jobs(tx);
+      const row = existingRows.find(job => job.request.invocationId === id); if (!row) integrity();
       const { sequence: _sequence, lane: _lane, ...record } = row;
-      await this.write(tx, validateJob({ ...record, ...change }), true);
+      await this.write(tx, validateJob({ ...record, ...change }), true, false, existingRows);
     });
   }
   finish(raw: unknown, target: ProcessingDestination | undefined, available: boolean): Promise<ProcessingHandoffOutcome> {
     return this.run(async tx => {
       const id = (raw as { invocationId?: unknown })?.invocationId;
-      const row = (await this.jobs(tx)).find(job => job.request.invocationId === id);
+      const existingJobs = await this.jobs(tx);
+      const row = existingJobs.find(job => job.request.invocationId === id);
       if (!row?.prepared) throw new ProcessingAdapterError("invalid_request");
       const finish = validateProcessingFinish(row.prepared, raw);
       if (row.finish) {
@@ -227,24 +281,43 @@ export class ProcessingStore {
         if (processingJson(previous) !== processingJson(current)) throw new ProcessingAdapterError("identity_mismatch");
         return row.outcome!;
       }
+      // Read ALL needed state BEFORE buffering any writes (PluginDbClientAdapter forbids
+      // interleaved SELECT after uncommitted writes inside a transaction).
       let result: ProcessingHandoffOutcome = { kind: "not_configured" };
+      let pendingSide: { side: ProcessingSideWork; existingSides: StoredProcessingSideWork[] } | undefined;
       if (target) {
         destination(target);
         if (!available) result = { kind: "not_admitted", reason: "configuration_unavailable" };
         else {
+          const existingSides = await this.sides(tx);
           const prepared = row.prepared;
           const payload = { protocol: "nexus.processing.handoff/v1" as const,
             handoffId: handoffId(prepared, finish.core, target), invocationId: prepared.invocationId,
             generation: prepared.generation, event: prepared.event, binding: prepared.binding,
             preparedDigest: prepared.preparedDigest, prepared, core: finish.core, destination: target };
           const side: ProcessingSideWork = { payload, state: "pending", attempts: 0, nextRetry: 0 };
-          if (await this.budget(tx, side, false, true)) {
-            await this.write(tx, side, false, true); result = { kind: "accepted", handoffId: payload.handoffId };
+          if (this.fitsBudget(existingSides, side, false, true)) {
+            pendingSide = { side, existingSides };
+            result = { kind: "accepted", handoffId: payload.handoffId };
           } else result = { kind: "not_admitted", reason: "capacity" };
         }
       }
       const { sequence: _sequence, lane: _lane, ...record } = row;
-      await this.write(tx, { ...record, finish, finishDigest: finishDigest(finish), outcome: result, ...(target ? { destination: target } : {}) }, true); return result;
+      const updatedJob: ProcessingJob = {
+        ...record,
+        finish,
+        finishDigest: finishDigest(finish),
+        outcome: result,
+        ...(target ? { destination: target } : {}),
+      };
+      if (!this.fitsBudget(existingJobs, updatedJob, true, false)) {
+        throw new ProcessingAdapterError("backpressure");
+      }
+      if (pendingSide) {
+        await this.write(tx, pendingSide.side, false, true, pendingSide.existingSides);
+      }
+      await this.write(tx, updatedJob, true, false, existingJobs);
+      return result;
     });
   }
   release(raw: ProcessingRelease): Promise<void> {
@@ -260,9 +333,10 @@ export class ProcessingStore {
   }
   updateHandoff(id: string, change: Pick<ProcessingSideWork, "attempts" | "nextRetry" | "state" | "error">): Promise<void> {
     return this.run(async tx => {
-      const row = (await this.sides(tx)).find(side => side.payload.handoffId === id); if (!row) integrity();
+      const existingSides = await this.sides(tx);
+      const row = existingSides.find(side => side.payload.handoffId === id); if (!row) integrity();
       const { sequence: _sequence, lane: _lane, ...record } = row;
-      await this.write(tx, validateSide({ ...record, ...change }), true, true);
+      await this.write(tx, validateSide({ ...record, ...change }), true, true, existingSides);
     });
   }
   /** Side owner promises no replay after explicit retirement of a settled outcome. */

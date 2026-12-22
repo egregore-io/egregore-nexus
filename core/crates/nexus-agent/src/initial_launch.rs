@@ -411,11 +411,13 @@ impl Agent {
             .get(session)
             .map(|e| *e.phase.lock().unwrap())
     }
-    /// Retained pending/uncertain promotion is never an ensure-live respawn opportunity.
+    /// Retained pending/uncertain promotion (`AwaitingAuthentication`, `Promoting`,
+    /// `PromotionFailed`) is never an ensure-live respawn opportunity. Once an initial launch
+    /// has reached `Ready` (or `Errored`), a later dead adapter can be respawned/resumed.
     pub fn can_respawn(&self, session: &SessionId) -> bool {
         matches!(
             self.session_phase(session),
-            None | Some(InitialLaunchPhase::Errored)
+            None | Some(InitialLaunchPhase::Errored | InitialLaunchPhase::Ready)
         )
     }
     #[allow(clippy::too_many_arguments)]

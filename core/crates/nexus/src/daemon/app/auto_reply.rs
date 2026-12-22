@@ -39,10 +39,11 @@ impl AppState {
             self.plugin_db.clone(),
             self.retention_registry.clone(),
         );
+        self.plugin_manager
+            .set_gateway_stream(self.ws.gateway_stream_publisher());
         self.plugin_runtime = crate::daemon::plugin_runtime::PluginRuntime::new(
             self.plugin_manager.clone(),
             self.plugin_manager.worker_pool().clone(),
-            self.plugin_runtime.mcp_grants().clone(),
         );
         if let Ok(mut guard) = self.shared_plugin_runtime.write() {
             *guard = Some(self.plugin_runtime.clone());

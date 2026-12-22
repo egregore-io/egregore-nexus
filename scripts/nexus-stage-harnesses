@@ -2,7 +2,7 @@
 set -euo pipefail
 
 usage() {
-  echo 'Usage: nexus-v015-stage-harnesses HOST_NODE_ROOT' >&2
+  echo 'Usage: nexus-stage-harnesses HOST_NODE_ROOT' >&2
   exit 2
 }
 

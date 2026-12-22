@@ -11,18 +11,18 @@
 //! 2. Exact `ToolRequestUserInputResponse` (`{ "answers": { <id>: { "answers": [...] } } }`)
 //!    mapping including `_other` override precedence, explicit `decline`/`cancel` returning
 //!    `{ "answers": {} }`, and remote Lens deadline timeout writing ZERO fabricated responses
-//!    (Bravo HOLD 6ecbec1: leave native Codex request open for local TUI).
+//!    (fail-closed invariant: leave native Codex request open for local TUI).
 //! 3. Non-blocking reader liveness: holding a sync question open must never block concurrent
 //!    parent `AgentUpdate` or foreign `ChildAgentUpdate` notifications (`< 200ms`).
-//! 4. Positive thread attribution (Bravo HOLD 7add0c5 #2): foreign child `threadId` AND
+//! 4. Positive thread attribution (fail-closed invariant): foreign child `threadId` AND
 //!    missing/empty/malformed `threadId` never reach the parent broker and fail closed with
 //!    `{ "answers": {} }`.
-//! 5. Revoked runtime gating (Bravo HOLD 7add0c5 #2): pre-revoked runtime opens 0 requests and
+//! 5. Revoked runtime gating (fail-closed invariant): pre-revoked runtime opens 0 requests and
 //!    writes 0 WS responses; mid-wait revoked runtime writes 0 `client.respond` frames.
 //! 6. Secret redaction (`isSecret`): secret sentinel reaches Codex WS response ONLY; zero
 //!    occurrences in `HarnessHookRecord`, `PermissionRequestRecord`, broker metadata, or
 //!    captured tracing diagnostics.
-//! 7. Async `agentMessage` questions observation-only (Bravo HOLD 7add0c5 #1): streamed delta +
+//! 7. Async `agentMessage` questions observation-only (fail-closed invariant): streamed delta +
 //!    completed `agentMessage` with `delivery: "async"` + `questions[]` followed by unrelated
 //!    `userMessage`/echo preserves assistant text once without duplication, opens 0
 //!    uncorrelated interactive elicitations, never falsely settles as `resolvedBy: "tui"`,
@@ -560,7 +560,7 @@ fn codex_tool_request_user_input_produces_strict_acp_form_schema() {
 
 // ---------------------------------------------------------------------------
 // Test 2: Accept answers map (_other precedence) + explicit decline/cancel -> {}
-//         while timeout writes ZERO fabricated responses (Bravo HOLD 6ecbec1)
+//         while timeout writes ZERO fabricated responses (fail-closed invariant)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]

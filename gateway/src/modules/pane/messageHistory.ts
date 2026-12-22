@@ -114,7 +114,7 @@ export function systemRowFor(row: Pick<GatewayHistoryRow, "from" | "fromKind" | 
       items: batch,
     };
   }
-  if (row.fromKind !== "notification") return undefined;
+  if (row.fromKind !== "notification" && row.fromKind !== "system") return undefined;
   const alert = FAILURE_SENDER.test(row.from);
   const firstLine = row.body.split("\n").find((line) => line.trim())?.trim() ?? row.body;
   return {

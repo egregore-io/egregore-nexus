@@ -286,12 +286,7 @@ fn batch_messages_json(batch: &NexusBatch) -> Vec<Value> {
             json!({
                 "id": m.id.0,
                 "from": m.from,
-                "kind": match m.kind {
-                    Kind::Agent => "agent",
-                    Kind::Human => "human",
-                    Kind::Notification => "notification",
-                    Kind::App => "app",
-                },
+                "kind": m.kind.as_str(),
                 "scope": match m.scope {
                     Scope::Dm => "dm",
                     Scope::Thread => "thread",

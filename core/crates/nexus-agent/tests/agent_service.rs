@@ -110,7 +110,8 @@ fn dm(from: &str, kind: Kind, body: &str) -> BatchMessage {
         body: body.into(),
         truncated: false,
         auto_reply: false,
-        relay: None,
+        via: None,
+        node: None,
         relay: None,
     }
 }
@@ -1152,7 +1153,7 @@ fn observed_accepted(session: &SessionId) -> WsEvent {
 /// T-539: durable bus input on a headless ACP session settles at the turn's first model event,
 /// not at turn completion; the turn stays observably active until it ends.
 #[tokio::test]
-async fn sink() {
+async fn acp_bus_settles_at_first_model_event_and_the_turn_stays_active() {
     let sink = RecordingSink::default();
     let agent = Agent::new(
         AdapterRegistry::with_builtins(),

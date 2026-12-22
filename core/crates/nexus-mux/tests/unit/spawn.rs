@@ -17,6 +17,8 @@ mod tests {
             cols: DEFAULT_COLS,
             rows: DEFAULT_ROWS,
             created_at_ms: 1,
+            host_exe: None,
+            host_version: None,
         }
     }
 

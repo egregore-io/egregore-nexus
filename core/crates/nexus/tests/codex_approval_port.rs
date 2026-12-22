@@ -5,7 +5,7 @@
 //! map the operator's Lens answer back to the native Codex response, and retire the offer
 //! without answering when Codex reports the request resolved elsewhere (the TUI).
 //!
-//! Run: `cargo test -p egregore-nexus --test t473_codex_approval_port`
+//! Run: `cargo test -p egregore-nexus --test codex_approval_port`
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -196,7 +196,7 @@ async fn late_lens_allow(broker: &HookDecisionBroker, request_id: &str) -> Decis
         .await
 }
 
-/// prism HOLD (33fd28c) case 3: a retired runtime drops its pending answer; the offer must be
+/// Review case 3: a retired runtime drops its pending answer; the offer must be
 /// retired with it, so a late Lens click is refused instead of reported as delivered.
 #[tokio::test]
 async fn dropped_answer_retires_the_offer_and_refuses_a_late_lens_click() {
@@ -251,7 +251,7 @@ async fn dropped_answer_retires_the_offer_and_refuses_a_late_lens_click() {
     }
 }
 
-/// prism HOLD (33fd28c) case 4: Codex resolves the request natively after the adapter registered
+/// Review case 4: Codex resolves the request natively after the adapter registered
 /// it but before the broker inserted the offer. The offer must still be retired.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_resolution_racing_the_open_still_retires_the_offer() {
@@ -317,7 +317,7 @@ async fn native_resolution_racing_the_open_still_retires_the_offer() {
     );
 }
 
-/// prism (d6e4608) residual R4: native resolution at pre-open admission, then an immediate Lens
+/// Policy invariant: native resolution at pre-open admission, then an immediate Lens
 /// reply. The broker must refuse the open, so no Lens answer is ever reported as applied.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pre_open_native_resolution_never_lets_a_lens_reply_settle() {
@@ -397,7 +397,7 @@ fn permission_params(write: &str) -> serde_json::Value {
     })
 }
 
-/// prism HOLD (33fd28c) R2: the Lens wire carries the exact requested profile as standard ACP
+/// Review R2: the Lens wire carries the exact requested profile as standard ACP
 /// `toolCall.rawInput`, and two different requests are distinguishable there.
 #[tokio::test]
 async fn lens_wire_discloses_the_exact_requested_grant() {
@@ -607,7 +607,7 @@ async fn native_resolution_at(
     (reply, native, open)
 }
 
-/// prism (2f69755 review): the native-resolution flag is honoured through every admission phase.
+/// Policy invariant: the native-resolution flag is honoured through every admission phase.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn native_resolution_wins_at_every_admission_phase() {
     for (point, label) in [
@@ -674,7 +674,7 @@ impl HookDecisionPort for ResolveAfterAdmission {
     }
 }
 
-/// prism (2f69755 review): the stated linearization boundary is the broker's Phase 4 final answer
+/// Policy invariant: the stated linearization boundary is the broker's Phase 4 final answer
 /// authorization. A native resolution observed after it leaves the Lens choice committed at the
 /// broker (lifecycle WriteAuthorized; reply state "settled" = choice committed, not native
 /// response written or applied) and the adapter writes nothing to Codex.

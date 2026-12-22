@@ -1,7 +1,7 @@
 // Test support: an owner who has already signed up. Since T-1108 Part B r3 the Gateway refuses to
 // pair a device while no owner exists (REQUIRE_SIGNUP_BEFORE_PAIRING). Fixtures that test device
 // pairing, auth and grants start from a Gateway with its owner, as a real install does. The owner
-// sign-up flow itself is tested in devices/t1108SignupBeforePairing.test.ts and t1108PartB.test.ts.
+// sign-up flow itself is tested in devices/signupBeforePairing.test.ts and operatorAuthAndPasskeyFailClosed.test.ts.
 import { generateKeyPairSync } from "node:crypto";
 
 import type { Client } from "@libsql/client";

@@ -4,7 +4,7 @@
  * retried, cached or reordered. A send that times out may still have been accepted: pass an
  * `idempotencyKey` when the caller intends to retry it.
  *
- * Response shapes follow `/api/v1` exactly (see `sdk/fixtures/messaging.v1.json`): history,
+ * Response shapes follow `/api/v1` exactly (see `sdk/fixtures/messaging.json`): history,
  * thread and member listings are JSON arrays; a thread roster is an object; membership and
  * thread commands return whatever the Gateway acknowledges (usually `null`).
  */

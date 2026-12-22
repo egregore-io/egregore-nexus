@@ -159,13 +159,21 @@ pub(crate) fn default_agent_cwd_for(agent_id: Option<&str>, name: &str) -> Strin
 }
 
 pub(crate) fn resolve_agent_launch_cwd(
-    agent_id: &str,
+    _agent_id: &str,
     _name: Option<&str>,
     explicit: Option<String>,
 ) -> (String, bool) {
     match explicit {
-        Some(cwd) => (cwd, false),
-        None => (default_agent_cwd(agent_id), true),
+        Some(cwd) if !cwd.trim().is_empty() => (cwd, false),
+        _ => (
+            crate::daemon::workspace_cwd::neutral_fallback_process_cwd(
+                &nexus_common::resolve_nexus_home(),
+                None,
+            )
+            .to_string_lossy()
+            .into_owned(),
+            false,
+        ),
     }
 }
 
@@ -180,12 +188,7 @@ pub(crate) fn ensure_agent_launch_cwd(path: &str, private: bool) {
 
 /// The kind token stored on `sessions.kind`.
 pub(crate) fn kind_token(k: Kind) -> &'static str {
-    match k {
-        Kind::Agent => "agent",
-        Kind::Human => "human",
-        Kind::Notification => "notification",
-        Kind::App => "app",
-    }
+    k.as_str()
 }
 
 /// The tier token stored on `sessions.tier`.

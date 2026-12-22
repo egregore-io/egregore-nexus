@@ -21,6 +21,8 @@ fn message(id: &str) -> Message {
             kind: Kind::Agent,
             locality: Default::default(),
             access: None,
+            via: None,
+            node: None,
             thread: None,
             topic: None,
             stamp: None,

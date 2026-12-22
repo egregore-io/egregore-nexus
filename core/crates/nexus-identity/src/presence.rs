@@ -42,6 +42,7 @@ mod tests {
             Presence::Offline,
             Presence::NeedsSetup,
             Presence::NotResponding,
+            Presence::QuotaExhausted,
         ] {
             assert_eq!(
                 presence_from_str(Some(nexus_common::presence::presence_token(p))),

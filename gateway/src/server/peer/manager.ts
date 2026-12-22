@@ -35,7 +35,7 @@ import {
   PEER_PROTOCOL_VERSION,
   PEER_RELAY_AUTH_ERROR_HEADER,
   PEER_RELAY_AUTH_HEADER,
-  PEER_RELAY_AUTH_SCHEME_NODE_V1,
+  PEER_RELAY_AUTH_SCHEME_NODE,
   PEER_RELAY_NODE_ID_HEADER,
   PEER_RELAY_NODE_KEY_EPOCH_HEADER,
   PEER_RELAY_NODE_NONCE_HEADER,
@@ -57,6 +57,7 @@ import {
   isValidNodeUuid,
   parsePeerAuthFrame,
   parsePeerFrame,
+  peerAgentSnapshotSchema,
   redactPeerText,
   redactPeerUrl,
   resolvePeerTransportTarget,
@@ -2760,7 +2761,10 @@ export class PeerLinkManager {
 
     for (const { conn, publication } of publications) {
       if (!publication || !this.ownsRosterPublication(conn, publication)) continue;
-      const visibleAgents = await this.filterAgentsForPeer(conn.node, conn.approvalState, allLocalAgents);
+      const visibleAgents = validateOutgoingPeerAgentSnapshots(
+        await this.filterAgentsForPeer(conn.node, conn.approvalState, allLocalAgents),
+        conn.node,
+      );
       if (!this.ownsRosterPublication(conn, publication)) continue;
       const digest = digestLocalRoster(visibleAgents);
       if (!force && digest === this.lastRosterDigestByPeer.get(conn.node)) {
@@ -2842,7 +2846,7 @@ export class PeerLinkManager {
     });
     const sig = signing.signNodeStatement(statement);
     return {
-      [PEER_RELAY_AUTH_HEADER]: PEER_RELAY_AUTH_SCHEME_NODE_V1,
+      [PEER_RELAY_AUTH_HEADER]: PEER_RELAY_AUTH_SCHEME_NODE,
       [PEER_RELAY_NODE_ID_HEADER]: signing.nodeId,
       [PEER_RELAY_NODE_KEY_EPOCH_HEADER]: String(signing.keyEpoch),
       [PEER_RELAY_NODE_PUBKEY_HEADER]: signing.publicKeySpkiB64,
@@ -4654,7 +4658,10 @@ export class PeerLinkManager {
     const db = await this.getDb();
     const allLocalAgents = await collectLocalAgentSnapshots(db);
     if (!this.ownsRosterPublication(conn, publication)) return;
-    const visibleAgents = await this.filterAgentsForPeer(conn.node, conn.approvalState, allLocalAgents);
+    const visibleAgents = validateOutgoingPeerAgentSnapshots(
+      await this.filterAgentsForPeer(conn.node, conn.approvalState, allLocalAgents),
+      conn.node,
+    );
     if (!this.ownsRosterPublication(conn, publication)) return;
     this.lastRosterDigestByPeer.set(conn.node, digestLocalRoster(visibleAgents));
     const revision = ++this.localRosterRevision;
@@ -4919,7 +4926,9 @@ export class PeerLinkManager {
  */
 export async function collectLocalAgentSnapshots(db: Client): Promise<PeerAgentSnapshot[]> {
   const result = await db.execute(`
-    SELECT i.agent_id, i.name, i.tier, m.metadata_json, COALESCE(m.updated_at, i.updated_at) AS identity_updated_at,
+    SELECT i.agent_id, i.name, i.tier, m.metadata_json,
+           m.updated_at AS metadata_updated_at,
+           i.updated_at AS directory_updated_at,
            r.runtime_id,
            COALESCE(r.session_id, CASE WHEN lower(COALESCE(r.status, 'stopped')) != 'stopped' THEN i.active_session_id ELSE NULL END) AS session_id,
            r.harness, r.mode, r.backend, s.cwd,
@@ -4932,13 +4941,13 @@ export async function collectLocalAgentSnapshots(db: Client): Promise<PeerAgentS
     ORDER BY i.agent_id ASC,
       CASE
         WHEN lower(COALESCE(r.status, 'stopped')) IN ('online', 'busy', 'active') THEN 0
-        WHEN lower(COALESCE(r.status, 'stopped')) IN ('needs_setup', 'not_responding') THEN 1
+        WHEN lower(COALESCE(r.status, 'stopped')) IN ('needs_setup', 'not_responding', 'quota_exhausted') THEN 1
         ELSE 2
       END ASC,
       r.updated_at DESC
   `);
   const seen = new Set<string>();
-  const agents: PeerAgentSnapshot[] = [];
+  const candidates: PeerAgentSnapshot[] = [];
   for (const row of result.rows) {
     const agentId = String(row.agent_id);
     if (seen.has(agentId)) continue;
@@ -4962,17 +4971,20 @@ export async function collectLocalAgentSnapshots(db: Client): Promise<PeerAgentS
     const rawStatus = optionalString(row.status);
     const presence = normalizeLocalPresence(rawStatus);
     const active = hasRuntime && rawStatus !== undefined && rawStatus.toLowerCase() !== "stopped";
-    const updatedAt = Number(row.runtime_updated_at ?? row.identity_updated_at ?? 0);
+    const runtimeUpdatedAt = parsePeerSnapshotTimestampMs(row.runtime_updated_at);
+    const runtimeStartedAt = parsePeerSnapshotTimestampMs(row.runtime_started_at);
+    const updatedAt = resolvePeerSnapshotTimestampMs([
+      runtimeUpdatedAt,
+      runtimeStartedAt,
+      row.metadata_updated_at,
+      row.directory_updated_at,
+    ]);
 
-    const rawRuntimeStartedAt =
-      row.runtime_started_at === null || row.runtime_started_at === undefined
-        ? undefined
-        : Number(row.runtime_started_at);
     // Legacy descriptors can lack a start time. Never rescan projection history
     // during roster export: it shares the store worker with messaging and health.
     const startedAt =
-      rawRuntimeStartedAt !== undefined && Number.isFinite(rawRuntimeStartedAt) && rawRuntimeStartedAt > 0
-        ? rawRuntimeStartedAt
+      runtimeStartedAt !== undefined && runtimeStartedAt > 0
+        ? runtimeStartedAt
         : updatedAt;
 
     let modelReport: unknown = undefined;
@@ -4993,7 +5005,7 @@ export async function collectLocalAgentSnapshots(db: Client): Promise<PeerAgentS
       }
     }
 
-    agents.push({
+    candidates.push({
       agentId,
       name,
       sessionId,
@@ -5018,7 +5030,90 @@ export async function collectLocalAgentSnapshots(db: Client): Promise<PeerAgentS
       updatedAt,
     });
   }
-  return agents;
+  return validateOutgoingPeerAgentSnapshots(candidates, "collectLocalAgentSnapshots");
+}
+
+const BARE_UTC_DATETIME_RE = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+const NON_NEGATIVE_NUMERIC_RE = /^\d+(?:\.\d+)?$/;
+const MAX_OUTGOING_ROSTER_SNAPSHOT_AGENTS = 2000;
+
+/**
+ * Parse a persisted identity/runtime timestamp into a finite non-negative epoch
+ * millisecond integer. Handles numeric epochs, numeric strings, ISO-8601
+ * strings (as emitted by `identities_directory_v1.updated_at`), and bare SQLite
+ * UTC timestamps. Returns `undefined` for null/empty/non-finite/unparseable values.
+ */
+export function parsePeerSnapshotTimestampMs(raw: unknown): number | undefined {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw >= 0 ? Math.trunc(raw) : undefined;
+  }
+  if (typeof raw === "bigint") {
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : undefined;
+  }
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (NON_NEGATIVE_NUMERIC_RE.test(trimmed)) {
+    const n = Number(trimmed);
+    return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : undefined;
+  }
+  const normalized = BARE_UTC_DATETIME_RE.test(trimmed)
+    ? `${trimmed.replace(" ", "T")}Z`
+    : trimmed;
+  const parsed = Date.parse(normalized);
+  return Number.isFinite(parsed) && parsed >= 0 ? Math.trunc(parsed) : undefined;
+}
+
+function resolvePeerSnapshotTimestampMs(candidates: readonly unknown[]): number {
+  let zeroFallback: number | undefined;
+  for (const candidate of candidates) {
+    const parsed = parsePeerSnapshotTimestampMs(candidate);
+    if (parsed === undefined) continue;
+    if (parsed > 0) return parsed;
+    if (zeroFallback === undefined) zeroFallback = parsed;
+  }
+  return zeroFallback ?? 0;
+}
+
+/**
+ * Validate outgoing peer roster snapshots against `peerAgentSnapshotSchema` so
+ * a single malformed row can never serialize an invalid `roster.snapshot` frame
+ * and cause the remote peer to close the link with WebSocket 1008.
+ */
+export function validateOutgoingPeerAgentSnapshots(
+  agents: readonly PeerAgentSnapshot[],
+  context?: string,
+): PeerAgentSnapshot[] {
+  const valid: PeerAgentSnapshot[] = [];
+  for (const candidate of agents) {
+    if (valid.length >= MAX_OUTGOING_ROSTER_SNAPSHOT_AGENTS) break;
+    const parsed = peerAgentSnapshotSchema.safeParse(candidate);
+    if (parsed.success) {
+      valid.push(parsed.data);
+    } else {
+      try {
+        const agentId =
+          candidate && typeof candidate === "object" && typeof candidate.agentId === "string"
+            ? candidate.agentId
+            : "<unknown>";
+        const issues = parsed.error.issues
+          .slice(0, 4)
+          .map((issue) => `${issue.path.join(".") || "<root>"}:${issue.code}`)
+          .join(",");
+        console.warn(
+          `[gateway:peer] dropping invalid outgoing agent snapshot ${JSON.stringify({
+            ...(context ? { context } : {}),
+            agentId,
+            issues,
+          })}`,
+        );
+      } catch {
+        // Logging must never interfere with transport.
+      }
+    }
+  }
+  return valid;
 }
 
 function digestLocalRoster(agents: readonly PeerAgentSnapshot[]): string {
@@ -5036,7 +5131,7 @@ function isLocalAgentKind(kind: string): boolean {
 
 function normalizeLocalPresence(value: string | undefined): string {
   const s = value?.toLowerCase();
-  if (s === "online" || s === "busy" || s === "needs_setup" || s === "not_responding") {
+  if (s === "online" || s === "busy" || s === "needs_setup" || s === "not_responding" || s === "quota_exhausted") {
     return s;
   }
   return "offline";

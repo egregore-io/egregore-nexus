@@ -741,7 +741,8 @@ async fn run(session: SessionId, deps: LoopDeps) {
                                     );
                                 }
                                 let failed_restore_ids =
-                                    restore_deferred_batch(&session, &inbox, &batch).await;
+                                    restore_deferred_batch(&session, &inbox, &batch, Some(&reason))
+                                        .await;
                                 pending_pre_entry_restores.record(failed_restore_ids);
                                 deferred_loop.record_and_warn(
                                     &session,
@@ -780,7 +781,8 @@ async fn run(session: SessionId, deps: LoopDeps) {
                                     "delivery timeline: gate decision"
                                 );
                                 let failed_restore_ids =
-                                    restore_deferred_batch(&session, &inbox, &batch).await;
+                                    restore_deferred_batch(&session, &inbox, &batch, Some(&reason))
+                                        .await;
                                 let restore_complete = failed_restore_ids.is_empty();
                                 pending_pre_entry_restores.record(failed_restore_ids);
                                 if deps.registry.enter_provider_limited_unless_held(&session) {
@@ -809,6 +811,54 @@ async fn run(session: SessionId, deps: LoopDeps) {
                                     operator_action_hold.clear_all();
                                     deferred_recheck_delay = None;
                                 }
+                                stop_after_turn = Some(true);
+                            }
+                            Err(InjectError::Contract(error))
+                                if contract_should_hold_for_revival(&error) =>
+                            {
+                                tracing::warn!(
+                                    target: "nexus_dispatch::loop",
+                                    session = %session,
+                                    error = %error,
+                                    count = batch.counts.total,
+                                    "runtime unavailable or native binding replaced; holding delivery for revival"
+                                );
+                                tracing::info!(
+                                    target: nexus_common::log::DELIVERY_TIMELINE_TARGET,
+                                    stage = "gate_decision",
+                                    session = %session,
+                                    label = "dispatch",
+                                    message_ids = %timeline_ids,
+                                    decision = "held",
+                                    reason = "runtime_unavailable_or_binding_replaced",
+                                    matched_words = %error.message,
+                                    "delivery timeline: gate decision"
+                                );
+                                if operator_action_hold.active {
+                                    operator_action_hold.clear_all();
+                                    deps.registry.compare_and_set(
+                                        &session,
+                                        AgentState::ProviderLimited,
+                                        AgentState::Busy,
+                                    );
+                                }
+                                let failed_restore_ids = restore_deferred_batch(
+                                    &session,
+                                    &inbox,
+                                    &batch,
+                                    Some(&error.message),
+                                )
+                                .await;
+                                pending_pre_entry_restores.record(failed_restore_ids);
+                                deferred_loop
+                                    .record_and_warn(
+                                        &session,
+                                        &deps,
+                                        &error.message,
+                                        batch.message_ids.first(),
+                                    )
+                                    .await;
+                                deferred_recheck_delay = Some(BOUNDARY_RECHECK_DELAY);
                                 stop_after_turn = Some(true);
                             }
                             Err(error) => {
@@ -1542,18 +1592,23 @@ async fn restore_deferred_batch(
     session: &SessionId,
     inbox: &Inbox<'_>,
     batch: &NexusBatch,
+    waiting_reason: Option<&str>,
 ) -> Vec<MessageId> {
-    restore_deferred_ids(session, inbox, &batch.message_ids).await
+    restore_deferred_ids(session, inbox, &batch.message_ids, waiting_reason).await
 }
 
 async fn restore_deferred_ids(
     session: &SessionId,
     inbox: &Inbox<'_>,
     message_ids: &[MessageId],
+    waiting_reason: Option<&str>,
 ) -> Vec<MessageId> {
     let mut failed_ids = Vec::new();
     for id in message_ids {
-        match inbox.restore_deferred_pre_entry(id, session).await {
+        match inbox
+            .restore_deferred_pre_entry_with_reason(id, session, waiting_reason)
+            .await
+        {
             Ok(1) => {}
             Ok(affected) => tracing::error!(
                 %session,
@@ -1584,7 +1639,13 @@ async fn retry_pending_pre_entry_restores(
         return true;
     }
     let ids: Vec<MessageId> = pending.message_ids.iter().cloned().map(MessageId).collect();
-    let failed = restore_deferred_ids(session, inbox, &ids).await;
+    let failed = restore_deferred_ids(
+        session,
+        inbox,
+        &ids,
+        Some("deferred pre-entry delivery waiting for retry"),
+    )
+    .await;
     pending.message_ids.clear();
     for id in failed {
         pending.message_ids.insert(id.0);
@@ -1638,7 +1699,13 @@ async fn queue_claimed_batch(
         return QueueBatchOutcome::Deferred {
             delay: std::time::Duration::ZERO,
             reason: "waiting on a question".into(),
-            failed_restore_ids: restore_deferred_batch(session, inbox, batch).await,
+            failed_restore_ids: restore_deferred_batch(
+                session,
+                inbox,
+                batch,
+                Some("waiting on a question"),
+            )
+            .await,
         };
     }
     let accepted_event = bus_user_input_event(session, batch);
@@ -1681,7 +1748,8 @@ async fn queue_claimed_batch(
                 count = batch.counts.total,
                 "operator action required; holding queued pre-entry delivery for retry"
             );
-            let failed_restore_ids = restore_deferred_batch(session, inbox, batch).await;
+            let failed_restore_ids =
+                restore_deferred_batch(session, inbox, batch, Some(&reason)).await;
             QueueBatchOutcome::OperatorActionHold {
                 delay: OPERATOR_ACTION_RECHECK_DELAY,
                 reason,
@@ -1708,9 +1776,35 @@ async fn queue_claimed_batch(
                 count = batch.counts.total,
                 "pre-entry queued delivery deferred; restoring notified batch for retry"
             );
-            let failed_restore_ids = restore_deferred_batch(session, inbox, batch).await;
+            let failed_restore_ids = restore_deferred_batch(
+                session,
+                inbox,
+                batch,
+                Some(if reason.is_empty() {
+                    error.message.as_str()
+                } else {
+                    reason
+                }),
+            )
+            .await;
             QueueBatchOutcome::Deferred {
                 delay,
+                reason: error.message,
+                failed_restore_ids,
+            }
+        }
+        Ok(Err(error)) if contract_should_hold_for_revival(&error) => {
+            tracing::warn!(
+                target: "nexus_dispatch::loop",
+                session = %session,
+                error = %error,
+                count = batch.counts.total,
+                "runtime unavailable or native binding replaced during queued delivery; holding batch for revival"
+            );
+            let failed_restore_ids =
+                restore_deferred_batch(session, inbox, batch, Some(&error.message)).await;
+            QueueBatchOutcome::Deferred {
+                delay: BOUNDARY_RECHECK_DELAY,
                 reason: error.message,
                 failed_restore_ids,
             }
@@ -1774,7 +1868,13 @@ fn settle_natively_queued_batch(
                     count = batch.counts.total,
                     "held delivery ended unsubmitted; restoring the batch for retry"
                 );
-                let mut failed = restore_deferred_batch(&session, &inbox, &batch).await;
+                let waiting_reason = message
+                    .strip_prefix("headed_pre_entry_deferred:")
+                    .map(str::trim)
+                    .filter(|r| !r.is_empty())
+                    .unwrap_or(&message);
+                let mut failed =
+                    restore_deferred_batch(&session, &inbox, &batch, Some(waiting_reason)).await;
                 // Never left injecting until a restart: retried here with a capped backoff, the
                 // way the main loop retries its own failed restores. The settlement (and so the
                 // harness's parked input lane) is kept until the batch is back, so no later batch
@@ -1796,7 +1896,8 @@ fn settle_natively_queued_batch(
                     );
                     tokio::time::sleep(delay).await;
                     delay = (delay * 2).min(HELD_RESTORE_RETRY_MAX);
-                    failed = restore_deferred_ids(&session, &inbox, &failed).await;
+                    failed =
+                        restore_deferred_ids(&session, &inbox, &failed, Some(waiting_reason)).await;
                 }
                 drop(settlement);
                 deps.bell.ring(&session);
@@ -1914,7 +2015,7 @@ async fn handle_inject_error(
                 %reason,
                 "deferred pre-entry delivery reached error handler; restoring notified claim"
             );
-            return restore_deferred_batch(session, inbox, batch).await;
+            return restore_deferred_batch(session, inbox, batch, Some(&reason)).await;
         }
         InjectError::OperatorActionHold { reason, .. } => {
             tracing::warn!(
@@ -1924,7 +2025,7 @@ async fn handle_inject_error(
                 "operator action hold reached error handler; restoring notified claim"
             );
             deps.registry.enter_provider_limited_unless_held(session);
-            return restore_deferred_batch(session, inbox, batch).await;
+            return restore_deferred_batch(session, inbox, batch, Some(&reason)).await;
         }
         InjectError::Contract(error) if delivery_uncertain_contract(&error) => {
             // An Enter was sent (or a write may have been partial): never retried, never a
@@ -1939,6 +2040,16 @@ async fn handle_inject_error(
                 error.message.clone(),
                 Some(serde_json::json!({ "rpcCode": error.code }).to_string()),
             )
+        }
+        InjectError::Contract(error) if contract_should_hold_for_revival(&error) => {
+            tracing::warn!(
+                target: "nexus_dispatch::loop",
+                error = %error,
+                session = %session,
+                count = batch.counts.total,
+                "runtime unavailable or native binding replaced; holding delivery for revival instead of terminalizing"
+            );
+            return restore_deferred_batch(session, inbox, batch, Some(&error.message)).await;
         }
         InjectError::Contract(error) => {
             let unreachable = contract_is_target_unreachable(&error);
@@ -2215,6 +2326,8 @@ async fn emit_sender_delivery_notices_with_ports(
                 kind: Kind::Notification,
                 locality: Locality::Local,
                 access: None,
+                via: None,
+                node: None,
                 thread: None,
                 topic: None,
                 stamp: None,
@@ -2307,6 +2420,25 @@ fn contract_is_target_unreachable(error: &nexus_contracts::ContractError) -> boo
         || message.contains("no transport")
         || message.contains("exited before")
         || message.contains("no harness bound")
+        || message.contains("runtime unavailable")
+        || message.contains("runtime is unavailable")
+}
+
+/// Pre-entry binding replacement or unavailable runtime must HOLD deliveries for automatic
+/// redelivery on revival instead of dropping them as terminal (T-1864). Uncertain post-write
+/// outcomes (`delivery_uncertain_contract` or queued-outcome-unknown) still settle as
+/// `delivery_outcome_unknown` so an already-submitted turn is never replayed.
+fn contract_should_hold_for_revival(error: &nexus_contracts::ContractError) -> bool {
+    if delivery_uncertain_contract(error) {
+        return false;
+    }
+    let message = error.message.to_ascii_lowercase();
+    if message.contains("delivery outcome unknown") || message.contains("while the input was queued") {
+        return false;
+    }
+    message.contains("native binding was replaced")
+        || message.contains("external holder")
+        || contract_is_target_unreachable(error)
 }
 
 fn bus_user_input_event(session: &SessionId, batch: &NexusBatch) -> WsEvent {

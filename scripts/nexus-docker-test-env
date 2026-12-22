@@ -362,7 +362,7 @@ prepare_host_harnesses() {
       done
     fi
 
-    /work/egregore-nexus/scripts/nexus-v015-stage-harnesses /host-node'
+    /work/egregore-nexus/scripts/nexus-stage-harnesses /host-node'
 }
 
 container_env_summary() {

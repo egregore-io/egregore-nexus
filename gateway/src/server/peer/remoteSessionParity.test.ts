@@ -116,7 +116,7 @@ async function seedRemoteAgent(db: Client, agentId: string, name: string, sessio
     [
       {
         sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
-              VALUES (?, ?, 'owner', 'agent', 'agent', '{"kind":"local.agent","project":"default"}', ?)`,
+              VALUES (?, ?, 'operator', 'agent', 'agent', '{"kind":"local.agent","project":"default"}', ?)`,
         args: [agentId, name, now],
       },
       {
@@ -132,7 +132,7 @@ async function seedRemoteAgent(db: Client, agentId: string, name: string, sessio
 
 describe("Owner-peer remote session parity: push (model/transcript) + queue snapshot/stream", () => {
   it("delivers remote session.model & transcript.updated pushes and queue snapshot/transitions over Owner links while denying Talk links", async () => {
-    const desk = await createNode("pop-os");
+    const desk = await createNode("workstation-a");
     const box = await createNode("agent-box");
     const talkPeer = await createNode("talk-peer");
 
@@ -224,13 +224,13 @@ describe("Owner-peer remote session parity: push (model/transcript) + queue snap
       nexusHome: box.folder,
     } as never);
 
-    // Owner link: pop-os -> agent-box
-    const ownerLink = await box.manager.createInboundLink("pop-os", undefined, "owner");
+    // Owner link: workstation-a -> agent-box
+    const ownerLink = await box.manager.createInboundLink("workstation-a", undefined, "owner");
     await desk.manager.addOutboundLink("agent-box", box.url, ownerLink.token, "owner");
     await waitFor(
       () =>
         desk.manager.currentLinkMode("agent-box") === "owner" &&
-        box.manager.currentLinkMode("pop-os") === "owner",
+        box.manager.currentLinkMode("workstation-a") === "owner",
     );
     await waitFor(async () => {
       const members = await canonicalMembers(desk.db);
@@ -286,14 +286,14 @@ describe("Owner-peer remote session parity: push (model/transcript) + queue snap
     );
     expect([403, 501]).toContain(talkQueueRes.status);
 
-    // 2. Attach AG-UI WS server on pop-os and verify remote session.model, transcript.updated,
+    // 2. Attach AG-UI WS server on workstation-a and verify remote session.model, transcript.updated,
     //    queue.snapshot, and command.transition/command.receipt frames arrive over the Owner WS.
     const deskFetch = asLocalOperatorHandler(async (req: Request) => {
       const u = new URL(req.url);
       if (u.pathname === "/api/v1/whoami") {
         return new Response(
           JSON.stringify({
-            name: "owner",
+            name: "operator",
             kind: "human",
             tier: "admin",
             principalId: "local-operator",
@@ -376,7 +376,7 @@ describe("Owner-peer remote session parity: push (model/transcript) + queue snap
         commandId: "cmd_secret_other",
         clientMessageId: "cm_secret_other",
         sessionId: "s_other_secret",
-        callerName: "owner@pop-os",
+        callerName: "operator@workstation-a",
         callerSessionId: "peer:link:local-operator",
         callerKind: "human",
         state: "completed",
@@ -389,7 +389,7 @@ describe("Owner-peer remote session parity: push (model/transcript) + queue snap
         commandId: "cmd_hello_1",
         clientMessageId: "cm_hello_1",
         sessionId: "s_vertex",
-        callerName: "owner@pop-os",
+        callerName: "operator@workstation-a",
         callerSessionId: "peer:link:local-operator",
         callerKind: "human",
         state: "completed",
@@ -408,7 +408,7 @@ describe("Owner-peer remote session parity: push (model/transcript) + queue snap
     expect(frames.some((f) => f.commandId === "cmd_secret_other")).toBe(false);
     // Every home queue read used the verified delegated peerAuth (never unauthenticated/admin).
     expect(seenQueuePeerAuths.length).toBeGreaterThanOrEqual(2);
-    expect(seenQueuePeerAuths.every((auth) => auth?.peerNode === "pop-os" && auth?.linkMode === "owner")).toBe(true);
+    expect(seenQueuePeerAuths.every((auth) => auth?.peerNode === "workstation-a" && auth?.linkMode === "owner")).toBe(true);
 
     // Remote session.model and transcript.updated push frames arrive over Owner WS.
     box.pushEvents.publishSessionModel({

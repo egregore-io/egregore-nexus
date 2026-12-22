@@ -269,16 +269,16 @@ async fn wait_for_pty_text(rx: &mut broadcast::Receiver<Vec<u8>>, needle: &str, 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn raw_pty_dm_is_terminally_rejected_before_write() {
     let d = PtyTestDaemon::start().await;
-    let sender_agent = d.register_pty_agent("alpha").await;
+    let sender_agent = d.register_pty_agent("sender_agent").await;
     let ben = d.register_pty_agent("ben").await;
     let mut ben_out = ben.pty_out();
 
-    // alpha DMs ben through the bus (the same call an agent's MCP `dm` tool makes).
+    // sender_agent DMs ben through the bus (the same call an agent's MCP `dm` tool makes).
     let ack = d
-        .send_as(&sender_agent, SendTarget::dm_name("ben"), "ping from alpha")
+        .send_as(&sender_agent, SendTarget::dm_name("ben"), "ping from sender_agent")
         .await;
     assert!(
-        !wait_for_pty_text(&mut ben_out, "ping from alpha", 250).await,
+        !wait_for_pty_text(&mut ben_out, "ping from sender_agent", 250).await,
         "an unsupported raw PTY must not receive a durable DM"
     );
     wait_for_terminal_contract_error(&d, &ack.message_id, &ben.session).await;
@@ -288,13 +288,13 @@ async fn raw_pty_dm_is_terminally_rejected_before_write() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn raw_pty_thread_delivery_is_terminally_rejected_before_write() {
     let d = PtyTestDaemon::start().await;
-    let sender_agent = d.register_pty_agent("alpha").await;
+    let sender_agent = d.register_pty_agent("sender_agent").await;
     let ben = d.register_pty_agent("ben").await;
     let mut ben_out = ben.pty_out();
 
-    d.create_thread("standup", &sender_agent, &["alpha", "ben"]).await;
+    d.create_thread("standup", &sender_agent, &["sender_agent", "ben"]).await;
 
-    // alpha posts to the thread → fans out to ben's in_flight → drain → ben's PTY.
+    // sender_agent posts to the thread → fans out to ben's in_flight → drain → ben's PTY.
     let ack = d
         .send_as(
             &sender_agent,

@@ -757,8 +757,8 @@ async fn adopted_claude_after_daemon_restarts_switches_to_headless() {
     let sid = register_split_runtime(
         &state1,
         "claude",
-        "s_t1166_plank_restart",
-        "a_t1166_plank_restart",
+        "s_switch_plank_restart",
+        "a_switch_plank_restart",
         "plank-restart",
         root.path().to_str().unwrap(),
         "pty",
@@ -900,8 +900,8 @@ async fn adopted_claude_unknown_turn_waits_for_stop_and_fails_closed_when_stuck(
     let sid = register_split_runtime(
         &state1,
         "claude",
-        "s_t1166_plank_wait",
-        "a_t1166_plank_wait",
+        "s_switch_plank_wait",
+        "a_switch_plank_wait",
         "plank-wait",
         root.path().to_str().unwrap(),
         "pty",

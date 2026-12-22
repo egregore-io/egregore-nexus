@@ -3,7 +3,7 @@ import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
-import { createClient, type Client, type Row } from "@libsql/client";
+import type { Client, Row } from "@libsql/client";
 
 import {
   createDaemonPushAgentSessionRelay,
@@ -53,7 +53,7 @@ interface DoorbellDeps {
 interface StreamStoreRelayDeps {
   storePath?: string;
   client?: Client;
-  clientFactory?: (storePath: string) => Client;
+  clientFactory?: (storePath: string) => Client | Promise<Client>;
   epochFactory?: (storePath: string) => Promise<string | null>;
   doorbell?: StreamStoreDoorbell;
   heartbeatMs?: number;
@@ -73,6 +73,7 @@ interface StoreBackedRelayDeps {
   fallbackClient?: Client;
   fallbackPollMs?: number;
   daemonPushConnector?: DaemonPushConnector;
+  fanout?: Pick<SessionFanoutHub, "subscribe">;
 }
 
 export interface RawStreamChunk {
@@ -85,7 +86,7 @@ export interface RawStreamChunk {
 interface RawStreamDeps {
   storePath?: string;
   doorbell?: StreamStoreDoorbell;
-  clientFactory?: (storePath: string) => Client;
+  clientFactory?: (storePath: string) => Client | Promise<Client>;
   fanout?: Pick<SessionFanoutHub, "subscribe">;
   heartbeatMs?: number;
   afterId?: number;
@@ -256,7 +257,8 @@ async function storeEpoch(storePath: string): Promise<string | null> {
   }
 }
 
-function createReadClient(storePath: string): Client {
+async function createReadClient(storePath: string): Promise<Client> {
+  const { createClient } = await import("@libsql/client");
   return createClient({ url: fileUrl(storePath) });
 }
 
@@ -274,7 +276,7 @@ async function ensureClient(
   state: TailState,
   storePath: string,
   firstCursor: number,
-  clientFactory: (storePath: string) => Client = createReadClient,
+  clientFactory: (storePath: string) => Client | Promise<Client> = createReadClient,
   epochFactory: (storePath: string) => Promise<string | null> = storeEpoch,
 ): Promise<Client | null> {
   const epoch = await epochFactory(storePath);
@@ -288,7 +290,7 @@ async function ensureClient(
     state.epoch = epoch;
     state.openedOnce = true;
   }
-  state.client ??= clientFactory(storePath);
+  state.client ??= await clientFactory(storePath);
   return state.client;
 }
 
@@ -296,11 +298,16 @@ function streamRowToEvent(row: Row): { event: WsEvent; id: number; kind: string 
   const id = asNumber(cell(row, "id"));
   const sessionId = asString(cell(row, "session_id"));
   const kind = asString(cell(row, "kind"));
+  const createdAt = asNumber(cell(row, "created_at"));
   const data = parseJson(asString(cell(row, "data")));
   // Stamp the store row id into the payload so downstream mapping (and the live
   // run-id derivation in agentSession) can key on the same id the materializer uses.
   if (data && typeof data === "object" && !Array.isArray(data)) {
-    (data as Record<string, unknown>).streamEventId = id;
+    const obj = data as Record<string, unknown>;
+    obj.streamEventId = id;
+    if (createdAt > 0 && obj.createdAt === undefined && obj.created_at === undefined) {
+      obj.createdAt = Math.floor(createdAt);
+    }
   }
   return {
     id,
@@ -321,10 +328,12 @@ export function createStreamStoreRelay(
   return (opts) => {
     let closed = false;
     let paused = false;
-    const afterId = deps.afterId ?? 0;
+    let completedSeq = deps.afterId ?? 0;
+    let inFlightSeq: number | null = null;
+    let inFlightEvents: WsEvent[] = [];
+    let nextEventIndex = 0;
 
-    const replaySnapshotOnce = (): void => {
-      if (closed || paused) return;
+    const loadNextSnapshot = (): boolean => {
       let opened: GatewayStreamDb | undefined;
       try {
         const db = deps.streamDb ?? (() => {
@@ -334,7 +343,7 @@ export function createStreamStoreRelay(
           return opened;
         })();
         const snapshot = db?.getLatestSnapshot(sessionId);
-        if (!snapshot || snapshot.lastSeq <= afterId) return;
+        if (!snapshot || snapshot.lastSeq <= completedSeq) return false;
         const parsed = parseJson(snapshot.snapshotJson) as Record<string, unknown> | null;
         const wsEvents: WsEvent[] = Array.isArray(parsed?.wsEvents)
           ? (parsed!.wsEvents as WsEvent[])
@@ -354,20 +363,42 @@ export function createStreamStoreRelay(
                 } as WsEvent,
               ]
             : [];
-        for (const ev of wsEvents) {
-          if (closed || paused) return;
-          if (opts.onEvent(ev) === false) {
-            paused = true;
-            return;
-          }
-          if (ev.type === "agent.update" && ev.kind === "turn_end") {
-            deps.onTurnEnd?.(snapshot.lastSeq);
-          }
+        if (wsEvents.length === 0) {
+          completedSeq = Math.max(completedSeq, snapshot.lastSeq);
+          return false;
         }
+        inFlightSeq = snapshot.lastSeq;
+        inFlightEvents = wsEvents;
+        nextEventIndex = 0;
+        return true;
       } catch {
         // Disposable stream.db absence/unavailability degrades cleanly to live push.
+        return false;
       } finally {
         opened?.close();
+      }
+    };
+
+    const replaySnapshotOnce = (): void => {
+      if (closed || paused) return;
+      if (inFlightSeq === null && !loadNextSnapshot()) return;
+      while (inFlightSeq !== null && nextEventIndex < inFlightEvents.length) {
+        if (closed || paused) return;
+        const ev = inFlightEvents[nextEventIndex]!;
+        if (opts.onEvent(ev) === false) {
+          paused = true;
+          return;
+        }
+        nextEventIndex += 1;
+        if (ev.type === "agent.update" && ev.kind === "turn_end") {
+          deps.onTurnEnd?.(inFlightSeq);
+        }
+      }
+      if (inFlightSeq !== null && nextEventIndex >= inFlightEvents.length) {
+        completedSeq = Math.max(completedSeq, inFlightSeq);
+        inFlightSeq = null;
+        inFlightEvents = [];
+        nextEventIndex = 0;
       }
     };
 
@@ -398,13 +429,15 @@ export function createStoreBackedAgentSessionRelay(
   deps: StoreBackedRelayDeps = {},
 ): RelayFactory {
   let streamedDoneThroughId = 0;
-  const streamRelay = createStreamStoreRelay(sessionId, {
-    storePath: deps.storePath,
-    streamDb: deps.streamDb,
-    doorbell: deps.doorbell,
-    heartbeatMs: deps.streamHeartbeatMs,
-    afterId: deps.streamAfterId,
-  });
+  let lastDeliveredId = deps.streamAfterId ?? 0;
+  const buildStreamRepairRelay = (): RelayFactory =>
+    createStreamStoreRelay(sessionId, {
+      storePath: deps.storePath,
+      streamDb: deps.streamDb,
+      doorbell: deps.doorbell,
+      heartbeatMs: deps.streamHeartbeatMs,
+      afterId: lastDeliveredId,
+    });
   const daemonPushConnector = deps.daemonPushConnector ?? sharedDaemonPushConnector;
   const daemonPushRelay = daemonPushConnector
     ? createDaemonPushAgentSessionRelay(sessionId, {
@@ -429,7 +462,7 @@ export function createStoreBackedAgentSessionRelay(
       },
     });
 
-  return (opts) => {
+  return (relayOpts) => {
     let closed = false;
     let silenceTimer: ReturnType<typeof setTimeout> | undefined;
     let fallback: ReturnType<RelayFactory> | undefined;
@@ -445,7 +478,7 @@ export function createStoreBackedAgentSessionRelay(
     };
     const startFallback = (): void => {
       if (closed || fallback) return;
-      fallback = createFallbackRelay()(opts);
+      fallback = createFallbackRelay()(relayOpts);
       void fallback.ready;
     };
     const armSilenceFallback = (): void => {
@@ -453,22 +486,29 @@ export function createStoreBackedAgentSessionRelay(
       if (silenceTimer) clearTimeout(silenceTimer);
       silenceTimer = setTimeout(startFallback, deps.fallbackPollMs ?? DEFAULT_HEARTBEAT_MS);
     };
-    const handleLiveEvent = (event: WsEvent): boolean => {
+    const handleLiveEvent = (event: WsEvent, opts?: { fromFanout?: boolean }): boolean => {
       // Both live transports stamp the durable stream row id into `data`. Advance the completed
       // cursor here, after the daemon-push/store choice, so the materialized silence fallback
       // cannot replay a turn that already closed over either live lane.
-      const accepted = opts.onEvent(event);
+      const accepted = relayOpts.onEvent(event);
       if (accepted === false) return false;
-      recordAgentSessionLiveEventSnapshot(sessionId, event, {
-        streamDb: deps.streamDb,
-        storePath: deps.storePath,
-      });
-      if (event.type === "agent.update" && event.kind === "turn_end") {
+      if (!opts?.fromFanout) {
+        // Non-canonical direct connector path (without SessionFanoutHub): recordAgentSessionLiveEventSnapshot
+        // deduplicates strictly by (sessionId, daemonEpoch, seq) so multiple viewers never double-append.
+        recordAgentSessionLiveEventSnapshot(sessionId, event, {
+          streamDb: deps.streamDb,
+          storePath: deps.storePath,
+        });
+      }
+      if (event.type === "agent.update") {
         const data = event.data as Record<string, unknown> | undefined;
         const rawId = data?.streamEventId ?? data?.stream_event_id;
         const id = typeof rawId === "number" ? rawId : Number(rawId);
         if (Number.isFinite(id) && id > 0) {
-          streamedDoneThroughId = Math.max(streamedDoneThroughId, id);
+          lastDeliveredId = Math.max(lastDeliveredId, id);
+          if (event.kind === "turn_end") {
+            streamedDoneThroughId = Math.max(streamedDoneThroughId, id);
+          }
         }
       }
       stopFallback();
@@ -477,25 +517,55 @@ export function createStoreBackedAgentSessionRelay(
     };
     const startStoreRepair = (): void => {
       if (closed || storeRepair) return;
-      storeRepair = streamRelay({
-        ...opts,
-        onEvent: handleLiveEvent,
+      // Construct repair relay from the latest delivered live cursor (not initial streamAfterId)
+      // so live -> gap without resubscribe never replays already-delivered turns.
+      storeRepair = buildStreamRepairRelay()({
+        ...relayOpts,
+        onEvent: (event) => handleLiveEvent(event, { fromFanout: true }),
       });
       void storeRepair.ready;
     };
 
     let stream: ReturnType<RelayFactory> | undefined;
-    const streamOpts = {
-      ...opts,
-      onEvent(event: WsEvent) {
-        stopStoreRepair();
-        return handleLiveEvent(event);
-      },
-      onGap() {
-        startStoreRepair();
-      },
-    };
-    stream = daemonPushRelay ? daemonPushRelay(streamOpts) : streamRelay(streamOpts);
+    if (deps.fanout) {
+      const sub = deps.fanout.subscribe(sessionId, {
+        view: "nexus",
+        ...(deps.streamAfterId !== undefined && deps.streamAfterId > 0
+          ? { legacyAfterId: String(deps.streamAfterId) }
+          : {}),
+        onFrame(frame: SessionFanoutFrame) {
+          if (closed) return false;
+          if (frame.lane === "gap") {
+            startStoreRepair();
+            return true;
+          }
+          if (frame.lane !== "agent") return true;
+          stopStoreRepair();
+          return handleLiveEvent(frame.event, { fromFanout: true });
+        },
+        onError() {
+          startStoreRepair();
+        },
+      });
+      stream = {
+        ready: sub.ready.catch(() => {
+          startStoreRepair();
+        }),
+        close: () => sub.close(),
+      };
+    } else {
+      const streamOpts = {
+        ...relayOpts,
+        onEvent(event: WsEvent) {
+          stopStoreRepair();
+          return handleLiveEvent(event);
+        },
+        onGap() {
+          startStoreRepair();
+        },
+      };
+      stream = daemonPushRelay ? daemonPushRelay(streamOpts) : buildStreamRepairRelay()(streamOpts);
+    }
     armSilenceFallback();
 
     return {

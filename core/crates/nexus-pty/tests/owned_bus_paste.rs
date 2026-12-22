@@ -1,5 +1,5 @@
 use nexus_pty::{bus_paste::PasteView, TuiSubmitStrategy};
-const BEFORE: &str = include_str!("fixtures/t464/agy-1.5.18-before.txt");
+const BEFORE: &str = include_str!("fixtures/composer-paste/agy-1.5.18-before.txt");
 const BATCH: &str = "<nexus-batch>\n<nexus id=\"m_t464\">fixture</nexus>\n</nexus-batch>";
 fn derived(body: &str) -> PasteView {
     let mut lines: Vec<String> = BEFORE.lines().map(str::to_string).collect();
@@ -100,7 +100,7 @@ fn transcript_auth_approval_and_output_gap_cannot_supply_a_composer_witness() {
 fn captured_native_placeholder_with_nbsp_and_cursor_blank_remains_exact() {
     // Text captured from real --bare CLI 2.1.328 at120x38; cursor coordinates are a derived
     // adversarial fixture here. Native sidecar captures separately establish actual coordinates.
-    let pane = include_str!("fixtures/t464/claude-2.1.328-placeholder.txt");
+    let pane = include_str!("fixtures/composer-paste/claude-2.1.328-placeholder.txt");
     let row = pane.lines().position(|l| l.starts_with('❯')).unwrap();
     let mut view = PasteView {
         output_coherent: true,
@@ -129,7 +129,7 @@ fn captured_native_placeholder_with_nbsp_and_cursor_blank_remains_exact() {
 
 #[test]
 fn transient_native_paste_toast_cannot_become_the_immutable_frame_witness() {
-    let pane = include_str!("fixtures/t464/claude-2.1.328-placeholder.txt");
+    let pane = include_str!("fixtures/composer-paste/claude-2.1.328-placeholder.txt");
     let row = pane.lines().position(|l| l.starts_with('❯')).unwrap();
     let mut view = PasteView {
         output_coherent: true,
@@ -170,7 +170,7 @@ fn transient_native_paste_toast_cannot_become_the_immutable_frame_witness() {
 
 #[test]
 fn native_dialog_above_retained_root_never_grants_recovery_authority() {
-    let pane = include_str!("fixtures/t464/claude-2.1.328-placeholder.txt");
+    let pane = include_str!("fixtures/composer-paste/claude-2.1.328-placeholder.txt");
     let row = pane.lines().position(|l| l.starts_with('❯')).unwrap();
     for banner in [
         "Do you want to make this edit to fixture.rs?",

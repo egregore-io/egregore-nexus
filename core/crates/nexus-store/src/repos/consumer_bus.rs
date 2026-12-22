@@ -248,6 +248,13 @@ async fn execute(
         return Ok(json!({"channel":ch,"channelType":kind}));
     }
     let ephemeral = if let Some(ch) = channel {
+        if op == "publishStatus" && who.system && ch.starts_with("sys.") {
+            tx.execute(
+                "INSERT OR IGNORE INTO bus_channels(channel,kind,owner,created_at,updated_at) VALUES (?1,'ephemeral',?2,?3,?3)",
+                params![ch, who.owner, now],
+            )
+            .await?;
+        }
         let row = one(tx
             .query(
                 "SELECT kind FROM bus_channels WHERE channel=?1",
@@ -497,7 +504,7 @@ async fn send(
         }
     }
     let mut result = json!({"id":id,"messageId":id,"admitted":true,"fanout":count});
-    if let Some(k) = key {
+    if let Some(k) = key.filter(|_| count > 0) {
         tx.execute(
             "INSERT INTO bus_receipts VALUES(?1,?2,?3,?4,?5)",
             params![who.owner, k, fingerprint, result.to_string(), now + retain],

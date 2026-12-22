@@ -251,7 +251,7 @@ describe("BlockingOutboundGate + OutOfProcessBlockingHookRunner + hook_verdicts"
         changedPaths: [],
       });
 
-      const rawDbDump = JSON.stringify((await db.execute("SELECT * FROM hook_verdicts")).rows);
+      const rawDbDump = JSON.stringify((await db.execute("SELECT * FROM gateway_hook_verdicts")).rows);
       expect(rawDbDump).not.toContain(secretSentinel);
       expect(rawDbDump).not.toContain("BLOCK_ME");
       expect(rawDbDump).not.toContain("[REDACTED]");

@@ -725,7 +725,7 @@ const SESSION_START_IDENTITY_GUARD: &str = r#"if [ "$NEXUS_CLAUDE_HOOK_EVENT" = 
   fi
 fi"#;
 
-const APPEND_HOOK_RECORD: &str = r#"mkdir -p "$NEXUS_CLAUDE_BRIDGE"; exec 9>>"$NEXUS_CLAUDE_HOOK_LOG.lock"; flock 9; at=$(date +%s%3N 2>/dev/null); case "$at" in ''|*[!0-9]*) at=null;; esac; printf '{"event":"%s","at":%s,"payload":' "$NEXUS_CLAUDE_HOOK_EVENT" "$at" >> "$NEXUS_CLAUDE_HOOK_LOG"; cat >> "$NEXUS_CLAUDE_HOOK_LOG"; printf '}\n' >> "$NEXUS_CLAUDE_HOOK_LOG""#;
+const APPEND_HOOK_RECORD: &str = r#"mkdir -p "$NEXUS_CLAUDE_BRIDGE"; exec 9>>"$NEXUS_CLAUDE_HOOK_LOG.lock"; flock 9; at=$(date +%s%3N 2>/dev/null); case "$at" in ''|*[!0-9]*) at=null;; esac; payload=$(cat); printf '{"event":"%s","at":%s,"payload":%s}\n' "$NEXUS_CLAUDE_HOOK_EVENT" "$at" "$payload" >> "$NEXUS_CLAUDE_HOOK_LOG""#;
 
 const STATUSLINE_CAPTURE_PY: &str = r#"import json, os, subprocess, sys, time
 

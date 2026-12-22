@@ -113,6 +113,21 @@ async fn rollback_conn_with_retry(conn: &Connection, label: &str) -> Result<bool
     }
 }
 
+struct CoreWriteActiveGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl CoreWriteActiveGuard {
+    fn acquire(counter: Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for CoreWriteActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// An explicit `BEGIN IMMEDIATE` write transaction over the store connection.
 ///
 /// A `WriteTxn` holds the store's write lock, opens one real embedded transaction, and rolls back
@@ -122,6 +137,7 @@ pub struct WriteTxn {
     conn: Connection,
     label: String,
     guard: Option<OwnedMutexGuard<()>>,
+    core_write_guard: Option<CoreWriteActiveGuard>,
     active: bool,
 }
 
@@ -174,6 +190,7 @@ impl WriteTxn {
                 Ok(_) => {
                     self.active = false;
                     self.guard.take();
+                    self.core_write_guard.take();
                     return Ok(());
                 }
                 Err(err)
@@ -205,6 +222,7 @@ impl WriteTxn {
         }
         self.active = false;
         self.guard.take();
+        self.core_write_guard.take();
         Ok(())
     }
 
@@ -225,6 +243,7 @@ impl WriteTxn {
         };
         self.active = false;
         self.guard.take();
+        self.core_write_guard.take();
         Ok(confirmed)
     }
 }
@@ -240,9 +259,11 @@ impl Drop for WriteTxn {
         let conn = self.conn.clone();
         let label = self.label.clone();
         let guard = self.guard.take();
+        let core_write_guard = self.core_write_guard.take();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let _write_guard = guard;
+                let _core_guard = core_write_guard;
                 if let Err(err) = rollback_conn_with_retry(&conn, &label).await {
                     tracing::error!(
                         target: "nexus_store::write_txn",
@@ -296,6 +317,14 @@ pub struct Store {
     /// issuing raw `BEGIN IMMEDIATE` on one connection would nest and error. Per-Store (not
     /// global): the hazard is per-connection, and the daemon is the only durable store owner.
     write_lock: Arc<Mutex<()>>,
+    /// Count of active/waiting Core writers on this authority so `PluginDbEngine` can yield
+    /// briefly before starting a plugin write transaction (cross-connection core-first priority).
+    core_writers_active: Arc<std::sync::atomic::AtomicUsize>,
+    /// Serializes split-authority `history_outbox` drains against `hook.metadata.merge` so a
+    /// concurrent drain can never insert stale metadata after a merge updates `history_outbox`
+    /// and then retire the updated outbox row. Always acquired BEFORE `write_lock` / identity
+    /// `write_lock`.
+    history_drain_lock: Arc<Mutex<()>>,
     /// Serializes presence mutation plus its post-commit realtime projection across services that
     /// share this store handle. This is separate from `write_lock`: presence paths use repository
     /// autocommit writes and may emit asynchronously before releasing this guard.
@@ -412,8 +441,8 @@ impl Store {
         // never block writers and each file maintains its own independent write lock.
         if let StoreLocation::LocalPath(_) = parsed {
             let mut pragmas: Vec<String> = vec![
+                "PRAGMA busy_timeout=10000".to_string(),
                 "PRAGMA journal_mode=WAL".to_string(),
-                "PRAGMA busy_timeout=5000".to_string(),
                 "PRAGMA synchronous=NORMAL".to_string(),
                 "PRAGMA wal_autocheckpoint=1000".to_string(),
             ];
@@ -455,6 +484,8 @@ impl Store {
             stream_db_path,
             events: StoreEventBus::new(),
             write_lock: Arc::new(Mutex::new(())),
+            core_writers_active: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            history_drain_lock: Arc::new(Mutex::new(())),
             presence_transition_lock: Arc::new(Mutex::new(())),
             child_lane_gate: Arc::new(Mutex::new(())),
             child_stream_bounds: Arc::new(std::sync::OnceLock::new()),
@@ -502,6 +533,8 @@ impl Store {
             stream_db_path: transport.stream_db_path.clone(),
             events: StoreEventBus::new(),
             write_lock: transport.write_lock.clone(),
+            core_writers_active: transport.core_writers_active.clone(),
+            history_drain_lock: transport.history_drain_lock.clone(),
             presence_transition_lock: transport.presence_transition_lock.clone(),
             child_lane_gate: transport.child_lane_gate.clone(),
             child_stream_bounds: transport.child_stream_bounds.clone(),
@@ -613,14 +646,32 @@ impl Store {
     /// Serializes on this store's write lock first, so concurrent daemon tasks queue instead
     /// of nesting `BEGIN`. `label` names the transaction in wedge/rollback logs.
     pub async fn begin_write_txn(&self, label: &str) -> Result<WriteTxn, NexusError> {
+        let core_write_guard = CoreWriteActiveGuard::acquire(self.core_writers_active.clone());
         let guard = self.write_lock.clone().lock_owned().await;
+        let conn = self.conn.raw();
+        if !conn.is_autocommit() {
+            return Err(NexusError::Store(format!(
+                "{label}: refusing to join a foreign open transaction"
+            )));
+        }
         let conn = self.begin_immediate_with_retry(label).await?;
         Ok(WriteTxn {
             conn,
             label: label.to_string(),
             guard: Some(guard),
+            core_write_guard: Some(core_write_guard),
             active: true,
         })
+    }
+
+    /// Counter incremented while Core writers are waiting on or holding this authority's write
+    /// lock (for split stores, tracks the persistent `nexus.db` identity authority).
+    pub fn core_writers_active_counter(&self) -> Arc<std::sync::atomic::AtomicUsize> {
+        self.identity_authority
+            .as_deref()
+            .unwrap_or(self)
+            .core_writers_active
+            .clone()
     }
 
     /// Serialize an authoritative presence mutation through its realtime fact emission.
@@ -628,54 +679,56 @@ impl Store {
         self.presence_transition_lock.clone().lock_owned().await
     }
 
-    /// Execute a multi-statement write as one libSQL transactional batch.
+    /// Execute a multi-statement write inside an explicit `BEGIN IMMEDIATE` transaction with
+    /// busy retry (avoiding SQLite WAL `DEFERRED` snapshot-upgrade `SQLITE_BUSY` deadlocks
+    /// against concurrent `PluginDbEngine` writes on `nexus.db`).
     ///
     /// The in-process write lock serializes this with [`WriteTxn`] users on the same store handle.
     pub async fn execute_write_batch(&self, label: &str, sql: &str) -> Result<(), NexusError> {
-        let _guard = self.write_lock.clone().lock_owned().await;
-        self.conn
-            .execute_transactional_batch(sql)
-            .await
-            .map_err(|err| {
-                tracing::error!(
-                    target: "nexus_store::write_txn",
-                    txn = %label,
-                    error = %err,
-                    "transactional write batch failed"
-                );
-                store_err(err)
-            })
+        let txn = self.begin_write_txn(label).await?;
+        if let Err(err) = txn.execute_batch(sql).await {
+            tracing::error!(
+                target: "nexus_store::write_txn",
+                txn = %label,
+                error = %err,
+                "transactional write batch failed"
+            );
+            return Err(match txn.rollback(&err).await {
+                Ok(()) => err,
+                Err(rollback_err) => rollback_err,
+            });
+        }
+        txn.commit().await
     }
 
-    /// Execute one parameterized authoritative write under the store's write lock.
-    ///
-    /// SQLite makes a single statement atomic, so callers that express a multi-table operation
-    /// through an `INSTEAD OF` trigger get one statement and one implicit transaction without
-    /// interpolating values into SQL.
+    /// Execute one parameterized authoritative write inside an explicit `BEGIN IMMEDIATE`
+    /// transaction with busy retry under the store's write lock.
     pub async fn execute_parameterized_write(
         &self,
         label: &str,
         sql: &str,
         params: impl IntoParams,
     ) -> Result<u64, NexusError> {
-        let _guard = self.write_lock.clone().lock_owned().await;
         let params = params.into_params().map_err(store_err)?;
-        let conn = self.conn.raw();
-        if !conn.is_autocommit() {
-            return Err(NexusError::Store(format!(
-                "{label}: refusing to join a foreign open transaction"
-            )));
+        let txn = self.begin_write_txn(label).await?;
+        match txn.execute(sql, params).await {
+            Ok(changed) => {
+                txn.commit().await?;
+                Ok(changed)
+            }
+            Err(error) => {
+                tracing::error!(
+                    target: "nexus_store::write_txn",
+                    txn = %label,
+                    error = %error,
+                    "parameterized atomic write failed"
+                );
+                Err(match txn.rollback(&error).await {
+                    Ok(()) => error,
+                    Err(rollback_err) => rollback_err,
+                })
+            }
         }
-        let result = conn.execute(sql, params).await;
-        result.map_err(|error| {
-            tracing::error!(
-                target: "nexus_store::write_txn",
-                txn = %label,
-                error = %error,
-                "parameterized atomic write failed"
-            );
-            store_err(error)
-        })
     }
 
     /// Pin the embedded connection and retry only SQLite busy/locked failures before the
@@ -713,6 +766,10 @@ impl Store {
     /// (the materializer): acquire this BEFORE issuing a raw `BEGIN` on [`Store::conn`].
     pub fn write_lock(&self) -> Arc<Mutex<()>> {
         self.write_lock.clone()
+    }
+
+    pub(crate) fn history_drain_lock(&self) -> Arc<Mutex<()>> {
+        self.history_drain_lock.clone()
     }
 
     /// The child stream lane's mutation gate (see the field). Held by every lane mutation for

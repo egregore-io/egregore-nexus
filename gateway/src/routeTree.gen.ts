@@ -23,7 +23,7 @@ import { Route as ApiMcpRouteImport } from './routes/api/mcp'
 import { Route as ApiLoginRouteImport } from './routes/api/login'
 import { Route as ApiAguiRouteImport } from './routes/api/agui'
 import { Route as AgentHandleRouteImport } from './routes/agent.$handle'
-import { Route as ApiV1SplatRouteImport } from './routes/api/v1/$'
+import { Route as ApiSplatRouteImport } from './routes/api/v1/$'
 import { Route as ApiProjectsAssignRouteImport } from './routes/api/projects.assign'
 import { Route as ApiConversationSteerRouteImport } from './routes/api/conversation.steer'
 import { Route as ApiConversationPromptRouteImport } from './routes/api/conversation.prompt'
@@ -103,7 +103,7 @@ const AgentHandleRoute = AgentHandleRouteImport.update({
   path: '/agent/$handle',
   getParentRoute: () => rootRouteImport,
 } as any)
-const ApiSplatRoute = ApiV1SplatRouteImport.update({
+const ApiSplatRoute = ApiSplatRouteImport.update({
   id: '/api/v1/$',
   path: '/api/v1/$',
   getParentRoute: () => rootRouteImport,
@@ -432,7 +432,7 @@ declare module '@tanstack/react-router' {
       id: '/api/v1/$'
       path: '/api/v1/$'
       fullPath: '/api/v1/$'
-      preLoaderRoute: typeof ApiV1SplatRouteImport
+      preLoaderRoute: typeof ApiSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/projects/assign': {

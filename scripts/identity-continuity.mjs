@@ -166,8 +166,8 @@ function parseArguments(argv) {
 function usage() {
   return [
     "Usage:",
-    "  v016-identity-continuity.mjs snapshot --out FILE [--gateway-db FILE] [--daemon-db FILE]",
-    "  v016-identity-continuity.mjs verify --pre FILE [--gateway-db FILE] [--daemon-db FILE]",
+    "  identity-continuity.mjs snapshot --out FILE [--gateway-db FILE] [--daemon-db FILE]",
+    "  identity-continuity.mjs verify --pre FILE [--gateway-db FILE] [--daemon-db FILE]",
     "",
   ].join("\n");
 }

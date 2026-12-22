@@ -550,7 +550,7 @@ async fn human_dm_prose_turn_sends_tagged_auto_reply_and_skips_empty_prose() {
         Arc::new(move |_| Arc::new(adapter_handle.clone()) as Arc<dyn Adapter>),
     );
     let (_dir, _daemon, store, state) = setup_daemon_with_registry(registry).await;
-    let operator_case = register_human(&state, "owner").await;
+    let operator_behavior = register_human(&state, "operator_case").await;
     let (sid, _aid) = launch_headless(&state, "responder", None).await;
 
     let mut rx = state.ws.subscribe();
@@ -558,7 +558,7 @@ async fn human_dm_prose_turn_sends_tagged_auto_reply_and_skips_empty_prose() {
     state
         .bus
         .send(
-            &operator_case,
+            &operator_behavior,
             SendRequest {
                 to: SendTarget::dm_name("responder"),
                 summary: None,
@@ -576,7 +576,7 @@ async fn human_dm_prose_turn_sends_tagged_auto_reply_and_skips_empty_prose() {
     let sent = wait_for_outbound_count(&store, "responder", 1).await;
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].kind, "dm");
-    assert_eq!(sent[0].to_name.as_deref(), Some("owner"));
+    assert_eq!(sent[0].to_name.as_deref(), Some("operator_case"));
     assert_eq!(sent[0].body, "I have reviewed the diff and it looks solid.");
     assert!(
         message_metadata_is_auto_reply(sent[0].metadata_json.as_deref()),
@@ -595,7 +595,7 @@ async fn human_dm_prose_turn_sends_tagged_auto_reply_and_skips_empty_prose() {
     state
         .bus
         .send(
-            &operator_case,
+            &operator_behavior,
             SendRequest {
                 to: SendTarget::dm_name("responder"),
                 summary: None,
@@ -677,19 +677,19 @@ async fn explicit_send_during_turn_suppresses_auto_reply() {
     let state = AppState::wire_with_registry(store.clone(), &Config::default(), registry)
         .with_nexus_home(dir.path().to_string_lossy().as_ref());
     state.wait_for_runtime_identity_ready().await.unwrap();
-    let operator_case = register_human(&state, "owner").await;
+    let operator_behavior = register_human(&state, "operator_case").await;
     let (sid, aid) = launch_headless(&state, "explicit-agent", None).await;
     *slot.lock().unwrap() = Some((
         state.bus.clone(),
         agent_caller(&sid, &aid, "explicit-agent"),
-        SendTarget::dm_name("owner"),
+        SendTarget::dm_name("operator_case"),
     ));
 
     let mut rx = state.ws.subscribe();
     state
         .bus
         .send(
-            &operator_case,
+            &operator_behavior,
             SendRequest {
                 to: SendTarget::dm_name("explicit-agent"),
                 summary: None,
@@ -726,14 +726,14 @@ async fn thread_and_multi_origin_batch_send_one_reply_per_distinct_origin() {
         Arc::new(move |_| Arc::new(adapter_handle.clone()) as Arc<dyn Adapter>),
     );
     let (_dir, _daemon, store, state) = setup_daemon_with_registry(registry).await;
-    let operator_case = register_human(&state, "owner").await;
+    let operator_behavior = register_human(&state, "operator_case").await;
     let alice = register_human(&state, "alice").await;
     let (sid, _aid) = launch_headless(&state, "worker", Some(AutoReplyMode::Humans)).await;
 
     // Create thread "design" with owner + worker as members.
     let create_thread = dispatch(
         &state,
-        Some(operator_case.clone()),
+        Some(operator_behavior.clone()),
         rpc_req(
             "thread.new",
             &CreateThreadRequest {
@@ -763,6 +763,8 @@ async fn thread_and_multi_origin_batch_send_one_reply_per_distinct_origin() {
             kind: Kind::Human,
             locality: Locality::Local,
             access: None,
+            via: None,
+            node: None,
             thread: None,
             topic: None,
             stamp: None,
@@ -780,17 +782,19 @@ async fn thread_and_multi_origin_batch_send_one_reply_per_distinct_origin() {
     let t_msg = Message {
         id: MessageId("m_t1".into()),
         project: nexus_contracts::ProjectId("default".into()),
-        from: "owner".into(),
+        from: "operator_case".into(),
         scope: Scope::Thread,
         thread: Some(design_tid),
         topic: None,
         body: "thread question".into(),
         summary: None,
         provenance: nexus_contracts::Provenance {
-            from: "owner".into(),
+            from: "operator_case".into(),
             kind: Kind::Human,
             locality: Locality::Local,
             access: None,
+            via: None,
+            node: None,
             thread: Some("design".into()),
             topic: None,
             stamp: None,
@@ -799,12 +803,12 @@ async fn thread_and_multi_origin_batch_send_one_reply_per_distinct_origin() {
         auto_reply: false,
         relay: None,
     };
-    let operator_aid = operator_case.agent_id.as_ref().map(|id| id.0.as_str());
+    let operator_aid = operator_behavior.agent_id.as_ref().map(|id| id.0.as_str());
     let alice_aid = alice.agent_id.as_ref().map(|id| id.0.as_str());
-    msgs.insert_with_agents(&make_dm("m_e1", "owner"), operator_aid, None)
+    msgs.insert_with_agents(&make_dm("m_e1", "operator_case"), operator_aid, None)
         .await
         .unwrap();
-    msgs.insert_with_agents(&make_dm("m_e2", "owner"), operator_aid, None)
+    msgs.insert_with_agents(&make_dm("m_e2", "operator_case"), operator_aid, None)
         .await
         .unwrap();
     msgs.insert_with_agents(&make_dm("m_a1", "alice"), alice_aid, None)
@@ -823,7 +827,7 @@ async fn thread_and_multi_origin_batch_send_one_reply_per_distinct_origin() {
         dms: vec![
             BatchMessage {
                 id: MessageId("m_e1".into()),
-                from: "owner".into(),
+                from: "operator_case".into(),
                 kind: Kind::Human,
                 scope: Scope::Dm,
                 thread: None,
@@ -831,11 +835,13 @@ async fn thread_and_multi_origin_batch_send_one_reply_per_distinct_origin() {
                 body: "ping 1".into(),
                 truncated: false,
                 auto_reply: false,
+                via: None,
+                node: None,
                 relay: None,
             },
             BatchMessage {
                 id: MessageId("m_e2".into()),
-                from: "owner".into(),
+                from: "operator_case".into(),
                 kind: Kind::Human,
                 scope: Scope::Dm,
                 thread: None,
@@ -843,6 +849,8 @@ async fn thread_and_multi_origin_batch_send_one_reply_per_distinct_origin() {
                 body: "ping 2".into(),
                 truncated: false,
                 auto_reply: false,
+                via: None,
+                node: None,
                 relay: None,
             },
             BatchMessage {
@@ -855,12 +863,14 @@ async fn thread_and_multi_origin_batch_send_one_reply_per_distinct_origin() {
                 body: "ping alice".into(),
                 truncated: false,
                 auto_reply: false,
+                via: None,
+                node: None,
                 relay: None,
             },
         ],
         threads: vec![BatchMessage {
             id: MessageId("m_t1".into()),
-            from: "owner".into(),
+            from: "operator_case".into(),
             kind: Kind::Human,
             scope: Scope::Thread,
             thread: Some("design".into()),
@@ -868,6 +878,8 @@ async fn thread_and_multi_origin_batch_send_one_reply_per_distinct_origin() {
             body: "thread question".into(),
             truncated: false,
             auto_reply: false,
+            via: None,
+            node: None,
             relay: None,
         }],
         dm_message_ids: vec![
@@ -904,11 +916,11 @@ async fn thread_and_multi_origin_batch_send_one_reply_per_distinct_origin() {
     assert_eq!(
         sent.len(),
         3,
-        "2 distinct DMs (owner collapsed + alice) + 1 thread"
+        "2 distinct DMs (operator_case collapsed + alice) + 1 thread"
     );
     assert_eq!(
         sent.iter()
-            .filter(|m| m.kind == "dm" && m.to_name.as_deref() == Some("owner"))
+            .filter(|m| m.kind == "dm" && m.to_name.as_deref() == Some("operator_case"))
             .count(),
         1
     );
@@ -939,7 +951,7 @@ async fn mode_off_humans_all_and_loop_guard_and_provenance() {
         Arc::new(move |_| Arc::new(adapter_handle.clone()) as Arc<dyn Adapter>),
     );
     let (_dir, _daemon, store, state) = setup_daemon_with_registry(registry).await;
-    let operator_case = register_human(&state, "owner").await;
+    let operator_behavior = register_human(&state, "operator_case").await;
     let peer = register_peer_agent(&state, "peer-bot").await;
 
     // 1) mode = off -> skips human DM.
@@ -949,7 +961,7 @@ async fn mode_off_humans_all_and_loop_guard_and_provenance() {
     state
         .bus
         .send(
-            &operator_case,
+            &operator_behavior,
             SendRequest {
                 to: SendTarget::dm_name("agent-off"),
                 summary: None,
@@ -996,7 +1008,7 @@ async fn mode_off_humans_all_and_loop_guard_and_provenance() {
     state
         .bus
         .send(
-            &operator_case,
+            &operator_behavior,
             SendRequest {
                 to: SendTarget::dm_name("agent-humans"),
                 summary: None,
@@ -1012,7 +1024,7 @@ async fn mode_off_humans_all_and_loop_guard_and_provenance() {
     wait_for_turn_end(&mut rx, &sid_hum).await;
     let sent_hum = wait_for_outbound_count(&store, "agent-humans", 1).await;
     assert_eq!(sent_hum.len(), 1);
-    assert_eq!(sent_hum[0].to_name.as_deref(), Some("owner"));
+    assert_eq!(sent_hum[0].to_name.as_deref(), Some("operator_case"));
 
     // 3) mode = all -> replies to agent DM + human DM, BUT NEVER to inbound auto_reply: true!
     let (sid_all, _aid_all) = launch_headless(&state, "agent-all", Some(AutoReplyMode::All)).await;
@@ -1077,6 +1089,8 @@ async fn mode_off_humans_all_and_loop_guard_and_provenance() {
             body: "ping".into(),
             truncated: false,
             auto_reply: true,
+            via: None,
+            node: None,
             relay: None,
         }],
         threads: vec![],
@@ -1375,6 +1389,8 @@ async fn async_acp_tool_call_reset_and_remote_human_dm_gateway_routing() {
             kind: Kind::Human,
             locality: Locality::Trusted,
             access: Some("peer".into()),
+            via: None,
+            node: None,
             thread: None,
             topic: None,
             stamp: None,
@@ -1400,6 +1416,8 @@ async fn async_acp_tool_call_reset_and_remote_human_dm_gateway_routing() {
             body: "check my PR".into(),
             truncated: false,
             auto_reply: false,
+            via: None,
+            node: None,
             relay: None,
         }],
         threads: vec![],
@@ -2383,6 +2401,8 @@ async fn policy_read_errors_fail_closed() {
             kind: Kind::Human,
             locality: Locality::Local,
             access: None,
+            via: None,
+            node: None,
             thread: None,
             topic: None,
             stamp: None,
@@ -2408,6 +2428,8 @@ async fn policy_read_errors_fail_closed() {
             body: "hello".into(),
             truncated: false,
             auto_reply: false,
+            via: None,
+            node: None,
             relay: None,
         }],
         threads: vec![],
@@ -2499,6 +2521,8 @@ async fn duplicate_check_fail_closed_pagination_and_overlap() {
                     kind: Kind::Human,
                     locality: Locality::Local,
                     access: None,
+                    via: None,
+                    node: None,
                     thread: None,
                     topic: None,
                     stamp: None,
@@ -2552,6 +2576,8 @@ async fn duplicate_check_fail_closed_pagination_and_overlap() {
                         body: "hello".into(),
                         truncated: false,
                         auto_reply: false,
+                        via: None,
+                        node: None,
                         relay: None,
                     }],
                     threads: vec![],
@@ -2709,6 +2735,8 @@ async fn duplicate_check_fail_closed_pagination_and_overlap() {
                 kind: Kind::Human,
                 locality: Locality::Trusted,
                 access: Some("peer".into()),
+                via: None,
+                node: None,
                 thread: None,
                 topic: None,
                 stamp: None,
@@ -2735,6 +2763,8 @@ async fn duplicate_check_fail_closed_pagination_and_overlap() {
             body: "remote question".into(),
             truncated: false,
             auto_reply: false,
+            via: None,
+            node: None,
             relay: None,
         }],
         threads: vec![],
@@ -3999,6 +4029,8 @@ async fn witness_overflow_and_turn_isolation() {
                     kind: Kind::Human,
                     locality: Locality::Local,
                     access: None,
+                    via: None,
+                    node: None,
                     thread: None,
                     topic: None,
                     stamp: None,
@@ -4027,6 +4059,8 @@ async fn witness_overflow_and_turn_isolation() {
             body: body.into(),
             truncated: false,
             auto_reply: false,
+            via: None,
+            node: None,
             relay: None,
         }],
         threads: vec![],
@@ -4367,6 +4401,8 @@ async fn same_session_held_a_and_queued_b_preserves_witness_ownership() {
                 kind: Kind::Agent,
                 locality: Locality::Local,
                 access: None,
+                via: None,
+                node: None,
                 thread: None,
                 topic: None,
                 stamp: None,
@@ -4395,6 +4431,8 @@ async fn same_session_held_a_and_queued_b_preserves_witness_ownership() {
                 body: "trigger B".into(),
                 truncated: false,
                 auto_reply: false,
+                via: None,
+                node: None,
                 relay: None,
             }],
             threads: vec![],
@@ -4555,6 +4593,8 @@ async fn same_session_held_a_and_dropped_queued_b_preserves_a_witness() {
             kind: Kind::Agent,
             locality: Locality::Local,
             access: None,
+            via: None,
+            node: None,
             thread: None,
             topic: None,
             stamp: None,
@@ -4583,6 +4623,8 @@ async fn same_session_held_a_and_dropped_queued_b_preserves_a_witness() {
             body: "trigger B drop".into(),
             truncated: false,
             auto_reply: false,
+            via: None,
+            node: None,
             relay: None,
         }],
         threads: vec![],
@@ -4749,6 +4791,8 @@ async fn real_engine_same_session_held_a_queued_and_dropped_b() {
                 kind: Kind::Agent,
                 locality: Locality::Local,
                 access: None,
+                via: None,
+                node: None,
                 thread: None,
                 topic: None,
                 stamp: None,
@@ -4773,6 +4817,8 @@ async fn real_engine_same_session_held_a_queued_and_dropped_b() {
                 body: body.into(),
                 truncated: false,
                 auto_reply: false,
+                via: None,
+                node: None,
                 relay: None,
             }],
             threads: vec![],
@@ -4920,6 +4966,8 @@ async fn late_old_completion_and_abort_after_replacement() {
                 kind: Kind::Human,
                 locality: Locality::Local,
                 access: None,
+                via: None,
+                node: None,
                 thread: None,
                 topic: None,
                 stamp: None,
@@ -4944,6 +4992,8 @@ async fn late_old_completion_and_abort_after_replacement() {
                 body: body.into(),
                 truncated: false,
                 auto_reply: false,
+                via: None,
+                node: None,
                 relay: None,
             }],
             threads: vec![],
@@ -5107,6 +5157,8 @@ async fn cap_loss_and_missing_witness_fail_closed() {
                 body: "cap test".into(),
                 truncated: false,
                 auto_reply: false,
+                via: None,
+                node: None,
                 relay: None,
             }],
             threads: vec![],

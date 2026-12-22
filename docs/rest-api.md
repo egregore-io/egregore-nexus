@@ -257,13 +257,15 @@ actual response-model evidence remains separate and may be unavailable.
 ### Deferred native model configuration
 
 An adapter may defer model-category configuration pending authenticated real-binary
-verification. Antigravity ACP currently does so. Its native state carries
+verification (via `AcpEngine::with_model_configuration_verified(false)`). When
+deferred, its native state carries
 `reason: "native_model_configuration_unverified"`; the model projection is
 `availability: "unavailable"` while preserving the native configuration, selectors,
 configured model and generic methods. The native engine rejects model-category
 setters before dispatch through both the HTTP facade and live ACP channel.
 Unrelated configuration, mode changes and cancellation retain their existing gates.
-This admission policy survives connection replacement and revival. The default for
+This admission policy survives connection replacement and revival. Antigravity ACP
+(`agy acp`) is real-binary verified and enabled by default. The default for
 other adapters preserves existing behavior and does not certify account usability.
 No model is probed and no credentials or account settings are changed by the gate.
 

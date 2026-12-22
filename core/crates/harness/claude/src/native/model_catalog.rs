@@ -1,5 +1,6 @@
 //! Live model and effort catalog discovery from the installed Claude Code CLI,
 //! plus checked terminal slash-command staging/confirmation helpers.
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -18,7 +19,7 @@ const INIT_REQUEST: &[u8] =
     b"{\"type\":\"control_request\",\"request_id\":\"1\",\"request\":{\"subtype\":\"initialize\"}}\n";
 const PROBE_SETTINGS_JSON: &str = r#"{"disableAllHooks":true}"#;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EffortAvailability {
     Available,
     Unsupported,
@@ -35,7 +36,7 @@ impl EffortAvailability {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelOption {
     pub model_id: String,
     pub name: String,
@@ -64,7 +65,7 @@ impl ModelOption {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelCatalog {
     pub options: Vec<ModelOption>,
     pub effort_availability: EffortAvailability,
@@ -617,10 +618,29 @@ impl SlashCommandStep {
         hints: &[String],
         write: impl FnOnce(&[u8]) -> Result<(), String>,
     ) -> Result<bool, String> {
-        let composer = || !has_switch_dialog(screen) && !has_model_picker(screen);
+        let draft = crate::native::input_recovery::live_composer_single_line_draft(screen);
+        self.write_if_matching_with_draft(screen, draft, command, hints, write)
+    }
+
+    /// Checked slash-command step driven by the canonical redraw-tolerant composer draft
+    /// (from `TuiSubmitStrategy::Claude.inspect_composer_draft` or `live_composer_single_line_draft`).
+    pub fn write_if_matching_with_draft(
+        self,
+        screen: &str,
+        inspected_draft: Option<&str>,
+        command: &str,
+        hints: &[String],
+        write: impl FnOnce(&[u8]) -> Result<(), String>,
+    ) -> Result<bool, String> {
+        let composer = || {
+            !has_switch_dialog(screen)
+                && !has_model_picker(screen)
+                && crate::native::input_recovery::blocking_dialog(screen).is_none()
+                && !has_dialog_hint_at_or_below_bottom_border(screen)
+        };
         let bytes = match self {
-            Self::Stage if composer() && composer_draft(screen) == Some("") => command.as_bytes(),
-            Self::Submit if composer() && composer_draft(screen) == Some(command) => b"\r",
+            Self::Stage if composer() && inspected_draft == Some("") => command.as_bytes(),
+            Self::Submit if composer() && inspected_draft == Some(command) => b"\r",
             Self::Confirm if confirmation_matches(screen, command, hints) => b"\r",
             Self::CancelPicker
                 if command
@@ -662,11 +682,14 @@ fn model_confirmation_matches(screen: &str, model_id: &str, hints: &[String]) ->
     else {
         return false;
     };
-    let ["Switch model?", "Your next response will be slower and use more tokens", body @ .., yes, "2. No, go back", "Enter to confirm · Esc to cancel"] =
+    let ["Switch model?", "Your next response will be slower and use more tokens", body @ .., yes, "2. No, go back", footer] =
         &lines[top + 1..]
     else {
         return false;
     };
+    if !is_confirm_dialog_footer_hint(footer) {
+        return false;
+    }
     let Some(displayed) = yes.strip_prefix("❯ 1. Yes, switch to ") else {
         return false;
     };
@@ -699,11 +722,14 @@ fn effort_confirmation_matches(screen: &str, effort: &str) -> bool {
     else {
         return false;
     };
-    let ["Change effort level?", body @ .., yes, "2. No, go back", "Enter to confirm · Esc to cancel"] =
+    let ["Change effort level?", body @ .., yes, "2. No, go back", footer] =
         &lines[top + 1..]
     else {
         return false;
     };
+    if !is_confirm_dialog_footer_hint(footer) {
+        return false;
+    }
     let Some(displayed) = yes.strip_prefix("❯ 1. Yes, switch to ") else {
         return false;
     };
@@ -778,6 +804,35 @@ fn has_switch_dialog(screen: &str) -> bool {
         .any(|line| matches!(line.trim(), "Switch model?" | "Change effort level?"))
 }
 
+fn is_confirm_dialog_footer_hint(hint: &str) -> bool {
+    let lower = hint.to_ascii_lowercase();
+    lower.contains("enter to confirm") && lower.contains("esc to cancel")
+}
+
+fn is_model_picker_footer_hint(hint: &str) -> bool {
+    let lower = hint.to_ascii_lowercase();
+    lower.contains("s to use this session only")
+        && lower.contains("enter to save")
+        && lower.contains("esc to cancel")
+}
+
+fn has_dialog_hint_at_or_below_bottom_border(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().collect();
+    let Some(bottom) = lines
+        .iter()
+        .rposition(|line| line.trim_start().starts_with("────────"))
+    else {
+        return false;
+    };
+    let inline_footer = lines[bottom].trim().trim_start_matches('─').trim();
+    if !inline_footer.is_empty() && crate::native::input_recovery::has_dialog_hint(inline_footer) {
+        return true;
+    }
+    lines[bottom + 1..]
+        .iter()
+        .any(|line| crate::native::input_recovery::has_dialog_hint(line))
+}
+
 fn has_model_picker(screen: &str) -> bool {
     let lines: Vec<_> = screen
         .lines()
@@ -788,48 +843,17 @@ fn has_model_picker(screen: &str) -> bool {
         return false;
     };
     let body = &lines[title + 1..];
-    body.last()
-        .is_some_and(|hint| *hint == "s to use this session only · Enter to save · Esc to cancel")
+    body.last().is_some_and(|hint| is_model_picker_footer_hint(hint))
         && body.join(" ").starts_with(
             "Your pick is the default for new sessions. For other models, use --model. ",
         )
         && body.iter().any(|line| {
-            line.trim_start_matches(['❯', ' '])
-                .starts_with("1.  Default (recommended)")
-                || line
-                    .trim_start_matches(['❯', ' '])
-                    .starts_with("1. Default (recommended)")
+            let stripped = line.trim_start_matches(['❯', ' ']);
+            stripped.starts_with("1.  Default (recommended)")
+                || stripped.starts_with("1. Default (recommended)")
+                || line.contains("1.  Default (recommended)")
+                || line.contains("1. Default (recommended)")
         })
-}
-
-fn composer_draft(screen: &str) -> Option<&str> {
-    // Require a single-line composer between horizontal rules. A selection
-    // arrow, old prompt in scrollback, or operator draft cannot authorize a key.
-    let lines: Vec<_> = screen
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    let has_rule = |line: &str| line.starts_with("────────");
-    let is_footer = |line: &str| {
-        line.starts_with("? for shortcuts")
-            || matches!(
-                line,
-                "⏸ manual mode on" | "⏸ manual mode on · ? for shortcuts"
-            )
-            || line.starts_with("⏵⏵")
-            || line.starts_with("shift+tab")
-    };
-    let bottom = lines.iter().rposition(|line| has_rule(line))?;
-    let inline_footer = lines[bottom].trim_start_matches('─').trim_start();
-    if bottom < 2
-        || !crate::native::input_recovery::is_composer_top_border(lines[bottom - 2])
-        || (!inline_footer.is_empty() && !is_footer(inline_footer))
-        || !lines[bottom + 1..].iter().all(|line| is_footer(line))
-    {
-        return None;
-    }
-    lines[bottom - 1].strip_prefix('❯').map(str::trim)
 }
 
 /// A positive native confirmation or an empty, editable composer. Other layouts stay unknown.
@@ -842,11 +866,21 @@ pub enum CommandSurface {
 }
 
 pub fn command_surface(screen: &str) -> CommandSurface {
+    let draft = crate::native::input_recovery::live_composer_single_line_draft(screen);
+    command_surface_with_draft(screen, draft)
+}
+
+/// Classify the Claude terminal surface using the canonical redraw-tolerant composer draft
+/// (from `TuiSubmitStrategy::Claude.inspect_composer_draft` or `live_composer_single_line_draft`).
+pub fn command_surface_with_draft(screen: &str, inspected_draft: Option<&str>) -> CommandSurface {
     if has_switch_dialog(screen) {
         CommandSurface::Confirmation
     } else if has_model_picker(screen) {
         CommandSurface::ModelPicker
-    } else if composer_draft(screen) == Some("") {
+    } else if inspected_draft == Some("")
+        && crate::native::input_recovery::blocking_dialog(screen).is_none()
+        && !has_dialog_hint_at_or_below_bottom_border(screen)
+    {
         CommandSurface::EmptyComposer
     } else {
         CommandSurface::Other

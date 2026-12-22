@@ -220,6 +220,7 @@ pub(super) async fn handle_query(
                     session_id: None,
                     agent_id: Some(binding.agent_id.clone()),
                     incarnation_id: None,
+                    key_id: None,
                 },
             )
             .await;

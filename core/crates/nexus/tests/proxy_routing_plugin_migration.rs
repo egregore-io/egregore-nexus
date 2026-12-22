@@ -69,7 +69,7 @@ fn project_root() -> Option<PathBuf> {
 
 fn locate_proxy_repo() -> Option<PathBuf> {
     let root = project_root()?;
-    for name in ["nexus-proxy-t1866-s7-kernel", "nexus-proxy"] {
+    for name in ["nexus-proxy"] {
         let cand = root.join(name);
         if cand.join("bin/nexus-proxy.mjs").is_file()
             && cand.join("nexus-plugin.json.template").is_file()
@@ -82,7 +82,7 @@ fn locate_proxy_repo() -> Option<PathBuf> {
 
 fn locate_accounts_repo() -> Option<(PathBuf, PathBuf)> {
     let root = project_root()?;
-    for name in ["nexus-accounts-t1858-kernel", "nexus-accounts"] {
+    for name in ["nexus-accounts"] {
         let cand = root.join(name);
         let bin = cand.join("target/debug/nexus-accounts");
         let tpl = cand.join("nexus-plugin.json.template");
@@ -269,13 +269,16 @@ async fn proxy_and_accounts_chaining_migration_and_interop() {
 
     // Provide ephemeral sandbox vault key + host home + ensure Node 24 is first on PATH if present
     let sandbox_key = URL_SAFE_NO_PAD.encode([0x55u8; 32]);
-    let node24_bin = Path::new("/home/developer/.nvm/versions/node/v24.12.0/bin");
+    let node24_bin = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".nvm/versions/node/v24.12.0/bin"));
     unsafe {
         std::env::set_var("NEXUS_ACCOUNTS_SANDBOX_KEY_B64", &sandbox_key);
         std::env::set_var("NEXUS_ACCOUNTS_HOST_HOME", &host_home);
-        if node24_bin.is_dir() {
-            let orig = std::env::var("PATH").unwrap_or_default();
-            std::env::set_var("PATH", format!("{}:{orig}", node24_bin.display()));
+        if let Some(ref node24_bin) = node24_bin {
+            if node24_bin.is_dir() {
+                let orig = std::env::var("PATH").unwrap_or_default();
+                std::env::set_var("PATH", format!("{}:{orig}", node24_bin.display()));
+            }
         }
     }
 

@@ -13,6 +13,7 @@ import type {
   HookEvaluationRequest,
   HookEvaluationResponse,
 } from "@shared/types";
+import { createBeforeSendAdapter } from "./eventAdapter";
 import { createGatewayHookService, type GatewayHookConnection } from "./service";
 
 describe("Gateway hook service", () => {
@@ -344,6 +345,116 @@ describe("Gateway hook service", () => {
     }
   });
 
+  it("skips spawning voice-cleanup before_send hook and writes zero audit rows for non-voice sends", async () => {
+    const root = await mkdtemp(join(tmpdir(), "nexus-hook-skip-nonvoice-"));
+    const hooks = join(root, "gateway", "hooks.d");
+    const db = await createGatewayStore({ url: `file:${join(root, "gateway.db")}` });
+    await applyDurableHooksTestSchema(db);
+    try {
+      await mkdir(hooks, { recursive: true });
+      await writeFile(join(hooks, "entry.mjs"), "process.stdout.write('{}');\n");
+      // Legacy manifest shape without explicit [match] (matches already-installed voice-cleanup.toml).
+      await writeFile(join(hooks, "voice-cleanup.toml"), [
+        "version = 1",
+        "id = \"voice-cleanup\"",
+        "event = \"before_send\"",
+        "order = 10",
+        "[handler]",
+        "kind = \"local\"",
+        "entry = \"entry.mjs\"",
+        "entrypoint = \"voiceCleanupBeforeSend\"",
+        "run = [\"node\", \"{entry}\"]",
+      ].join("\n"));
+
+      let runnerCalls = 0;
+      const countingRunner = {
+        async run() {
+          runnerCalls += 1;
+          return {
+            action: "continue",
+            message: { body: "Cleaned voice." },
+            metadata: { voiceCleanup: { status: "cleaned" } },
+          };
+        },
+      };
+      const service = await createGatewayHookService({
+        db,
+        nexusHome: root,
+        runner: countingRunner,
+      });
+
+      // 1. Non-voice prompt skips spawning and audit writes completely.
+      const typed = await service.evaluateBeforeSend({
+        sender: { name: "operator" },
+        target: { verb: "dm", name: "PA" },
+        body: "plain typed prompt",
+        mention: [],
+        metadata: {},
+      });
+      expect(typed.action).toBe("continue");
+      expect(typed.message.body).toBe("plain typed prompt");
+      expect(typed.executedBy).toEqual([]);
+      expect(runnerCalls).toBe(0);
+      const evalCountAfterTyped = Number(
+        (await db.execute("SELECT COUNT(*) AS n FROM gateway_hook_pipeline_evaluations")).rows[0]?.n ?? 0,
+      );
+      expect(evalCountAfterTyped).toBe(0);
+
+      // 2. Non-voice daemon-bridged before_send also skips spawning and audit writes.
+      const bridgedNonVoice = await service.engine.run(
+        createBeforeSendAdapter(),
+        {
+          sender: { name: "kernel" },
+          target: { verb: "dm", name: "triage" },
+          body: "typed dm",
+          mention: [],
+          metadata: {},
+        },
+        { evaluationId: "he_dm_typed", messageId: "he_dm_typed" },
+      );
+      expect(bridgedNonVoice.action).toBe("continue");
+      expect(bridgedNonVoice.message.body).toBe("typed dm");
+      expect(bridgedNonVoice.executedBy).toEqual([]);
+      expect(runnerCalls).toBe(0);
+
+      // 3. Voice-origin prompt still runs voice-cleanup when not excluded.
+      const voice = await service.evaluateBeforeSend({
+        sender: { name: "operator" },
+        target: { verb: "dm", name: "PA" },
+        body: "um raw voice",
+        mention: [],
+        metadata: { origin: "voice" },
+      });
+      expect(voice.action).toBe("continue");
+      expect(voice.message.body).toBe("Cleaned voice.");
+      expect(voice.executedBy).toHaveLength(1);
+      expect(runnerCalls).toBe(1);
+
+      // 4. Synchronous prompt ingress excludes voice-cleanup completely (0 spawns, 0 audit rows)
+      // while preserving all other before_send hooks.
+      const excluded = await service.evaluateBeforeSend(
+        {
+          sender: { name: "operator" },
+          target: { verb: "dm", name: "PA" },
+          body: "um raw voice skipped on prompt",
+          mention: [],
+          metadata: { origin: "voice" },
+        },
+        "he_prompt_excluded",
+        { excludeHookIds: ["voice-cleanup"] },
+      );
+      expect(excluded.action).toBe("continue");
+      expect(excluded.message.body).toBe("um raw voice skipped on prompt");
+      expect(excluded.executedBy).toEqual([]);
+      expect(runnerCalls).toBe(1);
+
+      await service.close();
+    } finally {
+      db.close();
+      await removeTempPath(root, { recursive: true });
+    }
+  });
+
   it("resolves tool_calls agent metadata through declared shared views preserving runtime_id != session_id", async () => {
     const root = await mkdtemp(join(tmpdir(), "nexus-hook-shared-views-"));
     const hooks = join(root, "gateway", "hooks.d");
@@ -351,10 +462,13 @@ describe("Gateway hook service", () => {
     await applyDurableHooksTestSchema(db);
     try {
       await db.execute(
-        "INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at) VALUES ('a_split', 'vector-split', 'owner', 'agent', 'agent', '{}', 100)",
+        "INSERT INTO identities_directory_v1 (agent_id, name, tier, status, active_session_id, updated_at) VALUES ('a_split', 'vector-split', 'agent', 'online', 's_distinct_99', 100)",
       );
       await db.execute(
-        "INSERT INTO runtime_descriptors (runtime_id, agent_id, session_id, harness, mode, backend, cwd, native_resume_key, status, updated_at) VALUES ('rt_distinct_1', 'a_split', 's_distinct_99', 'codex', 'headless', 'acp', '/work/split-repo', 'resume_1', 'idle', 200)",
+        "INSERT INTO core_shared_sessions_v1 (session_id, agent_id, project, name, harness, cwd, presence, active, started_at, stopped_at) VALUES ('s_distinct_99', 'a_split', NULL, 'vector-split', 'codex', '/work/split-repo', 'idle', 1, 200, NULL)",
+      );
+      await db.execute(
+        "INSERT INTO core_shared_runtime_status_v1 (runtime_id, session_id, agent_id, harness, mode, backend, status, started_at, updated_at, account_ref, model_report_revision, supervision_revision) VALUES ('rt_distinct_1', 's_distinct_99', 'a_split', 'codex', 'headless', 'acp', 'idle', 200, 200, NULL, 0, 0)",
       );
 
       await mkdir(hooks, { recursive: true });

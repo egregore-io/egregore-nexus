@@ -30,7 +30,7 @@ import {
 } from "./nodeIdentity";
 import {
   PEER_RELAY_AUTH_HEADER,
-  PEER_RELAY_AUTH_SCHEME_NODE_V1,
+  PEER_RELAY_AUTH_SCHEME_NODE,
   PEER_RELAY_NODE_ID_HEADER,
   PEER_RELAY_NODE_KEY_EPOCH_HEADER,
   PEER_RELAY_NODE_NONCE_HEADER,
@@ -508,7 +508,7 @@ describe("zero-config peer linking & data-driven node-identity relay", () => {
         nonce,
       });
       return {
-        [PEER_RELAY_AUTH_HEADER]: PEER_RELAY_AUTH_SCHEME_NODE_V1,
+        [PEER_RELAY_AUTH_HEADER]: PEER_RELAY_AUTH_SCHEME_NODE,
         [PEER_RELAY_NODE_ID_HEADER]: id.nodeId,
         [PEER_RELAY_NODE_KEY_EPOCH_HEADER]: String(id.keyEpoch),
         [PEER_RELAY_NODE_PUBKEY_HEADER]: id.publicKeySpkiB64,

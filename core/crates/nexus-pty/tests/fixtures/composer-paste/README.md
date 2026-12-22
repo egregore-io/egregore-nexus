@@ -1,5 +1,5 @@
 `agy-1.5.18-before.txt` is the sanitized real T-467 private AGY1.5.18 screen capture,
-120×38, before manual compaction, collected 2026-11-27 by Runner. Account label was
+120×38, before manual compaction, collected during a clean local capture. Account label was
 redacted in the original capture; there are no credentials. Original receipt and
 ANSI stream: task-audit/projects-center/t467-context-compaction/agy-1.5.18/.
 

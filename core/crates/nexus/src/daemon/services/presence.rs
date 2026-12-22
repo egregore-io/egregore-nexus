@@ -826,6 +826,11 @@ impl PresenceWriter {
                         | OnlineRecoveryPolicy::AdoptPreserveSetup,
                         Some("needs_setup"),
                     ) => Some(Presence::NeedsSetup),
+                    (
+                        OnlineRecoveryPolicy::PassiveRefresh
+                        | OnlineRecoveryPolicy::AdoptPreserveSetup,
+                        Some("quota_exhausted"),
+                    ) => Some(Presence::QuotaExhausted),
                     _ => None,
                 });
         if let Some(degraded) = preserved_degraded {
@@ -927,6 +932,66 @@ impl PresenceWriter {
         Ok(true)
     }
 
+    /// Transition a live session and its runtime to `quota_exhausted` (never `busy`) with a fresh
+    /// heartbeat and emit `WsEvent::AgentStatus` when the presence actually changes. Never
+    /// clobbers `offline` or `needs_setup`. Returns `true` when the transition took effect.
+    pub(crate) async fn set_quota_exhausted(&self, session: &SessionId) -> Result<bool, NexusError> {
+        let _transition = self.store.lock_presence_transition().await;
+        if self.is_background_offline_fenced() {
+            return Ok(false);
+        }
+        let sessions = Sessions::new(&self.store);
+        let Some(before) = sessions.find_by_session_id(session).await? else {
+            return Ok(false);
+        };
+        if matches!(
+            before.presence.as_deref(),
+            Some("offline") | Some("needs_setup") | Some("quota_exhausted")
+        ) {
+            return Ok(false);
+        }
+        sessions.touch_heartbeat(session).await?;
+        sessions
+            .set_presence(session, Presence::QuotaExhausted)
+            .await?;
+        let runtimes = AgentRuntimes::new(&self.store);
+        if runtimes.find_by_runtime_id(&session.0).await?.is_some() {
+            runtimes
+                .set_presence(&session.0, Presence::QuotaExhausted)
+                .await?;
+        }
+        self.emit_status(session, Presence::QuotaExhausted).await?;
+        Ok(true)
+    }
+
+    /// Clear `quota_exhausted -> online` with a fresh heartbeat and emit `WsEvent::AgentStatus`.
+    /// Only transitions rows currently in `quota_exhausted` (never clobbers `offline`, `busy`,
+    /// `needs_setup`, or `not_responding`). Returns `true` when the transition took effect.
+    pub(crate) async fn clear_quota_exhausted(
+        &self,
+        session: &SessionId,
+    ) -> Result<bool, NexusError> {
+        let _transition = self.store.lock_presence_transition().await;
+        if self.is_background_offline_fenced() {
+            return Ok(false);
+        }
+        let sessions = Sessions::new(&self.store);
+        let Some(before) = sessions.find_by_session_id(session).await? else {
+            return Ok(false);
+        };
+        if before.presence.as_deref() != Some("quota_exhausted") {
+            return Ok(false);
+        }
+        sessions.set_presence(session, Presence::Online).await?;
+        sessions.touch_heartbeat(session).await?;
+        let runtimes = AgentRuntimes::new(&self.store);
+        if runtimes.find_by_runtime_id(&session.0).await?.is_some() {
+            runtimes.set_presence(&session.0, Presence::Online).await?;
+        }
+        self.emit_status(session, Presence::Online).await?;
+        Ok(true)
+    }
+
     /// Refresh a verified caller and restore an offline, non-paused row to online.
     ///
     /// Unlike daemon-owned transport attachment, authenticated CLI/MCP activity must respect an
@@ -944,7 +1009,7 @@ impl PresenceWriter {
         if before.as_ref().is_some_and(|row| {
             matches!(
                 row.presence.as_deref(),
-                Some("not_responding") | Some("needs_setup")
+                Some("not_responding") | Some("needs_setup") | Some("quota_exhausted")
             )
         }) {
             return Ok(());
@@ -1023,6 +1088,7 @@ impl PresenceWriter {
         &self,
         session: &SessionId,
     ) -> Result<(), NexusError> {
+        crate::daemon::quota_exhausted::clear_tracked_only(session);
         self.registry.detach_all(session);
         self.materialize_offline(session).await
     }
@@ -1099,7 +1165,11 @@ impl PresenceWriter {
             if !row.is_agent()
                 || !matches!(
                     row.presence.as_deref(),
-                    Some("online") | Some("busy") | Some("needs_setup") | Some("not_responding")
+                    Some("online")
+                        | Some("busy")
+                        | Some("needs_setup")
+                        | Some("not_responding")
+                        | Some("quota_exhausted")
                 )
             {
                 continue;
@@ -1130,7 +1200,11 @@ impl PresenceWriter {
             if !current.is_agent()
                 || !matches!(
                     current.presence.as_deref(),
-                    Some("online") | Some("busy") | Some("needs_setup") | Some("not_responding")
+                    Some("online")
+                        | Some("busy")
+                        | Some("needs_setup")
+                        | Some("not_responding")
+                        | Some("quota_exhausted")
                 )
                 || BootSessionBinding::from_row(current) != selected
             {
@@ -1359,6 +1433,9 @@ impl PresenceWriter {
         };
         if !row.is_agent() {
             return Ok(());
+        }
+        if presence == Presence::Online {
+            self.store.events().runtime_activated().signal();
         }
         self.events
             .emit(WsEvent::AgentStatus {

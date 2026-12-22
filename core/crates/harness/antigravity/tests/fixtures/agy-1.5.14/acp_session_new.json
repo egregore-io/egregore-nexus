@@ -59,8 +59,8 @@
         "name": "Gemini 4 Hydrogen (Low)"
       },
       {
-        "modelId": "gemini-pro-orchestrator-nimbus",
-        "name": "Orchestrator (Nimbus)"
+        "modelId": "gemini-pro-orchestrator-neon",
+        "name": "Orchestrator (Neon)"
       },
       {
         "modelId": "gemini-pro-orchestrator",
@@ -163,8 +163,8 @@
           "name": "Gemini 4 Hydrogen"
         },
         {
-          "value": "gemini-pro-orchestrator-nimbus",
-          "name": "Orchestrator (Nimbus)"
+          "value": "gemini-pro-orchestrator-neon",
+          "name": "Orchestrator (Neon)"
         },
         {
           "value": "gemini-pro-orchestrator",

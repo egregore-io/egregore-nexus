@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 
 
-SCRIPT = Path(__file__).with_name("nexus-v010-ws-cutoff-gate")
+SCRIPT = Path(__file__).with_name("nexus-ws-cutoff-gate")
 MODULE = runpy.run_path(str(SCRIPT))
 
 

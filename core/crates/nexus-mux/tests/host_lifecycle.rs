@@ -5,8 +5,8 @@ mod unix_host_tests {
     use nexus_mux::transport::{MuxListener, MuxStream};
     use nexus_mux::{
         mux_socket_path, read_client_frame, read_host_frame, read_manifest, run_mux_host,
-        write_client_frame, write_host_frame, write_host_frame_v1, ClientFrame, ClientRole,
-        HostFrame, MuxClient, MuxError, MuxHostConfig, MuxStreamEvent, LEGACY_PROTOCOL_VERSION_V1,
+        write_client_frame, write_host_frame, write_legacy_host_frame, ClientFrame, ClientRole,
+        HostFrame, MuxClient, MuxError, MuxHostConfig, MuxStreamEvent, LEGACY_PROTOCOL_VERSION,
         PROTOCOL_VERSION,
     };
     use tempfile::TempDir;
@@ -465,11 +465,11 @@ mod unix_host_tests {
                     ..
                 }
             ));
-            write_host_frame_v1(
+            write_legacy_host_frame(
                 &mut w,
                 &HostFrame::Hello {
                     session_id: "s_v1_host".into(),
-                    protocol_version: LEGACY_PROTOCOL_VERSION_V1,
+                    protocol_version: LEGACY_PROTOCOL_VERSION,
                     cols: 100,
                     rows: 30,
                     child_pid: Some(777),
@@ -478,7 +478,7 @@ mod unix_host_tests {
             )
             .await
             .unwrap();
-            write_host_frame_v1(
+            write_legacy_host_frame(
                 &mut w,
                 &HostFrame::Snapshot {
                     seq: 5,
@@ -491,7 +491,7 @@ mod unix_host_tests {
             )
             .await
             .unwrap();
-            write_host_frame_v1(
+            write_legacy_host_frame(
                 &mut w,
                 &HostFrame::ViewerInput {
                     seq: 0,
@@ -501,7 +501,7 @@ mod unix_host_tests {
             )
             .await
             .unwrap();
-            write_host_frame_v1(
+            write_legacy_host_frame(
                 &mut w,
                 &HostFrame::Output {
                     seq: 6,
@@ -520,8 +520,8 @@ mod unix_host_tests {
             MuxClient::connect(&sock_str, "tok", ClientRole::Daemon)
                 .await
                 .unwrap();
-        assert_eq!(hello.protocol_version, LEGACY_PROTOCOL_VERSION_V1);
-        assert_eq!(client.protocol_version(), LEGACY_PROTOCOL_VERSION_V1);
+        assert_eq!(hello.protocol_version, LEGACY_PROTOCOL_VERSION);
+        assert_eq!(client.protocol_version(), LEGACY_PROTOCOL_VERSION);
         assert!(!client.supports_fenced_input());
         assert_eq!(snap.seq, 5);
         assert_eq!((snap.cols, snap.rows), (100, 30));
@@ -536,7 +536,7 @@ mod unix_host_tests {
                 err,
                 MuxError::UnsupportedProtocolVersion {
                     expected: PROTOCOL_VERSION,
-                    actual: LEGACY_PROTOCOL_VERSION_V1,
+                    actual: LEGACY_PROTOCOL_VERSION,
                 }
             ),
             "expected UnsupportedProtocolVersion, got {err:?}"

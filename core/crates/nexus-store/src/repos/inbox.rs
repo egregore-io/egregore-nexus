@@ -29,7 +29,17 @@ const DEFAULT_DLQ_LIMIT: u32 = 50;
 const MAX_DLQ_LIMIT: u32 = 500;
 const DLQ_PREVIEW_CHARS: usize = 80;
 pub const DELIVERY_TIMEOUT_REASON: &str = "delivery_timeout";
-pub const DELIVERY_TIMEOUT_TTL_MS: i64 = 30 * 60 * 1_000;
+/// Default TTL before an undelivered bus message (DM, thread post, notification) moves to the DLQ
+/// (24 hours; configurable via `NEXUS_DELIVERY_TTL_MS`).
+pub const DELIVERY_TIMEOUT_TTL_MS: i64 = 24 * 60 * 60 * 1_000;
+/// Default TTL before an undelivered session chat prompt or steer moves to the DLQ
+/// (1 hour; configurable via `NEXUS_PROMPT_STEER_DLQ_TTL_MS`).
+pub const PROMPT_STEER_DLQ_TTL_MS: i64 = 60 * 60 * 1_000;
+/// Non-terminal `in_flight.error_code` recorded when pre-entry delivery is deferred (for example,
+/// waiting on composer focus, active human typing, or an open dialog). Rows carrying this marker
+/// stay queued in `notified`, surface their waiting reason, and are never dead-lettered by
+/// delivery timeout sweeps (T-1856).
+pub const DELIVERY_WAITING_ERROR_CODE: &str = "delivery_waiting";
 // The per-send TTL is fixed at destination admission. Requeue resets the admission
 // clock, not the immutable history timestamp. Older messages retain the daemon
 // retention policy and the existing ambiguous-outcome fence for native writes.
@@ -105,6 +115,30 @@ pub struct BootDeadLetteredRow {
 pub struct DeadLetterMutation {
     pub count: u64,
     pub in_flight_ids: Vec<String>,
+}
+
+/// Payload for recording a non-bus undeliverable item (session prompt/steer or orphaned initial
+/// prompt) into the existing dead-letter queue (`messages` + `in_flight`).
+#[derive(Debug, Clone)]
+pub struct NewDeadLetterRecord {
+    pub in_flight_id: String,
+    pub message_id: String,
+    pub from_name: String,
+    pub recipient_name: Option<String>,
+    pub recipient_session: String,
+    pub recipient_agent_id: Option<String>,
+    pub sender_session_id: Option<String>,
+    pub project: String,
+    pub summary: String,
+    pub body: String,
+    pub idempotency_key: Option<String>,
+    pub metadata_json: Option<String>,
+    pub created_at_ms: i64,
+    pub dead_lettered_at_ms: i64,
+    pub attempt_count: i64,
+    pub error_code: String,
+    pub error_reason: String,
+    pub error_details_json: String,
 }
 
 /// One unresolved recipient for a committed message. The stable agent id is authoritative when
@@ -372,7 +406,8 @@ impl<'a> Inbox<'a> {
                  OR (f.recipient_agent_id IS NULL AND f.recipient_session = ?1) \
                  OR (?3 IS NOT NULL AND f.recipient_agent_id = ?3)) \
                  AND f.state IN {eligible_states} \
-                 AND COALESCE(({AGENT_DEADLINE}) > ?4, 1) \
+                 AND (COALESCE(f.error_code, '') = 'delivery_waiting' \
+                      OR COALESCE(({AGENT_DEADLINE}) > ?4, 1)) \
                  ORDER BY m.created_at ASC LIMIT ?2"
                 ),
                 params![recipient.0.clone(), limit as i64, agent_id, now()],
@@ -467,7 +502,9 @@ impl<'a> Inbox<'a> {
                     "UPDATE in_flight SET state = 'injecting', \
                  recipient_session = COALESCE(recipient_session, ?2), \
                  attempt_count = attempt_count + 1, attempt_started_at = ?3, failed_at = NULL, \
-                 error_code = NULL, error_reason = NULL, error_details_json = NULL, \
+                 error_code = CASE WHEN error_code = 'delivery_waiting' THEN 'delivery_waiting' ELSE NULL END, \
+                 error_reason = CASE WHEN error_code = 'delivery_waiting' THEN error_reason ELSE NULL END, \
+                 error_details_json = NULL, \
                  delivered_at = NULL, acked_at = NULL \
                  WHERE message_id IN (SELECT value FROM json_each(?1)) \
                    AND state = 'notified' \
@@ -476,7 +513,8 @@ impl<'a> Inbox<'a> {
                         JOIN messages m ON m.message_id = candidate.message_id \
                         WHERE candidate.message_id IN (SELECT value FROM json_each(?1)) \
                           AND candidate.state = 'notified' \
-                          AND COALESCE(({AGENT_DEADLINE}) > ?3, 1) \
+                          AND (COALESCE(candidate.error_code, '') = 'delivery_waiting' \
+                               OR COALESCE(({AGENT_DEADLINE}) > ?3, 1)) \
                           AND (candidate.recipient_session = ?2 OR \
                                (?4 IS NOT NULL AND candidate.recipient_agent_id = ?4))) = ?5"
                 ),
@@ -548,23 +586,50 @@ impl<'a> Inbox<'a> {
         message: &MessageId,
         recipient: &SessionId,
     ) -> Result<u64, NexusError> {
+        self.restore_deferred_pre_entry_with_reason(message, recipient, None)
+            .await
+    }
+
+    /// Return an `injecting` row to `notified` after a pre-entry deferral, optionally recording
+    /// a visible waiting reason (`error_code = 'delivery_waiting'`, `error_reason = <reason>`)
+    /// so the message remains queued, surfaces why it is waiting, and is exempt from
+    /// `delivery_timeout` dead-lettering (T-1856).
+    pub async fn restore_deferred_pre_entry_with_reason(
+        &self,
+        message: &MessageId,
+        recipient: &SessionId,
+        waiting_reason: Option<&str>,
+    ) -> Result<u64, NexusError> {
         let agent_id = self.agent_id_for_runtime(recipient).await?;
         if self.store.has_split_authority() {
             DeliveryObligations::new(self.store)
                 .restore_deferred_pre_entry(&message.0, &recipient.0)
                 .await?;
         }
+        let cleaned_reason = waiting_reason
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .map(|reason| reason.chars().take(512).collect::<String>());
+        let waiting_code = cleaned_reason
+            .as_ref()
+            .map(|_| DELIVERY_WAITING_ERROR_CODE.to_string());
         self.store
             .conn
             .execute(
                 "UPDATE in_flight SET state = 'notified', \
                  attempt_count = CASE WHEN attempt_count > 0 THEN attempt_count - 1 ELSE 0 END, \
                  attempt_started_at = NULL, delivered_at = NULL, acked_at = NULL, \
-                 failed_at = NULL, error_code = NULL, error_reason = NULL, \
+                 failed_at = NULL, error_code = ?4, error_reason = ?5, \
                  error_details_json = NULL \
                  WHERE message_id = ?1 AND state = 'injecting' \
                  AND (recipient_session = ?2 OR (?3 IS NOT NULL AND recipient_agent_id = ?3))",
-                params![message.0.clone(), recipient.0.clone(), agent_id],
+                params![
+                    message.0.clone(),
+                    recipient.0.clone(),
+                    agent_id,
+                    waiting_code,
+                    cleaned_reason
+                ],
             )
             .await
             .map_err(store_err)
@@ -588,8 +653,9 @@ impl<'a> Inbox<'a> {
                  failed_at = NULL, error_code = NULL, error_reason = NULL, \
                  error_details_json = NULL \
                  WHERE message_id = ?1 AND state = 'injecting' \
-                 AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = ?1 \
-                                 AND ({AGENT_DEADLINE}) <= ?3) \
+                 AND (COALESCE(in_flight.error_code, '') = 'delivery_waiting' \
+                      OR NOT EXISTS (SELECT 1 FROM messages m WHERE m.message_id = ?1 \
+                                     AND ({AGENT_DEADLINE}) <= ?3)) \
                  AND (recipient_session = ?2 OR (?4 IS NOT NULL AND recipient_agent_id = ?4))"),
                 params![message.0.clone(), recipient.0.clone(), now(), agent_id],
             )
@@ -1758,7 +1824,9 @@ impl<'a> Inbox<'a> {
                         &format!("UPDATE in_flight SET state = 'error', failed_at = ?3, \
                          error_code = ?2, error_reason = ?2, error_details_json = NULL, \
                          delivered_at = NULL, acked_at = NULL \
-                         WHERE state IN ('pending','notified','injecting') AND in_flight_id IN ( \
+                         WHERE state IN ('pending','notified','injecting') \
+                           AND COALESCE(error_code, '') <> 'delivery_waiting' \
+                           AND in_flight_id IN ( \
                            SELECT value FROM json_each(?1) \
                          ) AND EXISTS (SELECT 1 FROM messages m WHERE m.message_id = in_flight.message_id \
                            AND COALESCE(({AGENT_DEADLINE}) <= ?3, \
@@ -1830,6 +1898,7 @@ impl<'a> Inbox<'a> {
                 &format!("SELECT f.in_flight_id \
                  FROM in_flight f JOIN messages m ON m.message_id = f.message_id \
                  WHERE f.state IN ('pending','notified','injecting') \
+                   AND COALESCE(f.error_code, '') <> 'delivery_waiting' \
                    AND COALESCE(({AGENT_DEADLINE}) <= ?3, f.state <> 'injecting' AND {clock} <= ?1) \
                  ORDER BY m.created_at ASC, f.in_flight_id ASC LIMIT ?2"),
                 params![cutoff, i64::from(MAX_DLQ_LIMIT), now_ms],
@@ -1977,6 +2046,84 @@ impl<'a> Inbox<'a> {
         self.mutate_dead_letters(selector, false).await
     }
 
+    /// Idempotently record an undeliverable command-intent (prompt/steer) or orphaned initial
+    /// prompt into the existing dead-letter queue (`messages` + `in_flight` with `state='error'`).
+    /// Reuses the single DLQ substrate so entries appear in `nexus admin dlq` and Lens with
+    /// Retry / Dismiss (`X`) actions.
+    pub async fn record_dead_letter_entry(
+        &self,
+        rec: NewDeadLetterRecord,
+    ) -> Result<String, NexusError> {
+        let provenance_json = serde_json::to_string(&nexus_contracts::Provenance {
+            from: rec.from_name.clone(),
+            kind: nexus_contracts::Kind::Notification,
+            locality: nexus_contracts::Locality::Local,
+            access: None,
+            thread: None,
+            topic: None,
+            node: None,
+            via: None,
+            stamp: None,
+        })
+        .map_err(|e| NexusError::Store(e.to_string()))?;
+        let txn = self.store.begin_write_txn("inbox_record_dlq_entry").await?;
+        let res = async {
+            txn.execute(
+                "INSERT OR IGNORE INTO messages \
+                 (message_id, from_name, kind, to_name, thread_id, topic, summary, body, \
+                  provenance, project, created_at, from_agent_id, to_agent_id, sender_session_id, \
+                  idempotency_key, metadata_json, mention_json) \
+                 VALUES (?1, ?2, 'notification', ?3, NULL, NULL, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11, ?12, NULL)",
+                params![
+                    rec.message_id.clone(),
+                    rec.from_name.clone(),
+                    rec.recipient_name.clone(),
+                    rec.summary.clone(),
+                    rec.body.clone(),
+                    provenance_json,
+                    rec.project.clone(),
+                    rec.created_at_ms,
+                    rec.recipient_agent_id.clone(),
+                    rec.sender_session_id.clone(),
+                    rec.idempotency_key.clone(),
+                    rec.metadata_json.clone(),
+                ],
+            )
+            .await?;
+            txn.execute(
+                "INSERT OR IGNORE INTO in_flight \
+                 (in_flight_id, message_id, recipient_session, state, delivered_at, acked_at, \
+                  recipient_agent_id, attempt_count, attempt_started_at, failed_at, \
+                  error_code, error_reason, error_details_json, delivery_timing) \
+                 VALUES (?1, ?2, ?3, 'error', NULL, NULL, ?4, ?5, NULL, ?6, ?7, ?8, ?9, 'interrupt')",
+                params![
+                    rec.in_flight_id.clone(),
+                    rec.message_id.clone(),
+                    rec.recipient_session.clone(),
+                    rec.recipient_agent_id.clone(),
+                    rec.attempt_count,
+                    rec.dead_lettered_at_ms,
+                    rec.error_code.clone(),
+                    rec.error_reason.clone(),
+                    rec.error_details_json.clone(),
+                ],
+            )
+            .await?;
+            Ok(())
+        }
+        .await;
+        match res {
+            Ok(()) => {
+                txn.commit().await?;
+                Ok(rec.in_flight_id)
+            }
+            Err(err) => {
+                let _ = txn.rollback(&err).await;
+                Err(err)
+            }
+        }
+    }
+
     async fn mutate_dead_letters(
         &self,
         selector: DeadLetterSelector,
@@ -1990,6 +2137,7 @@ impl<'a> Inbox<'a> {
         };
         let txn = self.store.begin_write_txn(label).await?;
         let mut durable = None;
+        let mut requeued_command_intents = 0u64;
         let result = async {
             let selected = self.selected_dead_letter_ids(&txn, &selector).await?;
             if selected.is_empty() {
@@ -2012,6 +2160,69 @@ impl<'a> Inbox<'a> {
                         "DELETE FROM in_flight WHERE in_flight_id = ?1 AND state = 'error'",
                         params![id.clone()],
                     ).await?;
+                    continue;
+                }
+                // Command-intent DLQ rows (prompts/steers) replay through `command_intents` rather
+                // than re-entering the bus DM lane, keeping one single delivery path per kind.
+                let mut detail_rows = txn
+                    .query(
+                        "SELECT error_details_json FROM in_flight WHERE in_flight_id = ?1 AND state = 'error'",
+                        params![id.clone()],
+                    )
+                    .await?;
+                let details_str = if let Some(row) = detail_rows.next().await.map_err(store_err)? {
+                    get_opt_text(&row, 0)?
+                } else {
+                    None
+                };
+                drop(detail_rows);
+                let details_json = details_str
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+                let dlq_source = details_json
+                    .as_ref()
+                    .and_then(|v| v.get("dlqSource").and_then(|s| s.as_str()));
+                if dlq_source == Some("initial_prompt") {
+                    return Err(NexusError::Invalid(
+                        "initial_prompt dead-letter entries cannot be retried into a stopped runtime; dismiss the entry or start a new session".into(),
+                    ));
+                }
+                if let Some(cmd_id) = details_json
+                    .as_ref()
+                    .filter(|_| dlq_source == Some("command_intent"))
+                    .and_then(|v| v.get("commandId").and_then(|s| s.as_str()).map(str::to_string))
+                {
+                    let reset_now = now();
+                    if let Some(authority) = &durable {
+                        authority
+                            .execute(
+                                "UPDATE command_intents \
+                                 SET status = 'pending', attempts = 0, error_json = NULL, \
+                                     request_json = json_remove(request_json, '$.expectedSessionId'), \
+                                     claimed_at = NULL, started_at = NULL, lease_until = NULL, \
+                                     completed_at = NULL, created_at = ?2, revision = revision + 1 \
+                                 WHERE command_id = ?1 AND status = 'error'",
+                                params![cmd_id.clone(), reset_now],
+                            )
+                            .await?;
+                    } else {
+                        txn.execute(
+                            "UPDATE command_intents \
+                             SET status = 'pending', attempts = 0, error_json = NULL, \
+                                 request_json = json_remove(request_json, '$.expectedSessionId'), \
+                                 claimed_at = NULL, started_at = NULL, lease_until = NULL, \
+                                 completed_at = NULL, created_at = ?2, revision = revision + 1 \
+                             WHERE command_id = ?1 AND status = 'error'",
+                            params![cmd_id.clone(), reset_now],
+                        )
+                        .await?;
+                    }
+                    txn.execute(
+                        "DELETE FROM in_flight WHERE in_flight_id = ?1 AND state = 'error'",
+                        params![id.clone()],
+                    )
+                    .await?;
+                    requeued_command_intents += 1;
                     continue;
                 }
                 // Each managed envelope has its own local message. Renew its delivery clock
@@ -2102,6 +2313,9 @@ impl<'a> Inbox<'a> {
                 txn.commit().await?;
                 if retry && mutation.count > 0 {
                     self.store.events().inbox_enqueued().signal();
+                    if requeued_command_intents > 0 {
+                        self.store.notify_command_queue_changed();
+                    }
                 }
                 Ok(mutation)
             }

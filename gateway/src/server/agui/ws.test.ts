@@ -1826,10 +1826,13 @@ describe("AG-UI WebSocket server transport", () => {
         },
       }));
     });
-    expect(socket.sent).toContain(JSON.stringify({
+    expect(
+      socket.sent.map((raw) => JSON.parse(raw)),
+    ).toContainEqual(expect.objectContaining({
       t: "subscribe.ack",
       topic: "sys.agent.lifecycle",
       afterSeq: 7,
+      streamEpoch: expect.stringMatching(/\S/),
     }));
 
     control.close();
@@ -2128,9 +2131,14 @@ describe("AG-UI WebSocket server transport", () => {
     });
 
     await vi.waitFor(() => {
-      expect(socket.sent).toContain(
-        JSON.stringify({ t: "subscribe.ack", topic: "sys.fleet.status", afterSeq: 999 }),
-      );
+      expect(
+        socket.sent.map((raw) => JSON.parse(raw)),
+      ).toContainEqual(expect.objectContaining({
+        t: "subscribe.ack",
+        topic: "sys.fleet.status",
+        afterSeq: 999,
+        streamEpoch: expect.stringMatching(/\S/),
+      }));
       const events = developerEvents(socket);
       expect(events).toHaveLength(2);
       expect(events[0]).toMatchObject({
@@ -4419,6 +4427,67 @@ describe("dedicated events lane (no observe target)", () => {
       .map((raw: string) => JSON.parse(raw))
       .find((f: { t: string }) => f.t === "subscribe.ack");
     expect(ack?.topic).toBe("sys.fleet.status");
+    expect(typeof ack?.streamEpoch).toBe("string");
+    expect(ack?.streamEpoch.length).toBeGreaterThan(0);
+  });
+
+  it("includes a single consistent streamEpoch across all sys.* subscribe.ack frames", async () => {
+    const { handleWs } = await loadWs();
+    const socket = new FakeSocket();
+    const control = handleWs(socket, new Request("http://localhost/api/agui/ws?session=orbit"), {
+      streamEpoch: "gw-boot-epoch-1909",
+      authorizeObserve: async () => true,
+      observe: vi.fn(async () => new Response(new ReadableStream(), {
+        status: 200,
+        headers: {
+          "x-nexus-agent-id": "a_orbit",
+          "x-nexus-session-id": "s_orbit",
+          "x-nexus-agent-name": "orbit",
+        },
+      })),
+      developerEvents: {
+        subscribe: vi.fn(() => ({ ready: Promise.resolve(), close: vi.fn() })),
+      },
+      daemonFleetStatusEvents: {
+        subscribe: vi.fn(() => vi.fn()),
+      },
+      daemonToolCallEvents: {
+        subscribe: vi.fn(() => vi.fn()),
+      },
+    });
+
+    const topics = [
+      "sys.fleet.status",
+      "sys.agent.lifecycle",
+      "sys.message.thread.design",
+      "sys.agent.orbit.tool_call",
+      "sys.session.s_orbit.transcript",
+    ];
+    for (const [index, topic] of topics.entries()) {
+      socket.emit(
+        "message",
+        JSON.stringify({ t: "subscribe", topic, afterSeq: index + 1 }),
+      );
+    }
+
+    await vi.waitFor(() => {
+      const acks = socket.sent
+        .map((raw: string) => JSON.parse(raw) as { t?: string; topic?: string; afterSeq?: number; streamEpoch?: string })
+        .filter((f) => f.t === "subscribe.ack");
+      expect(acks.map((a) => a.topic)).toEqual(expect.arrayContaining(topics));
+      expect(acks).toHaveLength(topics.length);
+      for (const [index, topic] of topics.entries()) {
+        expect(acks).toContainEqual({
+          t: "subscribe.ack",
+          topic,
+          afterSeq: index + 1,
+          streamEpoch: "gw-boot-epoch-1909",
+        });
+      }
+    });
+
+    control.close();
+    await control.closed;
   });
 });
 

@@ -2,7 +2,7 @@
       ▄▀▀▄        Antigravity CLI 1.5.18
      ▀▀▀▀▀▀       [account] (Google AI Ultra)
     ▀▀▀▀▀▀▀▀      Gemini 4 Neon (High)
-   ▄▀▀    ▀▀▄     /tmp/runner-t467-agy/workspace
+   ▄▀▀    ▀▀▄     /tmp/sample-agy/workspace
   ▄▀▀      ▀▀▄
 
 ────────────────────────────────────────────────────────────

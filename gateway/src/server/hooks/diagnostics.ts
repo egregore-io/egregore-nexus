@@ -4,9 +4,15 @@ import type { SafeStatusErrorClass } from "../store/storageErrors";
 import type { BlockingGateStatus } from "./blockingOutboundGate";
 import type { BeforeSendOutcome } from "./eventAdapter";
 
+export interface BeforeSendEvalOptions {
+  /** Hook IDs excluded from this evaluation (e.g. voice-cleanup on synchronous prompt ingress). */
+  excludeHookIds?: readonly string[];
+}
+
 export type BeforeSendEvaluator = (
   message: HookMessage,
   evaluationId: string,
+  options?: BeforeSendEvalOptions,
 ) => Promise<BeforeSendOutcome>;
 
 export interface GatewayHookServiceStatus {

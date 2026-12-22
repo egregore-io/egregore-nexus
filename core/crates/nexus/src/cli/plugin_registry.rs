@@ -30,6 +30,7 @@ pub const PLUGIN_MANIFEST_FILENAME: &str = "nexus-plugin.json";
 pub const PLUGIN_REGISTRY_FILENAME: &str = "registry.json";
 pub const ACCOUNTS_PROVIDER_CAPABILITY: &str = "accounts.provider";
 pub const IDENTITIES_CARRIER_CAPABILITY: &str = "identities.carrier";
+pub const MCP_HUB_CAPABILITY: &str = "mcp.hub";
 pub const NEXUS_RELEASE_VERSION: &str = match option_env!("NEXUS_RELEASE_VERSION") {
     Some(v) => v,
     None => "8.3.29",
@@ -196,6 +197,8 @@ pub enum ExtensionPointKind {
     LifecycleTransition,
     #[serde(rename = "mcp.tools")]
     McpTools,
+    #[serde(rename = "mcp.hub.control")]
+    McpHubControl,
 }
 
 impl ExtensionPointKind {
@@ -208,6 +211,7 @@ impl ExtensionPointKind {
             Self::SessionContext => "session.context",
             Self::LifecycleTransition => "lifecycle.transition",
             Self::McpTools => "mcp.tools",
+            Self::McpHubControl => "mcp.hub.control",
         }
     }
 
@@ -220,6 +224,7 @@ impl ExtensionPointKind {
             Self::SessionContext => 500,
             Self::LifecycleTransition => 250,
             Self::McpTools => 5_000,
+            Self::McpHubControl => 5_000,
         }
     }
 }
@@ -451,6 +456,17 @@ impl PluginState {
     }
 }
 
+/// Persisted failure state for a plugin whose desired `state` remains `Enabled` (preserving
+/// fail-closed boot fencing across restarts), while actual boot/migration activation failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginFailureRecord {
+    pub reason: String,
+    pub phase: String,
+    pub failed_at: i64,
+    pub version: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginRecord {
@@ -462,7 +478,25 @@ pub struct PluginRecord {
     pub activated_binary: Option<String>,
     pub installed_at: i64,
     pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<PluginFailureRecord>,
     pub manifest: PluginManifest,
+}
+
+impl PluginRecord {
+    /// True when the plugin's desired state is `Enabled` but its last activation/migration failed.
+    pub fn is_failed(&self) -> bool {
+        self.state == PluginState::Enabled && self.last_failure.is_some()
+    }
+
+    /// Truthful status label reflecting persisted failure state without discarding desired `Enabled`.
+    pub fn effective_status_str(&self) -> &'static str {
+        if self.is_failed() {
+            "failed"
+        } else {
+            self.state.as_str()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1300,6 +1334,131 @@ pub fn find_enabled_plugin_binary_by_capability(
     Some(canon_candidate)
 }
 
+/// Capability-discovered runtime paths for the enabled `mcp.hub` plugin (T-1923 Slice 1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpHubPluginInfo {
+    pub plugin_id: String,
+    pub state_dir: PathBuf,
+    pub binary: Option<PathBuf>,
+    pub discovery_path: PathBuf,
+    pub ipc_socket_path: PathBuf,
+    pub systemd_unit: String,
+}
+
+/// Resolve the currently enabled plugin declaring the `"mcp.hub"` capability, including its
+/// validated `stateDir`, SHA-256-verified binary path, `hub.json`, and plugin IPC `hub.sock`.
+/// Returns `None` if no enabled `mcp.hub` plugin is registered in `$NEXUS_HOME/plugins/registry.json`.
+pub fn find_enabled_mcp_hub_plugin(nexus_home: &Path) -> Option<McpHubPluginInfo> {
+    let registry = load_registry(nexus_home).ok()?;
+    let record = registry.plugins.values().find(|rec| {
+        rec.state == PluginState::Enabled
+            && rec
+                .manifest
+                .capabilities
+                .iter()
+                .any(|c| c == MCP_HUB_CAPABILITY)
+    })?;
+    let state_dir_name = if !record.state_dir.is_empty() {
+        record.state_dir.as_str()
+    } else {
+        record.manifest.state_dir.as_deref().unwrap_or(&record.id)
+    };
+    validate_state_dir_name(state_dir_name).ok()?;
+    let state_dir = nexus_home.join(state_dir_name);
+    let binary = find_enabled_plugin_binary_by_capability(nexus_home, MCP_HUB_CAPABILITY);
+    let discovery_path = state_dir.join(nexus_common::MCP_HUB_DISCOVERY_FILE);
+    let ipc_socket_path = state_dir.join("hub.sock");
+    let systemd_unit = format!("nexus-{}.service", record.id);
+    Some(McpHubPluginInfo {
+        plugin_id: record.id.clone(),
+        state_dir,
+        binary,
+        discovery_path,
+        ipc_socket_path,
+        systemd_unit,
+    })
+}
+
+/// True when `name` matches a reserved Nexus MCP Hub / bus server name derived from Core bus
+/// names plus the registered `"mcp.hub"` capability plugin's `id` and `cliSubcommand`.
+pub fn is_hub_reserved_server_name(nexus_home: Option<&Path>, name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "nexus-bus" | "nexus_bus" | "nexus-hub" | "nexus_hub") {
+        return true;
+    }
+    let mut dynamic_ids: Vec<String> = Vec::new();
+    if let Some(home) = nexus_home {
+        if let Ok(registry) = load_registry(home) {
+            for rec in registry.plugins.values() {
+                if rec
+                    .manifest
+                    .capabilities
+                    .iter()
+                    .any(|c| c == MCP_HUB_CAPABILITY)
+                {
+                    dynamic_ids.push(rec.id.to_ascii_lowercase());
+                    if let Some(sub) = rec.manifest.cli_subcommand.as_deref() {
+                        dynamic_ids.push(sub.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+    }
+    if dynamic_ids.is_empty() {
+        dynamic_ids.push("mcp-hub".to_string());
+    }
+    for id in dynamic_ids {
+        let underscored = id.replace('-', "_");
+        if lower == id
+            || lower == underscored
+            || lower == format!("nexus-{id}")
+            || lower == format!("nexus_{underscored}")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// MCP tool wire prefix registered by the memory plugin (`memory__search`, `memory__get`, ...).
+pub const MEMORY_MCP_TOOL_PREFIX: &str = "memory__";
+
+/// True when `manifest` registers the `memory__` MCP tool family through the `mcp.tools`
+/// extension point (T-1923 Slice 2 conditional legacy service retirement).
+pub fn manifest_provides_memory_mcp_tools(manifest: &PluginManifest) -> bool {
+    manifest.provides.iter().any(|b| {
+        b.point == ExtensionPointKind::McpTools
+            && b.tool_prefix.as_deref() == Some(MEMORY_MCP_TOOL_PREFIX)
+    })
+}
+
+/// True ONLY when an installed plugin declaring `mcp.tools` with `toolPrefix: "memory__"` is
+/// `state == Enabled` in `registry.json` AND (when it declares `storage` + `onEnable`) has its
+/// durable `plugin.migration.completed.<plugin_id>` marker persisted in `nexus.db`.
+///
+/// Fails closed (`false`) if `registry.json` or `nexus.db` cannot be read so the legacy
+/// `nexus-pact-memory-mcp.service` is NEVER retired prematurely while the plugin is disabled or
+/// unmigrated.
+pub fn is_memory_mcp_plugin_enabled_and_migrated(nexus_home: &Path) -> bool {
+    let Ok(registry) = load_registry(nexus_home) else {
+        return false;
+    };
+    let db_path = nexus_home.join("nexus.db");
+    registry.plugins.values().any(|rec| {
+        if rec.state != PluginState::Enabled || !manifest_provides_memory_mcp_tools(&rec.manifest) {
+            return false;
+        }
+        if rec.manifest.storage.is_some() && !rec.manifest.lifecycle.on_enable.is_empty() {
+            matches!(
+                nexus_store::plugin_db::read_plugin_migration_completed_sync(&db_path, &rec.id),
+                Ok(Some(_))
+            )
+        } else {
+            true
+        }
+    })
+}
+
 /// Resolve the directory containing the pinned `operator.pub` key: prefers the enabled
 /// `identities.carrier` plugin's validated `stateDir`, falling back to `<nexus_home>/identities`
 /// for pre-plugin installs.
@@ -1356,6 +1515,19 @@ pub fn gateway_discovery_path(nexus_home: &Path) -> PathBuf {
         }
     }
     nexus_home.join("gateway.json")
+}
+
+/// Resolve the legacy pre-T-1868 Gateway SQLite file path for read-only `.70 -> .71` migration
+/// export (`NEXUS_LEGACY_GATEWAY_DB` override for tests/rehearsals, else `<nexus_home>/gateway.db`).
+/// Centralized inside `plugin_registry` so core daemon handlers never hardcode legacy filenames.
+pub fn legacy_gateway_store_path(nexus_home: &Path) -> PathBuf {
+    if let Ok(raw) = std::env::var("NEXUS_LEGACY_GATEWAY_DB") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    nexus_home.join("gateway.db")
 }
 
 /// Resolution outcome for a repo-checkout Gateway launcher fallback.
@@ -1955,7 +2127,20 @@ pub(crate) fn run_lifecycle_hook_with_env(
     if hook_args.is_empty() {
         return Ok(());
     }
-    let mut cmd = Command::new(binary);
+    let is_js_script = binary
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mjs" | "cjs" | "js"))
+        || crate::gateway_lifecycle::is_node_launcher(binary);
+    let mut cmd = if is_js_script {
+        let node = crate::gateway_lifecycle::resolve_node_for_launcher(binary)
+            .map_err(|e| err_internal(format!("resolve node for lifecycle hook {}: {e}", binary.display())))?;
+        let mut c = Command::new(node);
+        c.arg(binary);
+        c
+    } else {
+        Command::new(binary)
+    };
     cmd.args(hook_args).args(extra_args);
     cmd.env_clear();
     if let Ok(path) = std::env::var("PATH") {
@@ -1975,6 +2160,7 @@ pub(crate) fn run_lifecycle_hook_with_env(
         "DBUS_SESSION_BUS_ADDRESS",
         "NEXUS_ACCOUNTS_SANDBOX_KEY_B64",
         "NEXUS_ACCOUNTS_HOST_HOME",
+        "NEXUS_LEGACY_GATEWAY_DB",
     ] {
         if let Ok(val) = std::env::var(key) {
             cmd.env(key, val);
@@ -2283,6 +2469,7 @@ pub async fn add_plugin(
                 .map(|r| r.installed_at)
                 .unwrap_or(ts),
             updated_at: ts,
+            last_failure: None,
             manifest,
         };
         let plugin_id = record.id.clone();
@@ -2340,11 +2527,13 @@ pub async fn enable_plugin(
     )?;
 
     let prev_state = record.state;
+    let prev_failure = record.last_failure.clone();
     let mut updated = record.clone();
     updated.state = PluginState::Enabled;
     updated.activated_binary = activated_path
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned());
+    updated.last_failure = None;
     updated.updated_at = now();
     registry.plugins.insert(plugin_id.to_string(), updated.clone());
     save_registry(nexus_home, &registry)?;
@@ -2360,13 +2549,20 @@ pub async fn enable_plugin(
             &extra,
         ) {
             // Roll back cleanly: remove activated command shims and restore previous state.
+            // Never flip an already-Enabled plugin to Disabled/Installed (preserves fail-closed fence).
             remove_declared_command_shims(nexus_home, &updated);
-            updated.state = if prev_state == PluginState::Disabled {
-                PluginState::Disabled
-            } else {
-                PluginState::Installed
-            };
+            updated.state = prev_state;
             updated.activated_binary = None;
+            updated.last_failure = if prev_state == PluginState::Enabled {
+                Some(PluginFailureRecord {
+                    reason: hook_err.message.clone(),
+                    phase: "enable".to_string(),
+                    failed_at: now(),
+                    version: updated.manifest.version.clone(),
+                })
+            } else {
+                prev_failure
+            };
             updated.updated_at = now();
             registry.plugins.insert(plugin_id.to_string(), updated);
             let _ = save_registry(nexus_home, &registry);
@@ -2411,6 +2607,7 @@ pub async fn disable_plugin(
 
     record.state = PluginState::Disabled;
     record.activated_binary = None;
+    record.last_failure = None;
     record.updated_at = now();
     registry.plugins.insert(plugin_id.to_string(), record.clone());
     save_registry(nexus_home, &registry)?;
@@ -2644,12 +2841,25 @@ pub fn ensure_bundled_plugins_registered(
     {
         return Ok(Vec::new());
     }
+    let mut registered = Vec::new();
+    // Auto-register (or refresh when enabled and upgraded) the installed Gateway package
+    // (`<runtime>/gateway`, `NEXUS_GATEWAY_PACKAGE_DIR`, or resolved `nexus-gateway`) on
+    // real daemon boot (when `bundled_plugins_root` is None) OR when `NEXUS_GATEWAY_PACKAGE_DIR`
+    // is explicitly set.
+    let explicit_gw_env = std::env::var("NEXUS_GATEWAY_PACKAGE_DIR")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    if bundled_plugins_root.is_none() || explicit_gw_env {
+        if let Some(gw_id) = ensure_installed_gateway_plugin_registered(nexus_home)? {
+            registered.push(gw_id);
+        }
+    }
     let Some(root) = resolve_bundled_plugins_root(bundled_plugins_root) else {
-        return Ok(Vec::new());
+        return Ok(registered);
     };
     let root_meta = match fs::symlink_metadata(&root) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(registered),
         Err(e) => {
             return Err(err_internal(format!(
                 "cannot inspect bundled plugins dir {}: {e}",
@@ -2681,11 +2891,10 @@ pub fn ensure_bundled_plugins_registered(
     }
     subdirs.sort();
     if subdirs.is_empty() {
-        return Ok(Vec::new());
+        return Ok(registered);
     }
 
     let mut registry = load_registry(nexus_home)?;
-    let mut registered = Vec::new();
 
     for entry_dir in subdirs {
         let Some(manifest) = load_or_synthesize_bundled_manifest(&entry_dir)? else {
@@ -2775,6 +2984,7 @@ pub fn ensure_bundled_plugins_registered(
             activated_binary,
             installed_at: ts,
             updated_at: ts,
+            last_failure: None,
             manifest,
         };
         registry.plugins.insert(plugin_id.clone(), record);
@@ -2783,6 +2993,191 @@ pub fn ensure_bundled_plugins_registered(
     }
 
     Ok(registered)
+}
+
+fn is_valid_gateway_package_dir(dir: &Path) -> bool {
+    let manifest_tpl = dir.join("nexus-plugin.json.template");
+    let manifest_json = dir.join(PLUGIN_MANIFEST_FILENAME);
+    let has_manifest = fs::symlink_metadata(&manifest_tpl)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        || fs::symlink_metadata(&manifest_json)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file());
+    if !has_manifest {
+        return false;
+    }
+    let script = dir.join("scripts").join("nexus-gateway.mjs");
+    let headless = dir.join("dist-gateway").join("headless.mjs");
+    fs::symlink_metadata(&script)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        && fs::symlink_metadata(&headless)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+}
+
+fn gateway_package_dir_from_script(script: &Path) -> Option<PathBuf> {
+    let resolved = fs::canonicalize(script).unwrap_or_else(|_| script.to_path_buf());
+    let parent = resolved.parent()?;
+    let root = parent.parent()?;
+    if is_valid_gateway_package_dir(root) {
+        return Some(root.to_path_buf());
+    }
+    let nested = root
+        .join("node_modules")
+        .join("@egregore")
+        .join("nexus-gateway");
+    if is_valid_gateway_package_dir(&nested) {
+        return Some(fs::canonicalize(&nested).unwrap_or(nested));
+    }
+    None
+}
+
+/// Discover the installed Gateway package directory for plugin auto-registration on daemon boot:
+/// 1. `NEXUS_GATEWAY_PACKAGE_DIR` (explicit override for tests/rehearsals)
+/// 2. `<runtime>/gateway` sibling of `<runtime>/bin/nexus` (standard `.71` packaged layout)
+/// 3. Installed launcher from `resolve_installed_gateway()` (`NEXUS_GATEWAY_BIN`, `PATH`, checkout)
+pub(crate) fn resolve_installed_gateway_package_dir() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("NEXUS_GATEWAY_PACKAGE_DIR") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let explicit = PathBuf::from(trimmed);
+            let canonical = fs::canonicalize(&explicit).unwrap_or(explicit);
+            if is_valid_gateway_package_dir(&canonical) {
+                return Some(canonical);
+            }
+            return None;
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let canonical = fs::canonicalize(&exe).unwrap_or(exe);
+        if let Some(runtime_root) = canonical.parent().and_then(Path::parent) {
+            let sibling_gateway = runtime_root.join("gateway");
+            if is_valid_gateway_package_dir(&sibling_gateway) {
+                return Some(fs::canonicalize(&sibling_gateway).unwrap_or(sibling_gateway));
+            }
+        }
+    }
+    if let Ok(installation) = crate::gateway_lifecycle::resolve_installed_gateway() {
+        if let Some(first_arg) = installation.args.first() {
+            if let Some(dir) = gateway_package_dir_from_script(Path::new(first_arg)) {
+                return Some(dir);
+            }
+        }
+        if let Some(dir) = gateway_package_dir_from_script(&installation.executable) {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+/// Auto-register or refresh the installed `@egregore/nexus-gateway` package as a verified v2
+/// storage plugin in `$NEXUS_HOME/plugins/registry.json` (`<runtime>/gateway`,
+/// `NEXUS_GATEWAY_PACKAGE_DIR`, or installed `nexus-gateway`).
+///
+/// Non-destructive: never re-enables a plugin an operator explicitly disabled/removed, and pins
+/// exact SHA-256 digests of both `scripts/nexus-gateway.mjs` and `dist-gateway/headless.mjs`.
+fn ensure_installed_gateway_plugin_registered(
+    nexus_home: &Path,
+) -> Result<Option<String>, ContractError> {
+    let Some(pkg_dir) = resolve_installed_gateway_package_dir() else {
+        return Ok(None);
+    };
+    let manifest_path = if pkg_dir.join(PLUGIN_MANIFEST_FILENAME).is_file() {
+        pkg_dir.join(PLUGIN_MANIFEST_FILENAME)
+    } else {
+        pkg_dir.join("nexus-plugin.json.template")
+    };
+    let meta = fs::symlink_metadata(&manifest_path).map_err(|e| {
+        err_internal(format!(
+            "cannot inspect Gateway plugin manifest {}: {e}",
+            manifest_path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(err_invalid(format!(
+            "Gateway plugin manifest {} must be a regular non-symlink file",
+            manifest_path.display()
+        )));
+    }
+    let bytes = read_regular_file_bounded(&manifest_path, MAX_MANIFEST_BYTES)?;
+    let mut manifest: PluginManifest = serde_json::from_slice(&bytes).map_err(|e| {
+        err_invalid(format!(
+            "invalid Gateway plugin manifest {}: {e}",
+            manifest_path.display()
+        ))
+    })?;
+    let bin_rel = validate_relative_path(&manifest.binary)?;
+    let bin_path = pkg_dir.join(&bin_rel);
+    let headless_rel = Path::new("dist-gateway/headless.mjs");
+    let headless_path = pkg_dir.join(headless_rel);
+    for required in [&bin_path, &headless_path] {
+        let m = fs::symlink_metadata(required).map_err(|e| {
+            err_internal(format!(
+                "cannot inspect Gateway runtime file {}: {e}",
+                required.display()
+            ))
+        })?;
+        if m.file_type().is_symlink() || !m.file_type().is_file() {
+            return Err(err_invalid(format!(
+                "Gateway runtime file {} must be a regular non-symlink file",
+                required.display()
+            )));
+        }
+    }
+    let bin_digest = sha256_file(&bin_path)?;
+    let headless_digest = sha256_file(&headless_path)?;
+    let mut files = BTreeMap::new();
+    files.insert(bin_rel.to_string_lossy().replace('\\', "/"), bin_digest);
+    files.insert("dist-gateway/headless.mjs".to_string(), headless_digest);
+    manifest.files = files;
+    validate_manifest(&manifest)?;
+
+    let mut registry = load_registry(nexus_home)?;
+    let pkg_dir_str = pkg_dir.to_string_lossy().into_owned();
+    let state_dir = manifest
+        .state_dir
+        .clone()
+        .unwrap_or_else(|| manifest.id.clone());
+    validate_state_dir_name(&state_dir)?;
+
+    if let Some(existing) = registry.plugins.get(&manifest.id) {
+        // Respect explicit operator disable/remove/uninstall choices.
+        if existing.state != PluginState::Enabled {
+            return Ok(None);
+        }
+        // Already up to date (exact install_dir and manifest match).
+        if existing.install_dir == pkg_dir_str && existing.manifest == manifest {
+            return Ok(None);
+        }
+        let mut updated = existing.clone();
+        updated.install_dir = pkg_dir_str;
+        updated.state_dir = state_dir;
+        updated.manifest = manifest.clone();
+        updated.updated_at = now();
+        updated.last_failure = None;
+        registry.plugins.insert(manifest.id.clone(), updated);
+        save_registry(nexus_home, &registry)?;
+        return Ok(Some(manifest.id));
+    }
+
+    if check_enable_conflicts(&registry, &manifest).is_err() {
+        return Ok(None);
+    }
+
+    let ts = now();
+    let plugin_id = manifest.id.clone();
+    let record = PluginRecord {
+        id: plugin_id.clone(),
+        state: PluginState::Enabled,
+        state_dir,
+        install_dir: pkg_dir_str,
+        activated_binary: None,
+        installed_at: ts,
+        updated_at: ts,
+        last_failure: None,
+        manifest,
+    };
+    registry.plugins.insert(plugin_id.clone(), record);
+    save_registry(nexus_home, &registry)?;
+    Ok(Some(plugin_id))
 }
 
 #[cfg(test)]
@@ -3032,6 +3427,7 @@ mod tests {
                 activated_binary: None,
                 installed_at: 1,
                 updated_at: 1,
+                last_failure: None,
                 manifest: PluginManifest {
                     schema_version: 2,
                     id: "custom-carrier".to_string(),

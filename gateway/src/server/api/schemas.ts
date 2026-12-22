@@ -444,6 +444,17 @@ export const systemIdentityEnsureSchema = z.object({
   }).strict(),
 }).strict();
 
+/** PUT /auth/identity-policy → local.auth.identity_policy.set (T-1241 Slice 3, Lens/operator-only). */
+export const identityPolicyPatchSchema = z.object({
+  enforceProcessAncestry: z.boolean().optional(),
+  enforceSessionKeyProof: z.boolean().optional(),
+  enforceOperatorTty: z.boolean().optional(),
+  enforceProvenanceKind: z.boolean().optional(),
+}).strict().refine(
+  (v) => Object.keys(v).length > 0,
+  { message: "identity policy patch must specify at least one enforcement switch" },
+);
+
 /** POST /admin/channel → admin.channel */
 export const channelSchema = z.object({
   op: channelOpSchema,
@@ -1346,6 +1357,35 @@ export const mcpGrantResetSchema = z
     agent: z.string().trim().min(1).max(128),
     target: z.string().trim().min(1).max(160).optional(),
     expectedRevision: z.number().int().min(0).optional(),
+  })
+  .strict();
+
+/** POST /mcp/grants/global — enable or disable a provider or single tool globally at the Hub. */
+export const mcpGrantSetGlobalSchema = z
+  .object({
+    target: z.string().trim().min(1).max(160),
+    enabled: z.boolean(),
+    note: z.string().max(256).optional(),
+    expectedRevision: z.number().int().min(0).optional(),
+  })
+  .strict();
+
+/** POST /mcp/grants/migrate-authority — snapshot + import role/launchConfig grants into Hub. */
+export const mcpGrantMigrateAuthoritySchema = z
+  .object({
+    externalGrants: z
+      .array(
+        z
+          .object({
+            agent: z.string().trim().min(1).max(128),
+            target: z.string().trim().min(1).max(160),
+            effect: z.enum(["allow", "deny"]),
+            source: z.string().trim().min(1).max(128).optional(),
+          })
+          .strict(),
+      )
+      .max(2000)
+      .optional(),
   })
   .strict();
 

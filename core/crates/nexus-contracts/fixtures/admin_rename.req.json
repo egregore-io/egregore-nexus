@@ -4,6 +4,6 @@
   "method": "admin.rename",
   "params": {
     "source": "s_staged",
-    "target": "runner"
+    "target": "worker"
   }
 }

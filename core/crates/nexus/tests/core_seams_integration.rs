@@ -14,7 +14,6 @@ use nexus_contracts::{
     codes, AgentId, DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, DaemonIpcResponse, Kind,
     Locality, SendRequest, SendTarget, SessionId, Tier, DAEMON_IPC_PROTOCOL_VERSION,
 };
-use nexus_mcp_hub::tokens::{IssueTokenRequest, TokenRegistry};
 use nexus_store::repos::{
     canonical_tier_message, operator_key_fingerprint, Agents, DeliveryObligations, DeveloperEvents,
     Inbox, NewAgent, NewSession, Sessions, SignedTierPayload,
@@ -543,36 +542,6 @@ async fn seam3_live_tier_downgrade_key_revocation_and_seam4_lifecycle_cursor() {
     )
     .await;
     assert_eq!(denied.error.as_ref().map(|e| e.code), Some(codes::FORBIDDEN));
-
-    // 4. Seam 3 in McpHub TokenRegistry: revoke_by_agent_key + update_agent_tier
-    let tokens = TokenRegistry::new("test-node");
-    let issued = tokens
-        .issue_with_identity(
-            IssueTokenRequest {
-                agent_id: agent_id.into(),
-                session_id: "s_b1".into(),
-                incarnation_id: "inc_1".into(),
-                name: "beta".into(),
-                project: "default".into(),
-                role: "agent".into(),
-                harness: Some("claude".into()),
-                client_key: Some("ck_beta".into()),
-            },
-            Some("agent".into()),
-            Some("privileged".into()),
-            Some(1),
-            Some("key_1".into()),
-        )
-        .unwrap();
-    assert!(tokens.verify(&issued.token).is_some());
-    assert_eq!(tokens.update_agent_tier(agent_id, "restricted", 2).unwrap(), 1);
-    assert_eq!(tokens.verify(&issued.token).unwrap().tier, "restricted");
-    // Upgrade back restricted -> agent (v3) updates live token tier as well (Finding 2b).
-    assert_eq!(tokens.update_agent_tier(agent_id, "agent", 3).unwrap(), 1);
-    assert_eq!(tokens.verify(&issued.token).unwrap().tier, "agent");
-    assert_eq!(tokens.verify(&issued.token).unwrap().tier_version, 3);
-    assert_eq!(tokens.revoke_by_agent_key(agent_id, "key_1").unwrap().len(), 1);
-    assert!(tokens.verify(&issued.token).is_none());
 
     // Upgrade back restricted (v2) -> agent (v3) via daemon IPC update_auth
     let up3 = ipc_query(

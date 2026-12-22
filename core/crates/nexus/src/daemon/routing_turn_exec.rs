@@ -803,6 +803,16 @@ impl AgentTurnExecutionPort for RoutingTurnExec {
         }
     }
 
+    fn check_prompt_readiness(&self, recipient: &SessionId) -> nexus_contracts::PromptReadiness {
+        if let Some(backend) = self.app_server(recipient) {
+            backend.check_prompt_readiness(recipient)
+        } else if self.pty.is_bound(recipient) {
+            self.pty.check_prompt_readiness(recipient)
+        } else {
+            self.acp.check_prompt_readiness(recipient)
+        }
+    }
+
     fn active_turn_sessions(&self) -> Vec<SessionId> {
         let mut sessions = Vec::new();
         for transport in self.all_transports() {
@@ -1539,6 +1549,131 @@ mod tests {
         assert!(
             !router.is_idle_for_queue(&busy_sid),
             "non-idle ACP session must remain false"
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_pid_only_prompt_readiness_is_unknown_and_bound_channel_is_ready() {
+        use nexus_contracts::PromptReadiness;
+        use nexus_harness_codex::app_server::CodexAppServerClient;
+
+        let codex = CodexAppServerTransport::new();
+        let sid_pid_only = SessionId("s_codex_pid_only_readiness".into());
+        let sid_bound = SessionId("s_codex_bound_readiness".into());
+
+        // PID-only (live app-server process, no bound channel): must be Unknown, NEVER Ready.
+        codex.mark_live_with_pid(sid_pid_only.clone(), std::process::id());
+
+        let (sock, _calls) = test_support::spawn_fake_server("readiness", "codex-bound").await;
+        let client = Arc::new(
+            CodexAppServerClient::connect(&sock, "nexus-readiness")
+                .await
+                .expect("client connect"),
+        );
+        codex.bind(sid_bound.clone(), client, "thread-readiness".into());
+
+        let router = RoutingTurnExec::new(
+            codex.clone(),
+            PtyTransport::default(),
+            Arc::new(FakeAcp::with_liveness(Some(true))),
+        );
+
+        assert_eq!(
+            router.check_prompt_readiness(&sid_pid_only),
+            PromptReadiness::Unknown("app_server_pid_only_unbound".into()),
+            "PID-only Codex runtime without a bound channel must report Unknown, not Ready"
+        );
+        assert_eq!(
+            router.check_prompt_readiness(&sid_bound),
+            PromptReadiness::Ready,
+            "bound Codex runtime with open JSON-RPC channel must report Ready"
+        );
+
+        // Unbinding the channel while the PID stays live drops readiness back to Unknown.
+        codex.mark_live_with_pid(sid_bound.clone(), std::process::id());
+        codex.unbind(&sid_bound);
+        assert_eq!(
+            router.check_prompt_readiness(&sid_bound),
+            PromptReadiness::Unknown("app_server_pid_only_unbound".into()),
+            "unbound Codex session with only a live PID must not remain Ready"
+        );
+        codex.unmark_live(&sid_bound);
+        assert_eq!(
+            codex.check_prompt_readiness(&sid_bound),
+            PromptReadiness::NotReady("app_server_not_bound".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn real_acp_agent_prompt_readiness_routes_ready_through_routing_turn_exec() {
+        use nexus_agent::{Adapter, AdapterRegistry, Agent, MockAdapter};
+        use nexus_contracts::{HarnessId, PromptReadiness};
+        use nexus_store::Store;
+
+        // An un-instrumented AgentTurnExecutionPort default maps Healthy -> Unknown.
+        let fallback_router = RoutingTurnExec::new(
+            CodexAppServerTransport::new(),
+            PtyTransport::default(),
+            Arc::new(FakeAcp::with_liveness(Some(true))),
+        );
+        assert_eq!(
+            fallback_router.check_prompt_readiness(&SessionId("s_uninstrumented".into())),
+            PromptReadiness::Unknown("no_positive_prompt_evidence".into())
+        );
+
+        // Real nexus_agent::Agent wired as RoutingTurnExec's ACP port reports positive Ready
+        // once a live session is opened, and NotReady before registration or after detach.
+        let store = Arc::new(Store::open(":memory:").await.unwrap());
+        store.migrate().await.unwrap();
+        let events: Arc<dyn EventSink> = Arc::new(RecordingEvents::default());
+        let identity: Arc<dyn nexus_contracts::IdentityPort> = Arc::new(
+            nexus_identity::Identity::new(
+                store.clone(),
+                events.clone(),
+                &nexus_common::Config::default(),
+            ),
+        );
+        let mut registry = AdapterRegistry::new();
+        registry.register(
+            &HarnessId::new("claude").unwrap(),
+            Arc::new(|_| Arc::new(MockAdapter::new()) as Arc<dyn Adapter>),
+        );
+        let agent = Arc::new(Agent::new(registry, identity, events));
+        let router = RoutingTurnExec::new(
+            CodexAppServerTransport::new(),
+            PtyTransport::default(),
+            agent.clone(),
+        );
+
+        let sid = SessionId("s_real_acp_ready".into());
+        assert_eq!(
+            router.check_prompt_readiness(&sid),
+            PromptReadiness::NotReady("acp_session_not_registered".into())
+        );
+
+        agent
+            .open_session_for(
+                sid.clone(),
+                "acp-ready-agent",
+                "default",
+                HarnessId::new("claude").unwrap(),
+                Some("/tmp".into()),
+                Vec::new(),
+                None,
+            )
+            .await
+            .expect("open live ACP session");
+
+        assert_eq!(
+            router.check_prompt_readiness(&sid),
+            PromptReadiness::Ready,
+            "healthy live headless ACP session must report Ready through RoutingTurnExec"
+        );
+
+        assert!(agent.detach_session(&sid, false).await);
+        assert_eq!(
+            router.check_prompt_readiness(&sid),
+            PromptReadiness::NotReady("acp_session_not_registered".into())
         );
     }
 }

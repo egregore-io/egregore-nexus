@@ -231,7 +231,7 @@ describe("Gateway push events", () => {
       };
     }
 
-    return { baseUrl, dispatchV1, fetchHandler, connectWs };
+    return { baseUrl, dispatchApi, fetchHandler, connectWs };
   }
 
   describe("1. agent.lifecycle push event", () => {

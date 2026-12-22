@@ -309,7 +309,7 @@ export class HotCacheStore extends EventEmitter {
       const chunkId = formatChunkId(this.epoch, 1);
       const db = new DatabaseSync(":memory:");
       db.exec(`
-        CREATE TABLE gateway_hotcache_events (
+        CREATE TABLE events (
           seq           INTEGER PRIMARY KEY,
           lane_key      TEXT NOT NULL,
           event_kind    TEXT NOT NULL,
@@ -317,11 +317,11 @@ export class HotCacheStore extends EventEmitter {
           created_ms    INTEGER NOT NULL,
           payload       BLOB NOT NULL
         );
-        CREATE INDEX idx_gateway_hotcache_events_lane_seq ON gateway_hotcache_events(lane_key, seq);
+        CREATE INDEX idx_events_lane_seq ON events(lane_key, seq);
       `);
       this.activeDb = db;
       this.insertStmt = db.prepare(
-        "INSERT INTO gateway_hotcache_events (seq, lane_key, event_kind, invocation_id, created_ms, payload) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO events (seq, lane_key, event_kind, invocation_id, created_ms, payload) VALUES (?, ?, ?, ?, ?, ?)",
       );
       this.chunks.push({
         chunkId,
@@ -647,7 +647,7 @@ export class HotCacheStore extends EventEmitter {
         const ro = new DatabaseSync(item.path, { readOnly: true, timeout: 5000 });
         try {
           const row = ro.prepare(
-            "SELECT MIN(seq) AS min_seq, MAX(seq) AS max_seq, COUNT(*) AS cnt, MIN(created_ms) AS min_ms, MAX(created_ms) AS max_ms FROM gateway_hotcache_events",
+            "SELECT MIN(seq) AS min_seq, MAX(seq) AS max_seq, COUNT(*) AS cnt, MIN(created_ms) AS min_ms, MAX(created_ms) AS max_ms FROM events",
           ).get() as Record<string, unknown> | undefined;
           const rowCount = Number(row?.cnt ?? 0);
           const minSeq = rowCount > 0 ? Number(row?.min_seq ?? 0) : 0;
@@ -693,11 +693,11 @@ export class HotCacheStore extends EventEmitter {
         PRAGMA busy_timeout = 5000;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
-        PRAGMA cache_size = -32768;
+        PRAGMA cache_size = -4096;
       `);
       if (createSchema) {
         db.exec(`
-          CREATE TABLE IF NOT EXISTS gateway_hotcache_events (
+          CREATE TABLE IF NOT EXISTS events (
             seq           INTEGER PRIMARY KEY,
             lane_key      TEXT NOT NULL,
             event_kind    TEXT NOT NULL,
@@ -705,13 +705,13 @@ export class HotCacheStore extends EventEmitter {
             created_ms    INTEGER NOT NULL,
             payload       BLOB NOT NULL
           );
-          CREATE INDEX IF NOT EXISTS idx_gateway_hotcache_events_lane_seq ON gateway_hotcache_events(lane_key, seq);
+          CREATE INDEX IF NOT EXISTS idx_events_lane_seq ON events(lane_key, seq);
         `);
       }
       enforcePrivateSqliteFiles(chunkPath);
       this.activeDb = db;
       this.insertStmt = db.prepare(
-        "INSERT INTO gateway_hotcache_events (seq, lane_key, event_kind, invocation_id, created_ms, payload) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO events (seq, lane_key, event_kind, invocation_id, created_ms, payload) VALUES (?, ?, ?, ?, ?, ?)",
       );
     } catch (error) {
       try { db.close(); } catch { /* ignore */ }
@@ -1160,7 +1160,7 @@ export class HotCacheStore extends EventEmitter {
       }
     }
     const ro = new DatabaseSync(chunk.path, { readOnly: true, timeout: 5000 });
-    ro.exec("PRAGMA query_only = ON; PRAGMA cache_size = -8192;");
+    ro.exec("PRAGMA query_only = ON; PRAGMA cache_size = -2048;");
     let handles = this.readOnlyHandles.get(chunkId);
     if (!handles) {
       handles = new Set();
@@ -1213,10 +1213,10 @@ export class HotCacheStore extends EventEmitter {
       const active = this.chunks[0]!;
       const rawRows = options.laneKey
         ? this.activeDb.prepare(
-            "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM gateway_hotcache_events WHERE lane_key = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+            "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM events WHERE lane_key = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
           ).all(options.laneKey, options.afterSeq, limit)
         : this.activeDb.prepare(
-            "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM gateway_hotcache_events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+            "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
           ).all(options.afterSeq, limit);
       for (const raw of rawRows as Array<Record<string, unknown>>) {
         const laneKey = String(raw.lane_key);
@@ -1243,10 +1243,10 @@ export class HotCacheStore extends EventEmitter {
       try {
         const rawRows = options.laneKey
           ? ro.prepare(
-              "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM gateway_hotcache_events WHERE lane_key = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
+              "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM events WHERE lane_key = ? AND seq > ? ORDER BY seq ASC LIMIT ?",
             ).all(options.laneKey, options.afterSeq, remaining)
           : ro.prepare(
-              "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM gateway_hotcache_events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
+              "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
             ).all(options.afterSeq, remaining);
         for (const raw of rawRows as Array<Record<string, unknown>>) {
           const laneKey = String(raw.lane_key);
@@ -1280,7 +1280,7 @@ export class HotCacheStore extends EventEmitter {
       if (!this.activeDb) return out;
       const active = this.chunks[0]!;
       const stmt = this.activeDb.prepare(
-        "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM gateway_hotcache_events WHERE seq = ?",
+        "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM events WHERE seq = ?",
       );
       for (const ref of refs) {
         const raw = stmt.get(ref.seq) as Record<string, unknown> | undefined;
@@ -1311,7 +1311,7 @@ export class HotCacheStore extends EventEmitter {
       const ro = this.openReadOnlyChunk(chunkId);
       try {
         const stmt = ro.prepare(
-          "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM gateway_hotcache_events WHERE seq = ?",
+          "SELECT seq, lane_key, event_kind, invocation_id, created_ms, payload FROM events WHERE seq = ?",
         );
         for (const seq of seqs) {
           const raw = stmt.get(seq) as Record<string, unknown> | undefined;

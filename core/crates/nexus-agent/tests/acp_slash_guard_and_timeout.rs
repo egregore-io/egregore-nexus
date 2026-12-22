@@ -201,9 +201,9 @@ fn classify_acp_slash_prompt_handles_bare_unknown_known_and_paths() {
         AcpSlashPromptDecision::EscapedPlainText("\\/ hello".to_string())
     );
     assert_eq!(
-        classify_acp_slash_prompt("/home/developer/foo.rs please check", Some(&advertised)),
+        classify_acp_slash_prompt("/home/operator/foo.rs please check", Some(&advertised)),
         AcpSlashPromptDecision::EscapedPlainText(
-            "\\/home/developer/foo.rs please check".to_string()
+            "\\/home/operator/foo.rs please check".to_string()
         )
     );
     assert_eq!(
@@ -226,7 +226,7 @@ fn classify_acp_slash_prompt_handles_bare_unknown_known_and_paths() {
     );
 
     // Normal text containing Unix paths -> pass through verbatim
-    let normal_with_paths = "Please inspect /home/developer/foo.rs and /etc/hosts";
+    let normal_with_paths = "Please inspect /home/operator/foo.rs and /etc/hosts";
     assert_eq!(
         classify_acp_slash_prompt(normal_with_paths, Some(&advertised)),
         AcpSlashPromptDecision::PassThrough(normal_with_paths.to_string())
@@ -327,7 +327,7 @@ async fn acp_engine_guards_bare_and_unadvertised_slash_while_preserving_known_co
     }
 
     // 4. Normal text with Unix paths -> passed through verbatim.
-    let path_msg = "Check /home/developer/foo.rs and /etc/hosts";
+    let path_msg = "Check /home/operator/foo.rs and /etc/hosts";
     {
         let (fence, _) = TestFence::new();
         let (scope, done_rx) = CaptureScope::new();

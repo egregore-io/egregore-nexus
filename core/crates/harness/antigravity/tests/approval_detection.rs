@@ -31,7 +31,7 @@ const IDLE_COMPOSER_SCREEN: &str = r#"
 ────────────────────────────────────────
 "#;
 
-/// Prism's exact R1/P1 counterexample: historical approval banner + footer retained in scrollback
+/// Exact counterexample: historical approval banner + footer retained in scrollback
 /// above a live ordinary `> ` composer box.
 const HISTORICAL_APPROVAL_ABOVE_COMPOSER: &str = concat!(
     "\n",
@@ -625,7 +625,7 @@ fn detects_agy_1518_idle_parent_blocked_subagent_bar_and_rejects_non_blocked_or_
     );
 }
 
-/// Exact live `agy 1.5.18` MCP tool-call permission prompt captured by Owner: omits
+/// Exact live `agy 1.5.18` MCP tool-call permission prompt captured from live session: omits
 /// `"Requesting permission for:"` and uses category header `MCP` + `<server>/<tool>` +
 /// `Allow calling this tool?`.
 const AGY_1518_MCP_DIRECT_MENU_SCREEN: &str = concat!(
@@ -1002,7 +1002,7 @@ const AGY_1518_MCP_CAPTURED_120X40_SCREEN: &str = concat!(
     "  Antigravity CLI 1.5.18\n",
     "  user@example.com (Google AI Ultra)\n",
     "  Gemini 4 Neon (High)\n",
-    "  /tmp/t118-r8b-agy-mcp-e2e/nexus-home/agents/a_s_01234567ef4fffae63b654002d65547b/sessions/s_a0272dc791bf45b097cbf26766\n",
+    "  /tmp/t118-r8b-agy-mcp-e2e/nexus-home/agents/a_s_00000000000000000000000000000001/sessions/s_00000000000000000000000000\n",
     "\n",
     "────────────────────────────────────────────────────────────\n",
     "> Reply with the single word WARMUP_OK and do not call any tools.\n",
@@ -1010,25 +1010,25 @@ const AGY_1518_MCP_CAPTURED_120X40_SCREEN: &str = concat!(
     "  WARMUP_OK\n",
     "\n",
     "────────────────────────────────────────────────────────────\n",
-    "> Call your MCP tool \"dm\" on server \"nexus-bridge-s_a0272dc791bf45b097cbf26766331c3e_nexus-bus\" directly using\n",
+    "> Call your MCP tool \"dm\" on server \"nexus-bridge-s_00000000000000000000000000000001_nexus-bus\" directly using\n",
     "  call_mcp_tool right now with arguments {\"to\": \"peer-receiver\", \"message\": \"T118_MCP_APPROVE_OK\"}. Do NOT run\n",
     "  run_command or any shell command; invoke call_mcp_tool directly.\n",
     "\n",
-    "● Calling ed P tool (nexus-bridge-s_a0272dc791bf45b097cbf26766331c3e_nexus-bus/dm) (ctrl+o to expand)\n",
+    "● Calling ed P tool (nexus-bridge-s_00000000000000000000000000000001_nexus-bus/dm) (ctrl+o to expand)\n",
     "\n",
     "MCP\n",
     "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────\n",
     "\n",
-    "nexus-bridge-s_a0272dc791bf45b097cbf26766331c3e_nexus-bus/dm\n",
+    "nexus-bridge-s_00000000000000000000000000000001_nexus-bus/dm\n",
     "\n",
     "Allow calling this tool?\n",
     "> 1. Yes, allow tool call\n",
-    "  2. Yes, and always allow tool 'nexus-bridge-s_a0272dc791bf45b097cbf26766331c3e_nexus-bus/dm' in this conversation\n",
-    "  3. Yes, and always allow tool 'nexus-bridge-s_a0272dc791bf45b097cbf26766331c3e_nexus-bus/dm' (Persist to\n",
+    "  2. Yes, and always allow tool 'nexus-bridge-s_00000000000000000000000000000001_nexus-bus/dm' in this conversation\n",
+    "  3. Yes, and always allow tool 'nexus-bridge-s_00000000000000000000000000000001_nexus-bus/dm' (Persist to\n",
     "settings.json)\n",
     "  4. No, deny tool call\n",
-    "  5. No, and always deny tool 'nexus-bridge-s_a0272dc791bf45b097cbf26766331c3e_nexus-bus/dm' in this conversation\n",
-    "  6. No, and always deny tool 'nexus-bridge-s_a0272dc791bf45b097cbf26766331c3e_nexus-bus/dm' (Persist to settings.json)\n",
+    "  5. No, and always deny tool 'nexus-bridge-s_00000000000000000000000000000001_nexus-bus/dm' in this conversation\n",
+    "  6. No, and always deny tool 'nexus-bridge-s_00000000000000000000000000000001_nexus-bus/dm' (Persist to settings.json)\n",
     "\n",
     "  ↑/↓ Navigate · tab Amend\n",
     "esc to cancel                                                                        accept-edits · Gemini 4 Neon · high\n",
@@ -1043,7 +1043,7 @@ fn detects_captured_120x40_agy_1518_mcp_screen_with_divider_and_col0_wrap() {
     assert_eq!(detected.tool, "MCP");
     assert_eq!(
         detected.command.as_deref(),
-        Some("nexus-bridge-s_a0272dc791bf45b097cbf26766331c3e_nexus-bus/dm")
+        Some("nexus-bridge-s_00000000000000000000000000000001_nexus-bus/dm")
     );
     assert!(
         !detected.command.as_deref().unwrap_or("").contains('─'),
@@ -1083,7 +1083,7 @@ fn detects_captured_120x40_agy_1518_mcp_screen_with_divider_and_col0_wrap() {
     );
     let record_json = serde_json::to_string(&hook_record).unwrap();
     assert!(
-        !record_json.contains("nexus-bridge-s_a0272dc791bf45b097cbf26766331c3e_nexus-bus/dm"),
+        !record_json.contains("nexus-bridge-s_00000000000000000000000000000001_nexus-bus/dm"),
         "HarnessHookRecord must remain body-free: {record_json}"
     );
     assert_eq!(hook_record.payload["approvalKind"], "direct_menu");
@@ -1091,11 +1091,11 @@ fn detects_captured_120x40_agy_1518_mcp_screen_with_divider_and_col0_wrap() {
     assert_eq!(perm_req.options.len(), 2);
     assert_eq!(
         acp_params["toolCall"]["title"],
-        "MCP: nexus-bridge-s_a0272dc791bf45b097cbf26766331c3e_nexus-bus/dm"
+        "MCP: nexus-bridge-s_00000000000000000000000000000001_nexus-bus/dm"
     );
     assert_eq!(
         acp_params["toolCall"]["rawInput"]["command"],
-        "nexus-bridge-s_a0272dc791bf45b097cbf26766331c3e_nexus-bus/dm"
+        "nexus-bridge-s_00000000000000000000000000000001_nexus-bus/dm"
     );
 
     let rpc = json!({
@@ -1155,7 +1155,7 @@ fn agy_1518_category_divider_negative_controls_fail_closed() {
         "────────────────────────────────────────────────────────────────────────────────\n",
         "────────────────────────────────────────────────────────────────────────────────\n",
         "\n",
-        "nexus-bridge-s_a0272dc791bf45b097cbf26766331c3e_nexus-bus/dm\n",
+        "nexus-bridge-s_00000000000000000000000000000001_nexus-bus/dm\n",
         "\n",
         "Allow calling this tool?\n",
         "> 1. Yes, allow tool call\n",
@@ -1174,7 +1174,7 @@ fn agy_1518_category_divider_negative_controls_fail_closed() {
         "Tool Summary\n",
         "────────────────────────────────────────────────────────────────────────────────\n",
         "\n",
-        "nexus-bridge-s_a0272dc791bf45b097cbf26766331c3e_nexus-bus/dm\n",
+        "nexus-bridge-s_00000000000000000000000000000001_nexus-bus/dm\n",
         "\n",
         "Allow calling this tool?\n",
         "> 1. Yes, allow tool call\n",
@@ -1201,7 +1201,7 @@ fn agy_1518_category_divider_negative_controls_fail_closed() {
     // 5. Horizontal divider appearing AFTER payload instead of directly beneath `MCP` -> None.
     let divider_after_payload = concat!(
         "MCP\n",
-        "nexus-bridge-s_a0272dc791bf45b097cbf26766331c3e_nexus-bus/dm\n",
+        "nexus-bridge-s_00000000000000000000000000000001_nexus-bus/dm\n",
         "────────────────────────────────────────────────────────────────────────────────\n",
         "extra-line\n",
         "\n",
@@ -1585,7 +1585,7 @@ fn detects_tall_diff_when_top_header_scrolled_off_viewport_and_rejects_fenced_or
         "historical edit prompt above ordinary composer MUST fail closed"
     );
 
-    // Negative 4 (vector hold): Headerless non-file-diff questions (`Run this command?` /
+    // Negative 4 (negative case): Headerless non-file-diff questions (`Run this command?` /
     // `Do you want to proceed?`) MUST NOT enter ScrolledOffTop even with preview lines above.
     for (question, opt1) in [
         ("Run this command?", "Yes, run command"),
@@ -1600,7 +1600,7 @@ fn detects_tall_diff_when_top_header_scrolled_off_viewport_and_rejects_fenced_or
         );
     }
 
-    // Negative 5 (vector hold): Headerless file-edit question with plain prose (no diff markers and
+    // Negative 5 (negative case): Headerless file-edit question with plain prose (no diff markers and
     // no `f full diff` footer) MUST fail closed even when `!in_fence`.
     let headerless_prose_no_diff = concat!(
         "Discussion of proposed changes\n",
@@ -1618,7 +1618,7 @@ fn detects_tall_diff_when_top_header_scrolled_off_viewport_and_rejects_fenced_or
         "headerless file question without diff markers or `full diff` MUST fail closed"
     );
 
-    // Negative 6 (vector hold): Enclosing unclosed prose code fence containing diff-like lines
+    // Negative 6 (negative case): Enclosing unclosed prose code fence containing diff-like lines
     // inside the fence (no diff markers BEFORE the opening fence) MUST fail closed even with
     // `f full diff` in the footer!
     let prose_fence_with_diff_inside = concat!(
@@ -1666,7 +1666,7 @@ fn detects_tall_diff_when_top_header_scrolled_off_viewport_and_rejects_fenced_or
 fn detects_exact_live_captured_agy_1520_pending_edit_and_scrolled_off_numbered_diff() {
     // Exact byte-for-byte live `agy 1.5.20` `edit_file` screen captured from tmux E2E.
     let live_pending_edit = concat!(
-        "○ Thought for 4.8s (I'm looking at a request from operator, coming thro...)\n",
+        "○ Thought for 4.8s (I'm looking at a request from sampleperson, coming thro...)\n",
         "● Edited 1 file (t569-outside-tmux.txt) (ctrl+o to expand)\n",
         "\n",
         "Pending edit\n",

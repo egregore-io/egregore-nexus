@@ -84,6 +84,7 @@ struct PromptAttemptState {
     allows_transport_acceptance: bool,
     accepted_by_transport: AtomicBool,
     busy_deferred: AtomicBool,
+    boot_wait: std::sync::OnceLock<(SessionId, u64)>,
     interrupted_settled: AtomicBool,
     deadline: tokio::time::Instant,
     tagged_input: std::sync::Mutex<Option<Arc<routing::PromptDeliveryEvents>>>,
@@ -111,6 +112,7 @@ impl PromptAttempt {
             allows_transport_acceptance,
             accepted_by_transport: AtomicBool::new(false),
             busy_deferred: AtomicBool::new(false),
+            boot_wait: std::sync::OnceLock::new(),
             interrupted_settled: AtomicBool::new(false),
             deadline,
             tagged_input: Default::default(),
@@ -174,6 +176,14 @@ impl PromptAttempt {
         self.0.busy_deferred.store(true, Ordering::Release);
     }
 
+    pub(crate) fn mark_boot_wait_deferred(&self, session_id: SessionId, ready_epoch: u64) {
+        let _ = self.0.boot_wait.set((session_id, ready_epoch));
+    }
+
+    fn boot_wait(&self) -> Option<&(SessionId, u64)> {
+        self.0.boot_wait.get()
+    }
+
     pub(crate) fn try_enter(&self) -> bool {
         if tokio::time::Instant::now() >= self.0.deadline {
             self.close_before_entry();
@@ -219,6 +229,11 @@ enum PromptAttemptOutcome {
     AcceptedByTransport(Value),
     Interrupted,
     BusyDeferred { setup_hold: bool },
+    BootWaitDeferred {
+        session_id: SessionId,
+        deadline: std::time::Instant,
+        ready_epoch: u64,
+    },
     Rejected(ContractError),
     DeferredForShutdown,
     Uncertain,
@@ -384,18 +399,78 @@ fn route_request_for_prompt_attempt_boxed<'a>(
     caller: Option<Caller>,
     request: Request,
     attempt: Option<&'a PromptAttempt>,
-    sender_kind: Option<nexus_contracts::Kind>,
+    provenance: nexus_contracts::VerifiedMessageProvenance,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = nexus_contracts::Response> + Send + 'a>> {
-    Box::pin(routing::route_request_with_sender_kind(
+    Box::pin(routing::route_request_with_provenance(
         state,
         caller,
         request,
         attempt,
-        sender_kind,
+        provenance,
     ))
 }
 
 async fn supervise_worker_lanes(state: AppState) {
+    // Bounded boot sweep BEFORE any worker lane claims a row:
+    // 1. Move undelivered `harness.prompt`/`harness.steer` rows past the 1h TTL (or targeting a
+    //    dead runtime) into the existing DLQ so days-old messages never fire late once an orphan
+    //    blocker is cleared.
+    // 2. Mark orphaned `pending` `initial_prompt_deliveries` for stopped/missing runtimes as
+    //    `failed` (`runtime_stopped`) and record them in the DLQ.
+    // 3. Move undelivered bus messages past the 24h TTL into the DLQ.
+    let boot_now = now();
+    let retention = crate::daemon::retention_policy::OperationalRetentionPolicy::from_state(&state);
+    match CommandIntents::new(&state.store)
+        .dead_letter_undeliverable_prompt_steers(boot_now, retention.prompt_steer_dlq_ttl_ms)
+        .await
+    {
+        Ok(moved) if !moved.is_empty() => {
+            tracing::warn!(
+                target: "nexus::command_worker",
+                moved_count = moved.len(),
+                "boot sweep moved undeliverable prompt/steer intent(s) to DLQ"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(
+                target: "nexus::command_worker",
+                %error,
+                "boot undeliverable prompt/steer DLQ sweep failed"
+            );
+        }
+    }
+    match nexus_store::repos::InitialPromptDeliveries::new(&state.store)
+        .fail_orphaned_for_stopped_runtimes(boot_now)
+        .await
+    {
+        Ok(reconciled) if reconciled > 0 => {
+            tracing::warn!(
+                target: "nexus::command_worker",
+                reconciled_count = reconciled,
+                "boot sweep moved orphaned pending initial_prompt_deliveries to DLQ (runtime_stopped)"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(
+                target: "nexus::command_worker",
+                %error,
+                "boot orphaned initial_prompt_deliveries reconciliation failed"
+            );
+        }
+    }
+    if let Err(error) = nexus_store::repos::Inbox::new(&state.store)
+        .dead_letter_expired_deliveries(boot_now, retention.delivery_timeout_ttl_ms)
+        .await
+    {
+        tracing::warn!(
+            target: "nexus::command_worker",
+            %error,
+            "boot bus delivery timeout DLQ sweep failed"
+        );
+    }
+
     let mut control = LaneHandle::spawn(state.clone(), WorkerLane::Control);
     let mut message_send = LaneHandle::spawn(state.clone(), WorkerLane::MessageSend);
     let mut inbox = LaneHandle::spawn(state.clone(), WorkerLane::InboxConsume);
@@ -580,6 +655,7 @@ async fn run_harness_prompt_worker_loop(state: AppState) {
     loop {
         actors.reap_finished();
         let idle_epoch = state.store.command_intents_epoch();
+        let ready_epoch = state.store.events().runtime_activated().epoch();
         let actor_sessions = actors.active_sessions();
         match claim_next_harness_prompt_serialized(&state, &actor_sessions).await {
             Ok(Some((row, stop_fence))) => match stop_fence.as_ref().map(|(sid, _)| sid.clone()) {
@@ -622,7 +698,7 @@ async fn run_harness_prompt_worker_loop(state: AppState) {
                 let poll_timeout = state
                     .next_prompt_retry_hold_remaining()
                     .map_or(POLL_INTERVAL, |remaining| POLL_INTERVAL.min(remaining));
-                wait_for_command_intent_or_poll_with(&state, idle_epoch, poll_timeout).await;
+                wait_for_harness_prompt_wake(&state, idle_epoch, ready_epoch, poll_timeout).await;
             }
             Err(err) => {
                 tracing::warn!(
@@ -835,6 +911,22 @@ async fn wait_for_command_intent_or_poll_with(
     }
 }
 
+async fn wait_for_harness_prompt_wake(
+    state: &AppState,
+    idle_epoch: u64,
+    ready_epoch: u64,
+    timeout: Duration,
+) {
+    if timeout.is_zero() {
+        return;
+    }
+    tokio::select! {
+        _ = state.store.wait_for_command_intent_after(idle_epoch) => {}
+        _ = state.store.events().runtime_activated().wait_after(ready_epoch) => {}
+        _ = tokio::time::sleep(timeout) => {}
+    }
+}
+
 async fn process_next_for_lane(state: &AppState, lane: WorkerLane) -> Result<bool, NexusError> {
     let Some((row, stop_fence)) = claim_next_for_lane_with_fence(state, lane).await? else {
         return Ok(false);
@@ -862,6 +954,13 @@ async fn claim_next_for_lane_with_fence(
     // the store's durable-write gate only while selecting/claiming a row; it is released
     // before any command execution, so long-running prompts, launches, and inbox waits remain
     // isolated by lane.
+    if matches!(
+        lane,
+        WorkerLane::Any | WorkerLane::HarnessPrompt | WorkerLane::HarnessSteer
+    ) {
+        reconcile_prompt_steer_dlq(state).await;
+    }
+
     let _claim_guard = state.store.write_lock().lock_owned().await;
     let repo = CommandIntents::new(&state.store);
     if matches!(lane, WorkerLane::Any | WorkerLane::Control) {
@@ -1023,10 +1122,27 @@ async fn claim_next_harness_prompt(
         .await
 }
 
+async fn reconcile_prompt_steer_dlq(state: &AppState) {
+    let ttl_ms =
+        crate::daemon::retention_policy::OperationalRetentionPolicy::from_state(state)
+            .prompt_steer_dlq_ttl_ms;
+    if let Err(error) = CommandIntents::new(&state.store)
+        .dead_letter_undeliverable_prompt_steers(now(), ttl_ms)
+        .await
+    {
+        tracing::warn!(
+            target: "nexus::command_worker",
+            %error,
+            "event-driven prompt/steer DLQ check failed"
+        );
+    }
+}
+
 async fn claim_next_harness_prompt_serialized(
     state: &AppState,
     actor_sessions: &[String],
 ) -> Result<Option<(CommandIntentRow, Option<(String, u64)>)>, NexusError> {
+    reconcile_prompt_steer_dlq(state).await;
     let _claim_guard = state.store.write_lock().lock_owned().await;
     let Some(row) = claim_next_harness_prompt(state, actor_sessions).await? else {
         return Ok(None);
@@ -1039,6 +1155,7 @@ async fn claim_next_harness_prompt_for_session(
     state: &AppState,
     session_id: &str,
 ) -> Result<Option<(CommandIntentRow, Option<(String, u64)>)>, NexusError> {
+    reconcile_prompt_steer_dlq(state).await;
     let _claim_guard = state.store.write_lock().lock_owned().await;
     if state.command_worker_is_shutting_down() {
         return Ok(None);
@@ -1122,6 +1239,7 @@ async fn complete_claimed_row_with_fence(
 ) -> Result<ClaimedRowDisposition, NexusError> {
     let repo = CommandIntents::new(&state.store);
     let command_id = row.command_id.clone();
+    let row_created_at = row.created_at;
     let claimed_at = row.claimed_at;
     if matches!(
         row.kind.as_str(),
@@ -1256,6 +1374,39 @@ async fn complete_claimed_row_with_fence(
                 }
                 repo.defer_prompt_claim_known_not_accepted(&row, now())
                     .await?
+            }
+            PromptAttemptOutcome::BootWaitDeferred {
+                session_id,
+                deadline,
+                ready_epoch,
+            } => {
+                disposition = ClaimedRowDisposition::ExitActor;
+                // Serialize against `route_interrupt`'s `write_lock()` + `SessionStopFence`:
+                // if Stop fired since claim, settle as interrupted instead of returning to pending.
+                let defer_guard = state.store.write_lock().lock_owned().await;
+                if row.kind == command_kinds::harness::PROMPT {
+                    if let Some((ref fence_session_id, claimed_epoch)) = stop_fence {
+                        if state
+                            .stop_fence()
+                            .was_interrupted_since(fence_session_id, claimed_epoch)
+                        {
+                            drop(defer_guard);
+                            mark_claimed_prompt_interrupted(&repo, &row, fence_session_id).await?;
+                            return Ok(ClaimedRowDisposition::ExitActor);
+                        }
+                    }
+                }
+                let already_activated =
+                    state.store.events().runtime_activated().epoch() != ready_epoch;
+                if !already_activated {
+                    state.hold_boot_wait_prompt(session_id.0.clone(), deadline, ready_epoch);
+                }
+                let deferred = repo.defer_prompt_claim_known_not_accepted(&row, now()).await?;
+                drop(defer_guard);
+                if already_activated {
+                    state.store.notify_command_intent_inserted();
+                }
+                deferred
             }
             PromptAttemptOutcome::Rejected(error) => {
                 repo.settle_prompt_claim(
@@ -1539,6 +1690,11 @@ async fn execute_rpc(
             code: codes::INVALID_PARAMS,
             message: format!("invalid {} request_json: {e}", row.kind),
         })?;
+    let daemon_provenance = params
+        .as_object_mut()
+        .and_then(|obj| obj.remove(super::daemon_ipc::DAEMON_PROVENANCE_PARAM_KEY))
+        .and_then(|val| serde_json::from_value::<nexus_contracts::VerifiedMessageProvenance>(val).ok())
+        .unwrap_or_default();
     promote_message_post_idempotency_key(&row, &mut params);
     if row.kind == command_kinds::inbox::CONSUME
         || row.kind == command_kinds::inbox::SUBSCRIPTION_NEXT
@@ -1551,6 +1707,11 @@ async fn execute_rpc(
     } else {
         (None, None)
     };
+    let merged_provenance = nexus_contracts::VerifiedMessageProvenance {
+        kind: daemon_provenance.kind.or(sender_kind),
+        via: daemon_provenance.via,
+        node: daemon_provenance.node,
+    };
     if row.kind == command_kinds::notification::SEND {
         let caller = caller.as_ref().ok_or_else(|| ContractError {
             code: codes::UNAUTHORIZED,
@@ -1561,10 +1722,22 @@ async fn execute_rpc(
                 code: codes::INVALID_PARAMS,
                 message: format!("invalid notification.send request_json: {error}"),
             })?;
+        // T-940 / T-1225: `notification.send` (`nexus msg notify --source ...`) must NEVER inherit
+        // `sender_kind = Kind::Human` from `is_local_operator(row)`. With enforcement switches off
+        // (`daemon_provenance.kind == None`), keep `kind = None` so `nexus-bus` preserves pre-.72
+        // `Kind::Notification`; with enforcement on, preserve verified `Kind::System` (never Human).
+        let notify_provenance = nexus_contracts::VerifiedMessageProvenance {
+            kind: daemon_provenance.kind.filter(|kind| *kind != Kind::Human),
+            via: merged_provenance.via,
+            node: merged_provenance.node,
+        };
         // Resolve the immutable recipient, authorize policy, and execute `before_send` before the
         // runtime registry is touched. The returned preparation freezes that exact delivery set;
         // commit cannot re-resolve a renamed alias or execute the hook a second time.
-        let prepared = state.bus.prepare_notify(caller, request).await?;
+        let prepared = state
+            .bus
+            .prepare_notify_with_provenance(caller, request, notify_provenance)
+            .await?;
         if let Some(agent_id) = state.bus.prepared_hold_agent(caller, &prepared).await? {
             state.hold_cold_dm_target(None, Some(&agent_id)).await;
         }
@@ -1618,7 +1791,7 @@ async fn execute_rpc(
             params: Some(params),
         },
         attempt,
-        sender_kind,
+        merged_provenance,
     )
     .await;
     if let Some(error) = response.error {
@@ -1887,6 +2060,7 @@ async fn execute_prompt_attempt(
     Option<Arc<routing::PromptDeliveryEvents>>,
 ) {
     let command_id = row.command_id.clone();
+    let row_created_at = row.created_at;
     let timing = Arc::new(crate::daemon::prompt_timing::PromptTiming::new(
         &row.command_id,
         row.created_at,
@@ -1971,6 +2145,33 @@ async fn execute_prompt_attempt(
                     PromptAttemptOutcome::Interrupted,
                     attempt.tracked_delivery(),
                 );
+            }
+            if let Some((session_id, ready_epoch)) = attempt.boot_wait() {
+                if attempt.close_before_entry() {
+                    let wait_window_ms = state.boot_prompt_wait_window().as_millis() as i64;
+                    let deadline_ms = row_created_at.saturating_add(wait_window_ms);
+                    let current_ms = now();
+                    if current_ms < deadline_ms {
+                        let remaining = Duration::from_millis((deadline_ms - current_ms) as u64);
+                        timing.finish_and_log("boot_wait_deferred");
+                        return (
+                            PromptAttemptOutcome::BootWaitDeferred {
+                                session_id: session_id.clone(),
+                                deadline: std::time::Instant::now() + remaining,
+                                ready_epoch: *ready_epoch,
+                            },
+                            None,
+                        );
+                    }
+                    timing.finish_and_log("rejected");
+                    return (
+                        PromptAttemptOutcome::Rejected(ContractError {
+                            code: codes::INVALID_PARAMS,
+                            message: "expectedSessionId/expectedRuntimeId did not become active before the agent startup wait expired".into(),
+                        }),
+                        None,
+                    );
+                }
             }
             if attempt.0.busy_deferred.load(Ordering::Acquire) && attempt.close_before_entry() {
                 timing.finish_and_log("busy_deferred");
@@ -2265,6 +2466,8 @@ fn command_method(kind: &str) -> Option<&'static str> {
         command_kinds::admin::DLQ_LIST => Some("admin.dlq.list"),
         command_kinds::admin::DLQ_REQUEUE => Some("admin.dlq.requeue"),
         command_kinds::admin::DLQ_PURGE => Some("admin.dlq.purge"),
+        command_kinds::session::IDLE_STATUS => Some("session.idle_status"),
+        command_kinds::session::IDLE_SUBSCRIBE => Some("session.idle.subscribe"),
         command_kinds::agent::CREATE => Some("agent.create"),
         command_kinds::agent::GRANT_ACCESS => Some("agent.grantAccess"),
         command_kinds::agent::REVOKE_ACCESS => Some("agent.revokeAccess"),
@@ -2284,6 +2487,9 @@ fn command_method(kind: &str) -> Option<&'static str> {
         command_kinds::mcp_hub::LIST => Some("mcp_hub.list"),
         command_kinds::mcp_hub::EFFECTIVE => Some("mcp_hub.effective"),
         command_kinds::mcp_hub::AUDIT => Some("mcp_hub.audit"),
+        command_kinds::mcp_hub::GLOBAL => Some("mcp_hub.global"),
+        command_kinds::mcp_hub::SET_GLOBAL => Some("mcp_hub.set_global"),
+        command_kinds::mcp_hub::MIGRATE_AUTHORITY => Some("mcp_hub.migrate_authority"),
         _ => None,
     }
 }
@@ -2348,6 +2554,35 @@ async fn resolve_command_caller_with_kind(
                 principal_id: None,
             },
             Some(Kind::Human),
+        ));
+    }
+
+    if is_daemon_stamped_system_caller(row) {
+        let current_epoch = DaemonState::new(&state.store)
+            .boot_epoch()
+            .await
+            .map_err(|error| error.to_contract_error())?;
+        if current_epoch.is_none() || row.caller_validated_boot_epoch != current_epoch {
+            return Err(unauthorized_command_caller(
+                "daemon-stamped system caller failed boot-epoch verification",
+            ));
+        }
+        return Ok((
+            Caller {
+                agent_id: row.caller_agent_id.clone().map(nexus_contracts::AgentId),
+                session: nexus_contracts::SessionId(
+                    row.caller_session_id
+                        .clone()
+                        .unwrap_or_else(|| format!("sys:{}", row.caller_name)),
+                ),
+                name: row.caller_name.clone(),
+                project: row.project.clone(),
+                tier: Tier::System,
+                locality: Locality::Local,
+                access: None,
+                principal_id: None,
+            },
+            Some(Kind::System),
         ));
     }
 
@@ -2665,6 +2900,19 @@ fn is_local_operator(row: &CommandIntentRow) -> bool {
         && row.caller_kind.as_deref()
             == Some(entity_kind::dotted(Locality::Local, Kind::Human).as_str())
         && row.caller_tier.as_deref() == Some("admin")
+}
+
+fn is_daemon_stamped_system_caller(row: &CommandIntentRow) -> bool {
+    row.caller_device_authority_json.is_none()
+        && row.caller_client_key.is_none()
+        && row.caller_validated_boot_epoch.is_some()
+        && row.caller_kind.as_deref()
+            == Some(entity_kind::dotted(Locality::Local, Kind::System).as_str())
+        && row.caller_tier.as_deref() == Some("system")
+        && (row
+            .caller_session_id
+            .as_deref()
+            .is_some_and(|s| s.starts_with("sys:") || s == LOCAL_OPERATOR_SESSION_ID))
 }
 
 fn gateway_delegated_owner_caller(row: &CommandIntentRow) -> Option<Caller> {

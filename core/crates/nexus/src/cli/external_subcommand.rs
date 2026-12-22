@@ -1090,6 +1090,7 @@ mod tests {
                 activated_binary,
                 installed_at: 1,
                 updated_at: 1,
+                last_failure: None,
                 manifest: PluginManifest {
                     schema_version: 2,
                     id: id.to_string(),
@@ -1524,6 +1525,7 @@ mod tests {
                 activated_binary: None,
                 installed_at: 1,
                 updated_at: 1,
+                last_failure: None,
             },
         );
         plugin_registry::save_registry(&home, &reg).unwrap();

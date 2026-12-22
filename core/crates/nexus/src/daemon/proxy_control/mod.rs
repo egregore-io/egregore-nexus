@@ -12,6 +12,7 @@ pub mod events;
 pub mod hmac_signing;
 pub mod policy;
 pub mod registration;
+pub mod route_recovery;
 pub mod supervisor;
 pub use client::{ControlClient, ControlClientConfig, ControlClientError, ControlClientErrorKind};
 pub use hmac_signing::{

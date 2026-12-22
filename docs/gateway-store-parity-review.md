@@ -29,7 +29,7 @@ The 14 proposed removals include processing jobs, handoffs and pending after-com
 
 1. Agree the message, outcome, routing, runtime and identity contracts. The nine proposed v1 names in the probe are review labels. An owner API may replace a view if it provides equivalent scoped data. Require explicit manifest consumption, version checks and permission parity.
 2. Decide Gateway authentication and device ownership, including revocation, and prove pending work survives interruption. Extend the parity fixtures with owner implementations and permission tests.
-3. Review parity with Triage before 9A2. This review makes no schema, runtime, retention or routing changes.
+3. Review parity with the coordinator before 9A2. This review makes no schema, runtime, retention or routing changes.
 
 ## Evidence
 

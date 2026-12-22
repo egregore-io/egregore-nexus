@@ -1172,6 +1172,14 @@ impl AgentTurnExecutionPort for PtyTransport {
         })
     }
 
+    fn check_prompt_readiness(&self, recipient: &SessionId) -> nexus_contracts::PromptReadiness {
+        let input = self.sessions.lock().unwrap().get(recipient).cloned();
+        match input {
+            Some(input) => input.check_prompt_readiness(),
+            None => nexus_contracts::PromptReadiness::NotReady("unbound_pty_backend".into()),
+        }
+    }
+
     async fn launch(&self, _req: SpawnRequest) -> PortResult<SpawnResponse> {
         Err(ContractError {
             code: -32601,

@@ -7,6 +7,7 @@ import type { AddressInfo } from "node:net";
 import { performance } from "node:perf_hooks";
 import { sharedDaemonPushConnector, type DaemonPushConnection } from "../agui/daemonPushRelay.mjs";
 import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
+import { resolveNexusHome } from "../daemon/ipc";
 import { AgentEventHook, agentHookRequest } from "../hooks/agentEventHook";
 import { ProcessingAdapterError } from "../hooks/processingAdapter";
 import { acquireRecordingRoot, recordingConfig, recordingDisabledReason, RecordingError, type RecordingConfig } from "./config";
@@ -868,6 +869,17 @@ export class HookRecordingHealth {
   }
 }
 
+export function resolveHookRunnerDaemonIpcEndpoint(
+  env: NodeJS.ProcessEnv = globalThis.process.env,
+  explicit?: string,
+): string {
+  const override = explicit?.trim();
+  if (override) return override;
+  const fromEnv = env.NEXUS_DAEMON_IPC_ENDPOINT?.trim();
+  if (fromEnv) return fromEnv;
+  return join(resolveNexusHome(env), "daemon-ipc-endpoint.json");
+}
+
 export async function createHookRecordingService(
   config: RecordingConfig,
   gateway: string,
@@ -878,6 +890,7 @@ export async function createHookRecordingService(
     maxBatchSize?: number;
     flushIntervalMs?: number;
     minRetryDelayMs?: number;
+    daemonIpcEndpoint?: string;
   } = {},
 ): Promise<RecordingReader & { hotCache: HotCacheStore; stop(): Promise<void> }> {
   if (!connection.registerAgentHook) throw new RecordingError("recording_hook_transport_unavailable");
@@ -945,7 +958,15 @@ export async function createHookRecordingService(
     const hookCommand = config.binary
       ? [config.binary, "hook-runner", "--root", config.root, "--gateway", gateway, "--generation", generation]
       : [config.python, "-I", "-m", "nexus_pact_recorder.hook_runner", "--root", config.root, "--gateway", gateway, "--generation", generation];
-    process = new AgentEventHook({ command: hookCommand, generation });
+    const daemonIpcEndpoint = resolveHookRunnerDaemonIpcEndpoint(
+      globalThis.process.env,
+      options.daemonIpcEndpoint,
+    );
+    process = new AgentEventHook({
+      command: hookCommand,
+      generation,
+      env: { NEXUS_DAEMON_IPC_ENDPOINT: daemonIpcEndpoint },
+    });
     health = new HookRecordingHealth(
       gateway,
       event => {
@@ -1034,6 +1055,7 @@ export function attachGatewayHookRecording(server: Server,
       const created = await createHookRecordingService(hookConfig, gateway, connection, {
         ...(sharedHotCache ? { hotCacheStore: sharedHotCache } : {}),
         cursorStore,
+        daemonIpcEndpoint: resolveHookRunnerDaemonIpcEndpoint(env),
       });
       if (stopped || (registry.owner && registry.owner !== owner)) {
         await created.stop();
@@ -1076,6 +1098,7 @@ export function attachGatewayHookRecording(server: Server,
       Object.assign(registry, { owner, gateway, error: undefined });
       // Explicit new format/directory: never reopen or clear legacy source-gap targets.
       const hookConfig = await recordingConfig({ NEXUS_RECORDING_PYTHON: config.python,
+        NEXUS_RECORDING_BINARY: config.binary,
         NEXUS_RECORDING_ROOT: join(config.root, "hooks"), NEXUS_RECORDING_GATEWAY_URL: gateway });
       if (!hookConfig) throw new RecordingError("recording_hook_transport_unavailable");
       await attemptConnect(hookConfig, gateway, env);

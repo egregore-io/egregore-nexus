@@ -4588,7 +4588,7 @@ fn budget_stress_preserves_failure_truth_for_post_tool_use_and_stop() {
         )
         .unwrap();
 
-        // (1) Budget-pressured PostToolUse with top-level `error` (reproduces Prism's exact deletion trigger).
+        // (1) Budget-pressured PostToolUse with top-level `error` (reproduces Exact deletion trigger).
         let pressured_post_tool = serde_json::to_string(&json!({
             "blob": pad_300k,
             "hookEventName": "PostToolUse",
@@ -4686,11 +4686,11 @@ fn budget_stress_preserves_failure_truth_for_post_tool_use_and_stop() {
         assert_eq!(lines.len(), 4);
 
         // Check (1): top-level error + toolCall.error preserved -> failed!
-        let first_payload: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
-        let r1 = parse_hook_record(&first_payload, 100);
+        let top_err_record: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        let r1 = parse_hook_record(&top_err_record, 100);
         assert!(
             r1.error.as_deref().is_some_and(|e| !e.trim().is_empty()),
-            "{helper_label}: pressured PostToolUse must preserve non-empty top-level error: {v1}"
+            "{helper_label}: pressured PostToolUse must preserve non-empty top-level error: {top_err_record}"
         );
         let tu1 = r1.tool_update.expect("PostToolUse tool_update");
         assert_eq!(
@@ -4704,15 +4704,15 @@ fn budget_stress_preserves_failure_truth_for_post_tool_use_and_stop() {
         );
 
         // Check (2): toolCall.error-only preserved -> failed!
-        let second_payload: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
-        let r2 = parse_hook_record(&second_payload, 200);
+        let tool_err_record: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        let r2 = parse_hook_record(&tool_err_record, 200);
         let tu2 = r2
             .tool_update
             .expect("PostToolUse tc-error-only tool_update");
         assert_eq!(
             tool_event(&tu2).data["status"],
             "failed",
-            "{helper_label}: pressured PostToolUse with toolCall.error MUST emit failed: {v2}"
+            "{helper_label}: pressured PostToolUse with toolCall.error MUST emit failed: {tool_err_record}"
         );
         assert!(
             !tool_observation(&tu2).ok,
@@ -4720,15 +4720,15 @@ fn budget_stress_preserves_failure_truth_for_post_tool_use_and_stop() {
         );
 
         // Check (3): pressured Stop error preserved -> failed!
-        let third_payload: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
-        let r3 = parse_hook_record(&third_payload, 300);
+        let stop_err_record: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+        let r3 = parse_hook_record(&stop_err_record, 300);
         let boundary = r3.turn_boundary().expect("Stop terminal boundary");
         assert!(
             boundary
                 .error
                 .as_deref()
                 .is_some_and(|e| !e.trim().is_empty()),
-            "{helper_label}: pressured Stop must preserve non-empty error: {v3}"
+            "{helper_label}: pressured Stop must preserve non-empty error: {stop_err_record}"
         );
         assert_eq!(
             turn_boundary_event(&boundary).data["status"],
@@ -4737,8 +4737,8 @@ fn budget_stress_preserves_failure_truth_for_post_tool_use_and_stop() {
         );
 
         // Check (4): no-error mirror stays completed & ok=true!
-        let fourth_payload: serde_json::Value = serde_json::from_str(lines[3]).unwrap();
-        let r4 = parse_hook_record(&fourth_payload, 400);
+        let ok_record: serde_json::Value = serde_json::from_str(lines[3]).unwrap();
+        let r4 = parse_hook_record(&ok_record, 400);
         let tu4 = r4.tool_update.expect("ok PostToolUse tool_update");
         assert_eq!(tool_event(&tu4).data["status"], "completed");
         assert!(tool_observation(&tu4).ok);
@@ -6090,16 +6090,16 @@ fn write_launch_bridge_regenerates_scoped_mcp_permissions_across_revives() {
         .any(|v| v.as_str() == Some("mcp(user-sentinel/ping)")));
     assert!(allow1
         .iter()
-        .any(|v| v.as_str() == Some(format!("mcp({srv1}/dm)").as_str())));
+        .any(|v| v.as_str() == Some(format!("mcp({first_server}/dm)").as_str())));
     assert!(!allow1
         .iter()
-        .any(|v| v.as_str() == Some(format!("mcp({srv2}/dm)").as_str())));
+        .any(|v| v.as_str() == Some(format!("mcp({second_server}/dm)").as_str())));
     assert!(allow2
         .iter()
-        .any(|v| v.as_str() == Some(format!("mcp({srv2}/dm)").as_str())));
+        .any(|v| v.as_str() == Some(format!("mcp({second_server}/dm)").as_str())));
     assert!(!allow2
         .iter()
-        .any(|v| v.as_str() == Some(format!("mcp({srv1}/dm)").as_str())));
+        .any(|v| v.as_str() == Some(format!("mcp({first_server}/dm)").as_str())));
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -6112,7 +6112,7 @@ fn short_plugin_name_fits_agy_tool_limit_and_cleans_stale_legacy_dir() {
     std::fs::create_dir_all(&cwd).unwrap();
 
     // Production 34-char session ID that previously overflowed agy's 64-char tool-name limit.
-    let sid = SessionId("s_012345677f382050bea4a2a57c825047".into());
+    let sid = SessionId("s_11111111111111111111111111111111".into());
     let plugin_name = plugin_name_for_session(Some(&sid));
     assert!(
         plugin_name.starts_with("nx-")
@@ -6277,7 +6277,7 @@ fn sample_mcp_hub_config() -> nexus_common::McpHubLaunchConfig {
 #[test]
 fn legacy_deny_and_ask_rules_preserve_effective_policy_for_renamed_server() {
     let root = temp_dir("t1135-r1-legacy-policy-migration");
-    let sid = "s_0123456717ea499399abd3d2facd786f";
+    let sid = "s_22222222222222222222222222222222";
     let new_server = mcp_hub_server_name_for_session(sid);
     assert_eq!(new_server, mcp_server_name_for_session(sid));
     let exact_legacy_server = format!("nexus-bridge-{sid}_nexus-bus");

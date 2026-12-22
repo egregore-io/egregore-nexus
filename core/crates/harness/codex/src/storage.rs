@@ -289,6 +289,47 @@ impl<'a> CodexRuntimeStateRepo<'a> {
         Ok(())
     }
 
+    /// Persist the session's explicit native Codex store location (`codex_home`) and optional
+    /// thread id on `codex_runtime_state` without clobbering existing app-server metadata
+    /// (T-1864). Folders must never become identity; store location is recorded explicitly on the
+    /// session's native binding rather than inferred from cwd.
+    pub async fn upsert_native_store_binding(
+        &self,
+        runtime_id: &SessionId,
+        codex_thread_id: Option<&str>,
+        codex_home: &Path,
+    ) -> Result<(), NexusError> {
+        self.ensure_schema().await?;
+        let trimmed_tid = codex_thread_id
+            .map(str::trim)
+            .filter(|tid| !tid.is_empty());
+        if let Some(thread_id) = trimmed_tid {
+            self.claim_native_thread_binding(runtime_id, thread_id)
+                .await?;
+        }
+        let ts = now();
+        self.store
+            .conn
+            .execute(
+                "INSERT INTO codex_runtime_state (
+                    runtime_id, codex_thread_id, codex_home, app_server_adopted, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, 0, ?4, ?4)
+                ON CONFLICT(runtime_id) DO UPDATE SET
+                    codex_thread_id = COALESCE(excluded.codex_thread_id, codex_runtime_state.codex_thread_id),
+                    codex_home = excluded.codex_home,
+                    updated_at = excluded.updated_at",
+                params![
+                    runtime_id.0.clone(),
+                    trimmed_tid,
+                    path_to_text(codex_home),
+                    ts,
+                ],
+            )
+            .await
+            .map_err(store_err)?;
+        Ok(())
+    }
+
     /// Persist an explicit user-selected model for this Codex runtime (e.g. via ACP
     /// `session/set_config_option` or `session/set_model`) so it survives resume without
     /// pinning passively observed harness defaults (T-536).
@@ -407,6 +448,66 @@ impl<'a> CodexRuntimeStateRepo<'a> {
             .await
             .map_err(store_err)?;
         Ok(())
+    }
+
+    /// Idempotent boot migration (T-1864 / T-1865): rewrite any persisted `codex_home` pointing
+    /// at a legacy second-layer synthetic directory (`<nexus_home>/runtime/codex-sessions/...` or
+    /// `.../codex-home-session`) to the session's canonical single `codex-home-proxied` (when
+    /// present) or `NULL` (so the next launch re-resolves cleanly to the single canonical home).
+    ///
+    /// Leaves old synthetic directories untouched on disk (never deletes them). Re-running is a
+    /// strict no-op (`Ok(0)`).
+    pub async fn migrate_legacy_synthetic_codex_homes(
+        &self,
+        nexus_home: &Path,
+    ) -> Result<usize, NexusError> {
+        self.ensure_schema().await?;
+        let mut rows = self
+            .store
+            .conn
+            .query(
+                "SELECT runtime_id, codex_home FROM codex_runtime_state WHERE codex_home IS NOT NULL",
+                (),
+            )
+            .await
+            .map_err(store_err)?;
+        let mut updates: Vec<(String, Option<String>)> = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            let runtime_id = get_text(&row, 0)?;
+            let Some(codex_home_str) = get_opt_text(&row, 1)? else {
+                continue;
+            };
+            let path = PathBuf::from(&codex_home_str);
+            let is_legacy = crate::skill::is_legacy_synthetic_codex_home(&path, nexus_home)
+                || path.file_name().and_then(|n| n.to_str()) == Some("codex-home-session");
+            if !is_legacy {
+                continue;
+            }
+            let proxied = nexus_home
+                .join("codex-sessions")
+                .join(&runtime_id)
+                .join("codex-home-proxied");
+            let next_home = if proxied.is_dir() {
+                Some(path_to_text(&proxied))
+            } else {
+                None
+            };
+            updates.push((runtime_id, next_home));
+        }
+        let ts = now();
+        let mut migrated = 0usize;
+        for (runtime_id, next_home) in updates {
+            self.store
+                .conn
+                .execute(
+                    "UPDATE codex_runtime_state SET codex_home = ?1, updated_at = ?2 WHERE runtime_id = ?3",
+                    params![next_home, ts, runtime_id],
+                )
+                .await
+                .map_err(store_err)?;
+            migrated += 1;
+        }
+        Ok(migrated)
     }
 }
 

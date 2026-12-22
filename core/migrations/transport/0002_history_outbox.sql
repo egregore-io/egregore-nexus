@@ -31,6 +31,16 @@ BEGIN
     COALESCE(NEW.provenance,'{}'), NEW.created_at, COALESCE(NEW.metadata_json,'{}'),
     COALESCE(NEW.mention_json,'[]'), NEW.project, NEW.sender_session_id, NEW.idempotency_key));
 END;
+CREATE TRIGGER IF NOT EXISTS history_on_non_thread_insert AFTER INSERT ON messages
+WHEN NEW.kind != 'thread'
+BEGIN
+  INSERT INTO history_outbox(message_id,payload)
+  VALUES(NEW.message_id,json_array(
+    NEW.message_id, NEW.kind, NEW.from_name, NEW.from_agent_id, NEW.to_name,
+    NEW.to_agent_id, NEW.thread_id, NEW.topic, NEW.summary, NEW.body,
+    COALESCE(NEW.provenance,'{}'), NEW.created_at, COALESCE(NEW.metadata_json,'{}'),
+    COALESCE(NEW.mention_json,'[]'), NEW.project, NEW.sender_session_id, NEW.idempotency_key));
+END;
 CREATE TRIGGER IF NOT EXISTS history_on_delivery AFTER UPDATE OF state ON in_flight
 WHEN NEW.state IN ('delivered','acked') AND OLD.state NOT IN ('delivered','acked')
 BEGIN

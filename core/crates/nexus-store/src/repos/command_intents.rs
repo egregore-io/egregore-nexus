@@ -63,6 +63,16 @@ pub struct CommandIntentDepth {
     pub claimed: i64,
 }
 
+/// Outcome of moving a session chat prompt back to `pending` after an exhausted transient
+/// provider error before any response bytes reached the harness (T-1939).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequeuedProviderPrompt {
+    pub command_id: String,
+    pub client_message_id: Option<String>,
+    pub created_at: i64,
+    pub already_pending: bool,
+}
+
 /// Durable acceptance receipt for queue-shaped producer surfaces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandIntentReceipt {
@@ -323,6 +333,131 @@ impl<'a> CommandIntents<'a> {
         Ok(updated == 1)
     }
 
+    /// Move a session's user prompt (`harness.prompt`) back to `'pending'` after a transient
+    /// provider error exhausts proxy retries before any response bytes reached the harness (T-1939).
+    ///
+    /// Preserves `created_at` (so the 1h session-chat DLQ clock still governs expiration) and
+    /// preserves `clientMessageId` / `idempotency_key` so retries never create duplicate messages.
+    /// Does NOT ring `command_intent_inserted`; the caller must hold the session for provider
+    /// recovery first and wake ingress only when the provider recovers (event-driven, zero timer).
+    pub async fn requeue_prompt_after_provider_error(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+        client_message_id: Option<&str>,
+        now_ms: i64,
+    ) -> Result<Option<RequeuedProviderPrompt>, NexusError> {
+        const SESSION_CHAT_DLQ_WINDOW_MS: i64 = 3_600_000;
+        let min_created_at = now_ms.saturating_sub(SESSION_CHAT_DLQ_WINDOW_MS);
+        // Positive correlation is mandatory: never guess or requeue recent prompts when
+        // `client_message_id` is absent or empty.
+        let Some(cid) = client_message_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let normalized_aid = agent_id.map(str::trim).filter(|s| !s.is_empty());
+
+        // Never requeue a prompt whose delivery is already confirmed (`delivered = true`,
+        // `inContext = true`, `pactRecorded = true`, or a `done` row lacking an unconfirmed
+        // `native_queued`/`transport_written` receipt).
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
+                "SELECT command_id, status, created_at, \
+                        COALESCE(json_extract(request_json, '$.clientMessageId'), idempotency_key) \
+                 FROM command_intents \
+                 WHERE kind = ?1 \
+                   AND created_at > ?2 \
+                   AND (status IN ('pending', 'claimed', 'error') \
+                        OR (status = 'done' \
+                            AND json_valid(result_json) \
+                            AND json_extract(result_json, '$.receipt') IN ('native_queued', 'transport_written') \
+                            AND COALESCE(json_extract(result_json, '$.delivered'), 0) != 1 \
+                            AND COALESCE(json_extract(result_json, '$.inContext'), 0) != 1 \
+                            AND COALESCE(json_extract(result_json, '$.pactRecorded'), 0) != 1)) \
+                   AND (json_extract(request_json, '$.clientMessageId') = ?3 OR idempotency_key = ?3) \
+                   AND (json_extract(request_json, '$.expectedSessionId') = ?4 \
+                        OR (json_valid(result_json) AND json_extract(result_json, '$.sessionId') = ?4) \
+                        OR (?5 IS NOT NULL AND json_extract(request_json, '$.agentId') = ?5) \
+                        OR (json_extract(request_json, '$.expectedSessionId') IS NULL \
+                            AND (result_json IS NULL OR json_extract(result_json, '$.sessionId') IS NULL) \
+                            AND json_extract(request_json, '$.agentId') IS NULL)) \
+                 ORDER BY created_at DESC LIMIT 1",
+                params![
+                    crate::command_kinds::harness::PROMPT,
+                    min_created_at,
+                    cid,
+                    session_id,
+                    normalized_aid
+                ],
+            )
+            .await
+            .map_err(store_err)?;
+        let candidate: Option<(String, String, i64, Option<String>)> =
+            match rows.next().await.map_err(store_err)? {
+                Some(row) => Some((
+                    row.get::<String>(0).map_err(store_err)?,
+                    row.get::<String>(1).map_err(store_err)?,
+                    row.get::<i64>(2).map_err(store_err)?,
+                    get_opt_text(&row, 3)?,
+                )),
+                None => None,
+            };
+
+        let Some((command_id, status, created_at, resolved_cid)) = candidate else {
+            return Ok(None);
+        };
+        if status == "pending" {
+            return Ok(Some(RequeuedProviderPrompt {
+                command_id,
+                client_message_id: resolved_cid,
+                created_at,
+                already_pending: true,
+            }));
+        }
+
+        let updated = self
+            .store
+            .execute_identity_parameterized_write(
+                "requeue_prompt_after_provider_error",
+                "UPDATE command_intents \
+                 SET status = 'pending', claimed_at = NULL, started_at = NULL, \
+                     lease_until = NULL, result_json = NULL, error_json = NULL, \
+                     completed_at = NULL, revision = revision + 1 \
+                 WHERE command_id = ?1 AND kind = ?2 \
+                   AND (status IN ('claimed', 'error') \
+                        OR (status = 'done' \
+                            AND json_valid(result_json) \
+                            AND json_extract(result_json, '$.receipt') IN ('native_queued', 'transport_written') \
+                            AND COALESCE(json_extract(result_json, '$.delivered'), 0) != 1 \
+                            AND COALESCE(json_extract(result_json, '$.inContext'), 0) != 1 \
+                            AND COALESCE(json_extract(result_json, '$.pactRecorded'), 0) != 1))",
+                params![command_id.as_str(), crate::command_kinds::harness::PROMPT],
+            )
+            .await?;
+        if updated == 1 {
+            self.store.notify_command_queue_changed();
+            return Ok(Some(RequeuedProviderPrompt {
+                command_id,
+                client_message_id: resolved_cid,
+                created_at,
+                already_pending: false,
+            }));
+        }
+        // Race check: another path may have already moved it to pending.
+        if let Some(current) = self.get(&command_id).await? {
+            if current.status == "pending" {
+                return Ok(Some(RequeuedProviderPrompt {
+                    command_id,
+                    client_message_id: resolved_cid,
+                    created_at: current.created_at,
+                    already_pending: true,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
     /// Close a completed `native_queued` or `transport_written` prompt claim once the harness
     /// confirms delivery from its native JSON record. Bumping `revision` fires
     /// `trg_command_intent_queue_update` so subscribers receive a newer `completed` transition
@@ -350,6 +485,40 @@ impl<'a> CommandIntents<'a> {
             self.store.events().command_intent_completed().signal();
         }
         Ok(updated == 1)
+    }
+
+    /// Durably mark an unconfirmed `native_queued`/`transport_written` prompt as confirmed
+    /// delivered / in-context by `(session_id, client_message_id)` (e.g. when `pact_recorded`
+    /// arrives), so a subsequent provider error can never requeue it.
+    pub async fn confirm_prompt_delivered_by_client_message_id(
+        &self,
+        session_id: &str,
+        client_message_id: &str,
+        result_json: &str,
+    ) -> Result<bool, NexusError> {
+        let cid = client_message_id.trim();
+        if cid.is_empty() {
+            return Ok(false);
+        }
+        let updated = self
+            .store
+            .execute_identity_parameterized_write(
+                "confirm_prompt_delivered_by_client_message_id",
+                "UPDATE command_intents SET result_json = ?3, revision = revision + 1 \
+                 WHERE kind IN ('harness.prompt', 'harness.steer') \
+                   AND status = 'done' \
+                   AND (json_extract(request_json, '$.clientMessageId') = ?2 OR idempotency_key = ?2) \
+                   AND (json_extract(request_json, '$.expectedSessionId') = ?1 \
+                        OR (json_valid(result_json) AND json_extract(result_json, '$.sessionId') = ?1)) \
+                   AND json_valid(result_json) \
+                   AND json_extract(result_json, '$.receipt') IN ('native_queued', 'transport_written')",
+                params![session_id, cid, result_json],
+            )
+            .await?;
+        if updated > 0 {
+            self.store.events().command_intent_completed().signal();
+        }
+        Ok(updated > 0)
     }
 
     /// Mark an operator prompt interrupted after its un-replied text was cleared from a headed
@@ -725,6 +894,24 @@ impl<'a> CommandIntents<'a> {
             row,
             max_pending,
             None,
+            false,
+        )
+        .await
+    }
+
+    /// Bounded prompt insertion with optional explicit retry of a confirmed-failed row.
+    pub async fn insert_pending_or_resume_bounded_session_prompt_with_retry(
+        &self,
+        row: NewCommandIntent,
+        max_pending: i64,
+        boot_epoch: Option<&str>,
+        retry_failed: bool,
+    ) -> Result<String, NexusError> {
+        self.insert_pending_or_resume_bounded_session_prompt_with_caller_validation(
+            row,
+            max_pending,
+            boot_epoch,
+            retry_failed,
         )
         .await
     }
@@ -740,6 +927,7 @@ impl<'a> CommandIntents<'a> {
             row,
             max_pending,
             Some(boot_epoch),
+            false,
         )
         .await
     }
@@ -749,6 +937,7 @@ impl<'a> CommandIntents<'a> {
         mut row: NewCommandIntent,
         max_pending: i64,
         caller_validated_boot_epoch: Option<&str>,
+        retry_failed: bool,
     ) -> Result<String, NexusError> {
         normalize_caller_kind(&mut row)?;
         if max_pending <= 0 {
@@ -766,13 +955,19 @@ impl<'a> CommandIntents<'a> {
                 .await;
         }
         if let Some(existing) = self.get(&row.command_id).await? {
-            return matching_existing_command_with_validation(
+            let matched = matching_existing_command_with_validation(
                 &existing,
                 &row,
                 "command id",
                 caller_validated_boot_epoch.is_some(),
                 None,
-            );
+            )?;
+            if retry_failed && existing.status == "error" {
+                return self
+                    .requeue_failed_prompt(&existing, &row, max_pending)
+                    .await;
+            }
+            return Ok(matched);
         }
         if let Some(idempotency_key) = row.idempotency_key.as_deref() {
             if let Some(existing_id) = self
@@ -789,13 +984,19 @@ impl<'a> CommandIntents<'a> {
                 let existing = self.get(&existing_id).await?.ok_or_else(|| {
                     store_msg(format!("idempotent command disappeared: {existing_id}"))
                 })?;
-                return matching_existing_command_with_validation(
+                let matched = matching_existing_command_with_validation(
                     &existing,
                     &row,
                     "idempotency key",
                     caller_validated_boot_epoch.is_some(),
                     None,
-                );
+                )?;
+                if retry_failed && existing.status == "error" {
+                    return self
+                        .requeue_failed_prompt(&existing, &row, max_pending)
+                        .await;
+                }
+                return Ok(matched);
             }
         }
         if self.pending_session_prompt_count(&row).await? >= max_pending {
@@ -803,6 +1004,46 @@ impl<'a> CommandIntents<'a> {
         }
         self.insert_pending_or_resume_with_caller_validation(row, caller_validated_boot_epoch, None)
             .await
+    }
+
+    async fn requeue_failed_prompt(
+        &self,
+        existing: &CommandIntentRow,
+        requested: &NewCommandIntent,
+        max_pending: i64,
+    ) -> Result<String, NexusError> {
+        if existing.kind != crate::command_kinds::harness::PROMPT {
+            return Ok(existing.command_id.clone());
+        }
+        if is_delivery_uncertain_error(existing.error_json.as_deref()) {
+            return Err(NexusError::Conflict(
+                "cannot retry a prompt whose delivery outcome is uncertain".into(),
+            ));
+        }
+        if self.pending_session_prompt_count(requested).await? >= max_pending {
+            return Err(NexusError::CommandQueueFull);
+        }
+        let updated = self
+            .store
+            .identity_conn()
+            .execute(
+                "UPDATE command_intents \
+                 SET status = 'pending', error_json = NULL, result_json = NULL, \
+                     completed_at = NULL, claimed_at = NULL, started_at = NULL, \
+                     lease_until = NULL, attempts = 0, created_at = ?2, revision = revision + 1 \
+                 WHERE command_id = ?1 AND kind = ?3 AND status = 'error'",
+                params![
+                    existing.command_id.as_str(),
+                    requested.created_at,
+                    crate::command_kinds::harness::PROMPT
+                ],
+            )
+            .await
+            .map_err(store_err)?;
+        if updated == 1 {
+            self.store.events().command_intent_inserted().signal();
+        }
+        Ok(existing.command_id.clone())
     }
 
     async fn pending_session_prompt_count(
@@ -1359,19 +1600,248 @@ impl<'a> CommandIntents<'a> {
             .get("agentId")
             .and_then(serde_json::Value::as_str)
             .or_else(|| target.and_then(|row| row.agent_id.as_deref()));
-        let session_id = target.map(|row| row.session_id.0.as_str());
+        let session_id = target
+            .map(|row| row.session_id.0.as_str())
+            .or_else(|| request.get("expectedSessionId").and_then(serde_json::Value::as_str))
+            .or_else(|| request.get("sessionId").and_then(serde_json::Value::as_str));
+        // Only an ACTIVE runtime's pending initial prompt may hold back subsequent commands.
+        // An orphaned `pending` row from a stopped/superseded runtime must never block a live
+        // runtime from claiming prompts or steers.
         let mut rows = self
             .store
             .identity_conn()
             .query(
-                "SELECT 1 FROM initial_prompt_deliveries WHERE status = 'pending' AND \
-                 ((?1 IS NOT NULL AND agent_id = ?1) OR (?2 IS NOT NULL AND session_id = ?2)) \
-                 LIMIT 1",
+                "SELECT 1 FROM initial_prompt_deliveries ipd \
+                 INNER JOIN agent_runtimes r ON r.runtime_id = ipd.runtime_id AND r.active = 1 \
+                 WHERE ipd.status = 'pending' AND ( \
+                   (?2 IS NOT NULL AND (ipd.session_id = ?2 OR ipd.runtime_id = ?2)) \
+                   OR (?2 IS NULL AND ?1 IS NOT NULL AND ipd.agent_id = ?1) \
+                 ) LIMIT 1",
                 params![agent_id, session_id],
             )
             .await
             .map_err(store_err)?;
         Ok(rows.next().await.map_err(store_err)?.is_some())
+    }
+
+    /// Default TTL for unclaimed/unstarted `harness.prompt` and `harness.steer` intents before
+    /// moving to the dead-letter queue (1 hour; configurable via `NEXUS_PROMPT_STEER_DLQ_TTL_MS`).
+    pub const DEFAULT_PROMPT_STEER_DLQ_TTL_MS: i64 =
+        crate::repos::inbox::PROMPT_STEER_DLQ_TTL_MS;
+
+    /// Move unclaimed, unstarted `pending` `harness.prompt` and `harness.steer` rows to the
+    /// existing dead-letter queue (`in_flight` + `messages`) when either:
+    /// 1. The target runtime is already stopped/dead in `agent_runtimes` (`reason = "runtime_stopped"`), or
+    /// 2. The intent has been pending longer than `ttl_ms` (`reason = "undeliverable"`).
+    ///
+    /// Marks each `command_intents` row `status = 'error'` with `dlqInFlightId` and a sender-visible
+    /// reason so Lens can surface Retry / Dismiss (`X`) and never delivers messages days late.
+    pub async fn dead_letter_undeliverable_prompt_steers(
+        &self,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<Vec<CommandIntentRow>, NexusError> {
+        let cutoff = now_ms.saturating_sub(ttl_ms.max(0));
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
+                &format!(
+                    "SELECT {COLUMNS} FROM command_intents \
+                     WHERE kind IN ('harness.prompt', 'harness.steer') \
+                       AND status = 'pending' \
+                       AND started_at IS NULL \
+                     ORDER BY created_at ASC"
+                ),
+                (),
+            )
+            .await
+            .map_err(store_err)?;
+        let mut candidates = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            candidates.push(row_to_command_intent(&row)?);
+        }
+        drop(rows);
+
+        let mut moved = Vec::new();
+        let inbox = crate::repos::Inbox::new(self.store);
+        for candidate in candidates {
+            let req: serde_json::Value =
+                serde_json::from_str(&candidate.request_json).unwrap_or_default();
+            let target_sid = req
+                .get("expectedSessionId")
+                .or_else(|| req.get("sessionId"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let target_agent_id = req
+                .get("agentId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let target_name = req
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let text = req
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let client_message_id = req
+                .get("clientMessageId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+                .or_else(|| candidate.idempotency_key.clone());
+
+            let runtime_dead = if let Some(sid) = target_sid.as_deref() {
+                let mut rt_rows = self
+                    .store
+                    .identity_conn()
+                    .query(
+                        "SELECT active FROM agent_runtimes WHERE runtime_id = ?1 LIMIT 1",
+                        params![sid],
+                    )
+                    .await
+                    .map_err(store_err)?;
+                match rt_rows.next().await.map_err(store_err)? {
+                    Some(r) => r.get::<i64>(0).map_err(store_err)? == 0,
+                    None => false,
+                }
+            } else {
+                false
+            };
+            let expired_by_ttl = candidate.created_at <= cutoff;
+            if !runtime_dead && !expired_by_ttl {
+                continue;
+            }
+            let (reason_code, reason_message) = if runtime_dead {
+                (
+                    "runtime_stopped",
+                    "Message moved to dead-letter queue because the target runtime stopped before delivery.",
+                )
+            } else {
+                (
+                    "undeliverable",
+                    "Message moved to dead-letter queue after remaining undelivered past the 1-hour limit.",
+                )
+            };
+
+            let dlq_id = format!("dlq_{}", candidate.command_id);
+            let details_json = serde_json::json!({
+                "dlqSource": "command_intent",
+                "commandId": candidate.command_id,
+                "commandKind": candidate.kind,
+                "clientMessageId": client_message_id,
+                "targetSessionId": target_sid,
+                "agentId": target_agent_id,
+                "reason": reason_code,
+            })
+            .to_string();
+            let error_json = serde_json::json!({
+                "code": -32004,
+                "reason": reason_code,
+                "dlqInFlightId": dlq_id,
+                "message": reason_message,
+            })
+            .to_string();
+
+            let _identity_guard = self.store.lock_split_identity_write().await;
+            let mut updated_rows = self
+                .store
+                .identity_conn()
+                .query(
+                    &format!(
+                        "UPDATE command_intents \
+                         SET status = 'error', error_json = ?1, completed_at = ?2, \
+                             claimed_at = NULL, lease_until = NULL, revision = revision + 1 \
+                         WHERE command_id = ?3 \
+                           AND status = 'pending' \
+                           AND started_at IS NULL \
+                         RETURNING {COLUMNS}"
+                    ),
+                    params![error_json, now_ms, candidate.command_id.clone()],
+                )
+                .await
+                .map_err(store_err)?;
+            let updated = match updated_rows.next().await.map_err(store_err)? {
+                Some(row) => Some(row_to_command_intent(&row)?),
+                None => None,
+            };
+            drop(updated_rows);
+            drop(_identity_guard);
+
+            if let Some(updated_row) = updated {
+                let recipient_session = target_sid
+                    .clone()
+                    .or_else(|| target_agent_id.clone())
+                    .unwrap_or_else(|| "unknown".into());
+                let _ = inbox
+                    .record_dead_letter_entry(crate::repos::inbox::NewDeadLetterRecord {
+                        in_flight_id: dlq_id,
+                        message_id: format!("dlq_msg_{}", updated_row.command_id),
+                        from_name: if updated_row.caller_name.is_empty() {
+                            "operator".into()
+                        } else {
+                            updated_row.caller_name.clone()
+                        },
+                        recipient_name: target_name,
+                        recipient_session,
+                        recipient_agent_id: target_agent_id,
+                        sender_session_id: updated_row.caller_session_id.clone(),
+                        project: updated_row.project.clone(),
+                        summary: format!("Undelivered {} ({reason_code})", updated_row.kind),
+                        body: text,
+                        idempotency_key: client_message_id,
+                        metadata_json: Some(details_json.clone()),
+                        created_at_ms: updated_row.created_at,
+                        dead_lettered_at_ms: now_ms,
+                        attempt_count: updated_row.attempts,
+                        error_code: reason_code.into(),
+                        error_reason: reason_message.into(),
+                        error_details_json: details_json,
+                    })
+                    .await;
+                moved.push(updated_row);
+            }
+        }
+
+        if !moved.is_empty() {
+            self.store.notify_command_queue_changed();
+            self.store.events().command_intent_completed().signal();
+        }
+        Ok(moved)
+    }
+
+    /// Read-only count and oldest `created_at` of active (`pending` / `claimed`) `harness.prompt`
+    /// and `harness.steer` rows targeting `session_id` (or `agent_id`), matching the exact
+    /// durable queue state surfaced by Lens's `queue_snapshot`.
+    pub async fn pending_harness_queue_summary_for_session(
+        &self,
+        session_id: &str,
+        agent_id: Option<&str>,
+    ) -> Result<(u64, Option<i64>), NexusError> {
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
+                "SELECT COUNT(*), MIN(created_at) FROM command_intents \
+                 WHERE kind IN ('harness.prompt', 'harness.steer') \
+                   AND status IN ('pending', 'claimed') \
+                   AND json_valid(request_json) \
+                   AND ( \
+                     json_extract(request_json, '$.expectedSessionId') = ?1 \
+                     OR json_extract(request_json, '$.sessionId') = ?1 \
+                     OR (?2 IS NOT NULL AND json_extract(request_json, '$.agentId') = ?2) \
+                   )",
+                params![session_id, agent_id],
+            )
+            .await
+            .map_err(store_err)?;
+        let Some(row) = rows.next().await.map_err(store_err)? else {
+            return Ok((0, None));
+        };
+        let count: i64 = row.get(0).map_err(store_err)?;
+        let min_ts: Option<i64> = row.get(1).ok();
+        Ok((count.max(0) as u64, min_ts))
     }
 
     /// Preserve accepted ordering across daemon restart.
@@ -2603,6 +3073,13 @@ fn matching_idempotent_kind(existing: &str, requested: &str) -> bool {
             || kind == crate::command_kinds::harness::STEER
     };
     is_session_input(existing) && is_session_input(requested)
+}
+
+fn is_delivery_uncertain_error(error_json: Option<&str>) -> bool {
+    error_json
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|value| value.get("code").and_then(serde_json::Value::as_i64))
+        == Some(i64::from(nexus_contracts::codes::DELIVERY_UNCERTAIN))
 }
 
 fn same_optional_handle(a: Option<&str>, b: Option<&str>) -> bool {

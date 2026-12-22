@@ -459,6 +459,16 @@ pub trait BusPort: Send + Sync {
             message: "atomic prepared sends are not supported by this bus".into(),
         })
     }
+    /// Same as [`prepare_send`], additionally carrying daemon-verified `via` and `node` provenance
+    /// fields (T-940 / T-1225). Defaults to [`prepare_send`] for test doubles.
+    async fn prepare_send_with_provenance(
+        &self,
+        caller: &Caller,
+        req: SendRequest,
+        provenance: crate::message::VerifiedMessageProvenance,
+    ) -> PortResult<PreparedBusSend> {
+        self.prepare_send(caller, req, provenance.kind).await
+    }
     /// Resolve, authorize, and run `before_send` for a one-shot notification before daemon
     /// lifecycle state is touched.
     async fn prepare_notify(
@@ -470,6 +480,16 @@ pub trait BusPort: Send + Sync {
             code: crate::codes::METHOD_NOT_FOUND,
             message: "atomic prepared notifications are not supported by this bus".into(),
         })
+    }
+    /// Same as [`prepare_notify`], additionally carrying daemon-verified provenance fields
+    /// (T-940 / T-1225). Defaults to [`prepare_notify`] for test doubles.
+    async fn prepare_notify_with_provenance(
+        &self,
+        caller: &Caller,
+        req: NotifySendRequest,
+        _provenance: crate::message::VerifiedMessageProvenance,
+    ) -> PortResult<PreparedBusSend> {
+        self.prepare_notify(caller, req).await
     }
     /// Return the lifecycle hold target authenticated by the concrete preparation ledger.
     /// Callers must never trust target data carried by or reconstructed from an opaque handle.
@@ -547,6 +567,19 @@ pub trait BusPort: Send + Sync {
                         .into(),
             }),
         }
+    }
+    /// Send with an optional immutable `expected_thread_id` fence and full daemon-verified
+    /// provenance (`kind`, `via`, `node`, T-940 / T-1225). Defaults to
+    /// [`Self::send_with_expected_thread_id_and_kind`].
+    async fn send_with_expected_thread_id_and_provenance(
+        &self,
+        caller: &Caller,
+        req: SendRequest,
+        expected_thread_id: Option<String>,
+        provenance: crate::message::VerifiedMessageProvenance,
+    ) -> PortResult<Ack> {
+        self.send_with_expected_thread_id_and_kind(caller, req, expected_thread_id, provenance.kind)
+            .await
     }
     /// Trusted internal-origin variant used by notification transports whose synthetic caller has
     /// no durable session row. Ordinary client sends must use [`Self::send`]; the default keeps
@@ -731,6 +764,22 @@ pub enum InputHealth {
     Dead,
     /// Underlying process/pane exists, but its input path is degraded or wedged.
     Unresponsive(String),
+}
+
+/// Positive prompt/queue readiness proof distinct from coarse process/backend liveness (T-1864).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PromptReadiness {
+    /// Positive evidence that the harness can accept prompts or natively queued turns
+    /// (rendered interactive composer with no blocking dialog, valid busy queue tray, or
+    /// live structured ACP/app-server/plugin channel).
+    Ready,
+    /// Positive evidence that the prompt is NOT ready (blocking dialog, coherent screen without
+    /// a recognized input anchor, dead/unresponsive backend, or unbound session).
+    NotReady(String),
+    /// Backend appears alive, but positive prompt evidence cannot currently be established
+    /// (e.g. incoherent/unavailable terminal screen or generic PTY without a prompt parser).
+    /// Callers must report this honestly without destructively cycling a healthy owner.
+    Unknown(String),
 }
 
 /// One adapter's ordinary busy-input mechanism, never permission to cancel a turn.
@@ -1085,6 +1134,20 @@ pub trait AgentTurnExecutionPort: Send + Sync {
                 InputHealth::Dead
             }
         })
+    }
+
+    /// Positive prompt/queue readiness check distinct from coarse [`InputHealth`].
+    fn check_prompt_readiness(&self, recipient: &SessionId) -> PromptReadiness {
+        match self.check_harness_input_health(recipient) {
+            Some(InputHealth::Dead) => PromptReadiness::NotReady("backend_dead".into()),
+            Some(InputHealth::Unresponsive(reason)) => {
+                PromptReadiness::NotReady(format!("unresponsive:{reason}"))
+            }
+            Some(InputHealth::Healthy) => {
+                PromptReadiness::Unknown("no_positive_prompt_evidence".into())
+            }
+            None => PromptReadiness::NotReady("unbound_backend".into()),
+        }
     }
 
     /// Sessions this transport wants the daemon prompt scheduler to treat as busy.

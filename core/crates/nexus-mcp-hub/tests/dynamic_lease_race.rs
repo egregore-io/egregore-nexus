@@ -1,4 +1,4 @@
-//! T-885 ifVacant admission vs lease renewal (prism's hold on 8e69b296).
+//! T-885 ifVacant admission vs lease renewal (admission vs lease-renewal race).
 //!
 //! A heartbeat must judge expiry by the clock it reads while holding the lease mutex, and an
 //! ifVacant admission claims a lapsed lease atomically (`retire_if_vacant`), so a registration seen
@@ -38,7 +38,7 @@ fn wait_until_lapsed(p: &DynamicProvider) {
     }
 }
 
-/// prism's interleaving, synchronized by a witness instead of sleeps: the heartbeat reaches the
+/// The race interleaving, synchronized by a witness instead of sleeps: the heartbeat reaches the
 /// point just before the lease mutex while the lease is live (witnessed), is held there until the
 /// lease has lapsed, then proceeds. It must not renew; the id is then vacant for an ifVacant claim.
 #[test]

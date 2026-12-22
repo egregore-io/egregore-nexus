@@ -10,7 +10,7 @@ import type {
 import { HUMAN_ADMIN_SCOPES } from "../auth/principal";
 import { resolveLocalOperatorName } from "../auth/webAuthMode";
 import { parseCookies } from "../http/cookies";
-import { isDevicePrincipalAllowedApiV1Route } from "../remote/tunnelProtocol";
+import { isDevicePrincipalAllowedApiRoute } from "../remote/tunnelProtocol";
 import { ALLOWED_DEVICE_OPERATE_ACTIONS, type DeviceOperateAction } from "./crypto";
 import { sharedDeviceSessionHub, type DeviceSessionHub } from "./sessionHub";
 import {
@@ -340,7 +340,7 @@ export function checkDevicePrincipalApiRoute(
         message: `${path} is forbidden under owner device read scope`,
       };
     }
-    const allowedGet = isDevicePrincipalAllowedApiV1Route("GET", path);
+    const allowedGet = isDevicePrincipalAllowedApiRoute("GET", path);
 
     if (!allowedGet) {
       return {

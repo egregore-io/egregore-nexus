@@ -99,9 +99,9 @@ describe.skipIf(process.platform === "win32")("transport host protocol 2 (IM acc
       },
     });
     await eventually(() => expect(ingress).toHaveBeenCalledTimes(2));
-    const [earl, alice] = ingress.mock.calls.map((call) => call[0]);
+    const [owner, alice] = ingress.mock.calls.map((call) => call[0]);
     expect(owner).toMatchObject({ senderName: "owner", trust: "operator", text: "@nexus please ship it" });
-    const operatorSend = imIngressSendRequest(earl!);
+    const operatorSend = imIngressSendRequest(owner!);
     expect(operatorSend.caller).toMatchObject({ name: "owner", kind: "human", locality: "external", access: "guest" });
     expect(operatorSend.req.metadata).toMatchObject({ im: { trust: "operator", chatId: "C_design" } });
     // A display name cannot take an agent's name, and the text is fenced as information.

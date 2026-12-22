@@ -2116,6 +2116,22 @@ impl AgentTurnExecutionPort for Agent {
         Some(self.is_live(recipient))
     }
 
+    fn check_prompt_readiness(&self, recipient: &SessionId) -> nexus_contracts::PromptReadiness {
+        let sessions = self.sessions.lock().unwrap();
+        let Some(entry) = sessions.get(recipient) else {
+            return nexus_contracts::PromptReadiness::NotReady(
+                "acp_session_not_registered".into(),
+            );
+        };
+        if !entry.ready() {
+            return nexus_contracts::PromptReadiness::NotReady("acp_session_not_ready".into());
+        }
+        if !entry.adapter.is_alive() {
+            return nexus_contracts::PromptReadiness::NotReady("acp_adapter_dead".into());
+        }
+        nexus_contracts::PromptReadiness::Ready
+    }
+
     async fn prompt(&self, recipient: &SessionId, text: String) -> Result<(), ContractError> {
         // DIRECT Agent Session prompt: inject the operator's text straight into the ACP session,
         // BYPASSING the bus (no inbox, no membership). Plain text — exactly what the operator typed,
@@ -2325,12 +2341,27 @@ impl AgentTurnExecutionPort for Agent {
     }
 
     fn observe_turn(&self, recipient: &SessionId) -> nexus_contracts::TurnObservation {
-        self.adapter_for(recipient)
-            .map(|adapter| adapter.observe_turn())
+        let mut obs = self
+            .adapter_for(recipient)
+            .map(|adapter| {
+                let mut o = adapter.observe_turn();
+                if adapter.is_turn_busy() && o.state != nexus_contracts::TurnState::NativeOpen {
+                    o.state = nexus_contracts::TurnState::NativeOpen;
+                }
+                o
+            })
             .unwrap_or_else(|_| nexus_contracts::TurnObservation {
                 state: nexus_contracts::TurnState::Unavailable,
                 ..Default::default()
-            })
+            });
+        // T-1864: any active turn tracked by AgentService (Codex, Claude, or agy ACP) must
+        // report NativeOpen so presence reconciliation never drops busy -> online mid-turn.
+        if self.active_turns.sessions().iter().any(|s| s == recipient)
+            && obs.state != nexus_contracts::TurnState::NativeOpen
+        {
+            obs.state = nexus_contracts::TurnState::NativeOpen;
+        }
+        obs
     }
 
     fn is_idle_for_queue(&self, recipient: &SessionId) -> bool {

@@ -948,7 +948,7 @@ fn proxy_cli_rejects_token_flag_and_non_loopback_urls() {
     assert!(resolve_url(Some("http://127.0.0.1:4102/mcp")).is_ok());
     assert!(resolve_url(Some("http://localhost:4102/mcp")).is_ok());
     assert!(resolve_url(Some("http://[::1]:4102/mcp")).is_ok());
-    assert!(resolve_url(Some("http://192.168.1.1:4102/mcp")).is_err());
+    assert!(resolve_url(Some("http://192.0.2.25:4102/mcp")).is_err());
     assert!(resolve_url(Some("https://127.0.0.1:4102/mcp")).is_err());
     assert!(resolve_url(Some("http://user:pass@127.0.0.1:4102/mcp")).is_err());
 }

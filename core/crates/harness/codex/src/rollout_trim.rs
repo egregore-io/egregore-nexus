@@ -665,3 +665,513 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     }
     haystack.windows(needle.len()).any(|w| w == needle)
 }
+
+/// Outcome of migrating a Codex thread's recorded `model_provider` to `"nexus_proxy"` (T-1864).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodexProviderMigrationOutcome {
+    /// No rollout file found under `codex_home/sessions` for `thread_id` (fresh or absent thread).
+    RolloutNotFound,
+    /// Both the rollout `session_meta.payload.model_provider` and any matching `state_*.sqlite`
+    /// `threads.model_provider` row are already `"nexus_proxy"`.
+    AlreadyNexusProxy { rollout_path: PathBuf },
+    /// Migrated rollout line 1 and/or `state_*.sqlite` rows to `"nexus_proxy"` after creating
+    /// verified backups under `<codex_home>/backups/provider-migration/`.
+    Migrated {
+        from_provider: String,
+        rollout_path: PathBuf,
+        rollout_backup_path: Option<PathBuf>,
+        updated_sqlite_dbs: Vec<PathBuf>,
+        sqlite_backup_paths: Vec<PathBuf>,
+    },
+}
+
+/// Enumerate Codex `state_*.sqlite` database files directly inside `codex_home`.
+pub fn list_codex_state_sqlite_files(codex_home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(codex_home) else {
+        return Vec::new();
+    };
+    let mut dbs: Vec<PathBuf> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let ft = entry.file_type().ok()?;
+            if !ft.is_file() {
+                return None;
+            }
+            let name = entry.file_name().to_str()?.to_string();
+            if name.starts_with("state") && name.ends_with(".sqlite") {
+                Some(entry.path())
+            } else {
+                None
+            }
+        })
+        .collect();
+    dbs.sort();
+    dbs
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    if !dir.exists() {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder
+            .create(dir)
+            .map_err(|e| format!("create directory {}: {e}", dir.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+fn copy_file_private_synced(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut reader =
+        File::open(src).map_err(|e| format!("open {} for backup: {e}", src.display()))?;
+    let mut opts = fs::OpenOptions::new();
+    opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut writer = opts
+        .open(dst)
+        .map_err(|e| format!("create backup {}: {e}", dst.display()))?;
+    io::copy(&mut reader, &mut writer)
+        .map_err(|e| format!("copy {} -> {}: {e}", src.display(), dst.display()))?;
+    writer
+        .sync_all()
+        .map_err(|e| format!("sync backup {}: {e}", dst.display()))?;
+    Ok(())
+}
+
+async fn sqlite_vacuum_into(src_db: &Path, dst_db: &Path) -> Result<(), String> {
+    if dst_db.exists() {
+        let _ = fs::remove_file(dst_db);
+    }
+    let db = libsql::Builder::new_local(src_db)
+        .build()
+        .await
+        .map_err(|e| format!("open sqlite {}: {e}", src_db.display()))?;
+    let conn = db
+        .connect()
+        .map_err(|e| format!("connect sqlite {}: {e}", src_db.display()))?;
+    let _ = conn.execute("PRAGMA busy_timeout = 5000", ()).await;
+    let dst_str = dst_db
+        .to_str()
+        .ok_or_else(|| format!("non-UTF-8 sqlite destination path {}", dst_db.display()))?;
+    conn.execute("VACUUM INTO ?1", libsql::params![dst_str])
+        .await
+        .map_err(|e| format!("VACUUM INTO {}: {e}", dst_db.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(dst_db, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+async fn read_sqlite_thread_model_provider(
+    db_path: &Path,
+    thread_id: &str,
+) -> Result<Option<String>, String> {
+    let db = libsql::Builder::new_local(db_path)
+        .build()
+        .await
+        .map_err(|e| format!("open sqlite {}: {e}", db_path.display()))?;
+    let conn = db
+        .connect()
+        .map_err(|e| format!("connect sqlite {}: {e}", db_path.display()))?;
+    let _ = conn.execute("PRAGMA busy_timeout = 5000", ()).await;
+    let mut table_rows = conn
+        .query(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'threads' LIMIT 1",
+            (),
+        )
+        .await
+        .map_err(|e| format!("inspect tables in {}: {e}", db_path.display()))?;
+    if table_rows
+        .next()
+        .await
+        .map_err(|e| format!("read table check in {}: {e}", db_path.display()))?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    let mut rows = conn
+        .query(
+            "SELECT model_provider FROM threads WHERE id = ?1 LIMIT 1",
+            libsql::params![thread_id],
+        )
+        .await
+        .map_err(|e| format!("query threads.model_provider in {}: {e}", db_path.display()))?;
+    let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| format!("read thread row in {}: {e}", db_path.display()))?
+    else {
+        return Ok(None);
+    };
+    let val: Option<String> = row
+        .get(0)
+        .map_err(|e| format!("decode threads.model_provider in {}: {e}", db_path.display()))?;
+    Ok(val.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+}
+
+async fn update_sqlite_thread_model_provider(
+    db_path: &Path,
+    thread_id: &str,
+    provider: &str,
+) -> Result<u64, String> {
+    let db = libsql::Builder::new_local(db_path)
+        .build()
+        .await
+        .map_err(|e| format!("open sqlite {}: {e}", db_path.display()))?;
+    let conn = db
+        .connect()
+        .map_err(|e| format!("connect sqlite {}: {e}", db_path.display()))?;
+    let _ = conn.execute("PRAGMA busy_timeout = 5000", ()).await;
+    let updated = conn
+        .execute(
+            "UPDATE threads SET model_provider = ?1 WHERE id = ?2 AND COALESCE(model_provider, '') != ?1",
+            libsql::params![provider, thread_id],
+        )
+        .await
+        .map_err(|e| format!("update threads.model_provider in {}: {e}", db_path.display()))?;
+    Ok(updated)
+}
+
+fn rewrite_rollout_session_meta_provider_atomic(
+    rollout_path: &Path,
+    new_provider: &str,
+) -> Result<(), String> {
+    let src_file = File::open(rollout_path)
+        .map_err(|e| format!("open rollout {}: {e}", rollout_path.display()))?;
+    let mut reader = BufReader::with_capacity(IO_BUF_BYTES, src_file);
+    let mut first_line = String::new();
+    let bytes = reader
+        .read_line(&mut first_line)
+        .map_err(|e| format!("read rollout line 1 {}: {e}", rollout_path.display()))?;
+    if bytes == 0 {
+        return Err(format!("rollout {} is empty", rollout_path.display()));
+    }
+    if bytes > SESSION_META_LINE_MAX_BYTES {
+        return Err(format!(
+            "rollout {} line 1 exceeds bounded cap ({bytes} bytes)",
+            rollout_path.display()
+        ));
+    }
+    let mut parsed: serde_json::Value = serde_json::from_str(first_line.trim())
+        .map_err(|e| format!("parse rollout line 1 JSON {}: {e}", rollout_path.display()))?;
+    if parsed.get("type").and_then(|v| v.as_str()) != Some("session_meta") {
+        return Err(format!(
+            "rollout {} line 1 is not session_meta",
+            rollout_path.display()
+        ));
+    }
+    let payload = parsed
+        .get_mut("payload")
+        .and_then(|v| v.as_object_mut())
+        .ok_or_else(|| format!("rollout {} session_meta missing payload object", rollout_path.display()))?;
+    payload.insert(
+        "model_provider".to_string(),
+        serde_json::Value::String(new_provider.to_string()),
+    );
+    let mut updated_line = serde_json::to_string(&parsed)
+        .map_err(|e| format!("serialize updated session_meta: {e}"))?;
+    updated_line.push('\n');
+
+    let parent = rollout_path
+        .parent()
+        .ok_or_else(|| format!("rollout {} has no parent directory", rollout_path.display()))?;
+    let tmp_path = parent.join(format!(
+        ".rollout-migrate-{}.tmp",
+        uuid::Uuid::new_v4().simple()
+    ));
+
+    let write_res: Result<(), String> = (|| {
+        let mut opts = fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut out = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("create temp rollout {}: {e}", tmp_path.display()))?;
+        out.write_all(updated_line.as_bytes())
+            .map_err(|e| format!("write updated session_meta: {e}"))?;
+        io::copy(&mut reader, &mut out)
+            .map_err(|e| format!("stream copy rollout tail: {e}"))?;
+        out.sync_all()
+            .map_err(|e| format!("sync temp rollout {}: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, rollout_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!(
+            "atomic replace rollout {}: {err}",
+            rollout_path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Migrate a legacy Codex thread in `codex_home` from its pre-proxy `model_provider` (e.g.
+/// `"openai"`) to `"nexus_proxy"`, preserving the full conversation history and creating verified
+/// backups under `<codex_home>/backups/provider-migration/` BEFORE mutating any file (T-1864).
+///
+/// Updates BOTH:
+/// 1. Rollout JSONL line 1 `session_meta.payload.model_provider` (streaming atomic rewrite), AND
+/// 2. Every `codex_home/state_*.sqlite` `threads.model_provider` row matching `thread_id`.
+///
+/// Codex (`codex app-server` / `codex-acp`) checks both sources on `thread/resume` and rejects
+/// resume with `-32600` if they disagree. Updating only the rollout fails resume; updating both
+/// resumes the exact same thread under `modelProvider = "nexus_proxy"`.
+pub async fn migrate_codex_thread_to_nexus_proxy(
+    codex_home: &Path,
+    thread_id: &str,
+) -> Result<CodexProviderMigrationOutcome, String> {
+    let trimmed_tid = thread_id.trim();
+    if trimmed_tid.is_empty() {
+        return Err("cannot migrate Codex thread with empty thread_id".into());
+    }
+    let Some(rollout_path) = find_codex_rollout_path(codex_home, trimmed_tid) else {
+        return Ok(CodexProviderMigrationOutcome::RolloutNotFound);
+    };
+
+    let rollout_provider = rollout_session_meta_model_provider(&rollout_path);
+    let rollout_needs_update = rollout_provider.as_deref() != Some("nexus_proxy");
+
+    let sqlite_dbs = list_codex_state_sqlite_files(codex_home);
+    let mut sqlite_targets: Vec<(PathBuf, String)> = Vec::new();
+    for db_path in sqlite_dbs {
+        if let Some(db_provider) = read_sqlite_thread_model_provider(&db_path, trimmed_tid).await? {
+            if db_provider != "nexus_proxy" {
+                sqlite_targets.push((db_path, db_provider));
+            }
+        }
+    }
+
+    if !rollout_needs_update && sqlite_targets.is_empty() {
+        return Ok(CodexProviderMigrationOutcome::AlreadyNexusProxy { rollout_path });
+    }
+
+    let from_provider = rollout_provider
+        .clone()
+        .filter(|p| p != "nexus_proxy")
+        .or_else(|| sqlite_targets.first().map(|(_, p)| p.clone()))
+        .unwrap_or_else(|| "unknown".to_string());
+
+    let backup_dir = codex_home.join("backups").join("provider-migration");
+    ensure_private_dir(&backup_dir)?;
+    let epoch_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let unique = uuid::Uuid::new_v4().simple().to_string();
+    let short_uid = &unique[..8];
+
+    // 1. Back up rollout + matching state_*.sqlite files BEFORE any mutation.
+    let rollout_backup_path = if rollout_needs_update {
+        let file_name = rollout_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("rollout.jsonl");
+        let bak = backup_dir.join(format!(
+            "{file_name}.pre-nexus-proxy-{epoch_ms}-{short_uid}.bak"
+        ));
+        copy_file_private_synced(&rollout_path, &bak)?;
+        Some(bak)
+    } else {
+        None
+    };
+
+    let mut sqlite_backup_paths = Vec::new();
+    for (db_path, _) in &sqlite_targets {
+        let db_name = db_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("state.sqlite");
+        let bak = backup_dir.join(format!(
+            "{db_name}.pre-nexus-proxy-{epoch_ms}-{short_uid}.bak"
+        ));
+        sqlite_vacuum_into(db_path, &bak).await?;
+        sqlite_backup_paths.push(bak);
+    }
+
+    // 2. Rewrite rollout line 1 atomically.
+    if rollout_needs_update {
+        rewrite_rollout_session_meta_provider_atomic(&rollout_path, "nexus_proxy")?;
+    }
+
+    // 3. Update state_*.sqlite rows; roll back rollout if SQLite update fails.
+    let mut updated_sqlite_dbs = Vec::new();
+    for (db_path, _) in &sqlite_targets {
+        if let Err(err) =
+            update_sqlite_thread_model_provider(db_path, trimmed_tid, "nexus_proxy").await
+        {
+            if let Some(ref bak) = rollout_backup_path {
+                let _ = fs::copy(bak, &rollout_path);
+            }
+            return Err(err);
+        }
+        updated_sqlite_dbs.push(db_path.clone());
+    }
+
+    // 4. Verify post-condition on both rollout and SQLite.
+    if rollout_session_meta_model_provider(&rollout_path).as_deref() != Some("nexus_proxy") {
+        if let Some(ref bak) = rollout_backup_path {
+            let _ = fs::copy(bak, &rollout_path);
+        }
+        return Err(format!(
+            "post-migration verification failed: {} still does not record model_provider=nexus_proxy",
+            rollout_path.display()
+        ));
+    }
+    for db_path in &updated_sqlite_dbs {
+        let verified = read_sqlite_thread_model_provider(db_path, trimmed_tid).await?;
+        if verified.as_deref() != Some("nexus_proxy") {
+            return Err(format!(
+                "post-migration verification failed: {} thread {} still has model_provider={:?}",
+                db_path.display(),
+                trimmed_tid,
+                verified
+            ));
+        }
+    }
+
+    Ok(CodexProviderMigrationOutcome::Migrated {
+        from_provider,
+        rollout_path,
+        rollout_backup_path,
+        updated_sqlite_dbs,
+        sqlite_backup_paths,
+    })
+}
+
+/// Returns `true` iff `db_path` has a `backfill_state` table containing a row with
+/// `status = 'complete'`. Used to detect empty/aborted stub `state_*.sqlite` files left behind
+/// by interrupted startups so they are automatically re-seeded from a complete source snapshot.
+async fn sqlite_backfill_is_complete(db_path: &Path) -> bool {
+    let Ok(db) = libsql::Builder::new_local(db_path).build().await else {
+        return false;
+    };
+    let Ok(conn) = db.connect() else {
+        return false;
+    };
+    let _ = conn.execute("PRAGMA busy_timeout = 5000", ()).await;
+    let Ok(mut table_rows) = conn
+        .query(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'backfill_state' LIMIT 1",
+            (),
+        )
+        .await
+    else {
+        return false;
+    };
+    if table_rows.next().await.ok().flatten().is_none() {
+        return false;
+    }
+    let Ok(mut rows) = conn
+        .query(
+            "SELECT 1 FROM backfill_state WHERE status = 'complete' LIMIT 1",
+            (),
+        )
+        .await
+    else {
+        return false;
+    };
+    rows.next().await.ok().flatten().is_some()
+}
+
+/// Safely provision `source_codex_home/state_*.sqlite` into an isolated `target_codex_home` using
+/// SQLite online snapshot (`VACUUM INTO`) + atomic rename (T-1864).
+///
+/// Why online snapshot instead of a bare symlink: SQLite computes `-wal`/`-shm` paths by string
+/// concatenation on the opened path without calling `realpath`, so bare symlinks across multiple
+/// Codex processes risk WAL divergence. A WAL-safe `VACUUM INTO` snapshot copies `backfill_state`
+/// and `threads` in milliseconds so `codex app-server` / `codex-acp` never re-indexes gigabytes
+/// of `sessions/` on startup (`ACP initialize` finishes in `<1s`), while keeping each isolated
+/// `CODEX_HOME`'s WAL completely private.
+pub async fn sync_codex_state_sqlite_into_isolated_home(
+    source_codex_home: &Path,
+    target_codex_home: &Path,
+    target_thread_id: Option<&str>,
+) -> Result<Vec<PathBuf>, String> {
+    if source_codex_home == target_codex_home {
+        return Ok(Vec::new());
+    }
+    let source_dbs = list_codex_state_sqlite_files(source_codex_home);
+    let mut synced = Vec::new();
+    for src_db in source_dbs {
+        let Some(name) = src_db.file_name() else {
+            continue;
+        };
+        let dst_db = target_codex_home.join(name);
+        let mut should_sync = !dst_db.exists();
+        if !should_sync
+            && !sqlite_backfill_is_complete(&dst_db).await
+            && sqlite_backfill_is_complete(&src_db).await
+        {
+            should_sync = true;
+        }
+        if !should_sync {
+            if let Some(tid) = target_thread_id.map(str::trim).filter(|t| !t.is_empty()) {
+                // If target DB is missing the thread we are about to resume, or still has a stale
+                // non-nexus_proxy provider while source was already migrated, refresh it cleanly.
+                let dst_provider = read_sqlite_thread_model_provider(&dst_db, tid)
+                    .await
+                    .ok()
+                    .flatten();
+                let src_provider = read_sqlite_thread_model_provider(&src_db, tid)
+                    .await
+                    .ok()
+                    .flatten();
+                if dst_provider.is_none() && src_provider.is_some() {
+                    should_sync = true;
+                } else if dst_provider.as_deref() != Some("nexus_proxy")
+                    && src_provider.as_deref() == Some("nexus_proxy")
+                {
+                    let _ = update_sqlite_thread_model_provider(&dst_db, tid, "nexus_proxy").await;
+                }
+            }
+        }
+        if should_sync {
+            let tmp = target_codex_home.join(format!(
+                ".{}.sync-{}.tmp",
+                name.to_string_lossy(),
+                uuid::Uuid::new_v4().simple()
+            ));
+            if let Err(err) = sqlite_vacuum_into(&src_db, &tmp).await {
+                let _ = fs::remove_file(&tmp);
+                return Err(err);
+            }
+            // Remove any stale WAL/SHM sidecars in target before atomically replacing the DB.
+            let _ = fs::remove_file(format!("{}-wal", dst_db.display()));
+            let _ = fs::remove_file(format!("{}-shm", dst_db.display()));
+            if let Err(err) = fs::rename(&tmp, &dst_db) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!(
+                    "atomic install synced sqlite {}: {err}",
+                    dst_db.display()
+                ));
+            }
+            synced.push(dst_db);
+        }
+    }
+    Ok(synced)
+}

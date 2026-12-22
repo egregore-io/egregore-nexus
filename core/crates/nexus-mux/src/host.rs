@@ -588,6 +588,10 @@ where
         .take_writer()
         .map_err(|e| MuxError::Pty(e.to_string()))?;
 
+    let host_exe = std::env::current_exe()
+        .ok()
+        .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+        .map(|p| p.to_string_lossy().into_owned());
     let manifest = MuxManifest {
         session_id: config.session_id.clone(),
         pid: std::process::id(),
@@ -599,6 +603,8 @@ where
         cols,
         rows,
         created_at_ms: now_ms(),
+        host_exe,
+        host_version: Some(env!("CARGO_PKG_VERSION").to_string()),
     };
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);

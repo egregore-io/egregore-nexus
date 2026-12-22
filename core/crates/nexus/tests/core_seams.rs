@@ -262,6 +262,7 @@ async fn account_binding_ipc_auth_and_two_branch_launch_resolution() {
                 activated_binary: None,
                 installed_at: 1,
                 updated_at: 1,
+                last_failure: None,
                 manifest: PluginManifest {
                     schema_version: 1,
                     id: "accounts".into(),

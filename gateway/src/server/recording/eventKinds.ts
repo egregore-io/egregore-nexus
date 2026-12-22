@@ -18,7 +18,7 @@ export interface RecordingEventKindSpec {
 /**
  * Canonical recording event-kind registry (T-1657).
  *
- * Mirrors `core/crates/nexus-contracts/contracts/recording_event_kinds.v1.json`.
+ * Mirrors `core/crates/nexus-contracts/contracts/recording_event_kinds.json`.
  * Typed against `AgentUpdateKind` from `contracts.gen.ts` so TypeScript fails to
  * compile if a new `AgentUpdateKind` variant is added without registering it here,
  * and verified against the JSON contract + Python copies by `eventKindsContract.test.ts`.

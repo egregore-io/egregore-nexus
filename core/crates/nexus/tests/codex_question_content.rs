@@ -2,7 +2,7 @@
 //! question schema does not allow, without consuming or settling the offer and without any
 //! native write, and must still pass valid answers through exactly.
 //!
-//! Run: `cargo test -p egregore-nexus --test t465_codex_question_content`
+//! Run: `cargo test -p egregore-nexus --test codex_question_content`
 
 use std::time::Duration;
 

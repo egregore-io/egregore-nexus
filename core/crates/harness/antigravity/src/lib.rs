@@ -7,7 +7,7 @@
 //! registry installer ([`register`]).
 
 mod account;
-pub use account::check_account;
+pub use account::{check_account, probe_account_login};
 pub mod harness;
 pub mod headed;
 pub mod native;
@@ -164,53 +164,60 @@ impl Harness for AntigravityHarness {
         Ok(SlashCommandAction::InjectVerbatim)
     }
 
-    /// Every new headed Antigravity binding — including external `--conversation <id>` imports
-    /// targeting a user workspace — spawns in a private per-session directory so the launch-local
-    /// `.agents/plugins/nexus-bridge/` plugin (and its live `client_key` in `mcp_config.json`)
-    /// never pollutes a user repository and concurrent sessions never collide. The requested
-    /// working directory is granted via `--add-dir <target>`.
-    ///
-    /// Revival (`is_resume == true`) reuses `requested_cwd` ONLY when it is already a verified
-    /// daemon-owned session directory under `{agent_root}/sessions/<session_dir>`.
+    /// T-1865 Slice 3: Spawn Antigravity (`agy`) directly in the user's chosen workspace
+    /// `requested_cwd` (or a neutral non-Nexus fallback when omitted/blank — NEVER inside
+    /// `agent_root` / `.nexus`) and pass the internal-storage plugin workspace
+    /// (`<nexus_home>/antigravity-sessions/<session_id>/plugin-workspace`) via `--add-dir` so
+    /// `agy` discovers `.agents/plugins/nx-<8hex>/` hooks, MCP config, and skills while `cwd = X`
+    /// stays 100% clean.
     fn launch_spec(
         &self,
-        agent_root: &str,
+        _agent_root: &str,
         session_id: &str,
         requested_cwd: Option<String>,
-        is_resume: bool,
+        _is_resume: bool,
     ) -> HarnessLaunchSpec {
-        if is_resume {
-            if let Some(candidate) = requested_cwd.as_deref() {
-                if is_owned_session_dir(agent_root, candidate) {
-                    return HarnessLaunchSpec::status_quo(agent_root, requested_cwd);
-                }
-            }
-        }
-        let cwd = format!("{agent_root}/sessions/{session_id}");
-        let extra_args = match requested_cwd {
-            Some(target) if !target.trim().is_empty() => {
-                vec!["--add-dir".to_string(), target]
-            }
-            _ => Vec::new(),
+        let cwd = match requested_cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(target) => target.to_string(),
+            None => neutral_non_nexus_fallback_cwd(),
         };
+        let plugin_root = native::bridge::plugin_workspace_dir(
+            &nexus_common::resolve_nexus_home(),
+            &nexus_contracts::SessionId(session_id.to_string()),
+        );
+        let _ = std::fs::create_dir_all(&plugin_root);
         HarnessLaunchSpec {
             cwd,
-            private_cwd: true,
-            extra_args,
+            private_cwd: false,
+            extra_args: vec![
+                "--add-dir".to_string(),
+                plugin_root.to_string_lossy().into_owned(),
+            ],
         }
     }
 }
 
-fn is_owned_session_dir(agent_root: &str, candidate: &str) -> bool {
-    let sessions_root = std::path::Path::new(agent_root).join("sessions");
-    let Ok(rel) = std::path::Path::new(candidate).strip_prefix(&sessions_root) else {
-        return false;
-    };
-    let mut comps = rel.components();
-    matches!(
-        (comps.next(), comps.next()),
-        (Some(std::path::Component::Normal(_)), None)
-    )
+fn neutral_non_nexus_fallback_cwd() -> String {
+    let nexus_home = nexus_common::resolve_nexus_home();
+    let canon_nexus = std::fs::canonicalize(&nexus_home).unwrap_or(nexus_home);
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from);
+    if let Some(h) = home {
+        if let Ok(canon) = std::fs::canonicalize(&h) {
+            if canon.is_dir() && canon != canon_nexus && !canon.starts_with(&canon_nexus) {
+                return canon.to_string_lossy().into_owned();
+            }
+        }
+    }
+    let tmp = std::env::temp_dir();
+    if let Ok(canon) = std::fs::canonicalize(&tmp) {
+        if canon.is_dir() && canon != canon_nexus && !canon.starts_with(&canon_nexus) {
+            return canon.to_string_lossy().into_owned();
+        }
+    }
+    "/".to_string()
 }
 
 /// Install the built-in Antigravity ACP adapter factory and model reporting profile into a

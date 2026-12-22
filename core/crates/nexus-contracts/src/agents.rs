@@ -511,6 +511,11 @@ pub struct AgentRuntimeSummary {
     #[typeshare(serialized_as = "Option<number>")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background_tasks: Option<u32>,
+    /// Observed live harness account login handle for this active runtime (T-1927).
+    /// Populated strictly from live login observation (never falls back to bound accountRef or
+    /// expectedHandle); absent/null when unknown, stale, or stopped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_login_handle: Option<String>,
 }
 
 /// List runtimes for one durable agent.

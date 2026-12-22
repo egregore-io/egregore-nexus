@@ -272,6 +272,8 @@ fn hung_same_owner_mux_surfaces_unresponsive_state_and_witness_metadata() {
             cols: DEFAULT_COLS,
             rows: DEFAULT_ROWS,
             created_at_ms: 1,
+            host_exe: None,
+            host_version: None,
         };
         let mpath = write_manifest(&nexus_home, &manifest).unwrap();
         let expected_manifest_bytes = std::fs::read(&mpath).unwrap();

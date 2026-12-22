@@ -642,6 +642,7 @@ pub struct DeliveryConfirmationTracker {
     proxy_routed: Mutex<HashMap<String, bool>>,
     transcript_paths: Mutex<HashMap<String, PathBuf>>,
     confirmed_keys: Mutex<HashSet<String>>,
+    pact_recorded_keys: Mutex<HashSet<String>>,
     accepting: Mutex<HashMap<String, tokio::sync::watch::Receiver<()>>>,
     dispatches: Mutex<std::collections::VecDeque<correlation::Dispatch>>,
     proxy_positions: Mutex<HashMap<String, SessionProxySequenceState>>,
@@ -868,6 +869,40 @@ impl DeliveryConfirmationTracker {
         true
     }
 
+    /// Record that `pact_recorded` (in_context) was observed for `(session_id, client_message_id)`
+    /// without interfering with `DeliveryStatus` emission dedupe on `confirmed_keys`.
+    pub(crate) fn mark_pact_recorded(&self, session_id: &str, client_message_id: Option<&str>) {
+        let Some(cid) = client_message_id.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let key = format!("{session_id}\0{cid}");
+        if let Ok(mut set) = self.pact_recorded_keys.lock() {
+            if set.len() >= MAX_CONFIRMED_DEDUPE {
+                set.clear();
+            }
+            set.insert(key);
+        }
+    }
+
+    /// True if `(session_id, client_message_id)` has already been confirmed delivered (via proxy
+    /// `input_seen` or native transcript) or recorded in PACT (`in_context`).
+    pub(crate) fn is_delivery_confirmed_or_in_context(
+        &self,
+        session_id: &str,
+        client_message_id: &str,
+    ) -> bool {
+        let cid = client_message_id.trim();
+        if cid.is_empty() {
+            return false;
+        }
+        if self.was_confirmed(session_id, cid) {
+            return true;
+        }
+        self.pact_recorded_keys
+            .lock()
+            .is_ok_and(|set| set.contains(&format!("{session_id}\0{cid}")))
+    }
+
     /// Evaluate the single shared confirmation rule and emit the canonical `DeliveryStatus`
     /// update onto `ws` if confirmed. Returns the decision when emitted.
     pub async fn confirm_and_emit(
@@ -953,7 +988,7 @@ impl DeliveryConfirmationTracker {
     }
 
     /// Spawn a bounded read-only transcript-JSON confirmation watcher after a prompt is written
-    /// to a session that is NOT routed through the proxy (e.g. Timber's direct Codex) or is headed.
+    /// to a session that is NOT routed through the proxy (e.g. a direct Codex session) or is headed.
     ///
     /// Headless sessions confirmed to be proxy-routed do NOT start a transcript watch; proxy
     /// `input_seen` is their authoritative confirmation signal.

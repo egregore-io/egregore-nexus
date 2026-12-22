@@ -91,7 +91,7 @@ history concerns.
 
 `nexus-contracts::acp` provides a separate immutable, lossless stable-v1 data boundary pinned to
 upstream `schema-v1.25.0`. The packaged schema and upstream Apache-2.0 license are in
-`core/crates/nexus-contracts/schema/acp-v1/`; source URLs, commit, and SHA256 pins are in
+`core/crates/nexus-contracts/schema/acp/`; source URLs, commit, and SHA256 pins are in
 `sdk/fixtures/acp/provenance.json`. Executable examples and the complete stable method/update/
 capability inventory are in `sdk/fixtures/acp-session.json` and
 `sdk/fixtures/acp-capabilities.json`.

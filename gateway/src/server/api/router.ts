@@ -18,10 +18,13 @@ import * as h from "./handlers";
 import * as accountsH from "./accountsHandlers";
 import * as pluginsH from "./pluginsHandlers";
 import * as im from "./imHandlers";
+import * as voiceH from "./voiceHandlers";
 import { createPluginAccountsProvider } from "@server/accounts/provider";
 import { ACP_CONFIG_METHODS, ACP_READ_METHODS } from "../acp/session";
 import { COMMAND_KINDS } from "@server/command/ingress";
 import { HOOK_EVENTS } from "@server/hooks/events";
+import { DaemonIpcError } from "@server/daemon/ipc";
+import { GatewayPluginDbError } from "@server/store/pluginDbClient";
 import { sanitizeStatusErrorClass } from "@server/store/storageErrors";
 import { canonicalSessionEventsCapability, canonicalSessionEventsOperation, sessionStreamSecuritySchemes } from "../stream/sessionStreamContract";
 
@@ -205,6 +208,9 @@ const ROUTES: Route[] = [
   { method: "POST", pattern: "/system-identities/:name/revoke", projection: { command: "local.system.revoke" }, handler: h.revokeSystemIdentity },
   { method: "POST", pattern: "/system-identities/:name/restore", projection: { command: "local.system.restore" }, handler: h.restoreSystemIdentity },
   { method: "POST", pattern: "/system-identities/:name/ensure", projection: { command: "local.system.ensure", status: 201 }, handler: h.ensureSystemIdentity },
+  { method: "GET", pattern: "/auth/identity-audit", projection: { read: "local.auth.identity_audit" }, handler: h.getIdentityAudit },
+  { method: "GET", pattern: "/auth/identity-policy", projection: { read: "local.auth.identity_policy.get" }, handler: h.getIdentityPolicy },
+  { method: "PUT", pattern: "/auth/identity-policy", projection: { command: "local.auth.identity_policy.set" }, handler: h.putIdentityPolicy },
   { method: "GET", pattern: "/agents/:id/recovery", projection: { read: "recoverySnapshot" }, handler: h.getAgentRecoverySnapshot },
   { method: "GET", pattern: "/agents/:id/runtimes", projection: { read: "agent.runtimes" }, handler: h.getAgentRuntimes },
   { method: "GET", pattern: "/runtimes", projection: { read: "agent.runtimes" }, handler: h.getRuntimes },
@@ -258,6 +264,12 @@ const ROUTES: Route[] = [
   { method: "POST", pattern: "/routing-rules", projection: { status: 501 }, handler: h.postRoutingRule },
 
   { method: "POST", pattern: "/admin/channel", projection: { command: COMMAND_KINDS.adminChannel }, handler: h.postAdminChannel },
+  { method: "POST", pattern: "/voice/cleanup", projection: { command: "voice.cleanup" }, handler: voiceH.postVoiceCleanup },
+  { method: "GET", pattern: "/dlq", projection: { read: "admin.dlq.list" }, handler: h.getDlqList },
+  { method: "POST", pattern: "/dlq/:inFlightId/retry", projection: { command: "admin.dlq.requeue" }, handler: h.postDlqRetry },
+  { method: "DELETE", pattern: "/dlq/:inFlightId", projection: { command: "admin.dlq.purge" }, handler: h.deleteDlqDismiss },
+  { method: "POST", pattern: "/catalog/refresh", projection: { command: "admin.catalog.refresh" }, handler: h.postCatalogRefresh },
+  { method: "GET", pattern: "/sessions/:sessionId/idle-status", projection: { read: "session.idle_status" }, handler: h.getSessionIdleStatus },
   { method: "POST", pattern: "/admin/route", projection: { command: COMMAND_KINDS.adminRoute }, handler: h.postAdminRoute },
   { method: "POST", pattern: "/admin/monitor", projection: { command: COMMAND_KINDS.adminMonitor }, handler: h.postAdminMonitor },
   { method: "GET", pattern: "/admin/secrets", projection: { read: "gateway.admin.secrets.list" }, handler: h.getAdminSecrets },
@@ -353,6 +365,9 @@ const ROUTES: Route[] = [
   { method: "POST", pattern: "/mcp/grants/reset", projection: { command: COMMAND_KINDS.mcpHubReset }, handler: h.postMcpGrantReset },
   { method: "GET", pattern: "/mcp/grants/effective", projection: { command: COMMAND_KINDS.mcpHubEffective }, handler: h.getMcpGrantEffective },
   { method: "GET", pattern: "/mcp/grants/audit", projection: { command: COMMAND_KINDS.mcpHubAudit }, handler: h.getMcpGrantAudit },
+  { method: "GET", pattern: "/mcp/grants/global", projection: { command: COMMAND_KINDS.mcpHubGlobal }, handler: h.getMcpGrantGlobal },
+  { method: "POST", pattern: "/mcp/grants/global", projection: { command: COMMAND_KINDS.mcpHubSetGlobal }, handler: h.postMcpGrantGlobal },
+  { method: "POST", pattern: "/mcp/grants/migrate-authority", projection: { command: COMMAND_KINDS.mcpHubMigrateAuthority }, handler: h.postMcpGrantMigrateAuthority },
 ];
 
 // Edge-owned credential and stream routes are handled in the TanStack catch-all before the
@@ -632,6 +647,21 @@ function mapError(e: unknown): ApiResponse {
     }
     // Pass the command/gateway user-facing message through; never a stack.
     return fail(status, e.message);
+  }
+  if (e instanceof GatewayPluginDbError) {
+    if (
+      e.kind === "rate_limited"
+      || e.kind === "resource_exhausted"
+      || e.kind === "timeout"
+      || e.kind === "transport"
+    ) {
+      return fail(503, "storage temporarily busy", "service_unavailable");
+    }
+  }
+  if (e instanceof DaemonIpcError) {
+    if (e.code === undefined || e.code === -32000) {
+      return fail(503, "daemon temporarily unavailable", "service_unavailable");
+    }
   }
   // Unknown/unexpected → 500 with a generic message (no internals, no stack).
   return fail(500, "internal error");

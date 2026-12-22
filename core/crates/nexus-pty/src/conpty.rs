@@ -55,6 +55,14 @@ impl HarnessInput for ConPtyBackend {
     fn is_alive(&self) -> bool {
         self.session.is_alive()
     }
+
+    fn check_prompt_readiness(&self) -> crate::PromptReadiness {
+        if self.session.is_alive() {
+            crate::PromptReadiness::Unknown("generic_conpty_no_prompt_parser".into())
+        } else {
+            crate::PromptReadiness::NotReady("backend_dead".into())
+        }
+    }
 }
 
 impl TerminalWriter for ConPtyBackend {

@@ -6,6 +6,10 @@ timeout_ms = 9000
 on_failure = "continue"
 enabled = true
 
+[match]
+metadata_origin = ["voice"]
+metadata_bool_true = ["voiceOrigin"]
+
 [handler]
 kind = "local"
 entry = "entry.mjs"

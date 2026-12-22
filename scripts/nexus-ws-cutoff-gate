@@ -605,7 +605,7 @@ def main() -> int:
     try:
         import websockets as websockets_module
     except ModuleNotFoundError:
-        print("error: nexus-v010-ws-cutoff-gate requires the Python websockets package")
+        print("error: nexus-ws-cutoff-gate requires the Python websockets package")
         return 2
     websockets = websockets_module
     args.output.parent.mkdir(parents=True, exist_ok=True)

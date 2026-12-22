@@ -711,24 +711,24 @@ async fn read_client_resolves_raw_pty_descriptor_when_endpoint_manifest_exists()
     )]);
 
     let state = state().await;
-    let sender_agent = state
+    let sender_agent_behavior = state
         .identity
-        .register(human("alpha", "ck_alpha_raw"))
+        .register(human("sender_agent", "ck_alpha_raw"))
         .await
         .unwrap();
     let sessions = Sessions::new(&state.store);
     sessions
-        .set_transport(&sender_agent.session_id, "pty")
+        .set_transport(&sender_agent_behavior.session_id, "pty")
         .await
         .unwrap();
     let manifest_path =
-        nexus::daemon::terminal_socket::terminal_endpoint_manifest_path(&sender_agent.session_id);
+        nexus::daemon::terminal_socket::terminal_endpoint_manifest_path(&sender_agent_behavior.session_id);
     std::fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
     std::fs::write(
         &manifest_path,
         format!(
             r#"{{"session_id":"{}","path":"/tmp/nexus-terminal-test.sock","token":"tok"}}"#,
-            sender_agent.session_id.0
+            sender_agent_behavior.session_id.0
         ),
     )
     .unwrap();
@@ -742,13 +742,13 @@ async fn read_client_resolves_raw_pty_descriptor_when_endpoint_manifest_exists()
         Tier::Admin,
     );
     let descriptor = read
-        .pty_attach_descriptor_for_session(&sender_agent.session_id)
+        .pty_attach_descriptor_for_session(&sender_agent_behavior.session_id)
         .await
         .unwrap();
     assert_eq!(descriptor.backend, "mux");
     assert_eq!(descriptor.argv[0], "nexus");
     assert_eq!(descriptor.argv[1], "terminal-client");
-    assert_eq!(descriptor.argv[2], sender_agent.session_id.0);
+    assert_eq!(descriptor.argv[2], sender_agent_behavior.session_id.0);
     assert!(descriptor.liveness_argv.is_none());
 
     let _ = std::fs::remove_dir_all(&dir);

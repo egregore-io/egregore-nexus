@@ -6,7 +6,7 @@
 //! (captured outside Nexus): the parent's `session_id` and `transcript_path`, plus `agent_id`
 //! and `agent_type`, and no `tool_use_id`.
 //!
-//! Run: `cargo test -p egregore-nexus --test t476_claude_subagent_approvals`
+//! Run: `cargo test -p egregore-nexus --test claude_subagent_approvals`
 
 use std::process::{Command, Stdio};
 use std::time::Duration;

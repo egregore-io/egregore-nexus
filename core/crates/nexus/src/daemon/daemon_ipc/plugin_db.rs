@@ -20,7 +20,11 @@ use super::*;
 pub(super) fn is_plugin_db_method(method: &str) -> bool {
     matches!(
         method,
-        "plugin.db.query" | "plugin.db.execute" | "plugin.db.batch" | "plugin.db.tables"
+        "plugin.db.query"
+            | "plugin.db.execute"
+            | "plugin.db.batch"
+            | "plugin.db.tables"
+            | "plugin.db.table_digest"
     )
 }
 
@@ -69,6 +73,15 @@ struct PluginBatchRequest {
 struct PluginTablesRequest {
     #[serde(default)]
     plugin_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PluginTableDigestRequest {
+    #[serde(default)]
+    plugin_token: Option<String>,
+    table: String,
+    columns: Vec<String>,
 }
 
 fn resolve_plugin_token(
@@ -249,6 +262,29 @@ pub(super) async fn handle_query(
             };
             match engine.plugin_list_tables(&token).await {
                 Ok(tables) => DaemonIpcResponse::success(request_id, json!({ "tables": tables })),
+                Err(err) => plugin_db_failure(request_id, err),
+            }
+        }
+        "plugin.db.table_digest" => {
+            let req = match serde_json::from_value::<PluginTableDigestRequest>(params) {
+                Ok(r) => r,
+                Err(err) => {
+                    return failure(
+                        request_id,
+                        codes::INVALID_PARAMS,
+                        format!("invalid plugin.db.table_digest params: {err}"),
+                    );
+                }
+            };
+            let token = match resolve_plugin_token(req.plugin_token, caller.as_ref()) {
+                Ok(t) => t,
+                Err(msg) => return failure(request_id, codes::UNAUTHORIZED, msg),
+            };
+            match engine
+                .plugin_table_digest(&token, &req.table, req.columns)
+                .await
+            {
+                Ok(summary) => DaemonIpcResponse::success(request_id, json!(summary)),
                 Err(err) => plugin_db_failure(request_id, err),
             }
         }

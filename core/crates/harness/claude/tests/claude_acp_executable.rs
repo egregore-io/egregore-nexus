@@ -44,7 +44,7 @@ async fn packaged_claude_checks_host_cli_before_open_and_resume() {
         let status = std::process::Command::new(child)
             .args([
                 "--exact",
-                "t1294_packaged_claude_checks_host_cli_before_open_and_resume",
+                "packaged_claude_checks_host_cli_before_open_and_resume",
             ])
             .env_clear()
             .env("HOME", &root)

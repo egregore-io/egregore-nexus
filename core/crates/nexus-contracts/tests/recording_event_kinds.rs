@@ -9,7 +9,7 @@ const CONTRACT_JSON: &str = include_str!("../contracts/recording_event_kinds.jso
 
 fn wire_name(kind: AgentUpdateKind) -> &'static str {
     // Exhaustive match: adding any variant to AgentUpdateKind forces updating this test
-    // and contracts/recording_event_kinds.v1.json together (T-1657).
+    // and contracts/recording_event_kinds.json together (T-1657).
     match kind {
         AgentUpdateKind::Text => "text",
         AgentUpdateKind::Thinking => "thinking",
@@ -91,7 +91,7 @@ fn recording_event_kinds_contract_matches_rust_enum_and_validation() {
     }
     assert_eq!(
         rust_kinds, contract_kinds,
-        "AgentUpdateKind variants and recording_event_kinds.v1.json must match exactly"
+        "AgentUpdateKind variants and recording_event_kinds.json must match exactly"
     );
 
     let expected_editable: BTreeMap<&str, Vec<&str>> = BTreeMap::from([

@@ -33,7 +33,7 @@ describe("GatewayStreamDb (disposable remote-viewer stream.db)", () => {
     const dbPath = resolveGatewayStreamDbPath(home);
     expect(dbPath).toBe(path.join(home, "gateway-plugin", "stream.db"));
 
-    // Cross-check exact 15 retire-review tables and 2 stream/24h cursor tables against scripts/t1868/tables.txt.
+    // Cross-check exact 15 retire-review tables and 2 stream/24h cursor tables against scripts/store-parity/tables.txt.
     const tablesTxt = readFileSync(
       path.resolve(__dirname, "../../../../scripts/store-parity/tables.txt"),
       "utf8",

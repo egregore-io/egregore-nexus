@@ -264,6 +264,11 @@ impl JsonRpc {
     pub(super) fn peer_pid(&self) -> Option<u32> {
         self.peer_pid
     }
+
+    /// True once the underlying WebSocket transport has closed and can no longer accept requests.
+    pub(super) fn is_closed(&self) -> bool {
+        self.pending.lock().unwrap().closed
+    }
     /// Install once. This is opt-in and independent of the legacy close/ingress
     /// observers. Installation after EOF reports closure immediately; no frames
     /// are replayed and replacing another owner's observer is not permitted.

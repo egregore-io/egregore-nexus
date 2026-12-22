@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { loadHookManifest } from "./manifest";
+import { hookMatchesMessage, loadHookManifest } from "./manifest";
 
 const homes: string[] = [];
 
@@ -154,5 +154,67 @@ run = ["{entry}"]
 `);
     await symlink(join(root, "hook.py"), join(root, "linked.py"));
     await expect(loadHookManifest(path, new Set(["before_send"]))).rejects.toThrow("regular file");
+  });
+
+  it("parses declarative [match] filters and applies default voice-only match to legacy voice-cleanup manifests", async () => {
+    const explicit = await fixture(`
+version = 1
+id = "voice-filter"
+event = "before_send"
+
+[match]
+metadata_origin = ["voice"]
+metadata_bool_true = ["voiceOrigin"]
+
+[handler]
+kind = "local"
+entry = "hook.py"
+run = ["{entry}"]
+`);
+    const explicitManifest = await loadHookManifest(explicit.path, new Set(["before_send"]));
+    expect(explicitManifest.match).toEqual({
+      metadataOrigin: ["voice"],
+      metadataBoolTrue: ["voiceOrigin"],
+    });
+    expect(hookMatchesMessage(explicitManifest, { metadata: {} })).toBe(false);
+    expect(hookMatchesMessage(explicitManifest, { metadata: { origin: "typed" } })).toBe(false);
+    expect(hookMatchesMessage(explicitManifest, { metadata: { origin: "voice" } })).toBe(true);
+    expect(hookMatchesMessage(explicitManifest, { metadata: { voiceOrigin: true } })).toBe(true);
+    expect(hookMatchesMessage(explicitManifest, { metadata: { voiceOrigin: "true" } })).toBe(false);
+
+    // Legacy installed voice-cleanup.toml without [match] automatically skips non-voice sends.
+    const legacy = await fixture(`
+version = 1
+id = "voice-cleanup"
+event = "before_send"
+
+[handler]
+kind = "local"
+entry = "hook.py"
+entrypoint = "voiceCleanupBeforeSend"
+run = ["{entry}"]
+`);
+    const legacyManifest = await loadHookManifest(legacy.path, new Set(["before_send"]));
+    expect(hookMatchesMessage(legacyManifest, { metadata: {} })).toBe(false);
+    expect(hookMatchesMessage(legacyManifest, { metadata: { origin: "voice" } })).toBe(true);
+    expect(hookMatchesMessage(legacyManifest, { metadata: { voiceOrigin: true } })).toBe(true);
+
+    // Unknown match key fails closed.
+    const bad = await fixture(`
+version = 1
+id = "bad-match"
+event = "before_send"
+
+[match]
+unknown_key = ["voice"]
+
+[handler]
+kind = "local"
+entry = "hook.py"
+run = ["{entry}"]
+`);
+    await expect(loadHookManifest(bad.path, new Set(["before_send"]))).rejects.toThrow(
+      "unsupported match key",
+    );
   });
 });

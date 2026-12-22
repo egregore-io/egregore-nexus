@@ -243,7 +243,7 @@ def main() -> int:
                 ],
             },
             "runDetails": {
-                "builder": {"id": "scripts/nexus-v010-release-evidence"},
+                "builder": {"id": "scripts/nexus-release-evidence"},
                 "metadata": {
                     "invocationId": hashlib.sha256(
                         "\n".join(checksum_lines).encode("utf-8")

@@ -1,0 +1,851 @@
+//! T-1241 Slice 1 integration tests:
+//! - OS-verified peer provenance extraction (`SO_PEERCRED` / `GetNamedPipeClientProcessId`, exe,
+//!   systemd unit/scope, TTY/foreground check, ancestry chain, start ticks)
+//! - Daemon-verified sender kind (`human`, `agent`, `system`) independent of wire-supplied fields
+//! - Log-only default mode (`auth.identity.would_deny` + `auth.provenance.would_change`): every
+//!   T-1225 inventory caller keeps working uninterrupted until individual switches are enabled
+//! - Independent per-gap enforce switches (`enforce_process_ancestry`, `enforce_session_key_proof`,
+//!   `enforce_operator_tty`, `enforce_provenance_kind`)
+//! - Pre-existing T-1234 hard refusals stay enforced with zero regression
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use ed25519_dalek::SigningKey;
+use nexus::daemon::process_identity::{IdentityAuditEventKind, ProcessIdentityPolicy};
+use nexus::daemon::session_key_proof::sign_with_seed;
+use nexus::daemon::{daemon_ipc, AppState};
+use nexus::operator_provenance::{
+    PeerProvenance, ProcessProvenanceProbe, ProcessSnapshot, ProcessTtyInfo,
+};
+use nexus_common::{now, Config, RuntimeProcessIds};
+use nexus_contracts::{
+    codes, DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, Kind, Locality, SessionId, Tier,
+    DAEMON_IPC_PROTOCOL_VERSION,
+};
+use nexus_store::repos::{
+    AgentRuntimes, Agents, NewAgent, NewAgentRuntime, NewSession, Sessions,
+};
+use nexus_store::Store;
+use serde_json::json;
+
+const TEST_IPC_TOKEN: &str = "t1241-slice1-test-token";
+const TEST_BOOT_ID: &str = "boot-t1241-slice1";
+
+struct SyntheticProbe {
+    euid: u32,
+    procs: HashMap<u32, ProcessSnapshot>,
+    exes: HashMap<u32, PathBuf>,
+    start_ticks: HashMap<u32, u64>,
+    ttys: HashMap<u32, ProcessTtyInfo>,
+}
+
+impl SyntheticProbe {
+    fn new(euid: u32) -> Self {
+        let mut s = Self {
+            euid,
+            procs: HashMap::new(),
+            exes: HashMap::new(),
+            start_ticks: HashMap::new(),
+            ttys: HashMap::new(),
+        };
+        s.add_proc(
+            1,
+            Some(0),
+            "systemd",
+            vec!["/sbin/init".into()],
+            Some("0::/init.scope\n".into()),
+            Some("/sbin/init"),
+            Some(1),
+            None,
+        );
+        s
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_proc(
+        &mut self,
+        pid: u32,
+        ppid: Option<u32>,
+        comm: &str,
+        cmdline: Vec<String>,
+        cgroup_text: Option<String>,
+        exe: Option<&str>,
+        ticks: Option<u64>,
+        tty: Option<ProcessTtyInfo>,
+    ) {
+        self.procs.insert(
+            pid,
+            ProcessSnapshot {
+                pid,
+                ppid,
+                comm: Some(comm.to_string()),
+                cmdline,
+                cgroup_text,
+            },
+        );
+        if let Some(exe) = exe {
+            self.exes.insert(pid, PathBuf::from(exe));
+        }
+        if let Some(ticks) = ticks {
+            self.start_ticks.insert(pid, ticks);
+        }
+        if let Some(tty) = tty {
+            self.ttys.insert(pid, tty);
+        }
+    }
+}
+
+impl ProcessProvenanceProbe for SyntheticProbe {
+    fn current_euid(&self) -> Option<u32> {
+        Some(self.euid)
+    }
+
+    fn inspect_process(&self, pid: u32) -> Result<ProcessSnapshot, String> {
+        self.procs
+            .get(&pid)
+            .cloned()
+            .ok_or_else(|| format!("missing pid {pid}"))
+    }
+
+    fn process_exe(&self, pid: u32) -> Option<PathBuf> {
+        self.exes.get(&pid).cloned()
+    }
+
+    fn process_start_ticks(&self, pid: u32) -> Option<u64> {
+        self.start_ticks.get(&pid).copied()
+    }
+
+    fn process_tty(&self, pid: u32) -> Option<ProcessTtyInfo> {
+        self.ttys.get(&pid).copied()
+    }
+}
+
+async fn test_state() -> AppState {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let state = AppState::wire(store, &Config::default());
+    state
+        .wait_for_runtime_identity_ready()
+        .await
+        .expect("runtime identity ready");
+    // Ensure clean default all-OFF policy regardless of host environment.
+    *state.process_identity_policy.write().unwrap() = ProcessIdentityPolicy::default();
+    state
+}
+
+fn local_operator_caller() -> DaemonIpcCaller {
+    DaemonIpcCaller {
+        name: Some("Operator User".into()),
+        project: "default".into(),
+        session_id: Some("local-operator".into()),
+        runtime_id: Some("local-operator".into()),
+        agent_id: None,
+        client_key: None,
+        kind: Kind::Human,
+        locality: Locality::Local,
+        access: None,
+        principal_id: None,
+        tier: Tier::Admin,
+        device_authority: None,
+    }
+}
+
+fn agent_caller(name: &str, agent_id: &str, session_id: &str, client_key: &str) -> DaemonIpcCaller {
+    DaemonIpcCaller {
+        name: Some(name.into()),
+        project: "default".into(),
+        session_id: Some(session_id.into()),
+        runtime_id: Some(session_id.into()),
+        agent_id: Some(agent_id.into()),
+        client_key: Some(client_key.into()),
+        kind: Kind::Agent,
+        locality: Locality::Local,
+        access: None,
+        principal_id: None,
+        tier: Tier::Agent,
+        device_authority: None,
+    }
+}
+
+fn query_req(id: &str, caller: DaemonIpcCaller, method: &str, params: serde_json::Value) -> DaemonIpcRequest {
+    DaemonIpcRequest {
+        version: DAEMON_IPC_PROTOCOL_VERSION,
+        token: TEST_IPC_TOKEN.into(),
+        request_id: id.into(),
+        caller: Some(caller),
+        call: DaemonIpcCall::Query {
+            method: method.into(),
+            params,
+        },
+    }
+}
+
+async fn seed_agent_session(
+    state: &AppState,
+    agent_id: &str,
+    session_id: &str,
+    name: &str,
+    client_key: &str,
+    runtime_pid: Option<(u32, Option<u64>, bool)>,
+) {
+    Agents::new(&state.store)
+        .create(NewAgent {
+            agent_id: agent_id.into(),
+            project: "default".into(),
+            name: Some(name.into()),
+            default_harness: Some("codex".into()),
+            role: None,
+            tier: Some("agent".into()),
+            owner: None,
+        })
+        .await
+        .unwrap();
+    Sessions::new(&state.store)
+        .create(NewSession {
+            session_id: SessionId(session_id.into()),
+            name: Some(name.into()),
+            agent: Some("codex".into()),
+            kind: "local.agent".into(),
+            role: None,
+            tier: "agent".into(),
+            harness_session_id: None,
+            client_key: Some(client_key.into()),
+            cwd: Some("/tmp".into()),
+            project: "default".into(),
+            transport: runtime_pid.map(|_| "pty".to_string()),
+        })
+        .await
+        .unwrap();
+    Sessions::new(&state.store)
+        .set_agent_id(&SessionId(session_id.into()), agent_id)
+        .await
+        .unwrap();
+    if let Some((pid, start_ticks, active)) = runtime_pid {
+        AgentRuntimes::new(&state.store)
+            .create(NewAgentRuntime {
+                runtime_id: session_id.into(),
+                agent_id: agent_id.into(),
+                harness: "codex".into(),
+                cwd: Some("/tmp".into()),
+                transport: Some("pty".into()),
+                presence: None,
+                active,
+            })
+            .await
+            .unwrap();
+        AgentRuntimes::new(&state.store)
+            .set_process_ids(
+                session_id,
+                RuntimeProcessIds {
+                    os_pid: pid,
+                    os_pgid: pid,
+                },
+            )
+            .await
+            .unwrap();
+        if !active {
+            AgentRuntimes::new(&state.store)
+                .stop(session_id)
+                .await
+                .unwrap();
+        }
+        if let Some(ticks) = start_ticks {
+            state
+                .session_key_proofs
+                .record_root_process(session_id, pid, Some(ticks));
+        }
+    }
+}
+
+#[tokio::test]
+async fn default_policy_is_log_only_and_preserves_all_inventory_callers() {
+    let state = test_state().await;
+    let default_policy = *state.process_identity_policy.read().unwrap();
+    assert_eq!(default_policy, ProcessIdentityPolicy::default());
+
+    // Register `build-queue` as an env-key service (from T-1225 inventory, no spawned runtime).
+    seed_agent_session(
+        &state,
+        "a_build_queue",
+        "s_build_queue",
+        "build-queue",
+        "ck_build_queue_inventory",
+        None,
+    )
+    .await;
+
+    let mut probe = SyntheticProbe::new(1000);
+    // 1. Systemd user timer/service (`triage-review-check-reminder.service`) falling through as operator.
+    probe.add_proc(
+        201,
+        Some(1),
+        "nexus",
+        vec!["nexus".into(), "whoami".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/triage-review-check-reminder.service\n".into()),
+        Some("/usr/local/bin/nexus"),
+        Some(1001),
+        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 201, tpgid: -1 }),
+    );
+    // 2. Non-TTY background script (`notify-install.sh`) calling `nexus` without systemd service.
+    probe.add_proc(
+        202,
+        Some(1),
+        "notify-install.sh",
+        vec!["/bin/bash".into(), "/home/operator/.local/state/tools/notify-install.sh".into()],
+        Some("0::/user.slice/user-1000.slice/session-2.scope\n".into()),
+        Some("/usr/bin/bash"),
+        Some(1002),
+        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 202, tpgid: -1 }),
+    );
+    // 3. Systemd env-key service (`build-queue.service`) using bare NEXUS_CLIENT_KEY without Ed25519 proof.
+    probe.add_proc(
+        203,
+        Some(1),
+        "python3",
+        vec!["python3".into(), "/home/operator/bin/build-queue".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/build-queue.service\n".into()),
+        Some("/usr/bin/python3.12"),
+        Some(1003),
+        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 203, tpgid: -1 }),
+    );
+    // 4. Owner in his own interactive foreground terminal (kitty .scope -> interactive bash -> nexus).
+    probe.add_proc(
+        200,
+        Some(1),
+        "bash",
+        vec!["-bash".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-10729.scope\n".into()),
+        Some("/usr/bin/bash"),
+        Some(1000),
+        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 200, tpgid: 204 }),
+    );
+    probe.add_proc(
+        204,
+        Some(200),
+        "nexus",
+        vec!["nexus".into(), "whoami".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-10729.scope\n".into()),
+        Some("/usr/local/bin/nexus"),
+        Some(1004),
+        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 204, tpgid: 204 }),
+    );
+
+    // Every single T-1225 inventory caller MUST SUCCEED in default log-only mode!
+    let r_systemd = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-systemd", local_operator_caller(), "whoami", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(201), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(r_systemd.error.is_none(), "systemd service must keep working in log-only: {r_systemd:?}");
+
+    let r_script = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-script", local_operator_caller(), "whoami", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(202), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(r_script.error.is_none(), "non-TTY script must keep working in log-only: {r_script:?}");
+
+    let r_bq = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req(
+            "req-bq",
+            agent_caller("build-queue", "a_build_queue", "s_build_queue", "ck_build_queue_inventory"),
+            "whoami",
+            json!({}),
+        ),
+        &PeerProvenance::UnixSocket { pid: Some(203), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(r_bq.error.is_none(), "build-queue bare NEXUS_CLIENT_KEY must keep working in log-only: {r_bq:?}");
+
+    let counts_before_operator = state.process_identity_auditor.snapshot(100).counts;
+
+    // Owner in interactive foreground terminal: ALLOWED with ZERO new audit events!
+    let r_operator = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-owner", local_operator_caller(), "whoami", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(204), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(r_operator.error.is_none(), "interactive operator must succeed: {r_operator:?}");
+
+    let snap = state.process_identity_auditor.snapshot(100);
+    assert_eq!(snap.counts, counts_before_operator, "interactive foreground operator must emit zero would_deny / provenance events");
+    assert_eq!(snap.counts.denied, 0);
+    assert_eq!(snap.counts.provenance_enforced, 0);
+    assert_eq!(snap.counts.would_deny, 3, "expected 3 would_deny events (systemd, non-TTY script, bare env-key service)");
+    assert_eq!(snap.counts.provenance_would_change, 3, "expected 3 provenance_would_change events");
+
+    assert!(snap.events.iter().any(|e| {
+        e.event_kind == IdentityAuditEventKind::WouldDeny
+            && e.gap == "operator_tty"
+            && e.reason == "systemd_unit_operator_fallback"
+            && e.peer.systemd_unit.as_deref() == Some("triage-review-check-reminder.service")
+    }));
+    assert!(snap.events.iter().any(|e| {
+        e.event_kind == IdentityAuditEventKind::WouldDeny
+            && e.gap == "operator_tty"
+            && e.reason == "no_controlling_tty"
+            && e.peer.pid == Some(202)
+    }));
+    assert!(snap.events.iter().any(|e| {
+        e.event_kind == IdentityAuditEventKind::WouldDeny
+            && e.gap == "session_key_proof"
+            && e.reason == "bare_client_key_without_session_proof"
+            && e.peer.systemd_unit.as_deref() == Some("build-queue.service")
+    }));
+
+    // Verify `local.auth.identity_audit` succeeds for interactive operator and denies agents.
+    let audit_ok = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-audit-op", local_operator_caller(), "local.auth.identity_audit", json!({"limit": 50})),
+        &PeerProvenance::UnixSocket { pid: Some(204), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(audit_ok.error.is_none(), "operator must read identity audit: {audit_ok:?}");
+    let audit_val = audit_ok.result.unwrap();
+    assert_eq!(audit_val["counts"]["wouldDeny"], 3);
+    assert_eq!(audit_val["policy"]["enforceProcessAncestry"], false);
+
+    let audit_denied = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req(
+            "req-audit-agent",
+            agent_caller("build-queue", "a_build_queue", "s_build_queue", "ck_build_queue_inventory"),
+            "local.auth.identity_audit",
+            json!({}),
+        ),
+        &PeerProvenance::UnixSocket { pid: Some(203), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert_eq!(
+        audit_denied.error.as_ref().map(|e| e.code),
+        Some(codes::FORBIDDEN),
+        "agents must be forbidden from reading local.auth.identity_audit"
+    );
+}
+
+#[tokio::test]
+async fn process_ancestry_gaps_log_only_by_default_and_fail_closed_when_switch_enabled() {
+    let state = test_state().await;
+    // Seed 3 managed runtimes:
+    // 1. Live root pid 500 with expected start_ticks 9000 (will be reused as 9999)
+    seed_agent_session(&state, "a_reused", "s_reused", "reused", "ck_reused", Some((500, Some(9000), true))).await;
+    // 2. Dead root pid 600 (absent from probe)
+    seed_agent_session(&state, "a_dead", "s_dead", "dead", "ck_dead", Some((600, Some(8000), true))).await;
+    // 3. Stopped runtime
+    seed_agent_session(&state, "a_stopped", "s_stopped", "stopped", "ck_stopped", Some((700, Some(7000), false))).await;
+    // 4. Live non-reused root pid 800 (pre-existing T-1234 NotDescendant test)
+    seed_agent_session(&state, "a_live", "s_live", "live", "ck_live", Some((800, Some(8888), true))).await;
+
+    let mut probe = SyntheticProbe::new(1000);
+    // PID 500 was reused with start_ticks 9999 != 9000
+    probe.add_proc(500, Some(1), "bash", vec!["bash".into()], None, Some("/bin/bash"), Some(9999), None);
+    probe.add_proc(501, Some(500), "nexus", vec!["nexus".into()], None, Some("/usr/local/bin/nexus"), Some(10000), None);
+    // Unrelated attacker PID 900
+    probe.add_proc(900, Some(1), "bash", vec!["bash".into()], None, Some("/bin/bash"), Some(5555), None);
+    // Genuine live root PID 800
+    probe.add_proc(
+        800,
+        Some(1),
+        "codex",
+        vec!["codex".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-pty-live-800-1.scope\n".into()),
+        Some("/usr/bin/codex"),
+        Some(8888),
+        None,
+    );
+
+    // Pre-existing T-1234: unrelated peer 900 presenting live root 800's key MUST STILL BE DENIED even when switches=false!
+    let denied_case = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-t1234", agent_caller("live", "a_live", "s_live", "ck_live"), "whoami", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(900), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert_eq!(denied_case.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+
+    // Pre-existing T-1234: managed agent scope calling as local-operator MUST STILL BE DENIED!
+    let scope_denied = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-scope", local_operator_caller(), "whoami", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(800), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert_eq!(scope_denied.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+
+    // New T-1241 gaps (reused PID, dead root, stopped runtime, Windows pipe NotDescendant) -> ALLOWED in default log-only mode!
+    for (req_id, caller, prov) in [
+        ("req-reused-log", agent_caller("reused", "a_reused", "s_reused", "ck_reused"), PeerProvenance::UnixSocket { pid: Some(501), uid: Some(1000) }),
+        ("req-dead-log", agent_caller("dead", "a_dead", "s_dead", "ck_dead"), PeerProvenance::UnixSocket { pid: Some(900), uid: Some(1000) }),
+        ("req-stopped-log", agent_caller("stopped", "a_stopped", "s_stopped", "ck_stopped"), PeerProvenance::UnixSocket { pid: Some(900), uid: Some(1000) }),
+        ("req-win-log", agent_caller("live", "a_live", "s_live", "ck_live"), PeerProvenance::WindowsNamedPipe { pid: Some(900) }),
+    ] {
+        let resp = daemon_ipc::handle_request_with_key_proof(
+            &state,
+            TEST_IPC_TOKEN,
+            query_req(req_id, caller, "whoami", json!({})),
+            &prov,
+            &probe,
+            TEST_BOOT_ID,
+            None,
+        )
+        .await;
+        assert!(resp.error.is_none(), "{req_id} must be allowed in log-only mode: {resp:?}");
+    }
+
+    // Flip ONLY `enforce_process_ancestry = true`: all 4 new T-1241 ancestry gaps MUST now fail closed!
+    state.process_identity_policy.write().unwrap().enforce_process_ancestry = true;
+    for (req_id, caller, prov) in [
+        ("req-reused-enf", agent_caller("reused", "a_reused", "s_reused", "ck_reused"), PeerProvenance::UnixSocket { pid: Some(501), uid: Some(1000) }),
+        ("req-dead-enf", agent_caller("dead", "a_dead", "s_dead", "ck_dead"), PeerProvenance::UnixSocket { pid: Some(900), uid: Some(1000) }),
+        ("req-stopped-enf", agent_caller("stopped", "a_stopped", "s_stopped", "ck_stopped"), PeerProvenance::UnixSocket { pid: Some(900), uid: Some(1000) }),
+        ("req-win-enf", agent_caller("live", "a_live", "s_live", "ck_live"), PeerProvenance::WindowsNamedPipe { pid: Some(900) }),
+    ] {
+        let resp = daemon_ipc::handle_request_with_key_proof(
+            &state,
+            TEST_IPC_TOKEN,
+            query_req(req_id, caller, "whoami", json!({})),
+            &prov,
+            &probe,
+            TEST_BOOT_ID,
+            None,
+        )
+        .await;
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code),
+            Some(codes::UNAUTHORIZED),
+            "{req_id} must be denied when enforce_process_ancestry=true"
+        );
+    }
+}
+
+#[tokio::test]
+async fn session_key_proof_switch_enforces_ed25519_proof_and_allows_gateway_forwarder() {
+    let state = test_state().await;
+    seed_agent_session(&state, "a_agent", "s_agent", "kernel", "ck_agent_proof", Some((400, Some(4000), true))).await;
+    let seed = [42u8; 32];
+    let signing_key = SigningKey::from_bytes(&seed);
+    state
+        .session_key_proofs
+        .register_verifying_key("s_agent", "ck_agent_proof", signing_key.verifying_key());
+
+    let mut probe = SyntheticProbe::new(1000);
+    probe.add_proc(
+        400,
+        Some(1),
+        "codex",
+        vec!["codex".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-pty-kernel-400-1.scope\n".into()),
+        Some("/usr/bin/codex"),
+        Some(4000),
+        None,
+    );
+    probe.add_proc(
+        401,
+        Some(400),
+        "nexus",
+        vec!["nexus".into(), "whoami".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-pty-kernel-400-1.scope\n".into()),
+        Some("/usr/local/bin/nexus"),
+        Some(4001),
+        None,
+    );
+    probe.add_proc(
+        450,
+        Some(1),
+        "node",
+        vec!["node".into(), "headless.mjs".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/nexus-gateway.service\n".into()),
+        Some("/usr/bin/node"),
+        Some(4500),
+        None,
+    );
+
+    let caller = agent_caller("kernel", "a_agent", "s_agent", "ck_agent_proof");
+
+    // 1. Default log-only: bare key allowed, logs would_deny (key_proof_missing).
+    let bare_log = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-bare-log", caller.clone(), "whoami", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(401), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(bare_log.error.is_none());
+
+    // 2. Flip enforce_session_key_proof = true.
+    state.process_identity_policy.write().unwrap().enforce_session_key_proof = true;
+
+    // Bare key now DENIED.
+    let bare_enf = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-bare-enf", caller.clone(), "whoami", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(401), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert_eq!(bare_enf.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+
+    // Valid Ed25519 proof ALLOWED.
+    let valid_proof = sign_with_seed(&seed, "req-signed-1", TEST_BOOT_ID, "ck_agent_proof", now());
+    let signed_ok = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-signed-1", caller.clone(), "whoami", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(401), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        Some(&valid_proof),
+    )
+    .await;
+    assert!(signed_ok.error.is_none(), "valid Ed25519 proof must pass: {signed_ok:?}");
+
+    // Replay of exact same request_id + proof DENIED.
+    let replayed = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-signed-1", caller.clone(), "whoami", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(401), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        Some(&valid_proof),
+    )
+    .await;
+    assert_eq!(replayed.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+
+    // Verified Gateway forwarder (nexus-gateway.service) still ALLOWED without direct client proof.
+    let gw_fwd = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-gw-fwd", caller, "whoami", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(450), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(gw_fwd.error.is_none(), "verified Gateway forwarder must remain allowed: {gw_fwd:?}");
+}
+
+#[tokio::test]
+async fn operator_tty_and_provenance_kind_switches_isolate_cleanly() {
+    let state = test_state().await;
+    let mut probe = SyntheticProbe::new(1000);
+    probe.add_proc(
+        301,
+        Some(1),
+        "pm-notice",
+        vec!["python3".into(), "pm-notice.py".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/pm-notice.service\n".into()),
+        Some("/usr/bin/python3"),
+        Some(3001),
+        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 301, tpgid: -1 }),
+    );
+    probe.add_proc(
+        300,
+        Some(1),
+        "bash",
+        vec!["-bash".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-999.scope\n".into()),
+        Some("/usr/bin/bash"),
+        Some(3000),
+        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 300, tpgid: 302 }),
+    );
+    probe.add_proc(
+        302,
+        Some(300),
+        "nexus",
+        vec!["nexus".into(), "whoami".into()],
+        Some("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-gnome-kitty-999.scope\n".into()),
+        Some("/usr/local/bin/nexus"),
+        Some(3002),
+        Some(ProcessTtyInfo { tty_nr: 34817, pgrp: 302, tpgid: 302 }),
+    );
+
+    // 1. Flip ONLY enforce_operator_tty = true: pm-notice.service blocked, Owner's TTY still passes.
+    state.process_identity_policy.write().unwrap().enforce_operator_tty = true;
+    let pm_denied = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-pm-tty", local_operator_caller(), "local.auth.identity_audit", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(301), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert_eq!(pm_denied.error.as_ref().map(|e| e.code), Some(codes::UNAUTHORIZED));
+
+    let operator_ok = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-owner-tty", local_operator_caller(), "local.auth.identity_audit", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(302), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert!(operator_ok.error.is_none());
+
+    // 2. Flip ONLY enforce_provenance_kind = true (enforce_operator_tty = false):
+    // pm-notice.service claims Kind::Human on the wire, daemon stamps Kind::System from OS proof ->
+    // `is_local_operator` no longer matches, so operator-only `local.auth.identity_audit` returns FORBIDDEN!
+    {
+        let mut p = state.process_identity_policy.write().unwrap();
+        p.enforce_operator_tty = false;
+        p.enforce_provenance_kind = true;
+    }
+    let pm_stamped = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-pm-prov", local_operator_caller(), "local.auth.identity_audit", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(301), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    assert_eq!(
+        pm_stamped.error.as_ref().map(|e| e.code),
+        Some(codes::FORBIDDEN),
+        "enforcing daemon-stamped Kind::System must revoke wire-claimed local-operator privilege"
+    );
+
+    let snap = state.process_identity_auditor.snapshot(50);
+    assert!(snap.events.iter().any(|e| {
+        e.event_kind == IdentityAuditEventKind::ProvenanceEnforced
+            && e.claimed_kind.as_deref() == Some("human")
+            && e.verified_kind == "system"
+            && e.peer.systemd_unit.as_deref() == Some("pm-notice.service")
+    }));
+}
+
+#[tokio::test]
+async fn plugin_db_storage_rpcs_skip_bus_provenance_audit_and_downgrade() {
+    let state = test_state().await;
+    {
+        let mut p = state.process_identity_policy.write().unwrap();
+        p.enforce_operator_tty = true;
+        p.enforce_provenance_kind = true;
+    }
+
+    let mut probe = SyntheticProbe::new(1000);
+    // Simulate `nexus-gateway --migrate-only` before `gateway.json` exists (no TTY, no systemd cgroup).
+    probe.add_proc(
+        401,
+        Some(1),
+        "node",
+        vec!["node".into(), "nexus-gateway.mjs".into(), "--migrate-only".into()],
+        Some("0::/\n".into()),
+        Some("/usr/bin/node"),
+        Some(4001),
+        Some(ProcessTtyInfo { tty_nr: 0, pgrp: 401, tpgid: -1 }),
+    );
+
+    let gw_caller = DaemonIpcCaller {
+        name: Some("Nexus Gateway".into()),
+        project: "default".into(),
+        session_id: Some("gateway-service".into()),
+        runtime_id: Some("gateway-service".into()),
+        agent_id: None,
+        client_key: None,
+        kind: Kind::App,
+        locality: Locality::Local,
+        access: Some("gateway".into()),
+        principal_id: Some("gateway".into()),
+        tier: Tier::Admin,
+        device_authority: None,
+    };
+
+    // Calling `plugin.db.execute` must reach the plugin-token check (NOT fail operator-TTY or
+    // emit `auth.provenance.would_change` / `ProvenanceEnforced` audit events).
+    let resp = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req(
+            "req-gw-migrate-db",
+            gw_caller.clone(),
+            "plugin.db.execute",
+            json!({ "sql": "SELECT 1", "params": [] }),
+        ),
+        &PeerProvenance::UnixSocket { pid: Some(401), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    // Fails inside plugin_db handler for missing `nx_plg_*` token, never at process_identity gate.
+    assert!(
+        resp.error
+            .as_ref()
+            .is_some_and(|e| e.message.contains("plugin") || e.code == codes::UNAUTHORIZED),
+        "unexpected plugin.db.execute response: {resp:?}"
+    );
+    let snap = state.process_identity_auditor.snapshot(50);
+    assert!(
+        snap.events.is_empty(),
+        "plugin.db.* storage RPC must not emit bus provenance or operator-TTY audit events: {:?}",
+        snap.events
+    );
+
+    // Non-plugin.db calls from the same unverified peer still emit provenance enforcement events.
+    let _other = daemon_ipc::handle_request_with_key_proof(
+        &state,
+        TEST_IPC_TOKEN,
+        query_req("req-gw-other", gw_caller, "local.auth.identity_audit", json!({})),
+        &PeerProvenance::UnixSocket { pid: Some(401), uid: Some(1000) },
+        &probe,
+        TEST_BOOT_ID,
+        None,
+    )
+    .await;
+    let snap_after = state.process_identity_auditor.snapshot(50);
+    assert!(
+        !snap_after.events.is_empty(),
+        "non-plugin.db calls from unverified peer must still trigger provenance audit"
+    );
+}

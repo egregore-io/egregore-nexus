@@ -34,7 +34,9 @@ use nexus_contracts::{
     InboxSubscriptionBatch, InboxSubscriptionNextRequest, InboxSubscriptionNextResponse,
     InboxSubscriptionStatusResponse, InboxUnsubscribeRequest, InterruptRequest, InterruptResponse,
     JoinThreadRequest, LeaveThreadRequest, McpGrantAuditRequest, McpGrantEffect,
-    McpGrantEffectiveRequest, McpGrantListRequest, McpGrantResetRequest, McpGrantSetRequest,
+    McpGrantEffectiveRequest, McpGrantGlobalRequest, McpGrantListRequest,
+    McpGrantMigrateAuthorityRequest, McpGrantResetRequest, McpGrantSetGlobalRequest,
+    McpGrantSetRequest,
     MemberListRequest, MessageMetadataMergeRequest, MetadataGetRequest, MetadataSetRequest,
     MonitorRequest, NexusBatch, NotifyRequest, NotifySendRequest, NotifyTarget, PushRequest,
     ReadRequest, RegisterRequest, RemoveRequest, RemoveResponse, RenameThreadRequest, Request,
@@ -252,6 +254,103 @@ async fn resolve_session_dispatch_target(
     }
 }
 
+/// Resolve the dispatch target for a durable `harness.prompt` or `harness.steer`.
+///
+/// When `boot_wait_attempt` is `Some` (only for durable `harness.prompt`, never `harness.steer`),
+/// an exact `expectedSessionId`/`expectedRuntimeId` that belongs to `agent_id` while the agent has
+/// NO active runtime yet (still booting/reviving) defers via `mark_boot_wait_deferred` instead of
+/// failing immediately. A mismatched active session or unknown/foreign session ID STILL fails
+/// immediately with `-32602`.
+async fn resolve_prompt_session_dispatch_target(
+    state: &AppState,
+    caller: &Caller,
+    agent_id: Option<&nexus_contracts::AgentId>,
+    name: &str,
+    expected_session: Option<&nexus_contracts::SessionId>,
+    expected_runtime_id: Option<&str>,
+    boot_wait_attempt: Option<&crate::daemon::command_worker::PromptAttempt>,
+) -> Result<nexus_contracts::SessionId, RpcError> {
+    if expected_session.is_some() || expected_runtime_id.is_some() {
+        let agent = agent_id.ok_or_else(|| {
+            invalid_params("expectedSessionId/expectedRuntimeId requires agentId")
+        })?;
+        if let (Some(expected), Some(runtime_id)) = (expected_session, expected_runtime_id) {
+            if expected.0 != runtime_id {
+                return Err(invalid_params(
+                    "expectedSessionId/expectedRuntimeId does not match the agent's existing active runtime session",
+                ));
+            }
+        }
+        let ready_epoch = state.store.events().runtime_activated().epoch();
+        let active = Sessions::new(&state.store)
+            .active_runtime_session_for_agent(&agent.0)
+            .await
+            .map_err(|error| contract_to_rpc(&error.to_contract_error()))?;
+        if let Some(row) = active {
+            let matches = expected_session.map_or(true, |expected| &row.session_id == expected)
+                && expected_runtime_id.map_or(true, |rt| row.session_id.0 == rt);
+            return if matches {
+                Ok(row.session_id)
+            } else {
+                Err(invalid_params(
+                    "expectedSessionId/expectedRuntimeId does not match the agent's existing active runtime session",
+                ))
+            };
+        }
+        // No active runtime yet for this agent. If this is a durable prompt attempt and the
+        // expected session belongs to this agent (e.g. reboot / startup revival in progress),
+        // defer until the runtime-ready event arrives or the boot wait window expires.
+        if let Some(attempt) = boot_wait_attempt {
+            if let Some(expected_id) = expected_session
+                .map(|id| id.0.as_str())
+                .or(expected_runtime_id)
+            {
+                let runtime_row = nexus_store::repos::AgentRuntimes::new(&state.store)
+                    .find_by_runtime_id(expected_id)
+                    .await
+                    .map_err(|error| contract_to_rpc(&error.to_contract_error()))?;
+                let session_row = Sessions::new(&state.store)
+                    .find_by_session_id(&nexus_contracts::SessionId(expected_id.to_string()))
+                    .await
+                    .map_err(|error| contract_to_rpc(&error.to_contract_error()))?;
+                let runtime_owned = runtime_row
+                    .as_ref()
+                    .is_some_and(|row| row.agent_id == agent.0);
+                let session_owned = session_row
+                    .as_ref()
+                    .is_some_and(|row| row.agent_id.as_deref() == Some(agent.0.as_str()));
+                let runtime_foreign = runtime_row
+                    .as_ref()
+                    .is_some_and(|row| row.agent_id != agent.0);
+                let session_foreign = session_row
+                    .as_ref()
+                    .is_some_and(|row| row.agent_id.as_deref() != Some(agent.0.as_str()));
+                if (runtime_owned || session_owned) && !runtime_foreign && !session_foreign {
+                    attempt.mark_boot_wait_deferred(
+                        nexus_contracts::SessionId(expected_id.to_string()),
+                        ready_epoch,
+                    );
+                    return Err(invalid_params(
+                        "agent runtime is still starting; prompt waiting for agent readiness",
+                    ));
+                }
+            }
+        }
+        return Err(invalid_params(
+            "expectedSessionId/expectedRuntimeId does not match the agent's existing active runtime session",
+        ));
+    }
+    resolve_session_dispatch_target(
+        state,
+        caller,
+        agent_id,
+        name,
+        expected_session,
+        expected_runtime_id,
+    )
+    .await
+}
+
 /// Model controls, including rejected steer/queue attempts, must never revive a headed session.
 async fn resolve_prompt_or_steer_row(
     state: &AppState,
@@ -261,6 +360,7 @@ async fn resolve_prompt_or_steer_row(
     expected: Option<&nexus_contracts::SessionId>,
     expected_runtime_id: Option<&str>,
     text: &str,
+    boot_wait_attempt: Option<&crate::daemon::command_worker::PromptAttempt>,
 ) -> Result<SessionRow, RpcError> {
     if expected.is_none() && expected_runtime_id.is_none() && is_model_switch(text) {
         let row = existing_model_target(&state.store, agent_id.map(|id| id.0.as_str()), name)
@@ -276,13 +376,14 @@ async fn resolve_prompt_or_steer_row(
             .map_err(|e| contract_to_rpc(&e))?;
         return prompt_target_row_by_session(state, &session).await;
     }
-    let session = resolve_session_dispatch_target(
+    let session = resolve_prompt_session_dispatch_target(
         state,
         caller,
         agent_id,
         name,
         expected,
         expected_runtime_id,
+        boot_wait_attempt,
     )
     .await?;
     prompt_target_row_by_session(state, &session).await
@@ -747,6 +848,27 @@ pub(crate) async fn route_request_with_sender_kind(
     attempt: Option<&crate::daemon::command_worker::PromptAttempt>,
     sender_kind: Option<nexus_contracts::Kind>,
 ) -> Response {
+    route_request_with_provenance(
+        state,
+        caller,
+        req,
+        attempt,
+        nexus_contracts::VerifiedMessageProvenance {
+            kind: sender_kind,
+            via: None,
+            node: None,
+        },
+    )
+    .await
+}
+
+pub(crate) async fn route_request_with_provenance(
+    state: &AppState,
+    caller: Option<Caller>,
+    req: Request,
+    attempt: Option<&crate::daemon::command_worker::PromptAttempt>,
+    provenance: nexus_contracts::VerifiedMessageProvenance,
+) -> Response {
     let id = req.id.clone();
     // Launch can descend through cold revival into native process setup. Do not stack
     // that path beneath the large general registry's poll frame. Both handlers remain
@@ -754,6 +876,7 @@ pub(crate) async fn route_request_with_sender_kind(
     let result = match req.method.as_str() {
         "launch" | "admin.spawn" => Box::pin(route_launch(state, &caller, &req)).await,
         "revive" => Box::pin(route_revive(state, &caller, &req)).await,
+        "takeover" => Box::pin(route_takeover(state, &caller, &req)).await,
         "recoverySnapshot" | "recover" => Box::pin(route_recovery(state, &caller, &req)).await,
         "switchMode" => Box::pin(route_switch_mode(state, &caller, &req)).await,
         "restart" => Box::pin(route_restart(state, &caller, &req)).await,
@@ -767,7 +890,7 @@ pub(crate) async fn route_request_with_sender_kind(
                 &caller,
                 &req,
                 attempt,
-                sender_kind,
+                provenance,
             ))
             .await
         }
@@ -888,6 +1011,22 @@ async fn route_revive(
     };
     let response = state
         .resume_registered_session(&request.session_id, request.launch_config.as_ref())
+        .await
+        .map_err(|error| contract_to_rpc(&error))?;
+    Ok(serde_json::to_value(response).unwrap())
+}
+
+/// Operator-triggered takeover of an external non-Nexus process holding a session's native
+/// conversation, followed by immediate revival inside Nexus (T-1864).
+async fn route_takeover(
+    state: &AppState,
+    caller: &Option<Caller>,
+    req: &Request,
+) -> Result<Value, RpcError> {
+    require_operator_authority(state, caller, "takeover").await?;
+    let request: nexus_contracts::ReviveRequest = parse(&req.params)?;
+    let response = state
+        .takeover_and_revive_session(&request.session_id)
         .await
         .map_err(|error| contract_to_rpc(&error))?;
     Ok(serde_json::to_value(response).unwrap())
@@ -1079,6 +1218,7 @@ async fn route_prompt(
         r.expected_session_id.as_ref(),
         expected_runtime_id.as_deref(),
         &r.text,
+        attempt,
     )
     .await?;
     let session = row.session_id.clone();
@@ -1559,6 +1699,7 @@ async fn route_steer(
         r.expected_session_id.as_ref(),
         expected_runtime_id.as_deref(),
         &r.text,
+        None,
     )
     .await?;
     let session = row.session_id.clone();
@@ -1885,7 +2026,7 @@ async fn route_request_inner(
     caller: &Option<Caller>,
     req: &Request,
     _attempt: Option<&crate::daemon::command_worker::PromptAttempt>,
-    sender_kind: Option<nexus_contracts::Kind>,
+    provenance: nexus_contracts::VerifiedMessageProvenance,
 ) -> Result<Value, RpcError> {
     let p = &req.params;
     match req.method.as_str() {
@@ -1894,11 +2035,47 @@ async fn route_request_inner(
             let r: RegisterRequest = parse(p)?;
             let project = r.project.clone();
             let name = r.name.clone();
+            let harness = r.harness.as_str().to_string();
+            let cwd = r.cwd.clone();
             let out = state
                 .identity
                 .register(r)
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
+            // If an identities / lifecycle.transition plugin is active, materialize its
+            // session & directory rows synchronously before `nexus register` returns so
+            // Gateway identity lookups see the freshly registered agent session immediately.
+            if let Some(agent_id) = out.agent_id.as_ref() {
+                let _ = state
+                    .plugin_manager
+                    .ensure_boot_migrations_ready(std::time::Duration::from_secs(10))
+                    .await;
+                if state.plugin_runtime.has_enabled_point(
+                    crate::cli::plugin_registry::ExtensionPointKind::LifecycleTransition,
+                ) {
+                    if let Err(err) = state
+                        .plugin_runtime
+                        .dispatch_lifecycle_transition(serde_json::json!({
+                            "sessionId": out.session_id.0,
+                            "agentId": agent_id.0,
+                            "name": name.as_deref().unwrap_or(agent_id.0.as_str()),
+                            "harness": harness,
+                            "cwd": cwd,
+                            "mode": "headless",
+                            "state": "active",
+                            "to": "active",
+                        }))
+                        .await
+                    {
+                        tracing::warn!(
+                            agent_id = %agent_id.0,
+                            session_id = %out.session_id.0,
+                            error = %err,
+                            "register: lifecycle.transition dispatch to identities plugin failed"
+                        );
+                    }
+                }
+            }
             // Stand up the per-agent idle loop so any registered agent is wakeable by a dm
             // (spec: "idle loop stood up"). Idempotent across resume/re-register.
             if let Some(name) = name.as_deref() {
@@ -2139,6 +2316,71 @@ async fn route_request_inner(
                 .map_err(|e| contract_to_rpc(&e))?;
             Ok(serde_json::to_value(out).unwrap())
         }
+        "agent.doctor" => {
+            let _c = require(caller)?;
+            let r: super::app::agents_doctor::AgentsDoctorRequest = match p {
+                Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+                    .map_err(|e| invalid_params(format!("invalid agent.doctor params: {e}")))?,
+                _ => Default::default(),
+            };
+            let out = state
+                .agents_doctor(r)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
+        "session.idle_status" => {
+            let _c = require(caller)?;
+            let r: super::authoritative_idle::SessionIdleStatusRequest = match p {
+                Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| {
+                    invalid_params(format!("invalid session.idle_status params: {e}"))
+                })?,
+                _ => Default::default(),
+            };
+            let out = state
+                .session_idle_status(r)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
+        "session.idle.subscribe" => {
+            let _c = require(caller)?;
+            let r: super::authoritative_idle::SessionIdleSubscribeRequest = match p {
+                Some(v) if !v.is_null() => serde_json::from_value(v.clone()).map_err(|e| {
+                    invalid_params(format!("invalid session.idle.subscribe params: {e}"))
+                })?,
+                _ => Default::default(),
+            };
+            if r.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
+                && r.name.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_none()
+            {
+                return Err(invalid_params(
+                    "session.idle.subscribe requires sessionId or name",
+                ));
+            }
+            let status = state
+                .session_idle_status(
+                    super::authoritative_idle::SessionIdleStatusRequest {
+                        session_id: r.session_id.clone(),
+                        name: r.name.clone(),
+                        settle_ms: r.settle_ms,
+                    },
+                )
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            state
+                .idle_tracker
+                .subscribe_session(&status.session_id, r.settle_ms);
+            state.ensure_idle_watcher_started();
+            Ok(json!({
+                "subscribed": true,
+                "sessionId": status.session_id,
+                "event": super::authoritative_idle::SESSION_IDLE_CHANGED_EVENT,
+                "topic": super::authoritative_idle::SESSION_IDLE_BUS_TOPIC,
+                "settleMs": r.settle_ms,
+                "status": status,
+            }))
+        }
 
         // ---- Bus / realtime ----
         method if method.starts_with("bus.") => {
@@ -2148,7 +2390,7 @@ async fn route_request_inner(
                 c,
                 &method[4..],
                 p.clone().unwrap_or_else(|| json!({})),
-                sender_kind,
+                provenance.kind,
             ))
             .await
         }
@@ -2191,11 +2433,11 @@ async fn route_request_inner(
             let send_started = std::time::Instant::now();
             let out = state
                 .bus
-                .send_with_expected_thread_id_and_kind(
+                .send_with_expected_thread_id_and_provenance(
                     c,
                     r,
                     expected_thread_id.clone(),
-                    sender_kind,
+                    provenance,
                 )
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
@@ -3089,6 +3331,65 @@ async fn route_request_inner(
                 .map_err(|e| contract_to_rpc(&e))?;
             Ok(serde_json::to_value(out).unwrap())
         }
+        "admin.catalog.refresh" => {
+            let _c = require_admin(caller)?;
+            let harness = p
+                .as_ref()
+                .and_then(|v| v.get("harness"))
+                .and_then(Value::as_str)
+                .unwrap_or("claude")
+                .trim()
+                .to_ascii_lowercase();
+            if harness != "claude" {
+                return Err(contract_to_rpc(&ContractError {
+                    code: nexus_contracts::codes::INVALID_PARAMS,
+                    message: format!("unsupported catalog refresh harness: {harness}"),
+                }));
+            }
+            let account = p
+                .as_ref()
+                .and_then(|v| v.get("account"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let target_account = account.unwrap_or(
+                nexus_harness_claude::native::catalog_cache::HOST_ACCOUNT_KEY,
+            );
+            let nexus_home = std::path::Path::new(state.nexus_home());
+            let ctx = crate::daemon::account_launch::resolve_claude_catalog_probe_context(
+                &state.store,
+                nexus_home,
+                target_account,
+                Some(state.plugin_runtime.as_ref()),
+            )
+            .await
+            .map_err(|err| {
+                contract_to_rpc(&ContractError {
+                    code: nexus_contracts::codes::INVALID_PARAMS,
+                    message: err.to_string(),
+                })
+            })?;
+            if let Some(pty) = &state.pty {
+                pty.clear_claude_session_catalog_caches();
+            }
+            let (version, catalog) = state
+                .claude_catalog_cache
+                .refresh(&ctx, target_account)
+                .await
+                .map_err(|err| {
+                    contract_to_rpc(&ContractError {
+                        code: nexus_contracts::codes::INTERNAL_ERROR,
+                        message: err,
+                    })
+                })?;
+            Ok(serde_json::json!({
+                "refreshed": true,
+                "harness": "claude",
+                "accountKey": target_account,
+                "claudeVersion": version,
+                "optionCount": catalog.options.len(),
+            }))
+        }
         "plugin.register" => {
             let caller = require(caller)?;
             let request: nexus_contracts::RegisterPlugin = parse(p)?;
@@ -3179,6 +3480,45 @@ async fn route_request_inner(
             let r: McpGrantAuditRequest = parse(p)?;
             let out = state
                 .mcp_hub_grants_audit(c, r)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
+        "mcp_hub.global" => {
+            let c = require(caller)?;
+            state
+                .require_mcp_grant_operator(c)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            let _r: McpGrantGlobalRequest = parse(p)?;
+            let out = state
+                .mcp_hub_global_grants(c)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
+        "mcp_hub.set_global" => {
+            let c = require(caller)?;
+            state
+                .require_mcp_grant_operator(c)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            let r: McpGrantSetGlobalRequest = parse(p)?;
+            let out = state
+                .mcp_hub_set_global_grant(c, r)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            Ok(serde_json::to_value(out).unwrap())
+        }
+        "mcp_hub.migrate_authority" => {
+            let c = require(caller)?;
+            state
+                .require_mcp_grant_operator(c)
+                .await
+                .map_err(|e| contract_to_rpc(&e))?;
+            let r: McpGrantMigrateAuthorityRequest = parse(p)?;
+            let out = state
+                .mcp_hub_migrate_authority(c, r)
                 .await
                 .map_err(|e| contract_to_rpc(&e))?;
             Ok(serde_json::to_value(out).unwrap())

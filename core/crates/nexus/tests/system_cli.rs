@@ -29,7 +29,7 @@ fn parse(args: &[&str]) -> Cli {
 
 fn scripts_cmd(args: &[&str]) -> ScriptsCmd {
     match parse(args).command {
-        Command::Admin(AdminCmd::Scripts { cmd }) => cmd,
+        Command::Admin(AdminCmd::Scripts(a)) => scripts::resolve_admin_scripts_cmd(a).unwrap(),
         _ => panic!("not an admin scripts command"),
     }
 }
@@ -288,7 +288,7 @@ async fn cli_round_trips_against_a_live_daemon_ipc() {
     ipc.shutdown().await;
 }
 
-/// Owner 12-10: script management lives under `nexus admin scripts`; `nexus system` is removed
+/// script management lives under `nexus admin scripts`; `nexus system` is removed
 /// outright (no alias).
 #[test]
 fn script_management_lives_under_admin_scripts_and_nexus_system_is_gone() {

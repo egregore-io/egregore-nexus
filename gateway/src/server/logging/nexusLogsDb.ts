@@ -101,6 +101,8 @@ export const EVENT_CATALOG: readonly EventCatalogEntry[] = [
   { event: "agent.stop.ok", default_level: "info", component: "daemon", description: "Agent stopped cleanly with duration_ms." },
   { event: "agent.resume.start", default_level: "info", component: "daemon", description: "Agent resume requested." },
   { event: "agent.resume.ok", default_level: "info", component: "daemon", description: "Agent resumed and ready with duration_ms." },
+  { event: "agent.resume.fail", default_level: "error", component: "daemon", description: "Agent resume failed." },
+  { event: "agent.resume.readiness_blocked", default_level: "warn", component: "daemon", description: "Explicit operator resume refused while harness readiness prerequisite is unavailable." },
   { event: "agent.exit", default_level: "warn", component: "daemon", description: "Agent child process exited with exit code, signal, and scrubbed stderr tail." },
   { event: "session.offline", default_level: "warn", component: "daemon", description: "Session marked offline with explicit reason." },
   { event: "session.dead_probe", default_level: "warn", component: "daemon", description: "Dead harness/PTY liveness probe detected." },
@@ -121,7 +123,7 @@ export const EVENT_CATALOG: readonly EventCatalogEntry[] = [
   { event: "recording.fence.exit", default_level: "error", component: "gateway", description: "Recording root kernel fence exited unexpectedly." },
   { event: "recording.write.ok", default_level: "info", component: "gateway", description: "Recording write committed with duration_ms and lag." },
   { event: "recording.write.fail", default_level: "error", component: "gateway", description: "Recording hook admission or write failed." },
-  { event: "mcp_hub.tool.call", default_level: "info", component: "mcp-hub", description: "MCP Hub tool call completed with duration_ms and outcome." },
+  { event: "mcp_hub.tool.call", default_level: "info", component: "plugin", description: "MCP Hub tool call completed with duration_ms and outcome." },
   { event: "account.attach", default_level: "info", component: "gateway", description: "Account attached to an agent identity." },
   { event: "account.detach", default_level: "info", component: "gateway", description: "Account detached from an agent identity." },
   { event: "account.switch", default_level: "info", component: "gateway", description: "Account switched for an agent identity." },
@@ -146,6 +148,14 @@ export const EVENT_CATALOG: readonly EventCatalogEntry[] = [
   { event: "lens.delivery.transition", default_level: "info", component: "lens", description: "Lens outgoing message delivery state transition." },
   { event: "log.dropped", default_level: "warn", component: "daemon", description: "Low-priority log events dropped under writer backpressure." },
   { event: "log.retention.run", default_level: "info", component: "daemon", description: "Automatic tiered log retention pass completed (3d debug/info, 30d warn/error) with incremental vacuum." },
+  { event: "agent.crash.detected", default_level: "warn", component: "daemon", description: "Dead harness process detected; runtime moved to stopped/offline." },
+  { event: "agent.crash.auto_resume.ok", default_level: "info", component: "daemon", description: "Crashed agent session auto-resumed cleanly." },
+  { event: "agent.crash.auto_resume.retry", default_level: "warn", component: "daemon", description: "Crashed agent session auto-resume attempt failed; retrying with backoff." },
+  { event: "agent.crash.auto_resume.exhausted", default_level: "error", component: "daemon", description: "Crashed agent session auto-resume retries exhausted." },
+  { event: "presence.reconcile.drift", default_level: "warn", component: "daemon", description: "Periodic registry reconciliation repaired presence, os_pid, or mux adoption drift." },
+  { event: "agents.doctor.run", default_level: "info", component: "daemon", description: "Registry truth check compared stored state against observed processes and prompt readiness." },
+  { event: "agent.quota_exhausted", default_level: "warn", component: "daemon", description: "Agent hit provider quota or rate limit (TUI screen or proxy error); presence set to quota_exhausted." },
+  { event: "agent.quota_exhausted.cleared", default_level: "info", component: "daemon", description: "Agent quota exhaustion cleared after prompt recovery or successful upstream usage." },
   { event: "log.archive.complete", default_level: "info", component: "daemon", description: "30-day log archive compaction completed." },
 ];
 
@@ -233,7 +243,7 @@ export function extractOrMintTraceId(headers: Headers | Record<string, string | 
 const SECRET_PATTERNS: readonly RegExp[] = [
   /\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi,
   /\bBasic\s+[A-Za-z0-9+/=]{8,}/gi,
-  /\b(authorization|cookie|set-cookie|x-nexus-csrf|x-nexus-client-key|x-nexus-local-ipc-token|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret)\s*[:=]\s*[^\s,;'"}\]]+/gi,
+  /\b(authorization|cookie|set-cookie|x-nexus-csrf|x-nexus-client-key|x-nexus-local-ipc-token|x-nexus-hub-grant-proof|api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret)\s*[:=]\s*[^\s,;'"}\]]+/gi,
   /\b(NEXUS_CLIENT_KEY|NEXUS_MCP_TOKEN|NEXUS_OPERATOR_SECRET|ANTHROPIC_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|GOOGLE_API_KEY)\s*=\s*[^\s,;'"}\]]+/g,
   /\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,})\b/g,
 ];

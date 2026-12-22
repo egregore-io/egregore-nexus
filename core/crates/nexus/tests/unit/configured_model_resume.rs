@@ -52,6 +52,7 @@ fn fixture() -> (SessionRow, AgentRuntimeRow) {
         model_observer_sequence: 0,
         model_report_revision: 8,
         model_report: Some(report),
+        account_login_handle: None,
     };
     (row, stored)
 }

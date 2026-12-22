@@ -1,5 +1,5 @@
 // @vitest-environment node
-// T-898 system tier (Owner 12-10, list A): a system identity (an SDK script) gets the user's reach
+// T-898 system tier (list A): a system identity (an SDK script) gets the user's reach
 // without admin commands. It controls and observes unprotected agents, sees every thread, and
 // manages threads; it never sees other agents' DMs and never passes an admin gate.
 import { describe, expect, it } from "vitest";

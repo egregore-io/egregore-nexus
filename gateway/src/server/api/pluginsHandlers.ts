@@ -19,6 +19,25 @@ import {
 } from "./http";
 import { authorize, isHumanOperator, isPrivilegedAgent } from "@server/permissions/authorize";
 import { callDaemonQuery, type DaemonIpcCaller } from "@server/daemon/ipc";
+import { setIdentitiesPluginActive } from "@server/read/identitiesPluginPresence";
+
+async function updateIdentitiesPluginCacheIfRelevant(
+  ctx: HandlerCtx,
+  pluginId: string,
+  active: boolean,
+  result: Record<string, unknown>,
+): Promise<void> {
+  const manifest = (result.plugin as { manifest?: { capabilities?: unknown; storage?: { exports?: Array<{ name?: unknown }> } } } | undefined)?.manifest;
+  const caps = Array.isArray(manifest?.capabilities) ? manifest.capabilities : [];
+  const exports = Array.isArray(manifest?.storage?.exports) ? manifest.storage.exports : [];
+  const isIdentities =
+    pluginId === "identities"
+    || caps.includes("identities.carrier")
+    || exports.some((e) => e?.name === "identities_directory_v1");
+  if (!isIdentities || !ctx.deps.canonicalDb) return;
+  const db = await Promise.resolve().then(() => ctx.deps.canonicalDb!()).catch(() => undefined);
+  if (db) setIdentitiesPluginActive(db, active);
+}
 
 const PluginIdSchema = z
   .string()
@@ -111,6 +130,7 @@ export const enablePlugin: Handler = async (ctx) => {
     { pluginId, yes: body.data.yes },
     LOCAL_OPERATOR_DAEMON_CALLER,
   );
+  await updateIdentitiesPluginCacheIfRelevant(ctx, pluginId, true, result);
   return ok(result);
 };
 
@@ -122,6 +142,7 @@ export const disablePlugin: Handler = async (ctx) => {
     { pluginId },
     LOCAL_OPERATOR_DAEMON_CALLER,
   );
+  await updateIdentitiesPluginCacheIfRelevant(ctx, pluginId, false, result);
   return ok(result);
 };
 
@@ -158,5 +179,6 @@ export const removePlugin: Handler = async (ctx) => {
     { pluginId, purge },
     LOCAL_OPERATOR_DAEMON_CALLER,
   );
+  await updateIdentitiesPluginCacheIfRelevant(ctx, pluginId, false, result);
   return ok(result);
 };

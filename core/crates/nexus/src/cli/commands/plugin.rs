@@ -33,8 +33,15 @@ pub enum PluginCmd {
         #[arg(long)]
         yes: bool,
     },
-    /// Enable an installed/disabled plugin and activate its CLI subcommand.
+    /// Enable an installed/disabled plugin (or retry a failed desired-enabled plugin) and activate its CLI subcommand.
     Enable {
+        plugin_id: String,
+        /// Forward non-interactive confirmation to the onEnable hook.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Safely retry activation and migration for a desired-enabled plugin that failed boot/migration.
+    Retry {
         plugin_id: String,
         /// Forward non-interactive confirmation to the onEnable hook.
         #[arg(long)]
@@ -153,6 +160,121 @@ async fn try_daemon_plugin_control(
             code: codes::INTERNAL_ERROR,
             message: format!("daemon IPC '{method}' failed: {io_err}"),
         })),
+    }
+}
+
+/// Query live `plugin.list` over daemon IPC so `nexus plugins list` and `status` reflect runtime
+/// failure/fenced state in addition to persisted `registry.json` failure records.
+/// Returns `None` ONLY when no daemon is running.
+async fn try_daemon_plugin_list(
+    nexus_home: &std::path::Path,
+) -> Option<Result<Vec<crate::daemon::plugin_manager::PluginListEntry>, ContractError>> {
+    let caller = match crate::cli::read_client::ambient_daemon_ipc_caller() {
+        Ok(c) => c,
+        Err(_) => return None,
+    };
+    let req = nexus_contracts::DaemonIpcRequest {
+        version: nexus_contracts::DAEMON_IPC_PROTOCOL_VERSION,
+        request_id: uuid::Uuid::new_v4().to_string(),
+        token: String::new(),
+        caller: Some(caller),
+        call: nexus_contracts::DaemonIpcCall::Query {
+            method: "plugin.list".to_string(),
+            params: serde_json::json!({}),
+        },
+    };
+    match crate::daemon::daemon_ipc::call_daemon_ipc(
+        nexus_home,
+        req,
+        std::time::Duration::from_secs(5),
+    )
+    .await
+    {
+        Ok(resp) => {
+            if let Some(err) = resp.error {
+                return Some(Err(ContractError {
+                    code: err.code,
+                    message: err.message,
+                }));
+            }
+            let Some(val) = resp.result else {
+                return None;
+            };
+            let Some(plugins_val) = val.get("plugins").cloned() else {
+                return None;
+            };
+            match serde_json::from_value::<Vec<crate::daemon::plugin_manager::PluginListEntry>>(
+                plugins_val,
+            ) {
+                Ok(entries) => Some(Ok(entries)),
+                Err(err) => Some(Err(ContractError {
+                    code: codes::INTERNAL_ERROR,
+                    message: format!("decode plugin.list response: {err}"),
+                })),
+            }
+        }
+        Err(io_err)
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PluginListCliView {
+    #[serde(flatten)]
+    record: PluginRecord,
+    desired_state: plugin_registry::PluginState,
+    actual_state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    active_in_daemon: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failure_phase: Option<String>,
+}
+
+fn cli_view_from_record(record: PluginRecord) -> PluginListCliView {
+    let desired_state = record.state;
+    let actual_state = record.effective_status_str().to_string();
+    let failure_reason = record.last_failure.as_ref().map(|f| f.reason.clone());
+    let failure_phase = record.last_failure.as_ref().map(|f| f.phase.clone());
+    PluginListCliView {
+        record,
+        desired_state,
+        actual_state,
+        active_in_daemon: None,
+        failure_reason,
+        failure_phase,
+    }
+}
+
+fn cli_view_from_entry(
+    entry: crate::daemon::plugin_manager::PluginListEntry,
+) -> PluginListCliView {
+    PluginListCliView {
+        record: entry.record,
+        desired_state: entry.desired_state,
+        actual_state: entry.actual_state,
+        active_in_daemon: Some(entry.active_in_daemon),
+        failure_reason: entry.failure_reason,
+        failure_phase: entry.failure_phase,
+    }
+}
+
+fn format_plugin_list_status(view: &PluginListCliView) -> String {
+    if view.actual_state == "failed" {
+        format!("failed (desired: {})", view.desired_state.as_str())
+    } else if view.actual_state == "inactive" {
+        format!("inactive (desired: {})", view.desired_state.as_str())
+    } else {
+        view.actual_state.clone()
     }
 }
 
@@ -275,6 +397,24 @@ pub async fn run(command: PluginCmd, json: bool) -> ExitCode {
             log_plugin_cli_event(&nexus_home, "plugin.enable", &plugin_id, started, &result);
             return finish_record(result, json);
         }
+        PluginCmd::Retry { plugin_id, yes } => {
+            let started = std::time::Instant::now();
+            let result = match try_daemon_plugin_control(
+                &nexus_home,
+                "plugin.retry",
+                serde_json::json!({ "pluginId": plugin_id, "yes": yes }),
+            )
+            .await
+            {
+                Some(res) => res,
+                None => Err(ContractError {
+                    code: codes::INTERNAL_ERROR,
+                    message: "nexus plugins retry requires a running Nexus daemon so hook, migration, and completion marker execute against nexus.db".into(),
+                }),
+            };
+            log_plugin_cli_event(&nexus_home, "plugin.retry", &plugin_id, started, &result);
+            return finish_record(result, json);
+        }
         PluginCmd::Disable { plugin_id } => {
             let started = std::time::Instant::now();
             let result = match try_daemon_plugin_control(
@@ -341,15 +481,21 @@ pub async fn run(command: PluginCmd, json: bool) -> ExitCode {
             return finish_record(result, json);
         }
         PluginCmd::List => {
-            let result = plugin_registry::list_plugins(&nexus_home);
-            return match result {
+            let views: Result<Vec<PluginListCliView>, ContractError> =
+                match try_daemon_plugin_list(&nexus_home).await {
+                    Some(Ok(entries)) => Ok(entries.into_iter().map(cli_view_from_entry).collect()),
+                    _ => plugin_registry::list_plugins(&nexus_home)
+                        .map(|records| records.into_iter().map(cli_view_from_record).collect()),
+                };
+            return match views {
                 Ok(records) => {
                     if json {
                         render::print_json(&records);
                     } else if records.is_empty() {
                         render::print_human("No plugins installed.");
                     } else {
-                        for rec in &records {
+                        for view in &records {
+                            let rec = &view.record;
                             let eff_cmds = rec.manifest.effective_commands();
                             let cmd_col = if eff_cmds.is_empty() {
                                 "-".to_string()
@@ -365,14 +511,27 @@ pub async fn run(command: PluginCmd, json: bool) -> ExitCode {
                             } else {
                                 rec.manifest.capabilities.join(",")
                             };
-                            render::print_human(&format!(
-                                "{}  v{}  {}  cmd={}  caps=[{}]",
-                                rec.id,
-                                rec.manifest.version,
-                                rec.state.as_str(),
-                                cmd_col,
-                                caps
-                            ));
+                            let status_str = format_plugin_list_status(view);
+                            if let Some(ref reason) = view.failure_reason {
+                                render::print_human(&format!(
+                                    "{}  v{}  {}  cmd={}  caps=[{}]  error={}",
+                                    rec.id,
+                                    rec.manifest.version,
+                                    status_str,
+                                    cmd_col,
+                                    caps,
+                                    reason
+                                ));
+                            } else {
+                                render::print_human(&format!(
+                                    "{}  v{}  {}  cmd={}  caps=[{}]",
+                                    rec.id,
+                                    rec.manifest.version,
+                                    status_str,
+                                    cmd_col,
+                                    caps
+                                ));
+                            }
                         }
                     }
                     ExitCode::SUCCESS
@@ -388,10 +547,22 @@ pub async fn run(command: PluginCmd, json: bool) -> ExitCode {
             return render::finish(result, json);
         }
         PluginCmd::Status { plugin_id } => {
-            if let Ok(Some(rec)) = plugin_registry::get_plugin(&nexus_home, &plugin_id) {
+            let live_entry = match try_daemon_plugin_list(&nexus_home).await {
+                Some(Ok(entries)) => entries.into_iter().find(|e| e.record.id == plugin_id),
+                _ => None,
+            };
+            let view_opt = if let Some(entry) = live_entry {
+                Some(cli_view_from_entry(entry))
+            } else if let Ok(Some(rec)) = plugin_registry::get_plugin(&nexus_home, &plugin_id) {
+                Some(cli_view_from_record(rec))
+            } else {
+                None
+            };
+            if let Some(view) = view_opt {
                 if json {
-                    render::print_json(&rec);
+                    render::print_json(&view);
                 } else {
+                    let rec = &view.record;
                     let cmds = rec.manifest.declared_command_names();
                     let cmd_display = if cmds.is_empty() {
                         "-".to_string()
@@ -401,14 +572,30 @@ pub async fn run(command: PluginCmd, json: bool) -> ExitCode {
                             .collect::<Vec<_>>()
                             .join(", ")
                     };
-                    render::print_human(&format!(
-                        "{} {} (package {}, version {}, commands {})",
-                        rec.id,
-                        rec.state.as_str(),
-                        rec.manifest.package,
-                        rec.manifest.version,
-                        cmd_display,
-                    ));
+                    let status_str = format_plugin_list_status(&view);
+                    if let Some(ref reason) = view.failure_reason {
+                        let phase = view.failure_phase.as_deref().unwrap_or("activation");
+                        render::print_human(&format!(
+                            "{} {} (package {}, version {}, commands {}, phase {}, error: {}; retry with `nexus plugins retry {}`)",
+                            rec.id,
+                            status_str,
+                            rec.manifest.package,
+                            rec.manifest.version,
+                            cmd_display,
+                            phase,
+                            reason,
+                            rec.id,
+                        ));
+                    } else {
+                        render::print_human(&format!(
+                            "{} {} (package {}, version {}, commands {})",
+                            rec.id,
+                            status_str,
+                            rec.manifest.package,
+                            rec.manifest.version,
+                            cmd_display,
+                        ));
+                    }
                 }
                 return ExitCode::SUCCESS;
             }

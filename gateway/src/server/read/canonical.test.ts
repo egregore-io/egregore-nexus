@@ -43,6 +43,7 @@ import {
   canonicalTopics,
 } from "./canonical";
 import { markNotificationsRead, queryNotificationFeed } from "./notificationsFeed";
+import { setIdentitiesPluginActive } from "./identitiesPluginPresence";
 
 describe("canonical Gateway REST reads (shared views + gateway_* cutover)", () => {
   it("preserves projected locality/access and refuses unknown entity kinds", async () => {
@@ -661,8 +662,8 @@ describe("canonical Gateway REST reads (shared views + gateway_* cutover)", () =
       live: true,
     };
     const subagentsByRuntimeId = {
-      r_ada_live: [subagent],
-      r_ada_stopped: [subagent],
+      r_alpha_live: [subagent],
+      r_alpha_stopped: [subagent],
       r_grace_stopped: [subagent],
     };
 
@@ -695,13 +696,13 @@ describe("canonical Gateway REST reads (shared views + gateway_* cutover)", () =
     };
     const bgMembers = await canonicalMembers(db, {
       includeOffline: true,
-      subagentsByRuntimeId: { r_ada_live: [bgProcess] },
+      subagentsByRuntimeId: { r_alpha_live: [bgProcess] },
     });
     expect(bgMembers.find((m) => m.name === "alpha")?.presence).toBe("busy");
     expect(bgMembers.find((m) => m.name === "alpha")?.backgroundTasks).toBe(1);
     const bgRuntimes = await canonicalRuntimes(db, {
       includeStopped: true,
-      subagentsByRuntimeId: { r_ada_live: [bgProcess] },
+      subagentsByRuntimeId: { r_alpha_live: [bgProcess] },
     });
     expect(bgRuntimes.find((r) => r.runtimeId === "r_alpha_live")?.presence).toBe("busy");
     expect(bgRuntimes.find((r) => r.runtimeId === "r_alpha_live")?.backgroundTasks).toBe(1);
@@ -1159,5 +1160,192 @@ describe("canonical Gateway REST reads (shared views + gateway_* cutover)", () =
     expect(totalActivity).toBe(1);
 
     db.close();
+  });
+
+  it("canonicalSearch and canonicalHistory push search/since/visibilityParticipant/excludeDms into local.messages.page", async () => {
+    const db = createClient({ url: ":memory:" });
+    await bootstrapGatewayCutoverTestDb(db);
+    const seenParams: Array<Record<string, unknown>> = [];
+    bindLocalMessagesPageReader(db, async (params) => {
+      seenParams.push({ ...params });
+      return [];
+    });
+
+    await canonicalSearch(db, {
+      query: "T-1868",
+      caller: "kernel",
+      callerAgentId: "a_kernel",
+      since: 123456,
+      limit: 20,
+    });
+    expect(seenParams.at(-1)).toMatchObject({
+      visibilityParticipant: "a_kernel",
+      search: "T-1868",
+      since: 123456,
+    });
+
+    await canonicalSearch(db, {
+      query: "HOLD",
+      limit: 20,
+    });
+    expect(seenParams.at(-1)).toMatchObject({
+      excludeDms: true,
+      search: "HOLD",
+    });
+
+    await canonicalHistory(db, {
+      since: 555000,
+      limit: 10,
+    });
+    expect(seenParams.at(-1)).toMatchObject({
+      excludeDms: true,
+      since: 555000,
+    });
+
+    db.close();
+  });
+
+  it("enforces the operator's identities plugin-presence rule: plugin active uses identities_directory_v1 only, plugin absent uses Core-only path", async () => {
+    // 1. Plugin ACTIVE: missing identities_directory_v1 row MUST fail closed (no silent runtime_id fallback).
+    const activeDb = createClient({ url: ":memory:" });
+    await bootstrapGatewayCutoverTestDb(activeDb);
+    setIdentitiesPluginActive(activeDb, true);
+    await seedSharedRuntime(activeDb, {
+      runtimeId: "s_missing_dir_row",
+      agentId: "a_missing_dir_row",
+      sessionId: null,
+      status: "online",
+      harness: "codex",
+      updatedAt: 1000,
+    });
+
+    expect(
+      await canonicalAgentSessionTarget(activeDb, { sessionId: "s_missing_dir_row" }),
+    ).toBeUndefined();
+    expect(
+      await canonicalSessionRuntimeId(activeDb, "a_missing_dir_row", "s_missing_dir_row"),
+    ).toBeUndefined();
+    await expect(
+      canonicalExactSessionBinding(activeDb, "s_missing_dir_row"),
+    ).rejects.toThrow("outbound_gate_binding_unavailable");
+
+    // Once identities_directory_v1 has the row (as materialized on `nexus register`), lookups resolve strictly via active_session_id.
+    await seedSharedIdentity(activeDb, {
+      agentId: "a_missing_dir_row",
+      name: "fresh-agent",
+      tier: "agent",
+      activeSessionId: "s_active_distinct",
+    });
+    const resolved = await canonicalAgentSessionTarget(activeDb, { sessionId: "s_active_distinct" });
+    expect(resolved?.owner.agentId).toBe("a_missing_dir_row");
+    expect(resolved?.owner.name).toBe("fresh-agent");
+    expect(resolved?.sessionId).toBe("s_active_distinct");
+    expect(resolved?.runtimeId).toBe("s_missing_dir_row");
+    // Distinct runtime_id does NOT alias active_session_id in strict/exact checks.
+    expect(
+      await canonicalSessionRuntimeId(activeDb, "a_missing_dir_row", "s_missing_dir_row"),
+    ).toBeUndefined();
+    expect(
+      await canonicalSessionRuntimeId(activeDb, "a_missing_dir_row", "s_active_distinct"),
+    ).toBe("s_missing_dir_row");
+    activeDb.close();
+
+    // 2. Plugin ABSENT: Core-only path works cleanly even when `identities_directory_v1` does not exist.
+    const coreOnlyDb = createClient({ url: ":memory:" });
+    await coreOnlyDb.execute(`
+      CREATE TABLE core_shared_runtime_status_v1 (
+        runtime_id TEXT PRIMARY KEY,
+        session_id TEXT,
+        agent_id TEXT NOT NULL,
+        harness TEXT,
+        mode TEXT,
+        backend TEXT,
+        status TEXT,
+        started_at BIGINT,
+        updated_at BIGINT,
+        account_ref TEXT,
+        account_login_handle TEXT,
+        model_report_revision BIGINT NOT NULL DEFAULT 0,
+        model_report_json TEXT,
+        supervision_revision BIGINT NOT NULL DEFAULT 0,
+        supervision_report_json TEXT
+      )
+    `);
+    await coreOnlyDb.execute(`
+      CREATE TABLE core_shared_sessions_v1 (
+        session_id TEXT PRIMARY KEY,
+        name TEXT,
+        cwd TEXT
+      )
+    `);
+    await coreOnlyDb.execute(
+      `INSERT INTO core_shared_runtime_status_v1 (runtime_id, session_id, agent_id, harness, mode, backend, status, updated_at)
+       VALUES ('s_core_only_1', NULL, 'a_core_only_1', 'codex', 'headless', 'acp', 'online', 2000)`,
+    );
+    await coreOnlyDb.execute(
+      `INSERT INTO core_shared_sessions_v1 (session_id, name, cwd) VALUES ('s_core_only_1', 'core-worker', '/tmp')`,
+    );
+    setIdentitiesPluginActive(coreOnlyDb, false);
+
+    const coreTarget = await canonicalAgentSessionTarget(coreOnlyDb, { sessionId: "s_core_only_1" });
+    expect(coreTarget).toMatchObject({
+      sessionId: "s_core_only_1",
+      runtimeId: "s_core_only_1",
+      owner: { agentId: "a_core_only_1", name: "core-worker", tier: "agent" },
+    });
+    expect(
+      await canonicalSessionRuntimeId(coreOnlyDb, "a_core_only_1", "s_core_only_1"),
+    ).toBe("s_core_only_1");
+    expect(
+      await canonicalExactSessionBinding(coreOnlyDb, "s_core_only_1"),
+    ).toEqual({ agentId: "a_core_only_1", sessionId: "s_core_only_1" });
+    const members = await canonicalMembers(coreOnlyDb);
+    expect(members).toEqual([
+      expect.objectContaining({
+        agentId: "a_core_only_1",
+        name: "core-worker",
+        sessionId: "s_core_only_1",
+        presence: "online",
+      }),
+    ]);
+    const runtimes = await canonicalRuntimes(coreOnlyDb);
+    expect(runtimes).toEqual([
+      expect.objectContaining({
+        runtimeId: "s_core_only_1",
+        agentId: "a_core_only_1",
+        name: "core-worker",
+        active: true,
+      }),
+    ]);
+
+    // 3. Zero per-request `sqlite_master` probing once cached, and live toggle switches mode immediately.
+    const executedSql: string[] = [];
+    const origExecute = coreOnlyDb.execute.bind(coreOnlyDb);
+    (coreOnlyDb as { execute: typeof coreOnlyDb.execute }).execute = (async (stmt: Parameters<typeof coreOnlyDb.execute>[0]) => {
+      const sql = typeof stmt === "string" ? stmt : stmt.sql;
+      executedSql.push(sql);
+      return origExecute(stmt);
+    }) as typeof coreOnlyDb.execute;
+
+    await canonicalAgentSessionTarget(coreOnlyDb, { sessionId: "s_core_only_1" });
+    await canonicalSessionRuntimeId(coreOnlyDb, "a_core_only_1", "s_core_only_1");
+    expect(executedSql.some((s) => /sqlite_master/i.test(s))).toBe(false);
+
+    // Toggle plugin presence to active on a DB with an empty `identities_directory_v1` -> fails closed immediately.
+    await coreOnlyDb.execute(
+      `CREATE TABLE identities_directory_v1 (agent_id TEXT PRIMARY KEY, name TEXT, tier TEXT, active_session_id TEXT, updated_at BIGINT)`,
+    );
+    await coreOnlyDb.execute(
+      `CREATE TABLE identities_metadata_v1 (agent_id TEXT PRIMARY KEY, metadata_json TEXT, revision BIGINT DEFAULT 0)`,
+    );
+    setIdentitiesPluginActive(coreOnlyDb, true);
+    expect(
+      await canonicalAgentSessionTarget(coreOnlyDb, { sessionId: "s_core_only_1" }),
+    ).toBeUndefined();
+    setIdentitiesPluginActive(coreOnlyDb, false);
+    expect(
+      (await canonicalAgentSessionTarget(coreOnlyDb, { sessionId: "s_core_only_1" }))?.sessionId,
+    ).toBe("s_core_only_1");
+    coreOnlyDb.close();
   });
 });

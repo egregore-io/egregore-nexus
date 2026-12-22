@@ -44,7 +44,10 @@ export interface DaemonAcpChannel {
   close(): Promise<void>;
 }
 export class AcpChannelError extends Error {
-  constructor(readonly code: "unavailable" | "invalid_ack" | "protocol" | "capacity" | "closed" | "aborted" | "timeout" | "context_aliases_unsupported") {
+  constructor(
+    readonly code: "unavailable" | "invalid_ack" | "protocol" | "capacity" | "closed" | "aborted" | "timeout" | "context_aliases_unsupported",
+    readonly rpcErrorCode?: number,
+  ) {
     super(code === "context_aliases_unsupported" ? "ACP context aliases unsupported by this Core" : `ACP channel ${code}`); this.name = "AcpChannelError";
   }
 }
@@ -272,12 +275,14 @@ export async function connectAcpChannel(
 
 function validateAck(raw: string, requestId: string, selector: AcpChannelSelector, seam: boolean): AcpChannelProfile {
   // The ACK is bounded, server-owned metadata, never an arbitrary ACP payload.
-  const invalid = (): never => { throw new AcpChannelError("invalid_ack"); };
+  const invalid = (rpcErrorCode?: number): never => { throw new AcpChannelError("invalid_ack", rpcErrorCode); };
   const unsupported = (): never => { throw new AcpChannelError("context_aliases_unsupported"); };
   let ack: any;
   try { ack = JSON.parse(raw); } catch { return invalid(); }
   if (seam && ack?.version === 1 && ack.requestId === requestId && ack.error?.code === OPEN_FIELD_REFUSED) return unsupported();
-  if (!ack || ack.version !== 1 || ack.requestId !== requestId || ack.error || !ack.result) return invalid();
+  if (!ack || ack.version !== 1 || ack.requestId !== requestId || ack.error || !ack.result) {
+    return invalid(typeof ack?.error?.code === "number" ? ack.error.code : undefined);
+  }
   const value = ack.result; const target = value.target; const limits = value.limits;
   if (value.version !== 1 || value.protocolVersion !== 1 || value.access !== "control" || value.framing !== "u32be-jsonrpc" ||
       !["native-acp", "structured-bridge"].includes(value.backend) || !target ||

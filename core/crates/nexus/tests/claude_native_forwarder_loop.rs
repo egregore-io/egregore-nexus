@@ -557,6 +557,8 @@ async fn boot_adoption_restarts_drain_loop_for_active_claude_pty_runtime() {
                 kind: Kind::Human,
                 locality: Default::default(),
                 access: None,
+                via: None,
+                node: None,
                 thread: None,
                 topic: None,
                 stamp: None,

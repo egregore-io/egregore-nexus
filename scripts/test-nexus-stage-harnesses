@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-TARGET="$SCRIPT_DIR/nexus-v015-stage-harnesses"
+TARGET="$SCRIPT_DIR/nexus-stage-harnesses"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 

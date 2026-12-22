@@ -214,6 +214,9 @@ pub fn parse_hook_record(value: &Value, end_offset: u64) -> ClaudeHookRecord {
 pub struct TranscriptRecord {
     /// Bridge hook receive time (Unix milliseconds), when a wrapper supplies it.
     pub hook_at_ms: Option<u64>,
+    /// Native message creation time (Unix milliseconds) from transcript RFC 3339 `timestamp`
+    /// or bridge hook `at`, when present.
+    pub timestamp_ms: Option<u64>,
     /// Claude session id from `sessionId`, `session_id`, or nested hook payload fields.
     pub session_id: Option<String>,
     /// Claude transcript path from hook payloads or transcript records, when present.
@@ -421,12 +424,18 @@ pub fn parse_transcript_value(value: &Value) -> Option<TranscriptRecord> {
         return None;
     }
 
+    let hook_at_ms = value
+        .get("payload")
+        .filter(|payload| payload.is_object())
+        .and_then(|_| value.get("at"))
+        .and_then(Value::as_u64);
+    let timestamp_ms = transcript_timestamp_ms(payload)
+        .or_else(|| transcript_timestamp_ms(value))
+        .or(hook_at_ms);
+
     Some(TranscriptRecord {
-        hook_at_ms: value
-            .get("payload")
-            .filter(|payload| payload.is_object())
-            .and_then(|_| value.get("at"))
-            .and_then(Value::as_u64),
+        hook_at_ms,
+        timestamp_ms,
         session_id,
         transcript_path,
         prompt_id,

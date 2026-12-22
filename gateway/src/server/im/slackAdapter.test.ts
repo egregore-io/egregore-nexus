@@ -95,7 +95,7 @@ class MockSlack {
       case "auth.test": return { ok: true, user_id: "UBOT", user: "nexus", bot_id: "BBOT", team_id: "T1" };
       case "apps.connections.open": return { ok: true, url: this.wsUrl };
       case "users.info":
-        return { ok: true, user: { id: params.user, name: "owner.t", profile: { display_name: "", real_name: "Operator" } } };
+        return { ok: true, user: { id: params.user, name: "operator.u", profile: { display_name: "", real_name: "Operator User" } } };
       case "chat.postMessage":
         this.posts += 1;
         return { ok: true, channel: params.channel, ts: `1700000000.00010${this.posts}` };
@@ -287,7 +287,7 @@ describe("slack IM adapter (protocol v2)", { timeout: 15_000 }, () => {
     expect(ingress).toEqual({
       t: "transport/ingress",
       ingressId: "C1:1700000100.000200",
-      external: { userId: "U1", displayName: "Operator" },
+      external: { userId: "U1", displayName: "Operator User" },
       chatId: "C1",
       roomKind: "channel",
       text: "hi <@UBOT> there",

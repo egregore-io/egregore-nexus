@@ -1,18 +1,19 @@
 //! Broker client abstraction (`BrokerClient`) and pre-envelope-v2 in-memory stub (`StubBrokerClient`).
 //!
-//! Per Owner's architecture decision, Slice 2A develops behind a clean `BrokerClient` seam so
+//! Per the architecture decision, Slice 2A develops behind a clean `BrokerClient` seam so
 //! built-in `nexus_bus` tools execute strictly under `VerifiedCaller` without coupling the hub
 //! crate to daemon-internal store tables. Swapping to live envelope-v2 broker RPCs in Slice 2E
 //! only requires a new `BrokerClient` implementation.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::tokens::ForwardProofStore;
 use crate::types::{HubError, VerifiedCaller};
 
 /// Request for `dm`.
@@ -114,6 +115,10 @@ impl BrokerMode {
 #[async_trait]
 pub trait BrokerClient: Send + Sync {
     fn broker_mode(&self) -> BrokerMode;
+    /// Optional shared forwarding proof store used when forwarding Gateway-owned bus reads.
+    fn forward_proofs(&self) -> Option<Arc<ForwardProofStore>> {
+        None
+    }
     async fn dm(&self, caller: &VerifiedCaller, req: BusDmRequest) -> Result<Value, HubError>;
     async fn post(&self, caller: &VerifiedCaller, req: BusPostRequest) -> Result<Value, HubError>;
     async fn reply(&self, caller: &VerifiedCaller, req: BusReplyRequest) -> Result<Value, HubError>;

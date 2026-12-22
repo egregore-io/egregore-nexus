@@ -29,10 +29,10 @@ pub fn headed_pty_args_with_identity(
     args
 }
 
-/// Headed PTY args for a daemon-owned Claude TUI using a launch-local MCP Hub config file.
+/// Headed PTY args for a daemon-owned Claude TUI using a launch-local Hub-only MCP config file.
 ///
-/// Passes `--mcp-config <path>` (without `--strict-mcp-config`, so user-owned MCP servers remain
-/// intact while duplicate global/project servers are suppressed via `settings.json`) and never
+/// Passes `--mcp-config <path> --strict-mcp-config` so Nexus-launched Claude connects ONLY to
+/// the single Hub entry without modifying the user's `~/.claude.json` or `.mcp.json`, and never
 /// exposes bearer tokens in `argv`.
 pub fn headed_pty_args_with_mcp_hub(mcp_config_path: &std::path::Path) -> Vec<String> {
     let mut args = headed_cli_args_with_mcp_hub(mcp_config_path);
@@ -41,11 +41,12 @@ pub fn headed_pty_args_with_mcp_hub(mcp_config_path: &std::path::Path) -> Vec<St
     args
 }
 
-/// Headed CLI args for `nexus launch claude` using a launch-local MCP Hub config file.
+/// Headed CLI args for `nexus launch claude` using a launch-local Hub-only MCP config file.
 pub fn headed_cli_args_with_mcp_hub(mcp_config_path: &std::path::Path) -> Vec<String> {
     vec![
         "--mcp-config".into(),
         mcp_config_path.to_string_lossy().into_owned(),
+        "--strict-mcp-config".into(),
     ]
 }
 

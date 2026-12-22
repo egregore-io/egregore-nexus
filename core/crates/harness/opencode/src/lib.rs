@@ -150,6 +150,39 @@ impl Harness for OpenCodeHarness {
                 || arg.starts_with("-s=")
         })
     }
+
+    fn launch_spec(
+        &self,
+        _agent_root: &str,
+        _session_id: &str,
+        requested_cwd: Option<String>,
+        _is_resume: bool,
+    ) -> nexus_harness_core::HarnessLaunchSpec {
+        let cwd = match requested_cwd {
+            Some(ref d) if !d.trim().is_empty() => d.clone(),
+            _ => neutral_non_nexus_fallback_cwd(),
+        };
+        nexus_harness_core::HarnessLaunchSpec {
+            cwd,
+            private_cwd: false,
+            extra_args: Vec::new(),
+        }
+    }
+}
+
+/// Neutral fallback working directory when no workspace `cwd` is requested (T-1865 Slice 4).
+/// Never falls back to `~/.nexus/agents/<id>` or any Nexus internal storage directory.
+fn neutral_non_nexus_fallback_cwd() -> String {
+    let nexus_home = nexus_common::resolve_nexus_home();
+    for var in ["HOME", "USERPROFILE"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !std::path::Path::new(trimmed).starts_with(&nexus_home) {
+                return trimmed.to_string();
+            }
+        }
+    }
+    std::env::temp_dir().to_string_lossy().into_owned()
 }
 
 fn invalid_resume(reason: &str) -> HarnessError {

@@ -196,7 +196,7 @@ pub const DEFAULT_NEXUS_RUST_LOG: &str =
 /// Build the `EnvFilter` directive string used by [`init_tracing`].
 pub fn default_tracing_filter_spec(rust_log: Option<&str>) -> String {
     let required = format!(
-        "{ACP_PERMISSION_AUDIT_TARGET}=info,{DELIVERY_TIMELINE_TARGET}=info,{DELIVERY_TARGET}=info,{PROXY_TARGET}=info,{AUTH_TARGET}=info,{STRUCTURED_EVENT_TARGET}=info,nexus::ipc=info,nexus::launch=info,nexus::mcp_hub=info,nexus_dispatch::loop=info,{HARNESS_STDERR_TARGET}=warn"
+        "{ACP_PERMISSION_AUDIT_TARGET}=info,{DELIVERY_TIMELINE_TARGET}=info,{DELIVERY_TARGET}=info,{PROXY_TARGET}=info,{AUTH_TARGET}=info,{STRUCTURED_EVENT_TARGET}=info,nexus::ipc=info,nexus::launch=info,nexus::mcp_hub=info,nexus::model_switch=info,nexus_dispatch::loop=info,{HARNESS_STDERR_TARGET}=warn"
     );
     match rust_log.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => format!("{required},{raw}"),

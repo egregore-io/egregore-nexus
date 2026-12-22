@@ -29,7 +29,7 @@ async fn test_state() -> AppState {
 
 fn local_operator_caller() -> DaemonIpcCaller {
     DaemonIpcCaller {
-        name: Some("Operator".into()),
+        name: Some("Operator User".into()),
         project: "default".into(),
         session_id: Some("local-operator".into()),
         runtime_id: Some("local-operator".into()),
@@ -413,6 +413,7 @@ async fn red3_socket_rejects_caller_none_on_protected_command_before_durable_enq
                     "text": "unauthenticated enqueue"
                 }),
                 idempotency_key: None,
+                retry_failed: false,
             },
         },
         Duration::from_secs(5),
@@ -843,7 +844,7 @@ async fn pre_exec_keyring_isolation_gives_child_distinct_keyring() {
 async fn detached_child_of_any_managed_nexus_scope_is_refused_operator_authority() {
     let scopes = [
         // The live shape: nimbus's headless agy on batch7.
-        "nexus-acp-a_s_0123456732ea830b950c30b98a0142ba-2285789-2.scope",
+        "nexus-acp-a_s_55555555555555555555555555555555-2285789-2.scope",
         // Headed PTY sessions (nexus-pty systemd_scope kind "pty").
         "nexus-pty-s_headed-4242-1.scope",
         // A scope kind that does not exist yet: the rule must not be a fixed prefix list.

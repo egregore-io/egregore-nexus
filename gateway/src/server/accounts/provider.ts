@@ -278,7 +278,74 @@ function scrubbedPluginEnv(nexusHome: string): NodeJS.ProcessEnv {
   return env;
 }
 
-async function execBoundedJsonRpc(
+function classifyPluginErrorStatus(message: string): number {
+  const lower = message.toLowerCase();
+  if (lower.includes("operator_key_unavailable")) return 503;
+  if (lower.includes("not found")) return 404;
+  if (
+    lower.includes("already exists") ||
+    lower.includes("already has") ||
+    lower.includes("conflict")
+  ) {
+    return 409;
+  }
+  if (
+    lower.includes("unauthorized") ||
+    lower.includes("refused inside agent session") ||
+    lower.includes("forbidden")
+  ) {
+    return 403;
+  }
+  if (
+    lower.includes("invalid") ||
+    lower.includes("unsupported") ||
+    lower.includes("must not be empty") ||
+    lower.includes("refusing to attach") ||
+    lower.includes("cannot infer")
+  ) {
+    return 400;
+  }
+  return 502;
+}
+
+function extractStructuredPluginError(
+  rawErr: string,
+): { status: number; message: string } | null {
+  if (!rawErr) return null;
+  try {
+    const parsed = JSON.parse(rawErr) as {
+      error?: string | { code?: number; message?: string };
+    };
+    if (typeof parsed?.error === "string") {
+      const message = parsed.error.trim().slice(0, 300);
+      if (message) {
+        return { status: classifyPluginErrorStatus(message), message };
+      }
+    } else if (parsed?.error && typeof parsed.error === "object" && typeof parsed.error.message === "string") {
+      const message = parsed.error.message.trim().slice(0, 300);
+      if (message) {
+        const status =
+          parsed.error.code === 404
+            ? 404
+            : parsed.error.code === 409
+              ? 409
+              : parsed.error.code === 400
+                ? 400
+                : parsed.error.code === 403
+                  ? 403
+                  : parsed.error.code === 503
+                    ? 503
+                    : classifyPluginErrorStatus(message);
+        return { status, message };
+      }
+    }
+  } catch {
+    // SAFE-IGNORE: non-JSON plugin output falls through to plain-text error formatting
+  }
+  return null;
+}
+
+function execBoundedJsonRpc(
   binary: string,
   args: string[],
   stdinPayload: string | undefined,
@@ -344,6 +411,11 @@ async function execBoundedJsonRpc(
       const stdoutText = Buffer.concat(stdoutChunks).toString("utf8").trim();
       const stderrText = Buffer.concat(stderrChunks).toString("utf8").trim();
       if (code !== 0) {
+        // Try parsing structured error from stdout/stderr without leaking raw secrets.
+        const rawErr = stdoutText || stderrText;
+        const structuredErr = extractStructuredPluginError(rawErr);
+        const fallbackLine =
+          (stderrText || stdoutText).split("\n")[0]?.trim().slice(0, 200) || `exit status ${code}`;
         emitGatewayLog({
           level: "warn",
           event: "plugin.http.error",
@@ -351,17 +423,15 @@ async function execBoundedJsonRpc(
           outcome: "fail",
           error: {
             kind: "plugin_subprocess_exit",
-            message: stderrText.split("\n")[0]?.slice(0, 200) || `exit status ${code}`,
+            message: structuredErr?.message ?? fallbackLine,
             exit_code: code,
             signal,
-            stderr_tail: truncateStderrTail(stderrText),
+            stderr_tail: truncateStderrTail(stderrText || stdoutText),
           },
           data: {
             command: args[0] ?? "plugin",
           },
         });
-        // Try parsing structured error from stdout/stderr without leaking raw secrets.
-        const rawErr = stdoutText || stderrText;
         if (rawErr.includes("operator_key_unavailable")) {
           finish(
             new GatewayError(
@@ -371,27 +441,11 @@ async function execBoundedJsonRpc(
           );
           return;
         }
-        try {
-          const parsed = JSON.parse(rawErr) as { error?: { code?: number; message?: string } };
-          if (parsed?.error?.message) {
-            const status =
-              parsed.error.code === 404
-                ? 404
-                : parsed.error.code === 409
-                  ? 409
-                  : parsed.error.code === 400
-                    ? 400
-                    : parsed.error.code === 503
-                      ? 503
-                      : 502;
-            finish(new GatewayError(status, parsed.error.message));
-            return;
-          }
-        } catch {
-          // SAFE-IGNORE: non-JSON plugin stderr falls through to plain-text error formatting
+        if (structuredErr) {
+          finish(new GatewayError(structuredErr.status, structuredErr.message));
+          return;
         }
-        const shortMsg = stderrText.split("\n")[0]?.slice(0, 200) || `exit status ${code}`;
-        finish(new GatewayError(502, `plugin error: ${shortMsg}`));
+        finish(new GatewayError(502, `plugin error: ${fallbackLine}`));
         return;
       }
       if (!stdoutText) {

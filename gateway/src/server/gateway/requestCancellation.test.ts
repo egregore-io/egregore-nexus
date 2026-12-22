@@ -15,6 +15,11 @@ import { RecordingManager } from "../recording/service";
 import { RecorderProcess } from "../recording/worker";
 import { RecordingError } from "../recording/config";
 import { createHeadlessGatewayServer, isClientDisconnectError } from "./headless";
+import {
+  isTunnelClientDisconnectError,
+  isTunnelResponseClosed,
+  writeTunnelFetchResponse,
+} from "../remote/tunnelClient";
 
 type Handler = (request: Request) => Promise<Response>;
 type Adapter = "headless" | "packaged";
@@ -316,4 +321,48 @@ describe("client disconnect before JSON response writes", () => {
       }
     });
   }
+
+  it("tunnel: writeTunnelFetchResponse cancels body without throwing ERR_STREAM_DESTROYED when response socket is already closed", async () => {
+    const bodyCancelled = vi.fn();
+    const response = new Response(
+      new ReadableStream<Uint8Array>({
+        start(source) {
+          source.enqueue(new TextEncoder().encode(JSON.stringify({ ok: true })));
+          source.close();
+        },
+        cancel: bodyCancelled,
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+    const closedRes = {
+      destroyed: false,
+      writableEnded: false,
+      writableFinished: false,
+      headersSent: false,
+      socket: { destroyed: true },
+      setHeader: vi.fn(),
+      end: vi.fn(),
+    } as unknown as ServerResponse;
+
+    expect(isTunnelResponseClosed(closedRes)).toBe(true);
+    await expect(
+      writeTunnelFetchResponse(closedRes, response, new AbortController().signal),
+    ).resolves.toBeUndefined();
+    expect(bodyCancelled).toHaveBeenCalledOnce();
+    expect(closedRes.setHeader).not.toHaveBeenCalled();
+
+    const pipeErr = Object.assign(new Error("Cannot pipe to a closed or destroyed stream"), {
+      code: "ERR_STREAM_DESTROYED",
+    });
+    const aborted = new AbortController();
+    aborted.abort();
+    expect(
+      isTunnelClientDisconnectError(
+        pipeErr,
+        { destroyed: false },
+        { destroyed: false, writableEnded: false },
+        aborted.signal,
+      ),
+    ).toBe(true);
+  });
 });

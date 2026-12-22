@@ -603,6 +603,30 @@ impl ReadClient {
         })
     }
 
+    /// Compare registry state against observed process, mux-host build ownership, prompt
+    /// readiness, and pending deliveries via the live daemon IPC (`agent.doctor`).
+    pub async fn agents_doctor(
+        &self,
+        name: Option<String>,
+        include_stopped: bool,
+    ) -> Result<crate::daemon::app::agents_doctor::AgentsDoctorResponse, ContractError> {
+        if matches!(self.backend, ReadClientBackend::Daemon(_)) {
+            return self
+                .daemon_query(
+                    "agent.doctor",
+                    &crate::daemon::app::agents_doctor::AgentsDoctorRequest {
+                        name,
+                        include_stopped,
+                    },
+                )
+                .await;
+        }
+        Err(ContractError {
+            code: codes::PRECONDITION_FAILED,
+            message: "nexus agents doctor requires a running Nexus daemon".into(),
+        })
+    }
+
     /// Return the local terminal attach descriptor for a headed runtime, resolved by stable
     /// `agent_id`, agent name, or session id.
     pub async fn pty_attach_descriptor(
@@ -1561,13 +1585,19 @@ fn agent_summary_from_row(row: AgentRow, active_runtime: Option<AgentRuntimeRow>
 }
 
 fn runtime_summary_from_row(row: AgentRuntimeRow) -> AgentRuntimeSummary {
+    let presence = runtime_presence(row.presence.as_deref(), row.active);
+    let account_login_handle = if row.active && row.stopped_at.is_none() && presence != Presence::Offline {
+        row.account_login_handle
+    } else {
+        None
+    };
     AgentRuntimeSummary {
         runtime_id: SessionId(row.runtime_id),
         agent_id: AgentId(row.agent_id),
         harness: harness_from_store(&row.harness),
         cwd: row.cwd,
         transport: row.transport,
-        presence: runtime_presence(row.presence.as_deref(), row.active),
+        presence,
         active: row.active,
         started_at: row.started_at,
         stopped_at: row.stopped_at,
@@ -1577,6 +1607,7 @@ fn runtime_summary_from_row(row: AgentRuntimeRow) -> AgentRuntimeSummary {
         subagents: Vec::new(),
         turn_active: None,
         background_tasks: None,
+        account_login_handle,
     }
 }
 

@@ -53,3 +53,28 @@ CREATE TABLE IF NOT EXISTS core_delivery_receipt_resolutions (
   resolved_at BIGINT NOT NULL,
   PRIMARY KEY(message_id, runtime_id)
 );
+
+-- Core-only durable history for non-thread kinds (dm, topic, notification) in nexus.db.
+-- Same 17 columns as core_thread_messages with nullable thread_id; served via local.messages.page.
+CREATE TABLE IF NOT EXISTS core_non_thread_messages (
+  message_id TEXT PRIMARY KEY NOT NULL,
+  kind TEXT NOT NULL CHECK(kind != 'thread'),
+  from_name TEXT, from_agent_id TEXT, to_name TEXT, to_agent_id TEXT,
+  thread_id TEXT,
+  topic TEXT, summary TEXT, body TEXT NOT NULL,
+  provenance_json TEXT NOT NULL, created_at BIGINT NOT NULL,
+  metadata_json TEXT NOT NULL DEFAULT '{}', mention_json TEXT NOT NULL DEFAULT '[]',
+  project TEXT, sender_session_id TEXT, idempotency_key TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_core_non_thread_retention
+  ON core_non_thread_messages(created_at, message_id);
+CREATE INDEX IF NOT EXISTS idx_core_non_thread_from_agent
+  ON core_non_thread_messages(kind, from_agent_id, created_at, message_id);
+CREATE INDEX IF NOT EXISTS idx_core_non_thread_to_agent
+  ON core_non_thread_messages(kind, to_agent_id, created_at, message_id);
+CREATE INDEX IF NOT EXISTS idx_core_non_thread_from_name
+  ON core_non_thread_messages(kind, from_name, created_at, message_id);
+CREATE INDEX IF NOT EXISTS idx_core_non_thread_to_name
+  ON core_non_thread_messages(kind, to_name, created_at, message_id);
+CREATE INDEX IF NOT EXISTS idx_core_non_thread_topic
+  ON core_non_thread_messages(kind, topic, created_at, message_id);

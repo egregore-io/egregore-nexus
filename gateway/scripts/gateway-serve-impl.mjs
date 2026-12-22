@@ -70,14 +70,21 @@ async function startApiOnlyGateway(port, host) {
       "packaged Gateway entrypoint is missing; reinstall @egregore/nexus-gateway",
     );
   }
-  const { createHeadlessGatewayServer, migrateHeadlessGatewayStore } = await import(
+  const {
+    createHeadlessGatewayServer,
+    createMigrationAwareHeadlessGatewayServer,
+    migrateHeadlessGatewayStore,
+  } = await import(
     pathToFileURL(packagedEntry).href
   );
   // Gateway owns its own SQLite schema and auto_vacuum upgrades on boot (T-1866).
   if (typeof migrateHeadlessGatewayStore === "function") {
     await migrateHeadlessGatewayStore();
   }
-  const server = await createHeadlessGatewayServer();
+  const server =
+    typeof createMigrationAwareHeadlessGatewayServer === "function"
+      ? await createMigrationAwareHeadlessGatewayServer()
+      : await createHeadlessGatewayServer();
   const sockets = new Set();
   server.on("connection", (socket) => trackSocket(sockets, socket));
   server.on("upgrade", (_request, socket) => trackSocket(sockets, socket));
@@ -155,10 +162,12 @@ async function startPackagedGateway(port, host) {
     guardGatewayBrowserRequest,
     releaseGatewayHotCacheBootstrap,
     sessionFanout,
+    startDefaultGatewayCoreDeviceSyncRecovery,
     startGatewayHotCache,
     startGatewayHookService,
     startGatewayOutboundFanout,
     startGatewayProjectionService,
+    stopDefaultGatewayCoreDeviceSyncRecovery,
     stopGatewayHotCache,
     stopGatewayHookService,
     stopGatewayProjectionService,
@@ -183,17 +192,21 @@ async function startPackagedGateway(port, host) {
       await sessionFanout.detachHotCache();
     } finally {
       try {
-        await stopGatewayProjectionService();
+        await stopDefaultGatewayCoreDeviceSyncRecovery?.();
       } finally {
         try {
-          await stopGatewayHookService();
+          await stopGatewayProjectionService();
         } finally {
           try {
-            await stopGatewayHotCache();
+            await stopGatewayHookService();
           } finally {
-            closeSharedDaemonPushConnector();
-            closeSharedHookDecisionsClient?.();
-            await closeGatewayStore();
+            try {
+              await stopGatewayHotCache();
+            } finally {
+              closeSharedDaemonPushConnector();
+              closeSharedHookDecisionsClient?.();
+              await closeGatewayStore();
+            }
           }
         }
       }
@@ -206,6 +219,7 @@ async function startPackagedGateway(port, host) {
     hooks = await startGatewayHookService();
     await startGatewayOutboundFanout(hooks, hotCache);
     await startGatewayProjectionService({ afterReceipt: (event) => hooks.afterReceipt(event) });
+    startDefaultGatewayCoreDeviceSyncRecovery?.();
     const distDir = await snapshotDistForRun();
     servingClientDir = join(distDir, "client");
     const handler = await loadPackagedServerHandler(join(distDir, "server/server.js"));

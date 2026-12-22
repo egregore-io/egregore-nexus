@@ -243,7 +243,7 @@ describe("GET /api/v1/members/events (SSE roster & presence push)", () => {
     expect(res1.headers.get("content-type")).toBe("text/event-stream; charset=utf-8");
     expect(res1.headers.get("cache-control")).toBe("no-cache, no-transform");
     expect(res1.headers.get("x-accel-buffering")).toBe("no");
-    expect(activeUnsubscribes.size).toBe(7);
+    expect(activeUnsubscribes.size).toBe(9);
 
     const sse1 = new SseChunkReader(res1.body!);
     const readyFrame = await sse1.nextFrame();
@@ -274,7 +274,7 @@ describe("GET /api/v1/members/events (SSE roster & presence push)", () => {
       new Request("http://localhost/api/v1/members/events", { signal: abortController.signal }),
     );
     expect(res2.status).toBe(200);
-    expect(activeUnsubscribes.size).toBe(7);
+    expect(activeUnsubscribes.size).toBe(9);
     const sse2 = new SseChunkReader(res2.body!);
     expect(await sse2.nextDataEvent()).toEqual({ type: "roster.ready", ts: 123_456 });
 
@@ -395,6 +395,13 @@ describe("GET /api/v1/members/events (SSE roster & presence push)", () => {
       const acct = await sse.nextDataEvent<{ type: string; keys: string[] }>();
       expect(acct.type).toBe("roster.changed");
       expect(acct.keys).toEqual(["account-roster"]);
+
+      // T-1923: MCP Hub grant and tool changes publish mcp-grants / mcp-tools keys cleanly.
+      bus.publish("mcp-grants");
+      bus.publish("mcp-tools");
+      const mcp = await sse.nextDataEvent<{ type: string; keys: string[] }>();
+      expect(mcp.type).toBe("roster.changed");
+      expect(mcp.keys).toEqual(["mcp-grants", "mcp-tools"]);
     } finally {
       await sse.cancel();
     }

@@ -202,13 +202,13 @@ function assertBuildBoundaries() {
 
 function assertReleaseConsumers() {
   const identityGate = readFileSync(
-    join(ROOT, "scripts/nexus-v010-release-identity-gate"),
+    join(ROOT, "scripts/nexus-release-identity-gate"),
     "utf8",
   );
   assert.match(identityGate, /nexus-version" check/);
   assert.match(identityGate, /NEXUS_RELEASE_VERSION/);
 
-  const evidence = readFileSync(join(ROOT, "scripts/nexus-v010-release-evidence"), "utf8");
+  const evidence = readFileSync(join(ROOT, "scripts/nexus-release-evidence"), "utf8");
   assert.match(evidence, /ROOT \/ "VERSION"/);
   assert.doesNotMatch(evidence, /^NPM_VERSION\s*=/m);
 

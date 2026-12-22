@@ -80,7 +80,7 @@ fn merge_for_resume_uses_nexus_proxy_for_new_and_nexus_proxy_threads() {
 }
 
 #[test]
-fn merge_for_resume_pins_legacy_openai_provider_to_avoid_resume_rejection() {
+fn merge_for_resume_refuses_unmigrated_legacy_openai_provider_instead_of_silent_direct() {
     let mut env = vec![
         ("MODEL_PROVIDER".to_string(), "nexus_proxy".to_string()),
         (
@@ -93,50 +93,152 @@ fn merge_for_resume_pins_legacy_openai_provider_to_avoid_resume_rejection() {
         ),
     ];
 
-    let mode = merge_codex_proxy_config_env_for_resume(&mut env, TEST_BASE_URL, Some("openai"))
-        .expect("legacy pin merge must succeed");
-    assert_eq!(
-        mode,
-        CodexProxyEnvMode::LegacyProviderPinned {
-            recorded_provider: "openai".to_string()
-        }
+    let err = merge_codex_proxy_config_env_for_resume(&mut env, TEST_BASE_URL, Some("openai"))
+        .expect_err("T-1864: unmigrated legacy provider must fail explicitly, never silently stay direct");
+    assert!(
+        err.contains("migrated to nexus_proxy") && err.contains("refusing silent direct fallback"),
+        "unexpected error message: {err}"
     );
+}
 
-    let provider = env
-        .iter()
-        .find(|(k, _)| k == "MODEL_PROVIDER")
-        .map(|(_, v)| v.as_str());
-    assert_eq!(provider, Some("openai"));
+#[tokio::test]
+async fn migrate_codex_thread_to_nexus_proxy_backs_up_and_updates_rollout_and_sqlite() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let codex_home = dir.path().join("host-codex");
+    let sessions_dir = codex_home.join("sessions/2026/12/14");
+    std::fs::create_dir_all(&sessions_dir).expect("mkdir sessions");
 
-    let openai_url = env
-        .iter()
-        .find(|(k, _)| k == "OPENAI_BASE_URL")
-        .map(|(_, v)| v.as_str());
-    assert_eq!(
-        openai_url, None,
-        "legacy openai provider uses WebSockets and must stay direct instead of routing to nexus-proxy (T-1751)"
+    let tid = "01a273a1-f10c-7be0-a26e-474f5f489454";
+    let rollout_path = sessions_dir.join(format!("rollout-2026-12-14T16-18-42-{tid}.jsonl"));
+    let original_body = format!(
+        "{}\n{}\n",
+        json!({
+            "timestamp": "2026-12-14T16:18:42Z",
+            "type": "session_meta",
+            "payload": {
+                "id": tid,
+                "cwd": "/repo",
+                "model_provider": "openai"
+            }
+        }),
+        json!({
+            "timestamp": "2026-12-14T16:18:43Z",
+            "type": "event_msg",
+            "payload": { "type": "user_message", "message": "keep full conversation" }
+        })
     );
+    std::fs::write(&rollout_path, &original_body).expect("write legacy rollout");
+    std::fs::write(codex_home.join("auth.json"), "{\"OPENAI_API_KEY\":\"real-secret-never-leak\"}")
+        .expect("write host auth.json");
+    std::fs::write(codex_home.join("config.toml"), "model = \"gpt-5.4\"\n")
+        .expect("write config.toml");
 
-    let cfg: Value = serde_json::from_str(
-        env.iter()
-            .find(|(k, _)| k == "CODEX_CONFIG")
-            .map(|(_, v)| v.as_str())
-            .expect("CODEX_CONFIG present"),
+    // Populate state_5.sqlite with a legacy `openai` thread row (matching real Codex 0.179.0).
+    let state_db_path = codex_home.join("state_5.sqlite");
+    {
+        let db = libsql::Builder::new_local(&state_db_path)
+            .build()
+            .await
+            .expect("create state_5.sqlite");
+        let conn = db.connect().expect("connect state_5.sqlite");
+        conn.execute(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, model_provider TEXT, rollout_path TEXT)",
+            (),
+        )
+        .await
+        .expect("create threads table");
+        conn.execute(
+            "INSERT INTO threads (id, model_provider, rollout_path) VALUES (?1, 'openai', ?2)",
+            libsql::params![tid, rollout_path.to_string_lossy().to_string()],
+        )
+        .await
+        .expect("insert legacy thread row");
+    }
+
+    let outcome = nexus_harness_codex::rollout_trim::migrate_codex_thread_to_nexus_proxy(
+        &codex_home,
+        tid,
     )
-    .expect("valid JSON");
-    assert!(
-        cfg.get("model_provider").is_none(),
-        "must not force model_provider=nexus_proxy when resuming a legacy openai thread"
-    );
-    assert!(
-        cfg.get("openai_base_url").is_none(),
-        "must not set openai_base_url to nexus-proxy on legacy openai thread (T-1751)"
-    );
-    assert_eq!(cfg["model"], "gpt-5.4");
+    .await
+    .expect("migration must succeed");
+
+    match outcome {
+        nexus_harness_codex::rollout_trim::CodexProviderMigrationOutcome::Migrated {
+            from_provider,
+            rollout_backup_path,
+            updated_sqlite_dbs,
+            sqlite_backup_paths,
+            ..
+        } => {
+            assert_eq!(from_provider, "openai");
+            let bak = rollout_backup_path.expect("rollout backup path must exist");
+            assert!(bak.is_file(), "rollout backup must be written before mutation");
+            assert_eq!(
+                std::fs::read_to_string(&bak).expect("read rollout backup"),
+                original_body
+            );
+            assert_eq!(updated_sqlite_dbs.len(), 1);
+            assert_eq!(sqlite_backup_paths.len(), 1);
+            assert!(sqlite_backup_paths[0].is_file());
+        }
+        other => panic!("expected Migrated, got {other:?}"),
+    }
+
+    // Verify rollout line 1 updated to nexus_proxy AND conversation body preserved verbatim.
     assert_eq!(
-        cfg["mcp_servers"]["nexus-bus"]["url"],
-        "http://127.0.0.1:4100/mcp"
+        nexus_harness_codex::rollout_trim::rollout_session_meta_model_provider(&rollout_path)
+            .as_deref(),
+        Some("nexus_proxy")
     );
+    let migrated_text = std::fs::read_to_string(&rollout_path).expect("read migrated rollout");
+    assert!(migrated_text.contains("keep full conversation"));
+
+    // Verify state_5.sqlite row updated to nexus_proxy.
+    {
+        let db = libsql::Builder::new_local(&state_db_path)
+            .build()
+            .await
+            .expect("reopen state_5.sqlite");
+        let conn = db.connect().expect("connect");
+        let mut rows = conn
+            .query("SELECT model_provider FROM threads WHERE id = ?1", libsql::params![tid])
+            .await
+            .expect("query");
+        let row = rows.next().await.expect("next").expect("row");
+        let provider: String = row.get(0).expect("string");
+        assert_eq!(provider, "nexus_proxy");
+    }
+
+    // Second migration call must be idempotent (AlreadyNexusProxy).
+    let second = nexus_harness_codex::rollout_trim::migrate_codex_thread_to_nexus_proxy(
+        &codex_home,
+        tid,
+    )
+    .await
+    .expect("second migration must succeed");
+    assert!(matches!(
+        second,
+        nexus_harness_codex::rollout_trim::CodexProviderMigrationOutcome::AlreadyNexusProxy { .. }
+    ));
+
+    // Verify isolated proxied CODEX_HOME carries synced state_5.sqlite + symlinked sessions +
+    // placeholder-only auth.json (never real host auth.json).
+    let server_dir = dir.path().join("server");
+    let proxied = nexus::daemon::proxy_control::codex_route::prepare_proxied_codex_home_for_session(
+        &server_dir,
+        "nx_proxy_placeholder_timber",
+        Some(&codex_home),
+        Some(tid),
+    )
+    .await
+    .expect("prepare proxied CODEX_HOME");
+    assert!(proxied.join("sessions").is_symlink());
+    assert!(proxied.join("config.toml").is_symlink());
+    assert!(proxied.join("state_5.sqlite").is_file());
+    assert!(!proxied.join("state_5.sqlite").is_symlink());
+    let auth_raw = std::fs::read_to_string(proxied.join("auth.json")).expect("read proxied auth");
+    assert!(auth_raw.contains("nx_proxy_placeholder_timber"));
+    assert!(!auth_raw.contains("real-secret-never-leak"));
 }
 
 #[test]

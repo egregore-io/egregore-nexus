@@ -994,16 +994,57 @@ fn payload_to_string(payload: Vec<u8>) -> std::io::Result<String> {
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
 }
 
-fn terminal_socket_path(session: &SessionId) -> PathBuf {
+/// Deterministic 12-hex-char fingerprint of a canonicalized `NEXUS_HOME` directory, used to
+/// namespace terminal sockets when the home path is too deep for Unix `SUN_LEN` or on Windows
+/// named pipes.
+pub fn terminal_socket_home_hash(nexus_home: &std::path::Path) -> String {
+    let resolved = super::home_isolation::resolve_path_for_boundary(nexus_home);
+    let digest = nexus_common::sha256_hex(resolved.to_string_lossy().as_bytes());
+    digest.chars().take(12).collect()
+}
+
+/// Resolve the terminal socket path scoped to `nexus_home` so two daemons with distinct
+/// `NEXUS_HOME` directories can never collide on a shared `/tmp/nexus-terminal-<sid>.sock`.
+pub fn terminal_socket_path_for_home(nexus_home: &std::path::Path, session: &SessionId) -> PathBuf {
+    let sid = safe_session_id(session);
+    let hash = terminal_socket_home_hash(nexus_home);
     #[cfg(windows)]
     {
-        return PathBuf::from(format!(
-            r"\\.\pipe\nexus-terminal-{}",
-            safe_session_id(session)
-        ));
+        return PathBuf::from(format!(r"\\.\pipe\nexus-terminal-{hash}-{sid}"));
     }
     #[cfg(not(windows))]
-    std::env::temp_dir().join(format!("nexus-terminal-{}.sock", safe_session_id(session)))
+    {
+        const MAX_UNIX_SOCK_BYTES: usize = 96;
+        let resolved_home = super::home_isolation::resolve_path_for_boundary(nexus_home);
+        let tsock_dir = resolved_home.join("tsock");
+        let preferred = tsock_dir.join(format!("{sid}.sock"));
+        if preferred.as_os_str().len() <= MAX_UNIX_SOCK_BYTES {
+            let _ = std::fs::create_dir_all(&tsock_dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tsock_dir, std::fs::Permissions::from_mode(0o700));
+            }
+            return preferred;
+        }
+        let candidate = std::env::temp_dir().join(format!("nexus-t-{hash}-{sid}.sock"));
+        if candidate.as_os_str().len() <= MAX_UNIX_SOCK_BYTES {
+            return candidate;
+        }
+        let sid_tag = if sid.len() > 36 {
+            nexus_common::sha256_hex(sid.as_bytes())
+                .chars()
+                .take(24)
+                .collect::<String>()
+        } else {
+            sid
+        };
+        PathBuf::from("/tmp").join(format!("nexus-t-{hash}-{sid_tag}.sock"))
+    }
+}
+
+fn terminal_socket_path(session: &SessionId) -> PathBuf {
+    terminal_socket_path_for_home(&nexus_common::resolve_nexus_home(), session)
 }
 
 #[cfg(unix)]

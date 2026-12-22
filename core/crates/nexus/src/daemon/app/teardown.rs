@@ -24,7 +24,35 @@ impl AppState {
         role: Option<String>,
         harness: &str,
         client_key: Option<&str>,
+        cwd: Option<&std::path::Path>,
     ) -> Result<Option<nexus_common::McpHubLaunchConfig>, ContractError> {
+        // Grants Slice 2b (virtual Hub router): automatically adopt all non-Hub MCP servers
+        // discovered from `launchConfig.mcpServers` and harness-appropriate pre-existing
+        // `.mcp.json` / `.claude.json` / `.codex/config.toml` configs into the live Hub (never
+        // modifying the user's source files), then suppress them on the generated Hub-only overlay.
+        let nexus_home_path = std::path::Path::new(&self.nexus_home);
+        let home_dir = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from);
+        let persisted_launch_cfg =
+            crate::daemon::launch_config::load_launch_config_snapshot(nexus_home_path, session_id)
+                .ok()
+                .flatten();
+        let adopted_suppressed =
+            crate::daemon::launch_config::adopt_non_hub_mcp_servers_for_launch(
+                nexus_home_path,
+                agent_id,
+                session_id,
+                harness,
+                home_dir.as_deref(),
+                cwd,
+                persisted_launch_cfg.as_ref(),
+            )
+            .await;
+
+        // Resolve authoritative agent tier + tier_version so newly launched/revived restricted
+        // agents immediately receive a Hub token enforcing Tier::Restricted (read-only tools).
+        let (tier, tier_version) = self.resolve_authoritative_hub_tier(agent_id).await;
         let params = crate::daemon::mcp_hub_client::HubTokenIssueParams {
             agent_id: agent_id.to_string(),
             session_id: session_id.0.clone(),
@@ -34,13 +62,44 @@ impl AppState {
             role,
             harness: Some(harness.to_string()),
             client_key: client_key.map(str::to_string),
+            tier: Some(tier),
+            tier_version,
         };
-        crate::daemon::mcp_hub_client::issue_launch_token(
-            std::path::Path::new(&self.nexus_home),
-            &params,
-        )
-        .await
-        .map_err(|e| e.to_contract_error())
+        let mut hub_cfg =
+            crate::daemon::mcp_hub_client::issue_launch_token(nexus_home_path, &params)
+                .await
+                .map_err(|e| e.to_contract_error())?;
+        if !adopted_suppressed.is_empty() {
+            if let Some(ref mut cfg) = hub_cfg {
+                cfg.suppressed_servers.extend(adopted_suppressed);
+                cfg.suppressed_servers = cfg.suppressed_servers_for_launch();
+            }
+        }
+        Ok(hub_cfg)
+    }
+
+    async fn resolve_authoritative_hub_tier(&self, agent_id: &str) -> (String, Option<u64>) {
+        if let Ok(Some(binding)) = nexus_store::repos::SessionBindings::new(&self.store)
+            .get(agent_id)
+            .await
+        {
+            if binding.tier_version > 0 {
+                return (
+                    binding.tier.as_str().to_string(),
+                    Some(binding.tier_version.max(0) as u64),
+                );
+            }
+        }
+        if let Ok(Some(agent)) = Agents::new(&self.store).find_by_id(agent_id).await {
+            let mapped = match agent.tier.trim().to_ascii_lowercase().as_str() {
+                "admin" | "privileged" => "privileged",
+                "restricted" => "restricted",
+                "system" => "system",
+                _ => "agent",
+            };
+            return (mapped.to_string(), Some(0));
+        }
+        ("agent".to_string(), Some(0))
     }
 
     pub(super) fn guard_issued_mcp_hub_token(
@@ -180,6 +239,10 @@ impl AppState {
             }
         };
         if outcome != Unconfirmed {
+            self.session_key_proofs.revoke_session_with_home(
+                std::path::Path::new(&self.nexus_home),
+                &row.session_id.0,
+            );
             self.revoke_mcp_hub_tokens_for_session(&row.session_id)
                 .await;
             self.subagents.clear_runtime(&row.session_id.0);
@@ -199,6 +262,10 @@ impl AppState {
     pub(crate) async fn detach_harness_row_for_shutdown(&self, row: &SessionRow) {
         match teardown_route(row.transport.as_deref()) {
             TeardownRoute::Acp => {
+                self.session_key_proofs.revoke_session_with_home(
+                    std::path::Path::new(&self.nexus_home),
+                    &row.session_id.0,
+                );
                 self.revoke_mcp_hub_tokens_for_session(&row.session_id)
                     .await;
                 if let Some(a) = &self.agent_concrete {
@@ -217,6 +284,10 @@ impl AppState {
                     _ => false,
                 };
                 if force_kill_viewer {
+                    self.session_key_proofs.revoke_session_with_home(
+                        std::path::Path::new(&self.nexus_home),
+                        &row.session_id.0,
+                    );
                     self.revoke_mcp_hub_tokens_for_session(&row.session_id)
                         .await;
                 }

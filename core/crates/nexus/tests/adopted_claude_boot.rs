@@ -197,8 +197,8 @@ async fn multi_thread_adopted_claude_boot_with_real_gateway_stream_and_ipc_never
     let home = dir.path().to_string_lossy().into_owned();
     let _env = TestEnvGuard::new(&[("NEXUS_HOME", Some(home.as_str()))]);
 
-    let sid = "s_t1161_beacon";
-    let aid = "a_t1161_beacon";
+    let sid = "s_adopted_beacon";
+    let aid = "a_adopted_beacon";
     let native_sid = "native-beacon";
     let native_host = spawn_claude_mux_host(dir.path(), sid).await;
 
@@ -357,8 +357,8 @@ async fn isolated_nexus_binary_boot_adopts_claude_pty_and_responds_to_whoami() {
     std::fs::create_dir_all(&nexus_home).unwrap();
     std::fs::create_dir_all(&tmp_dir).unwrap();
 
-    let sid = "s_t1161_bin_beacon";
-    let aid = "a_t1161_bin_beacon";
+    let sid = "s_adopted_bin_beacon";
+    let aid = "a_adopted_bin_beacon";
     let native_sid = "native-bin-beacon";
 
     let native_host = spawn_claude_mux_host(&nexus_home, sid).await;

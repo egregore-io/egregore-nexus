@@ -143,7 +143,8 @@ export const GATEWAY_DURABLE_SCHEMA_STATEMENTS: readonly string[] = Object.freez
     result_json TEXT,
     error_json TEXT,
     created_at BIGINT NOT NULL,
-    updated_at BIGINT NOT NULL
+    updated_at BIGINT NOT NULL,
+    caller_principal_id TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS idx_gateway_ingress_created_at
     ON gateway_ingress(created_at)`,

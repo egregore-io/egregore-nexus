@@ -6,7 +6,7 @@
 //! through an [`ElicitationBrokerPort`], and the operator's answer is mapped back to the native
 //! `{ answers: { <id>: { answers: [...] } } }` response.
 //!
-//! Fail-closed rules (Bravo HOLD 6ecbec1): an explicit operator decline or cancel answers natively
+//! Fail-closed rules (fail-closed invariant): an explicit operator decline or cancel answers natively
 //! with `{ answers: {} }`; a remote deadline expiry, dismissal or retirement writes nothing, so the
 //! native request stays with the local TUI. Records are body-free: question text, headers, option
 //! labels and answers never reach hook records, permission records or logs.

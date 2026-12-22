@@ -1820,8 +1820,9 @@ async fn resolve_transcript_tail(
         .unwrap_or_else(|| default_path.clone());
     let stored_session = state.and_then(|state| state.claude_session_id.clone());
 
-    let mut current_session = match last_session_start_id(hook_values) {
-        Some(started) => Some(started),
+    let live_session_start = last_session_start(hook_values);
+    let mut current_session = match live_session_start.as_ref() {
+        Some(started) => Some(started.session_id.clone()),
         None => match stored_session.clone() {
             Some(stored) => Some(stored),
             None => {
@@ -1917,14 +1918,29 @@ async fn resolve_transcript_tail(
         });
     }
 
-    // A new transcript file (first discovery, or a fork that copied the history) starts at its
-    // current end: what it already holds was either forwarded from the previous file or never
-    // this runtime's live output.
+    // First discovery of a brand-new transcript file on a live fresh `SessionStart` (`startup`
+    // with no prior bound Claude session, or `/clear`) starts at byte 0 so Turn 1's assistant
+    // reply is never dropped if Claude wrote it to disk before the first forwarder poll.
+    // Resumes, forks, compactions, and tail-scan repairs seed to EOF so pre-existing history is
+    // never replayed.
     let discovered_for_stat = discovered_path.clone();
-    let (start_cursor, discovered_file_id) =
+    let (end_offset, discovered_file_id) =
         tokio::task::spawn_blocking(move || file_end_offset_and_id(&discovered_for_stat))
             .await
             .map_err(|e| NexusError::Internal(format!("join claude transcript stat: {e}")))??;
+    let seed_eof = match live_session_start
+        .as_ref()
+        .filter(|start| current_session.as_deref() == Some(start.session_id.as_str()))
+    {
+        Some(start) => match start.source.as_deref() {
+            Some("resume") | Some("fork") | Some("compact") => true,
+            Some("clear") => false,
+            Some("startup") | None => stored_session.is_some(),
+            Some(_) => true,
+        },
+        None => true,
+    };
+    let start_cursor = if seed_eof { end_offset } else { 0 };
     repo.set_transcript_path_and_cursor(session, discovered_path.clone(), start_cursor)
         .await?;
     if let Some(fid) = discovered_file_id.as_deref() {
@@ -1951,16 +1967,37 @@ async fn resolve_transcript_tail(
     })
 }
 
-/// The Claude session id named by the latest `SessionStart` hook in `hook_values`, if any.
-fn last_session_start_id(hook_values: &[Value]) -> Option<String> {
+#[derive(Debug, Clone)]
+struct SessionStartInfo {
+    session_id: String,
+    source: Option<String>,
+}
+
+/// The latest `SessionStart` hook in `hook_values` (session id + optional normalized `source`),
+/// if any.
+fn last_session_start(hook_values: &[Value]) -> Option<SessionStartInfo> {
     hook_values.iter().rev().find_map(|value| {
         if hook_event_name(value).as_deref() != Some("SessionStart") {
             return None;
         }
-        parse_transcript_value(value)
+        let session_id = parse_transcript_value(value)
             .and_then(|record| record.session_id)
-            .filter(|id| !id.is_empty())
+            .filter(|id| !id.is_empty())?;
+        let source = value
+            .get("payload")
+            .and_then(|payload| payload.get("source"))
+            .or_else(|| value.get("source"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        Some(SessionStartInfo { session_id, source })
     })
+}
+
+/// The Claude session id named by the latest `SessionStart` hook in `hook_values`, if any.
+fn last_session_start_id(hook_values: &[Value]) -> Option<String> {
+    last_session_start(hook_values).map(|info| info.session_id)
 }
 
 fn record_session_id(value: &Value) -> Option<String> {
@@ -2106,6 +2143,7 @@ struct PendingMessage {
     last_touched_seq: u64,
     next_expected_index: u64,
     chunks: BTreeMap<u64, String>,
+    created_at_ms: Option<u64>,
     final_seen: bool,
     emitted_any: bool,
     wait_polls: usize,
@@ -2236,6 +2274,7 @@ struct EmittedMessageUnit {
     seq: u64,
     item_id: Option<String>,
     text: String,
+    created_at_ms: Option<u64>,
     completed_id: Option<String>,
 }
 
@@ -2244,7 +2283,7 @@ fn collect_ordered_message_deltas(
     values: &[Value],
     now: Instant,
 ) -> (
-    Vec<(Option<String>, String)>,
+    Vec<(Option<String>, String, Option<u64>)>,
     Vec<String>,
     Vec<UnresolvedFallbackPairing>,
 ) {
@@ -2289,12 +2328,16 @@ fn collect_ordered_message_deltas(
                                 last_touched_seq: seq,
                                 next_expected_index: 0,
                                 chunks: BTreeMap::new(),
+                                created_at_ms: delta.at_ms,
                                 final_seen: false,
                                 emitted_any: false,
                                 wait_polls: 0,
                                 wait_started: None,
                             });
                     msg.last_touched_seq = seq;
+                    if msg.created_at_ms.is_none() {
+                        msg.created_at_ms = delta.at_ms;
+                    }
                     if index >= msg.next_expected_index {
                         msg.chunks.entry(index).or_insert(delta.delta);
                         if msg.wait_started.is_none() {
@@ -2312,12 +2355,13 @@ fn collect_ordered_message_deltas(
                     let item_id = message_id
                         .as_deref()
                         .map(str::trim)
-                        .filter(|id| !id.is_empty())
+                        .filter(|id| !id.trim().is_empty())
                         .map(str::to_owned);
                     emissions.push(EmittedMessageUnit {
                         seq,
                         item_id,
                         text: delta.delta,
+                        created_at_ms: delta.at_ms,
                         completed_id: delta.final_chunk.then_some(message_id).flatten(),
                     });
                 }
@@ -2333,7 +2377,7 @@ fn collect_ordered_message_deltas(
 
         let mut finished_ids = Vec::new();
         for (first_seen_seq, message_id) in ordered_ids {
-            let (piece_text, finished, complete_from_start) = {
+            let (piece_text, finished, complete_from_start, created_at_ms) = {
                 let Some(msg) = session_buf.messages.get_mut(&message_id) else {
                     continue;
                 };
@@ -2366,7 +2410,7 @@ fn collect_ordered_message_deltas(
                 if !piece_text.is_empty() {
                     msg.emitted_any = true;
                 }
-                (piece_text, finished, complete_from_start)
+                (piece_text, finished, complete_from_start, msg.created_at_ms)
             };
             if finished {
                 finished_ids.push(message_id.clone());
@@ -2394,6 +2438,7 @@ fn collect_ordered_message_deltas(
                     seq: first_seen_seq,
                     item_id,
                     text: piece_text,
+                    created_at_ms,
                     completed_id: finished.then_some(message_id),
                 });
             }
@@ -2429,6 +2474,7 @@ fn collect_ordered_message_deltas(
                         seq: evicted.first_seen_seq,
                         item_id,
                         text: evicted_text,
+                        created_at_ms: evicted.created_at_ms,
                         completed_id,
                     });
                 }
@@ -2441,15 +2487,18 @@ fn collect_ordered_message_deltas(
     }
 
     emissions.sort_by_key(|unit| unit.seq);
-    let mut grouped_chunks: Vec<(Option<String>, String)> = Vec::new();
+    let mut grouped_chunks: Vec<(Option<String>, String, Option<u64>)> = Vec::new();
     let mut completed_message_ids: Vec<String> = Vec::new();
     for unit in emissions {
         if !unit.text.is_empty() {
             match grouped_chunks.last_mut() {
-                Some((last_id, last_text)) if *last_id == unit.item_id => {
+                Some((last_id, last_text, last_ts)) if *last_id == unit.item_id => {
                     last_text.push_str(&unit.text);
+                    if last_ts.is_none() {
+                        *last_ts = unit.created_at_ms;
+                    }
                 }
-                _ => grouped_chunks.push((unit.item_id, unit.text)),
+                _ => grouped_chunks.push((unit.item_id, unit.text, unit.created_at_ms)),
             }
         }
         if let Some(id) = unit.completed_id {
@@ -2507,7 +2556,7 @@ fn has_pending_turn_ends(session: &SessionId, message_delta_log_path: &Path) -> 
 }
 
 struct ReadyTurnEnd {
-    flushed_chunks: Vec<(Option<String>, String)>,
+    flushed_chunks: Vec<(Option<String>, String, Option<u64>)>,
     completed_ids: Vec<String>,
     boundary: TurnBoundary,
 }
@@ -2556,7 +2605,7 @@ fn take_ready_pending_turn_ends(
             }
             if !text.is_empty() {
                 let item_id = Some(id.clone()).filter(|s| !s.trim().is_empty());
-                flushed_chunks.push((item_id, text));
+                flushed_chunks.push((item_id, text, msg.created_at_ms));
             }
             if msg.final_seen {
                 session_buf.mark_completed(id.clone());
@@ -2596,12 +2645,13 @@ async fn drain_pending_turn_ends(
     };
     let ready = take_ready_pending_turn_ends(&key, has_delta_backlog, force_flush, Instant::now());
     for item in ready {
-        for (item_id, chunk_text) in item.flushed_chunks {
+        for (item_id, chunk_text, created_at_ms) in item.flushed_chunks {
             note_user_branch_response(session);
             emit_claude_event(
                 session,
                 events,
-                text_event_with_item_id(chunk_text, item_id.as_deref()),
+                text_event_with_item_id(chunk_text, item_id.as_deref())
+                    .with_created_at(created_at_ms),
             )
             .await;
             stats.text_events += 1;
@@ -2707,7 +2757,7 @@ async fn emit_message_deltas(
         stats.unresolved_text_pairings += 1;
     }
     let mut combined_text = String::new();
-    for (item_id, chunk_text) in groups {
+    for (item_id, chunk_text, created_at_ms) in groups {
         if chunk_text.is_empty() {
             continue;
         }
@@ -2715,7 +2765,7 @@ async fn emit_message_deltas(
         emit_claude_event(
             session,
             events,
-            text_event_with_item_id(chunk_text, item_id.as_deref()),
+            text_event_with_item_id(chunk_text, item_id.as_deref()).with_created_at(created_at_ms),
         )
         .await;
         stats.text_events += 1;
@@ -3025,12 +3075,14 @@ async fn emit_transcript_record_slice(
             producer_ids.consume_oldest(&session.0).await?.is_some()
                 || Some(text.as_str()) == streamed_text
         };
+        let group_timestamp_ms = group.iter().find_map(|(record, _)| record.timestamp_ms);
         if !text.is_empty() && !suppressed {
             note_user_branch_response(session);
             emit_claude_event(
                 session,
                 events,
-                text_event_with_item_id(text.as_str(), message_id),
+                text_event_with_item_id(text.as_str(), message_id)
+                    .with_created_at(group_timestamp_ms),
             )
             .await;
             stats.text_events += 1;
@@ -3043,7 +3095,7 @@ async fn emit_transcript_record_slice(
                 note_user_branch_response(session);
             }
             publish_tool_observations(session, tool_observations, &admitted_updates);
-            emit_tool_updates(session, events, &admitted_updates, stats).await;
+            emit_tool_updates(session, events, &admitted_updates, record.timestamp_ms, stats).await;
             if let Some(marker) = record.compaction.as_ref() {
                 match marker.phase {
                     CompactionPhase::Boundary => compaction
@@ -3160,6 +3212,10 @@ async fn emit_hook_prefix(
                     parent_uuid,
                     supersedes,
                 } => {
+                    let prompt_created_at_ms = record
+                        .hook_at_ms
+                        .or(provenance.hook_at_ms)
+                        .or(record.timestamp_ms);
                     emit_claude_event(
                         session,
                         events,
@@ -3169,7 +3225,8 @@ async fn emit_hook_prefix(
                             Some(provenance.end_offset),
                             parent_uuid.as_deref(),
                             supersedes.as_deref(),
-                        ),
+                        )
+                        .with_created_at(prompt_created_at_ms),
                     )
                     .await;
                     stats.user_input_events += 1;
@@ -3294,10 +3351,11 @@ async fn emit_tool_updates(
     session: &SessionId,
     events: &dyn EventSink,
     updates: &[ClaudeToolUpdate],
+    created_at_ms: Option<u64>,
     stats: &mut ClaudeForwarderStats,
 ) {
     for update in updates {
-        emit_claude_event(session, events, tool_event(update)).await;
+        emit_claude_event(session, events, tool_event(update).with_created_at(created_at_ms)).await;
         stats.tool_call_events += 1;
     }
 }
@@ -3340,17 +3398,17 @@ fn claude_child_stream(
 fn child_events_for(record: &TranscriptRecord, value: &Value) -> Vec<ClaudeNativeEvent> {
     let mut out = Vec::new();
     if let Some(text) = user_row_text(value) {
-        out.push(user_input_event(text, None));
+        out.push(user_input_event(text, None).with_created_at(record.timestamp_ms));
     }
     let text = concat_assistant_text(&record.assistant_text);
     if !text.is_empty() {
-        out.push(text_event_with_item_id(
-            text,
-            record.assistant_message_id.as_deref(),
-        ));
+        out.push(
+            text_event_with_item_id(text, record.assistant_message_id.as_deref())
+                .with_created_at(record.timestamp_ms),
+        );
     }
     for update in &record.tool_updates {
-        out.push(tool_event(update));
+        out.push(tool_event(update).with_created_at(record.timestamp_ms));
     }
     if let Some(boundary) = &record.boundary {
         out.push(turn_boundary_event(boundary));

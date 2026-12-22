@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { createClient, type Client } from "@libsql/client";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { createGatewayV1StoreForTest, migrateGatewayStore } from "./migrations";
+import { createInitialGatewayStoreForTest, migrateGatewayStore } from "./migrations";
 import { collectClosedSqliteHandles } from "../../../test-fixtures/closedSqliteHandles";
 import { captureWindowsAuthority } from "../transport/windowsAuthority";
 
@@ -176,7 +176,7 @@ async function seedLegacyFixture(): Promise<Fixture> {
   };
 
   const gateway = createClient({ url: `file:${fixture.gatewayDb}` });
-  await createGatewayV1StoreForTest(gateway);
+  await createInitialGatewayStoreForTest(gateway);
   await gateway.batch([
     {
       sql: `INSERT INTO human_user

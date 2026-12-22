@@ -10,7 +10,10 @@ use nexus_contracts::{
     codes, headed_models::QueuedModelSwitchParams, ContractError, RuntimeSubagentKind,
     RuntimeSubagentSummary,
 };
-use nexus_harness_claude::native::model_switch::{ModelStageGuard, SwitchControl, MANUAL, QUEUED};
+use nexus_harness_claude::native::model_switch::{
+    ModelStageGuard, ModelSwitchNotConfirmed, PostModelSwitchObserved, SwitchControl, MANUAL,
+    QUEUED,
+};
 use nexus_pty::{HarnessInput, PendingAutomatedWrite, PtyError, SlashCommandStep};
 use serde_json::{json, Value};
 
@@ -207,6 +210,13 @@ pub struct ClaudeTurnCompletion {
     pub(super) model_catalog: tokio::sync::Mutex<ModelCatalogCache>,
     /// Synchronized snapshot of cached catalog so sync observers can publish live model state.
     pub(super) cached_catalog_snapshot: Mutex<Option<ModelCatalog>>,
+    /// Shared daemon-wide version- and account-keyed Claude model catalog cache.
+    pub(super) shared_catalog_cache:
+        Mutex<Option<Arc<nexus_harness_claude::native::catalog_cache::ClaudeCatalogCache>>>,
+    /// Account key (`acc_*` or `"host"`) for shared catalog cache lookups.
+    pub(super) catalog_account_key: Mutex<String>,
+    /// Claude binary version recorded at session launch so older sessions stay pinned after upgrades.
+    pub(super) launch_claude_version: Mutex<Option<String>>,
     /// Launch context (`cwd` + `env`) used to probe the installed Claude CLI.
     pub(super) probe_context: Mutex<ClaudeProbeContext>,
     /// Optional persistence callback invoked once when a model/effort switch is confirmed.
@@ -289,6 +299,8 @@ pub(super) struct ClaudeActivity {
     /// (T-1130).
     hook_source_floor: u64,
     unknown: bool,
+    hook_read_incomplete: bool,
+    transcript_read_incomplete: bool,
     ambiguous: bool,
     pub(super) open: Option<ClaudeHookRecord>,
     /// Bounded recent closed `prompt_id`s for the current native session so a queued
@@ -713,6 +725,8 @@ impl ClaudeTurnCompletion {
                 offset,
                 hook_source_floor: offset,
                 unknown: true,
+                hook_read_incomplete: false,
+                transcript_read_incomplete: false,
                 ambiguous: false,
                 open: None,
                 closed_prompt_ids: VecDeque::new(),
@@ -752,6 +766,11 @@ impl ClaudeTurnCompletion {
             subagents: Mutex::new(None),
             model_catalog: tokio::sync::Mutex::new(ModelCatalogCache::default()),
             cached_catalog_snapshot: Mutex::new(None),
+            shared_catalog_cache: Mutex::new(None),
+            catalog_account_key: Mutex::new(
+                nexus_harness_claude::native::catalog_cache::HOST_ACCOUNT_KEY.to_owned(),
+            ),
+            launch_claude_version: Mutex::new(None),
             probe_context: Mutex::new(ClaudeProbeContext::default()),
             persist_model_effort: Mutex::new(None),
             model_state_publisher: Mutex::new(None),
@@ -1060,7 +1079,7 @@ impl ClaudeTurnCompletion {
             || self.submission_snapshot() != captured.submission_generation
             || state.model_switch.blocks_prompt()
             || state.model_switch.blocked_by_old_command()
-            || state.model_switch.check_composer
+            || state.model_switch.composer_check_active(std::time::Instant::now())
         {
             return None;
         }
@@ -2741,8 +2760,19 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
             // still advance over a hidden input. Retain uncertainty even without native authority.
             state.transcript_turn.exhausted = true;
             state.pending_transcript_turn.exhausted = true;
+            state.transcript_read_incomplete = true;
             if !state.unknown {
                 state.unknown = true;
+                state.revision = state.revision.saturating_add(1);
+            }
+        } else if !revoke && terminal_tail_complete && state.transcript_read_incomplete {
+            state.transcript_read_incomplete = false;
+            if !state.hook_read_incomplete
+                && state.open.is_none()
+                && !state.ambiguous
+                && state.unknown
+            {
+                state.unknown = false;
                 state.revision = state.revision.saturating_add(1);
             }
         }
@@ -3312,8 +3342,19 @@ impl ClaudeHookObservationSink for ClaudeTurnCompletion {
             }
         }
         if !complete {
+            state.hook_read_incomplete = true;
             state.revision += u64::from(!state.unknown);
             state.unknown = true;
+        } else if state.hook_read_incomplete {
+            state.hook_read_incomplete = false;
+            if !state.transcript_read_incomplete
+                && state.open.is_none()
+                && !state.ambiguous
+                && state.unknown
+            {
+                state.unknown = false;
+                state.revision = state.revision.saturating_add(1);
+            }
         }
         let persist = Self::take_confirmed_for_persist(&mut state);
         drop(inputs);
@@ -4090,6 +4131,28 @@ impl ClaudeTurnCompletion {
         )
     }
 
+    /// Drain a pending not-confirmed switch outcome once so the daemon can invoke
+    /// the proxy fallback (`proxy_control::claude_route`).
+    #[allow(dead_code)]
+    pub(crate) fn take_model_switch_fallback(&self) -> Option<ModelSwitchNotConfirmed> {
+        self.activity
+            .lock()
+            .unwrap()
+            .model_switch
+            .take_not_confirmed_fallback()
+    }
+
+    /// Drain a native `PostModelSwitch` observation (queued or manual terminal `/model`)
+    /// so the daemon can clear any active proxy fallback override.
+    #[allow(dead_code)]
+    pub(crate) fn take_post_model_switch_observed(&self) -> Option<PostModelSwitchObserved> {
+        self.activity
+            .lock()
+            .unwrap()
+            .model_switch
+            .take_post_model_switch_observed()
+    }
+
     pub(crate) fn switch_state_with_active(
         &self,
     ) -> (
@@ -4150,7 +4213,7 @@ impl ClaudeTurnCompletion {
             && state.model_switch.queued_command().is_some()
             && !state.model_switch.stage_write_unsettled()
             && !state.model_switch.blocked_by_old_command()
-            && !state.model_switch.check_composer
+            && !state.model_switch.composer_check_active(std::time::Instant::now())
     }
 
     /// No model switch is queued, staged, waiting on its confirmation or on a composer check: an
@@ -4159,7 +4222,7 @@ impl ClaudeTurnCompletion {
         let state = self.activity.lock().unwrap();
         !state.model_switch.blocks_prompt()
             && !state.model_switch.blocked_by_old_command()
-            && !state.model_switch.check_composer
+            && !state.model_switch.composer_check_active(std::time::Instant::now())
     }
 
     fn transcript_source_snapshot(&self) -> Option<(PathBuf, Option<String>, u64)> {
@@ -4495,14 +4558,18 @@ impl ClaudeTurnCompletion {
             return Err(ModelStageGuard::HookAdvanced);
         }
         let startup = state.model_switch.startup_offset == Some(state.offset) && !self.adopting;
-        if state.unknown && !startup {
+        let adopted_idle = state
+            .adopted_idle
+            .as_ref()
+            .is_some_and(AdoptedIdleProof::is_current);
+        if state.unknown && !startup && !adopted_idle {
             return Err(ModelStageGuard::TurnUnknown);
         }
         Ok(current)
     }
 
     /// Called with the input lane held. True means to keep waiting for a native boundary.
-    async fn dispatch_model(&self, input: &dyn HarnessInput) -> bool {
+    pub(crate) async fn dispatch_model(&self, input: &dyn HarnessInput) -> bool {
         let transcript_source = self.transcript_source_snapshot();
         let (command, generation, pending_stage) = {
             let mut state = self.activity.lock().unwrap();
@@ -4539,6 +4606,12 @@ impl ClaudeTurnCompletion {
                 .model_switch
                 .observation_floor(floor, transcript_floor);
             let terminal = input.operator_prompt_screen();
+            if terminal
+                .as_ref()
+                .is_some_and(|screen| screen.daemon_keys_quiet_remaining().is_some())
+            {
+                return self.wait_for_model_stage(&mut state, ModelStageGuard::WriteFenceChanged);
+            }
             let snapshot = terminal.map(|screen| screen.human_input_snapshot());
             let generation = snapshot.map(|s| s.seq);
             let expected_mux_viewer_seq = snapshot.map_or(0, |s| s.mux_viewer_seq);
@@ -4682,8 +4755,10 @@ impl ClaudeTurnCompletion {
         false
     }
 
-    /// Caller holds the prompt lane. Decline this prompt before acceptance if Claude
-    /// still requires terminal interaction. A caller can submit it after confirmation.
+    /// Caller holds the prompt lane. Decline this prompt before acceptance ONLY while
+    /// `/model` is actively being staged/submitted or awaiting terminal confirmation.
+    /// A switch that is merely queued (`waiting_for_idle`, zero bytes written to the PTY)
+    /// must NOT hold bus or user prompt delivery mid-turn.
     pub(crate) async fn before_model_sensitive_input(
         &self,
         input: &dyn HarnessInput,
@@ -4694,10 +4769,9 @@ impl ClaudeTurnCompletion {
             if reason == MANUAL {
                 return Err(model_confirmation_hold());
             }
-            // Nothing was written: the input is retried after the switch runs at idle.
-            return Err(nexus_pty::headed_pre_entry_deferred_error(format!(
-                "model switch pending: {reason}; input was not submitted"
-            )));
+            // Nothing was written to the PTY: the switch stays queued for the next idle
+            // boundary while bus/user messages continue delivering normally mid-turn.
+            return Ok(());
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
@@ -4709,14 +4783,24 @@ impl ClaudeTurnCompletion {
                 if !state.valid_owner {
                     return Err("native binding was replaced".into());
                 }
-                if !state.model_switch.blocks_prompt() && !state.model_switch.check_composer {
+                if state
+                    .model_switch
+                    .expire_holding_state_if_due(std::time::Instant::now())
+                {
+                    state.revision += 1;
+                }
+                let active_switch_hold = state.model_switch.blocks_prompt()
+                    && state.model_switch.reason() != Some(QUEUED);
+                if !active_switch_hold && !state.model_switch.check_composer {
                     return Ok(());
                 }
                 let surface = input.slash_command_surface();
                 if state.model_switch.terminal_surface(surface) {
                     state.revision += 1;
                 }
-                if !state.model_switch.blocks_prompt() && !state.model_switch.check_composer {
+                let active_switch_hold = state.model_switch.blocks_prompt()
+                    && state.model_switch.reason() != Some(QUEUED);
+                if !active_switch_hold && !state.model_switch.check_composer {
                     return Ok(());
                 }
                 if matches!(
@@ -4737,6 +4821,9 @@ impl ClaudeTurnCompletion {
             drop(state);
             self.notify_model_state();
             return Err(model_confirmation_hold());
+        }
+        if state.model_switch.reason() == Some(QUEUED) && !state.model_switch.check_composer {
+            return Ok(());
         }
         let reason = state
             .model_switch

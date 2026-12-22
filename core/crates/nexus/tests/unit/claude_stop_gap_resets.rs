@@ -40,18 +40,18 @@ fn empty_ancestry_gap_poison_survives_same_hook_input_and_duplicate_hook() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("native.jsonl");
         std::fs::write(&path, "").unwrap();
-        let owner = t937_owner(&path);
+        let owner = owner_case(&path);
         // No root was parsed before the gap: prompt_id is still None when it is poisoned.
         gap_append_malformed_with_hidden_new_input(&path);
         gap_tail_poll(&owner, &path);
         if duplicate_hook {
             owner.observe_hooks(
-                &[t937_hook("prompt-old", 200, 1796265008181)],
+                &[hook_case("prompt-old", 200, 1796265008181)],
                 Some(200),
                 true,
             );
         }
-        t937_write_rows(&path, &t937_native_rows());
+        write_rows(&path, &native_rows());
         gap_tail_poll(&owner, &path);
         gap_assert_not_terminal(
             &owner,
@@ -69,20 +69,20 @@ fn gap_poison_survives_mismatched_native_input_ancestry_reset() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("native.jsonl");
     std::fs::write(&path, "").unwrap();
-    let owner = t937_owner(&path);
-    t937_write_rows(&path, &t937_native_rows()[..2]);
+    let owner = owner_case(&path);
+    write_rows(&path, &native_rows()[..2]);
     gap_tail_poll(&owner, &path);
     gap_append_malformed_with_hidden_new_input(&path);
     gap_tail_poll(&owner, &path);
     // A mismatched native prompt may discard old nodes, but it cannot erase the current hook's
     // gap fence. Even a later same-hook root with fresh timestamps must remain non-authoritative.
-    t937_write_rows(&path, &[gap_new_input()]);
+    write_rows(&path, &[gap_new_input()]);
     gap_tail_poll(&owner, &path);
-    let mut rows = t937_native_rows();
+    let mut rows = native_rows();
     rows[0]["timestamp"] = json!("2026-12-03T02:30:12.900Z");
     rows[1]["timestamp"] = json!("2026-12-03T02:30:12.950Z");
     rows[2]["timestamp"] = json!("2026-12-03T02:30:12.990Z");
-    t937_write_rows(&path, &rows);
+    write_rows(&path, &rows);
     gap_tail_poll(&owner, &path);
     gap_assert_not_terminal(&owner, "mismatched native reset");
 }
@@ -92,17 +92,17 @@ fn genuine_new_hook_prompt_can_admit_fresh_post_gap_native_ancestry() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("native.jsonl");
     std::fs::write(&path, "").unwrap();
-    let owner = t937_owner(&path);
-    t937_write_rows(&path, &t937_native_rows()[..2]);
+    let owner = owner_case(&path);
+    write_rows(&path, &native_rows()[..2]);
     gap_tail_poll(&owner, &path);
     gap_append_malformed_with_hidden_new_input(&path);
     gap_tail_poll(&owner, &path);
     owner.observe_hooks(
-        &[t937_hook("prompt-new", 200, 1796265013800)],
+        &[hook_case("prompt-new", 200, 1796265013800)],
         Some(200),
         true,
     );
-    let mut rows = t937_native_rows();
+    let mut rows = native_rows();
     rows[0]["uuid"] = json!("fresh-user");
     rows[0]["promptId"] = json!("prompt-new");
     rows[0]["timestamp"] = json!("2026-12-03T02:30:13.900Z");
@@ -115,7 +115,7 @@ fn genuine_new_hook_prompt_can_admit_fresh_post_gap_native_ancestry() {
     rows[2]["promptId"] = json!("prompt-new");
     rows[2]["interruptedMessageId"] = json!("fresh-api");
     rows[2]["timestamp"] = json!("2026-12-03T02:30:14.200Z");
-    t937_write_rows(&path, &rows);
+    write_rows(&path, &rows);
     gap_tail_poll(&owner, &path);
     assert!(
         !owner.has_open_turn(),
@@ -132,8 +132,8 @@ fn malformed_tail_after_verified_idle_becomes_unknown_not_stale_idle() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("native.jsonl");
     std::fs::write(&path, "").unwrap();
-    let owner = t937_owner(&path);
-    t937_write_rows(&path, &t937_native_rows());
+    let owner = owner_case(&path);
+    write_rows(&path, &native_rows());
     gap_tail_poll(&owner, &path);
     let idle = owner.observe_turn();
     assert_eq!(idle.state, nexus_contracts::TurnState::VerifiedIdle);

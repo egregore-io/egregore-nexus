@@ -10,13 +10,13 @@
 //!    `decision_audit.jsonl` with zero `isSecret` leakage.
 //! 9. Duplicate or stale Lens reply after accept or timeout returns `409 already_settled`
 //!    with zero duplicate or fabricated JSON-RPC responses sent to Codex.
-//! 10. Deadline / local-answer race control (Bravo HOLD 6ecbec1): short deadline (`150ms`)
+//! 10. Deadline / local-answer race control (fail-closed invariant): short deadline (`150ms`)
 //!     expires ONLY the remote Lens card (`state: "expired"`, `resolvedBy: "timeout"`),
 //!     rejects late Lens reply with `409 already_settled`, and writes ZERO fabricated
 //!     `{ "answers": {} }` JSON-RPC responses to Codex while keeping the native request &
 //!     forwarder alive for local TUI resolution.
 //!
-//! Run: `cargo test -p egregore-nexus --test t465_codex_questions`
+//! Run: `cargo test -p egregore-nexus --test codex_questions`
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -649,7 +649,7 @@ async fn codex_sync_question_duplicate_or_stale_lens_reply_returns_409_already_s
     assert_eq!(settled_2["state"], "expired");
     assert_eq!(settled_2["resolvedBy"], "timeout");
 
-    // Remote card expiry MUST NOT fabricate an empty `{ "answers": {} }` reply to Codex (Bravo HOLD 6ecbec1).
+    // Remote card expiry MUST NOT fabricate an empty `{ "answers": {} }` reply to Codex (fail-closed invariant).
     codex_srv_2
         .assert_no_extra_response(Duration::from_millis(120))
         .await;
@@ -686,7 +686,7 @@ async fn codex_sync_question_duplicate_or_stale_lens_reply_returns_409_already_s
 
 // ---------------------------------------------------------------------------
 // Test 10: Short deadline expires remote Lens card WITHOUT fabricating Codex answer
-//          (Bravo HOLD 6ecbec1: deadline / local-answer race control)
+//          (fail-closed invariant: deadline / local-answer race control)
 // ---------------------------------------------------------------------------
 
 #[derive(Default)]
@@ -778,7 +778,7 @@ async fn codex_sync_question_timeout_expires_remote_card_without_fabricating_cod
     assert_eq!(settled_ev["state"], "expired");
     assert_eq!(settled_ev["resolvedBy"], "timeout");
 
-    // CRITICAL (Bravo HOLD 6ecbec1): ZERO fabricated `{ "answers": {} }` JSON-RPC response may be
+    // CRITICAL (fail-closed invariant): ZERO fabricated `{ "answers": {} }` JSON-RPC response may be
     // written to Codex on remote deadline expiry — the native Codex request stays open for local TUI!
     codex_srv
         .assert_no_extra_response(Duration::from_millis(200))

@@ -96,7 +96,7 @@ describe("IM routing bugs", () => {
       await bindLane(db, { provider: "slack", externalChatId: "C_origin", laneKind: "thread", laneName: "design" });
       await bindLane(db, { provider: "slack", externalChatId: "C_other", laneKind: "thread", laneName: "design" });
       await projectedMessage(db, "m_inbound", {
-        provenance: { from: "Operator (Slack)", kind: "human", locality: "external", access: "guest" },
+        provenance: { from: "Operator User (Slack)", kind: "human", locality: "external", access: "guest" },
         metadata: { im: { provider: "slack", chatId: "C_origin", accountId: "" } },
       });
 

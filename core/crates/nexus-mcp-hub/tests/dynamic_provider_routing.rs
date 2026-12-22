@@ -1,4 +1,4 @@
-//! T-896 (MCP hub 2B follow-ups from prism's review of d0f9a9de):
+//! T-896 (MCP hub 2B follow-ups from review follow-ups):
 //! - MCP2B-FU-PENDING-BOUND: a total in-flight count and byte budget for `pull` invocations,
 //!   beyond the 64-entry unpolled queue.
 //! - MCP2B-FU-LEASE-BOUNDARY: the explicit completion rule (sweep grace): a result is accepted
@@ -88,6 +88,8 @@ fn issue_caller(hub: &Arc<McpHub>, agent_id: &str) -> String {
             role: "agent".into(),
             harness: Some("codex".into()),
             client_key: None,
+            tier: None,
+            tier_version: None,
         })
         .unwrap()
         .token

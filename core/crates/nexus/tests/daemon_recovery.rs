@@ -48,6 +48,8 @@ fn make_message(id: &str, body: &str, created_at: i64) -> Message {
             kind: Kind::Human,
             locality: Default::default(),
             access: None,
+            via: None,
+            node: None,
             thread: None,
             topic: None,
             stamp: None,

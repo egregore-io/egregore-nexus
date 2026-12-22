@@ -919,6 +919,21 @@ async fn daemon_resume_preserves_headless_acp_agy_session_id_mode_backend_and_cw
     let mut config = Config::default();
     config.revive_on_startup = false;
     let state = AppState::wire_pty_with_registry(store.clone(), &config, registry);
+    let readiness_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let readiness_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let readiness_ready_hook = readiness_ready.clone();
+    let readiness_calls_hook = readiness_calls.clone();
+    state.set_revive_readiness_hook_for_test(Some(Arc::new(move || {
+        readiness_calls_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let ready = readiness_ready_hook.load(std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if ready {
+                Ok(())
+            } else {
+                Err("login_keyring_not_ready")
+            }
+        })
+    })));
     state.wait_for_runtime_identity_ready().await.unwrap();
 
     let session = SessionId("s_agy_acp_158".into());
@@ -980,12 +995,36 @@ async fn daemon_resume_preserves_headless_acp_agy_session_id_mode_backend_and_cw
     );
     assert!(resume_plan.spawn.harness_args.is_empty());
 
-    // 2. Daemon `launch_agent` routes straight into in-place ACP revive preserving exact
-    //    `session_id`, `transport=acp`, `mode=headless`, `backend=acp`, and original project `cwd`.
+    // 2a. When the desktop readiness prerequisite is denied, explicit resume must invoke the
+    //     readiness hook and fail fast with the real prerequisite reason (never hanging 30s).
+    let denied = state
+        .launch_agent(resume_plan.spawn.clone(), "default", None)
+        .await
+        .expect_err("explicit resume must fail fast when readiness prerequisite is unavailable");
+    assert!(
+        denied.message.contains("login_keyring_not_ready"),
+        "expected login_keyring_not_ready denial, got: {}",
+        denied.message
+    );
+    assert_eq!(
+        readiness_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "readiness hook must be invoked on explicit resume denial"
+    );
+
+    // 2b. Once readiness is satisfied, daemon `launch_agent` routes straight into in-place ACP
+    //     revive preserving exact `session_id`, `transport=acp`, `mode=headless`, `backend=acp`,
+    //     and original project `cwd`.
+    readiness_ready.store(true, std::sync::atomic::Ordering::SeqCst);
     let launched = state
         .launch_agent(resume_plan.spawn, "default", None)
         .await
         .unwrap();
+    assert_eq!(
+        readiness_calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "readiness hook must be invoked on successful explicit resume"
+    );
     assert_eq!(
         launched.session_id, session,
         "T-158: daemon resume must preserve exact session_id so Gateway/Lens history stays intact"

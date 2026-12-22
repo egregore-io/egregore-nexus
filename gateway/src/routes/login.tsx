@@ -617,7 +617,7 @@ export function LoginPage({
                           type="text"
                           value={ownerSignupName}
                           onChange={(e) => setOwnerSignupName(e.target.value)}
-                          placeholder="Earl"
+                          placeholder="Owner"
                           className="w-full rounded-2 border border-border-subtle bg-bg-secondary px-3 py-1.5 text-[13px] text-text-normal outline-none focus:ring-2 focus:ring-[color:var(--lens-focus-halo)]"
                         />
                       </div>

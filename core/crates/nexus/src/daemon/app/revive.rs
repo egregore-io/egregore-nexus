@@ -120,9 +120,16 @@ impl AppState {
         } else {
             None
         };
+        let effective_transport =
+            crate::daemon::preferred_mode::resolve_effective_transport(
+                std::path::Path::new(&self.nexus_home),
+                row.agent_id.as_deref(),
+                row.transport.as_deref(),
+                row.agent.as_deref(),
+            );
         let req = nexus_contracts::SwitchModeRequest {
             session_id: session.clone(),
-            headless: row.transport.as_deref() == Some("acp"),
+            headless: effective_transport.as_deref() == Some("acp"),
         };
         let resp = self.switch_runtime_mode_inner(req, true).await?;
         if let Some(ref mut guard) = launch_cfg_guard {
@@ -433,17 +440,75 @@ impl AppState {
                     "invalid Antigravity conversation id {pre_native_key:?}"
                 )));
             }
+            let pre_input_health = self.agent.check_harness_input_health(session);
+            let pre_unhealthy = matches!(
+                pre_input_health,
+                Some(
+                    nexus_contracts::InputHealth::Dead
+                        | nexus_contracts::InputHealth::Unresponsive(_)
+                )
+            );
+            let pre_prompt_readiness = self.agent.check_prompt_readiness(session);
             if pre_headless == req.headless && pre_live && !force_cycle {
-                return Ok(nexus_contracts::SwitchModeResponse {
-                    session_id: session.clone(),
-                    agent_id: nexus_contracts::AgentId(initial_agent_id),
-                    name: pre_display_name,
-                    headless: req.headless,
-                    transport: target_transport.to_string(),
-                    native_session_id: pre_native_key,
-                    attach_command: pre_attach_command,
-                    switched: false,
-                });
+                match (&pre_prompt_readiness, pre_unhealthy) {
+                    (nexus_contracts::PromptReadiness::Ready, false) => {
+                        return Ok(nexus_contracts::SwitchModeResponse {
+                            session_id: session.clone(),
+                            agent_id: nexus_contracts::AgentId(initial_agent_id),
+                            name: pre_display_name,
+                            headless: req.headless,
+                            transport: target_transport.to_string(),
+                            native_session_id: pre_native_key,
+                            attach_command: pre_attach_command,
+                            switched: false,
+                        });
+                    }
+                    (nexus_contracts::PromptReadiness::Unknown(reason), false) => {
+                        tracing::warn!(
+                            target: "nexus::revive",
+                            session_id = %session,
+                            agent = %pre_display_name,
+                            harness = pre_harness.as_str(),
+                            prompt_readiness = %format!("unknown:{reason}"),
+                            "same-mode resume/switch refusing silent no-op without cycling healthy owner"
+                        );
+                        return Err(ContractError {
+                            code: nexus_contracts::codes::PRECONDITION_FAILED,
+                            message: format!(
+                                "runtime {} is live but prompt readiness is unknown ({reason}); not cycling healthy owner",
+                                session
+                            ),
+                        });
+                    }
+                    (nexus_contracts::PromptReadiness::NotReady(reason), false) => {
+                        tracing::warn!(
+                            target: "nexus::revive",
+                            session_id = %session,
+                            agent = %pre_display_name,
+                            harness = pre_harness.as_str(),
+                            prompt_readiness = %reason,
+                            "same-mode resume/switch refusing silent no-op while live prompt is not ready"
+                        );
+                        return Err(ContractError {
+                            code: nexus_contracts::codes::PRECONDITION_FAILED,
+                            message: format!(
+                                "runtime {} is live but prompt is not ready ({reason})",
+                                session
+                            ),
+                        });
+                    }
+                    (_, true) => {
+                        tracing::warn!(
+                            target: "nexus::revive",
+                            session_id = %session,
+                            agent = %pre_display_name,
+                            harness = pre_harness.as_str(),
+                            health = ?pre_input_health,
+                            prompt_readiness = ?pre_prompt_readiness,
+                            "same-mode resume/switch detected dead or unresponsive runtime; cycling instead of silent no-op"
+                        );
+                    }
+                }
             }
             // Wait (bounded) for transient busy / unknown / subagent / bus-hold states to settle
             // to idle before running the readiness probe; non-waitable states (Unavailable,
@@ -877,12 +942,21 @@ impl AppState {
                         .is_none()
                     {
                         if let Some(cwd) = fresh_row.cwd.as_deref() {
-                            let acp_db =
+                            let internal_db =
                                 nexus_agent::adapter::opencode::resolve_acp_opencode_db_path(
                                     cwd,
                                     Some(&fresh_row.project),
                                     Some(&display_name),
                                 );
+                            let acp_db = if internal_db.exists() {
+                                internal_db
+                            } else {
+                                nexus_agent::adapter::opencode::resolve_legacy_acp_opencode_db_path(
+                                    cwd,
+                                    Some(&fresh_row.project),
+                                    Some(&display_name),
+                                )
+                            };
                             if acp_db.exists() {
                                 repo.upsert_launch(
                                     nexus_harness_opencode::storage::OpenCodeRuntimeLaunch {
@@ -1043,6 +1117,25 @@ impl AppState {
                         "harness.switch_mode",
                     )
                     .await;
+                }
+                let persisted_mode = if req.headless {
+                    crate::daemon::preferred_mode::PersistedRuntimeMode::Headless
+                } else {
+                    crate::daemon::preferred_mode::PersistedRuntimeMode::Headed
+                };
+                if let Err(err) = crate::daemon::preferred_mode::save_identity_mode(
+                    std::path::Path::new(&self.nexus_home),
+                    &initial_agent_id,
+                    persisted_mode,
+                    initial_row.agent.as_deref(),
+                    Some(target_transport),
+                ) {
+                    tracing::warn!(
+                        target: "nexus::revive",
+                        agent_id = %initial_agent_id,
+                        error = %err,
+                        "failed to persist preferred mode for identity"
+                    );
                 }
                 Ok(nexus_contracts::SwitchModeResponse {
                     session_id: session.clone(),
@@ -1260,9 +1353,13 @@ impl AppState {
             .await
     }
 
-    /// Health detection reports evidence under the exact lifecycle lease. It cannot kill a
-    /// native owner, detach its binding, reset a budget, or schedule a replacement. Returning
-    /// true keeps the detector out of its legacy teardown/retry fallback.
+    /// Health detection reports evidence under the exact lifecycle lease.
+    /// - `InputHealth::Unresponsive(_)`: live stalled process stays report-only (`not_responding`),
+    ///   retaining its exact backend and binding (T-1147).
+    /// - `InputHealth::Dead`: once native exit is positively confirmed under the lifecycle lease,
+    ///   tears down the dead binding, moves `agent_runtimes` to `stopped` / `offline` (failing
+    ///   closed any `injecting` messages), attests native absence, and triggers bounded crash
+    ///   auto-resume with retry when desired state is `Running` (T-1864).
     pub(crate) async fn report_unhealthy_session(&self, session: &SessionId) -> bool {
         if self.presence.is_background_offline_fenced() {
             return true;
@@ -1270,18 +1367,216 @@ impl AppState {
         let Ok(Some(row)) = Sessions::new(&self.store).find_by_session_id(session).await else {
             return true;
         };
-        let _lease = self.acquire_revive_gate(&row).await;
-        if matches!(
-            self.agent.check_harness_input_health(session),
-            Some(
-                nexus_contracts::InputHealth::Dead | nexus_contracts::InputHealth::Unresponsive(_)
-            )
-        ) {
-            if let Err(error) = self.presence.materialize_not_responding(session).await {
-                tracing::warn!(target: "nexus::revive", session=%session, %error, "failed to report unhealthy native owner");
+        let lease = self.acquire_revive_gate(&row).await;
+        let health = self.agent.check_harness_input_health(session);
+        match health {
+            Some(nexus_contracts::InputHealth::Unresponsive(_)) => {
+                if let Err(error) = self.presence.materialize_not_responding(session).await {
+                    tracing::warn!(target: "nexus::revive", session=%session, %error, "failed to report unresponsive native owner");
+                }
+                true
+            }
+            Some(nexus_contracts::InputHealth::Dead) => {
+                match self.recovery_native_status(&row, false).await {
+                    Ok(nexus_contracts::RecoveryStatus::Running) => {
+                        return true;
+                    }
+                    Ok(nexus_contracts::RecoveryStatus::Unverified) | Err(_) => {
+                        if let Err(error) = self.presence.materialize_not_responding(session).await
+                        {
+                            tracing::warn!(target: "nexus::revive", session=%session, %error, "failed to report unverified dead native owner");
+                        }
+                        return true;
+                    }
+                    Ok(nexus_contracts::RecoveryStatus::Exited) => {}
+                }
+
+                // Native owner exit is positively confirmed: clean up dead bindings and transition
+                // the durable runtime out of active/not_responding into stopped/offline.
+                self.teardown_harness_row(&row).await;
+                if let Some(w) = &self.loop_wiring {
+                    w.teardown_session_transports(session);
+                }
+                if let Err(error) = self.presence.mark_dead_harness_offline(session).await {
+                    tracing::warn!(target: "nexus::revive", session=%session, %error, "failed to move dead harness runtime to offline/stopped");
+                }
+
+                let agent_name = row.display_name().to_string();
+                let harness = row.agent.as_deref().unwrap_or("unknown").to_string();
+                let transport = row.transport.as_deref().unwrap_or("unknown").to_string();
+                let aid = row.agent_id.as_deref().unwrap_or_default();
+                let operator_stopped = self
+                    .is_stopped_checked(&session.0, aid)
+                    .await
+                    .unwrap_or(true);
+
+                tracing::warn!(
+                    target: "nexus::revive",
+                    event = "agent.crash.detected",
+                    outcome = "fail",
+                    agent = %agent_name,
+                    session_id = %session,
+                    harness = %harness,
+                    transport = %transport,
+                    operator_stopped,
+                    "dead harness process detected; runtime moved to stopped/offline"
+                );
+
+                let mut should_auto_resume = false;
+                if !operator_stopped && !aid.is_empty() {
+                    if let Ok(Some(intent)) = self.ds().runtime_recovery_intent(&session.0).await {
+                        if intent.agent_id == aid
+                            && intent.desired == nexus_store::repos::HarnessDesiredState::Running
+                            && intent.superseded_by.is_none()
+                        {
+                            if let Ok(epoch) = self.ds().runtime_binding_epoch(&session.0).await {
+                                let _ = self
+                                    .ds()
+                                    .attest_runtime_native_absence(
+                                        &session.0,
+                                        aid,
+                                        intent.revision,
+                                        &epoch,
+                                        now(),
+                                    )
+                                    .await;
+                            }
+                            should_auto_resume = true;
+                        }
+                    }
+                }
+                drop(lease);
+
+                if should_auto_resume {
+                    self.spawn_crash_auto_resume(session.clone(), agent_name, harness, transport);
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// Bounded crash auto-resume with backoff retries, fenced by `recover_registered_session` CAS
+    /// so any concurrent explicit operator `stop`/`restart`/`resume` cleanly supersedes it.
+    pub(crate) fn spawn_crash_auto_resume(
+        &self,
+        session: SessionId,
+        agent_name: String,
+        harness: String,
+        transport: String,
+    ) {
+        {
+            let mut active = self.crash_auto_resume_active.lock().unwrap();
+            if !active.insert(session.clone()) {
+                return;
             }
         }
-        true
+        let st = self.clone();
+        tokio::spawn(async move {
+            struct Guard {
+                set: Arc<Mutex<HashSet<SessionId>>>,
+                session: SessionId,
+            }
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.set.lock().unwrap().remove(&self.session);
+                }
+            }
+            let _guard = Guard {
+                set: st.crash_auto_resume_active.clone(),
+                session: session.clone(),
+            };
+
+            const BACKOFFS_MS: [u64; 3] = [200, 1_000, 3_000];
+            let mut last_error = String::new();
+            for (idx, delay_ms) in BACKOFFS_MS.iter().enumerate() {
+                let attempt = idx + 1;
+                tokio::select! {
+                    biased;
+                    _ = st.startup_revive.shutdown.cancelled() => return,
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(*delay_ms)) => {}
+                }
+                if st.startup_revive.shutdown.is_cancelled()
+                    || st.presence.is_background_offline_fenced()
+                {
+                    return;
+                }
+                let snapshot = match st.recovery_snapshot(&session).await {
+                    Ok(snap) => snap,
+                    Err(err) => {
+                        last_error = err.message;
+                        tracing::warn!(
+                            target: "nexus::revive",
+                            event = "agent.crash.auto_resume.retry",
+                            outcome = "retry",
+                            agent = %agent_name,
+                            session_id = %session,
+                            harness = %harness,
+                            transport = %transport,
+                            attempt,
+                            error = %last_error,
+                            "crash auto-resume snapshot failed"
+                        );
+                        continue;
+                    }
+                };
+                if !snapshot.resumable {
+                    return;
+                }
+                let started = std::time::Instant::now();
+                match st
+                    .recover_registered_session(nexus_contracts::RecoverRequest {
+                        session_id: session.clone(),
+                        expected_revision: snapshot.revision,
+                    })
+                    .await
+                {
+                    Ok(_) => {
+                        tracing::info!(
+                            target: "nexus::revive",
+                            event = "agent.crash.auto_resume.ok",
+                            outcome = "ok",
+                            agent = %agent_name,
+                            session_id = %session,
+                            harness = %harness,
+                            transport = %transport,
+                            attempt,
+                            duration_ms = started.elapsed().as_millis() as u64,
+                            "crashed agent session auto-resumed cleanly"
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        last_error = err.message;
+                        tracing::warn!(
+                            target: "nexus::revive",
+                            event = "agent.crash.auto_resume.retry",
+                            outcome = "retry",
+                            agent = %agent_name,
+                            session_id = %session,
+                            harness = %harness,
+                            transport = %transport,
+                            attempt,
+                            duration_ms = started.elapsed().as_millis() as u64,
+                            error = %last_error,
+                            "crashed agent auto-resume attempt failed"
+                        );
+                    }
+                }
+            }
+            tracing::error!(
+                target: "nexus::revive",
+                event = "agent.crash.auto_resume.exhausted",
+                outcome = "fail",
+                agent = %agent_name,
+                session_id = %session,
+                harness = %harness,
+                transport = %transport,
+                attempts = BACKOFFS_MS.len(),
+                error = %last_error,
+                "crashed agent auto-resume retries exhausted; manual resume remains available"
+            );
+        });
     }
 
     pub(crate) async fn ensure_alive_row_with_authority(
@@ -1351,6 +1646,26 @@ impl AppState {
         .await
     }
 
+    pub(crate) fn verify_already_live_prompt_readiness(
+        &self,
+        sid: &SessionId,
+    ) -> Result<(), ContractError> {
+        match self.agent.check_prompt_readiness(sid) {
+            nexus_contracts::PromptReadiness::Ready => Ok(()),
+            nexus_contracts::PromptReadiness::NotReady(reason) => Err(NexusError::Invalid(
+                format!("runtime {} is bound but prompt is not ready ({reason})", sid),
+            )
+            .to_contract_error()),
+            nexus_contracts::PromptReadiness::Unknown(reason) => Err(ContractError {
+                code: nexus_contracts::codes::PRECONDITION_FAILED,
+                message: format!(
+                    "runtime {} is live but prompt readiness is unknown ({reason}); not cycling healthy owner",
+                    sid
+                ),
+            }),
+        }
+    }
+
     pub(crate) async fn ensure_codex_appserver_live_row_with_thread_and_authority(
         &self,
         mut row: SessionRow,
@@ -1382,6 +1697,7 @@ impl AppState {
             .ensure_via_two_stage(row, requested_thread_id, authority)
             .await?;
         if matches!(outcome, EnsureOutcome::AlreadyLive) {
+            self.verify_already_live_prompt_readiness(&sid)?;
             if durable_was_not_responding && authority == EnsureAuthority::ExplicitOperatorResume {
                 let _ = self.presence.recover_online(&sid).await;
             }
@@ -1456,6 +1772,7 @@ impl AppState {
             .ensure_via_two_stage(row, requested_key, authority)
             .await?;
         if matches!(outcome, EnsureOutcome::AlreadyLive) {
+            self.verify_already_live_prompt_readiness(&sid)?;
             if durable_was_not_responding && authority == EnsureAuthority::ExplicitOperatorResume {
                 let _ = self.mark_rebound_agent_live(&sid).await;
             }
@@ -1517,22 +1834,25 @@ impl AppState {
         }
         let durable_was_not_responding = row.presence.as_deref() == Some("not_responding");
         let (sid, outcome) = self.ensure_via_two_stage(row, None, authority).await?;
-        if matches!(outcome, EnsureOutcome::AlreadyLive)
-            && self.agent.is_harness_alive(&sid) == Some(true)
-        {
-            let ensured_binding = self
-                .pty
-                .as_ref()
-                .and_then(|p| p.transport().harness_for(&sid).ok());
-            if durable_was_not_responding && authority == EnsureAuthority::ExplicitOperatorResume {
-                let _ = self.mark_rebound_agent_live(&sid).await;
+        if matches!(outcome, EnsureOutcome::AlreadyLive) {
+            self.verify_already_live_prompt_readiness(&sid)?;
+            if self.agent.is_harness_alive(&sid) == Some(true) {
+                let ensured_binding = self
+                    .pty
+                    .as_ref()
+                    .and_then(|p| p.transport().harness_for(&sid).ok());
+                if durable_was_not_responding
+                    && authority == EnsureAuthority::ExplicitOperatorResume
+                {
+                    let _ = self.mark_rebound_agent_live(&sid).await;
+                }
+                if !self.model_reporting.has_live_observer(&sid) {
+                    let _ = self.mark_rebound_agent_live(&sid).await;
+                    self.ensure_live_headed_model_observer(&sid).await;
+                }
+                self.repair_already_live_pty_offline_hold(&sid, ensured_binding.as_ref())
+                    .await;
             }
-            if !self.model_reporting.has_live_observer(&sid) {
-                let _ = self.mark_rebound_agent_live(&sid).await;
-                self.ensure_live_headed_model_observer(&sid).await;
-            }
-            self.repair_already_live_pty_offline_hold(&sid, ensured_binding.as_ref())
-                .await;
         }
         Ok(sid)
     }

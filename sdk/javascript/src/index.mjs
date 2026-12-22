@@ -22,7 +22,7 @@ export {
   retry as imRetry,
   uncertain as imUncertain,
   reject as imReject,
-  TRANSPORT_PROTOCOL_V2,
+  TRANSPORT_PROTOCOL_VERSION,
   TRANSPORT_MAX_FRAME_BYTES,
 } from './im.mjs';
 export {

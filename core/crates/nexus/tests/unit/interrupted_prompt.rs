@@ -5983,7 +5983,7 @@ async fn busy_operator_held_and_cancelled_while_bus_queued_resumes_after_stop() 
     worker.abort();
 }
 
-/// Owner 2026-12-09 21:22:25 (Nexus 7.3/7.5, live redirect path): a redirect into busy headed
+/// 21:22:25 (Nexus 7.3/7.5, live redirect path): a redirect into busy headed
 /// Claude sends its own Esc, so Claude writes a structured interrupted record for the turn it was
 /// running. When that record is observed after the redirect's own Enter but before its native
 /// receipt, the interruption of the *named earlier* turn must not be pinned on the redirect: the

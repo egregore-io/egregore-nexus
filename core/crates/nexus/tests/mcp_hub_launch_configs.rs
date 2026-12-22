@@ -188,12 +188,14 @@ fn claude_headed_uses_private_mcp_config_and_suppresses_without_strict_flag() {
         format!("Bearer {}", hub.token)
     );
 
-    // Argv must use --mcp-config <file> WITHOUT --strict-mcp-config and contain zero tokens.
+    // Grants Slice 2b (virtual Hub router): Nexus-launched Claude passes --mcp-config <file>
+    // WITH --strict-mcp-config (Hub-only overlay, never touching user ~/.claude.json or .mcp.json)
+    // and zero tokens in argv.
     let pty_args = headed_pty_args_with_mcp_hub(&mcp_path);
     assert!(pty_args
         .windows(2)
         .any(|w| w[0] == "--mcp-config" && w[1] == mcp_path.to_string_lossy()));
-    assert!(!pty_args.iter().any(|a| a == "--strict-mcp-config"));
+    assert!(pty_args.iter().any(|a| a == "--strict-mcp-config"));
     assert!(pty_args
         .windows(2)
         .any(|w| w[0] == "--permission-mode" && w[1] == "bypassPermissions"));
@@ -205,6 +207,7 @@ fn claude_headed_uses_private_mcp_config_and_suppresses_without_strict_flag() {
         vec![
             "--mcp-config".to_string(),
             mcp_path.to_string_lossy().into_owned(),
+            "--strict-mcp-config".to_string(),
         ]
     );
     assert_no_token_in_args(&cli_args, &hub.token);

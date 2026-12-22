@@ -12,6 +12,7 @@ import { localOperatorCaller } from "../auth/webAuthMode";
 import { Kind, Tier } from "@shared/types";
 import { gatewayRecordingReader } from "./registry";
 import { RecordingManager, attachGatewayRecording, type RecordingWorker } from "./service";
+import { setIdentitiesPluginActive } from "../read/identitiesPluginPresence";
 import { acquireRecordingRoot, RecordingError } from "./config";
 const testPython = process.env.RECORDING_TEST_PYTHON ?? "python3";
 
@@ -367,6 +368,97 @@ describe("Gateway-owned recording manager", () => {
       workers.forEach(w => w.finish());
       await manager.stop();
       db.close();
+    }
+  });
+
+  it("reconciles strictly by cached identities plugin presence (plugin active requires directory/session_id; plugin absent uses runtime_id)", async () => {
+    const rootActive = await mkdtemp(join(tmpdir(), "gateway-id-active-")); roots.push(rootActive);
+    const dbActive = createClient({ url: ":memory:" });
+    await applyGatewayDurableTestSchema(dbActive);
+    setIdentitiesPluginActive(dbActive, true);
+    await dbActive.execute(
+      "INSERT INTO core_shared_runtime_status_v1 (runtime_id, session_id, agent_id, status) VALUES ('s_only_rt', NULL, 'a_only_rt', 'online')",
+    );
+    const activeWorkers: Array<RecordingWorker & { finish(): void }> = [];
+    const managerActive = new RecordingManager({ root: rootActive, python: testPython }, binding.gateway, {
+      db: () => dbActive,
+      intervalMs: 60_000,
+      credential: async () => ({ token: "secret", expiresAt: Date.now() + 900_000, revoke: async () => {} }),
+      createWorker: () => {
+        let resolve!: () => void;
+        const w = {
+          exited: false,
+          closed: new Promise<void>(r => { resolve = r; }),
+          async request(_op: string, fields?: Record<string, unknown>) {
+            return { version: 1, binding: fields?.binding ?? binding, recordingId: "nexus_fake", state: "recording", error: null, receipt: null };
+          },
+          async close() { w.exited = true; resolve(); },
+          finish() { w.exited = true; resolve(); },
+        };
+        activeWorkers.push(w);
+        return w;
+      },
+    });
+    try {
+      await managerActive.start();
+      // Plugin active + missing identities_directory_v1 row -> MUST NOT fall back to runtime_id.
+      expect(activeWorkers).toHaveLength(0);
+
+      // Materializing identities_directory_v1 row -> reconciles the exact active_session_id lane.
+      await dbActive.execute(
+        "INSERT INTO identities_directory_v1 (agent_id, name, tier, active_session_id, updated_at) VALUES ('a_only_rt', 'only-rt', 'agent', 's_dir_1', 1)",
+      );
+      await (managerActive as unknown as { reconcile(): Promise<void> }).reconcile();
+      expect(activeWorkers).toHaveLength(1);
+      expect(
+        await managerActive.status({ gateway: binding.gateway, agentId: "a_only_rt", sessionId: "s_dir_1" }),
+      ).toMatchObject({ state: "recording" });
+    } finally {
+      activeWorkers.forEach(w => w.finish());
+      await managerActive.stop();
+      dbActive.close();
+    }
+
+    // Plugin absent -> Core-only path materializes lane via runtime_id without touching identities_directory_v1.
+    const rootCore = await mkdtemp(join(tmpdir(), "gateway-id-absent-")); roots.push(rootCore);
+    const dbCore = createClient({ url: ":memory:" });
+    await dbCore.execute(
+      "CREATE TABLE core_shared_runtime_status_v1 (runtime_id TEXT PRIMARY KEY, session_id TEXT, agent_id TEXT NOT NULL, status TEXT NOT NULL)",
+    );
+    await dbCore.execute(
+      "INSERT INTO core_shared_runtime_status_v1 (runtime_id, session_id, agent_id, status) VALUES ('s_core_rt', NULL, 'a_core_rt', 'online')",
+    );
+    setIdentitiesPluginActive(dbCore, false);
+    const coreWorkers: Array<RecordingWorker & { finish(): void }> = [];
+    const managerCore = new RecordingManager({ root: rootCore, python: testPython }, binding.gateway, {
+      db: () => dbCore,
+      intervalMs: 60_000,
+      credential: async () => ({ token: "secret", expiresAt: Date.now() + 900_000, revoke: async () => {} }),
+      createWorker: () => {
+        let resolve!: () => void;
+        const w = {
+          exited: false,
+          closed: new Promise<void>(r => { resolve = r; }),
+          async request(_op: string, fields?: Record<string, unknown>) {
+            return { version: 1, binding: fields?.binding ?? binding, recordingId: "nexus_fake", state: "recording", error: null, receipt: null };
+          },
+          async close() { w.exited = true; resolve(); },
+          finish() { w.exited = true; resolve(); },
+        };
+        coreWorkers.push(w);
+        return w;
+      },
+    });
+    try {
+      await managerCore.start();
+      expect(coreWorkers).toHaveLength(1);
+      expect(
+        await managerCore.status({ gateway: binding.gateway, agentId: "a_core_rt", sessionId: "s_core_rt" }),
+      ).toMatchObject({ state: "recording" });
+    } finally {
+      coreWorkers.forEach(w => w.finish());
+      await managerCore.stop();
+      dbCore.close();
     }
   });
 });

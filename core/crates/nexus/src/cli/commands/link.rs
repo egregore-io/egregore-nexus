@@ -1090,7 +1090,7 @@ fn format_visibility_setting(link: Option<&Value>) -> String {
     }
 }
 
-/// `Updated peer visibility for owner: added alice, group team; removed bravo; now selected (...)`.
+/// `Updated peer visibility for owner: added peer-a, group team; removed peer-b; now selected (...)`.
 fn format_visibility_change(node: &str, change: &Value, link: Option<&Value>) -> String {
     let list = |key| -> Vec<String> {
         change

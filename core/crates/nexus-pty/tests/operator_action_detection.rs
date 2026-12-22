@@ -252,3 +252,127 @@ fn operator_action_deferred_prefix_round_trips_distinct_from_pre_entry_deferred(
         "operator-action deferred error must be distinct from generic pre-entry deferred"
     );
 }
+
+#[test]
+fn detects_agy_claude_and_codex_quota_screens_with_reset_time() {
+    use nexus_pty::{detect_codex_quota_screen, extract_quota_reset_hint};
+
+    // (1) Antigravity (agy) bare quota-limit prompt with reset duration.
+    let agy_quota_bare = concat!(
+        "You have exhausted your capacity on this model.\n",
+        "Your quota will reset after 4h 32m 10s.\n",
+        "\n",
+        "  1. Keep waiting\n",
+        "  2. Switch model\n",
+        "  3. Cancel\n",
+    );
+    let hit = TuiSubmitStrategy::Antigravity
+        .detect_quota_exhausted(agy_quota_bare)
+        .expect("must detect agy bare quota screen");
+    assert_eq!(hit.reason, "quota_exhausted");
+    assert_eq!(hit.reset_at.as_deref(), Some("in 4h 32m 10s"));
+    assert!(
+        !TuiSubmitStrategy::Antigravity.prompt_or_busy_queue_ready(agy_quota_bare),
+        "agy quota screen must never report prompt_or_busy_queue_ready"
+    );
+
+    // (2) Antigravity (agy) boxed quota picker dialog where `> 1. Switch model` sits between rules.
+    let agy_quota_boxed = concat!(
+        "──────────────────────────────────────────\n",
+        "You have reached your model quota limit.\n",
+        "Your quota will reset in 3h 45m.\n",
+        "> 1. Switch model\n",
+        "  2. Wait for quota reset\n",
+        "──────────────────────────────────────────\n",
+        "Enter to select · Esc to cancel\n",
+    );
+    let boxed_hit = TuiSubmitStrategy::Antigravity
+        .detect_quota_exhausted(agy_quota_boxed)
+        .expect("must detect agy boxed quota picker");
+    assert_eq!(boxed_hit.reason, "quota_exhausted");
+    assert_eq!(boxed_hit.reset_at.as_deref(), Some("in 3h 45m"));
+    assert!(
+        !TuiSubmitStrategy::Antigravity.prompt_or_busy_queue_ready(agy_quota_boxed),
+        "agy boxed quota picker must never report prompt_or_busy_queue_ready"
+    );
+
+    // (3) Antigravity quota screen without an explicit reset time.
+    let agy_quota_no_reset = "Model quota limit reached.\nSwitch model or try again later.\n";
+    let no_reset_hit = TuiSubmitStrategy::Antigravity
+        .detect_quota_exhausted(agy_quota_no_reset)
+        .expect("must detect agy quota screen even without reset time");
+    assert_eq!(no_reset_hit.reason, "quota_exhausted");
+    assert_eq!(no_reset_hit.reset_at, None);
+
+    // (4) Claude Code usage-limit prompt with timezone reset time.
+    let claude_quota = concat!(
+        "You've hit your limit · resets 5pm (Asia/Manila)\n",
+        "\n",
+        "❯ 1. Stop and wait for limit to reset\n",
+        "  2. Switch to Extra Usage\n",
+        "Enter to confirm · Esc to cancel\n",
+    );
+    let claude_hit = TuiSubmitStrategy::Claude
+        .detect_quota_exhausted(claude_quota)
+        .expect("must detect Claude usage-limit prompt");
+    assert_eq!(claude_hit.reason, "quota_exhausted");
+    assert_eq!(claude_hit.reset_at.as_deref(), Some("5pm (Asia/Manila)"));
+
+    // (5) Codex usage-limit prompt with clock reset time.
+    let codex_quota = concat!(
+        "You've hit your usage limit. Try again at 4:30 PM.\n",
+        "Upgrade to Pro to continue.\n",
+    );
+    let codex_hit = detect_codex_quota_screen(codex_quota)
+        .expect("must detect Codex usage-limit prompt");
+    assert_eq!(codex_hit.reason, "quota_exhausted");
+    assert_eq!(codex_hit.reset_at.as_deref(), Some("at 4:30 PM"));
+
+    // Reset hint sanitization ignores ordinary prose like "resets the cache".
+    assert_eq!(extract_quota_reset_hint("This command resets the cache."), None);
+}
+
+#[test]
+fn rendered_prompt_with_quota_scrollback_never_false_positives() {
+    use nexus_pty::detect_codex_quota_screen;
+
+    let agy_ready = concat!(
+        "Assistant: Earlier rover hit RESOURCE_EXHAUSTED and Quota limit reached (resets in 4h).\n",
+        "User: Good, let's fix the detector now.\n",
+        "──────────────────────────────────────────\n",
+        "> Auto mode: Ask for review as needed (shift+tab to cycle)\n",
+        "──────────────────────────────────────────\n",
+        "? for shortcuts\n",
+    );
+    assert!(TuiSubmitStrategy::Antigravity.prompt_rendered(agy_ready));
+    assert_eq!(
+        TuiSubmitStrategy::Antigravity.detect_quota_exhausted(agy_ready),
+        None,
+        "normal agy prompt with quota scrollback must never false-positive"
+    );
+
+    let claude_ready = concat!(
+        "Assistant: Claude shows You've hit your limit · resets 5pm (Asia/Manila) when exhausted.\n",
+        "──────────────────────────────────────────\n",
+        "❯ \n",
+        "──────────────────────────────────────────\n",
+        "⏵⏵ bypass permissions on (shift+tab to cycle)\n",
+    );
+    assert!(TuiSubmitStrategy::Claude.prompt_rendered(claude_ready));
+    assert_eq!(
+        TuiSubmitStrategy::Claude.detect_quota_exhausted(claude_ready),
+        None,
+        "normal Claude prompt with quota scrollback must never false-positive"
+    );
+
+    let codex_ready = concat!(
+        "Assistant: Codex shows You've hit your usage limit. Try again at 4:30 PM.\n",
+        "› \n",
+        "  gpt-5.4 · 90% context left · ? for shortcuts\n",
+    );
+    assert_eq!(
+        detect_codex_quota_screen(codex_ready),
+        None,
+        "normal Codex prompt with quota scrollback must never false-positive"
+    );
+}

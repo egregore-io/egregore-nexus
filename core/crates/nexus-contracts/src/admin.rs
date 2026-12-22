@@ -654,6 +654,8 @@ pub struct McpGrantEntry {
     pub agent_name: Option<String>,
     pub target: String,
     pub effect: McpGrantEffect,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_scope: Option<String>,
     #[typeshare(serialized_as = "number")]
     pub updated_at: i64,
     pub updated_by: String,
@@ -696,10 +698,164 @@ pub struct McpGrantListResponse {
     #[typeshare(serialized_as = "number")]
     pub revision: u64,
     pub default_policy: String,
+    #[serde(default)]
+    pub migration_version: u32,
+    #[serde(default)]
+    pub enforce_deny_all: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enforce_deny_all_providers: Vec<String>,
     #[typeshare(serialized_as = "number")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<i64>,
     pub grants: Vec<McpGrantEntry>,
+}
+
+/// `mcp_hub.global` — read Hub-wide global provider/tool enablement state.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpGrantGlobalRequest {}
+
+/// `mcp_hub.set_global` — enable or disable a provider or single tool globally at the Hub.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpGrantSetGlobalRequest {
+    pub target: String,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[typeshare(serialized_as = "number")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<u64>,
+}
+
+/// Global enabled state for one tool under a provider.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpGrantGlobalTool {
+    pub tool_id: String,
+    pub wire_name: String,
+    pub enabled: bool,
+}
+
+/// Global enabled state for one provider or plugin tool source.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpGrantGlobalProvider {
+    pub provider_id: String,
+    pub display_name: String,
+    pub online: bool,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_display_name: Option<String>,
+    pub tools: Vec<McpGrantGlobalTool>,
+}
+
+/// Response for `mcp_hub.global`.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpGrantGlobalResponse {
+    #[typeshare(serialized_as = "number")]
+    pub revision: u64,
+    pub default_policy: String,
+    #[serde(default)]
+    pub migration_version: u32,
+    #[serde(default)]
+    pub enforce_deny_all: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_providers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disabled_tools: Vec<String>,
+    pub providers: Vec<McpGrantGlobalProvider>,
+}
+
+/// Response for `mcp_hub.set_global`.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpGrantSetGlobalResponse {
+    #[typeshare(serialized_as = "number")]
+    pub revision: u64,
+    pub target: String,
+    pub enabled: bool,
+    pub changed: bool,
+    pub notified_sessions: u32,
+}
+
+/// One external role/launchConfig grant supplied during `mcp_hub.migrate_authority`.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpExternalGrantImport {
+    pub agent: String,
+    pub target: String,
+    pub effect: McpGrantEffect,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+/// Request for `mcp_hub.migrate_authority` (snapshots persisted launchConfig + optional external
+/// role grants, imports non-denied grants into Hub, verifies before/after parity, and lists any
+/// explicit Hub denies previously overridden plus all non-Hub MCP servers).
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpGrantMigrateAuthorityRequest {
+    #[serde(default)]
+    pub external_grants: Vec<McpExternalGrantImport>,
+}
+
+/// One explicit Hub deny that a legacy role/launchConfig or narrower allow previously overrode.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpOverriddenDenyRecord {
+    pub agent_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+    pub target: String,
+    pub denied_by: String,
+    pub overridden_by_source: String,
+    pub overridden_target: String,
+}
+
+/// One non-Hub MCP server found in persisted per-session `launch-configs/*.json` snapshots.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpNonHubServerInventoryEntry {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    pub server_name: String,
+    pub transport: String,
+}
+
+/// Response for `mcp_hub.migrate_authority`.
+#[typeshare]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpGrantMigrateAuthorityResponse {
+    #[typeshare(serialized_as = "number")]
+    pub revision: u64,
+    pub parity_ok: bool,
+    pub imported_count: u32,
+    pub migrated_grants: Vec<McpGrantEntry>,
+    pub overridden_denies: Vec<McpOverriddenDenyRecord>,
+    pub unexpected_diffs: Vec<String>,
+    pub non_hub_mcp_servers: Vec<McpNonHubServerInventoryEntry>,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 /// Effective decision for one tool under a provider.
@@ -715,9 +871,17 @@ pub struct McpGrantEffectiveTool {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_target: Option<String>,
     pub is_override: bool,
+    #[serde(default)]
+    pub would_deny: bool,
+    #[serde(default = "default_true_bool")]
+    pub global_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<String>,
+    #[serde(default = "default_true_bool")]
+    pub can_grant_for_agent: bool,
 }
 
-/// Effective decision summary for one provider.
+/// Effective decision summary for one provider or plugin tool source.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -731,6 +895,20 @@ pub struct McpGrantEffectiveProvider {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matched_target: Option<String>,
     pub is_override: bool,
+    #[serde(default)]
+    pub would_deny: bool,
+    #[serde(default = "default_true_bool")]
+    pub global_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<String>,
+    #[serde(default = "default_true_bool")]
+    pub can_grant_for_agent: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_display_name: Option<String>,
     pub tools: Vec<McpGrantEffectiveTool>,
 }
 
@@ -747,6 +925,12 @@ pub struct McpGrantEffectiveResponse {
     pub agent_name: Option<String>,
     pub origin: String,
     pub default_policy: String,
+    #[serde(default)]
+    pub migration_version: u32,
+    #[serde(default)]
+    pub enforce_deny_all: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enforce_deny_all_providers: Vec<String>,
     pub overrides: Vec<McpGrantEntry>,
     pub providers: Vec<McpGrantEffectiveProvider>,
 }

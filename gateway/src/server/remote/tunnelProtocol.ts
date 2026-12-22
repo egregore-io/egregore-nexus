@@ -2,6 +2,7 @@ import type { IncomingMessage } from "node:http";
 import { canonicalApiPath } from "../api/canonicalPath";
 
 export const REMOTE_TUNNEL_WS_PATH = "/api/v1/remote/tunnel";
+export const RELAY_BUS_WS_PATH = "/api/v1/relay/bus";
 
 export const MAX_CONCURRENT_STREAMS = 64;
 export const MAX_STREAM_BUFFER_BYTES = 4 * 1024 * 1024;
@@ -11,6 +12,13 @@ export const MAX_TCP_TUNNEL_CHUNK_BYTES = 64 * 1024;
 // Count raw ciphertext, not the larger base64 representation on the carrier.
 export const TCP_WRITE_WINDOW = 1024 * 1024;
 export const TCP_ACK_INTERVAL = TCP_WRITE_WINDOW / 4;
+/** Shared tunnel WebSocket low-latency high/low water marks to prevent FIFO bufferbloat. */
+export const TUNNEL_WS_BULK_HIGH_WATER_BYTES = 128 * 1024;
+export const TUNNEL_WS_BULK_LOW_WATER_BYTES = 64 * 1024;
+/** Small interactive / TLS-handshake chunks bypass the bulk cap up to this headroom. */
+export const TUNNEL_INTERACTIVE_CHUNK_BYTES = 4 * 1024;
+export const TUNNEL_WS_INTERACTIVE_HIGH_WATER_BYTES = 512 * 1024;
+export const TUNNEL_BACKPRESSURE_POLL_MS = 5;
 export const MAX_TUNNEL_FRAME_BYTES = 4 * 1024 * 1024 + 64 * 1024;
 
 export const DEFAULT_TUNNEL_HEARTBEAT_INTERVAL_MS = 15_000;
@@ -37,6 +45,7 @@ const TUNNEL_DENIED_PATHS = new Set([
   "/api/v1/peer/ws",
   "/api/v1/peer/relay",
   "/api/v1/relay",
+  "/api/v1/relay/bus",
   "/api/v1/relay/members",
 ]);
 
@@ -570,6 +579,7 @@ const STRIPPED_SPOOFING_HEADERS = new Set([
   "x-nexus-local-ipc-token",
   "x-nexus-operator-token",
   "x-nexus-client-key",
+  "x-nexus-hub-grant-proof",
   "forwarded",
   "x-real-ip",
   "via",

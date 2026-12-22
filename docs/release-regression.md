@@ -48,10 +48,10 @@ or provider verification separately after source review.
 Freeze the live host runtime before an isolated validation run, then compare it afterward:
 
 ```bash
-scripts/nexus-host-isolation-snapshot snapshot > host-before.json
+scripts/nexus-v015-host-isolation-snapshot snapshot > host-before.json
 # Run the disposable validator without mounting the host Nexus home.
-scripts/nexus-host-isolation-snapshot snapshot > host-after.json
-scripts/nexus-host-isolation-snapshot compare host-before.json host-after.json
+scripts/nexus-v015-host-isolation-snapshot snapshot > host-after.json
+scripts/nexus-v015-host-isolation-snapshot compare host-before.json host-after.json
 ```
 
 The snapshots contain only daemon boot/PID/executable identity, Gateway and Webconsole listener
@@ -120,7 +120,7 @@ Validate what users install, not only the checkout:
 - exercise `gateway start|status|logs|restart|stop`;
 - confirm a missing Gateway installation returns `GATEWAY_NOT_INSTALLED` and an install command.
 
-Use `scripts/nexus-release-validation` for the deterministic command ledger.
+Use `scripts/nexus-v01-release-validation` for the deterministic command ledger.
 
 ## Twelve-variant harness gate
 
@@ -141,8 +141,8 @@ a notification delivery with timestamps. Evidence includes logs and headed scree
 Run the resurrection fixture separately from the endurance soak:
 
 ```bash
-scripts/nexus-resurrection-run <candidate>
-scripts/nexus-resurrection-gate <candidate>
+scripts/nexus-v010-resurrection-run <candidate>
+scripts/nexus-v010-resurrection-gate <candidate>
 ```
 
 The daemon is restarted while thread traffic and unsettled delivery exist. Passing requires:
@@ -162,7 +162,7 @@ Provider identity caveats must be reported separately from Nexus identity failur
 Only after resurrection passes, run the exact candidate for 180 minutes:
 
 ```bash
-scripts/nexus-endurance-gate <candidate> 10800
+scripts/nexus-v010-endurance-gate <candidate> 10800
 ```
 
 The soak uses the same twelve variants in one thread. It records checkpoints, delivery state,

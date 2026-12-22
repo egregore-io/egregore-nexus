@@ -51,6 +51,7 @@ interface MaterializedRow {
   author?: string;
   contentJson: string;
   firstStreamEventId: number;
+  createdAt?: number;
   turnFirstStreamEventId?: number;
   turnLastStreamEventId?: number;
 }
@@ -61,6 +62,8 @@ interface MaterializedBlock {
   id?: unknown;
   itemId?: unknown;
   item_id?: unknown;
+  createdAt?: unknown;
+  created_at?: unknown;
   source?: unknown;
   name?: unknown;
   kind?: unknown;
@@ -192,9 +195,16 @@ function update(
 
 function eventsForBlock(row: MaterializedRow, block: MaterializedBlock): AgentUpdateEvent[] {
   const kind = asString(block.type);
+  const rawBlockCreatedAt = asNumber(block.createdAt ?? block.created_at);
+  const blockCreatedAt = rawBlockCreatedAt > 0
+    ? Math.floor(rawBlockCreatedAt)
+    : row.createdAt && row.createdAt > 0
+      ? Math.floor(row.createdAt)
+      : undefined;
   if (row.role === "user") {
     if (kind !== "text") return [];
     const data: Record<string, unknown> = { text: asString(block.text) };
+    if (blockCreatedAt !== undefined) data.createdAt = blockCreatedAt;
     const clientMessageId = asString(block.clientMessageId) || asString(block.client_message_id) || asString(block.id);
     if (clientMessageId) data.clientMessageId = clientMessageId;
     const source = asString(block.source);
@@ -214,12 +224,14 @@ function eventsForBlock(row: MaterializedRow, block: MaterializedBlock): AgentUp
 
   if (kind === "text") {
     const data: Record<string, unknown> = { text: asString(block.text) };
+    if (blockCreatedAt !== undefined) data.createdAt = blockCreatedAt;
     const itemId = asString(block.itemId) || asString(block.item_id);
     if (itemId) data.itemId = itemId;
     return [update(row.sessionId, "text", data)];
   }
   if (kind === "thinking") {
     const data: Record<string, unknown> = { text: asString(block.text) };
+    if (blockCreatedAt !== undefined) data.createdAt = blockCreatedAt;
     const itemId = asString(block.itemId) || asString(block.item_id);
     if (itemId) data.itemId = itemId;
     return [update(row.sessionId, "thinking", data)];
@@ -237,6 +249,7 @@ function eventsForBlock(row: MaterializedRow, block: MaterializedBlock): AgentUp
     const data: Record<string, unknown> = {
       id,
       title: asString(block.name) || asString(block.title) || "tool",
+      ...(blockCreatedAt !== undefined ? { createdAt: blockCreatedAt } : {}),
     };
     // C-TOOL v1 (docs/tool-call-contract.md): replay is lossless — the canonical `tool`
     // name and the STRUCTURED `input` object come back exactly as the live stream carried
@@ -380,6 +393,7 @@ function mapTurn(
 
 function rowFromDb(row: Row): MaterializedRow {
   const author = asString(cell(row, "author"));
+  const createdAt = asNumber(cell(row, "created_at"));
   const turnFirst = asNumber(cell(row, "turn_first_stream_event_id"));
   const turnLast = asNumber(cell(row, "turn_last_stream_event_id"));
   return {
@@ -391,6 +405,7 @@ function rowFromDb(row: Row): MaterializedRow {
     author: author || undefined,
     contentJson: asString(cell(row, "content_json")),
     firstStreamEventId: asNumber(cell(row, "first_stream_event_id")),
+    ...(createdAt > 0 ? { createdAt: Math.floor(createdAt) } : {}),
     ...(turnFirst > 0 ? { turnFirstStreamEventId: turnFirst } : {}),
     ...(turnLast > 0 ? { turnLastStreamEventId: turnLast } : {}),
   };
@@ -516,12 +531,28 @@ function parseSnapshotWsEvents(sessionId: string, snapshot: StreamLiveSnapshot):
 }
 
 const MAX_ACCUMULATED_TURN_TEXT_CHARS = 16_384;
-const liveTurnBuffers = new Map<string, { text: string; lastSeq: number; daemonEpoch: string }>();
+const MAX_TRACKED_LIVE_SESSIONS = 1_024;
+
+interface LiveTurnBuffer {
+  text: string;
+  firstTextCreatedAt: number | null;
+  daemonEpoch: string;
+  lastTextSeq: number;
+  lastSnapshotSeq: number;
+}
+
+const liveTurnBuffers = new Map<string, LiveTurnBuffer>();
+
+/** Clear in-memory per-session turn snapshot accumulators (test isolation). */
+export function resetLiveSessionSnapshotBuffersForTests(): void {
+  liveTurnBuffers.clear();
+}
 
 /**
- * Production coalesced turn-snapshot writer into Gateway-owned `stream.db` (`stream_live_snapshots`).
- * Accumulates live text in RAM and enqueues ONE coalesced latest snapshot via `streamDb.enqueueSnapshot`
- * at finalized `turn_end` boundaries (never persisting wholesale token deltas).
+ * Production single-writer coalesced turn-snapshot writer into Gateway-owned `stream.db`
+ * (`stream_live_snapshots`). Invoked ONCE upstream of `SessionFanoutHub` fanout (never per
+ * viewer), deduplicates strictly by monotonic `(daemonEpoch, seq)`, and enqueues ONE coalesced
+ * latest snapshot via `streamDb.enqueueSnapshot` at finalized `turn_end` boundaries.
  */
 export function recordAgentSessionLiveEventSnapshot(
   sessionId: string,
@@ -530,6 +561,8 @@ export function recordAgentSessionLiveEventSnapshot(
     streamDb?: GatewayStreamDb;
     storePath?: string;
     agentId?: string | null;
+    daemonEpoch?: string;
+    seq?: number;
     now?: () => number;
   } = {},
 ): boolean {
@@ -537,20 +570,43 @@ export function recordAgentSessionLiveEventSnapshot(
   const data = (event.data && typeof event.data === "object"
     ? event.data
     : {}) as Record<string, unknown>;
-  const rawSeq = data.streamEventId ?? data.stream_event_id ?? data.seq;
+  const rawSeq = deps.seq ?? data.streamEventId ?? data.stream_event_id ?? data.seq;
   const seqNum = typeof rawSeq === "number" ? rawSeq : Number(rawSeq);
   const seq = Number.isFinite(seqNum) && seqNum > 0 ? Math.floor(seqNum) : 0;
-  const epoch = typeof data.daemonEpoch === "string" && data.daemonEpoch.length > 0
-    ? data.daemonEpoch
-    : typeof data.epoch === "string" && data.epoch.length > 0
-      ? data.epoch
-      : "live";
+  const epoch = typeof deps.daemonEpoch === "string" && deps.daemonEpoch.length > 0
+    ? deps.daemonEpoch
+    : typeof data.daemonEpoch === "string" && data.daemonEpoch.length > 0
+      ? data.daemonEpoch
+      : typeof data.epoch === "string" && data.epoch.length > 0
+        ? data.epoch
+        : "live";
 
-  const buf = liveTurnBuffers.get(sessionId) ?? { text: "", lastSeq: 0, daemonEpoch: epoch };
-  if (seq > buf.lastSeq) buf.lastSeq = seq;
-  if (epoch !== "live") buf.daemonEpoch = epoch;
+  let buf = liveTurnBuffers.get(sessionId);
+  if (!buf || buf.daemonEpoch !== epoch) {
+    if (!buf && liveTurnBuffers.size >= MAX_TRACKED_LIVE_SESSIONS) {
+      const oldest = liveTurnBuffers.keys().next().value;
+      if (oldest !== undefined) liveTurnBuffers.delete(oldest);
+    }
+    buf = { text: "", firstTextCreatedAt: null, daemonEpoch: epoch, lastTextSeq: 0, lastSnapshotSeq: 0 };
+    liveTurnBuffers.set(sessionId, buf);
+  }
 
   if (event.kind === "text") {
+    // Strictly monotonic seq dedupe within an epoch: prevents duplicate delivery or replay from
+    // concatenating text twice across viewers or reconnects.
+    if (seq > 0 && (seq <= buf.lastTextSeq || seq <= buf.lastSnapshotSeq)) {
+      return false;
+    }
+    if (seq > 0) {
+      buf.lastTextSeq = seq;
+    }
+    if (buf.firstTextCreatedAt === null) {
+      const rawCreatedAt = data.createdAt ?? data.created_at ?? data.timestamp ?? data.when;
+      const parsedCreatedAt = typeof rawCreatedAt === "number" ? rawCreatedAt : Number(rawCreatedAt);
+      if (Number.isFinite(parsedCreatedAt) && parsedCreatedAt > 0) {
+        buf.firstTextCreatedAt = Math.floor(parsedCreatedAt);
+      }
+    }
     const chunk = typeof data.text === "string"
       ? data.text
       : typeof data.content === "string"
@@ -560,18 +616,35 @@ export function recordAgentSessionLiveEventSnapshot(
       const remaining = MAX_ACCUMULATED_TURN_TEXT_CHARS - buf.text.length;
       buf.text += chunk.length > remaining ? chunk.slice(0, remaining) : chunk;
     }
-    liveTurnBuffers.set(sessionId, buf);
     return false;
   }
 
   if (event.kind !== "turn_end") return false;
 
+  // Reject stale/duplicate turn_end strictly BEFORE Math.max or mutating buf.text so an
+  // out-of-order replay of an older turn_end (e.g. duplicate end6 while text7 is buffered)
+  // can never promote its seq or flush/wipe the in-progress turn buffer.
+  if (seq > 0 && (seq <= buf.lastSnapshotSeq || seq < buf.lastTextSeq)) {
+    return false;
+  }
+
   const finalText = typeof data.text === "string" && data.text.length > 0
     ? data.text.slice(0, MAX_ACCUMULATED_TURN_TEXT_CHARS)
     : buf.text;
-  const finalSeq = Math.max(seq, buf.lastSeq);
-  const finalEpoch = buf.daemonEpoch;
-  liveTurnBuffers.delete(sessionId);
+  const finalCreatedAt = buf.firstTextCreatedAt;
+  const finalSeq = Math.max(seq, buf.lastTextSeq);
+  if (finalSeq > 0 && finalSeq <= buf.lastSnapshotSeq) {
+    return false;
+  }
+  if (finalText.length === 0 && buf.lastSnapshotSeq > 0) {
+    // Never overwrite a non-empty finalized turn snapshot with an empty turn_end.
+    return false;
+  }
+  buf.text = "";
+  buf.firstTextCreatedAt = null;
+  if (finalSeq > 0) {
+    buf.lastSnapshotSeq = finalSeq;
+  }
 
   const now = Math.max(0, Math.floor((deps.now ?? Date.now)()));
   const wsEvents: WsEvent[] = [];
@@ -581,12 +654,17 @@ export function recordAgentSessionLiveEventSnapshot(
       type: "agent.update",
       sessionId,
       kind: "text",
-      data: { text: finalText, ...(finalSeq > 0 ? { streamEventId: finalSeq } : {}) },
+      data: {
+        text: finalText,
+        ...(finalSeq > 0 ? { streamEventId: finalSeq } : {}),
+        ...(finalCreatedAt !== null ? { createdAt: finalCreatedAt } : {}),
+      },
     } as WsEvent);
     aguiEvents.push({
       type: EventType.TEXT_MESSAGE_CONTENT,
       messageId: `snap-${sessionId}-${finalSeq}`,
       delta: finalText,
+      ...(finalCreatedAt !== null ? { createdAt: finalCreatedAt } : {}),
     } as BaseEvent);
   }
   wsEvents.push({
@@ -609,7 +687,7 @@ export function recordAgentSessionLiveEventSnapshot(
     targetDb.enqueueSnapshot({
       sessionId,
       agentId: deps.agentId ?? null,
-      daemonEpoch: finalEpoch,
+      daemonEpoch: buf.daemonEpoch,
       lastSeq: finalSeq,
       snapshotJson,
       updatedAt: now,

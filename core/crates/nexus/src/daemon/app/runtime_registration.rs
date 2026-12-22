@@ -180,6 +180,26 @@ impl AppState {
                 &nexus_bin,
             ),
         );
+        match self.session_key_proofs.mint_session_key(
+            std::path::Path::new(&self.nexus_home),
+            &session.0,
+            client_key,
+        ) {
+            Ok(key_path) => {
+                env.push((
+                    crate::daemon::session_key_proof::NEXUS_SESSION_KEY_FILE_ENV.to_string(),
+                    key_path.to_string_lossy().into_owned(),
+                ));
+            }
+            Err(error) => {
+                tracing::warn!(
+                    target: "nexus::auth",
+                    session = %session,
+                    %error,
+                    "failed to mint ephemeral session key for headless launch"
+                );
+            }
+        }
         // The ACP engine scrubs inherited harness-home variables. Reapply only the canonical
         // machine provider authority for the selected harness; Nexus runtime homes never become
         // credential homes.
@@ -275,6 +295,59 @@ impl AppState {
         )
         .await?;
 
+        // T-1917 Slice 2: mint a signed session record & advance `identity_heads` via CAS.
+        // While `enforce_session_succession` is off (log-only default), predecessor mints are
+        // never retired or killed; only `auth.mint.would_retire_predecessor` is logged.
+        let enforce_succession = self
+            .process_identity_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .enforce_session_succession;
+        let existing_mint = nexus_store::repos::SessionMints::new(&self.store)
+            .find_by_session_id(&registered.session.0)
+            .await
+            .ok()
+            .flatten();
+        if existing_mint.is_none() {
+            let has_head = nexus_store::repos::SessionMints::new(&self.store)
+                .get_head(&registered.agent_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+            let reason = if has_head {
+                nexus_store::repos::MintReason::Resume
+            } else {
+                nexus_store::repos::MintReason::Launch
+            };
+            if let Err(err) = self
+                .session_mints
+                .succeed_head(
+                    &self.store,
+                    crate::daemon::session_mint::SucceedHeadInput {
+                        session_id: registered.session.0.clone(),
+                        agent_id: registered.agent_id.clone(),
+                        harness: registered.kind.as_str().to_string(),
+                        reason,
+                        continuity_kind: nexus_store::repos::MintContinuityKind::None,
+                        continuity_point: None,
+                        expected_prev_mint_id: None,
+                        client_key: Some(client_key.to_string()),
+                        minted_at_ms: None,
+                    },
+                    enforce_succession,
+                )
+                .await
+            {
+                tracing::warn!(
+                    agent_id = %registered.agent_id,
+                    session_id = %registered.session.0,
+                    error = %err,
+                    "T-1917 session mint succession skipped on register_prepared_runtime"
+                );
+            }
+        }
+
         // T-1867 production wiring: notify enabled `lifecycle.transition` / `session.context`
         // plugins and drain persistent `inbox.db` into the live runtime (zero overhead when no
         // plugin provides these points).
@@ -355,6 +428,12 @@ impl AppState {
         entry: RuntimeProcessIds,
         context: &'static str,
     ) {
+        if entry.os_pid != 0 {
+            let start_ticks = nexus_common::process_ids::process_identity_for_pid(entry.os_pid)
+                .and_then(|id| id.start_time_ticks);
+            self.session_key_proofs
+                .record_root_process(&session.0, entry.os_pid, start_ticks);
+        }
         if let Err(error) = AgentRuntimes::new(&self.store)
             .set_process_ids(&session.0, entry)
             .await
@@ -746,7 +825,7 @@ impl AppState {
                         agent_id,
                         Some(name),
                         project,
-                        kind,
+                        kind.clone(),
                         role,
                         cwd,
                         transport,
@@ -755,6 +834,19 @@ impl AppState {
                     .await?;
                     repo.set_transport(session, transport).await?;
                     repo.set_agent_id(session, agent_id).await?;
+                    if let Some(mode) =
+                        crate::daemon::preferred_mode::PersistedRuntimeMode::from_transport(Some(
+                            transport,
+                        ))
+                    {
+                        let _ = crate::daemon::preferred_mode::save_identity_mode(
+                            std::path::Path::new(&self.nexus_home),
+                            agent_id,
+                            mode,
+                            Some(kind.as_str()),
+                            Some(transport),
+                        );
+                    }
                     transition.materialize_online(session).await?;
                     drop(transition);
                     self.ws

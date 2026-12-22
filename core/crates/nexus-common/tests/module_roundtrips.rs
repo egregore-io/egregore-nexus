@@ -85,6 +85,8 @@ mod provenance {
             kind: Kind::Agent,
             locality: Default::default(),
             access: None,
+            via: None,
+            node: None,
             thread: None,
             topic: None,
             stamp: None,
@@ -102,6 +104,8 @@ mod provenance {
             kind: Kind::Human,
             locality: Default::default(),
             access: None,
+            via: None,
+            node: None,
             thread: None,
             topic: None,
             stamp: None,
@@ -115,10 +119,12 @@ mod provenance {
     #[test]
     fn remote_human_dm_retains_nexus_batch_envelope() {
         let remote_prov = Provenance {
-            from: "Operator".into(),
+            from: "Operator User".into(),
             kind: Kind::Human,
             locality: nexus_contracts::Locality::External,
             access: None,
+            via: None,
+            node: None,
             thread: None,
             topic: None,
             stamp: None,
@@ -129,10 +135,12 @@ mod provenance {
         );
 
         let qualified_prov = Provenance {
-            from: "Operator@pop-os".into(),
+            from: "Operator User@workstation".into(),
             kind: Kind::Human,
             locality: Default::default(),
             access: None,
+            via: None,
+            node: None,
             thread: None,
             topic: None,
             stamp: None,
@@ -150,7 +158,7 @@ mod provenance {
             },
             dms: vec![BatchMessage {
                 id: MessageId("m_remote_dm".into()),
-                from: "Operator@pop-os".into(),
+                from: "Operator User@workstation".into(),
                 kind: Kind::Human,
                 scope: Scope::Dm,
                 thread: None,
@@ -158,6 +166,8 @@ mod provenance {
                 body: "hello remote".into(),
                 truncated: false,
                 auto_reply: false,
+                via: None,
+                node: None,
                 relay: None,
             }],
             threads: vec![],
@@ -168,7 +178,7 @@ mod provenance {
         let rendered = nexus_common::render_injected_turn_for(&remote_batch, "s_box");
         assert!(
             rendered.contains("<nexus-batch")
-                && rendered.contains("from=\"Operator@pop-os\"")
+                && rendered.contains("from=\"Operator User@workstation\"")
                 && rendered.contains("id=\"m_remote_dm\"")
                 && rendered.contains(">hello remote</nexus>"),
             "single remote human DM must retain full <nexus-batch> envelope, got: {rendered}"
@@ -182,6 +192,8 @@ mod provenance {
             kind: Kind::Agent,
             locality: Default::default(),
             access: None,
+            via: None,
+            node: None,
             thread: Some("backend".into()),
             topic: None,
             stamp: None,
@@ -211,6 +223,8 @@ mod provenance {
                 body: bodies[0].into(),
                 truncated: false,
                 auto_reply: false,
+                via: None,
+                node: None,
                 relay: None,
             }],
             threads: vec![BatchMessage {
@@ -223,6 +237,8 @@ mod provenance {
                 body: bodies[1].into(),
                 truncated: false,
                 auto_reply: false,
+                via: None,
+                node: None,
                 relay: None,
             }],
             dm_message_ids: vec![MessageId("m_dm".into())],
@@ -260,6 +276,8 @@ mod provenance {
                 body: "direct note".into(),
                 truncated: false,
                 auto_reply: false,
+                via: None,
+                node: None,
                 relay: None,
             }],
             threads: vec![BatchMessage {
@@ -272,6 +290,8 @@ mod provenance {
                 body: "@ellie please verify this".into(),
                 truncated: false,
                 auto_reply: false,
+                via: None,
+                node: None,
                 relay: None,
             }],
             dm_message_ids: vec![MessageId("m_dm".into())],
@@ -401,6 +421,8 @@ register/wake directive: {rendered}"
             kind: Kind::Agent,
             locality: Default::default(),
             access: None,
+            via: None,
+            node: None,
             thread: Some("backend".into()),
             topic: None,
             stamp: None,
@@ -421,6 +443,8 @@ register/wake directive: {rendered}"
             kind: Kind::Agent,
             locality: Default::default(),
             access: None,
+            via: None,
+            node: None,
             thread: None,
             topic: Some("ci".into()),
             stamp: None,

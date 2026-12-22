@@ -533,11 +533,7 @@ async fn claude_headed_model_switch_failed_input_cannot_wait_forever_for_its_sub
         )
         .await
         .unwrap();
-    assert!(harness
-        .send_turn("next")
-        .await
-        .unwrap_err()
-        .contains("model switch pending: waiting_for_idle"));
+    assert_eq!(harness.send_turn("next").await.unwrap_err(), "input reached");
     assert!(harness.acp_state().await.unwrap()["modelSwitch"]["sent"].is_null());
     completion.invalidate();
 }
@@ -611,9 +607,10 @@ async fn claude_headed_model_stop_retires_only_lane_owned_unwritten_proof_wait()
         )
         .await
         .unwrap();
-    // A lane-owned probe deterministically records missing native proof.
+    // A lane-owned probe deterministically records missing native proof while allowing
+    // mid-turn / queued delivery to proceed without holding the bus.
     let lane = completion.lock_input().await;
-    assert!(completion.before_model_sensitive_input(terminal.as_ref()).await.is_err());
+    assert!(completion.before_model_sensitive_input(terminal.as_ref()).await.is_ok());
     let state = harness.acp_state().await.unwrap();
     assert_eq!(state["modelSwitch"]["stageGuard"], "hook_tail_unobserved");
     assert!(state["modelSwitch"]["sent"].is_null());
@@ -656,7 +653,7 @@ async fn claude_headed_model_stop_refuses_when_fresh_native_end_supersedes_held_
         .await
         .unwrap();
     let lane = completion.lock_input().await;
-    assert!(completion.before_model_sensitive_input(terminal.as_ref()).await.is_err());
+    assert!(completion.before_model_sensitive_input(terminal.as_ref()).await.is_ok());
     let waiting = harness.acp_state().await.unwrap();
     assert_eq!(waiting["modelSwitch"]["stageGuard"], "native_turn_unknown");
 
@@ -720,7 +717,7 @@ async fn claude_headed_model_rechecks_revocation_without_native_guard_change() {
         .unwrap();
     {
         let _lane = completion.lock_input().await;
-        assert!(completion.before_model_sensitive_input(terminal.as_ref()).await.is_err());
+        assert!(completion.before_model_sensitive_input(terminal.as_ref()).await.is_ok());
     }
     let waiting = harness.acp_state().await.unwrap();
     assert_eq!(waiting["modelSwitch"]["stageGuard"], "hook_tail_unobserved");
@@ -788,25 +785,28 @@ async fn claude_headed_model_switch_waits_for_unread_native_activity() {
         .unwrap();
     {
         let _lane = completion.lock_input().await;
-        let error = completion
-            .before_model_sensitive_input(terminal.as_ref())
-            .await
-            .unwrap_err();
-        assert!(error.contains("waiting_for_idle"), "{error}");
+        assert!(
+            completion
+                .before_model_sensitive_input(terminal.as_ref())
+                .await
+                .is_ok(),
+            "queued switch waiting on unproved hook tail must not hold bus delivery"
+        );
     }
     let waiting = harness.acp_state().await.unwrap();
     assert_eq!(waiting["modelSwitch"]["reason"], "waiting_for_native_proof");
     assert_eq!(waiting["modelSwitch"]["stageGuard"], "hook_tail_changed");
-    // The original 8s composer deadline also expired while native evidence
-    // was missing. Delay ingestion beyond it, then observe the real turn.
-    tokio::time::advance(Duration::from_secs(9)).await;
+    // Advance under the 8s unproved-stage wait limit, then observe the real turn.
+    tokio::time::advance(Duration::from_secs(7)).await;
     {
         let _lane = completion.lock_input().await;
-        let error = completion
-            .before_model_sensitive_input(terminal.as_ref())
-            .await
-            .unwrap_err();
-        assert!(error.contains("waiting_for_idle"), "{error}");
+        assert!(
+            completion
+                .before_model_sensitive_input(terminal.as_ref())
+                .await
+                .is_ok(),
+            "queued switch waiting on unproved hook tail must not hold bus delivery"
+        );
     }
     let waiting = harness.acp_state().await.unwrap();
     assert!(waiting["modelSwitch"]["notSent"].is_null());
@@ -815,11 +815,13 @@ async fn claude_headed_model_switch_waits_for_unread_native_activity() {
     completion.observe_hooks(&[native_hook("UserPromptSubmit", "held", 2)], Some(2), true);
     {
         let _lane = completion.lock_input().await;
-        let error = completion
-            .before_model_sensitive_input(terminal.as_ref())
-            .await
-            .unwrap_err();
-        assert!(error.contains("waiting_for_idle"), "{error}");
+        assert!(
+            completion
+                .before_model_sensitive_input(terminal.as_ref())
+                .await
+                .is_ok(),
+            "queued switch during an open turn must allow mid-turn bus delivery"
+        );
     }
     tokio::time::advance(Duration::from_secs(9)).await;
     let open = harness.acp_state().await.unwrap();
@@ -1266,4 +1268,245 @@ async fn claude_headed_slash_confirmation_fences_external_mux_input_with_held_no
     drop(raw_input);
     drop(model);
     harness.kill().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn claude_headed_queued_model_switch_during_open_turn_allows_mid_turn_delivery_and_runs_at_idle()
+{
+    let hook_dir = tempfile::tempdir().unwrap();
+    let hook_path = hook_dir.path().join("hooks.jsonl");
+    std::fs::write(&hook_path, [0]).unwrap();
+    let completion = seeded_completion(Some("native".into()), Some(hook_path.clone()));
+    let terminal = Arc::new(ModelTerminal::default());
+    let harness = ClaudeNativeHarness {
+        input: terminal.clone(),
+        completion: completion.clone(),
+    };
+
+    completion.observe_hooks(&[native_hook("SessionStart", "", 1)], Some(1), true);
+    std::fs::write(&hook_path, [0, 0]).unwrap();
+    completion.observe_hooks(
+        &[native_hook("UserPromptSubmit", "active work", 2)],
+        Some(2),
+        true,
+    );
+    harness
+        .fixture_acp_call(
+            "_nexus/session/queue_model_switch",
+            serde_json::json!({"sessionId": "s", "modelId": "opus"}),
+        )
+        .await
+        .unwrap();
+
+    // While the turn is open, a queued switch must NOT block bus/prompt delivery.
+    {
+        let _lane = completion.lock_input().await;
+        assert!(
+            completion
+                .before_model_sensitive_input(terminal.as_ref())
+                .await
+                .is_ok(),
+            "queued switch during an open turn must allow mid-turn bus delivery"
+        );
+    }
+    assert!(terminal.writes.lock().unwrap().is_empty());
+
+    // Once the turn finishes (`Stop`), the queued switch stages and submits at idle.
+    std::fs::write(&hook_path, [0, 0, 0]).unwrap();
+    completion.observe_hooks(&[native_hook("Stop", "", 3)], Some(3), true);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while harness.acp_state().await.unwrap()["modelSwitch"]["sent"].is_null() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("queued model switch must stage and submit at the next idle boundary");
+    assert_eq!(*terminal.writes.lock().unwrap(), ["/model opus", "\r"]);
+    completion.invalidate();
+}
+
+#[tokio::test]
+async fn claude_headed_incomplete_hook_read_unknown_clears_on_next_complete_read() {
+    let completion = seeded_completion(Some("native".into()), None);
+    completion.observe_hooks(
+        &[
+            native_hook("SessionStart", "", 1),
+            native_hook("UserPromptSubmit", "work", 2),
+            native_hook("Stop", "", 3),
+        ],
+        Some(3),
+        true,
+    );
+    assert_eq!(
+        completion.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle
+    );
+
+    // A partial hook read marks state unknown.
+    completion.observe_hooks(&[], Some(4), false);
+    assert_eq!(
+        completion.observe_turn().state,
+        nexus_contracts::TurnState::Unknown
+    );
+
+    // The next complete read (e.g. a live subagent hook record completing) must clear
+    // transient `unknown` when no turn is open and nothing is ambiguous.
+    completion.observe_hooks(&[native_hook("SubagentStart", "", 5)], Some(5), true);
+    assert_eq!(
+        completion.observe_turn().state,
+        nexus_contracts::TurnState::VerifiedIdle
+    );
+    completion.invalidate();
+}
+
+#[tokio::test(start_paused = true)]
+async fn claude_headed_compact_releases_input_lane_after_hold_timeout_and_allows_delivery() {
+    struct HangingCompactInput {
+        delivered: Arc<Mutex<Vec<String>>>,
+    }
+    #[async_trait]
+    impl HarnessInput for HangingCompactInput {
+        async fn send_turn(&self, text: &str) -> Result<(), String> {
+            self.delivered.lock().unwrap().push(text.to_owned());
+            Err("input reached".into())
+        }
+        async fn compact(&self) -> Result<(), String> {
+            std::future::pending::<Result<(), String>>().await
+        }
+    }
+
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let completion = seeded_completion(Some("native".into()), None);
+    let harness = ClaudeNativeHarness {
+        input: Arc::new(HangingCompactInput {
+            delivered: delivered.clone(),
+        }),
+        completion: completion.clone(),
+    };
+
+    // `/compact` must time out at HOLD_TIMEOUT (8s), release the input lane, and report a
+    // visible not-executed error instead of wedging subsequent bus delivery.
+    let err = harness
+        .compact()
+        .await
+        .expect_err("hung /compact must expire at HOLD_TIMEOUT (8s)");
+    assert!(
+        err.contains("compact_not_executed"),
+        "expected visible compact_not_executed error, got: {err}"
+    );
+
+    // Subsequent bus delivery must reach the harness input immediately with zero lingering hold.
+    assert_eq!(
+        harness
+            .send_turn("bus message after compact timeout")
+            .await
+            .unwrap_err(),
+        "input reached"
+    );
+    assert_eq!(
+        delivered.lock().unwrap().as_slice(),
+        ["bus message after compact timeout"]
+    );
+    completion.invalidate();
+}
+
+#[tokio::test]
+async fn adopted_idle_claude_session_stages_and_confirms_model_switch_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let hook_log = dir.path().join("hooks.jsonl");
+    let history = concat!(
+        r#"{"event":"UserPromptSubmit","payload":{"session_id":"root","prompt_id":"p1","prompt":"hi"}}"#,
+        "\n",
+        r#"{"event":"Stop","payload":{"session_id":"root","prompt_id":"p1","stop_hook_active":false}}"#,
+        "\n",
+    );
+    std::fs::write(&hook_log, history).unwrap();
+    let len = history.len() as u64;
+
+    let completion = Arc::new(ClaudeTurnCompletion::for_adoption(Some(hook_log.clone())));
+    completion.attach_resume_identity(Some("root".to_owned()));
+    completion.seed_adopted_idle(&hook_log);
+    completion.observe_hooks(&[], Some(len), true);
+    completion.seed_model_catalog(Some(seeded_claude_catalog()));
+
+    let input = Arc::new(ModelTerminal::default());
+    let harness = ClaudeNativeHarness {
+        input: input.clone(),
+        completion: completion.clone(),
+    };
+
+    let queued = harness
+        .fixture_acp_call(
+            "_nexus/session/queue_model_switch",
+            serde_json::json!({ "sessionId": "s", "modelId": "opus" }),
+        )
+        .await
+        .expect("queue_model_switch should succeed on adopted idle session");
+    assert_eq!(queued["modelSwitch"]["requested"]["modelId"], "opus");
+
+    // Dispatch must stage immediately without stalling on `native_turn_unknown`.
+    let keep_waiting = completion.dispatch_model(input.as_ref()).await;
+    assert!(!keep_waiting, "adopted idle session should stage immediately");
+    assert!(
+        input
+            .writes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("/model opus")),
+        "expected /model opus to be staged, got {:?}",
+        *input.writes.lock().unwrap()
+    );
+
+    // Native PostModelSwitch confirms the switch cleanly.
+    completion.observe_hooks(&[switch_hook("root", "opus", len + 1)], Some(len + 1), true);
+    let state = harness.acp_state().await.unwrap();
+    assert_eq!(state["modelSwitch"]["confirmed"]["modelId"], "opaque-native-model");
+    completion.invalidate();
+}
+
+#[tokio::test(start_paused = true)]
+async fn adopted_claude_session_with_inconclusive_hook_log_stays_turn_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let hook_log = dir.path().join("hooks.jsonl");
+    // Open turn with no matching Stop -> inconclusive after restart.
+    let history = concat!(
+        r#"{"event":"UserPromptSubmit","payload":{"session_id":"root","prompt_id":"p1","prompt":"still running"}}"#,
+        "\n",
+    );
+    std::fs::write(&hook_log, history).unwrap();
+    let len = history.len() as u64;
+
+    let completion = Arc::new(ClaudeTurnCompletion::for_adoption(Some(hook_log.clone())));
+    completion.attach_resume_identity(Some("root".to_owned()));
+    completion.seed_adopted_idle(&hook_log);
+    completion.observe_hooks(&[], Some(len), true);
+    completion.seed_model_catalog(Some(seeded_claude_catalog()));
+
+    let input = Arc::new(ModelTerminal::default());
+    let harness = ClaudeNativeHarness {
+        input: input.clone(),
+        completion: completion.clone(),
+    };
+    harness
+        .fixture_acp_call(
+            "_nexus/session/queue_model_switch",
+            serde_json::json!({ "sessionId": "s", "modelId": "opus" }),
+        )
+        .await
+        .unwrap();
+
+    // First dispatch waits on `native_turn_unknown`.
+    assert!(completion.dispatch_model(input.as_ref()).await);
+    assert!(input.writes.lock().unwrap().is_empty());
+
+    // After 8s hold timeout, drops cleanly with `notSent.stageGuard == "native_turn_unknown"`.
+    tokio::time::advance(Duration::from_secs(9)).await;
+    assert!(!completion.dispatch_model(input.as_ref()).await);
+    let state = harness.acp_state().await.unwrap();
+    assert_eq!(
+        state["modelSwitch"]["notSent"]["stageGuard"].as_str(),
+        Some("native_turn_unknown")
+    );
+    completion.invalidate();
 }

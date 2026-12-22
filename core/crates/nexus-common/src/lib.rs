@@ -75,13 +75,12 @@ pub use log::{
     DELIVERY_TARGET, PROXY_TARGET, STRUCTURED_EVENT_TARGET,
 };
 pub use mcp_hub::{
-    is_loopback_http_url, mcp_hub_allow_stub_from_env, mcp_hub_discovery_path,
-    mcp_hub_required_from_env, replace_file_atomically, write_private_file_atomic,
-    write_private_file_atomic_with_replace, McpHubLaunchConfig, DEFAULT_MCP_HUB_URL,
-    MCP_HUB_ADMIN_TOKEN_FILE, MCP_HUB_BROKER_MODE_LIVE, MCP_HUB_BROKER_MODE_STUB,
-    MCP_HUB_DISCOVERY_FILE, MCP_HUB_ENTRY_NAME, MCP_HUB_STATE_SUBDIR, NEXUS_MCP_HUB_ALLOW_STUB_ENV,
-    NEXUS_MCP_HUB_REQUIRED_ENV, NEXUS_MCP_SUPPRESSED_SERVERS_ENV, NEXUS_MCP_TOKEN_ENV,
-    NEXUS_MCP_URL_ENV,
+    is_loopback_http_url, mcp_hub_allow_stub_from_env, mcp_hub_required_from_env,
+    replace_file_atomically, write_private_file_atomic, write_private_file_atomic_with_replace,
+    McpHubLaunchConfig, DEFAULT_MCP_HUB_URL, MCP_HUB_ADMIN_TOKEN_FILE, MCP_HUB_BROKER_MODE_LIVE,
+    MCP_HUB_BROKER_MODE_STUB, MCP_HUB_DISCOVERY_FILE, MCP_HUB_ENTRY_NAME,
+    NEXUS_MCP_HUB_ALLOW_STUB_ENV, NEXUS_MCP_HUB_REQUIRED_ENV, NEXUS_MCP_SUPPRESSED_SERVERS_ENV,
+    NEXUS_MCP_TOKEN_ENV, NEXUS_MCP_URL_ENV,
 };
 pub use node_identity::{
     canonicalize_machine_id, derive_node_id, derive_node_id_from_machine_id,

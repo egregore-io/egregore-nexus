@@ -11,9 +11,11 @@
 //   • per-provider tokens (`nxprov_…`, returned by register, kept server-side and stripped
 //     from the register response).
 // Hub error messages are passed through with any of those values redacted.
+import { randomUUID } from "node:crypto";
+import { createConnection } from "node:net";
 import type { ApiResponse, GatewayCallerIdentity } from "@server/api/http";
 import { fail, ok } from "@server/api/http";
-import { Kind } from "@shared/types";
+import { Kind, Locality } from "@shared/types";
 import { isLocalOperator } from "./acl";
 import { isPrivilegedAgent } from "@server/permissions/authorize";
 import {
@@ -54,6 +56,42 @@ export interface McpWireTool {
   [key: string]: unknown;
 }
 
+/** Built-in Nexus bus read tools forwarded from the MCP Hub to Gateway REST. */
+export type HubBusReadTool = "history" | "read" | "search";
+
+/** Built-in Nexus bus tools authorized via Hub `grants.verify_forward`. */
+export type HubForwardedBusTool = HubBusReadTool | "dm" | "post" | "reply" | "publish";
+
+/** Verified caller identity returned by Hub `grants.verify_forward` over `hub.sock`. */
+export interface HubForwardVerifiedCaller {
+  agentId: string;
+  sessionId: string;
+  name: string;
+  project: string;
+  role?: string;
+  origin?: string;
+  senderKind?: string;
+  tier?: string;
+  clientKey?: string;
+}
+
+/** Result of Hub `grants.verify_forward` over `hub.sock`. */
+export interface HubForwardGrantVerification {
+  valid: boolean;
+  allowed: boolean;
+  wouldDeny?: boolean;
+  reason?: string;
+  caller?: HubForwardVerifiedCaller;
+}
+
+/** Result of Hub `grants.check` over `hub.sock`. */
+export interface HubCallerGrantCheck {
+  allowed: boolean;
+  wouldDeny?: boolean;
+  reason?: string;
+  revision?: number;
+}
+
 export interface McpHubClient {
   registerProvider(caller: GatewayCallerIdentity, body: unknown): Promise<ApiResponse>;
   heartbeat(caller: GatewayCallerIdentity, providerId: string, body: unknown): Promise<ApiResponse>;
@@ -79,11 +117,22 @@ export interface McpHubClient {
   listTools(caller: GatewayCallerIdentity): Promise<McpWireTool[]>;
   /** Forward one `tools/call` as `caller`; returns the hub's JSON-RPC response body. */
   callTool(caller: GatewayCallerIdentity, id: unknown, params: Record<string, unknown>): Promise<unknown>;
+  /** Verify a single-use Hub forwarding proof and live grant for a Gateway-owned bus tool. */
+  verifyForwardGrant(proof: string, tool: HubForwardedBusTool): Promise<HubForwardGrantVerification>;
+  /** Check whether an agent holds a live Hub grant for `(providerId, toolId)`. */
+  checkToolGrant(
+    agentId: string,
+    providerId: string,
+    toolId: string,
+    origin?: "local" | "remote",
+  ): Promise<HubCallerGrantCheck>;
 }
 
 export interface McpHubClientOptions {
   resolveEndpoint: McpHubEndpointResolver;
   fetch?: typeof fetch;
+  /** Optional IPC call seam for unit tests; production uses UDS `hub.sock`. */
+  ipcCall?: (method: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>;
 }
 
 interface ProviderBinding {
@@ -116,6 +165,11 @@ export function principalOwnerKey(caller: GatewayCallerIdentity): string {
     caller.kind ?? "", caller.locality ?? "", caller.principalId ?? "",
     caller.project, caller.name, caller.agentId ?? "",
   ]);
+}
+
+/** Hub caller origin ("local" | "remote") derived strictly from Principal locality. */
+export function hubOriginFor(caller: GatewayCallerIdentity): "local" | "remote" {
+  return (caller.locality ?? Locality.Local) === Locality.Local ? "local" : "remote";
 }
 
 /** Hub caller identity minted for a Gateway Principal (the hub's `VerifiedCaller`). */
@@ -164,7 +218,7 @@ export function createMcpHubClient(options: McpHubClientOptions): McpHubClient {
     for (const secret of knownSecrets) {
       if (secret) out = out.split(secret).join("[redacted]");
     }
-    return out.replace(/\b(nxmcp|nxprov)_[A-Za-z0-9]+/g, "[redacted]");
+    return out.replace(/\b(nxmcp|nxprov|nxgr)_[A-Za-z0-9]+/g, "[redacted]");
   }
 
   async function requireEndpoint(): Promise<McpHubEndpoint> {
@@ -289,12 +343,86 @@ export function createMcpHubClient(options: McpHubClientOptions): McpHubClient {
     return JSON.stringify([endpoint.baseUrl, identity.agentId, identity.sessionId, identity.name, identity.project, identity.role]);
   }
 
+  async function hubIpcCall(
+    ipcSocket: string,
+    method: string,
+    params: unknown,
+    timeoutMs: number,
+  ): Promise<Record<string, unknown>> {
+    return new Promise((resolvePromise, rejectPromise) => {
+      const id = `gw-${randomUUID()}`;
+      const sock = createConnection(ipcSocket);
+      let settled = false;
+      let buf = "";
+      const finish = (err: Error | null, value?: Record<string, unknown>) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        sock.destroy();
+        if (err) rejectPromise(err);
+        else resolvePromise(value!);
+      };
+      const timer = setTimeout(() => {
+        finish(new McpHubUnavailableError("timeout", `MCP hub IPC ${method} timed out`));
+      }, timeoutMs);
+      sock.on("connect", () => {
+        sock.write(`${JSON.stringify({ id, method, params })}\n`);
+      });
+      sock.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        if (buf.length > MAX_CONTROL_RESPONSE_BYTES) {
+          finish(new McpHubUnavailableError("bad_response", "MCP hub IPC response exceeded limit"));
+          return;
+        }
+        const nl = buf.indexOf("\n");
+        if (nl === -1) return;
+        const line = buf.slice(0, nl).trim();
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(line);
+        } catch {
+          finish(new McpHubUnavailableError("bad_response", "malformed JSON from MCP hub IPC"));
+          return;
+        }
+        if (!isRecord(parsed) || parsed.id !== id) {
+          finish(new McpHubUnavailableError("bad_response", "mismatched MCP hub IPC reply id"));
+          return;
+        }
+        if (parsed.ok !== true || !isRecord(parsed.result)) {
+          finish(new McpHubUnavailableError("bad_response", "MCP hub IPC request failed"));
+          return;
+        }
+        finish(null, parsed.result);
+      });
+      sock.on("error", () => {
+        finish(new McpHubUnavailableError("unreachable", "MCP hub IPC socket unreachable"));
+      });
+      sock.on("end", () => {
+        finish(new McpHubUnavailableError("bad_response", "MCP hub IPC closed before replying"));
+      });
+    });
+  }
+
   function hubToken(endpoint: McpHubEndpoint, caller: GatewayCallerIdentity): Promise<string> {
     const identity = hubIdentityFor(caller);
     const key = hubTokenKey(endpoint, identity);
     const cached = hubTokens.get(key);
     if (cached) return cached;
     const minted = (async () => {
+      if (endpoint.ipcSocket) {
+        const res = await hubIpcCall(
+          endpoint.ipcSocket,
+          "tokens.issue",
+          identity,
+          MCP_HUB_CONTROL_TIMEOUT_MS,
+        );
+        const token = typeof res.token === "string" ? res.token : "";
+        if (!token) {
+          throw new McpHubUnavailableError("bad_response", "MCP hub did not issue a caller token");
+        }
+        knownSecrets.add(token);
+        return token;
+      }
       const result = await hubFetch(endpoint, {
         method: "POST",
         path: "/tokens/issue",
@@ -528,6 +656,74 @@ export function createMcpHubClient(options: McpHubClientOptions): McpHubClient {
         out.error = { ...out.error, message: redact(out.error.message) };
       }
       return out;
+    },
+
+    async verifyForwardGrant(proof, tool) {
+      let res: Record<string, unknown>;
+      if (options.ipcCall) {
+        res = await options.ipcCall("grants.verify_forward", { proof, tool });
+      } else {
+        const endpoint = await requireEndpoint();
+        if (!endpoint.ipcSocket) {
+          throw new McpHubUnavailableError("not_configured", "MCP hub IPC socket is not configured");
+        }
+        res = await hubIpcCall(
+          endpoint.ipcSocket,
+          "grants.verify_forward",
+          { proof, tool },
+          MCP_HUB_CONTROL_TIMEOUT_MS,
+        );
+      }
+      const valid = res.valid === true;
+      const allowed = res.allowed === true;
+      const wouldDeny = res.wouldDeny === true;
+      const reason = typeof res.reason === "string" ? res.reason : undefined;
+      const rawCaller = isRecord(res.caller) ? res.caller : undefined;
+      let caller: HubForwardVerifiedCaller | undefined;
+      if (
+        rawCaller &&
+        typeof rawCaller.agentId === "string" &&
+        typeof rawCaller.sessionId === "string" &&
+        typeof rawCaller.name === "string" &&
+        typeof rawCaller.project === "string"
+      ) {
+        caller = {
+          agentId: rawCaller.agentId,
+          sessionId: rawCaller.sessionId,
+          name: rawCaller.name,
+          project: rawCaller.project,
+          ...(typeof rawCaller.role === "string" ? { role: rawCaller.role } : {}),
+          ...(typeof rawCaller.origin === "string" ? { origin: rawCaller.origin } : {}),
+          ...(typeof rawCaller.senderKind === "string" ? { senderKind: rawCaller.senderKind } : {}),
+          ...(typeof rawCaller.tier === "string" ? { tier: rawCaller.tier } : {}),
+          ...(typeof rawCaller.clientKey === "string" ? { clientKey: rawCaller.clientKey } : {}),
+        };
+      }
+      return { valid, allowed, wouldDeny, reason, caller };
+    },
+
+    async checkToolGrant(agentId, providerId, toolId, origin = "local") {
+      let res: Record<string, unknown>;
+      if (options.ipcCall) {
+        res = await options.ipcCall("grants.check", { agentId, providerId, toolId, origin });
+      } else {
+        const endpoint = await requireEndpoint();
+        if (!endpoint.ipcSocket) {
+          throw new McpHubUnavailableError("not_configured", "MCP hub IPC socket is not configured");
+        }
+        res = await hubIpcCall(
+          endpoint.ipcSocket,
+          "grants.check",
+          { agentId, providerId, toolId, origin },
+          MCP_HUB_CONTROL_TIMEOUT_MS,
+        );
+      }
+      return {
+        allowed: res.allowed === true,
+        ...(res.wouldDeny === true ? { wouldDeny: true } : {}),
+        ...(typeof res.reason === "string" ? { reason: res.reason } : {}),
+        ...(typeof res.revision === "number" ? { revision: res.revision } : {}),
+      };
     },
   };
 }

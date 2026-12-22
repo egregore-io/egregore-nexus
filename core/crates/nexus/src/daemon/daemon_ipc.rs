@@ -38,9 +38,98 @@ use crate::local_operator::{
     display_name as local_operator_display_name, LOCAL_OPERATOR_SESSION_ID,
 };
 use crate::operator_provenance::{
-    verify_operator_provenance_with_probe, OsProcessProvenanceProbe, PeerProvenance,
-    ProcessProvenanceProbe,
+    extract_peer_credentials, verify_operator_provenance_with_probe, OsProcessProvenanceProbe,
+    PeerProvenance, ProcessProvenanceProbe,
 };
+
+use super::handle_binding::{
+    verify_handle_binding_for_requirement, HandleBindingDenied, HandleBindingRequirement,
+};
+use super::process_identity::{
+    check_operator_tty_reason, classify_verified_sender_kind, classify_verified_via,
+    derive_script_identity, provenance_kind_mismatch, wrap_script_warning_envelope,
+    VerifiedClassificationInputs, VerifiedSenderKind,
+};
+use super::session_key_proof::{sign_from_env, SessionKeyProof};
+use super::system_identities::{resolve_detected_script_identity, DetectedScriptResolution};
+
+/// Reserved daemon-only field stamped into durable `command_intents.request_json` after OS peer
+/// verification and stripped unconditionally from all untrusted wire frames on ingress.
+pub(crate) const DAEMON_PROVENANCE_PARAM_KEY: &str = "_daemonProvenance";
+
+#[derive(Debug, Clone, Default)]
+struct VerifiedIpcIdentityContext {
+    /// True only when the daemon itself rewrote `request.caller` to a verified system identity
+    /// (never settable from wire input).
+    daemon_stamped_system_caller: bool,
+    /// Verified message provenance (`kind`, `via`, `node`) stamped by daemon when provenance or
+    /// script-identity enforcement is enabled.
+    provenance: Option<nexus_contracts::VerifiedMessageProvenance>,
+    /// True when an unminted session was quarantined at the lowest tier (`enforce_fork_isolation`).
+    unminted_lowest_tier: bool,
+}
+
+fn strip_reserved_daemon_params(call: &mut DaemonIpcCall) {
+    let params = match call {
+        DaemonIpcCall::Command { params, .. }
+        | DaemonIpcCall::Enqueue { params, .. }
+        | DaemonIpcCall::Query { params, .. } => params,
+    };
+    if let Some(obj) = params.as_object_mut() {
+        obj.remove(DAEMON_PROVENANCE_PARAM_KEY);
+    }
+}
+
+fn apply_script_message_overrides(
+    call: &mut DaemonIpcCall,
+    verified_source: Option<&str>,
+    envelope: Option<(&str, bool, bool)>,
+) {
+    let (kind, params) = match call {
+        DaemonIpcCall::Command { kind, params, .. }
+        | DaemonIpcCall::Enqueue { kind, params, .. } => (kind.as_str(), params),
+        DaemonIpcCall::Query { .. } => return,
+    };
+    let Some(obj) = params.as_object_mut() else {
+        return;
+    };
+    if kind == nexus_store::command_kinds::notification::SEND {
+        if let Some(source) = verified_source {
+            obj.insert("source".to_string(), Value::String(source.to_string()));
+        }
+    }
+    if matches!(
+        kind,
+        nexus_store::command_kinds::message_post::SEND
+            | nexus_store::command_kinds::notification::SEND
+    ) {
+        if let Some((source_path, registered, content_changed)) = envelope {
+            if let Some(body) = obj.get("body").and_then(Value::as_str).map(ToString::to_string) {
+                obj.insert(
+                    "body".to_string(),
+                    Value::String(wrap_script_warning_envelope(
+                        source_path,
+                        registered,
+                        content_changed,
+                        &body,
+                    )),
+                );
+            }
+        }
+    }
+}
+
+/// Wire frame carrying [`DaemonIpcRequest`] plus optional T-1241 Ed25519 session key proof.
+/// Uses `#[serde(flatten)]` so existing JSON clients stay 100% wire-compatible without altering
+/// `nexus-contracts` or `contracts.gen.ts`.
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct DaemonIpcWireRequest {
+    #[serde(flatten)]
+    request: DaemonIpcRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key_proof: Option<SessionKeyProof>,
+}
 
 /// Maximum encoded local IPC frame. Large transcripts are paginated domain responses; one caller
 /// cannot turn the daemon socket into an unbounded allocation.
@@ -333,12 +422,26 @@ pub async fn call_daemon_ipc(
         ));
     }
     request.token = endpoint.token.clone();
-    tokio::time::timeout(timeout, call_daemon_endpoint(&endpoint, &request))
+    let key_proof = request
+        .caller
+        .as_ref()
+        .and_then(|c| c.client_key.as_deref())
+        .filter(|k| !k.is_empty())
+        .and_then(|client_key| {
+            sign_from_env(
+                &request.request_id,
+                &endpoint.daemon_boot_id,
+                client_key,
+                now(),
+            )
+        });
+    let wire = DaemonIpcWireRequest { request, key_proof };
+    tokio::time::timeout(timeout, call_daemon_endpoint(&endpoint, &wire))
         .await
         .map_err(|_| {
             std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
-                format!("daemon IPC request timed out: {}", request.request_id),
+                format!("daemon IPC request timed out: {}", wire.request.request_id),
             )
         })?
 }
@@ -346,28 +449,28 @@ pub async fn call_daemon_ipc(
 #[cfg(unix)]
 async fn call_daemon_endpoint(
     endpoint: &DaemonIpcEndpoint,
-    request: &DaemonIpcRequest,
+    request: &DaemonIpcWireRequest,
 ) -> std::io::Result<DaemonIpcResponse> {
     let mut stream = tokio::net::UnixStream::connect(&endpoint.path).await?;
-    write_request_frame(&mut stream, request).await?;
+    write_json_frame(&mut stream, request).await?;
     read_response_frame(&mut stream).await
 }
 
 #[cfg(windows)]
 async fn call_daemon_endpoint(
     endpoint: &DaemonIpcEndpoint,
-    request: &DaemonIpcRequest,
+    request: &DaemonIpcWireRequest,
 ) -> std::io::Result<DaemonIpcResponse> {
     use tokio::net::windows::named_pipe::ClientOptions;
     let mut pipe = ClientOptions::new().open(&endpoint.path)?;
-    write_request_frame(&mut pipe, request).await?;
+    write_json_frame(&mut pipe, request).await?;
     read_response_frame(&mut pipe).await
 }
 
 #[cfg(not(any(unix, windows)))]
 async fn call_daemon_endpoint(
     _endpoint: &DaemonIpcEndpoint,
-    _request: &DaemonIpcRequest,
+    _request: &DaemonIpcWireRequest,
 ) -> std::io::Result<DaemonIpcResponse> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
@@ -491,6 +594,25 @@ fn spawn_socket_listener(
                 break;
             }
             let connected = server;
+            let provenance = {
+                use std::os::windows::io::AsRawHandle as _;
+                let mut client_pid: u32 = 0;
+                // SAFETY: `connected` is a connected Windows named pipe server handle and
+                // `client_pid` points to writable stack storage.
+                let ok = unsafe {
+                    windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId(
+                        connected.as_raw_handle() as _,
+                        &mut client_pid,
+                    )
+                };
+                if ok != 0 && client_pid != 0 {
+                    PeerProvenance::WindowsNamedPipe {
+                        pid: Some(client_pid),
+                    }
+                } else {
+                    PeerProvenance::Missing
+                }
+            };
             let next = match ServerOptions::new().pipe_mode(PipeMode::Byte).create(&name) {
                 Ok(next) => next,
                 Err(_) => break,
@@ -504,7 +626,7 @@ fn spawn_socket_listener(
                     connected,
                     state,
                     token,
-                    PeerProvenance::Unknown,
+                    provenance,
                     probe,
                     Some(boot_secrets),
                 )
@@ -588,10 +710,12 @@ async fn serve_connection_with_boot_secrets<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let request = tokio::select! {
-        request=read_request_frame(&mut stream)=>request?,
+    let wire: DaemonIpcWireRequest = tokio::select! {
+        wire=read_json_frame(&mut stream)=>wire?,
         _=state.acp_channel_shutdown.cancelled()=>return Ok(()),
     };
+    let mut request = wire.request;
+    let key_proof = wire.key_proof;
     if matches!(&request.call,DaemonIpcCall::Query {method,..} if method=="agent.acp.channel.open")
     {
         if request.version != DAEMON_IPC_PROTOCOL_VERSION || request.token != expected_token {
@@ -602,41 +726,28 @@ where
                 &provenance,
                 probe.as_ref(),
                 boot_secrets.as_deref(),
+                key_proof.as_ref(),
             )
             .await;
             return write_connection_response(&mut stream, &state, &response).await;
         }
-        if request
-            .caller
-            .as_ref()
-            .is_some_and(is_local_operator_or_gateway_owner)
+        let daemon_boot_id = boot_secrets
+            .as_deref()
+            .map(|s| s.daemon_boot_id.as_str())
+            .unwrap_or("");
+        if let Err((code, reason)) = Box::pin(verify_request_process_identity(
+            &state,
+            &mut request,
+            daemon_boot_id,
+            key_proof.as_ref(),
+            &provenance,
+            probe.as_ref(),
+            false,
+        ))
+        .await
         {
-            if let Err(denial) = verify_operator_provenance_with_probe(&provenance, probe.as_ref())
-            {
-                let response = failure(request.request_id, codes::UNAUTHORIZED, denial.message());
-                return write_connection_response(&mut stream, &state, &response).await;
-            }
-        } else if let Some(key) = request
-            .caller
-            .as_ref()
-            .and_then(|caller| caller.client_key.as_deref())
-            .filter(|key| !key.is_empty())
-        {
-            // Same session-handle process binding as every other request (T-1234): this method is
-            // served before the ordinary request path, so it must not become a bypass for a
-            // handle copied out of an agent's environment.
-            if let Err(denied) = Box::pin(enforce_handle_binding(
-                &state,
-                key,
-                &provenance,
-                probe.as_ref(),
-                false,
-            ))
-            .await
-            {
-                let response = failure(request.request_id, codes::UNAUTHORIZED, denied.message());
-                return write_connection_response(&mut stream, &state, &response).await;
-            }
+            let response = failure(request.request_id, code, reason);
+            return write_connection_response(&mut stream, &state, &response).await;
         }
         let DaemonIpcCall::Query { params, .. } = request.call else {
             unreachable!()
@@ -693,11 +804,12 @@ where
     let response = {
         use tracing::Instrument as _;
         tokio::select! {
-            response=handle_request_inner(&state,&expected_token,request,&provenance,probe.as_ref(),boot_secrets.as_deref()).instrument(ipc_span.clone())=>response,
+            response=handle_request_inner(&state,&expected_token,request,&provenance,probe.as_ref(),boot_secrets.as_deref(),key_proof.as_ref()).instrument(ipc_span.clone())=>response,
             _=state.acp_channel_shutdown.cancelled()=>return Ok(()),
         }
     };
     let duration_ms = ipc_started.elapsed().as_millis() as u64;
+    let mut routine_query_to_record: Option<(&str, u64)> = None;
     {
         let _enter = ipc_span.enter();
         if let Some(err) = response.error.as_ref() {
@@ -716,8 +828,8 @@ where
                 error = %err.message,
                 "daemon IPC call failed"
             );
-        } else {
-            tracing::info!(
+        } else if is_routine_ipc_success(ipc_mode, &ipc_op, duration_ms) {
+            tracing::debug!(
                 target: "nexus::ipc",
                 event = "daemon.ipc.call",
                 outcome = "ok",
@@ -728,9 +840,30 @@ where
                 mode = ipc_mode,
                 operation = %ipc_op,
                 duration_ms,
+                "daemon IPC routine query completed"
+            );
+            routine_query_to_record = Some((&ipc_op, duration_ms));
+        } else {
+            tracing::info!(
+                target: "nexus::ipc",
+                event = "daemon.ipc.call",
+                outcome = "ok",
+                slow = (duration_ms >= IPC_SLOW_CALL_THRESHOLD_MS),
+                trace_id = %trace_id,
+                client_message_id = client_message_id.as_deref().unwrap_or(""),
+                agent = ipc_agent.as_deref().unwrap_or(""),
+                session_id = ipc_session.as_deref().unwrap_or(""),
+                mode = ipc_mode,
+                operation = %ipc_op,
+                duration_ms,
                 "daemon IPC call completed"
             );
         }
+    }
+    if let Some((op, dur_ms)) = routine_query_to_record {
+        // Recorded strictly outside `ipc_span` (and emitted with `parent: None`) so the rollup
+        // never inherits the triggering request's trace_id, request_id, agent, or session_id.
+        record_routine_ipc_query(op, dur_ms);
     }
     let written = tokio::select! {
         result=write_response_frame(&mut stream,&response)=>result,
@@ -891,66 +1024,797 @@ pub async fn handle_request_with_provenance(
     provenance: &PeerProvenance,
     probe: &dyn ProcessProvenanceProbe,
 ) -> DaemonIpcResponse {
-    handle_request_inner(state, expected_token, request, provenance, probe, None).await
+    handle_request_inner(state, expected_token, request, provenance, probe, None, None).await
 }
 
-/// A handle minted for a daemon-launched runtime is only usable from that runtime's process tree
-/// (T-1234). The bound root is the pid the launcher recorded in the runtime process ledger.
-/// Callers with no bound root (operator, humans, adopted sessions, a dead root) keep today's
-/// checks, and so does the Gateway, which forwards handles under the IPC token.
-async fn enforce_handle_binding(
-    state: &AppState,
-    key: &str,
-    provenance: &PeerProvenance,
-    probe: &dyn ProcessProvenanceProbe,
-    allow_mcp_hub: bool,
-) -> Result<(), super::handle_binding::HandleBindingDenied> {
-    // Connection kinds without a peer pid source never need the lookup.
-    if !matches!(
-        provenance,
-        PeerProvenance::UnixSocket { .. } | PeerProvenance::Missing
-    ) {
-        return Ok(());
-    }
-    let Ok(Some(session)) = Sessions::new(&state.store)
-        .find_by_client_key_any_project(key)
-        .await
-    else {
-        return Ok(());
-    };
-    let root = nexus_store::repos::AgentRuntimes::new(&state.store)
-        .find_by_runtime_id(&session.session_id.0)
-        .await
-        .ok()
-        .flatten()
-        .filter(|runtime| runtime.active && runtime.stopped_at.is_none())
-        .and_then(|runtime| runtime.runtime_process_ids())
-        .map(|ids| ids.os_pid);
-    let home = crate::daemon::lifecycle::nexus_home();
-    let forwarder = super::handle_binding::gateway_pid(&home);
-    if allow_mcp_hub {
-        let hub_pid = super::handle_binding::mcp_hub_pid(&home);
-        let current_exe = std::env::current_exe().ok();
-        super::handle_binding::verify_handle_binding_with_mcp_hub(
-            provenance,
-            root,
-            forwarder,
-            hub_pid,
-            current_exe.as_deref(),
-            probe,
-        )
-    } else {
-        super::handle_binding::verify_handle_binding(provenance, root, forwarder, probe)
-    }
-}
-
-async fn handle_request_inner(
+/// Test/integration entrypoint exercising daemon IPC with explicit peer provenance, daemon boot ID,
+/// and optional T-1241 Ed25519 session key proof.
+pub async fn handle_request_with_key_proof(
     state: &AppState,
     expected_token: &str,
     request: DaemonIpcRequest,
     provenance: &PeerProvenance,
     probe: &dyn ProcessProvenanceProbe,
+    daemon_boot_id: &str,
+    key_proof: Option<&SessionKeyProof>,
+) -> DaemonIpcResponse {
+    let secrets = (!daemon_boot_id.is_empty()).then(|| DaemonIpcBootSecrets {
+        daemon_boot_id: daemon_boot_id.to_string(),
+        operator_secret: String::new(),
+    });
+    handle_request_inner(
+        state,
+        expected_token,
+        request,
+        provenance,
+        probe,
+        secrets.as_ref(),
+        key_proof,
+    )
+    .await
+}
+
+fn ipc_call_audit_label(call: &DaemonIpcCall) -> String {
+    match call {
+        DaemonIpcCall::Query { method, .. } => method.clone(),
+        DaemonIpcCall::Command { kind, .. } => format!("command:{kind:?}"),
+        DaemonIpcCall::Enqueue { kind, .. } => format!("enqueue:{kind:?}"),
+    }
+}
+
+/// Unified T-1234 + T-1241 + T-1225 + T-940 peer provenance, process-ancestry, session-key-proof,
+/// operator-TTY, script system-identity, and sender-kind provenance verification gate.
+///
+/// Pre-existing T-1234 hard refusals (managed agent scope, harness ancestor, live-root
+/// NotDescendant, missing Unix peer PID) remain always enforced. Every new T-1241/T-1225/T-940 gap
+/// runs log-only (`auth.identity.would_deny` / `auth.provenance.would_change` /
+/// `auth.script.would_attribute`) by default until its independent switch in
+/// `state.process_identity_policy` is enabled.
+async fn verify_request_process_identity(
+    state: &AppState,
+    request: &mut DaemonIpcRequest,
+    daemon_boot_id: &str,
+    key_proof: Option<&SessionKeyProof>,
+    provenance: &PeerProvenance,
+    probe: &dyn ProcessProvenanceProbe,
+    allow_mcp_hub: bool,
+) -> Result<VerifiedIpcIdentityContext, (i32, String)> {
+    strip_reserved_daemon_params(&mut request.call);
+
+    // `plugin.db.*` storage RPCs authenticate exclusively via their daemon-minted boot-scoped
+    // `nx_plg_*` bearer credential inside `daemon_ipc::plugin_db` (after same-UID OS peer
+    // verification here). They are never human shell commands or bus messages, so skip
+    // operator-TTY and bus sender-kind provenance rewriting across all caller branches.
+    if matches!(
+        &request.call,
+        DaemonIpcCall::Query { method, .. } if plugin_db::is_plugin_db_method(method)
+    ) {
+        if let Err(denial) = verify_operator_provenance_with_probe(provenance, probe) {
+            return Err((codes::UNAUTHORIZED, denial.message()));
+        }
+        return Ok(VerifiedIpcIdentityContext::default());
+    }
+
+    let policy = *state
+        .process_identity_policy
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let peer_creds = extract_peer_credentials(provenance, probe);
+    let method_label = ipc_call_audit_label(&request.call);
+    let mut audit = state.process_identity_auditor.begin_request();
+
+    let home = crate::daemon::lifecycle::nexus_home();
+    let forwarder_pid = super::handle_binding::gateway_pid(&home);
+    let hub_identity = allow_mcp_hub
+        .then(|| super::handle_binding::mcp_hub_peer_identity(&home))
+        .flatten();
+    let is_gateway_forwarder = peer_creds.pid.is_some_and(|pid| {
+        super::handle_binding::is_verified_gateway_peer(pid, forwarder_pid, probe)
+    });
+    let is_mcp_hub_forwarder = allow_mcp_hub
+        && peer_creds.pid.is_some_and(|pid| {
+            super::handle_binding::is_verified_mcp_hub_peer(pid, hub_identity.as_ref(), probe)
+        });
+    let is_trusted_forwarder = is_gateway_forwarder || is_mcp_hub_forwarder;
+
+    let claimed_name = request.caller.as_ref().and_then(|c| c.name.clone());
+    let claimed_kind = request.caller.as_ref().map(|c| c.kind);
+    let claimed_session_id = request.caller.as_ref().and_then(|c| c.session_id.clone());
+
+    if request
+        .caller
+        .as_ref()
+        .is_some_and(is_local_operator_or_gateway_owner)
+    {
+        if let Err(denial) = verify_operator_provenance_with_probe(provenance, probe) {
+            return Err((codes::UNAUTHORIZED, denial.message()));
+        }
+        let class_inputs = VerifiedClassificationInputs {
+            is_gateway_forwarder,
+            is_mcp_hub_forwarder,
+            mcp_hub_plugin_id: hub_identity.as_ref().map(|h| h.plugin_id.as_str()),
+            has_registered_system_identity: false,
+            has_matched_agent_session: false,
+        };
+        let (verified_kind, basis) = classify_verified_sender_kind(&peer_creds, class_inputs);
+        let verified_via = classify_verified_via(&peer_creds, class_inputs).map(ToString::to_string);
+        let mut ctx = VerifiedIpcIdentityContext::default();
+
+        let is_raw_local_operator = request.caller.as_ref().is_some_and(is_local_operator);
+        if is_raw_local_operator && !is_trusted_forwarder {
+            if let Some(tty_reason) = check_operator_tty_reason(&peer_creds) {
+                audit.record_gate_event(
+                    policy.enforce_operator_tty,
+                    "operator_tty",
+                    tty_reason,
+                    &method_label,
+                    claimed_name.as_deref(),
+                    claimed_kind,
+                    verified_kind,
+                    basis,
+                    claimed_session_id.as_deref(),
+                    &peer_creds,
+                );
+                if policy.enforce_operator_tty {
+                    return Err((
+                        codes::UNAUTHORIZED,
+                        format!(
+                            "operator authority refused ({tty_reason}): run from an interactive foreground terminal or register as a system identity"
+                        ),
+                    ));
+                }
+            }
+
+            // T-1225: non-interactive script / systemd service falling through as local-operator.
+            if verified_kind == VerifiedSenderKind::System {
+                if let Some((derived_name, script_path)) = derive_script_identity(&peer_creds) {
+                    let project = request
+                        .caller
+                        .as_ref()
+                        .map(|c| c.project.as_str())
+                        .filter(|p| !p.trim().is_empty())
+                        .unwrap_or(&state.project);
+                    let resolution = resolve_detected_script_identity(
+                        &state.store,
+                        project,
+                        &derived_name,
+                        &script_path,
+                        peer_creds.script_sha256.as_deref(),
+                        !policy.enforce_script_identity,
+                    )
+                    .await
+                    .map_err(|e| (codes::INTERNAL_ERROR, format!("script identity resolution failed: {e}")))?;
+
+                    match resolution {
+                        DetectedScriptResolution::Revoked { name, .. } => {
+                            audit.record_gate_event(
+                                policy.enforce_script_identity,
+                                "script_identity",
+                                "revoked_script_identity",
+                                &method_label,
+                                claimed_name.as_deref(),
+                                claimed_kind,
+                                verified_kind,
+                                basis,
+                                Some(&name),
+                                &peer_creds,
+                            );
+                            if policy.enforce_script_identity {
+                                return Err((
+                                    codes::FORBIDDEN,
+                                    format!(
+                                        "system identity '{name}' is revoked; restore it with 'nexus admin scripts restore'"
+                                    ),
+                                ));
+                            }
+                        }
+                        DetectedScriptResolution::Unregistered {
+                            suggested_name,
+                            path,
+                            ..
+                        } => {
+                            audit.record_script_event(
+                                false,
+                                "unregistered_script",
+                                &method_label,
+                                &suggested_name,
+                                claimed_name.as_deref(),
+                                claimed_kind,
+                                basis,
+                                &peer_creds,
+                            );
+                            if policy.enforce_script_envelope {
+                                apply_script_message_overrides(
+                                    &mut request.call,
+                                    None,
+                                    Some((&path, false, false)),
+                                );
+                            }
+                        }
+                        DetectedScriptResolution::AutoRegistered { agent_id, name } => {
+                            audit.record_script_event(
+                                true,
+                                "auto_registered_script",
+                                &method_label,
+                                &name,
+                                claimed_name.as_deref(),
+                                claimed_kind,
+                                basis,
+                                &peer_creds,
+                            );
+                            if let Some(caller) = request.caller.as_mut() {
+                                caller.name = Some(name.clone());
+                                caller.agent_id = Some(agent_id.clone());
+                                caller.session_id = Some(format!("sys:{agent_id}"));
+                                caller.runtime_id = Some(format!("sys:{agent_id}"));
+                                caller.kind = Kind::System;
+                                caller.tier = Tier::System;
+                            }
+                            ctx.daemon_stamped_system_caller = true;
+                            ctx.provenance = Some(nexus_contracts::VerifiedMessageProvenance {
+                                kind: Some(Kind::System),
+                                via: verified_via.clone(),
+                                node: Some("local".to_string()),
+                            });
+                            let env = policy
+                                .enforce_script_envelope
+                                .then_some((script_path.as_str(), false, false));
+                            apply_script_message_overrides(&mut request.call, Some(&name), env);
+                        }
+                        DetectedScriptResolution::Registered {
+                            agent_id,
+                            name,
+                            manually_registered,
+                            content_changed,
+                        } => {
+                            let reason = if content_changed {
+                                "script_content_changed"
+                            } else if manually_registered {
+                                "registered_script"
+                            } else {
+                                "auto_registered_script"
+                            };
+                            audit.record_script_event(
+                                policy.enforce_script_identity,
+                                reason,
+                                &method_label,
+                                &name,
+                                claimed_name.as_deref(),
+                                claimed_kind,
+                                basis,
+                                &peer_creds,
+                            );
+                            let needs_envelope =
+                                policy.enforce_script_envelope && (!manually_registered || content_changed);
+                            if policy.enforce_script_identity {
+                                if let Some(caller) = request.caller.as_mut() {
+                                    caller.name = Some(name.clone());
+                                    caller.agent_id = Some(agent_id.clone());
+                                    caller.session_id = Some(format!("sys:{agent_id}"));
+                                    caller.runtime_id = Some(format!("sys:{agent_id}"));
+                                    caller.kind = Kind::System;
+                                    caller.tier = Tier::System;
+                                }
+                                ctx.daemon_stamped_system_caller = true;
+                                ctx.provenance = Some(nexus_contracts::VerifiedMessageProvenance {
+                                    kind: Some(Kind::System),
+                                    via: verified_via.clone(),
+                                    node: Some("local".to_string()),
+                                });
+                                let env = needs_envelope.then_some((
+                                    script_path.as_str(),
+                                    manually_registered,
+                                    content_changed,
+                                ));
+                                apply_script_message_overrides(&mut request.call, Some(&name), env);
+                            } else if needs_envelope {
+                                apply_script_message_overrides(
+                                    &mut request.call,
+                                    None,
+                                    Some((script_path.as_str(), manually_registered, content_changed)),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !is_trusted_forwarder && !ctx.daemon_stamped_system_caller {
+            if let Some(caller) = request.caller.as_mut() {
+                if let Some(verified_contract_kind) =
+                    provenance_kind_mismatch(caller.kind, verified_kind)
+                {
+                    audit.record_provenance_event(
+                        policy.enforce_provenance_kind,
+                        &method_label,
+                        claimed_name.as_deref(),
+                        caller.kind,
+                        verified_kind,
+                        basis,
+                        claimed_session_id.as_deref(),
+                        &peer_creds,
+                    );
+                    if policy.enforce_provenance_kind {
+                        caller.kind = verified_contract_kind;
+                        if verified_kind == VerifiedSenderKind::System && caller.tier == Tier::Admin
+                        {
+                            caller.tier = Tier::System;
+                            ctx.daemon_stamped_system_caller = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !is_trusted_forwarder
+            && ctx.provenance.is_none()
+            && (policy.enforce_provenance_kind || policy.enforce_script_identity)
+        {
+            ctx.provenance = Some(nexus_contracts::VerifiedMessageProvenance {
+                kind: verified_kind.to_contract_kind(),
+                via: verified_via,
+                node: Some("local".to_string()),
+            });
+        }
+        return Ok(ctx);
+    }
+
+    if let Some(key) = request
+        .caller
+        .as_ref()
+        .and_then(|caller| caller.client_key.as_deref())
+        .filter(|key| !key.is_empty())
+        .map(ToString::to_string)
+    {
+        let session = Sessions::new(&state.store)
+            .find_by_client_key_any_project(&key)
+            .await
+            .ok()
+            .flatten();
+        let resolved_session_id = session
+            .as_ref()
+            .map(|s| s.session_id.0.clone())
+            .or_else(|| claimed_session_id.clone());
+        let session_is_system = session
+            .as_ref()
+            .is_some_and(|s| s.tier == Tier::System.token());
+        let registered_system_fingerprint = match session
+            .as_ref()
+            .and_then(|sess| sess.agent_id.as_deref())
+        {
+            Some(agent_id) => {
+                super::system_identities::registered_fingerprint_for_agent(&state.store, agent_id)
+                    .await
+            }
+            None => None,
+        };
+        let has_registered_system_identity =
+            session_is_system || registered_system_fingerprint.is_some();
+        let class_inputs = VerifiedClassificationInputs {
+            is_gateway_forwarder,
+            is_mcp_hub_forwarder,
+            mcp_hub_plugin_id: hub_identity.as_ref().map(|h| h.plugin_id.as_str()),
+            has_registered_system_identity,
+            has_matched_agent_session: session.is_some() && !has_registered_system_identity,
+        };
+        let (verified_kind, basis) = classify_verified_sender_kind(&peer_creds, class_inputs);
+        let verified_via = classify_verified_via(&peer_creds, class_inputs).map(ToString::to_string);
+
+        let is_os_peer = matches!(
+            provenance,
+            PeerProvenance::UnixSocket { .. }
+                | PeerProvenance::WindowsNamedPipe { .. }
+                | PeerProvenance::Missing
+        );
+        if is_os_peer {
+            if let Some(ref sess) = session {
+                let runtime = nexus_store::repos::AgentRuntimes::new(&state.store)
+                    .find_by_runtime_id(&sess.session_id.0)
+                    .await
+                    .ok()
+                    .flatten();
+                let requirement = match runtime {
+                    Some(rt) if rt.active && rt.stopped_at.is_none() => match rt.runtime_process_ids()
+                    {
+                        Some(ids) => {
+                            let expected_start_ticks = state
+                                .session_key_proofs
+                                .root_start_ticks(&sess.session_id.0, ids.os_pid);
+                            let auxiliary_roots = state
+                                .session_key_proofs
+                                .auxiliary_root_processes(&sess.session_id.0);
+                            HandleBindingRequirement::LiveRoot {
+                                root_pid: ids.os_pid,
+                                expected_start_ticks,
+                                auxiliary_roots,
+                            }
+                        }
+                        None => HandleBindingRequirement::MissingOrStoppedRoot {
+                            session_id: sess.session_id.0.clone(),
+                        },
+                    },
+                    Some(_) => HandleBindingRequirement::MissingOrStoppedRoot {
+                        session_id: sess.session_id.0.clone(),
+                    },
+                    None if sess.transport.is_some() => {
+                        HandleBindingRequirement::MissingOrStoppedRoot {
+                            session_id: sess.session_id.0.clone(),
+                        }
+                    }
+                    None => HandleBindingRequirement::Unbound,
+                };
+                if let Err(denied) = verify_handle_binding_for_requirement(
+                    provenance,
+                    &requirement,
+                    forwarder_pid,
+                    allow_mcp_hub,
+                    hub_identity.as_ref(),
+                    probe,
+                ) {
+                    let enforced =
+                        denied.is_legacy_enforced(provenance) || policy.enforce_process_ancestry;
+                    audit.record_gate_event(
+                        enforced,
+                        denied.gap_name(),
+                        denied.reason_code(),
+                        &method_label,
+                        claimed_name.as_deref(),
+                        claimed_kind,
+                        verified_kind,
+                        basis,
+                        Some(&sess.session_id.0),
+                        &peer_creds,
+                    );
+                    if enforced {
+                        return Err((codes::UNAUTHORIZED, denied.message()));
+                    }
+                }
+
+                // T-1241 Slice 3: If this session belongs to an active registered system identity,
+                // verify its OS peer executable / script SHA-256 against the registered
+                // `SystemRecord.fingerprint`. A verified matching fingerprint authenticates the
+                // service/script without requiring a daemon-minted harness session key file; a
+                // mismatched process logs `would_deny` (or fails closed when `enforce_process_ancestry`
+                // is enabled).
+                let mut system_fingerprint_verified = false;
+                if !is_trusted_forwarder
+                    && matches!(
+                        provenance,
+                        PeerProvenance::UnixSocket { .. } | PeerProvenance::WindowsNamedPipe { .. }
+                    )
+                {
+                    if let Some((expected_path, expected_sha256)) =
+                        registered_system_fingerprint.as_ref()
+                    {
+                        match super::process_identity::verify_peer_system_fingerprint(
+                            expected_path,
+                            expected_sha256,
+                            &peer_creds,
+                            probe,
+                        ) {
+                            super::process_identity::SystemFingerprintVerification::Matched => {
+                                system_fingerprint_verified = true;
+                            }
+                            super::process_identity::SystemFingerprintVerification::Mismatch {
+                                reason,
+                            } => {
+                                audit.record_gate_event(
+                                    policy.enforce_process_ancestry,
+                                    "process_ancestry",
+                                    "system_identity_fingerprint_mismatch",
+                                    &method_label,
+                                    claimed_name.as_deref(),
+                                    claimed_kind,
+                                    verified_kind,
+                                    reason,
+                                    Some(&sess.session_id.0),
+                                    &peer_creds,
+                                );
+                                if policy.enforce_process_ancestry {
+                                    return Err((
+                                        codes::UNAUTHORIZED,
+                                        format!(
+                                            "system identity process fingerprint mismatch ({reason})"
+                                        ),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Session key proof audit / enforcement on direct OS connections (never forwarders
+                // and never registered system identities already verified by OS binary/script hash).
+                if !is_trusted_forwarder
+                    && !system_fingerprint_verified
+                    && matches!(
+                        provenance,
+                        PeerProvenance::UnixSocket { .. } | PeerProvenance::WindowsNamedPipe { .. }
+                    )
+                {
+                    if state.session_key_proofs.has_registered_key(&sess.session_id.0) {
+                        if let Err(denied) = state.session_key_proofs.verify_proof(
+                            &sess.session_id.0,
+                            &key,
+                            &request.request_id,
+                            daemon_boot_id,
+                            key_proof,
+                            now(),
+                        ) {
+                            audit.record_gate_event(
+                                policy.enforce_session_key_proof,
+                                "session_key_proof",
+                                denied.reason_code(),
+                                &method_label,
+                                claimed_name.as_deref(),
+                                claimed_kind,
+                                verified_kind,
+                                basis,
+                                Some(&sess.session_id.0),
+                                &peer_creds,
+                            );
+                            if policy.enforce_session_key_proof {
+                                return Err((codes::UNAUTHORIZED, denied.message()));
+                            }
+                        }
+                    } else if key_proof.is_none() {
+                        audit.record_gate_event(
+                            policy.enforce_session_key_proof,
+                            "session_key_proof",
+                            "bare_client_key_without_session_proof",
+                            &method_label,
+                            claimed_name.as_deref(),
+                            claimed_kind,
+                            verified_kind,
+                            basis,
+                            Some(&sess.session_id.0),
+                            &peer_creds,
+                        );
+                        if policy.enforce_session_key_proof {
+                            return Err((
+                                codes::UNAUTHORIZED,
+                                HandleBindingDenied::KeyProofMissing.message(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // T-1917 Slice 1 + Slice 3: verify client-key ticket against the signed session mint ledger.
+        // Log-only (`auth.mint.would_deny`) while both `enforce_session_mint` and
+        // `enforce_fork_isolation` are false; fail closed on `enforce_session_mint`, or cap
+        // unminted sessions to the lowest tier when `enforce_fork_isolation` is enabled.
+        let mut unminted_lowest_tier = false;
+        if let Some(ref sess) = session {
+            match super::session_mint::verify_caller_ticket(&state.store, &sess.session_id.0, &key)
+                .await
+            {
+                Ok(super::session_mint::MintTicketStatus::Valid { .. }) => {}
+                Ok(super::session_mint::MintTicketStatus::Unminted) => {
+                    audit.record_mint_event(
+                        policy.enforce_session_mint,
+                        "unminted_session",
+                        &method_label,
+                        claimed_name.as_deref(),
+                        claimed_kind,
+                        verified_kind,
+                        basis,
+                        Some(&sess.session_id.0),
+                        &peer_creds,
+                    );
+                    if policy.enforce_session_mint {
+                        return Err((
+                            codes::UNAUTHORIZED,
+                            format!(
+                                "session '{}' has no verified Nexus session mint",
+                                sess.session_id.0
+                            ),
+                        ));
+                    }
+                    if policy.enforce_fork_isolation {
+                        unminted_lowest_tier = true;
+                        if let Some(caller) = request.caller.as_mut() {
+                            if caller.tier == Tier::Admin {
+                                caller.tier = Tier::Agent;
+                            }
+                        }
+                        tracing::warn!(
+                            target: nexus_common::STRUCTURED_EVENT_TARGET,
+                            event = "auth.mint.unminted_capped_lowest_tier",
+                            session_id = %sess.session_id.0,
+                            method = %method_label,
+                            "unminted session capped at lowest tier (enforce_fork_isolation=true)"
+                        );
+                    }
+                }
+                Ok(super::session_mint::MintTicketStatus::Retired { mint_id, .. }) => {
+                    audit.record_mint_event(
+                        policy.enforce_session_mint,
+                        "retired_session_mint",
+                        &method_label,
+                        claimed_name.as_deref(),
+                        claimed_kind,
+                        verified_kind,
+                        basis,
+                        Some(&sess.session_id.0),
+                        &peer_creds,
+                    );
+                    if policy.enforce_session_mint {
+                        return Err((
+                            codes::UNAUTHORIZED,
+                            format!(
+                                "session mint '{mint_id}' is retired; its ticket is no longer valid"
+                            ),
+                        ));
+                    }
+                }
+                Ok(super::session_mint::MintTicketStatus::TicketMismatch { mint_id }) => {
+                    audit.record_mint_event(
+                        policy.enforce_session_mint,
+                        "mint_ticket_mismatch",
+                        &method_label,
+                        claimed_name.as_deref(),
+                        claimed_kind,
+                        verified_kind,
+                        basis,
+                        Some(&sess.session_id.0),
+                        &peer_creds,
+                    );
+                    if policy.enforce_session_mint {
+                        return Err((
+                            codes::UNAUTHORIZED,
+                            format!("client key ticket does not match session mint '{mint_id}'"),
+                        ));
+                    }
+                }
+                Ok(super::session_mint::MintTicketStatus::InvalidMint { mint_id, reason }) => {
+                    audit.record_mint_event(
+                        policy.enforce_session_mint,
+                        "invalid_session_mint",
+                        &method_label,
+                        claimed_name.as_deref(),
+                        claimed_kind,
+                        verified_kind,
+                        basis,
+                        Some(&sess.session_id.0),
+                        &peer_creds,
+                    );
+                    if policy.enforce_session_mint {
+                        return Err((
+                            codes::UNAUTHORIZED,
+                            format!("session mint '{mint_id}' failed verification: {reason}"),
+                        ));
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        session_id = %sess.session_id.0,
+                        "session mint verification store error"
+                    );
+                    audit.record_mint_event(
+                        policy.enforce_session_mint,
+                        "mint_verification_error",
+                        &method_label,
+                        claimed_name.as_deref(),
+                        claimed_kind,
+                        verified_kind,
+                        basis,
+                        Some(&sess.session_id.0),
+                        &peer_creds,
+                    );
+                    if policy.enforce_session_mint {
+                        return Err((
+                            codes::INTERNAL_ERROR,
+                            "session mint verification failed (fail-closed)".to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+
+        let mut ctx = VerifiedIpcIdentityContext {
+            unminted_lowest_tier,
+            ..VerifiedIpcIdentityContext::default()
+        };
+        if !is_trusted_forwarder {
+            if let Some(caller) = request.caller.as_mut() {
+                if let Some(verified_contract_kind) =
+                    provenance_kind_mismatch(caller.kind, verified_kind)
+                {
+                    audit.record_provenance_event(
+                        policy.enforce_provenance_kind,
+                        &method_label,
+                        claimed_name.as_deref(),
+                        caller.kind,
+                        verified_kind,
+                        basis,
+                        resolved_session_id.as_deref(),
+                        &peer_creds,
+                    );
+                    if policy.enforce_provenance_kind {
+                        caller.kind = verified_contract_kind;
+                        if verified_kind == VerifiedSenderKind::System && caller.tier == Tier::Admin
+                        {
+                            caller.tier = Tier::System;
+                        }
+                    }
+                }
+            }
+            if policy.enforce_provenance_kind {
+                ctx.provenance = Some(nexus_contracts::VerifiedMessageProvenance {
+                    kind: verified_kind.to_contract_kind(),
+                    via: verified_via,
+                    node: Some("local".to_string()),
+                });
+            }
+        } else if is_mcp_hub_forwarder && policy.enforce_provenance_kind {
+            ctx.provenance = Some(nexus_contracts::VerifiedMessageProvenance {
+                kind: None,
+                via: hub_identity.as_ref().map(|h| h.plugin_id.clone()),
+                node: Some("local".to_string()),
+            });
+        }
+        return Ok(ctx);
+    }
+
+    // Non-operator, non-client-key caller over a direct OS socket/pipe: still audit sender-kind
+    // provenance so no caller can spoof kind/tier on the wire undetected.
+    let mut ctx = VerifiedIpcIdentityContext::default();
+    if !is_trusted_forwarder {
+        if let Some(caller) = request.caller.as_mut() {
+            let class_inputs = VerifiedClassificationInputs {
+                is_gateway_forwarder,
+                is_mcp_hub_forwarder,
+                mcp_hub_plugin_id: hub_identity.as_ref().map(|h| h.plugin_id.as_str()),
+                has_registered_system_identity: false,
+                has_matched_agent_session: false,
+            };
+            let (verified_kind, basis) = classify_verified_sender_kind(&peer_creds, class_inputs);
+            let verified_via =
+                classify_verified_via(&peer_creds, class_inputs).map(ToString::to_string);
+            if let Some(verified_contract_kind) =
+                provenance_kind_mismatch(caller.kind, verified_kind)
+            {
+                audit.record_provenance_event(
+                    policy.enforce_provenance_kind,
+                    &method_label,
+                    claimed_name.as_deref(),
+                    caller.kind,
+                    verified_kind,
+                    basis,
+                    claimed_session_id.as_deref(),
+                    &peer_creds,
+                );
+                if policy.enforce_provenance_kind {
+                    caller.kind = verified_contract_kind;
+                    if verified_kind == VerifiedSenderKind::System && caller.tier == Tier::Admin {
+                        caller.tier = Tier::System;
+                    }
+                }
+            }
+            if policy.enforce_provenance_kind {
+                ctx.provenance = Some(nexus_contracts::VerifiedMessageProvenance {
+                    kind: verified_kind.to_contract_kind(),
+                    via: verified_via,
+                    node: Some("local".to_string()),
+                });
+            }
+        }
+    }
+
+    Ok(ctx)
+}
+
+async fn handle_request_inner(
+    state: &AppState,
+    expected_token: &str,
+    mut request: DaemonIpcRequest,
+    provenance: &PeerProvenance,
+    probe: &dyn ProcessProvenanceProbe,
     boot_secrets: Option<&DaemonIpcBootSecrets>,
+    key_proof: Option<&SessionKeyProof>,
 ) -> DaemonIpcResponse {
     let request_id = request.request_id.clone();
     if request.version != DAEMON_IPC_PROTOCOL_VERSION {
@@ -970,26 +1834,23 @@ async fn handle_request_inner(
             "stale or invalid daemon IPC token",
         );
     }
-    if request
-        .caller
-        .as_ref()
-        .is_some_and(is_local_operator_or_gateway_owner)
+    let daemon_boot_id = boot_secrets
+        .map(|s| s.daemon_boot_id.as_str())
+        .unwrap_or("");
+    let verified_ctx = match Box::pin(verify_request_process_identity(
+        state,
+        &mut request,
+        daemon_boot_id,
+        key_proof,
+        provenance,
+        probe,
+        true,
+    ))
+    .await
     {
-        if let Err(denial) = verify_operator_provenance_with_probe(provenance, probe) {
-            return failure(request_id, codes::UNAUTHORIZED, denial.message());
-        }
-    } else if let Some(key) = request
-        .caller
-        .as_ref()
-        .and_then(|caller| caller.client_key.as_deref())
-        .filter(|key| !key.is_empty())
-    {
-        if let Err(denied) =
-            Box::pin(enforce_handle_binding(state, key, provenance, probe, true)).await
-        {
-            return failure(request_id, codes::UNAUTHORIZED, denied.message());
-        }
-    }
+        Ok(ctx) => ctx,
+        Err((code, reason)) => return failure(request_id, code, reason),
+    };
 
     match request.call {
         DaemonIpcCall::Command {
@@ -1003,6 +1864,7 @@ async fn handle_request_inner(
                 request_id,
                 request.caller,
                 provenance,
+                verified_ctx,
                 command_id,
                 kind,
                 params,
@@ -1015,16 +1877,19 @@ async fn handle_request_inner(
             kind,
             params,
             idempotency_key,
+            retry_failed,
         } => {
             handle_enqueue_boxed(
                 state,
                 request_id,
                 request.caller,
                 provenance,
+                verified_ctx,
                 command_id,
                 kind,
                 params,
                 idempotency_key,
+                retry_failed,
             )
             .await
         }
@@ -1033,6 +1898,9 @@ async fn handle_request_inner(
                 state,
                 request_id,
                 request.caller,
+                verified_ctx.daemon_stamped_system_caller,
+                provenance,
+                probe,
                 method,
                 params,
                 boot_secrets,
@@ -1049,6 +1917,7 @@ fn handle_command_boxed<'a>(
     request_id: String,
     caller: Option<DaemonIpcCaller>,
     provenance: &'a PeerProvenance,
+    verified_ctx: VerifiedIpcIdentityContext,
     command_id: String,
     kind: String,
     params: Value,
@@ -1059,6 +1928,7 @@ fn handle_command_boxed<'a>(
         request_id,
         caller,
         provenance,
+        verified_ctx,
         command_id,
         kind,
         params,
@@ -1073,28 +1943,36 @@ fn handle_enqueue_boxed<'a>(
     request_id: String,
     caller: Option<DaemonIpcCaller>,
     provenance: &'a PeerProvenance,
+    verified_ctx: VerifiedIpcIdentityContext,
     command_id: String,
     kind: String,
     params: Value,
     idempotency_key: Option<String>,
+    retry_failed: bool,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = DaemonIpcResponse> + Send + 'a>> {
     Box::pin(handle_enqueue(
         state,
         request_id,
         caller,
         provenance,
+        verified_ctx,
         command_id,
         kind,
         params,
         idempotency_key,
+        retry_failed,
     ))
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn handle_query_boxed<'a>(
     state: &'a AppState,
     request_id: String,
     caller: Option<DaemonIpcCaller>,
+    daemon_stamped_system_caller: bool,
+    provenance: &'a PeerProvenance,
+    probe: &'a dyn ProcessProvenanceProbe,
     method: String,
     params: Value,
     boot_secrets: Option<&'a DaemonIpcBootSecrets>,
@@ -1103,6 +1981,9 @@ fn handle_query_boxed<'a>(
         state,
         request_id,
         caller,
+        daemon_stamped_system_caller,
+        provenance,
+        probe,
         method,
         params,
         boot_secrets,
@@ -1110,21 +1991,25 @@ fn handle_query_boxed<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn handle_enqueue(
     state: &AppState,
     request_id: String,
     caller: Option<DaemonIpcCaller>,
     provenance: &PeerProvenance,
+    verified_ctx: VerifiedIpcIdentityContext,
     command_id: String,
     kind: String,
     params: Value,
     idempotency_key: Option<String>,
+    retry_failed: bool,
 ) -> DaemonIpcResponse {
     let (row, caller_validated_boot_epoch, caller_device_authority_json) =
         match command_row_for_acceptance(
             state,
             caller,
             provenance,
+            verified_ctx,
             command_id,
             kind,
             params,
@@ -1136,11 +2021,12 @@ async fn handle_enqueue(
             Err(error) => return store_failure(request_id, error),
         };
     let commands = CommandIntents::new(&state.store);
-    let durable_command_id = match insert_before_shutdown_fence(
+    let durable_command_id = match insert_before_shutdown_fence_with_retry(
         state,
         row,
         caller_validated_boot_epoch.as_deref(),
         caller_device_authority_json.as_deref(),
+        retry_failed,
     )
     .await
     {
@@ -1158,6 +2044,11 @@ async fn handle_enqueue(
         }
         Err(error) => return store_failure(request_id, error.to_contract_error()),
     };
+    if retry_failed {
+        if let Some(session_id) = receipt.session_id.as_deref() {
+            state.clear_prompt_retry_hold(&SessionId(session_id.to_string()));
+        }
+    }
     DaemonIpcResponse::success(
         request_id,
         json!({
@@ -1171,10 +2062,14 @@ async fn handle_enqueue(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_query(
     state: &AppState,
     request_id: String,
     caller: Option<DaemonIpcCaller>,
+    daemon_stamped_system_caller: bool,
+    provenance: &PeerProvenance,
+    probe: &dyn ProcessProvenanceProbe,
     method: String,
     params: Value,
     boot_secrets: Option<&DaemonIpcBootSecrets>,
@@ -1214,10 +2109,13 @@ async fn handle_query(
         );
     }
     if method.starts_with(super::system_identities::METHOD_PREFIX) {
-        // T-898: system identities are created and controlled only with local operator proof.
+        // T-898 / T-1225: system identities are created and registered only with local operator proof.
         // T-1296: a privileged agent may list, show, revoke and restore them (operator authority);
-        // `ensure` mints a credential for another identity and stays with the operator.
-        let operator_only = method == "local.system.ensure";
+        // `ensure` and `register` create/modify system identities and stay with the operator.
+        let operator_only = matches!(
+            method.as_str(),
+            "local.system.ensure" | "local.system.register"
+        );
         let authorized = if operator_only {
             caller.as_ref().is_some_and(is_local_operator)
         } else {
@@ -1262,6 +2160,181 @@ async fn handle_query(
     }
     if local_bridge::is_local_bridge_method(&method) {
         return local_bridge::handle_query(state, request_id, caller, &method, params).await;
+    }
+    if method == "local.auth.identity_audit" {
+        if !caller
+            .as_ref()
+            .is_some_and(is_local_operator_or_gateway_service)
+        {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                "local.auth.identity_audit requires local operator or gateway service authority",
+            );
+        }
+        let limit = params
+            .get("limit")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(100);
+        let policy = *state
+            .process_identity_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let snapshot = state.process_identity_auditor.snapshot(limit);
+        return DaemonIpcResponse::success(
+            request_id,
+            json!({
+                "policy": policy,
+                "envOverrides": super::process_identity::ProcessIdentityPolicy::env_overrides(),
+                "activeSessionKeys": state.session_key_proofs.active_key_count(),
+                "trackedRootProcesses": state.session_key_proofs.tracked_root_count(),
+                "counts": snapshot.counts,
+                "events": snapshot.events,
+            }),
+        );
+    }
+    if method == "local.mint.force_head" {
+        if !caller
+            .as_ref()
+            .is_some_and(is_local_operator_or_gateway_owner)
+        {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                "local.mint.force_head requires Lens local operator click authority (agents, scripts, CLI, and gateway service are forbidden)",
+            );
+        }
+        return handle_local_mint_force_head(state, request_id, &params).await;
+    }
+    if method.starts_with("local.mint.") {
+        if !caller
+            .as_ref()
+            .is_some_and(is_local_operator_or_gateway_service)
+        {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                format!("{method} requires local operator or gateway service authority"),
+            );
+        }
+        return handle_local_mint_query(state, request_id, &method, &params).await;
+    }
+    if method == "local.auth.identity_policy.get" {
+        if !caller
+            .as_ref()
+            .is_some_and(is_local_operator_or_gateway_service)
+        {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                "local.auth.identity_policy.get requires local operator or gateway service authority",
+            );
+        }
+        let policy = *state
+            .process_identity_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        return DaemonIpcResponse::success(
+            request_id,
+            json!({
+                "policy": policy,
+                "envOverrides": super::process_identity::ProcessIdentityPolicy::env_overrides(),
+            }),
+        );
+    }
+    if method == "local.auth.identity_policy.set" {
+        if !caller
+            .as_ref()
+            .is_some_and(is_local_operator_or_gateway_service)
+        {
+            return failure(
+                request_id,
+                codes::FORBIDDEN,
+                "local.auth.identity_policy.set requires local operator or gateway service authority",
+            );
+        }
+        let patch: super::process_identity::ProcessIdentityPolicyPatch =
+            match serde_json::from_value(params) {
+                Ok(p) => p,
+                Err(error) => {
+                    return failure(
+                        request_id,
+                        codes::INVALID_PARAMS,
+                        format!("invalid identity policy patch: {error}"),
+                    );
+                }
+            };
+        if patch.is_empty() {
+            return failure(
+                request_id,
+                codes::INVALID_PARAMS,
+                "identity policy patch must specify at least one enforcement switch",
+            );
+        }
+        let current = *state
+            .process_identity_policy
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        // Rules: approvals (enabling enforcement switches) are Lens clicks only (via the
+        // verified local Gateway forwarder). Disabling switches (emergency off-switch) remains
+        // available to the local operator so lockout is impossible.
+        let is_os_peer = matches!(
+            provenance,
+            PeerProvenance::UnixSocket { .. }
+                | PeerProvenance::WindowsNamedPipe { .. }
+                | PeerProvenance::Missing
+        );
+        if is_os_peer && patch.enables_any(&current) {
+            let forwarder_pid = super::handle_binding::gateway_pid(state.nexus_home_path());
+            let peer_pid = match provenance {
+                PeerProvenance::UnixSocket { pid, .. }
+                | PeerProvenance::WindowsNamedPipe { pid } => *pid,
+                _ => None,
+            };
+            let is_gateway = peer_pid.is_some_and(|pid| {
+                super::handle_binding::is_verified_gateway_peer(pid, forwarder_pid, probe)
+            });
+            if !is_gateway {
+                return failure(
+                    request_id,
+                    codes::FORBIDDEN,
+                    "enabling enforcement switches requires Lens approval via Gateway; direct CLI callers may only inspect or disable switches",
+                );
+            }
+        }
+        let updated = patch.apply(current);
+        if let Err(error) = updated.save_atomic(state.nexus_home_path()) {
+            return failure(
+                request_id,
+                codes::INTERNAL_ERROR,
+                format!("failed to persist process identity policy: {error}"),
+            );
+        }
+        {
+            let mut guard = state
+                .process_identity_policy
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard = updated;
+        }
+        tracing::warn!(
+            target: "nexus::auth",
+            enforce_process_ancestry = updated.enforce_process_ancestry,
+            enforce_session_key_proof = updated.enforce_session_key_proof,
+            enforce_operator_tty = updated.enforce_operator_tty,
+            enforce_provenance_kind = updated.enforce_provenance_kind,
+            "auth.identity.policy_changed"
+        );
+        return DaemonIpcResponse::success(
+            request_id,
+            json!({
+                "policy": updated,
+                "previous": current,
+                "persisted": true,
+                "envOverrides": super::process_identity::ProcessIdentityPolicy::env_overrides(),
+            }),
+        );
     }
     if method == "local.daemon.shutdown" {
         if !caller.as_ref().is_some_and(is_local_operator) {
@@ -1375,6 +2448,27 @@ async fn handle_query(
     ) {
         return handle_local_terminal_query(state, request_id, caller, &method, &params).await;
     }
+    if method == "whoami" && daemon_stamped_system_caller {
+        if let Some(caller) = caller {
+            return DaemonIpcResponse::success(
+                request_id,
+                serde_json::to_value(Whoami {
+                    agent_id: caller.agent_id.map(AgentId),
+                    name: caller.name,
+                    session_id: SessionId(
+                        caller
+                            .session_id
+                            .unwrap_or_else(|| "sys:unknown".to_string()),
+                    ),
+                    role: Some("system".to_string()),
+                    tier: Tier::System,
+                    project: caller.project,
+                    presence: Presence::Online,
+                })
+                .unwrap_or(Value::Null),
+            );
+        }
+    }
     if method == "whoami"
         && caller
             .as_ref()
@@ -1410,6 +2504,23 @@ async fn handle_query(
         .map(|c| c.kind);
     let (caller, registered) = match caller {
         None => (None, None),
+        Some(evidence) if daemon_stamped_system_caller => (
+            Some(Caller {
+                agent_id: evidence.agent_id.map(AgentId),
+                session: SessionId(
+                    evidence
+                        .session_id
+                        .unwrap_or_else(|| "sys:unknown".to_string()),
+                ),
+                name: evidence.name.unwrap_or_else(|| "system".to_string()),
+                project: evidence.project,
+                tier: Tier::System,
+                locality: Locality::Local,
+                access: None,
+                principal_id: None,
+            }),
+            None,
+        ),
         Some(caller) if is_local_operator(&caller) => (
             Some(Caller {
                 agent_id: None,
@@ -2617,6 +3728,7 @@ async fn handle_local_daemon_status_query(
                     | Some("paused")
                     | Some("not_responding")
                     | Some("needs_setup")
+                    | Some("quota_exhausted")
             )
         })
         .filter_map(|row| {
@@ -3078,7 +4190,7 @@ async fn handle_local_caller_resolve_query(
             };
             let sender_kind = match kind {
                 Kind::Human => "user",
-                Kind::App => "system",
+                Kind::System | Kind::App | Kind::Notification => "system",
                 Kind::Agent => {
                     if resolved.tier == Tier::System {
                         "system"
@@ -3086,7 +4198,6 @@ async fn handle_local_caller_resolve_query(
                         "agent"
                     }
                 }
-                Kind::Notification => "system",
             };
             DaemonIpcResponse::success(
                 request_id,
@@ -3592,6 +4703,7 @@ async fn handle_command(
     request_id: String,
     caller: Option<DaemonIpcCaller>,
     provenance: &PeerProvenance,
+    verified_ctx: VerifiedIpcIdentityContext,
     command_id: String,
     kind: String,
     params: Value,
@@ -3602,6 +4714,7 @@ async fn handle_command(
             state,
             caller,
             provenance,
+            verified_ctx,
             command_id.clone(),
             kind.clone(),
             params,
@@ -3685,6 +4798,23 @@ async fn insert_before_shutdown_fence(
     caller_validated_boot_epoch: Option<&str>,
     caller_device_authority_json: Option<&str>,
 ) -> Result<String, ContractError> {
+    insert_before_shutdown_fence_with_retry(
+        state,
+        row,
+        caller_validated_boot_epoch,
+        caller_device_authority_json,
+        false,
+    )
+    .await
+}
+
+async fn insert_before_shutdown_fence_with_retry(
+    state: &AppState,
+    row: NewCommandIntent,
+    caller_validated_boot_epoch: Option<&str>,
+    caller_device_authority_json: Option<&str>,
+    retry_failed: bool,
+) -> Result<String, ContractError> {
     let _ingress_guard = state.store.write_lock().lock_owned().await;
     if state.command_worker_is_shutting_down() {
         return Err(ContractError {
@@ -3700,18 +4830,14 @@ async fn insert_before_shutdown_fence(
             .map_err(|error| error.to_contract_error());
     }
     match (row.kind.as_str(), caller_validated_boot_epoch) {
-        (nexus_store::command_kinds::harness::PROMPT, Some(boot_epoch)) => {
+        (nexus_store::command_kinds::harness::PROMPT, boot_epoch) => {
             commands
-                .insert_pending_or_resume_bounded_session_prompt_with_validated_caller(
+                .insert_pending_or_resume_bounded_session_prompt_with_retry(
                     row,
                     MAX_PENDING_SESSION_PROMPTS,
                     boot_epoch,
+                    retry_failed,
                 )
-                .await
-        }
-        (nexus_store::command_kinds::harness::PROMPT, None) => {
-            commands
-                .insert_pending_or_resume_bounded_session_prompt(row, MAX_PENDING_SESSION_PROMPTS)
                 .await
         }
         (_, Some(boot_epoch)) => {
@@ -3724,15 +4850,30 @@ async fn insert_before_shutdown_fence(
     .map_err(|error| error.to_contract_error())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn command_row_for_acceptance(
     state: &AppState,
     caller: Option<DaemonIpcCaller>,
     provenance: &PeerProvenance,
+    verified_ctx: VerifiedIpcIdentityContext,
     command_id: String,
     kind: String,
-    params: Value,
+    mut params: Value,
     idempotency_key: Option<String>,
 ) -> Result<(NewCommandIntent, Option<String>, Option<String>), ContractError> {
+    if let Some(ref verified_prov) = verified_ctx.provenance {
+        if matches!(
+            kind.as_str(),
+            nexus_store::command_kinds::message_post::SEND
+                | nexus_store::command_kinds::notification::SEND
+        ) {
+            if let Some(obj) = params.as_object_mut() {
+                if let Ok(val) = serde_json::to_value(verified_prov) {
+                    obj.insert(DAEMON_PROVENANCE_PARAM_KEY.to_string(), val);
+                }
+            }
+        }
+    }
     if matches!(
         kind.as_str(),
         nexus_store::command_kinds::harness::PROMPT
@@ -3795,6 +4936,22 @@ async fn command_row_for_acceptance(
             command_row(Some(canonical), command_id, kind, params, idempotency_key),
             None,
             Some(device_authority_json),
+        ));
+    }
+    if verified_ctx.daemon_stamped_system_caller {
+        let boot_epoch = DaemonState::new(&state.store)
+            .boot_epoch()
+            .await
+            .map_err(|error| error.to_contract_error())?
+            .filter(|epoch| !epoch.is_empty())
+            .ok_or_else(|| ContractError {
+                code: codes::INTERNAL_ERROR,
+                message: "daemon boot epoch is unavailable at command acceptance".into(),
+            })?;
+        return Ok((
+            command_row(Some(evidence), command_id, kind, params, idempotency_key),
+            Some(boot_epoch),
+            None,
         ));
     }
     if !command_requires_registered_caller(&kind)
@@ -4026,6 +5183,465 @@ fn session_queue_failure(request_id: String, error: nexus_common::NexusError) ->
     )
 }
 
+async fn handle_local_mint_query(
+    state: &AppState,
+    request_id: String,
+    method: &str,
+    params: &Value,
+) -> DaemonIpcResponse {
+    let repo = nexus_store::repos::SessionMints::new(&state.store);
+    let cp_repo = nexus_store::repos::SessionMintCheckpoints::new(&state.store);
+    match method {
+        "local.mint.show" => {
+            let session_id = params
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mint_id = params
+                .get("mintId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let found = match (session_id, mint_id) {
+                (Some(sid), _) => repo.find_by_session_id(sid).await,
+                (None, Some(mid)) => repo.find_by_mint_id(mid).await,
+                (None, None) => {
+                    return failure(
+                        request_id,
+                        codes::INVALID_PARAMS,
+                        "local.mint.show requires sessionId or mintId",
+                    );
+                }
+            };
+            match found {
+                Ok(Some(mint)) => {
+                    let verification = match super::session_mint::verify_mint_record(&mint) {
+                        Ok(()) => json!({ "valid": true }),
+                        Err(err) => json!({ "valid": false, "error": err }),
+                    };
+                    DaemonIpcResponse::success(
+                        request_id,
+                        json!({
+                            "mint": mint,
+                            "archived": false,
+                            "verification": verification,
+                        }),
+                    )
+                }
+                Ok(None) => {
+                    let archived = match (session_id, mint_id) {
+                        (Some(sid), _) => cp_repo.find_archived_by_session_id(sid).await,
+                        (None, Some(mid)) => cp_repo.find_archived_by_mint_id(mid).await,
+                        (None, None) => Ok(None),
+                    };
+                    match archived {
+                        Ok(Some(row)) => {
+                            let verification =
+                                match super::session_mint::verify_mint_record(&row.mint) {
+                                    Ok(()) => json!({ "valid": true }),
+                                    Err(err) => json!({ "valid": false, "error": err }),
+                                };
+                            DaemonIpcResponse::success(
+                                request_id,
+                                json!({
+                                    "mint": row.mint,
+                                    "archived": true,
+                                    "checkpointId": row.checkpoint_id,
+                                    "leafIndex": row.leaf_index,
+                                    "archivedAtMs": row.archived_at_ms,
+                                    "verification": verification,
+                                }),
+                            )
+                        }
+                        Ok(None) => {
+                            failure(request_id, codes::NOT_FOUND, "session mint not found")
+                        }
+                        Err(error) => store_failure(request_id, error.to_contract_error()),
+                    }
+                }
+                Err(error) => store_failure(request_id, error.to_contract_error()),
+            }
+        }
+        "local.mint.chain" => {
+            let Some(agent_id) = params
+                .get("agentId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return failure(
+                    request_id,
+                    codes::INVALID_PARAMS,
+                    "local.mint.chain requires agentId",
+                );
+            };
+            let limit = params
+                .get("limit")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(200);
+            let identity_key = match repo.get_identity_key(agent_id).await {
+                Ok(v) => v,
+                Err(e) => return store_failure(request_id, e.to_contract_error()),
+            };
+            let head = match repo.get_head(agent_id).await {
+                Ok(v) => v,
+                Err(e) => return store_failure(request_id, e.to_contract_error()),
+            };
+            let checkpoints = match cp_repo.list_checkpoints(agent_id).await {
+                Ok(v) => v,
+                Err(e) => return store_failure(request_id, e.to_contract_error()),
+            };
+            let mints = match repo.list_for_agent(agent_id, limit).await {
+                Ok(v) => v,
+                Err(e) => return store_failure(request_id, e.to_contract_error()),
+            };
+            DaemonIpcResponse::success(
+                request_id,
+                serde_json::to_value(super::session_mint::MintChainSnapshot {
+                    agent_id: agent_id.to_string(),
+                    identity_key,
+                    head,
+                    checkpoints,
+                    mints,
+                })
+                .unwrap_or(Value::Null),
+            )
+        }
+        "local.mint.verify" => {
+            let Some(agent_id) = params
+                .get("agentId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return failure(
+                    request_id,
+                    codes::INVALID_PARAMS,
+                    "local.mint.verify requires agentId",
+                );
+            };
+            match super::session_mint::verify_agent_chain(&state.store, agent_id).await {
+                Ok(report) => DaemonIpcResponse::success(
+                    request_id,
+                    serde_json::to_value(report).unwrap_or(Value::Null),
+                ),
+                Err(error) => store_failure(request_id, error.to_contract_error()),
+            }
+        }
+        "local.mint.status" => {
+            let summary = match repo.ledger_summary().await {
+                Ok(v) => v,
+                Err(error) => return store_failure(request_id, error.to_contract_error()),
+            };
+            let policy = *state
+                .process_identity_policy
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            let report = super::session_mint::MintStatusReport {
+                enforce_session_mint: policy.enforce_session_mint,
+                enforce_session_succession: policy.enforce_session_succession,
+                enforce_fork_isolation: policy.enforce_fork_isolation,
+                operator_session_pubkey: state.session_mints.operator_session_pubkey(),
+                summary,
+            };
+            DaemonIpcResponse::success(
+                request_id,
+                serde_json::to_value(report).unwrap_or(Value::Null),
+            )
+        }
+        "local.mint.lineage" => {
+            let Some(agent_id) = params
+                .get("agentId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return failure(
+                    request_id,
+                    codes::INVALID_PARAMS,
+                    "local.mint.lineage requires agentId",
+                );
+            };
+            match super::session_mint::inspect_agent_lineage(&state.store, agent_id).await {
+                Ok(report) => DaemonIpcResponse::success(
+                    request_id,
+                    serde_json::to_value(report).unwrap_or(Value::Null),
+                ),
+                Err(error) => store_failure(request_id, error.to_contract_error()),
+            }
+        }
+        "local.mint.classify_copy" => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct ClassifyCopyParams {
+                original_agent_id: String,
+                candidate_session_id: String,
+                harness: String,
+                original_alive: bool,
+                #[serde(default)]
+                continuity_kind: Option<String>,
+                #[serde(default)]
+                presented_continuity_point: Option<String>,
+                #[serde(default)]
+                expected_last_continuity_point: Option<String>,
+                #[serde(default)]
+                client_key: Option<String>,
+                #[serde(default)]
+                fork_name_hint: Option<String>,
+            }
+            let req: ClassifyCopyParams = match serde_json::from_value(params.clone()) {
+                Ok(v) => v,
+                Err(err) => {
+                    return failure(
+                        request_id,
+                        codes::INVALID_PARAMS,
+                        format!("invalid local.mint.classify_copy params: {err}"),
+                    );
+                }
+            };
+            let continuity_kind = match req.continuity_kind.as_deref() {
+                Some(raw) => match nexus_store::repos::MintContinuityKind::parse(raw) {
+                    Ok(k) => k,
+                    Err(err) => return store_failure(request_id, err.to_contract_error()),
+                },
+                None => nexus_store::repos::MintContinuityKind::None,
+            };
+            let policy = *state
+                .process_identity_policy
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            match state
+                .session_mints
+                .classify_copy_or_adopt(
+                    &state.store,
+                    super::session_mint::CopyClassificationInput {
+                        original_agent_id: req.original_agent_id,
+                        candidate_session_id: req.candidate_session_id,
+                        harness: req.harness,
+                        original_alive: req.original_alive,
+                        continuity_kind,
+                        presented_continuity_point: req.presented_continuity_point,
+                        expected_last_continuity_point: req.expected_last_continuity_point,
+                        client_key: req.client_key,
+                        fork_name_hint: req.fork_name_hint,
+                        minted_at_ms: None,
+                    },
+                    policy.enforce_session_succession,
+                    policy.enforce_fork_isolation,
+                )
+                .await
+            {
+                Ok(outcome) => DaemonIpcResponse::success(
+                    request_id,
+                    serde_json::to_value(outcome).unwrap_or(Value::Null),
+                ),
+                Err(error) => store_failure(request_id, error.to_contract_error()),
+            }
+        }
+        "local.mint.checkpoint" => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct CheckpointParams {
+                agent_id: String,
+                #[serde(default)]
+                keep_recent: Option<usize>,
+                #[serde(default)]
+                older_than_ms: Option<i64>,
+                #[serde(default)]
+                max_mints: Option<usize>,
+            }
+            let req: CheckpointParams = match serde_json::from_value(params.clone()) {
+                Ok(v) => v,
+                Err(err) => {
+                    return failure(
+                        request_id,
+                        codes::INVALID_PARAMS,
+                        format!("invalid local.mint.checkpoint params: {err}"),
+                    );
+                }
+            };
+            match super::session_mint_checkpoint::create_checkpoint(
+                &state.store,
+                &state.session_mints,
+                super::session_mint_checkpoint::CreateCheckpointInput {
+                    agent_id: req.agent_id,
+                    keep_recent: req.keep_recent,
+                    older_than_ms: req.older_than_ms,
+                    max_mints: req.max_mints,
+                    created_at_ms: None,
+                },
+            )
+            .await
+            {
+                Ok(outcome) => DaemonIpcResponse::success(
+                    request_id,
+                    serde_json::to_value(outcome).unwrap_or(Value::Null),
+                ),
+                Err(error) => store_failure(request_id, error.to_contract_error()),
+            }
+        }
+        "local.mint.prove_ancestry" => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct ProveParams {
+                agent_id: String,
+                #[serde(default)]
+                session_id: Option<String>,
+                #[serde(default)]
+                mint_id: Option<String>,
+                #[serde(default)]
+                mint_hash: Option<String>,
+            }
+            let req: ProveParams = match serde_json::from_value(params.clone()) {
+                Ok(v) => v,
+                Err(err) => {
+                    return failure(
+                        request_id,
+                        codes::INVALID_PARAMS,
+                        format!("invalid local.mint.prove_ancestry params: {err}"),
+                    );
+                }
+            };
+            match super::session_mint_checkpoint::prove_ancestry(
+                &state.store,
+                super::session_mint_checkpoint::ProveAncestryInput {
+                    agent_id: req.agent_id,
+                    session_id: req.session_id,
+                    mint_id: req.mint_id,
+                    mint_hash: req.mint_hash,
+                },
+            )
+            .await
+            {
+                Ok(bundle) => DaemonIpcResponse::success(
+                    request_id,
+                    serde_json::to_value(bundle).unwrap_or(Value::Null),
+                ),
+                Err(error) => store_failure(request_id, error.to_contract_error()),
+            }
+        }
+        "local.mint.verify_ancestry" => {
+            #[derive(serde::Deserialize)]
+            #[serde(rename_all = "camelCase", deny_unknown_fields)]
+            struct VerifyParams {
+                proof: super::session_mint_checkpoint::AncestryProofBundle,
+                #[serde(default)]
+                expected_identity_pubkey: Option<String>,
+                #[serde(default)]
+                expected_operator_pubkey: Option<String>,
+            }
+            let req: VerifyParams = match serde_json::from_value(params.clone()) {
+                Ok(v) => v,
+                Err(err) => {
+                    return failure(
+                        request_id,
+                        codes::INVALID_PARAMS,
+                        format!("invalid local.mint.verify_ancestry params: {err}"),
+                    );
+                }
+            };
+            // Pure offline verifier: touches ZERO database tables or `session_mints_archive`.
+            let report = super::session_mint_checkpoint::verify_ancestry_offline(
+                &req.proof,
+                req.expected_identity_pubkey.as_deref(),
+                req.expected_operator_pubkey.as_deref(),
+            );
+            DaemonIpcResponse::success(
+                request_id,
+                serde_json::to_value(report).unwrap_or(Value::Null),
+            )
+        }
+        other => failure(
+            request_id,
+            codes::METHOD_NOT_FOUND,
+            format!("unknown local.mint method '{other}'"),
+        ),
+    }
+}
+
+/// Lens-only operator click backend for forcing an identity's head session (T-1917 Slice 2).
+/// Never exposed as a CLI subcommand; agents, scripts, and the gateway service are forbidden.
+async fn handle_local_mint_force_head(
+    state: &AppState,
+    request_id: String,
+    params: &Value,
+) -> DaemonIpcResponse {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct ForceHeadParams {
+        agent_id: String,
+        session_id: String,
+        harness: String,
+        operator_reason: String,
+        confirmation_source: String,
+        #[serde(default)]
+        continuity_kind: Option<String>,
+        #[serde(default)]
+        continuity_point: Option<String>,
+        #[serde(default)]
+        expected_prev_mint_id: Option<String>,
+        #[serde(default)]
+        client_key: Option<String>,
+    }
+
+    let req: ForceHeadParams = match serde_json::from_value(params.clone()) {
+        Ok(v) => v,
+        Err(err) => {
+            return failure(
+                request_id,
+                codes::INVALID_PARAMS,
+                format!("invalid local.mint.force_head params: {err}"),
+            );
+        }
+    };
+    if req.confirmation_source.trim() != "lens_operator_click" {
+        return failure(
+            request_id,
+            codes::FORBIDDEN,
+            "local.mint.force_head requires confirmationSource='lens_operator_click' (Lens UI approval only)",
+        );
+    }
+    let continuity_kind = match req.continuity_kind.as_deref() {
+        Some(raw) => match nexus_store::repos::MintContinuityKind::parse(raw) {
+            Ok(k) => k,
+            Err(err) => return store_failure(request_id, err.to_contract_error()),
+        },
+        None => nexus_store::repos::MintContinuityKind::None,
+    };
+    let enforce_succession = state
+        .process_identity_policy
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .enforce_session_succession;
+    match state
+        .session_mints
+        .force_head(
+            &state.store,
+            super::session_mint::ForceHeadInput {
+                session_id: req.session_id,
+                agent_id: req.agent_id,
+                harness: req.harness,
+                operator_reason: req.operator_reason,
+                continuity_kind,
+                continuity_point: req.continuity_point,
+                expected_prev_mint_id: req.expected_prev_mint_id,
+                client_key: req.client_key,
+                minted_at_ms: None,
+            },
+            enforce_succession,
+        )
+        .await
+    {
+        Ok(receipt) => DaemonIpcResponse::success(
+            request_id,
+            serde_json::to_value(receipt).unwrap_or(Value::Null),
+        ),
+        Err(error) => store_failure(request_id, error.to_contract_error()),
+    }
+}
+
 fn store_failure(request_id: String, error: ContractError) -> DaemonIpcResponse {
     DaemonIpcResponse::failure(
         request_id,
@@ -4046,4 +5662,310 @@ fn failure(request_id: String, code: i32, message: impl Into<String>) -> DaemonI
             data: Some(json!({"transport": "daemon_ipc"})),
         },
     )
+}
+
+/// Fast successful `query` IPC calls below this duration are counted in `daemon.ipc.summary`
+/// (and logged individually only at `debug` level) so routine reads don't flood daemon logs (T-1873).
+const IPC_SLOW_CALL_THRESHOLD_MS: u64 = 250;
+const IPC_SUMMARY_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+const IPC_SUMMARY_FLUSH_CALLS: u64 = 500;
+const IPC_SUMMARY_MAX_OPS: usize = 64;
+
+/// Allowlist of known high-frequency routine read-only IPC query operations eligible for
+/// `daemon.ipc.summary` rollup. All write/mutation/shutdown operations carried over wire `query`
+/// (e.g. `local.sessionQueue.mutate`, `local.humanRead.markDelivered`,
+/// `local.gateway.deliveryMode.set`, `local.settings.agentMemory.setAgent`,
+/// `local.settings.agentMemory.deleteAgent`, `local.daemon.shutdown`, `plugin.db.execute`,
+/// `plugin.db.batch`, `plugin.enable`, and any unknown method) default to 1:1 `INFO` logging.
+fn is_routine_ipc_read_operation(operation: &str) -> bool {
+    matches!(
+        operation,
+        "local.operator.token"
+            | "local.caller.resolve"
+            | "local.sessionQueue.read"
+            | "local.system.list"
+            | "local.gateway.deliveryMode.get"
+            | "local.settings.agentMemory.get"
+            | "local.settings.agentMemory.list"
+            | "plugin.db.query"
+            | "plugin.db.tables"
+            | "plugin.list"
+            | "plugin.lifecycle_states"
+            | "plugin.mcp.list_tools"
+            | "status"
+            | "agents"
+            | "history"
+            | "read"
+            | "threads"
+            | "members"
+            | "search"
+            | "health"
+            | "ping"
+            | "runtime.list"
+            | "runtime.status"
+            | "sessions.list"
+    )
+}
+
+fn is_routine_ipc_success(mode: &str, operation: &str, duration_ms: u64) -> bool {
+    mode == "query"
+        && duration_ms < IPC_SLOW_CALL_THRESHOLD_MS
+        && is_routine_ipc_read_operation(operation)
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct IpcOpStats {
+    count: u64,
+    max_duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IpcQuerySummaryFlush {
+    total_calls: u64,
+    window_secs: u64,
+    operations: String,
+}
+
+struct IpcQuerySummaryCounter {
+    window_started: std::time::Instant,
+    total_calls: u64,
+    by_op: std::collections::BTreeMap<String, IpcOpStats>,
+}
+
+impl IpcQuerySummaryCounter {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            window_started: now,
+            total_calls: 0,
+            by_op: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn record(
+        &mut self,
+        operation: &str,
+        duration_ms: u64,
+        now: std::time::Instant,
+    ) -> Option<IpcQuerySummaryFlush> {
+        self.total_calls = self.total_calls.saturating_add(1);
+        let key = if self.by_op.contains_key(operation) || self.by_op.len() < IPC_SUMMARY_MAX_OPS {
+            operation
+        } else {
+            "_other"
+        };
+        let entry = self.by_op.entry(key.to_string()).or_default();
+        entry.count = entry.count.saturating_add(1);
+        entry.max_duration_ms = entry.max_duration_ms.max(duration_ms);
+
+        let elapsed = now.saturating_duration_since(self.window_started);
+        if self.total_calls >= IPC_SUMMARY_FLUSH_CALLS || elapsed >= IPC_SUMMARY_FLUSH_INTERVAL {
+            let total_calls = self.total_calls;
+            let window_secs = elapsed.as_secs();
+            let mut parts: Vec<String> = Vec::with_capacity(self.by_op.len());
+            for (op, stats) in &self.by_op {
+                parts.push(format!(
+                    "{op}={} (max={}ms)",
+                    stats.count, stats.max_duration_ms
+                ));
+            }
+            self.total_calls = 0;
+            self.by_op.clear();
+            self.window_started = now;
+            return Some(IpcQuerySummaryFlush {
+                total_calls,
+                window_secs,
+                operations: parts.join(", "),
+            });
+        }
+        None
+    }
+}
+
+fn emit_routine_ipc_summary(summary: &IpcQuerySummaryFlush) {
+    // Emit with `parent: None` so tracing subscribers that merge `ctx.event_scope(event)`
+    // (such as `nexus-common/src/log.rs`) NEVER attach any triggering request's span fields
+    // (`trace_id`, `request_id`, `agent`, `session_id`, `client_message_id`) to the rollup.
+    tracing::info!(
+        target: "nexus::ipc",
+        parent: None,
+        event = "daemon.ipc.summary",
+        total_calls = summary.total_calls,
+        window_secs = summary.window_secs,
+        operations = %summary.operations,
+        "daemon IPC routine query summary"
+    );
+}
+
+fn record_routine_ipc_query(operation: &str, duration_ms: u64) {
+    static COUNTER: std::sync::OnceLock<std::sync::Mutex<IpcQuerySummaryCounter>> =
+        std::sync::OnceLock::new();
+    let lock = COUNTER.get_or_init(|| {
+        std::sync::Mutex::new(IpcQuerySummaryCounter::new(std::time::Instant::now()))
+    });
+    let flush = {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.record(operation, duration_ms, std::time::Instant::now())
+    };
+    if let Some(summary) = flush {
+        emit_routine_ipc_summary(&summary);
+    }
+}
+
+#[cfg(test)]
+mod ipc_log_summary_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    #[test]
+    fn routine_ipc_classification_restricts_to_known_reads_and_keeps_writes_shutdown_unknowns_at_info() {
+        // Known fast reads roll up.
+        assert!(is_routine_ipc_success("query", "local.operator.token", 0));
+        assert!(is_routine_ipc_success("query", "plugin.db.query", 12));
+        assert!(is_routine_ipc_success("query", "local.sessionQueue.read", IPC_SLOW_CALL_THRESHOLD_MS - 1));
+
+        // Slow known reads still log 1:1 at INFO.
+        assert!(!is_routine_ipc_success("query", "plugin.db.query", IPC_SLOW_CALL_THRESHOLD_MS));
+
+        // Wire `query` writes, mutations, shutdown, and unknown methods MUST stay 1:1 INFO.
+        for non_routine in [
+            "local.sessionQueue.mutate",
+            "local.humanRead.markDelivered",
+            "local.gateway.deliveryMode.set",
+            "local.settings.agentMemory.setAgent",
+            "local.settings.agentMemory.deleteAgent",
+            "local.daemon.shutdown",
+            "plugin.db.execute",
+            "plugin.db.batch",
+            "plugin.enable",
+            "bus.send",
+            "bus.receive",
+            "bus.dlq",
+            "bus.publishStatus",
+            "inbox",
+            "unknown.future.method",
+        ] {
+            assert!(
+                !is_routine_ipc_success("query", non_routine, 0),
+                "expected '{non_routine}' to stay 1:1 INFO, not roll up as routine read"
+            );
+        }
+
+        // Non-query modes always stay 1:1 INFO.
+        assert!(!is_routine_ipc_success("command", "status", 0));
+        assert!(!is_routine_ipc_success("enqueue", "status", 0));
+    }
+
+    #[test]
+    fn summary_event_emits_without_inheriting_active_request_span_scope() {
+        struct RootEventCapture {
+            next_id: AtomicU64,
+            active_spans: Mutex<Vec<tracing::span::Id>>,
+            captured: Arc<Mutex<Vec<(bool, bool, usize)>>>,
+        }
+        impl tracing::Subscriber for RootEventCapture {
+            fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                tracing::span::Id::from_u64(id)
+            }
+            fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                if event.metadata().target() == "nexus::ipc" {
+                    let active_depth = self.active_spans.lock().unwrap().len();
+                    self.captured.lock().unwrap().push((
+                        event.is_root(),
+                        event.parent().is_none(),
+                        active_depth,
+                    ));
+                }
+            }
+            fn enter(&self, span: &tracing::span::Id) {
+                self.active_spans.lock().unwrap().push(span.clone());
+            }
+            fn exit(&self, _span: &tracing::span::Id) {
+                self.active_spans.lock().unwrap().pop();
+            }
+        }
+
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = RootEventCapture {
+            next_id: AtomicU64::new(1),
+            active_spans: Mutex::new(Vec::new()),
+            captured: Arc::clone(&captured),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            let req_span = tracing::info_span!(
+                target: "nexus::ipc",
+                "daemon_ipc",
+                trace_id = "tr_should_not_leak",
+                request_id = "req_should_not_leak",
+                client_message_id = "cmsg_should_not_leak",
+                agent = "alice",
+                session_id = "s_alice"
+            );
+            let _enter = req_span.enter();
+            emit_routine_ipc_summary(&IpcQuerySummaryFlush {
+                total_calls: 500,
+                window_secs: 60,
+                operations: "plugin.db.query=500 (max=4ms)".to_string(),
+            });
+        });
+
+        let events = captured.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert!(events[0].0, "summary event must be a root event (parent: None)");
+        assert!(events[0].1, "summary event must have no explicit parent span");
+        assert_eq!(
+            events[0].2, 1,
+            "request span must have been active during emit so parent: None is actually exercised"
+        );
+    }
+
+    #[test]
+    fn summary_counter_flushes_at_call_cap_and_resets() {
+        let start = Instant::now();
+        let mut counter = IpcQuerySummaryCounter::new(start);
+        for i in 0..(IPC_SUMMARY_FLUSH_CALLS - 1) {
+            let op = if i % 2 == 0 {
+                "plugin.db.query"
+            } else {
+                "local.operator.token"
+            };
+            assert!(counter.record(op, (i % 10) as u64, start).is_none());
+        }
+        let flush = counter
+            .record("plugin.db.query", 42, start)
+            .expect("must flush at IPC_SUMMARY_FLUSH_CALLS");
+        assert_eq!(flush.total_calls, IPC_SUMMARY_FLUSH_CALLS);
+        assert!(flush.operations.contains("plugin.db.query=251 (max=42ms)"));
+        assert!(flush.operations.contains("local.operator.token=249 (max=9ms)"));
+        // Counters reset cleanly after flush.
+        assert!(counter.record("status", 1, start).is_none());
+        assert_eq!(counter.total_calls, 1);
+    }
+
+    #[test]
+    fn summary_counter_flushes_after_time_window_and_caps_cardinality() {
+        let start = Instant::now();
+        let mut counter = IpcQuerySummaryCounter::new(start);
+        for i in 0..(IPC_SUMMARY_MAX_OPS + 5) {
+            assert!(counter.record(&format!("op.{i}"), 3, start).is_none());
+        }
+        assert_eq!(counter.by_op.len(), IPC_SUMMARY_MAX_OPS + 1);
+        assert_eq!(counter.by_op.get("_other").map(|s| s.count), Some(5));
+
+        let later = start + IPC_SUMMARY_FLUSH_INTERVAL;
+        let flush = counter
+            .record("op.0", 12, later)
+            .expect("must flush once IPC_SUMMARY_FLUSH_INTERVAL elapses");
+        assert_eq!(flush.total_calls, (IPC_SUMMARY_MAX_OPS + 6) as u64);
+        assert_eq!(flush.window_secs, IPC_SUMMARY_FLUSH_INTERVAL.as_secs());
+        assert!(flush.operations.contains("_other=5 (max=3ms)"));
+        assert!(flush.operations.contains("op.0=2 (max=12ms)"));
+    }
 }

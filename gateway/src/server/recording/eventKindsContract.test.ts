@@ -1,5 +1,5 @@
-import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { AgentUpdateKind } from "@shared/types";
@@ -16,9 +16,10 @@ const PYTHON_SDK_CONTRACT_PATH = resolve(
   REPO_ROOT,
   "sdk/python/src/egregore/nexus/hooks/recording_event_kinds.json",
 );
+const recorderRoot = process.env.PACT_RECORDER_ROOT;
+const recorder = resolve(recorderRoot || REPO_ROOT, "integrations/pact-recorder");
 const PACT_RECORDER_CONTRACT_PATH = resolve(
-  REPO_ROOT,
-  "integrations/pact-recorder/src/nexus_pact_recorder/recording_event_kinds.json",
+  recorder, "src/nexus_pact_recorder", basename(CANONICAL_CONTRACT_PATH),
 );
 
 interface ContractFile {
@@ -37,10 +38,13 @@ describe("shared recording event-kind contract", () => {
   const canonicalBytes = readFileSync(CANONICAL_CONTRACT_PATH);
   const contract = JSON.parse(canonicalBytes.toString("utf8")) as ContractFile;
 
-  it("keeps canonical JSON byte-for-byte identical across Rust contracts, Python SDK, and PACT recorder", () => {
+  it("keeps canonical JSON byte-for-byte identical across Rust contracts and Python SDK", () => {
     expect(contract.schema).toBe("nexus.recording.event-kinds/v1");
     expect(contract.version).toBe(1);
     expect(readFileSync(PYTHON_SDK_CONTRACT_PATH).equals(canonicalBytes)).toBe(true);
+  });
+
+  it.skipIf(!recorderRoot && !existsSync(recorder))("checks the optional recorder checkout against the canonical contract", () => {
     expect(readFileSync(PACT_RECORDER_CONTRACT_PATH).equals(canonicalBytes)).toBe(true);
   });
 

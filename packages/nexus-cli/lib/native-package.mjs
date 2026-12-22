@@ -143,9 +143,41 @@ export function selectedNativePackage({ packageRoot, ...host } = {}) {
     acp, acpSha256: integrity.acpSha256, packageDir: root });
 }
 
+function mirrorDirectoryAtomic(srcDir, destDir) {
+  const srcStat = lstatSync(srcDir, { throwIfNoEntry: false });
+  if (!srcStat || !srcStat.isDirectory() || srcStat.isSymbolicLink()) return;
+  const tmpDir = join(dirname(destDir), `.${destDir.split(/[\\/]/).pop()}.${randomUUID()}.tmp`);
+  const prevDir = join(dirname(destDir), `.${destDir.split(/[\\/]/).pop()}.${randomUUID()}.prev`);
+  let movedPrev = false;
+  try {
+    cpSync(srcDir, tmpDir, { recursive: true, force: false, errorOnExist: true });
+    const existing = lstatSync(destDir, { throwIfNoEntry: false });
+    if (existing) {
+      renameSync(destDir, prevDir);
+      movedPrev = true;
+    }
+    try {
+      renameSync(tmpDir, destDir);
+    } catch (error) {
+      if (movedPrev) {
+        try { renameSync(prevDir, destDir); } catch { /* best-effort rollback */ }
+      }
+      throw error;
+    }
+    if (movedPrev) rmSync(prevDir, { recursive: true, force: true });
+  } finally {
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 function mirrorOptionalSubsystems(selected, compatibilityDir) {
   const suffix = selected.platform === "win32" ? ".exe" : "";
-  for (const binName of [`pact-memory-mcp${suffix}`, `nexus-accounts${suffix}`]) {
+  for (const binName of [
+    `nexus-identities${suffix}`,
+    `nexus-mcp-hub${suffix}`,
+    `pact-memory-mcp${suffix}`,
+    `nexus-accounts${suffix}`,
+  ]) {
     const src = join(selected.packageDir, "bin", binName);
     const stat = lstatSync(src, { throwIfNoEntry: false });
     if (stat && stat.isFile() && !stat.isSymbolicLink()) {
@@ -160,33 +192,13 @@ function mirrorOptionalSubsystems(selected, compatibilityDir) {
       }
     }
   }
-  const srcShare = join(selected.packageDir, "share");
-  const shareStat = lstatSync(srcShare, { throwIfNoEntry: false });
-  if (shareStat && shareStat.isDirectory() && !shareStat.isSymbolicLink()) {
-    const destShare = join(compatibilityDir, "share");
-    const tmpShare = join(compatibilityDir, `.share.${randomUUID()}.tmp`);
-    const prevShare = join(compatibilityDir, `.share.${randomUUID()}.prev`);
-    let movedPrev = false;
-    try {
-      cpSync(srcShare, tmpShare, { recursive: true, force: false, errorOnExist: true });
-      const existing = lstatSync(destShare, { throwIfNoEntry: false });
-      if (existing) {
-        renameSync(destShare, prevShare);
-        movedPrev = true;
-      }
-      try {
-        renameSync(tmpShare, destShare);
-      } catch (error) {
-        if (movedPrev) {
-          try { renameSync(prevShare, destShare); } catch { /* best-effort rollback */ }
-        }
-        throw error;
-      }
-      if (movedPrev) rmSync(prevShare, { recursive: true, force: true });
-    } finally {
-      rmSync(tmpShare, { recursive: true, force: true });
-    }
-  }
+  mirrorDirectoryAtomic(join(selected.packageDir, "share"), join(compatibilityDir, "share"));
+  // Mirror bundled plugins/ both inside compatibilityDir (for provision-runtime.mjs) and as a
+  // sibling of compatibilityDir (native/plugins/) so nexus's current_exe().parent().parent()/plugins
+  // auto-registration discovers bundled plugins on any fresh NEXUS_HOME.
+  const srcPlugins = join(selected.packageDir, "plugins");
+  mirrorDirectoryAtomic(srcPlugins, join(compatibilityDir, "plugins"));
+  mirrorDirectoryAtomic(srcPlugins, join(dirname(compatibilityDir), "plugins"));
 }
 
 function compatibilityPath(packageRoot, selected) {

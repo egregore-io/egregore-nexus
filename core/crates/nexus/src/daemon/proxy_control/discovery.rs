@@ -84,6 +84,11 @@ async fn inspect_inner(state: &AppState) -> ProxyPluginStatus {
     if grant.installation.is_none() {
         return unavailable("The Nexus Proxy grant has no verified installation identity; future separately reviewed setup must bind an installed artifact.");
     }
+    if !crate::daemon::home_isolation::grant_belongs_to_nexus_home(&grant, state.nexus_home_path()) {
+        return unavailable(
+            "The registered Nexus Proxy grant points outside this NEXUS_HOME and cannot be used.",
+        );
+    }
     let Ok(epoch) = DaemonState::new(&state.store).current_core_epoch().await else {
         return unavailable("The Nexus Proxy daemon epoch could not be verified.");
     };
@@ -216,6 +221,11 @@ pub async fn resolve_ready_control(
     if grant.installation.is_none() {
         return Err(err_unavailable(
             "The Nexus Proxy grant has no verified installation identity.",
+        ));
+    }
+    if !crate::daemon::home_isolation::grant_belongs_to_nexus_home(&grant, state.nexus_home_path()) {
+        return Err(err_unavailable(
+            "The registered Nexus Proxy grant points outside this NEXUS_HOME and cannot be used.",
         ));
     }
     let epoch = DaemonState::new(&state.store)

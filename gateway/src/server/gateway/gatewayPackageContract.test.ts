@@ -29,9 +29,11 @@ describe("public gateway package contract", () => {
       expect(manifest.devDependencies[dependency]).toBeDefined();
     }
     expect(manifest.files).toEqual([
+      "config/relays.json",
       "dist-gateway/headless.mjs",
       "dist-gateway/sqlite-worker.mjs",
       "dist-gateway/THIRD_PARTY_NOTICES.txt",
+      "nexus-plugin.json.template",
       "scripts/gateway-serve-impl.mjs",
       "scripts/gateway-serve.mjs",
       "scripts/nexus-gateway.mjs",

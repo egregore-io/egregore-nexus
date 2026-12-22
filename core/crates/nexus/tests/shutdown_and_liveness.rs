@@ -122,12 +122,16 @@ async fn shutdown_active_turn_drain_skips_long_headed_observed_open_turn() {
 #[cfg(unix)]
 #[tokio::test]
 async fn teardown_owned_transports_for_shutdown_preserves_mux_session() {
-    let tmp_dir = tempfile::tempdir().unwrap();
-    let nexus_home = tmp_dir.path().join("nexus-home");
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("t547")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let nexus_home = tmp_dir.path().join("nh");
     std::fs::create_dir_all(&nexus_home).unwrap();
     let nexus_home_str = nexus_home.to_string_lossy().to_string();
     let _env = nexus::cli::ambient::TestEnvGuard::new(&[
         ("NEXUS_HOME", Some(nexus_home_str.as_str())),
+        ("TMPDIR", Some("/tmp")),
         (NO_SYSTEMD_SCOPE_ENV, Some("1")),
     ]);
 
@@ -1063,6 +1067,8 @@ async fn respawn_pending_agents_preserves_not_responding_and_pending_mail() {
                 kind: Kind::Human,
                 locality: Default::default(),
                 access: None,
+                via: None,
+                node: None,
                 thread: None,
                 topic: None,
                 stamp: None,

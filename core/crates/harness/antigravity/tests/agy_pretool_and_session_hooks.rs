@@ -27,7 +27,7 @@ use nexus_harness_core::{
 };
 use serde_json::json;
 
-/// Real `agy 1.6.1` screenshot layout from Owner's 2026-12-20 `rover` incident (`T-1918`).
+/// Real `agy 1.6.1` screenshot layout from live session incident (`T-1918`).
 const AGY_161_DIRECT_MENU_SCREEN: &str = concat!(
     "  Working on migration checks...\n",
     "────────────────────────────────────────────────────────────────────────\n",

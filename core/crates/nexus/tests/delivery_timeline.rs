@@ -85,7 +85,7 @@ fn delivery_timeline_logs_all_stages_greppable_by_message_id() {
     let ids = vec![msg_id.to_string()];
     let sid = "s_t1194_claude";
 
-    log_accepted(msg_id, "Operator", "triage", "dm");
+    log_accepted(msg_id, "Operator User", "triage", "dm");
     log_queued(sid, &ids, 1);
     log_gate_decision(
         sid,

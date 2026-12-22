@@ -6,12 +6,23 @@ import type {
   PrincipalScope,
 } from "@server/api/http";
 import { fail } from "@server/api/http";
-import { MCP_CALL_SCOPE, principalHasMcpScope, principalHasScope, principalMeetsTier } from "@server/auth/principal";
+import {
+  MCP_CALL_SCOPE,
+  principalHasMcpScope,
+  principalHasScope,
+  principalMeetsTier,
+} from "@server/auth/principal";
 import { COMMAND_KINDS } from "@server/command/ingress";
 import { assertSendRequestBody } from "@server/messagePost/validate";
 import { Tier, type Ack, type SendRequest } from "@shared/types";
-import { McpHubUnavailableError, type McpWireTool } from "./hubClient";
-import { loadMcpAccess, recordMcpDenial, type McpAccess } from "./acl";
+import {
+  McpHubUnavailableError,
+  hubIdentityFor,
+  hubOriginFor,
+  type HubForwardedBusTool,
+  type McpWireTool,
+} from "./hubClient";
+import { recordMcpDenial } from "./acl";
 
 interface JsonRpcRequest {
   jsonrpc?: string;
@@ -21,11 +32,42 @@ interface JsonRpcRequest {
 }
 
 interface McpTool {
-  name: string;
+  name: HubForwardedBusTool;
   description: string;
   inputSchema: Record<string, unknown>;
   scope: PrincipalScope;
   tier?: Tier;
+}
+
+const BUILTIN_BUS_PROVIDER_ID = "nexus_bus";
+const LOCAL_HUB_RETRY_DELAYS_MS = [100, 250, 500] as const;
+const MAX_CACHED_LOCAL_DECISIONS = 2048;
+
+/**
+ * Last observed Hub grant decision per local `(agentId, providerId, toolId)`.
+ * Ensures that if the Hub restarts mid-session, a local agent whose bus tool was explicitly
+ * denied by the Hub stays denied while previously allowed local bus messaging degrades cleanly
+ * after automatic reconnect retries instead of dying.
+ */
+const lastKnownLocalGrantDecisions = new Map<string, boolean>();
+let localHubRetryDelaysMs: readonly number[] = LOCAL_HUB_RETRY_DELAYS_MS;
+
+export function setLocalHubRetryDelaysForTests(delays: readonly number[] | undefined): void {
+  localHubRetryDelaysMs = delays ?? LOCAL_HUB_RETRY_DELAYS_MS;
+}
+
+export function clearLocalHubGrantCacheForTests(): void {
+  lastKnownLocalGrantDecisions.clear();
+}
+
+function cacheLocalGrantDecision(key: string, allowed: boolean): void {
+  if (lastKnownLocalGrantDecisions.has(key)) {
+    lastKnownLocalGrantDecisions.delete(key);
+  } else if (lastKnownLocalGrantDecisions.size >= MAX_CACHED_LOCAL_DECISIONS) {
+    const oldest = lastKnownLocalGrantDecisions.keys().next().value;
+    if (oldest !== undefined) lastKnownLocalGrantDecisions.delete(oldest);
+  }
+  lastKnownLocalGrantDecisions.set(key, allowed);
 }
 
 const TOOLS: McpTool[] = [
@@ -86,7 +128,7 @@ const TOOLS: McpTool[] = [
   },
 ];
 
-/** Network MCP JSON-RPC endpoint over the gateway Principal spine. */
+/** Network MCP JSON-RPC endpoint over the gateway Principal spine, authorized by the MCP Hub. */
 export async function handleNetworkMcp(
   rpc: unknown,
   caller: GatewayCallerIdentity | undefined,
@@ -104,9 +146,12 @@ export async function handleNetworkMcp(
         capabilities: { tools: {} },
       });
     case "tools/list": {
-      const localTools = visibleTools(caller).map(({ scope: _scope, tier: _tier, ...tool }) => tool);
+      const [localTools, remoteHubTools] = await Promise.all([
+        visibleBusTools(caller, deps),
+        hubTools(caller, deps),
+      ]);
       return jsonRpcResult(req.id, {
-        tools: deps.mcpHub ? [...localTools, ...(await hubTools(caller, deps))] : localTools,
+        tools: [...localTools, ...remoteHubTools],
       });
     }
     case "tools/call":
@@ -116,41 +161,183 @@ export async function handleNetworkMcp(
   }
 }
 
-function visibleTools(caller: GatewayCallerIdentity): McpTool[] {
-  return TOOLS.filter((tool) => allowed(caller, tool));
-}
-
 /**
  * Hub tools are namespaced `<provider>__<tool>`. The hub's own bus provider (bare names and
- * `nexus_bus__*` aliases) is left out: bus tools here are the Gateway's own, served locally.
+ * `nexus_bus__*` aliases) is left out: bus tools here are the Gateway's own, served locally
+ * after Hub grant authorization.
  */
 export function isHubToolName(name: string): boolean {
   return name.includes("__") && !name.startsWith("nexus_bus__") && !TOOLS.some((t) => t.name === name);
 }
 
-/** Credential cap for hub tools: `mcp:call` at Agent tier. The ACL decides per tool. */
+/** Split `<provider>__<tool>` wire tool name into Hub `(providerId, toolId)`. */
+export function splitHubWireToolName(name: string): { providerId: string; toolId: string } | null {
+  const sep = name.indexOf("__");
+  if (sep <= 0 || sep + 2 >= name.length) return null;
+  return { providerId: name.slice(0, sep), toolId: name.slice(sep + 2) };
+}
+
+/** Credential cap for hub tools: `mcp:call` at Agent tier. The Hub decides per tool. */
 function mayCallHubTools(caller: GatewayCallerIdentity): boolean {
   return principalHasMcpScope(caller, MCP_CALL_SCOPE);
 }
 
+type HubAuthOutcome =
+  | { status: "allow" }
+  | { status: "deny"; reason: string }
+  | { status: "unavailable"; timeout: boolean; message: string };
+
+function isTransientHubError(err: unknown): boolean {
+  return err instanceof McpHubUnavailableError
+    && (err.reason === "unreachable" || err.reason === "timeout");
+}
+
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /**
- * Hub tools visible to `caller`: those the ACL lets it `list`. An absent or unreachable hub,
- * or an unreadable ACL (fail closed), contributes none.
+ * Authorize `(caller, providerId, toolId)` strictly against the Nexus MCP Hub (`grants.check`
+ * or `grants.verify_forward`).
+ *
+ * Continuity vs fail-closed rule (Grants Slice 2):
+ * - Remote callers (`origin === "remote"`) ALWAYS fail closed when the Hub is unavailable.
+ * - Explicit forward-proof verification (`forwardProof` supplied) ALWAYS fails closed if the
+ *   proof is invalid, mismatched, denied, or the Hub cannot verify it.
+ * - Local callers on bus tools (`nexus_bus`) automatically retry/reconnect across transient
+ *   Hub restarts; if the Hub remains unreachable after retries, previously denied calls stay
+ *   denied while non-denied local agent messaging degrades cleanly rather than dying.
+ */
+async function authorizeWithHub(
+  caller: GatewayCallerIdentity,
+  providerId: string,
+  toolId: string,
+  deps: ApiDeps,
+  options: {
+    forwardProof?: string;
+    isBusTool?: boolean;
+    retryOnLocalRestart?: boolean;
+  } = {},
+): Promise<HubAuthOutcome> {
+  const origin = hubOriginFor(caller);
+  const isLocal = origin === "local";
+  const identity = hubIdentityFor(caller);
+  const cacheKey = `${identity.agentId}\0${providerId}\0${toolId}`;
+
+  if (!deps.mcpHub) {
+    if (options.forwardProof || !isLocal || !options.isBusTool) {
+      return { status: "unavailable", timeout: false, message: "MCP hub is not configured or not running" };
+    }
+    if (lastKnownLocalGrantDecisions.get(cacheKey) === false) {
+      return { status: "deny", reason: "cached_hub_deny" };
+    }
+    return { status: "allow" };
+  }
+
+  const runOnce = async (): Promise<HubAuthOutcome> => {
+    if (options.forwardProof && options.isBusTool) {
+      const verified = await deps.mcpHub!.verifyForwardGrant(
+        options.forwardProof,
+        toolId as HubForwardedBusTool,
+      );
+      if (!verified.valid) {
+        return { status: "deny", reason: verified.reason ?? "invalid_forward_proof" };
+      }
+      if (caller.agentId && verified.caller?.agentId && verified.caller.agentId !== caller.agentId) {
+        return { status: "deny", reason: "forward_proof_caller_mismatch" };
+      }
+      if (!verified.allowed) {
+        if (isLocal) cacheLocalGrantDecision(cacheKey, false);
+        return { status: "deny", reason: verified.reason ?? "hub_grant_denied" };
+      }
+      if (isLocal) cacheLocalGrantDecision(cacheKey, true);
+      return { status: "allow" };
+    }
+
+    const decision = await deps.mcpHub!.checkToolGrant(identity.agentId, providerId, toolId, origin);
+    if (isLocal) cacheLocalGrantDecision(cacheKey, decision.allowed);
+    if (!decision.allowed) {
+      return { status: "deny", reason: decision.reason ?? "hub_grant_denied" };
+    }
+    return { status: "allow" };
+  };
+
+  const maxRetries = isLocal && options.retryOnLocalRestart ? localHubRetryDelaysMs.length : 0;
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await runOnce();
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxRetries && isTransientHubError(err)) {
+        await sleepMs(localHubRetryDelaysMs[attempt]!);
+        continue;
+      }
+      break;
+    }
+  }
+
+  // Forward proofs and remote callers ALWAYS fail closed.
+  if (!isLocal || options.forwardProof || !options.isBusTool) {
+    const timeout = lastErr instanceof McpHubUnavailableError && lastErr.reason === "timeout";
+    const message = lastErr instanceof Error ? lastErr.message : "MCP hub grant check failed";
+    return { status: "unavailable", timeout, message };
+  }
+
+  // Local bus continuity fallback when Hub is temporarily restarting: preserve any previously
+  // observed explicit Hub deny, otherwise allow local bus messaging rather than killing it.
+  if (lastKnownLocalGrantDecisions.get(cacheKey) === false) {
+    return { status: "deny", reason: "cached_hub_deny" };
+  }
+  return { status: "allow" };
+}
+
+async function visibleBusTools(
+  caller: GatewayCallerIdentity,
+  deps: ApiDeps,
+): Promise<Array<Omit<McpTool, "scope" | "tier">>> {
+  const candidates = TOOLS.filter((tool) => allowed(caller, tool));
+  if (candidates.length === 0) return [];
+  const checks = await Promise.all(
+    candidates.map(async (tool) => {
+      const auth = await authorizeWithHub(caller, BUILTIN_BUS_PROVIDER_ID, tool.name, deps, {
+        isBusTool: true,
+        retryOnLocalRestart: false,
+      });
+      return auth.status === "allow" ? tool : null;
+    }),
+  );
+  return checks
+    .filter((tool): tool is McpTool => tool !== null)
+    .map(({ scope: _scope, tier: _tier, ...tool }) => tool);
+}
+
+/**
+ * Hub tools visible to `caller`: those the Hub lists AND authorizes via `grants.check`.
+ * An absent or unreachable hub contributes none (fail closed).
  */
 async function hubTools(caller: GatewayCallerIdentity, deps: ApiDeps): Promise<McpWireTool[]> {
   if (!deps.mcpHub || !mayCallHubTools(caller)) return [];
-  let access: McpAccess;
+  let listed: McpWireTool[];
   try {
-    access = await loadMcpAccess(deps, caller);
+    listed = (await deps.mcpHub.listTools(caller)).filter((tool) => isHubToolName(tool.name));
   } catch {
     return [];
   }
-  try {
-    return (await deps.mcpHub.listTools(caller)).filter((tool) =>
-      isHubToolName(tool.name) && access.allows("list", { type: "tool", name: tool.name }));
-  } catch {
-    return [];
-  }
+  if (listed.length === 0) return [];
+  const checked = await Promise.all(
+    listed.map(async (tool) => {
+      const split = splitHubWireToolName(tool.name);
+      if (!split) return null;
+      const auth = await authorizeWithHub(caller, split.providerId, split.toolId, deps, {
+        isBusTool: false,
+        retryOnLocalRestart: false,
+      });
+      return auth.status === "allow" ? tool : null;
+    }),
+  );
+  return checked.filter((tool): tool is McpWireTool => tool !== null);
 }
 
 async function hubToolCall(
@@ -164,19 +351,22 @@ async function hubToolCall(
     await recordMcpDenial(deps.mcpAcl, caller, name, "call", "scope");
     return jsonRpcToolResult(id, `missing required scope: ${MCP_CALL_SCOPE}`, true);
   }
-  // The ACL decides before any hub contact or hub token minting; an unreadable ACL refuses.
-  let access: McpAccess;
-  try {
-    access = await loadMcpAccess(deps, caller);
-  } catch {
-    return jsonRpcError(id, -32004, "MCP access control list is unavailable");
+  const split = splitHubWireToolName(name);
+  if (!split) return jsonRpcError(id, -32601, `unknown tool '${name}'`);
+
+  const auth = await authorizeWithHub(caller, split.providerId, split.toolId, deps, {
+    isBusTool: false,
+    retryOnLocalRestart: true,
+  });
+  if (auth.status === "unavailable") {
+    return jsonRpcError(id, auth.timeout ? -32005 : -32004, auth.message);
   }
-  const decision = access.decide("call", { type: "tool", name });
-  if (decision.decision !== "allow") {
-    await recordMcpDenial(deps.mcpAcl, caller, name, "call", "acl", decision.decidedBy);
+  if (auth.status === "deny") {
+    await recordMcpDenial(deps.mcpAcl, caller, name, "call", "acl", null);
     return jsonRpcToolResult(id, `not allowed to call ${name}`, true);
   }
   if (!deps.mcpHub) return jsonRpcError(id, -32004, "MCP hub is not configured or not running");
+
   // The Gateway reaches the hub without an MCP session, so the hub would derive the
   // idempotency key from (caller session, "stateless", JSON-RPC id) and two clients of one
   // Principal reusing id 1 would collide. Supply a unique key unless the client sent one.
@@ -215,7 +405,25 @@ async function toolCall(
     return jsonRpcError(id, -32601, `unknown tool '${name}'`);
   }
   if (!allowed(caller, tool)) {
+    await recordMcpDenial(deps.mcpAcl, caller, `nexus_bus__${tool.name}`, "call", "scope");
     return jsonRpcToolResult(id, `missing required scope: ${tool.scope}`, true);
+  }
+
+  const meta = objectParam(record._meta);
+  const forwardProof = typeof meta.hubForwardProof === "string" && meta.hubForwardProof.trim()
+    ? meta.hubForwardProof.trim()
+    : undefined;
+  const auth = await authorizeWithHub(caller, BUILTIN_BUS_PROVIDER_ID, tool.name, deps, {
+    forwardProof,
+    isBusTool: true,
+    retryOnLocalRestart: true,
+  });
+  if (auth.status === "unavailable") {
+    return jsonRpcError(id, auth.timeout ? -32005 : -32004, auth.message);
+  }
+  if (auth.status === "deny") {
+    await recordMcpDenial(deps.mcpAcl, caller, `nexus_bus__${tool.name}`, "call", "acl", null);
+    return jsonRpcToolResult(id, `not allowed to call ${tool.name}`, true);
   }
 
   const args = objectParam(record.arguments);
@@ -329,16 +537,10 @@ function jsonRpcResult(id: unknown, result: unknown): ApiResponse {
   return { status: 200, body: { jsonrpc: "2.0", id: id ?? null, result } };
 }
 
-function jsonRpcError(id: unknown, code: number, message: string): ApiResponse {
-  return {
-    status: 200,
-    body: { jsonrpc: "2.0", id: id ?? null, error: { code, message } },
-  };
+function jsonRpcToolResult(id: unknown, text: string, isError: boolean): ApiResponse {
+  return jsonRpcResult(id, { content: [{ type: "text", text }], isError });
 }
 
-function jsonRpcToolResult(id: unknown, text: string, isError: boolean): ApiResponse {
-  return jsonRpcResult(id, {
-    content: [{ type: "text", text }],
-    isError,
-  });
+function jsonRpcError(id: unknown, code: number, message: string): ApiResponse {
+  return { status: 200, body: { jsonrpc: "2.0", id: id ?? null, error: { code, message } } };
 }

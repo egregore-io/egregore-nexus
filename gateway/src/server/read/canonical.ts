@@ -9,6 +9,7 @@ import {
   listProjectedRemoteAgents,
   type ProjectedRemoteAgentRow,
 } from "../peer/store";
+import { isIdentitiesPluginActive } from "./identitiesPluginPresence";
 import {
   extractShortDeliveryError,
   loadNotificationLookups,
@@ -186,8 +187,9 @@ function buildMemberRowFromDb(
 
 /**
  * Authoritative session ID expression for `core_shared_runtime_status_v1 r` joined with
- * `identities_directory_v1 d ON d.agent_id = r.agent_id`. Preserves distinct
- * `runtime_id != session_id` when the core runtime view leaves `r.session_id` NULL.
+ * `identities_directory_v1 d ON d.agent_id = r.agent_id` (used ONLY when the `identities`
+ * plugin is active). Preserves distinct `runtime_id != session_id` when the core runtime
+ * view leaves `r.session_id` NULL, and NEVER silently falls back to `r.runtime_id`.
  */
 const EFFECTIVE_SESSION_ID_SQL = `COALESCE(
   r.session_id,
@@ -195,6 +197,20 @@ const EFFECTIVE_SESSION_ID_SQL = `COALESCE(
        THEN d.active_session_id
        ELSE NULL END
 )`;
+
+/**
+ * Core-only session ID expression for `core_shared_runtime_status_v1 r` when the optional
+ * `identities` plugin is absent or disabled.
+ */
+const CORE_ONLY_SESSION_ID_SQL = `COALESCE(
+  NULLIF(trim(COALESCE(r.session_id, '')), ''),
+  NULLIF(trim(COALESCE(r.runtime_id, '')), '')
+)`;
+
+function isMissingTableOrViewError(err: unknown): boolean {
+  const message = err instanceof Error ? err.message : String(err);
+  return /no such table/i.test(message);
+}
 
 async function listProjectedRemoteAgentsSafe(db: Client): Promise<ProjectedRemoteAgentRow[]> {
   try {
@@ -236,26 +252,69 @@ export async function canonicalMemberByTarget(
   const agentId = optionalString(options.agentId);
   const sessionId = optionalString(options.sessionId);
   if (!agentId && !sessionId) return undefined;
+  const useIdentitiesPlugin = await isIdentitiesPluginActive(db);
   const where = agentId
-    ? "WHERE d.agent_id = ?"
-    : `WHERE ${EFFECTIVE_SESSION_ID_SQL} = ? OR r.runtime_id = ?`;
-  const result = await db.execute({
-    sql: `SELECT d.agent_id, d.name, d.tier, m.metadata_json,
-                 r.runtime_id, ${EFFECTIVE_SESSION_ID_SQL} AS session_id,
-                 r.harness, r.status, r.updated_at
-          FROM identities_directory_v1 d
-          LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id
-          LEFT JOIN core_shared_runtime_status_v1 r ON r.agent_id = d.agent_id
-          ${where}
-          ORDER BY CASE
-            WHEN lower(COALESCE(r.status, 'stopped')) IN ('online', 'busy', 'active') THEN 0
-            WHEN lower(COALESCE(r.status, 'stopped')) IN ('needs_setup', 'not_responding') THEN 1
-            ELSE 2
-          END ASC,
-            r.updated_at DESC
-          LIMIT 1`,
-    args: agentId ? [agentId] : [sessionId!, sessionId!],
-  });
+    ? (useIdentitiesPlugin ? "WHERE d.agent_id = ?" : "WHERE r.agent_id = ?")
+    : useIdentitiesPlugin
+      ? `WHERE ${EFFECTIVE_SESSION_ID_SQL} = ? OR r.runtime_id = ?`
+      : `WHERE ${CORE_ONLY_SESSION_ID_SQL} = ? OR r.runtime_id = ?`;
+  const result = useIdentitiesPlugin
+    ? await db.execute({
+      sql: `SELECT d.agent_id, d.name, d.tier, m.metadata_json,
+                   r.runtime_id, ${EFFECTIVE_SESSION_ID_SQL} AS session_id,
+                   r.harness, r.status, r.updated_at
+            FROM identities_directory_v1 d
+            LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id
+            LEFT JOIN core_shared_runtime_status_v1 r ON r.agent_id = d.agent_id
+            ${where}
+            ORDER BY CASE
+              WHEN lower(COALESCE(r.status, 'stopped')) IN ('online', 'busy', 'active') THEN 0
+              WHEN lower(COALESCE(r.status, 'stopped')) IN ('needs_setup', 'not_responding', 'quota_exhausted') THEN 1
+              ELSE 2
+            END ASC,
+              r.updated_at DESC
+            LIMIT 1`,
+      args: agentId ? [agentId] : [sessionId!, sessionId!],
+    })
+    : await (async () => {
+      const args = agentId ? [agentId] : [sessionId!, sessionId!];
+      const orderSql = `ORDER BY CASE
+              WHEN lower(COALESCE(r.status, 'stopped')) IN ('online', 'busy', 'active') THEN 0
+              WHEN lower(COALESCE(r.status, 'stopped')) IN ('needs_setup', 'not_responding', 'quota_exhausted') THEN 1
+              ELSE 2
+            END ASC,
+              r.updated_at DESC
+            LIMIT 1`;
+      try {
+        return await db.execute({
+          sql: `SELECT r.agent_id,
+                       COALESCE(NULLIF(trim(COALESCE(s.name, '')), ''), r.agent_id) AS name,
+                       'agent' AS tier,
+                       NULL AS metadata_json,
+                       r.runtime_id, ${CORE_ONLY_SESSION_ID_SQL} AS session_id,
+                       r.harness, r.status, r.updated_at
+                FROM core_shared_runtime_status_v1 r
+                LEFT JOIN core_shared_sessions_v1 s ON s.session_id = r.runtime_id
+                ${where}
+                ${orderSql}`,
+          args,
+        });
+      } catch (err) {
+        if (!isMissingTableOrViewError(err)) throw err;
+        return await db.execute({
+          sql: `SELECT r.agent_id,
+                       r.agent_id AS name,
+                       'agent' AS tier,
+                       NULL AS metadata_json,
+                       r.runtime_id, ${CORE_ONLY_SESSION_ID_SQL} AS session_id,
+                       r.harness, r.status, r.updated_at
+                FROM core_shared_runtime_status_v1 r
+                ${where}
+                ${orderSql}`,
+          args,
+        });
+      }
+    })();
   const row = result.rows[0];
   if (row) {
     const rowAgentId = String(row.agent_id);
@@ -300,21 +359,62 @@ export async function canonicalMembers(
   if (options.nowStore?.hydrated) {
     return options.nowStore.getMembers(options);
   }
-  const result = await db.execute(`
-    SELECT d.agent_id, d.name, d.tier, m.metadata_json,
-           r.runtime_id, ${EFFECTIVE_SESSION_ID_SQL} AS session_id,
-           r.harness, r.status, r.updated_at
-    FROM identities_directory_v1 d
-    LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id
-    LEFT JOIN core_shared_runtime_status_v1 r ON r.agent_id = d.agent_id
-    ORDER BY d.name ASC,
-      CASE
-        WHEN lower(COALESCE(r.status, 'stopped')) IN ('online', 'busy', 'active') THEN 0
-        WHEN lower(COALESCE(r.status, 'stopped')) IN ('needs_setup', 'not_responding') THEN 1
-        ELSE 2
-      END ASC,
-      r.updated_at DESC
-  `);
+  const useIdentitiesPlugin = await isIdentitiesPluginActive(db);
+  const result = useIdentitiesPlugin
+    ? await db.execute(`
+      SELECT d.agent_id, d.name, d.tier, m.metadata_json,
+             r.runtime_id, ${EFFECTIVE_SESSION_ID_SQL} AS session_id,
+             r.harness, r.status, r.updated_at
+      FROM identities_directory_v1 d
+      LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id
+      LEFT JOIN core_shared_runtime_status_v1 r ON r.agent_id = d.agent_id
+      ORDER BY d.name ASC,
+        CASE
+          WHEN lower(COALESCE(r.status, 'stopped')) IN ('online', 'busy', 'active') THEN 0
+          WHEN lower(COALESCE(r.status, 'stopped')) IN ('needs_setup', 'not_responding', 'quota_exhausted') THEN 1
+          ELSE 2
+        END ASC,
+        r.updated_at DESC
+    `)
+    : await (async () => {
+      try {
+        return await db.execute(`
+          SELECT r.agent_id,
+                 COALESCE(NULLIF(trim(COALESCE(s.name, '')), ''), r.agent_id) AS name,
+                 'agent' AS tier,
+                 NULL AS metadata_json,
+                 r.runtime_id, ${CORE_ONLY_SESSION_ID_SQL} AS session_id,
+                 r.harness, r.status, r.updated_at
+          FROM core_shared_runtime_status_v1 r
+          LEFT JOIN core_shared_sessions_v1 s ON s.session_id = r.runtime_id
+          ORDER BY name ASC,
+            CASE
+              WHEN lower(COALESCE(r.status, 'stopped')) IN ('online', 'busy', 'active') THEN 0
+              WHEN lower(COALESCE(r.status, 'stopped')) IN ('needs_setup', 'not_responding', 'quota_exhausted') THEN 1
+              ELSE 2
+            END ASC,
+            r.updated_at DESC
+        `);
+      } catch (err) {
+        if (!isMissingTableOrViewError(err)) throw err;
+        return await db.execute(`
+          SELECT r.agent_id,
+                 r.agent_id AS name,
+                 'agent' AS tier,
+                 NULL AS metadata_json,
+                 r.runtime_id, ${CORE_ONLY_SESSION_ID_SQL} AS session_id,
+                 r.harness, r.status, r.updated_at
+          FROM core_shared_runtime_status_v1 r
+          ORDER BY r.agent_id ASC,
+            CASE
+              WHEN lower(COALESCE(r.status, 'stopped')) IN ('online', 'busy', 'active') THEN 0
+              WHEN lower(COALESCE(r.status, 'stopped')) IN ('needs_setup', 'not_responding', 'quota_exhausted') THEN 1
+              ELSE 2
+            END ASC,
+            r.updated_at DESC
+        `);
+      }
+    })();
   const members = new Map<string, MemberRow>();
   for (const row of result.rows) {
     const agentId = String(row.agent_id);
@@ -385,14 +485,23 @@ function isAgentMemberKind(kind: string): boolean {
 
 /** Only a positively identified other transport can keep typed model input on the text queue. */
 export async function usesLegacyModelPrompt(db: Client, agentId: string, sessionId: string): Promise<boolean> {
-  const { rows } = await db.execute({
-    sql: `SELECT r.mode, r.harness
-          FROM core_shared_runtime_status_v1 r
-          LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
-          WHERE r.agent_id = ? AND ${EFFECTIVE_SESSION_ID_SQL} = ?
-          LIMIT 2`,
-    args: [agentId, sessionId],
-  });
+  const useIdentitiesPlugin = await isIdentitiesPluginActive(db);
+  const { rows } = useIdentitiesPlugin
+    ? await db.execute({
+      sql: `SELECT r.mode, r.harness
+            FROM core_shared_runtime_status_v1 r
+            LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
+            WHERE r.agent_id = ? AND ${EFFECTIVE_SESSION_ID_SQL} = ?
+            LIMIT 2`,
+      args: [agentId, sessionId],
+    })
+    : await db.execute({
+      sql: `SELECT r.mode, r.harness
+            FROM core_shared_runtime_status_v1 r
+            WHERE r.agent_id = ? AND ${CORE_ONLY_SESSION_ID_SQL} = ?
+            LIMIT 2`,
+      args: [agentId, sessionId],
+    });
   if (rows.length !== 1) return false;
   const { mode, harness } = rows[0]!;
   return mode === "headless" || (mode === "headed" && typeof harness === "string" && harness.length > 0 &&
@@ -401,12 +510,16 @@ export async function usesLegacyModelPrompt(db: Client, agentId: string, session
 
 export interface LocalMessagesPageParams {
   messageId?: string;
-  kind?: "dm" | "topic" | "thread";
+  kind?: "dm" | "topic" | "thread" | "notification";
   topic?: string;
   threadId?: string;
   project?: string;
   participant?: string;
   peer?: string;
+  visibilityParticipant?: string;
+  excludeDms?: boolean;
+  search?: string;
+  since?: number;
   beforeCreatedAt?: number;
   beforeMessageId?: string;
   afterCreatedAt?: number;
@@ -595,13 +708,21 @@ export async function canonicalSessionModelReport(
     if (!cached) throw new Error("model report binding mismatch");
     return cached;
   }
-  const { rows } = await db.execute({
-    sql: `SELECT r.model_report_revision, r.model_report_json
-          FROM core_shared_runtime_status_v1 r
-          LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
-          WHERE r.agent_id = ? AND r.runtime_id = ? AND ${EFFECTIVE_SESSION_ID_SQL} = ?`,
-    args: [binding.agentId, binding.runtimeId, binding.sessionId],
-  });
+  const useIdentitiesPlugin = await isIdentitiesPluginActive(db);
+  const { rows } = useIdentitiesPlugin
+    ? await db.execute({
+      sql: `SELECT r.model_report_revision, r.model_report_json
+            FROM core_shared_runtime_status_v1 r
+            JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
+            WHERE r.agent_id = ? AND r.runtime_id = ? AND COALESCE(${EFFECTIVE_SESSION_ID_SQL}, r.runtime_id) = ?`,
+      args: [binding.agentId, binding.runtimeId, binding.sessionId],
+    })
+    : await db.execute({
+      sql: `SELECT r.model_report_revision, r.model_report_json
+            FROM core_shared_runtime_status_v1 r
+            WHERE r.agent_id = ? AND r.runtime_id = ? AND ${CORE_ONLY_SESSION_ID_SQL} = ?`,
+      args: [binding.agentId, binding.runtimeId, binding.sessionId],
+    });
   const row = rows[0];
   if (!row) throw new Error("model report binding mismatch");
   try {
@@ -624,24 +745,43 @@ export async function canonicalRuntimes(
   if (options.nowStore?.hydrated) {
     return options.nowStore.getRuntimes(options);
   }
-  const result = await db.execute(`
-    SELECT r.runtime_id,
-           ${EFFECTIVE_SESSION_ID_SQL} AS session_id,
-           r.agent_id, r.harness, r.mode, r.backend, r.status,
-           r.started_at, r.updated_at, r.account_ref,
-           r.model_report_revision, r.model_report_json,
-           r.supervision_revision, r.supervision_report_json,
-           d.name, m.metadata_json, s.cwd
-    FROM core_shared_runtime_status_v1 r
-    LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
-    LEFT JOIN identities_metadata_v1 m ON m.agent_id = r.agent_id
-    LEFT JOIN core_shared_sessions_v1 s ON s.session_id = r.runtime_id
-    ORDER BY CASE
-      WHEN lower(COALESCE(r.status, 'stopped')) NOT IN ('stopped', 'offline') THEN 0
-      WHEN COALESCE(r.supervision_revision, 0) > 0 THEN 1
-      ELSE 2 END ASC,
-      r.updated_at DESC
-  `);
+  const useIdentitiesPlugin = await isIdentitiesPluginActive(db);
+  const result = useIdentitiesPlugin
+    ? await db.execute(`
+      SELECT r.runtime_id,
+             ${EFFECTIVE_SESSION_ID_SQL} AS session_id,
+             r.agent_id, r.harness, r.mode, r.backend, r.status,
+             r.started_at, r.updated_at, r.account_ref, r.account_login_handle,
+             r.model_report_revision, r.model_report_json,
+             r.supervision_revision, r.supervision_report_json,
+             d.name, m.metadata_json, s.cwd
+      FROM core_shared_runtime_status_v1 r
+      LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
+      LEFT JOIN identities_metadata_v1 m ON m.agent_id = r.agent_id
+      LEFT JOIN core_shared_sessions_v1 s ON s.session_id = r.runtime_id
+      ORDER BY CASE
+        WHEN lower(COALESCE(r.status, 'stopped')) NOT IN ('stopped', 'offline') THEN 0
+        WHEN COALESCE(r.supervision_revision, 0) > 0 THEN 1
+        ELSE 2 END ASC,
+        r.updated_at DESC
+    `)
+    : await db.execute(`
+      SELECT r.runtime_id,
+             ${CORE_ONLY_SESSION_ID_SQL} AS session_id,
+             r.agent_id, r.harness, r.mode, r.backend, r.status,
+             r.started_at, r.updated_at, r.account_ref, r.account_login_handle,
+             r.model_report_revision, r.model_report_json,
+             r.supervision_revision, r.supervision_report_json,
+             COALESCE(NULLIF(trim(COALESCE(s.name, '')), ''), r.agent_id) AS name,
+             NULL AS metadata_json, s.cwd
+      FROM core_shared_runtime_status_v1 r
+      LEFT JOIN core_shared_sessions_v1 s ON s.session_id = r.runtime_id
+      ORDER BY CASE
+        WHEN lower(COALESCE(r.status, 'stopped')) NOT IN ('stopped', 'offline') THEN 0
+        WHEN COALESCE(r.supervision_revision, 0) > 0 THEN 1
+        ELSE 2 END ASC,
+        r.updated_at DESC
+    `);
   return result.rows.flatMap((row): CanonicalRuntimeRow[] => {
     const metadata = parseObject(row.metadata_json);
     if (options.project && identityProject(metadata) !== options.project) return [];
@@ -658,6 +798,9 @@ export async function canonicalRuntimes(
     const subagents = liveSubagentsFor(options.subagentsByRuntimeId, runtimeId, active);
     const backgroundTasks = backgroundTasksCountFor(subagents);
     const presence = effectivePresenceWithBackgroundWork(canonicalPresence(row.status), subagents);
+    const accountLoginHandle = active && normalizedStatus !== "stale"
+      ? optionalString(row.account_login_handle)
+      : undefined;
     return [{
       runtimeId,
       agentId: String(row.agent_id),
@@ -665,6 +808,7 @@ export async function canonicalRuntimes(
       supervisionReport: readStoredSupervisionReport(row.supervision_revision, row.supervision_report_json),
       ...(subagents ? { subagents } : {}),
       ...(backgroundTasks !== undefined ? { backgroundTasks } : {}),
+      ...(accountLoginHandle ? { accountLoginHandle } : {}),
       name: optionalString(row.name),
       harness: String(row.harness ?? ""),
       cwd: optionalString(row.cwd),
@@ -1013,16 +1157,26 @@ export async function canonicalMetadata(
       }
       break;
     }
-    case "session":
-      result = await db.execute({
-        sql: `SELECT '{}' AS metadata_json
-              FROM core_shared_runtime_status_v1 r
-              LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
-              WHERE ${EFFECTIVE_SESSION_ID_SQL} = ? OR r.runtime_id = ?
-              LIMIT 1`,
-        args: [id, id],
-      });
+    case "session": {
+      const useIdentitiesPlugin = await isIdentitiesPluginActive(db);
+      result = useIdentitiesPlugin
+        ? await db.execute({
+          sql: `SELECT '{}' AS metadata_json
+                FROM core_shared_runtime_status_v1 r
+                LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
+                WHERE ${EFFECTIVE_SESSION_ID_SQL} = ? OR r.runtime_id = ?
+                LIMIT 1`,
+          args: [id, id],
+        })
+        : await db.execute({
+          sql: `SELECT '{}' AS metadata_json
+                FROM core_shared_runtime_status_v1 r
+                WHERE ${CORE_ONLY_SESSION_ID_SQL} = ? OR r.runtime_id = ?
+                LIMIT 1`,
+          args: [id, id],
+        });
       break;
+    }
     case "thread":
       result = await db.execute({
         sql: "SELECT '{}' AS metadata_json FROM core_shared_threads_v1 WHERE name = ? OR thread_id = ? LIMIT 1",
@@ -1080,20 +1234,35 @@ export async function canonicalSessionRuntimeId(
   agentId: string,
   sessionId: string,
 ): Promise<string | undefined> {
-  const result = await db.execute({
-    sql: `SELECT r.runtime_id
-          FROM core_shared_runtime_status_v1 r
-          LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
-          WHERE r.agent_id = ? AND ${EFFECTIVE_SESSION_ID_SQL} = ?
-          ORDER BY CASE
-            WHEN lower(COALESCE(r.status, '')) IN ('online', 'active', 'busy', 'idle') THEN 0
-            WHEN lower(COALESCE(r.status, '')) IN ('stopped', 'offline') THEN 2
-            ELSE 1
-          END ASC,
-          r.updated_at DESC
-          LIMIT 1`,
-    args: [agentId, sessionId],
-  });
+  const useIdentitiesPlugin = await isIdentitiesPluginActive(db);
+  const result = useIdentitiesPlugin
+    ? await db.execute({
+      sql: `SELECT r.runtime_id
+            FROM core_shared_runtime_status_v1 r
+            LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
+            WHERE r.agent_id = ? AND ${EFFECTIVE_SESSION_ID_SQL} = ?
+            ORDER BY CASE
+              WHEN lower(COALESCE(r.status, '')) IN ('online', 'active', 'busy', 'idle') THEN 0
+              WHEN lower(COALESCE(r.status, '')) IN ('stopped', 'offline') THEN 2
+              ELSE 1
+            END ASC,
+            r.updated_at DESC
+            LIMIT 1`,
+      args: [agentId, sessionId],
+    })
+    : await db.execute({
+      sql: `SELECT r.runtime_id
+            FROM core_shared_runtime_status_v1 r
+            WHERE r.agent_id = ? AND ${CORE_ONLY_SESSION_ID_SQL} = ?
+            ORDER BY CASE
+              WHEN lower(COALESCE(r.status, '')) IN ('online', 'active', 'busy', 'idle') THEN 0
+              WHEN lower(COALESCE(r.status, '')) IN ('stopped', 'offline') THEN 2
+              ELSE 1
+            END ASC,
+            r.updated_at DESC
+            LIMIT 1`,
+      args: [agentId, sessionId],
+    });
   return optionalString(result.rows[0]?.runtime_id);
 }
 
@@ -1102,14 +1271,23 @@ export async function canonicalExactSessionBinding(
   db: Client,
   sessionId: string,
 ): Promise<{ agentId: string; sessionId: string }> {
-  const result = await db.execute({
-    sql: `SELECT DISTINCT r.agent_id
-          FROM core_shared_runtime_status_v1 r
-          LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
-          WHERE ${EFFECTIVE_SESSION_ID_SQL} = ?
-          LIMIT 2`,
-    args: [sessionId],
-  });
+  const useIdentitiesPlugin = await isIdentitiesPluginActive(db);
+  const result = useIdentitiesPlugin
+    ? await db.execute({
+      sql: `SELECT DISTINCT r.agent_id
+            FROM core_shared_runtime_status_v1 r
+            LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
+            WHERE ${EFFECTIVE_SESSION_ID_SQL} = ?
+            LIMIT 2`,
+      args: [sessionId],
+    })
+    : await db.execute({
+      sql: `SELECT DISTINCT r.agent_id
+            FROM core_shared_runtime_status_v1 r
+            WHERE ${CORE_ONLY_SESSION_ID_SQL} = ?
+            LIMIT 2`,
+      args: [sessionId],
+    });
   if (result.rows.length !== 1) throw new Error("outbound_gate_binding_unavailable");
   const agentId = result.rows[0]?.agent_id;
   if (typeof agentId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/.test(agentId)) {
@@ -1136,6 +1314,7 @@ export async function canonicalAgentSessionTarget(
     : optionalString(lookup.name);
   const target = exactAgentId ?? exactSessionId ?? displayLookup;
   if (!target) return undefined;
+  const useIdentitiesPlugin = await isIdentitiesPluginActive(db);
   let identity: CanonicalIdentity | undefined;
   let sessionId: string | undefined;
   let runtimeId: string | undefined;
@@ -1145,53 +1324,112 @@ export async function canonicalAgentSessionTarget(
               ELSE 1
             END ASC`;
   if (exactSessionId) {
-    const runtimeColumns = `SELECT d.agent_id, d.name, d.tier, m.metadata_json,
-                   ${EFFECTIVE_SESSION_ID_SQL} AS session_id, r.runtime_id
-            FROM core_shared_runtime_status_v1 r
-            JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
-            LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id`;
-    const runtimeOrder = `ORDER BY ${statusRank},
-            r.updated_at DESC
-            LIMIT 1`;
-    let result = await db.execute({
-      sql: `${runtimeColumns}
-            WHERE ${EFFECTIVE_SESSION_ID_SQL} = ?${exactAgentId ? " AND r.agent_id = ?" : ""}
-            ${runtimeOrder}`,
-      args: exactAgentId ? [exactSessionId, exactAgentId] : [exactSessionId],
-    });
-    if (!result.rows[0] && !strict) {
-      result = await db.execute({
+    if (useIdentitiesPlugin) {
+      const runtimeColumns = `SELECT d.agent_id, d.name, d.tier, m.metadata_json,
+                     ${EFFECTIVE_SESSION_ID_SQL} AS session_id, r.runtime_id
+              FROM core_shared_runtime_status_v1 r
+              JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
+              LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id`;
+      const runtimeOrder = `ORDER BY ${statusRank},
+              r.updated_at DESC
+              LIMIT 1`;
+      let result = await db.execute({
         sql: `${runtimeColumns}
-              WHERE r.runtime_id = ?${exactAgentId ? " AND r.agent_id = ?" : ""}
+              WHERE COALESCE(${EFFECTIVE_SESSION_ID_SQL}, r.runtime_id) = ?${exactAgentId ? " AND r.agent_id = ?" : ""}
               ${runtimeOrder}`,
         args: exactAgentId ? [exactSessionId, exactAgentId] : [exactSessionId],
       });
+      if (!result.rows[0] && !strict) {
+        result = await db.execute({
+          sql: `${runtimeColumns}
+                WHERE r.runtime_id = ?${exactAgentId ? " AND r.agent_id = ?" : ""}
+                ${runtimeOrder}`,
+          args: exactAgentId ? [exactSessionId, exactAgentId] : [exactSessionId],
+        });
+      }
+      const row = result.rows[0];
+      if (!row) return undefined;
+      identity = canonicalIdentityFromRow(row);
+      if (exactAgentId && identity.agentId !== exactAgentId) return undefined;
+      sessionId = optionalString(row.session_id) ?? optionalString(row.runtime_id);
+      runtimeId = optionalString(row.runtime_id);
+    } else {
+      const coreOrder = `ORDER BY ${statusRank},
+              r.updated_at DESC
+              LIMIT 1`;
+      const queryCore = async (whereSql: string, args: string[]) => {
+        try {
+          return await db.execute({
+            sql: `SELECT r.agent_id,
+                         COALESCE(NULLIF(trim(COALESCE(s.name, '')), ''), r.agent_id) AS name,
+                         'agent' AS tier,
+                         NULL AS metadata_json,
+                         ${CORE_ONLY_SESSION_ID_SQL} AS session_id,
+                         r.runtime_id
+                  FROM core_shared_runtime_status_v1 r
+                  LEFT JOIN core_shared_sessions_v1 s ON s.session_id = r.runtime_id
+                  ${whereSql}
+                  ${coreOrder}`,
+            args,
+          });
+        } catch (err) {
+          if (!isMissingTableOrViewError(err)) throw err;
+          return await db.execute({
+            sql: `SELECT r.agent_id,
+                         r.agent_id AS name,
+                         'agent' AS tier,
+                         NULL AS metadata_json,
+                         ${CORE_ONLY_SESSION_ID_SQL} AS session_id,
+                         r.runtime_id
+                  FROM core_shared_runtime_status_v1 r
+                  ${whereSql}
+                  ${coreOrder}`,
+            args,
+          });
+        }
+      };
+      let result = await queryCore(
+        `WHERE ${CORE_ONLY_SESSION_ID_SQL} = ?${exactAgentId ? " AND r.agent_id = ?" : ""}`,
+        exactAgentId ? [exactSessionId, exactAgentId] : [exactSessionId],
+      );
+      if (!result.rows[0] && !strict) {
+        result = await queryCore(
+          `WHERE r.runtime_id = ?${exactAgentId ? " AND r.agent_id = ?" : ""}`,
+          exactAgentId ? [exactSessionId, exactAgentId] : [exactSessionId],
+        );
+      }
+      const row = result.rows[0];
+      if (!row) return undefined;
+      identity = canonicalIdentityFromRow(row);
+      if (exactAgentId && identity.agentId !== exactAgentId) return undefined;
+      sessionId = optionalString(row.session_id) ?? optionalString(row.runtime_id);
+      runtimeId = optionalString(row.runtime_id);
     }
-    const row = result.rows[0];
-    if (!row) return undefined;
-    identity = canonicalIdentityFromRow(row);
-    if (exactAgentId && identity.agentId !== exactAgentId) return undefined;
-    sessionId = optionalString(row.session_id) ?? optionalString(row.runtime_id);
-    runtimeId = optionalString(row.runtime_id);
   } else {
     identity = exactAgentId
       ? await canonicalIdentityByAgentId(db, exactAgentId)
       : await canonicalIdentity(db, displayLookup!);
     if (!identity) return undefined;
-    const runtime = await db.execute({
-      sql: `SELECT ${EFFECTIVE_SESSION_ID_SQL} AS session_id, r.runtime_id
-            FROM core_shared_runtime_status_v1 r
-            LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
-            WHERE r.agent_id = ?
-            ORDER BY CASE
-              WHEN lower(COALESCE(r.status, '')) IN ('online', 'active', 'busy', 'idle') THEN 0
-              WHEN lower(COALESCE(r.status, '')) IN ('stopped', 'offline') THEN 2
-              ELSE 1
-            END ASC,
-            r.updated_at DESC
-            LIMIT 1`,
-      args: [identity.agentId],
-    });
+    const runtime = useIdentitiesPlugin
+      ? await db.execute({
+        sql: `SELECT ${EFFECTIVE_SESSION_ID_SQL} AS session_id, r.runtime_id
+              FROM core_shared_runtime_status_v1 r
+              LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id
+              WHERE r.agent_id = ?
+              ORDER BY ${statusRank},
+              r.updated_at DESC
+              LIMIT 1`,
+        args: [identity.agentId],
+      })
+      : await db.execute({
+        sql: `SELECT ${CORE_ONLY_SESSION_ID_SQL} AS session_id, r.runtime_id
+              FROM core_shared_runtime_status_v1 r
+              WHERE r.agent_id = ?
+              ORDER BY ${statusRank},
+              r.updated_at DESC
+              LIMIT 1`,
+        args: [identity.agentId],
+      });
     sessionId = optionalString(runtime.rows[0]?.session_id)
       ?? optionalString(runtime.rows[0]?.runtime_id);
     runtimeId = optionalString(runtime.rows[0]?.runtime_id);
@@ -1394,7 +1632,9 @@ function matchesDmConversationRow(
     return callerName !== undefined && nm === callerName;
   };
   const matchesTarget = (aid: string | undefined, nm: string | undefined): boolean => {
-    if (targetId) return aid === targetId;
+    if (targetId) {
+      return aid === targetId || (aid === undefined && nm === targetName);
+    }
     return nm === targetName;
   };
   return (
@@ -1596,12 +1836,15 @@ export async function canonicalHistory(
 
   if (options.with) {
     if (!options.caller && !options.callerAgentId) return [];
-    let targetId = (await canonicalIdentity(db, options.with))?.agentId;
+    const targetIdentity = await canonicalIdentity(db, options.with);
+    let targetId = targetIdentity?.agentId;
+    const targetName = targetIdentity?.name ?? options.with;
     if (!targetId && options.with.trim().toLowerCase() === "operator") {
       targetId = (await canonicalOwnerIdentity(db))?.agentId;
     }
     const basePage: Omit<LocalMessagesPageParams, "ascending" | "limit"> = {
       kind: "dm",
+      ...(options.since !== undefined ? { since: options.since } : {}),
       ...(options.before !== undefined ? { beforeCreatedAt: options.before } : {}),
       ...(options.before !== undefined && options.beforeId ? { beforeMessageId: options.beforeId } : {}),
     };
@@ -1609,7 +1852,7 @@ export async function canonicalHistory(
       minCreatedAt: options.since,
       targetMatches: limit,
       filter: (row) =>
-        matchesDmConversationRow(row, options.caller, options.callerAgentId, options.with!, targetId)
+        matchesDmConversationRow(row, options.caller, options.callerAgentId, targetName, targetId)
         && filterTimeBounds(Number(row.createdAt), row.messageId),
     };
     const queries: Array<Promise<LocalMessageIpcRow[]>> = [];
@@ -1617,7 +1860,7 @@ export async function canonicalHistory(
       queries.push(scanLocalMessagesPages(db, { ...basePage, participant: options.callerAgentId, peer: targetId ?? options.with }, scanOpts));
     }
     if (options.caller && options.caller !== options.callerAgentId) {
-      queries.push(scanLocalMessagesPages(db, { ...basePage, participant: options.caller, peer: options.with }, scanOpts));
+      queries.push(scanLocalMessagesPages(db, { ...basePage, participant: options.caller, peer: targetName }, scanOpts));
     }
     if (queries.length === 0) {
       queries.push(scanLocalMessagesPages(db, { ...basePage, peer: targetId ?? options.with }, scanOpts));
@@ -1642,6 +1885,7 @@ export async function canonicalHistory(
       {
         kind: "topic",
         topic: options.topic,
+        ...(options.since !== undefined ? { since: options.since } : {}),
         ...(options.before !== undefined ? { beforeCreatedAt: options.before } : {}),
         ...(options.before !== undefined && options.beforeId ? { beforeMessageId: options.beforeId } : {}),
       },
@@ -1705,11 +1949,14 @@ export async function canonicalHistory(
     combined.set(mapped.messageId, mapped);
   }
 
-  // For unfiltered history, also merge visible DM/topic rows from `local.messages.page` when available.
+  // For unfiltered history, also merge visible DM/topic/notification rows from `local.messages.page`.
   if (!options.thread) {
+    const vis = options.callerAgentId ?? options.caller;
     const extra = await scanLocalMessagesPages(
       db,
       {
+        ...(vis ? { visibilityParticipant: vis } : { excludeDms: true }),
+        ...(options.since !== undefined ? { since: options.since } : {}),
         ...(options.before !== undefined ? { beforeCreatedAt: options.before } : {}),
         ...(options.before !== undefined && options.beforeId ? { beforeMessageId: options.beforeId } : {}),
       },
@@ -1781,27 +2028,52 @@ export async function canonicalSearch(
 
   if (options.with) {
     if (!options.caller && !options.callerAgentId) return [];
-    let targetId = (await canonicalIdentity(db, options.with))?.agentId;
+    const targetIdentity = await canonicalIdentity(db, options.with);
+    let targetId = targetIdentity?.agentId;
+    const targetName = targetIdentity?.name ?? options.with;
     if (!targetId && options.with.trim().toLowerCase() === "operator") {
       targetId = (await canonicalOwnerIdentity(db))?.agentId;
     }
-    const items = await scanLocalMessagesPages(
-      db,
-      {
+    const scanOpts: ScanLocalMessagesPagesOptions = {
+      minCreatedAt: options.since,
+      targetMatches: limit,
+      filter: (row) =>
+        matchesDmConversationRow(row, options.caller, options.callerAgentId, targetName, targetId)
+        && (options.since === undefined || row.createdAt >= options.since)
+        && matchesQuery(row.summary, row.body),
+    };
+    const queries: Array<Promise<LocalMessageIpcRow[]>> = [];
+    if (options.callerAgentId) {
+      queries.push(scanLocalMessagesPages(db, {
         kind: "dm",
-        participant: options.callerAgentId ?? options.caller,
+        participant: options.callerAgentId,
         peer: targetId ?? options.with,
-      },
-      {
-        minCreatedAt: options.since,
-        targetMatches: limit,
-        filter: (row) =>
-          matchesDmConversationRow(row, options.caller, options.callerAgentId, options.with!, targetId)
-          && (options.since === undefined || row.createdAt >= options.since)
-          && matchesQuery(row.summary, row.body),
-      },
-    );
-    return items
+        search: options.query,
+        ...(options.since !== undefined ? { since: options.since } : {}),
+      }, scanOpts));
+    }
+    if (options.caller && options.caller !== options.callerAgentId) {
+      queries.push(scanLocalMessagesPages(db, {
+        kind: "dm",
+        participant: options.caller,
+        peer: targetName,
+        search: options.query,
+        ...(options.since !== undefined ? { since: options.since } : {}),
+      }, scanOpts));
+    }
+    if (queries.length === 0) {
+      queries.push(scanLocalMessagesPages(db, {
+        kind: "dm",
+        peer: targetId ?? options.with,
+        search: options.query,
+        ...(options.since !== undefined ? { since: options.since } : {}),
+      }, scanOpts));
+    }
+    const dedup = new Map<string, LocalMessageIpcRow>();
+    for (const batch of await Promise.all(queries)) {
+      for (const row of batch) dedup.set(row.messageId, row);
+    }
+    return [...dedup.values()]
       .sort((a, b) => (b.createdAt - a.createdAt) || (b.messageId < a.messageId ? -1 : b.messageId > a.messageId ? 1 : 0))
       .slice(0, limit)
       .map(toSearchRow);
@@ -1813,6 +2085,8 @@ export async function canonicalSearch(
       {
         kind: "topic",
         topic: options.topic,
+        search: options.query,
+        ...(options.since !== undefined ? { since: options.since } : {}),
       },
       {
         minCreatedAt: options.since,
@@ -1860,9 +2134,14 @@ export async function canonicalSearch(
   }
 
   if (!options.thread) {
+    const vis = options.callerAgentId ?? options.caller;
     const extra = await scanLocalMessagesPages(
       db,
-      {},
+      {
+        ...(vis ? { visibilityParticipant: vis } : { excludeDms: true }),
+        search: options.query,
+        ...(options.since !== undefined ? { since: options.since } : {}),
+      },
       {
         minCreatedAt: options.since,
         targetMatches: limit,
@@ -1946,6 +2225,8 @@ export async function canonicalMessageById(
     kind: entityKind.kind,
     locality: entityKind.locality,
     access: optionalString(raw.access),
+    via: optionalString(raw.via),
+    node: optionalString(raw.node),
     thread: typeof raw.thread === "string" ? raw.thread : undefined,
     topic: typeof raw.topic === "string" ? raw.topic : undefined,
     stamp: isStamp(raw.stamp) ? raw.stamp : undefined,
@@ -2035,7 +2316,7 @@ function resolveRowFromSelf(
   callerAgentId?: string,
 ): boolean | undefined {
   const fromKind = optionalString(message.provenance.kind);
-  if (fromKind === "notification") return false;
+  if (fromKind === "notification" || fromKind === "system") return false;
   if (!callerAgentId) return undefined;
   if (message.fromAgentId) {
     return message.fromAgentId === callerAgentId;
@@ -2266,35 +2547,87 @@ async function canonicalIdentityByAgentId(
   db: Client,
   agentId: string,
 ): Promise<CanonicalIdentity | undefined> {
-  const result = await db.execute({
-    sql: `SELECT d.agent_id, d.name, d.tier, m.metadata_json
-          FROM identities_directory_v1 d
-          LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id
-          WHERE d.agent_id = ?
-          LIMIT 1`,
-    args: [agentId],
-  });
-  const row = result.rows[0];
-  return row ? canonicalIdentityFromRow(row) : undefined;
+  const useIdentitiesPlugin = await isIdentitiesPluginActive(db);
+  if (useIdentitiesPlugin) {
+    const result = await db.execute({
+      sql: `SELECT d.agent_id, d.name, d.tier, m.metadata_json
+            FROM identities_directory_v1 d
+            LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id
+            WHERE d.agent_id = ?
+            LIMIT 1`,
+      args: [agentId],
+    });
+    const row = result.rows[0];
+    return row ? canonicalIdentityFromRow(row) : undefined;
+  }
+  try {
+    const sessionRow = await db.execute({
+      sql: `SELECT r.agent_id,
+                   COALESCE(NULLIF(trim(COALESCE(s.name, '')), ''), r.agent_id) AS name,
+                   'agent' AS tier,
+                   NULL AS metadata_json
+            FROM core_shared_runtime_status_v1 r
+            LEFT JOIN core_shared_sessions_v1 s ON s.session_id = r.runtime_id
+            WHERE r.agent_id = ?
+            ORDER BY r.updated_at DESC
+            LIMIT 1`,
+      args: [agentId],
+    });
+    if (sessionRow.rows[0]) return canonicalIdentityFromRow(sessionRow.rows[0]);
+  } catch (err) {
+    if (!isMissingTableOrViewError(err)) throw err;
+    const runtimeRow = await db.execute({
+      sql: `SELECT r.agent_id, r.agent_id AS name, 'agent' AS tier, NULL AS metadata_json
+            FROM core_shared_runtime_status_v1 r
+            WHERE r.agent_id = ?
+            ORDER BY r.updated_at DESC
+            LIMIT 1`,
+      args: [agentId],
+    });
+    if (runtimeRow.rows[0]) return canonicalIdentityFromRow(runtimeRow.rows[0]);
+  }
+  return undefined;
 }
 
 async function canonicalIdentity(db: Client, id: string): Promise<CanonicalIdentity | undefined> {
   const exact = await canonicalIdentityByAgentId(db, id);
   if (exact) return exact;
-  const result = await db.execute({
-    sql: `SELECT d.agent_id, d.name, d.tier, m.metadata_json
-          FROM identities_directory_v1 d
-          LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id
-          WHERE d.name = ?
-          ORDER BY d.agent_id
-          LIMIT 2`,
-    args: [id],
-  });
-  if (result.rows.length > 1) {
-    throw new Error(`ambiguous agent name ${JSON.stringify(id)}; address it by stable agent id`);
+  const useIdentitiesPlugin = await isIdentitiesPluginActive(db);
+  if (useIdentitiesPlugin) {
+    const result = await db.execute({
+      sql: `SELECT d.agent_id, d.name, d.tier, m.metadata_json
+            FROM identities_directory_v1 d
+            LEFT JOIN identities_metadata_v1 m ON m.agent_id = d.agent_id
+            WHERE d.name = ?
+            ORDER BY d.agent_id
+            LIMIT 2`,
+      args: [id],
+    });
+    if (result.rows.length > 1) {
+      throw new Error(`ambiguous agent name ${JSON.stringify(id)}; address it by stable agent id`);
+    }
+    const row = result.rows[0];
+    return row ? canonicalIdentityFromRow(row) : undefined;
   }
-  const row = result.rows[0];
-  return row ? canonicalIdentityFromRow(row) : undefined;
+  try {
+    const result = await db.execute({
+      sql: `SELECT DISTINCT r.agent_id, s.name, 'agent' AS tier, NULL AS metadata_json
+            FROM core_shared_runtime_status_v1 r
+            JOIN core_shared_sessions_v1 s ON s.session_id = r.runtime_id
+            WHERE s.name = ?
+            ORDER BY r.agent_id
+            LIMIT 2`,
+      args: [id],
+    });
+    if (result.rows.length > 1) {
+      throw new Error(`ambiguous agent name ${JSON.stringify(id)}; address it by stable agent id`);
+    }
+    const row = result.rows[0];
+    return row ? canonicalIdentityFromRow(row) : undefined;
+  } catch (err) {
+    if (isMissingTableOrViewError(err)) return undefined;
+    throw err;
+  }
 }
 
 function canonicalRuntimeTransport(mode: unknown, backend: unknown): string | undefined {

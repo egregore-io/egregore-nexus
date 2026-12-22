@@ -99,7 +99,7 @@ impl AntigravityAdapter {
     }
 
     /// Construct an Antigravity adapter that spawns the real `agy acp` binary for `ctx`.
-    pub fn new(ctx: LaunchCtx) -> Self {
+    pub fn new(mut ctx: LaunchCtx) -> Self {
         let launch_cwd = ctx.cwd.as_deref().map(Path::new);
         let (mut launch, binary_error) = match resolve_launch(launch_cwd, &ctx.env) {
             Ok(cmd) => (cmd, None),
@@ -152,12 +152,40 @@ impl AntigravityAdapter {
                     .map(|h| h.suppressed_servers.as_slice())
                     .unwrap_or(&[]);
                 cfg.validate(suppressed)?;
-                if let Some(cwd) = ctx.cwd.as_deref() {
+                if !cfg.skills.is_empty() {
+                    let nexus_home = ctx
+                        .env
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == "NEXUS_HOME")
+                        .map(|(_, v)| v.trim())
+                        .filter(|v| !v.is_empty())
+                        .map(std::path::PathBuf::from)
+                        .unwrap_or_else(nexus_common::resolve_nexus_home);
+                    let session_id = ctx
+                        .env
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == "NEXUS_SESSION_ID")
+                        .map(|(_, v)| v.trim())
+                        .filter(|v| !v.is_empty())
+                        .map(|v| nexus_contracts::SessionId(v.to_string()))
+                        .unwrap_or_else(|| nexus_contracts::SessionId("headless-shared".into()));
+                    let skills_ws = crate::native::bridge::plugin_workspace_dir(
+                        &nexus_home,
+                        &session_id,
+                    );
+                    std::fs::create_dir_all(&skills_ws)
+                        .map_err(|e| format!("create Antigravity internal skills dir: {e}"))?;
                     crate::native::bridge::materialize_headless_launch_skills(
-                        Path::new(cwd),
+                        &skills_ws,
                         &cfg.skills,
                     )
                     .map_err(|e| format!("materialize Antigravity launch skills: {e}"))?;
+                    let skills_ws_str = skills_ws.to_string_lossy().into_owned();
+                    if !ctx.extra_workspace_dirs.iter().any(|d| d == &skills_ws_str) {
+                        ctx.extra_workspace_dirs.push(skills_ws_str);
+                    }
                 }
                 if let Some(caller_settings) = cfg.settings.as_ref() {
                     let nexus_home = ctx
@@ -257,9 +285,6 @@ impl AntigravityAdapter {
         )
         .with_reporting(ctx.model_reporting.clone())
         .with_hook_context(ctx.hook_context.clone())
-        // Keep model switching deferred until authenticated real-binary verification.
-        // Configuration reports and non-model setters remain available.
-        .with_model_configuration_verified(false)
         .with_env_remove(stripped_env.clone())
         .with_memory_limits(ctx.memory_limits.clone());
         Self {

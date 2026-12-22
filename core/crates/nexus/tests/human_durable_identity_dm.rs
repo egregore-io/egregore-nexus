@@ -219,7 +219,7 @@ async fn owner_uses_durable_nexus_identity_for_dms_replies_and_renames() {
     };
 
     // 1. Phone owner passkey caller sends a DM to triage.
-    let owner_phone = owner_passkey_caller("Operator", "dvs_phone_1");
+    let owner_phone = owner_passkey_caller("Local Owner", "dvs_phone_1");
     let out_ack = state
         .bus
         .send(
@@ -250,7 +250,7 @@ async fn owner_uses_durable_nexus_identity_for_dms_replies_and_renames() {
     assert_eq!(out_to_id.as_deref(), Some(coordinator_agent_id.0.as_str()));
 
     // 2. Local operator DM also carries the EXACT SAME durable human identity id.
-    let local_op = local_operator_caller("Operator");
+    let local_op = local_operator_caller("Local Owner");
     let local_ack = state
         .bus
         .send(
@@ -303,14 +303,14 @@ async fn owner_uses_durable_nexus_identity_for_dms_replies_and_renames() {
     assert_eq!(reply_op_from.as_deref(), Some(coordinator_agent_id.0.as_str()));
     assert_eq!(reply_op_to.as_deref(), Some(owner_id.as_str()));
 
-    // 4. Agent reply via `nexus dm "Operator"` resolves to the same durable id with 0 fanout.
+    // 4. Agent reply via `nexus dm "Local Owner"` resolves to the same durable id with 0 fanout.
     let reply_name_ack = state
         .bus
         .send(
             &coordinator_caller,
             SendRequest {
                 to: SendTarget::Dm {
-                    name: Some("Operator".into()),
+                    name: Some("Local Owner".into()),
                     agent_id: None,
                 },
                 summary: None,
@@ -322,12 +322,12 @@ async fn owner_uses_durable_nexus_identity_for_dms_replies_and_renames() {
             },
         )
         .await
-        .expect("triage dm Operator");
+        .expect("triage dm Local Owner");
     assert_eq!(reply_name_ack.fanout, Some(0));
     let (_, reply_name_to) = message_agent_ids(&state.store, &reply_name_ack.message_id.0).await;
     assert_eq!(reply_name_to.as_deref(), Some(owner_id.as_str()));
 
-    // 5. Agent `nexus reply` to Owner's DM resolves by durable id with 0 fanout.
+    // 5. Agent `nexus reply` to owner's DM resolves by durable id with 0 fanout.
     let reply_ctx_ack = state
         .bus
         .send(

@@ -5,7 +5,7 @@
  * publishes the declared tools through /api/v1/mcp/providers and answers calls until stopped.
  * A handler is called as `handler(args, ctx)`; ctx carries the hub-verified caller, the
  * request id, the deadline and an AbortSignal.
- * Reached as `client.mcp`; wire cases live in sdk/fixtures/mcp.v1.json.
+ * Reached as `client.mcp`; wire cases live in sdk/fixtures/mcp.json.
  */
 // index.mjs imports this module and this module imports index.mjs's error classes. The cycle
 // is safe: neither module touches the other's bindings while it is being evaluated.

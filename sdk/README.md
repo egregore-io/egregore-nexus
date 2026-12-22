@@ -40,7 +40,7 @@ Gateway tests do not require Python.
 
 The retained reader does not provide child lanes, history queries or a native recording
 worker. Other SDK APIs are documented in the package READMEs; native recording belongs to
-the separate [PACT recorder integration](../integrations/pact-recorder/README.md).
+the separate [PACT recorder integration](../docs/distribution.md#optional-pact-recorder).
 No SDK publication or all-platform headed-session qualification is implied.
 
 ## Conditional process recovery

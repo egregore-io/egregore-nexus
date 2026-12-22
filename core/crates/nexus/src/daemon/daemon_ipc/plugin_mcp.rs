@@ -1,19 +1,23 @@
-//! T-1866 Slice 4 daemon IPC handlers for core's `mcp.tools` extension point and grant decision:
-//! - `plugin.mcp.list_tools`
-//! - `plugin.mcp.call_tool`
-//! - `plugin.mcp.grant`
-//! - `plugin.mcp.revoke`
-//! - `plugin.mcp.grants`
+//! T-1866 Slice 4 / T-1923 Slice 3 daemon IPC handlers for core's `mcp.tools` extension point:
+//! - `plugin.mcp.list_tools` (Hub / strict local operator only)
+//! - `plugin.mcp.call_tool` (Hub / strict local operator only)
+//! - `plugin.mcp.grant` / `plugin.mcp.revoke` / `plugin.mcp.grants` (forwarded to the single MCP
+//!   Hub grant store; zero separate core grant table)
 //!
-//! Architecture boundary (per Owner's T-1866 spec):
-//! Core owns ONLY the `mcp.tools` extension point dispatch and the Nexus grant decision; the
-//! first-party MCP Hub plugin hosts the single MCP server per Nexus-owned process and calls these
-//! core IPC methods to list and execute granted plugin tools.
+//! Architecture boundary (per the T-1923 rule: "one MCP server (the hub), grants only from it"):
+//! - Direct agent callers on `daemon-ipc.sock` are REFUSED on `plugin.mcp.*` so no agent can
+//!   bypass MCP Hub grants by calling core directly.
+//! - The single MCP Hub plugin enforces all grants in `grants.json` and then calls
+//!   `plugin.mcp.list_tools` / `plugin.mcp.call_tool` under strict local operator authority with
+//!   the Hub-attested `forAgentId`.
+
+use std::path::Path;
 
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::daemon::plugin_runtime::{McpGrantEffect, McpToolGrantRule};
+use crate::daemon::mcp_hub_client;
+use nexus_contracts::McpGrantEffect;
 
 use super::*;
 
@@ -37,7 +41,7 @@ fn is_strict_local_operator(caller: Option<&DaemonIpcCaller>) -> bool {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ListToolsRequest {
-    /// Optional agent id when a trusted Hub/operator queries on behalf of a specific agent.
+    /// Attested agent id passed by the MCP Hub / operator when listing tools for a specific agent.
     #[serde(default)]
     for_agent_id: Option<String>,
 }
@@ -48,7 +52,7 @@ struct CallToolRequest {
     tool: String,
     #[serde(default)]
     arguments: Value,
-    /// Optional agent id when a trusted Hub/operator calls on behalf of a specific agent.
+    /// Attested agent id passed by the MCP Hub / operator when invoking a tool for a specific agent.
     #[serde(default)]
     for_agent_id: Option<String>,
 }
@@ -73,42 +77,39 @@ struct RevokeToolRequest {
     tool_pattern: String,
 }
 
-/// Resolve effective `(agent_id, is_operator)` for MCP tool listing/calling:
-/// - A strict local operator (or trusted Hub acting under operator authority) may pass
-///   `forAgentId` to evaluate grants on behalf of that specific agent (acting as non-operator for
-///   that agent); without `forAgentId`, it acts as operator.
-/// - Any agent caller ALWAYS evaluates strictly under its own `caller.agent_id` (cannot spoof
-///   `forAgentId` to escalate to another agent or operator!).
-fn resolve_mcp_subject(
+/// Convert legacy `plugin.mcp.grant` `toolPattern` (`*`, `provider__*`, `provider__tool`) into a
+/// canonical MCP Hub grant target (`*`, `provider`, `provider/tool`).
+fn pattern_to_hub_target(pattern: &str) -> String {
+    let trimmed = pattern.trim();
+    if trimmed == "*" {
+        return "*".to_string();
+    }
+    if let Some(prefix) = trimmed.strip_suffix("__*") {
+        return prefix.to_string();
+    }
+    if let Some((provider, tool)) = trimmed.split_once("__") {
+        return format!("{provider}/{tool}");
+    }
+    trimmed.to_string()
+}
+
+/// Resolve effective `(agent_id, is_operator)` for `plugin.mcp.list_tools` / `call_tool`.
+///
+/// T-1923 Slice 3: strictly restricted to local operator / MCP Hub authority so no agent can
+/// bypass Hub grant enforcement over `daemon-ipc.sock`.
+fn resolve_hub_or_operator_subject(
     caller: Option<&DaemonIpcCaller>,
     for_agent_id: Option<&str>,
 ) -> Result<(Option<String>, bool), &'static str> {
-    let Some(c) = caller else {
-        return Err("missing caller identity for plugin.mcp call");
-    };
-    if is_strict_local_operator(Some(c)) && c.agent_id.is_none() {
-        if let Some(target_agent) = for_agent_id.filter(|s| !s.is_empty()) {
-            return Ok((Some(target_agent.to_string()), false));
-        }
-        return Ok((None, true));
+    if !is_strict_local_operator(caller) {
+        return Err(
+            "plugin.mcp.* requires MCP Hub or local operator authority; agents must call tools through the MCP Hub",
+        );
     }
-    if let Some(ref aid) = c.agent_id {
-        if let Some(req_agent) = for_agent_id.filter(|s| !s.is_empty()) {
-            if req_agent != aid {
-                return Err("agent callers cannot query or invoke MCP tools for another agent");
-            }
-        }
-        return Ok((Some(aid.clone()), false));
+    if let Some(target_agent) = for_agent_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok((Some(target_agent.to_string()), false));
     }
-    if let Some(ref sid) = c.session_id {
-        if let Some(req_agent) = for_agent_id.filter(|s| !s.is_empty()) {
-            if req_agent != sid {
-                return Err("session callers cannot query or invoke MCP tools for another agent");
-            }
-        }
-        return Ok((Some(sid.clone()), false));
-    }
-    Err("caller has neither operator authority nor an agent/session identity")
+    Ok((None, true))
 }
 
 pub(super) async fn handle_query(
@@ -130,11 +131,13 @@ pub(super) async fn handle_query(
                     );
                 }
             };
-            let (agent_id, is_op) =
-                match resolve_mcp_subject(caller.as_ref(), req.for_agent_id.as_deref()) {
-                    Ok(s) => s,
-                    Err(msg) => return failure(request_id, codes::FORBIDDEN, msg),
-                };
+            let (agent_id, is_op) = match resolve_hub_or_operator_subject(
+                caller.as_ref(),
+                req.for_agent_id.as_deref(),
+            ) {
+                Ok(s) => s,
+                Err(msg) => return failure(request_id, codes::FORBIDDEN, msg),
+            };
             match state
                 .plugin_runtime
                 .list_granted_mcp_tools(agent_id.as_deref(), is_op)
@@ -155,11 +158,13 @@ pub(super) async fn handle_query(
                     );
                 }
             };
-            let (agent_id, is_op) =
-                match resolve_mcp_subject(caller.as_ref(), req.for_agent_id.as_deref()) {
-                    Ok(s) => s,
-                    Err(msg) => return failure(request_id, codes::FORBIDDEN, msg),
-                };
+            let (agent_id, is_op) = match resolve_hub_or_operator_subject(
+                caller.as_ref(),
+                req.for_agent_id.as_deref(),
+            ) {
+                Ok(s) => s,
+                Err(msg) => return failure(request_id, codes::FORBIDDEN, msg),
+            };
             match state
                 .plugin_runtime
                 .call_granted_mcp_tool(&req.tool, req.arguments, agent_id.as_deref(), is_op)
@@ -194,13 +199,37 @@ pub(super) async fn handle_query(
                     "principal and toolPattern must be non-empty",
                 );
             }
-            let rule = McpToolGrantRule {
-                principal: req.principal,
-                tool_pattern: req.tool_pattern,
-                effect: req.effect,
+            let target = pattern_to_hub_target(&req.tool_pattern);
+            let effect = match req.effect {
+                McpGrantEffect::Allow => "allow",
+                McpGrantEffect::Deny => "deny",
             };
-            state.plugin_runtime.mcp_grants().set_rule(rule.clone());
-            DaemonIpcResponse::success(request_id, json!({ "rule": rule }))
+            let payload = json!({
+                "agentId": req.principal.trim(),
+                "target": target,
+                "effect": effect,
+                "actor": "operator:plugin.mcp.grant",
+            });
+            match mcp_hub_client::call_hub_control(
+                Path::new(state.nexus_home()),
+                "grants.set",
+                payload,
+            )
+            .await
+            {
+                Ok(val) => {
+                    if val.get("changed").and_then(Value::as_bool) == Some(true) {
+                        state.publish_mcp_hub_changed(
+                            "grants",
+                            val.get("revision").and_then(Value::as_u64),
+                            Some(req.principal.trim()),
+                            "plugin.mcp.grant",
+                        );
+                    }
+                    DaemonIpcResponse::success(request_id, val)
+                }
+                Err(err) => failure(request_id, err.code, err.message),
+            }
         }
         "plugin.mcp.revoke" => {
             if !is_strict_local_operator(caller.as_ref()) {
@@ -220,11 +249,37 @@ pub(super) async fn handle_query(
                     );
                 }
             };
-            let removed = state
-                .plugin_runtime
-                .mcp_grants()
-                .remove_rule(&req.principal, &req.tool_pattern);
-            DaemonIpcResponse::success(request_id, json!({ "removed": removed }))
+            let target = pattern_to_hub_target(&req.tool_pattern);
+            let payload = json!({
+                "agentId": req.principal.trim(),
+                "target": target,
+                "actor": "operator:plugin.mcp.revoke",
+            });
+            match mcp_hub_client::call_hub_control(
+                Path::new(state.nexus_home()),
+                "grants.reset",
+                payload,
+            )
+            .await
+            {
+                Ok(val) => {
+                    if val
+                        .get("removedCount")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        > 0
+                    {
+                        state.publish_mcp_hub_changed(
+                            "grants",
+                            val.get("revision").and_then(Value::as_u64),
+                            Some(req.principal.trim()),
+                            "plugin.mcp.revoke",
+                        );
+                    }
+                    DaemonIpcResponse::success(request_id, val)
+                }
+                Err(err) => failure(request_id, err.code, err.message),
+            }
         }
         "plugin.mcp.grants" => {
             let authorized =
@@ -236,8 +291,16 @@ pub(super) async fn handle_query(
                     "plugin.mcp.grants requires operator authority",
                 );
             }
-            let rules = state.plugin_runtime.mcp_grants().list_rules();
-            DaemonIpcResponse::success(request_id, json!({ "rules": rules }))
+            match mcp_hub_client::call_hub_control(
+                Path::new(state.nexus_home()),
+                "grants.list",
+                json!({}),
+            )
+            .await
+            {
+                Ok(val) => DaemonIpcResponse::success(request_id, val),
+                Err(err) => failure(request_id, err.code, err.message),
+            }
         }
         _ => failure(
             request_id,

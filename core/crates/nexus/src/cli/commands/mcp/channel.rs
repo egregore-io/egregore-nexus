@@ -240,12 +240,7 @@ pub(crate) fn channel_notification_for_message(msg: &BatchMessage) -> Value {
 }
 
 fn kind_label(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Agent => "agent",
-        Kind::Human => "human",
-        Kind::Notification => "notification",
-        Kind::App => "app",
-    }
+    kind.as_str()
 }
 
 fn scope_label(scope: Scope) -> &'static str {

@@ -64,7 +64,7 @@ cargo_target_name_gate() {
 
 release_identity_gate() {
   echo "── release: v0.1 identity ─────────────────"
-  scripts/nexus-v010-release-identity-gate
+  scripts/nexus-release-identity-gate
 }
 
 architecture_ownership_gate() {

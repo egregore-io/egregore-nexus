@@ -81,6 +81,8 @@ async fn insert_thread_msg(store: &Store, id: &str, thread_id: &str, body: &str)
                 kind: Kind::Agent,
                 locality: Default::default(),
                 access: None,
+                via: None,
+                node: None,
                 thread: Some("backend".to_string()),
                 topic: None,
                 stamp: None,

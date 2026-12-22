@@ -50,6 +50,18 @@ export interface HookReceiptRecord {
   mergeAttempts: number;
 }
 
+export const DEFAULT_PENDING_RECEIPT_PAGE_SIZE = 200;
+
+export interface HookReceiptCursor {
+  claimedAt: number;
+  messageId: string;
+}
+
+export interface ListPendingReceiptsPageOptions {
+  limit?: number;
+  after?: HookReceiptCursor;
+}
+
 export interface MergeAttemptReservation {
   admitted: boolean;
   mergeAttempts: number;
@@ -255,15 +267,66 @@ export class HookAuditStore {
     return result.rows[0] ? receiptRecord(result.rows[0]) : undefined;
   }
 
-  async pendingReceipts(): Promise<HookReceiptRecord[]> {
-    const result = await this.db.execute(
-      `SELECT message_id, invocation_id, state, claimed_at, completed_at,
-              metadata_patch_json, executed_by_json, merge_acked_at,
-              last_error, attempts, merge_attempts
-       FROM gateway_hook_receipt_completion WHERE state NOT IN ('completed', 'abandoned')
-       ORDER BY claimed_at, message_id`,
-    );
+  async listPendingReceiptsPage(
+    options: ListPendingReceiptsPageOptions = {},
+  ): Promise<HookReceiptRecord[]> {
+    const limit = boundedLimit(options.limit ?? DEFAULT_PENDING_RECEIPT_PAGE_SIZE);
+    const result = options.after
+      ? await this.db.execute({
+          sql: `SELECT message_id, invocation_id, state, claimed_at, completed_at,
+                       metadata_patch_json, executed_by_json, merge_acked_at,
+                       last_error, attempts, merge_attempts
+                FROM gateway_hook_receipt_completion
+                WHERE state NOT IN ('completed', 'abandoned')
+                  AND (claimed_at > ? OR (claimed_at = ? AND message_id > ?))
+                ORDER BY claimed_at, message_id
+                LIMIT ?`,
+          args: [
+            options.after.claimedAt,
+            options.after.claimedAt,
+            options.after.messageId,
+            limit,
+          ],
+        })
+      : await this.db.execute({
+          sql: `SELECT message_id, invocation_id, state, claimed_at, completed_at,
+                       metadata_patch_json, executed_by_json, merge_acked_at,
+                       last_error, attempts, merge_attempts
+                FROM gateway_hook_receipt_completion
+                WHERE state NOT IN ('completed', 'abandoned')
+                ORDER BY claimed_at, message_id
+                LIMIT ?`,
+          args: [limit],
+        });
     return result.rows.map(receiptRecord);
+  }
+
+  async pendingReceipts(pageSize = DEFAULT_PENDING_RECEIPT_PAGE_SIZE): Promise<HookReceiptRecord[]> {
+    const limit = boundedLimit(pageSize);
+    const all: HookReceiptRecord[] = [];
+    let cursor: HookReceiptCursor | undefined;
+    for (;;) {
+      const page = await this.listPendingReceiptsPage({ limit, after: cursor });
+      if (page.length === 0) break;
+      all.push(...page);
+      const last = page[page.length - 1]!;
+      if (
+        cursor
+        && (last.claimedAt < cursor.claimedAt
+          || (last.claimedAt === cursor.claimedAt && last.messageId <= cursor.messageId))
+      ) {
+        break;
+      }
+      cursor = { claimedAt: last.claimedAt, messageId: last.messageId };
+    }
+    return all;
+  }
+
+  async pendingReceiptCount(): Promise<number> {
+    const result = await this.db.execute(
+      "SELECT COUNT(*) AS count FROM gateway_hook_receipt_completion WHERE state NOT IN ('completed', 'abandoned')",
+    );
+    return Number(result.rows[0]?.count ?? 0);
   }
 
   async abandonedReceiptCount(): Promise<number> {

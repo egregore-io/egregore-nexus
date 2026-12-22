@@ -147,6 +147,8 @@ async fn enqueue_dm_with_obligation(
             kind: Kind::Agent,
             locality: Locality::Local,
             access: None,
+            via: None,
+            node: None,
             thread: None,
             topic: None,
             stamp: None,
@@ -218,9 +220,9 @@ async fn supervision_owned_wake_preserves_third_dm_and_thread_post() {
     let store = Arc::new(daemon.compatibility_store());
     seed_headed_claude_runtime(
         &store,
-        "a_triage_t1098",
+        "a_triage_delivery",
         "triage",
-        "s_triage_t1098",
+        "s_triage_delivery",
         "not_responding",
     )
     .await;
@@ -246,14 +248,14 @@ async fn supervision_owned_wake_preserves_third_dm_and_thread_post() {
             id,
             "prism",
             "triage",
-            "a_triage_t1098",
-            "s_triage_t1098",
+            "a_triage_delivery",
+            "s_triage_delivery",
             "hello during supervision backoff",
         )
         .await;
         state.wake_dm_agent(
             Some("triage".into()),
-            Some(AgentId("a_triage_t1098".into())),
+            Some(AgentId("a_triage_delivery".into())),
             "default".into(),
             MessageId(id.into()),
         );
@@ -268,7 +270,7 @@ async fn supervision_owned_wake_preserves_third_dm_and_thread_post() {
         .await
         .expect("create thread");
     Threads::new(&store)
-        .restore_member_ref(&tid, "triage", Some("a_triage_t1098"))
+        .restore_member_ref(&tid, "triage", Some("a_triage_delivery"))
         .await
         .expect("add thread member");
     enqueue_dm_with_obligation(
@@ -276,8 +278,8 @@ async fn supervision_owned_wake_preserves_third_dm_and_thread_post() {
         "m_thread_5",
         "prism",
         "triage",
-        "a_triage_t1098",
-        "s_triage_t1098",
+        "a_triage_delivery",
+        "s_triage_delivery",
         "thread post during supervision backoff",
     )
     .await;
@@ -301,7 +303,7 @@ async fn supervision_owned_wake_preserves_third_dm_and_thread_post() {
     );
     assert!(
         state
-            .pending_respawn_backoff_for(&SessionId("s_triage_t1098".into()), now())
+            .pending_respawn_backoff_for(&SessionId("s_triage_delivery".into()), now())
             .is_none(),
         "supervision-owned runtime must not accumulate secondary pending_respawn_backoff failures"
     );

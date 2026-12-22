@@ -1,9 +1,10 @@
 //! T-1868 daemon IPC bridge methods for Gateway boundary-clean reads/writes:
 //! - `local.logs.emit`: emit structured Gateway log records into daemon-owned `$NEXUS_HOME/logs/logs.db`.
 //! - `local.logs.query`: query daemon-owned `$NEXUS_HOME/logs/logs.db` (draining emergency spools first).
-//! - `local.messages.page`: authoritative keyset-paginated DM & topic reads from Core `transport.db`
-//!   merged with persistent `identities` inbox DMs (since `core_shared_thread_messages_v1` stores
-//!   threads only).
+//! - `local.messages.page`: authoritative keyset-paginated non-thread history (`dm`, `topic`,
+//!   `notification`) from Core `core_non_thread_messages` in `nexus.db`, merged with any
+//!   not-yet-drained `transport.db.messages` rows (deduped by `message_id` before keyset limit;
+//!   `inbox.db` is never message history).
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -92,6 +93,14 @@ struct LocalMessagesPageRequest {
     participant: Option<String>,
     #[serde(default)]
     peer: Option<String>,
+    #[serde(default)]
+    visibility_participant: Option<String>,
+    #[serde(default)]
+    exclude_dms: Option<bool>,
+    #[serde(default)]
+    search: Option<String>,
+    #[serde(default)]
+    since: Option<i64>,
     #[serde(default)]
     before_created_at: Option<i64>,
     #[serde(default)]
@@ -284,7 +293,7 @@ async fn handle_messages_page(
         }
     };
     if let Some(ref kind) = req.kind {
-        if !matches!(kind.as_str(), "dm" | "topic" | "thread") {
+        if !matches!(kind.as_str(), "dm" | "topic" | "thread" | "notification") {
             return failure(
                 request_id,
                 codes::INVALID_PARAMS,
@@ -294,46 +303,12 @@ async fn handle_messages_page(
     }
     let limit = req.limit.unwrap_or(50).clamp(1, 500);
     let ascending = req.ascending.unwrap_or(false);
-    let page_query = LocalMessagePageQuery {
-        message_id: req.message_id.clone(),
-        kind: req.kind.clone(),
-        topic: req.topic.clone(),
-        thread_id: req.thread_id.clone(),
-        project: req.project.clone(),
-        participant: req.participant.clone(),
-        peer: req.peer.clone(),
-        before: req
-            .before_created_at
-            .map(|ts| (ts, req.before_message_id.clone())),
-        after: req
-            .after_created_at
-            .map(|ts| (ts, req.after_message_id.clone())),
-        ascending,
-        limit,
-    };
 
-    let mut rows = match Messages::new(&state.store)
-        .page_local_messages(&page_query)
-        .await
-    {
-        Ok(rows) => rows,
-        Err(err) => {
-            return failure(
-                request_id,
-                codes::INTERNAL_ERROR,
-                format!("query local messages: {err}"),
-            );
-        }
-    };
-
-    // Merge persistent DM rows from the enabled identities inbox plugin so DM history survives
-    // transport.db pruning after settlement.
-    let wants_dm = matches!(req.kind.as_deref(), None | Some("dm"))
-        && req.topic.is_none()
-        && req.thread_id.is_none();
-    if wants_dm && state.plugin_runtime.has_identities_inbox() {
-        let mut id_to_name: HashMap<String, String> = HashMap::new();
-        let mut name_to_ids: HashMap<String, Vec<String>> = HashMap::new();
+    // Resolve durable agent_id <-> display name aliases so participant/peer/visibility filters
+    // match both agent-ID rows and legacy name-only `.70` imported rows identically.
+    let mut id_to_name: HashMap<String, String> = HashMap::new();
+    let mut name_to_ids: HashMap<String, Vec<String>> = HashMap::new();
+    if req.participant.is_some() || req.peer.is_some() || req.visibility_participant.is_some() {
         if let Ok(agents) = Agents::new(&state.store)
             .list(req.project.as_deref(), true)
             .await
@@ -348,368 +323,211 @@ async fn handle_messages_page(
                 }
             }
         }
-        let name_to_unique_id: HashMap<String, String> = name_to_ids
-            .into_iter()
-            .filter_map(|(name, mut ids)| {
-                if ids.len() == 1 {
-                    Some((name, ids.remove(0)))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let inbox_before_ms = compute_inbox_before_ms(&page_query);
-        let page_size: usize = 500;
-        let max_pages: usize = 20;
-        let mut inbox_items: Vec<Value> = Vec::new();
-        for page_idx in 0..max_pages {
-            let offset = page_idx * page_size;
-            let page = match state
-                .plugin_runtime
-                .dispatch_inbox_list_page(
-                    None,
-                    true,
-                    None,
-                    None,
-                    None,
-                    inbox_before_ms,
-                    page_size,
-                    offset,
-                )
-                .await
-            {
-                Ok(Some(items)) => items,
-                Ok(None) => break,
-                Err(err) => {
-                    return failure(
-                        request_id,
-                        codes::INTERNAL_ERROR,
-                        format!("query persistent inbox messages: {}", err.message),
-                    );
-                }
-            };
-            let page_len = page.len();
-            let oldest_on_page = page
-                .last()
-                .and_then(|v| v.get("createdAtMs"))
-                .and_then(|v| v.as_i64());
-            inbox_items.extend(page);
-            if page_len < page_size {
-                break;
-            }
-            if let Some((after_ts, _)) = page_query.after {
-                if oldest_on_page.is_some_and(|ts| ts < after_ts) {
-                    break;
-                }
-            }
-        }
-
-        merge_inbox_dm_rows(
-            &mut rows,
-            &inbox_items,
-            &page_query,
-            &id_to_name,
-            &name_to_unique_id,
-        );
     }
-
-    DaemonIpcResponse::success(request_id, json!({ "items": rows }))
-}
-
-/// Compute the exclusive `beforeMs` bound to pass to `inbox__list` (`created_at_ms < beforeMs`).
-/// When a composite `(before_created_at, before_message_id)` cursor is supplied, add 1 ms so
-/// rows sharing `before_created_at` with a smaller `message_id` are never dropped by the
-/// timestamp-only SQL filter.
-fn compute_inbox_before_ms(query: &LocalMessagePageQuery) -> Option<i64> {
-    match query.before {
-        Some((ts, Some(_))) => ts.checked_add(1),
-        Some((ts, None)) => Some(ts),
-        None => None,
-    }
-}
-
-fn row_matches_actor(row: &LocalMessageRow, actor: &str) -> bool {
-    row.from_name.as_deref() == Some(actor)
-        || row.from_agent_id.as_deref() == Some(actor)
-        || row.to_name.as_deref() == Some(actor)
-        || row.to_agent_id.as_deref() == Some(actor)
-}
-
-fn merge_inbox_dm_rows(
-    rows: &mut Vec<LocalMessageRow>,
-    inbox_items: &[Value],
-    query: &LocalMessagePageQuery,
-    id_to_name: &HashMap<String, String>,
-    name_to_unique_id: &HashMap<String, String>,
-) {
-    let mut seen: HashSet<String> = rows.iter().map(|r| r.message_id.clone()).collect();
-    for item in inbox_items {
-        let scope = item.get("scope").and_then(|v| v.as_str()).unwrap_or("dm");
-        if scope != "dm" {
-            continue;
-        }
-        let Some(mid) = item
-            .get("messageId")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string)
-        else {
-            continue;
+    let expand_aliases = |raw: Option<&str>| -> Vec<String> {
+        let Some(actor) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Vec::new();
         };
-        if let Some(ref want_id) = query.message_id {
-            if want_id != &mid {
-                continue;
+        let scope = resolve_actor_scope(actor, &id_to_name, &name_to_ids);
+        let mut out = Vec::new();
+        for id in scope.agent_ids {
+            if !out.contains(&id) {
+                out.push(id);
             }
         }
-        let created_at = item
-            .get("createdAtMs")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        if let Some((bts, ref bmid)) = query.before {
-            let ok = match bmid {
-                Some(m) => created_at < bts || (created_at == bts && mid.as_str() < m.as_str()),
-                None => created_at < bts,
-            };
-            if !ok {
-                continue;
+        for name in scope.names {
+            if !out.contains(&name) {
+                out.push(name);
             }
         }
-        if let Some((ats, ref amid)) = query.after {
-            let ok = match amid {
-                Some(m) => created_at > ats || (created_at == ats && mid.as_str() > m.as_str()),
-                None => created_at > ats,
-            };
-            if !ok {
-                continue;
+        out
+    };
+
+    let page_query = LocalMessagePageQuery {
+        message_id: req.message_id.clone(),
+        kind: req.kind.clone(),
+        topic: req.topic.clone(),
+        thread_id: req.thread_id.clone(),
+        project: req.project.clone(),
+        participant: req.participant.clone(),
+        participant_aliases: expand_aliases(req.participant.as_deref()),
+        peer: req.peer.clone(),
+        peer_aliases: expand_aliases(req.peer.as_deref()),
+        visibility_participant: req.visibility_participant.clone(),
+        visibility_participant_aliases: expand_aliases(req.visibility_participant.as_deref()),
+        exclude_dms: req.exclude_dms.unwrap_or(false),
+        search: req
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string),
+        since: req.since,
+        before: req
+            .before_created_at
+            .map(|ts| (ts, req.before_message_id.clone())),
+        after: req
+            .after_created_at
+            .map(|ts| (ts, req.after_message_id.clone())),
+        ascending,
+        limit,
+    };
+
+    let repo = Messages::new(&state.store);
+    let wants_non_thread = req.kind.as_deref() != Some("thread") && req.thread_id.is_none();
+    let durable_rows = if wants_non_thread {
+        match repo.page_durable_non_thread_messages(&page_query).await {
+            Ok(rows) => rows,
+            Err(err) => {
+                return failure(
+                    request_id,
+                    codes::INTERNAL_ERROR,
+                    format!("query durable non-thread messages: {err}"),
+                );
             }
         }
-        let project = item
-            .get("project")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-        if let Some(ref want_project) = query.project {
-            if let Some(ref row_project) = project {
-                if row_project != want_project {
-                    continue;
-                }
-            }
+    } else {
+        Vec::new()
+    };
+
+    let transport_rows = match repo.page_local_messages(&page_query).await {
+        Ok(rows) => rows,
+        Err(err) => {
+            return failure(
+                request_id,
+                codes::INTERNAL_ERROR,
+                format!("query local transport messages: {err}"),
+            );
         }
-        let from_name = item
-            .get("fromName")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-        let from_agent_id = item
-            .get("fromAgentId")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string)
-            .or_else(|| {
-                from_name
-                    .as_deref()
-                    .and_then(|name| name_to_unique_id.get(name).cloned())
-            });
-        // `InboxMessage` serializes the recipient agent ID as `agentId`.
-        let to_agent_id = item
-            .get("agentId")
-            .or_else(|| item.get("recipientAgentId"))
-            .or_else(|| item.get("toAgentId"))
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-        let to_name = item
-            .get("toName")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string)
-            .or_else(|| {
-                to_agent_id
-                    .as_deref()
-                    .and_then(|aid| id_to_name.get(aid).cloned())
-            });
-        let body = item
-            .get("body")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let summary = item
-            .get("summary")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-        let provenance_json = item
-            .get("provenanceJson")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| {
-                json!({
-                    "from": from_name.as_deref().unwrap_or("unknown"),
-                    "kind": "agent",
-                    "locality": "local",
-                })
-                .to_string()
-            });
-        let metadata_json = item
-            .get("metadataJson")
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string)
-            .unwrap_or_else(|| "{}".to_string());
-        let row = LocalMessageRow {
-            message_id: mid.clone(),
-            kind: "dm".to_string(),
-            from_name,
-            from_agent_id,
-            to_name,
-            to_agent_id,
-            thread_id: None,
-            topic: None,
-            summary,
-            body,
-            provenance_json,
-            created_at,
-            metadata_json,
-            mention_json: "[]".to_string(),
-            project,
-        };
-        if let Some(ref participant) = query.participant {
-            if !row_matches_actor(&row, participant) {
-                continue;
-            }
+    };
+
+    let merged = merge_deduped_message_pages(durable_rows, transport_rows, ascending, limit);
+    DaemonIpcResponse::success(request_id, json!({ "items": merged }))
+}
+
+fn merge_deduped_message_pages(
+    durable_rows: Vec<LocalMessageRow>,
+    transport_rows: Vec<LocalMessageRow>,
+    ascending: bool,
+    limit: usize,
+) -> Vec<LocalMessageRow> {
+    let mut seen: HashSet<String> =
+        HashSet::with_capacity(durable_rows.len() + transport_rows.len());
+    let mut merged: Vec<LocalMessageRow> =
+        Vec::with_capacity(durable_rows.len() + transport_rows.len());
+    // Prefer durable `core_non_thread_messages` rows on duplicate `message_id`, then include any
+    // not-yet-drained `transport.db.messages` row.
+    for row in durable_rows.into_iter().chain(transport_rows.into_iter()) {
+        if seen.insert(row.message_id.clone()) {
+            merged.push(row);
         }
-        if let Some(ref peer) = query.peer {
-            if !row_matches_actor(&row, peer) {
-                continue;
-            }
-        }
-        if !seen.insert(mid) {
-            continue;
-        }
-        rows.push(row);
     }
-    if query.ascending {
-        rows.sort_by(|a, b| {
+    if ascending {
+        merged.sort_by(|a, b| {
             a.created_at
                 .cmp(&b.created_at)
                 .then_with(|| a.message_id.cmp(&b.message_id))
         });
     } else {
-        rows.sort_by(|a, b| {
+        merged.sort_by(|a, b| {
             b.created_at
                 .cmp(&a.created_at)
                 .then_with(|| b.message_id.cmp(&a.message_id))
         });
     }
-    if rows.len() > query.limit {
-        rows.truncate(query.limit);
+    if merged.len() > limit {
+        merged.truncate(limit);
     }
+    merged
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedActorScope {
+    agent_ids: Vec<String>,
+    names: Vec<String>,
+}
+
+fn resolve_actor_scope(
+    actor: &str,
+    id_to_name: &HashMap<String, String>,
+    name_to_ids: &HashMap<String, Vec<String>>,
+) -> ResolvedActorScope {
+    let mut agent_ids: Vec<String> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    if let Some(name) = id_to_name.get(actor) {
+        agent_ids.push(actor.to_string());
+        names.push(name.clone());
+    } else if let Some(ids) = name_to_ids.get(actor) {
+        agent_ids.extend(ids.iter().cloned());
+        names.push(actor.to_string());
+    } else if actor.starts_with("a_") || actor.starts_with("h_") || actor.starts_with("s_") {
+        agent_ids.push(actor.to_string());
+    } else {
+        names.push(actor.to_string());
+    }
+    ResolvedActorScope { agent_ids, names }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn base_query() -> LocalMessagePageQuery {
-        LocalMessagePageQuery {
-            message_id: None,
-            kind: Some("dm".to_string()),
-            topic: None,
+    fn mk_row(id: &str, kind: &str, created_at: i64, body: &str) -> LocalMessageRow {
+        LocalMessageRow {
+            message_id: id.to_string(),
+            kind: kind.to_string(),
+            from_name: Some("alice".to_string()),
+            from_agent_id: Some("a_alice".to_string()),
+            to_name: Some("bravo".to_string()),
+            to_agent_id: Some("a_bravo".to_string()),
             thread_id: None,
-            project: None,
-            participant: None,
-            peer: None,
-            before: None,
-            after: None,
-            ascending: false,
-            limit: 50,
+            topic: None,
+            summary: None,
+            body: body.to_string(),
+            provenance_json: "{}".to_string(),
+            created_at,
+            metadata_json: "{}".to_string(),
+            mention_json: "[]".to_string(),
+            project: Some("default".to_string()),
         }
     }
 
     #[test]
-    fn inbox_before_ms_includes_tied_timestamp_when_message_id_cursor_present() {
-        let mut q = base_query();
-        q.before = Some((1000, Some("m_b".to_string())));
-        assert_eq!(compute_inbox_before_ms(&q), Some(1001));
+    fn merge_dedupes_by_message_id_before_limit_and_prefers_durable() {
+        let durable = vec![
+            mk_row("m_2", "dm", 2000, "durable-2"),
+            mk_row("m_1", "dm", 1000, "durable-1"),
+        ];
+        let transport = vec![
+            mk_row("m_3", "dm", 3000, "transport-3"),
+            mk_row("m_2", "dm", 2000, "transport-stale-2"),
+        ];
+        let desc = merge_deduped_message_pages(durable.clone(), transport.clone(), false, 2);
+        assert_eq!(desc.len(), 2);
+        assert_eq!(desc[0].message_id, "m_3");
+        assert_eq!(desc[1].message_id, "m_2");
+        assert_eq!(desc[1].body, "durable-2");
 
-        q.before = Some((1000, None));
-        assert_eq!(compute_inbox_before_ms(&q), Some(1000));
+        let asc = merge_deduped_message_pages(durable, transport, true, 2);
+        assert_eq!(asc.len(), 2);
+        assert_eq!(asc[0].message_id, "m_1");
+        assert_eq!(asc[1].message_id, "m_2");
+        assert_eq!(asc[1].body, "durable-2");
     }
 
     #[test]
-    fn merge_inbox_dm_rows_maps_agent_id_ties_and_bidirectional_peer_filters() {
+    fn resolve_actor_scope_maps_agent_id_and_display_name() {
         let mut id_to_name = HashMap::new();
         id_to_name.insert("a_alice".to_string(), "alice".to_string());
-        id_to_name.insert("a_bravo".to_string(), "bravo".to_string());
-        let mut name_to_id = HashMap::new();
-        name_to_id.insert("alice".to_string(), "a_alice".to_string());
-        name_to_id.insert("bravo".to_string(), "a_bravo".to_string());
+        let mut name_to_ids = HashMap::new();
+        name_to_ids.insert("alice".to_string(), vec!["a_alice".to_string()]);
 
-        let inbox_items = vec![
-            // Real InboxMessage shape: recipient is `agentId`!
-            json!({
-                "inboxId": "inb_1",
-                "messageId": "m_a",
-                "agentId": "a_bravo",
-                "fromName": "alice",
-                "scope": "dm",
-                "body": "hello bravo",
-                "createdAtMs": 1000,
-            }),
-            json!({
-                "inboxId": "inb_2",
-                "messageId": "m_b",
-                "agentId": "a_alice",
-                "fromName": "bravo",
-                "scope": "dm",
-                "body": "reply alice",
-                "createdAtMs": 1000,
-            }),
-            // Thread inbox item must be excluded from DM merge.
-            json!({
-                "inboxId": "inb_3",
-                "messageId": "m_thread",
-                "agentId": "a_bravo",
-                "fromName": "alice",
-                "scope": "thread",
-                "threadName": "ops",
-                "body": "not a dm",
-                "createdAtMs": 1000,
-            }),
-            // Unrelated DM must be excluded by participant/peer filter.
-            json!({
-                "inboxId": "inb_4",
-                "messageId": "m_other",
-                "agentId": "a_carol",
-                "fromName": "dave",
-                "scope": "dm",
-                "body": "unrelated",
-                "createdAtMs": 1000,
-            }),
-        ];
+        let by_id = resolve_actor_scope("a_alice", &id_to_name, &name_to_ids);
+        assert_eq!(by_id.agent_ids, vec!["a_alice"]);
+        assert_eq!(by_id.names, vec!["alice"]);
 
-        // 1. Bidirectional filter by agent_id (`participant = a_alice`, `peer = a_bravo`) returns BOTH directions.
-        let mut q_bidir = base_query();
-        q_bidir.participant = Some("a_alice".to_string());
-        q_bidir.peer = Some("a_bravo".to_string());
-        q_bidir.ascending = true;
-        let mut rows = Vec::new();
-        merge_inbox_dm_rows(&mut rows, &inbox_items, &q_bidir, &id_to_name, &name_to_id);
-        let ids: Vec<&str> = rows.iter().map(|r| r.message_id.as_str()).collect();
-        assert_eq!(ids, vec!["m_a", "m_b"]);
-        assert_eq!(rows[0].to_agent_id.as_deref(), Some("a_bravo"));
-        assert_eq!(rows[0].to_name.as_deref(), Some("bravo"));
-        assert_eq!(rows[0].from_agent_id.as_deref(), Some("a_alice"));
-        assert_eq!(rows[1].to_agent_id.as_deref(), Some("a_alice"));
-        assert_eq!(rows[1].to_name.as_deref(), Some("alice"));
-        assert_eq!(rows[1].from_agent_id.as_deref(), Some("a_bravo"));
-
-        // 2. Tied-timestamp before cursor (1000, "m_b") retains (1000, "m_a") without dropping it.
-        let mut q_before = q_bidir.clone();
-        q_before.before = Some((1000, Some("m_b".to_string())));
-        q_before.ascending = false;
-        let mut before_rows = Vec::new();
-        merge_inbox_dm_rows(
-            &mut before_rows,
-            &inbox_items,
-            &q_before,
-            &id_to_name,
-            &name_to_id,
-        );
-        assert_eq!(before_rows.len(), 1);
-        assert_eq!(before_rows[0].message_id, "m_a");
+        let by_name = resolve_actor_scope("alice", &id_to_name, &name_to_ids);
+        assert_eq!(by_name.agent_ids, vec!["a_alice"]);
+        assert_eq!(by_name.names, vec!["alice"]);
     }
 }

@@ -163,6 +163,8 @@ impl InboxDrainer {
                 truncated: false,
                 auto_reply: false,
                 relay: None,
+                via: None,
+                node: None,
             };
             dms.push(note);
         }
@@ -215,6 +217,8 @@ fn to_batch_message(msg: &Message, preview_chars: u32) -> BatchMessage {
         truncated,
         auto_reply: msg.auto_reply,
         relay: msg.relay.clone(),
+        via: msg.provenance.via.clone(),
+        node: msg.provenance.node.clone(),
     }
 }
 
@@ -262,6 +266,8 @@ mod tests {
                 kind: Kind::Agent,
                 locality: Default::default(),
                 access: None,
+                via: None,
+                node: None,
                 thread: None,
                 topic: None,
                 stamp: None,

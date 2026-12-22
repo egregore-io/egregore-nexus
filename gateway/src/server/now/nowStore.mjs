@@ -440,6 +440,12 @@ export function createGatewayNowStore(options = {}) {
     const backgroundTasks = backgroundTasksCountFor(subagents);
     const presence = effectivePresenceWithBackgroundWork(canonicalPresence(rt.presence), subagents);
     const turnActive = active && typeof rt.turnActive === "boolean" ? rt.turnActive : undefined;
+    const accountLoginHandle = active
+      && String(rt.presence ?? "").toLowerCase() !== "stale"
+      && typeof rt.accountLoginHandle === "string"
+      && rt.accountLoginHandle.trim().length > 0
+      ? rt.accountLoginHandle.trim()
+      : undefined;
     return {
       runtimeId: rt.runtimeId,
       agentId: rt.agentId,
@@ -448,6 +454,7 @@ export function createGatewayNowStore(options = {}) {
       ...(subagents ? { subagents } : {}),
       ...(turnActive !== undefined ? { turnActive } : {}),
       ...(backgroundTasks !== undefined ? { backgroundTasks } : {}),
+      ...(accountLoginHandle ? { accountLoginHandle } : {}),
       ...(identity?.name ? { name: identity.name } : {}),
       harness: rt.harness ?? "unknown",
       ...(rt.cwd ? { cwd: rt.cwd } : {}),
@@ -648,6 +655,14 @@ export function createGatewayNowStore(options = {}) {
     const currentWork = payload.currentWork === null
       ? undefined
       : (str(payload.currentWork ?? payload.current_work) ?? previous?.currentWork);
+    const hasExplicitAccountLogin =
+      Object.prototype.hasOwnProperty.call(payload, "accountLoginHandle")
+      || Object.prototype.hasOwnProperty.call(payload, "account_login_handle");
+    const accountLoginHandle = !active || presence.toLowerCase() === "stale"
+      ? undefined
+      : hasExplicitAccountLogin
+        ? str(payload.accountLoginHandle ?? payload.account_login_handle)
+        : (previous?.agentId === agentId ? previous.accountLoginHandle : undefined);
     const record = {
       runtimeId,
       agentId,
@@ -662,6 +677,7 @@ export function createGatewayNowStore(options = {}) {
       active,
       paused,
       ...(active && typeof turnActive === "boolean" ? { turnActive } : {}),
+      ...(accountLoginHandle ? { accountLoginHandle } : {}),
       ...(currentWork ? { currentWork } : {}),
       startedAt,
       stoppedAt: active ? undefined : (posNum(payload.stoppedAt ?? payload.stopped_at) ?? ts),
@@ -696,6 +712,7 @@ export function createGatewayNowStore(options = {}) {
       updatedAt: ts,
       subagents: undefined,
       turnActive: undefined,
+      accountLoginHandle: undefined,
     };
     runtimes.set(runtimeId, updated);
     if (emitDelta) {
@@ -722,6 +739,7 @@ export function createGatewayNowStore(options = {}) {
       ...previous,
       presence,
       active,
+      ...(!active || presence.toLowerCase() === "stale" ? { accountLoginHandle: undefined } : {}),
       ...(typeof payload?.paused === "boolean" ? { paused: payload.paused } : {}),
       ...(active && incomingTurnActive !== undefined ? { turnActive: incomingTurnActive } : {}),
       ...(active ? { lastHeartbeat: ts } : { stoppedAt: ts, subagents: undefined, turnActive: undefined }),
@@ -1404,7 +1422,8 @@ export function createGatewayNowStore(options = {}) {
 
   function getSessionModelReport(binding) {
     const rt = runtimes.get(binding.runtimeId);
-    if (!rt || rt.agentId !== binding.agentId || rt.sessionId !== binding.sessionId) return undefined;
+    const effectiveSessionId = rt?.sessionId || rt?.runtimeId;
+    if (!rt || rt.agentId !== binding.agentId || effectiveSessionId !== binding.sessionId) return undefined;
     return { report: rt.modelReport };
   }
 

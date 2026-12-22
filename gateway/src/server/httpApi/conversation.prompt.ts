@@ -13,6 +13,13 @@ import {
   type CommandIngressOptions,
 } from "@server/command/ingress";
 import { QUEUE_MODEL_SWITCH } from "@server/acp/session";
+import {
+  dispatchOverTheWirePromptViaAcp,
+  isOverTheWirePromptCaller,
+  isStructuredTransportExemption,
+  OverTheWireAcpRefusedError,
+  type OpenAcpChannelFn,
+} from "@server/acp/overTheWirePrompt";
 import { gatewayPushEvents } from "@server/agui/pushEventsBus.mjs";
 import { resolveGatewayCaller } from "@server/auth/requestIdentity";
 import { browserMutationCsrfFailure } from "@server/auth/browserMutationAuth.mjs";
@@ -24,7 +31,7 @@ import {
 } from "@server/read/canonical";
 import { getGatewayStore } from "@server/store/client";
 import { isModelSwitchText } from "@shared/modelSwitch";
-import { dispatchVersionedApi } from "./v1/$";
+import { dispatchApi } from "./v1/$";
 import { GatewayError } from "@server/api/http";
 import { getConversationStore } from "@server/conversation/store";
 import { currentHuman } from "@server/identity/human";
@@ -58,6 +65,15 @@ import {
   type PeerHomeAuthorizedContext,
 } from "@server/peer/sessionProxy";
 
+/**
+ * Hook IDs excluded from synchronous prompt `before_send` evaluation.
+ * Voice cleanup runs asynchronously in the composer via `POST /api/v1/voice/cleanup`
+ * when dictation stops so prompt Send reaches the daemon in milliseconds.
+ */
+export const PROMPT_EXCLUDED_BEFORE_SEND_HOOK_IDS: readonly string[] = Object.freeze([
+  "voice-cleanup",
+]);
+
 function json(body: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
     status,
@@ -87,6 +103,8 @@ interface ConversationPromptDeps {
   verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
   /** Optional `before_send` hook evaluator for prompt ingress (defaults to active GatewayHookService). */
   evaluateBeforeSend?: BeforeSendEvaluator;
+  /** Optional ACP channel opener for over-the-wire prompts (defaults to `openDaemonAcpChannel`). */
+  openAcpChannel?: OpenAcpChannelFn;
 }
 
 /** Submit a typed switch with the same credentials, scope, ACL and exact binding as the picker. */
@@ -145,7 +163,7 @@ async function submitModelSwitch(
   const url = new URL(request.url);
   url.pathname = `/api/v1/sessions/${encodeURIComponent(sessionId)}/acp`;
   url.search = new URLSearchParams({ agentId }).toString();
-  const dispatch = deps.dispatchAcp ?? dispatchVersionedApi;
+  const dispatch = deps.dispatchAcp ?? dispatchApi;
   const response = await dispatch(new Request(url, {
     method: "POST", headers: request.headers, signal: request.signal,
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: QUEUE_MODEL_SWITCH,
@@ -188,6 +206,7 @@ export async function handleConversationPromptPost(
     node?: string;
     text?: string;
     clientMessageId?: string;
+    retry?: unknown;
     metadata?: unknown;
     delivery?: unknown;
     modelSelection?: unknown;
@@ -205,6 +224,12 @@ export async function handleConversationPromptPost(
     if (body[option] != null) {
       return json({ error: `${option} is not supported by this prompt endpoint` }, 400);
     }
+  }
+  if (body.retry !== undefined && typeof body.retry !== "boolean") {
+    return json({ error: "retry must be a boolean" }, 400);
+  }
+  if (body.retry === true && (!body.clientMessageId || !body.clientMessageId.trim())) {
+    return json({ error: "retry requires clientMessageId" }, 400);
   }
   if (body.metadata !== undefined && !isPlainObject(body.metadata)) {
     return json({ error: "metadata must be a JSON object" }, 400);
@@ -314,7 +339,11 @@ export async function handleConversationPromptPost(
         mention: [],
         metadata: promptMetadata,
       };
-      const outcome = await evaluator(hookMessage, `he_prompt_${randomUUID()}`);
+      // Voice cleanup runs in the composer via POST /api/v1/voice/cleanup when dictation stops,
+      // not synchronously inside prompt Send. Keep all other before_send hooks active.
+      const outcome = await evaluator(hookMessage, `he_prompt_${randomUUID()}`, {
+        excludeHookIds: PROMPT_EXCLUDED_BEFORE_SEND_HOOK_IDS,
+      });
       if (outcome.action === "reject") {
         return json({ error: "prompt rejected by hook" }, 403);
       }
@@ -370,6 +399,113 @@ export async function handleConversationPromptPost(
     }
   }
 
+  // T-1919 Slice 2 (Route 2 — over-the-wire): remote peer, phone/owner, and tunneled
+  // prompts route strictly through `acp_channel::open` -> `RoutedAcpSessionPort`, refusing
+  // non-ACP owners with zero fallback to `harness.prompt` command intents — EXCEPT headed
+  // Codex and headed OpenCode (matching Slice 1's structured non-PTY exemption so phone/relay
+  // sends never cut off live Codex/OpenCode sessions pending admission-level reception).
+  const useOverTheWireAcp =
+    isOverTheWirePromptCaller(identity, Boolean(deps.peerAuth)) &&
+    (Boolean(deps.openAcpChannel) || !deps.commandIngress);
+  if (useOverTheWireAcp && identity) {
+    let acpTarget:
+      | { agentId: string; runtimeId: string; sessionId: string }
+      | undefined;
+    let runtimeDescriptor: { harness?: string | null; mode?: string | null } | undefined;
+    const db = await Promise.resolve()
+      .then(() => (deps.canonicalDb ?? getGatewayStore)())
+      .catch(() => undefined);
+    if (deps.peerAuth) {
+      acpTarget = {
+        agentId: deps.peerAuth.target.agentId,
+        runtimeId: observedRuntimeId ?? deps.peerAuth.target.runtimeId,
+        sessionId: deps.peerAuth.target.sessionId,
+      };
+    } else if (db) {
+      const binding = await canonicalAgentSessionTarget(db, {
+        name: body.name,
+        agentId: body.agentId,
+      }).catch(() => undefined);
+      if (binding?.sessionId) {
+        if (body.expectedSessionId && binding.sessionId !== body.expectedSessionId) {
+          return json({ error: "expectedSessionId does not match active session" }, 409);
+        }
+        const runtimeId = await canonicalSessionRuntimeId(
+          db,
+          binding.owner.agentId,
+          binding.sessionId,
+        ).catch(() => undefined);
+        if (!runtimeId) {
+          return json({ error: "session has no active runtime for ACP dispatch" }, 409);
+        }
+        acpTarget = {
+          agentId: binding.owner.agentId,
+          runtimeId,
+          sessionId: binding.sessionId,
+        };
+      }
+    }
+    if (db && acpTarget) {
+      const descRes = await db
+        .execute({
+          sql: `SELECT harness, mode FROM core_shared_runtime_status_v1
+                WHERE runtime_id = ? AND agent_id = ? AND status != 'stopped'
+                LIMIT 1`,
+          args: [acpTarget.runtimeId, acpTarget.agentId],
+        })
+        .catch(() => undefined);
+      const row = descRes?.rows?.[0];
+      if (row) {
+        runtimeDescriptor = {
+          harness: row.harness != null ? String(row.harness) : null,
+          mode: row.mode != null ? String(row.mode) : null,
+        };
+      }
+    }
+    if (!isStructuredTransportExemption(runtimeDescriptor)) {
+      if (!acpTarget) {
+        return json({ error: "session not found for over-the-wire ACP dispatch" }, 404);
+      }
+      try {
+        const acpReceipt = await dispatchOverTheWirePromptViaAcp({
+          target: acpTarget,
+          caller: identity,
+          text: promptText,
+          clientMessageId: body.clientMessageId,
+          openChannel: deps.openAcpChannel,
+        });
+        const observedHeaders: Record<string, string> = {
+          "x-nexus-agent-id": acpTarget.agentId,
+          "x-nexus-session-id": acpReceipt.sessionId,
+          "x-nexus-runtime-id": acpReceipt.runtimeId,
+        };
+        return json(
+          {
+            ok: true,
+            receipt: {
+              commandId: acpReceipt.commandId,
+              ...(body.clientMessageId ? { clientMessageId: body.clientMessageId } : {}),
+              sessionId: acpReceipt.sessionId,
+              runtimeId: acpReceipt.runtimeId,
+              state: acpReceipt.state,
+              admission: acpReceipt.admission,
+              transport: "acp_channel",
+              ...(executedBy.length > 0 ? { executedBy: [...executedBy] } : {}),
+            },
+          },
+          201,
+          observedHeaders,
+        );
+      } catch (err) {
+        if (err instanceof OverTheWireAcpRefusedError) {
+          return json({ error: err.message, code: err.code }, err.status);
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        return json({ error: message }, 502);
+      }
+    }
+  }
+
   try {
     const queued = await enqueueCommandIntent(
       COMMAND_KINDS.harnessPrompt,
@@ -382,6 +518,7 @@ export async function handleConversationPromptPost(
       identity ?? undefined,
       deps.commandIngress,
       body.clientMessageId,
+      body.retry === true,
     );
     const resultError = exactSessionResultError(body.expectedSessionId, queued);
     if (resultError) return json({ error: resultError }, 502);

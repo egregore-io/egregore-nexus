@@ -597,37 +597,264 @@ async fn resume_failure_falls_back_to_new_session_only_on_same_connection() {
 }
 
 #[tokio::test]
-async fn model_configuration_stays_unverified_in_the_antigravity_factory() {
-    let adapter = AntigravityAdapter::with_command(fake_command(vec![
-        (
-            "FAKE_ACP_RAW_INITIALIZE".into(),
-            AGY_1_5_14_INITIALIZE.into(),
-        ),
-        ("FAKE_ACP_RAW_NEW".into(), AGY_1_5_14_SESSION_NEW.into()),
-    ]));
-    assert_eq!(
-        adapter.acp_state().await.unwrap()["reason"],
-        "native_model_configuration_unverified"
+async fn model_configuration_is_verified_and_updates_configured_model_in_antigravity_factory() {
+    let profile = AntigravityAdapter::model_reporting_profile();
+    let sink = Arc::new(RecordingSink::new(profile.identity().clone()));
+
+    let mut switched_new: Value =
+        serde_json::from_str(AGY_1_5_14_SESSION_NEW).expect("valid agy 1.5.14 session/new fixture");
+    let config_options = switched_new["configOptions"]
+        .as_array_mut()
+        .expect("configOptions array");
+    for option in config_options.iter_mut() {
+        if option["category"] == "model" {
+            option["currentValue"] = json!("gemini-4-carbon");
+        }
+    }
+    let switched_reply = json!({ "configOptions": switched_new["configOptions"] });
+
+    let adapter = observed_adapter(
+        profile,
+        fake_command(vec![
+            (
+                "FAKE_ACP_RAW_INITIALIZE".into(),
+                AGY_1_5_14_INITIALIZE.into(),
+            ),
+            ("FAKE_ACP_RAW_NEW".into(), AGY_1_5_14_SESSION_NEW.into()),
+            ("FAKE_ACP_RAW_MODE_REPLY".into(), json!({}).to_string()),
+            (
+                "FAKE_ACP_RAW_CONFIG_REPLY".into(),
+                switched_reply.to_string(),
+            ),
+        ]),
+        sink.clone(),
+    );
+
+    assert!(
+        adapter.acp_state().await.unwrap().get("reason").is_none(),
+        "Antigravity ACP must not mark native model configuration unverified"
     );
     adapter.open_session().await.unwrap();
     let state = adapter.acp_state().await.unwrap();
-    assert_eq!(state["reason"], "native_model_configuration_unverified");
+    assert!(
+        state.get("reason").is_none(),
+        "open session state must not carry native_model_configuration_unverified: {state}"
+    );
+    let methods = state["methods"].as_array().unwrap();
+    assert!(
+        methods.iter().any(|m| m == "session/set_config_option"),
+        "expected session/set_config_option in methods: {methods:?}"
+    );
     let option = state["session"]["configOptions"]
         .as_array()
         .unwrap()
         .iter()
         .find(|option| option["category"] == "model")
         .unwrap();
-    let error = adapter.acp_call("session/set_config_option", json!({
-        "sessionId":AGY_1_5_14_SESSION_ID, "configId":option["id"], "value":option["currentValue"]
-    })).await.unwrap_err();
-    assert_eq!(error.code, -32602);
-    assert_eq!(error.message, "native_model_configuration_unverified");
-    assert_eq!(adapter.acp_state().await.unwrap(), state);
-    adapter.kill().await;
+    assert_eq!(option["currentValue"], "gemini-4-neon");
+    let initial_revision = state["revision"].as_u64().unwrap();
+
+    // Unoffered model values must still fail closed before dispatch.
+    let invalid_err = adapter
+        .acp_call(
+            "session/set_config_option",
+            json!({
+                "sessionId": AGY_1_5_14_SESSION_ID,
+                "configId": option["id"],
+                "value": "not-an-offered-model",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(invalid_err.code, -32602);
     assert_eq!(
-        adapter.acp_state().await.unwrap()["reason"],
-        "native_model_configuration_unverified"
+        invalid_err.message,
+        "value is not offered by native config option"
+    );
+    assert_eq!(adapter.acp_state().await.unwrap(), state);
+
+    // Offered model switch dispatches over ACP, updates authoritative state, and publishes configured model.
+    let reply = adapter
+        .acp_call(
+            "session/set_config_option",
+            json!({
+                "sessionId": AGY_1_5_14_SESSION_ID,
+                "configId": option["id"],
+                "value": "gemini-4-carbon",
+            }),
+        )
+        .await
+        .expect("verified Antigravity ACP model switch must succeed");
+    assert_eq!(reply, switched_reply);
+
+    let after = adapter.acp_state().await.unwrap();
+    assert!(after.get("reason").is_none());
+    assert!(after["revision"].as_u64().unwrap() > initial_revision);
+    let updated_model = after["session"]["configOptions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|option| option["category"] == "model")
+        .unwrap();
+    assert_eq!(updated_model["currentValue"], "gemini-4-carbon");
+
+    {
+        let models = sink.models.lock().unwrap();
+        assert_eq!(
+            models.len(),
+            2,
+            "expected initial and switched configured model observations, got {models:?}"
+        );
+        assert!(matches!(
+            &models[0].value,
+            ModelEvidenceValue::Observed(obs)
+                if obs.model_id == "gemini-4-neon"
+                    && obs.source.as_str() == "antigravity.acp.config_options"
+        ));
+        assert!(matches!(
+            &models[1].value,
+            ModelEvidenceValue::Observed(obs)
+                if obs.model_id == "gemini-4-carbon"
+                    && obs.source.as_str() == "antigravity.acp.config_options"
+        ));
+    }
+
+    adapter.kill().await;
+    assert!(adapter.acp_state().await.unwrap().get("reason").is_none());
+}
+
+#[tokio::test]
+#[ignore = "requires authenticated local agy binary and network access; set CLOUD_CODE_URL to verify in proxy logs"]
+async fn real_agy_acp_mid_session_model_switch_updates_acp_state_and_configured_model() {
+    let profile = AntigravityAdapter::model_reporting_profile();
+    let sink = Arc::new(RecordingSink::new(profile.identity().clone()));
+
+    let dir = std::env::temp_dir().join(format!(
+        "nexus-agy-real-switch-{}",
+        nexus_common::new_binding_id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp cwd");
+
+    let mut env = Vec::new();
+    if let Ok(url) = std::env::var("CLOUD_CODE_URL") {
+        if !url.trim().is_empty() {
+            env.push(("CLOUD_CODE_URL".into(), url));
+        }
+    }
+    let ctx = LaunchCtx {
+        cwd: Some(dir.to_string_lossy().into_owned()),
+        env,
+        suppress_acp_mcp: true,
+        ..Default::default()
+    };
+
+    let id = HarnessId::new(HARNESS_ID).expect("valid harness id");
+    let mut registry = AdapterRegistry::new();
+    registry.register_observed(
+        &id,
+        Arc::new(|ctx| Arc::new(AntigravityAdapter::new(ctx)) as Arc<dyn Adapter>),
+        profile,
+    );
+    let adapter = registry
+        .select(&id)
+        .expect("registered")
+        .instantiate_observed(ctx, sink.clone())
+        .expect("observed instantiation");
+
+    adapter.open_session().await.expect("open real agy acp session");
+    let session_id = adapter
+        .acp_session_id()
+        .await
+        .expect("native ACP session id");
+    let before = adapter.acp_state().await.expect("acp_state before switch");
+    assert!(
+        before.get("reason").is_none(),
+        "real agy acp state must not carry unverified reason: {before}"
+    );
+    let model_opt = before["session"]["configOptions"]
+        .as_array()
+        .expect("configOptions")
+        .iter()
+        .find(|option| option["category"] == "model")
+        .expect("model configOption");
+    let initial_model = model_opt["currentValue"]
+        .as_str()
+        .expect("initial model")
+        .to_string();
+    let target_model = model_opt["options"]
+        .as_array()
+        .expect("model options")
+        .iter()
+        .filter_map(|o| o["value"].as_str())
+        .find(|value| *value == "gemini-4-carbon" && *value != initial_model)
+        .or_else(|| {
+            model_opt["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|o| o["value"].as_str())
+                .find(|value| *value != initial_model)
+        })
+        .expect("alternate model option")
+        .to_string();
+
+    adapter
+        .inject("Reply with exactly TURN1.".into())
+        .await
+        .expect("turn 1 inject");
+    let _ = adapter.stream_updates().await.expect("turn 1 updates");
+
+    let switch_res = adapter
+        .acp_call(
+            "session/set_config_option",
+            json!({
+                "sessionId": session_id,
+                "configId": model_opt["id"],
+                "value": target_model,
+            }),
+        )
+        .await
+        .expect("real mid-session model switch");
+    assert!(
+        switch_res["configOptions"].is_array(),
+        "expected configOptions in switch reply: {switch_res}"
+    );
+
+    let after = adapter.acp_state().await.expect("acp_state after switch");
+    let updated_model = after["session"]["configOptions"]
+        .as_array()
+        .expect("configOptions")
+        .iter()
+        .find(|option| option["category"] == "model")
+        .expect("model configOption")["currentValue"]
+        .as_str()
+        .expect("updated currentValue");
+    assert_eq!(updated_model, target_model);
+
+    adapter
+        .inject("Reply with exactly TURN2.".into())
+        .await
+        .expect("turn 2 inject");
+    let _ = adapter.stream_updates().await.expect("turn 2 updates");
+
+    eprintln!(
+        "[REAL_AGY_SWITCH] session_id={session_id} initial_model={initial_model} target_model={target_model}"
+    );
+    adapter.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let models = sink.models.lock().unwrap();
+    let observed_ids: Vec<&str> = models
+        .iter()
+        .filter_map(|m| match &m.value {
+            ModelEvidenceValue::Observed(obs) => Some(obs.model_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        observed_ids.contains(&initial_model.as_str())
+            && observed_ids.contains(&target_model.as_str()),
+        "expected both {initial_model} and {target_model} in configured model observations, got {observed_ids:?}"
     );
 }
 

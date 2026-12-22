@@ -1,7 +1,7 @@
 //! Lossless stable ACP v1 data boundary, independent of the native SDK.
 //!
 //! The unmodified schema is pinned to upstream `schema-v1.25.0`; see
-//! `sdk/fixtures/acp-v1/provenance.json`. Parsing does not advertise a capability,
+//! `sdk/fixtures/acp/provenance.json`. Parsing does not advertise a capability,
 //! run a method, choose a provider, or produce a response to a notification.
 //! Known methods validate against their specific upstream definitions: the
 //! upstream root alone admits arbitrary extension payloads.

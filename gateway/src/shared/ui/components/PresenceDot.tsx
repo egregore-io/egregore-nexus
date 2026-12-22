@@ -18,6 +18,7 @@ export type PresenceValue =
   | "offline"
   | "needs_setup"
   | "not_responding"
+  | "quota_exhausted"
   // A remote member whose link to its home node is down. Distinct from offline: it was not
   // deleted and recovers on reconnect.
   | "unreachable";
@@ -34,6 +35,7 @@ const colorFor: Record<string, string> = {
   offline: "bg-status-offline",
   needs_setup: "bg-status-busy",
   not_responding: "bg-status-offline",
+  quota_exhausted: "bg-transparent shadow-[inset_0_0_0_1.5px_var(--lens-alert)]",
   unreachable: "bg-transparent shadow-[inset_0_0_0_1.5px_var(--lens-alert)]",
 };
 
@@ -44,6 +46,7 @@ const labelFor: Record<string, string> = {
   offline: "Offline",
   needs_setup: "Needs setup",
   not_responding: "Not responding",
+  quota_exhausted: "Quota exhausted",
   unreachable: "Unreachable",
 };
 

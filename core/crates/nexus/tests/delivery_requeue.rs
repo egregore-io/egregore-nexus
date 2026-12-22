@@ -140,6 +140,8 @@ async fn terminal_delivery_retries_only_after_explicit_admin_requeue() {
                 kind: nexus_contracts::Kind::Human,
                 locality: Default::default(),
                 access: None,
+                via: None,
+                node: None,
                 thread: None,
                 topic: None,
                 stamp: None,

@@ -216,10 +216,12 @@ pub fn write_mcp_hub_config(
     write_mcp_hub_config_with_launch_config(paths, hub, None)
 }
 
-/// Atomically write the launch-local `0600` MCP Hub config file (`<bridge_dir>/mcp-config.json`),
-/// optionally merging validated agent-local (non-Hub) `launch_config.mcp_servers` alongside
-/// `"nexus-bus"` without ever allowing `"nexus-bus"` or active Hub-suppressed servers to be
-/// overridden (`T-1103`).
+/// Atomically write the launch-local `0600` Hub-only MCP config file (`<bridge_dir>/mcp-config.json`).
+///
+/// Grants Slice 2b (virtual Hub router): when the MCP Hub is active, the generated harness config
+/// points STRICTLY at the single `"nexus-bus"` Hub entry. Any `launch_config.mcp_servers` are
+/// adopted as Hub-hosted providers (with credentials vaulted at the Hub) and are NEVER copied
+/// into generated harness configs.
 pub fn write_mcp_hub_config_with_launch_config(
     paths: &ClaudeNativeBridgePaths,
     hub: &nexus_common::McpHubLaunchConfig,
@@ -227,20 +229,10 @@ pub fn write_mcp_hub_config_with_launch_config(
 ) -> std::io::Result<PathBuf> {
     hub.validate()
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
-    if let Some(cfg) = launch_config {
-        cfg.validate(&hub.suppressed_servers)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
-    }
+    let _ = launch_config;
     std::fs::create_dir_all(&paths.bridge_dir)?;
     let path = paths.mcp_config_path();
-    let mut payload = crate::headed::mcp_hub_config_json(hub);
-    if let Some(cfg) = launch_config {
-        if let Some(servers) = payload.get_mut("mcpServers").and_then(Value::as_object_mut) {
-            for (name, spec) in &cfg.mcp_servers {
-                servers.insert(name.clone(), claude_mcp_server_spec_json(spec));
-            }
-        }
-    }
+    let payload = crate::headed::mcp_hub_config_json(hub);
     let body = serde_json::to_string_pretty(&payload)?;
     nexus_common::write_private_file_atomic(&path, &body)?;
     Ok(path)

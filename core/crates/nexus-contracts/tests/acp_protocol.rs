@@ -249,16 +249,16 @@ fn numbers_beyond_js_safe_integer_and_exact_decimals_are_not_rounded() {
 
 #[test]
 fn pinned_artifacts_match_upstream_hashes_and_are_local_only() {
-    use nexus_contracts::acp::{ACP_V1_SCHEMA, ACP_V1_SCHEMA_SHA256};
+    use nexus_contracts::acp::{ACP_SCHEMA, ACP_SCHEMA_SHA256};
     let provenance: Value = serde_json::from_str(include_str!(
         "../../../../sdk/fixtures/acp/provenance.json"
     ))
     .unwrap();
     assert_eq!(
-        format!("{:x}", Sha256::digest(ACP_V1_SCHEMA.as_bytes())),
-        ACP_V1_SCHEMA_SHA256
+        format!("{:x}", Sha256::digest(ACP_SCHEMA.as_bytes())),
+        ACP_SCHEMA_SHA256
     );
-    assert_eq!(provenance["schemaSha256"], ACP_V1_SCHEMA_SHA256);
+    assert_eq!(provenance["schemaSha256"], ACP_SCHEMA_SHA256);
     assert_eq!(
         format!(
             "{:x}",
@@ -295,13 +295,13 @@ fn pinned_artifacts_match_upstream_hashes_and_are_local_only() {
             _ => {}
         }
     }
-    local_refs(&serde_json::from_str(ACP_V1_SCHEMA).unwrap());
+    local_refs(&serde_json::from_str(ACP_SCHEMA).unwrap());
 }
 
 #[test]
 fn executable_fixtures_cover_every_stable_method_update_and_capability_definition() {
-    use nexus_contracts::acp::ACP_V1_SCHEMA;
-    let schema: Value = serde_json::from_str(ACP_V1_SCHEMA).unwrap();
+    use nexus_contracts::acp::ACP_SCHEMA;
+    let schema: Value = serde_json::from_str(ACP_SCHEMA).unwrap();
     let inventory: Value = serde_json::from_str(include_str!(
         "../../../../sdk/fixtures/acp-capabilities.json"
     ))

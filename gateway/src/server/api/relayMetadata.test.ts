@@ -20,7 +20,7 @@ import type {
 const API_KEY = "t1734-test-key";
 
 const OPERATOR_CALLER: GatewayCallerIdentity = {
-  name: "Operator",
+  name: "Operator User",
   project: "default",
   sessionId: "s_owner",
   runtimeId: "s_owner",
@@ -35,7 +35,7 @@ const OPERATOR_CALLER: GatewayCallerIdentity = {
 const VALID_RELAY = {
   source: "action-board" as const,
   thread: "D-118/TH-617",
-  author: "Operator",
+  author: "Operator User",
 };
 
 const VALID_VOICE_CONTEXT = {
@@ -56,7 +56,7 @@ async function makeHarness() {
   await migrateGatewayStore(db);
   await db.execute({
     sql: `INSERT INTO identities (agent_id, name, role, tier, metadata_json, updated_at)
-          VALUES ('h_owner', 'Operator', 'human', 'admin', '{"kind":"human"}', 100),
+          VALUES ('h_owner', 'Operator User', 'human', 'admin', '{"kind":"human"}', 100),
                  ('a_kernel', 'kernel', 'agent', 'agent', '{"kind":"agent"}', 100)`,
     args: [],
   });
@@ -265,10 +265,10 @@ describe("message metadata.relay and voice round-trip", () => {
     const { deps, submitted, request } = await makeHarness();
     const invalidMetadatas: unknown[] = [
       {},
-      { relay: { source: "ci", thread: "T-1/TH-1", author: "Owner" } },
-      { relay: { source: "action-board", thread: "TH-1", author: "Owner" } },
+      { relay: { source: "ci", thread: "T-1/TH-1", author: "Operator" } },
+      { relay: { source: "action-board", thread: "TH-1", author: "Operator" } },
       { relay: { source: "action-board", thread: "T-1/TH-1", author: "   " } },
-      { relay: { source: "action-board", thread: "T-1/TH-1", author: "Owner", kind: "human" } },
+      { relay: { source: "action-board", thread: "T-1/TH-1", author: "Operator", kind: "human" } },
       { origin: "voice" },
       { voiceContext: VALID_VOICE_CONTEXT },
       { peerTargets: { originThreadId: "th_spoof", peers: {} } },

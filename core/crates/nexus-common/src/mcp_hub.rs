@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Canonical single MCP server name injected for Nexus-managed agent sessions.
 pub const MCP_HUB_ENTRY_NAME: &str = "nexus-bus";
@@ -37,10 +37,7 @@ pub const MCP_HUB_BROKER_MODE_STUB: &str = "stub";
 /// (used by launch-local wrappers such as OpenCode `serve.mjs`).
 pub const NEXUS_MCP_SUPPRESSED_SERVERS_ENV: &str = "NEXUS_MCP_SUPPRESSED_SERVERS";
 
-/// Subdirectory under `$NEXUS_HOME` holding hub discovery and admin token files.
-pub const MCP_HUB_STATE_SUBDIR: &str = "mcp-hub";
-
-/// Discovery filename under `$NEXUS_HOME/mcp-hub/`.
+/// Discovery filename inside the enabled `mcp.hub` plugin's validated `stateDir`.
 pub const MCP_HUB_DISCOVERY_FILE: &str = "hub.json";
 
 /// Admin bearer token filename under `$NEXUS_HOME/mcp-hub/`.
@@ -144,13 +141,6 @@ pub fn mcp_hub_required_from_env() -> bool {
 /// Return `true` when `NEXUS_MCP_HUB_ALLOW_STUB` is set to a truthy value (`1`, `true`, `yes`).
 pub fn mcp_hub_allow_stub_from_env() -> bool {
     env_flag_truthy(NEXUS_MCP_HUB_ALLOW_STUB_ENV)
-}
-
-/// Canonical path to `$NEXUS_HOME/mcp-hub/hub.json`.
-pub fn mcp_hub_discovery_path(nexus_home: &Path) -> PathBuf {
-    nexus_home
-        .join(MCP_HUB_STATE_SUBDIR)
-        .join(MCP_HUB_DISCOVERY_FILE)
 }
 
 /// Verify that `url` is strictly an `http://` loopback endpoint (`127.0.0.1`, `localhost`, or

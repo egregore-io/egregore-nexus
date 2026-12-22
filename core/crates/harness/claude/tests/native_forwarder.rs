@@ -2496,7 +2496,7 @@ async fn replay_captured_rewind_cases_emit_one_active_user_bubble()
             "no i want a cli tool",
             "91ea78f4-7a88-4d17-a244-c46d60ef05d0",
             "aa686b11-9d75-4b8e-be85-bb1a8a2bf851",
-            "<nexus-batch>  <nexus id=\"m_0123456764da8891d3e176e7461e8dca\">bus dm</nexus></nexus-batch>",
+            "<nexus-batch>  <nexus id=\"m_11111111111111111111111111111111\">bus dm</nexus></nexus-batch>",
         ),
         (
             "eda1b5db-b290-4327-97e7-999e7d43bab2",
@@ -2848,4 +2848,233 @@ async fn live_split_pass_identical_rewind_suppresses_and_edited_rewind_stamps_su
         pass5.user_input_events, 1,
         "a genuine new turn with a distinct parentUuid must always emit even with identical text"
     );
+}
+
+#[tokio::test]
+async fn fresh_session_start_captures_first_assistant_reply_written_before_discovery_exactly_once() {
+    let (store, session, paths, sink) = setup("fresh-first-turn-before-discovery").await;
+    let real_transcript = paths.bridge_dir.join("claude-fresh-session.jsonl");
+    std::fs::write(
+        &real_transcript,
+        [
+            r#"{"type":"user","sessionId":"claude-fresh-1","uuid":"u-1","message":{"role":"user","content":"hello from turn 1"}}"#,
+            r#"{"type":"assistant","sessionId":"claude-fresh-1","uuid":"a-1","message":{"id":"msg_1","role":"assistant","content":[{"type":"text","text":"first turn reply before discovery"}],"stop_reason":"end_turn"}}"#,
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let initial_len = std::fs::metadata(&real_transcript).unwrap().len() as i64;
+    std::fs::write(
+        &paths.hook_log_path,
+        [
+            json!({
+                "event": "SessionStart",
+                "payload": {
+                    "hook_event_name": "SessionStart",
+                    "session_id": "claude-fresh-1",
+                    "source": "startup",
+                    "transcript_path": real_transcript,
+                },
+            })
+            .to_string(),
+            json!({
+                "event": "UserPromptSubmit",
+                "payload": {
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": "claude-fresh-1",
+                    "prompt": "hello from turn 1",
+                    "transcript_path": real_transcript,
+                },
+            })
+            .to_string(),
+            json!({
+                "event": "Stop",
+                "payload": {
+                    "hook_event_name": "Stop",
+                    "session_id": "claude-fresh-1",
+                    "transcript_path": real_transcript,
+                },
+            })
+            .to_string(),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+
+    // Poll 1: discovers real_transcript for the first time on a fresh SessionStart.
+    // Must start at byte 0 and emit the first assistant reply without dropping it.
+    let pass1 = forward_once(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pass1.session_start_events, 1);
+    assert_eq!(pass1.user_input_events, 1);
+    assert_eq!(
+        pass1.text_events, 1,
+        "fresh SessionStart must capture Turn 1 assistant reply written before first discovery"
+    );
+    let state = ClaudeRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .expect("runtime state");
+    assert_eq!(state.claude_session_id.as_deref(), Some("claude-fresh-1"));
+    assert_eq!(
+        state.transcript_path.as_deref(),
+        Some(real_transcript.as_path())
+    );
+    assert_eq!(state.transcript_cursor, initial_len);
+
+    // Poll 2: steady-state repoll must emit nothing (recorded exactly once).
+    let pass2 = forward_once(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pass2.text_events, 0);
+    assert_eq!(pass2.user_input_events, 0);
+
+    let text_updates: Vec<_> = sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                WsEvent::AgentUpdate { kind, data, .. }
+                    if *kind == AgentUpdateKind::Text
+                        && data["text"] == "first turn reply before discovery"
+            )
+        })
+        .cloned()
+        .collect();
+    assert_eq!(
+        text_updates.len(),
+        1,
+        "Turn 1 assistant reply must be emitted exactly once"
+    );
+}
+
+#[tokio::test]
+async fn resume_session_start_still_seeds_eof_and_replays_no_history() {
+    let (store, session, paths, sink) = setup("resume-session-start-eof").await;
+    let existing_transcript = paths.bridge_dir.join("claude-resumed-session.jsonl");
+    std::fs::write(
+        &existing_transcript,
+        r#"{"type":"assistant","sessionId":"claude-resumed-1","uuid":"a-old","message":{"id":"msg_old","role":"assistant","content":[{"type":"text","text":"historical reply before resume"}],"stop_reason":"end_turn"}}"#
+            .to_string()
+            + "\n",
+    )
+    .unwrap();
+    let old_len = std::fs::metadata(&existing_transcript).unwrap().len() as i64;
+    std::fs::write(
+        &paths.hook_log_path,
+        json!({
+            "event": "SessionStart",
+            "payload": {
+                "hook_event_name": "SessionStart",
+                "session_id": "claude-resumed-1",
+                "source": "resume",
+                "transcript_path": existing_transcript,
+            },
+        })
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+
+    let pass1 = forward_once(
+        store.clone(),
+        session.clone(),
+        paths.clone(),
+        Arc::new(sink.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(pass1.session_start_events, 1);
+    assert_eq!(
+        pass1.text_events, 0,
+        "resume SessionStart must seed EOF and replay zero historical assistant messages"
+    );
+    let state = ClaudeRuntimeStateRepo::new(&store)
+        .find_by_runtime_id(&session)
+        .await
+        .unwrap()
+        .expect("runtime state");
+    assert_eq!(state.transcript_cursor, old_len);
+
+    // A new post-resume reply is forwarded normally.
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&existing_transcript)
+        .unwrap()
+        .write_all(
+            br#"{"type":"assistant","sessionId":"claude-resumed-1","uuid":"a-new","message":{"id":"msg_new","role":"assistant","content":[{"type":"text","text":"post-resume reply"}],"stop_reason":"end_turn"}}
+"#,
+        )
+        .unwrap();
+    let pass2 = forward_once(store, session, paths, Arc::new(sink.clone()))
+        .await
+        .unwrap();
+    assert_eq!(pass2.text_events, 1);
+    let events = sink.events.lock().unwrap();
+    assert_agent_update(&events[0], AgentUpdateKind::Text, "post-resume reply");
+}
+
+#[tokio::test]
+async fn clear_session_start_starts_at_zero_even_after_prior_session() {
+    let (store, session, paths, sink) = setup("clear-session-start-zero").await;
+    let repo = ClaudeRuntimeStateRepo::new(&store);
+    let old_transcript = paths.bridge_dir.join("old-before-clear.jsonl");
+    let new_transcript = paths.bridge_dir.join("new-after-clear.jsonl");
+    std::fs::write(&old_transcript, "").unwrap();
+    std::fs::write(
+        &new_transcript,
+        r#"{"type":"assistant","sessionId":"claude-after-clear","uuid":"a-clear-1","message":{"id":"msg_c1","role":"assistant","content":[{"type":"text","text":"reply right after clear"}],"stop_reason":"end_turn"}}"#
+            .to_string()
+            + "\n",
+    )
+    .unwrap();
+    repo.set_claude_session(&session, "claude-before-clear", Some(old_transcript.clone()))
+        .await
+        .unwrap();
+    repo.set_transcript_path_and_cursor(&session, old_transcript, 0)
+        .await
+        .unwrap();
+    std::fs::write(
+        &paths.hook_log_path,
+        json!({
+            "event": "SessionStart",
+            "payload": {
+                "hook_event_name": "SessionStart",
+                "session_id": "claude-after-clear",
+                "source": "clear",
+                "transcript_path": new_transcript,
+            },
+        })
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+
+    let pass1 = forward_once(store, session, paths, Arc::new(sink.clone()))
+        .await
+        .unwrap();
+    assert_eq!(pass1.session_start_events, 1);
+    assert_eq!(
+        pass1.text_events, 1,
+        "/clear SessionStart starts a brand-new transcript and must capture its first reply"
+    );
+    let events = sink.events.lock().unwrap();
+    assert_agent_update(&events[0], AgentUpdateKind::Text, "reply right after clear");
 }

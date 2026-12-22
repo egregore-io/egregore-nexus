@@ -1,6 +1,6 @@
 //! Operator-first input lanes for harnesses whose native input is a single lane.
 //!
-//! Owner's Lens (operator) prompts take a harness's input lane ahead of bus input that has not
+//! Operator Lens (operator) prompts take a harness's input lane ahead of bus input that has not
 //! been written yet. A lane is held only while one input is written and its in-context receipt
 //! arrives, never while a harness turn runs.
 

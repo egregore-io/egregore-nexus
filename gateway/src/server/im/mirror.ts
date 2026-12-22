@@ -2,7 +2,7 @@ import { listImAccounts, type ImAccount } from "./accounts";
 import type { SqlExecutor } from "./db";
 
 /**
- * Thread mirroring (Owner's Slack decision, design 8): an enabled relay account with
+ * Thread mirroring (The Slack decision, design 8): an enabled relay account with
  * `config.mirrorThreads` (true, or a list of thread names) gives every such Nexus thread its
  * own IM room, created on first post through the adapter's `ensureRoom`.
  */

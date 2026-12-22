@@ -382,7 +382,8 @@ impl GatewayBackend for SystemGatewayBackend {
             .append(true)
             .open(&self.paths.log)?;
         let stderr = log.try_clone()?;
-        let mut command = gateway_command(installation);
+        let budget_mb = gateway_memory_budget_mb(&self.paths.home);
+        let mut command = gateway_command_with_budget(installation, budget_mb);
         command
             .env("NEXUS_HOME", &self.paths.home)
             .env("NEXUS_GATEWAY_DISCOVERY", "write")
@@ -393,6 +394,20 @@ impl GatewayBackend for SystemGatewayBackend {
             command.env("NEXUS_ALLOW_TALK_LINKS", "1");
         } else {
             command.env_remove("NEXUS_ALLOW_TALK_LINKS");
+        }
+        command.env("NEXUS_GATEWAY_MEMORY_BUDGET_MB", budget_mb.to_string());
+        if env::var_os("MALLOC_ARENA_MAX").is_none() {
+            command.env("MALLOC_ARENA_MAX", "2");
+        }
+        let existing_node_opts = env::var("NODE_OPTIONS").unwrap_or_default();
+        if !existing_node_opts.contains("--max-old-space-size") {
+            let budget_opts = gateway_node_options_for_budget(budget_mb);
+            let merged = if existing_node_opts.trim().is_empty() {
+                budget_opts
+            } else {
+                format!("{} {}", existing_node_opts.trim(), budget_opts)
+            };
+            command.env("NODE_OPTIONS", merged);
         }
         lifecycle_process::spawn_detached(&mut command)
             .map(|_| ())
@@ -591,14 +606,25 @@ fn read_discovery(path: &Path) -> io::Result<GatewayDiscovery> {
     serde_json::from_str(&body).map_err(io::Error::other)
 }
 
+#[cfg(test)]
 fn gateway_command(installation: &GatewayInstallation) -> Command {
+    let mut command = Command::new(&installation.executable);
+    command.args(&installation.args);
+    command
+}
+
+fn gateway_command_with_budget(installation: &GatewayInstallation, budget_mb: u32) -> Command {
     // Name the installed executable directly, including Windows `.cmd`/`.bat` npm shims. The
     // standard library recognises a batch program and builds the `cmd.exe` command line itself.
     // Hand-rolling that wrapper is what broke Windows: `Command::arg` escapes every `"` it is
     // given, so a manually quoted path reached `cmd.exe` as a literal `\"C:\...\nexus-gateway.cmd\"`
     // and was reported as an unrecognised command.
     let mut command = Command::new(&installation.executable);
-    command.args(&installation.args);
+    command.args(gateway_exec_args_for_budget(
+        &installation.executable,
+        &installation.args,
+        budget_mb,
+    ));
     command
 }
 
@@ -958,6 +984,93 @@ fn follow_file_tail(path: &Path, lines: usize) -> io::Result<()> {
         io::stdout().flush()?;
         printed = len;
     }
+}
+
+pub const DEFAULT_GATEWAY_MEMORY_BUDGET_MB: u32 = 192;
+pub const MIN_GATEWAY_MEMORY_BUDGET_MB: u32 = 128;
+pub const MAX_GATEWAY_MEMORY_BUDGET_MB: u32 = 4096;
+
+fn parse_gateway_memory_budget_mb(raw: i64) -> Option<u32> {
+    if raw <= 0 {
+        return None;
+    }
+    let clamped = (raw as u64).clamp(
+        MIN_GATEWAY_MEMORY_BUDGET_MB as u64,
+        MAX_GATEWAY_MEMORY_BUDGET_MB as u64,
+    );
+    Some(clamped as u32)
+}
+
+/// Resolve the configured Gateway V8 heap budget in MiB (default `192`, clamped `[128, 4096]`).
+///
+/// Precedence: `[gateway].memoryBudgetMb` / `[gateway].memory_budget_mb` in `<home>/nexus.toml`
+/// -> `NEXUS_GATEWAY_MEMORY_BUDGET_MB` env -> `DEFAULT_GATEWAY_MEMORY_BUDGET_MB` (`192`).
+pub fn gateway_memory_budget_mb(home: &Path) -> u32 {
+    let config_path = home.join("nexus.toml");
+    if let Ok(raw) = fs::read_to_string(&config_path) {
+        if let Ok(table) = raw.parse::<toml::Table>() {
+            if let Some(gateway) = table.get("gateway").and_then(|value| value.as_table()) {
+                if let Some(mb) = gateway
+                    .get("memoryBudgetMb")
+                    .or_else(|| gateway.get("memory_budget_mb"))
+                    .and_then(|value| value.as_integer())
+                    .and_then(parse_gateway_memory_budget_mb)
+                {
+                    return mb;
+                }
+            }
+        }
+    }
+    if let Ok(raw) = env::var("NEXUS_GATEWAY_MEMORY_BUDGET_MB") {
+        if let Ok(parsed) = raw.trim().parse::<i64>() {
+            if let Some(mb) = parse_gateway_memory_budget_mb(parsed) {
+                return mb;
+            }
+        }
+    }
+    DEFAULT_GATEWAY_MEMORY_BUDGET_MB
+}
+
+/// Build `NODE_OPTIONS` flags enforcing `budget_mb` on Node's V8 heap (and capping semi-space
+/// at 4 MiB for budgets `<= 256` MiB to prevent default 32 MiB `new_space` inflation).
+pub fn gateway_node_options_for_budget(budget_mb: u32) -> String {
+    let clamped = budget_mb.clamp(MIN_GATEWAY_MEMORY_BUDGET_MB, MAX_GATEWAY_MEMORY_BUDGET_MB);
+    if clamped <= 256 {
+        format!("--max-old-space-size={clamped} --max-semi-space-size=4")
+    } else {
+        format!("--max-old-space-size={clamped}")
+    }
+}
+
+/// True when `executable` points directly to a `node` interpreter (`node`, `node.exe`, etc.),
+/// where Node CLI flags like `--optimize-for-size` (disallowed in `NODE_OPTIONS`) may be passed
+/// before the script argument.
+pub fn is_node_executable(executable: &Path) -> bool {
+    executable
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("node"))
+}
+
+/// Prepend `--optimize-for-size` to Node CLI args when launching `node` under a tight memory
+/// budget (`<= 256` MiB). Node rejects `--optimize-for-size` in `NODE_OPTIONS`, so it must be
+/// passed on argv directly to the Node binary (never to non-Node wrapper shims).
+pub fn gateway_exec_args_for_budget(
+    executable: &Path,
+    args: &[OsString],
+    budget_mb: u32,
+) -> Vec<OsString> {
+    let clamped = budget_mb.clamp(MIN_GATEWAY_MEMORY_BUDGET_MB, MAX_GATEWAY_MEMORY_BUDGET_MB);
+    if is_node_executable(executable)
+        && clamped <= 256
+        && !args.iter().any(|arg| arg == "--optimize-for-size")
+    {
+        let mut out = Vec::with_capacity(args.len() + 1);
+        out.push(OsString::from("--optimize-for-size"));
+        out.extend(args.iter().cloned());
+        return out;
+    }
+    args.to_vec()
 }
 
 /// Return whether Talk-only peer links are enabled for `home`.
@@ -1345,6 +1458,29 @@ pub(crate) fn is_node_launcher(path: &Path) -> bool {
         .read_to_end(&mut header)
         .is_ok()
         && (header.starts_with(ENV_NODE) || header.starts_with(PINNED_NODE))
+}
+
+/// Resolve the Node.js interpreter for executing a Gateway/plugin `.mjs` launcher or lifecycle hook,
+/// honoring any pinned interpreter header before falling back to `node` on `PATH`.
+pub(crate) fn resolve_node_for_launcher(script: &Path) -> Result<PathBuf, GatewayLifecycleError> {
+    #[cfg(not(windows))]
+    if let Some(pinned) = pinned_node_for_launcher(script)? {
+        return Ok(pinned);
+    }
+    let node_names: &[&str] = if cfg!(windows) {
+        &["node.exe", "node.cmd", "node.bat", "node"]
+    } else {
+        &["node"]
+    };
+    let node = find_in_path(node_names, env::var_os("PATH").as_deref(), cfg!(windows)).ok_or_else(
+        || {
+            GatewayLifecycleError::lifecycle(format!(
+                "Gateway launcher {} requires Node.js on the current PATH",
+                script.display(),
+            ))
+        },
+    )?;
+    Ok(absolutize_path(node))
 }
 
 fn is_runnable_file(path: &Path, windows: bool) -> bool {

@@ -122,58 +122,156 @@ impl AppState {
                     return Ok(false);
                 };
                 let base_url = route.base_url.clone();
-                let recorded_provider = resume_key.and_then(|tid| {
-                    crate::daemon::proxy_control::codex_route::detect_codex_rollout_model_provider(
-                        env, tid,
-                    )
-                });
-                let mut codex_proxy_routed = true;
-                match crate::daemon::proxy_control::codex_route::merge_codex_proxy_config_env_for_resume(
-                    env,
-                    &base_url,
-                    recorded_provider.as_deref(),
-                ) {
-                    Ok(crate::daemon::proxy_control::codex_route::CodexProxyEnvMode::NexusProxy) => {}
-                    Ok(
-                        crate::daemon::proxy_control::codex_route::CodexProxyEnvMode::LegacyProviderPinned {
-                            recorded_provider,
-                        },
-                    ) => {
-                        codex_proxy_routed = false;
+                let stored_codex_home =
+                    nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&self.store)
+                        .find_by_runtime_id(session)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|s| s.codex_home);
+                let source_codex_home =
+                    crate::daemon::proxy_control::codex_route::resolve_codex_store_home_for_thread(
+                        env,
+                        stored_codex_home.as_deref(),
+                        resume_key,
+                    );
+                // T-1864: Record the session's native Codex store location explicitly on its
+                // native binding (never inferred from cwd/folder) and migrate legacy
+                // `model_provider` threads to `nexus_proxy` with a backup first — or fail
+                // explicitly, never silently stay direct.
+                if let Some(store_home) = source_codex_home.as_deref() {
+                    if let Err(err) =
+                        nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&self.store)
+                            .upsert_native_store_binding(session, resume_key, store_home)
+                            .await
+                    {
                         tracing::warn!(
                             target: "nexus::proxy",
-                            event = "proxy.codex.legacy_provider_pinned",
-                            harness = "codex",
+                            event = "proxy.codex.native_store_binding_persist_failed",
                             agent_id = %agent_id,
                             session_id = %session.0,
-                            recorded_provider = %recorded_provider,
-                            "Codex thread was created under a legacy model_provider and cannot switch to nexus_proxy on resume; keeping recorded MODEL_PROVIDER (start a fresh Codex session to route ChatGPT OAuth traffic through nexus-proxy)"
+                            codex_home = %store_home.display(),
+                            error = %err,
+                            "failed to persist Codex native store binding"
                         );
                     }
-                    Err(err) => {
-                        let _ = route.retire().await;
-                        if crate::daemon::proxy_control::policy::is_strict_proxy_route("codex") {
+                    if let Some(tid) = resume_key.map(str::trim).filter(|t| !t.is_empty()) {
+                        match nexus_harness_codex::rollout_trim::migrate_codex_thread_to_nexus_proxy(
+                            store_home,
+                            tid,
+                        )
+                        .await
+                        {
+                            Ok(
+                                nexus_harness_codex::rollout_trim::CodexProviderMigrationOutcome::Migrated {
+                                    from_provider,
+                                    rollout_path,
+                                    rollout_backup_path,
+                                    updated_sqlite_dbs,
+                                    ..
+                                },
+                            ) => {
+                                tracing::info!(
+                                    target: "nexus::proxy",
+                                    event = "proxy.codex.legacy_provider_migrated",
+                                    harness = "codex",
+                                    agent_id = %agent_id,
+                                    session_id = %session.0,
+                                    thread_id = %tid,
+                                    from_provider = %from_provider,
+                                    to_provider = "nexus_proxy",
+                                    rollout_path = %rollout_path.display(),
+                                    backup_path = %rollout_backup_path
+                                        .as_ref()
+                                        .map(|p| p.display().to_string())
+                                        .unwrap_or_default(),
+                                    updated_sqlite_count = updated_sqlite_dbs.len(),
+                                    "migrated legacy Codex thread to nexus_proxy with backup before resume"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                let _ = route.retire().await;
+                                tracing::error!(
+                                    target: "nexus::proxy",
+                                    event = "proxy.codex.legacy_provider_migration_failed",
+                                    harness = "codex",
+                                    agent_id = %agent_id,
+                                    session_id = %session.0,
+                                    thread_id = %tid,
+                                    codex_home = %store_home.display(),
+                                    error = %err,
+                                    "failed to migrate legacy Codex thread to nexus_proxy; refusing silent direct fallback"
+                                );
+                                self.delivery_confirmation
+                                    .set_session_proxy_routed(&session.0, false);
+                                return Err(nexus_contracts::ContractError {
+                                    code: -32004,
+                                    message: format!(
+                                        "codex legacy model_provider migration to nexus_proxy failed (refusing silent direct fallback): {err}"
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                    // Provision an isolated proxied CODEX_HOME that symlinks sessions/config (never
+                    // auth.json) and carries a WAL-safe state_*.sqlite snapshot so headless
+                    // codex-acp starts in <1s without backfilling gigabytes of rollouts.
+                    let server_dir = std::path::Path::new(self.nexus_home())
+                        .join("codex-sessions")
+                        .join(&session.0);
+                    let placeholder_key = format!("nx_proxy_placeholder_{agent_id}");
+                    match crate::daemon::proxy_control::codex_route::prepare_proxied_codex_home_for_session(
+                        &server_dir,
+                        &placeholder_key,
+                        Some(store_home),
+                        resume_key,
+                    )
+                    .await
+                    {
+                        Ok(proxied_home) => {
+                            env.retain(|(k, _)| k != "CODEX_HOME");
+                            env.push((
+                                "CODEX_HOME".into(),
+                                proxied_home.to_string_lossy().into_owned(),
+                            ));
+                        }
+                        Err(err) => {
+                            let _ = route.retire().await;
+                            self.delivery_confirmation
+                                .set_session_proxy_routed(&session.0, false);
                             return Err(nexus_contracts::ContractError {
                                 code: -32004,
-                                message: format!("proxy_unavailable: {err}"),
+                                message: format!(
+                                    "failed to prepare proxy-isolated CODEX_HOME for headless Codex: {err}"
+                                ),
                             });
                         }
-                        crate::daemon::proxy_control::policy::emit_fallback_direct_warning(
-                            "codex", agent_id, &session.0, &err,
-                        );
-                        self.delivery_confirmation
-                            .set_session_proxy_routed(&session.0, false);
-                        return Ok(false);
                     }
                 }
-                self.delivery_confirmation
-                    .set_session_proxy_routed(&session.0, codex_proxy_routed);
-                if codex_proxy_routed {
-                    supervisor.attach_codex_proxy_route(session.clone(), route);
-                } else {
+                if let Err(err) =
+                    crate::daemon::proxy_control::codex_route::merge_codex_proxy_config_env(
+                        env, &base_url,
+                    )
+                {
                     let _ = route.retire().await;
+                    if crate::daemon::proxy_control::policy::is_strict_proxy_route("codex") {
+                        return Err(nexus_contracts::ContractError {
+                            code: -32004,
+                            message: format!("proxy_unavailable: {err}"),
+                        });
+                    }
+                    crate::daemon::proxy_control::policy::emit_fallback_direct_warning(
+                        "codex", agent_id, &session.0, &err,
+                    );
+                    self.delivery_confirmation
+                        .set_session_proxy_routed(&session.0, false);
+                    return Ok(false);
                 }
-                Ok(codex_proxy_routed)
+                self.delivery_confirmation
+                    .set_session_proxy_routed(&session.0, true);
+                supervisor.attach_codex_proxy_route(session.clone(), route);
+                Ok(true)
             }
             "opencode" => {
                 let Some(route) = crate::daemon::proxy_control::policy::try_prepare_route(
@@ -447,9 +545,10 @@ impl AppState {
                     let mut launch_cfg_guard = self
                         .apply_optional_launch_config_for_row(&row, req.launch_config.as_ref())
                         .await?;
-                    let session = self
-                        .explicit_resume_row(row, effective_requested_key.as_deref())
-                        .await?;
+                    let session = Box::pin(
+                        self.explicit_resume_row(row, effective_requested_key.as_deref()),
+                    )
+                    .await?;
                     if let Some(ref mut guard) = launch_cfg_guard {
                         guard.commit();
                     }
@@ -466,9 +565,10 @@ impl AppState {
             let mut launch_cfg_guard = self
                 .apply_optional_launch_config_for_row(&row, req.launch_config.as_ref())
                 .await?;
-            let session = self
-                .explicit_resume_row(row, effective_requested_key.as_deref())
-                .await?;
+            let session = Box::pin(
+                self.explicit_resume_row(row, effective_requested_key.as_deref()),
+            )
+            .await?;
             if let Some(ref mut guard) = launch_cfg_guard {
                 guard.commit();
             }
@@ -584,6 +684,7 @@ impl AppState {
                 req.role.clone(),
                 req.kind.as_str(),
                 Some(&client_key),
+                cwd.as_deref().map(std::path::Path::new),
             )
             .await?;
         let mut hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
@@ -888,11 +989,44 @@ impl AppState {
         // requested cwd / per-agent default.
         let is_resume_launch =
             claude_resume_session_id(&req.harness_args).is_some() || requested_native_key.is_some();
+        let enforce_workspace_cwd = self
+            .process_identity_policy
+            .read()
+            .map(|p| p.enforce_workspace_cwd)
+            .unwrap_or(false);
+        let validated_cwd = if !is_resume_launch {
+            match crate::daemon::workspace_cwd::resolve_new_launch_cwd(
+                req.cwd.as_deref(),
+                std::path::Path::new(&self.nexus_home),
+                None,
+                &session.0,
+                &identity.agent_id,
+                req.kind.as_str(),
+                "headed",
+                enforce_workspace_cwd,
+            ) {
+                Ok(resolved) => Some(resolved),
+                Err(err) if enforce_workspace_cwd => {
+                    return Err(err.to_contract_error());
+                }
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let effective_requested_cwd = if enforce_workspace_cwd {
+            validated_cwd
+                .as_ref()
+                .and_then(|r| r.workspace_cwd.clone())
+                .or_else(|| req.cwd.clone())
+        } else {
+            req.cwd.clone()
+        };
         let launch_spec = harness_launch_spec(
             &req.kind,
             &identity.agent_id,
             &session.0,
-            req.cwd.clone(),
+            effective_requested_cwd,
             is_resume_launch,
         );
         let cwd = launch_spec.cwd.clone();
@@ -1057,6 +1191,7 @@ impl AppState {
                     req.role.clone(),
                     req.kind.as_str(),
                     Some(&client_key),
+                    Some(std::path::Path::new(&cwd)),
                 )
                 .await?;
             let mut hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
@@ -1252,6 +1387,7 @@ impl AppState {
                     req.role.clone(),
                     req.kind.as_str(),
                     Some(&client_key),
+                    Some(std::path::Path::new(&cwd)),
                 )
                 .await?;
             let mut hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());
@@ -1479,6 +1615,7 @@ impl AppState {
                     req.role.clone(),
                     req.kind.as_str(),
                     Some(&client_key),
+                    Some(std::path::Path::new(&cwd)),
                 )
                 .await?;
             hub_guard = self.guard_issued_mcp_hub_token(mcp_hub.as_ref());

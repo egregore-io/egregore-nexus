@@ -6,7 +6,7 @@
  * the caller intends to retry it. Prompting, cancelling and permissions are ACP, through `acp()`
  * (the duplex channel) and `config()` (native session configuration); this adds no REST for them.
  *
- * Response shapes follow `/api/v1` exactly (see `sdk/fixtures/agents.v1.json`).
+ * Response shapes follow `/api/v1` exactly (see `sdk/fixtures/agents.json`).
  */
 import { name, segment, signalOf, list, objectOf, plain } from './gateway-rest.mjs';
 

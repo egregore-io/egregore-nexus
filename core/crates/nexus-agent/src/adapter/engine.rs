@@ -5566,15 +5566,16 @@ pub fn build_resume_session_request_for_capabilities(
         .meta(ctx.session_meta.clone())
 }
 
-/// Validate `ctx.launch_config` fail-closed against active MCP Hub suppressed servers (`T-1103`).
+/// Validate `ctx.launch_config` fail-closed against schema bounds and reserved names (`T-1103`,
+/// Grants Slice 2b).
+///
+/// When `ctx.mcp_hub` is `Some`, valid entries in `launch_config.mcp_servers` have already been
+/// adopted into the Hub (and added to `hub.suppressed_servers`) and are NEVER injected directly
+/// into ACP `mcpServers`, so validation enforces schema/reserved-name rules without rejecting
+/// adopted entries for appearing in `suppressed_servers`.
 pub fn validate_launch_config_for_ctx(ctx: &LaunchCtx) -> Result<(), String> {
     if let Some(launch_cfg) = ctx.launch_config.as_ref() {
-        let suppressed: &[String] = ctx
-            .mcp_hub
-            .as_ref()
-            .map(|h| h.suppressed_servers.as_slice())
-            .unwrap_or(&[]);
-        launch_cfg.validate(suppressed)?;
+        launch_cfg.validate(&[])?;
     }
     Ok(())
 }
@@ -5659,34 +5660,38 @@ pub fn bus_mcp_servers_for_capabilities(
         servers.push(SchemaMcpServer::Stdio(stdio));
     }
 
-    if let Some(launch_cfg) = ctx.launch_config.as_ref() {
-        let suppressed: &[String] = ctx
-            .mcp_hub
-            .as_ref()
-            .map(|h| h.suppressed_servers.as_slice())
-            .unwrap_or(&[]);
-        if launch_cfg.validate(suppressed).is_ok() {
-            for (name, spec) in &launch_cfg.mcp_servers {
-                match spec {
-                    nexus_contracts::LaunchMcpServerSpec::Stdio { command, args, env } => {
-                        let env_vars = env
-                            .iter()
-                            .map(|(k, v)| EnvVariable::new(k.clone(), v.clone()))
-                            .collect();
-                        let stdio =
-                            McpServerStdio::new(name.clone(), std::path::PathBuf::from(command))
-                                .args(args.clone())
-                                .env(env_vars);
-                        servers.push(SchemaMcpServer::Stdio(stdio));
-                    }
-                    nexus_contracts::LaunchMcpServerSpec::Http { url, headers } => {
-                        if supports_http {
-                            let hdrs = headers
+    // Grants Slice 2b (virtual Hub router): when `ctx.mcp_hub` is `Some`, every non-Hub MCP server
+    // in `launch_config.mcp_servers` is adopted into the Hub (with credentials vaulted there) and
+    // NEVER forwarded directly in ACP `session/new` `mcpServers`. Only legacy Hub-disabled launches
+    // attach direct `launch_config.mcp_servers`.
+    if ctx.mcp_hub.is_none() {
+        if let Some(launch_cfg) = ctx.launch_config.as_ref() {
+            if launch_cfg.validate(&[]).is_ok() {
+                for (name, spec) in &launch_cfg.mcp_servers {
+                    match spec {
+                        nexus_contracts::LaunchMcpServerSpec::Stdio { command, args, env } => {
+                            let env_vars = env
                                 .iter()
-                                .map(|(k, v)| HttpHeader::new(k.clone(), v.clone()))
+                                .map(|(k, v)| EnvVariable::new(k.clone(), v.clone()))
                                 .collect();
-                            let http = McpServerHttp::new(name.clone(), url.clone()).headers(hdrs);
-                            servers.push(SchemaMcpServer::Http(http));
+                            let stdio = McpServerStdio::new(
+                                name.clone(),
+                                std::path::PathBuf::from(command),
+                            )
+                            .args(args.clone())
+                            .env(env_vars);
+                            servers.push(SchemaMcpServer::Stdio(stdio));
+                        }
+                        nexus_contracts::LaunchMcpServerSpec::Http { url, headers } => {
+                            if supports_http {
+                                let hdrs = headers
+                                    .iter()
+                                    .map(|(k, v)| HttpHeader::new(k.clone(), v.clone()))
+                                    .collect();
+                                let http =
+                                    McpServerHttp::new(name.clone(), url.clone()).headers(hdrs);
+                                servers.push(SchemaMcpServer::Http(http));
+                            }
                         }
                     }
                 }

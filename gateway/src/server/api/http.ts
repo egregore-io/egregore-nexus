@@ -129,7 +129,7 @@ export interface CommandIntentSender {
     kind: string,
     req: unknown,
     caller?: GatewayCallerIdentity,
-    opts?: { idempotencyKey?: string },
+    opts?: { idempotencyKey?: string; retryFailed?: boolean },
   ): Promise<CommandEnqueueReceipt>;
 }
 
@@ -259,6 +259,8 @@ export interface ApiDeps {
   proxyNexusHome?: string;
   /** Optional env map override for T-1529 `/api/v1/admin/proxy/policy` (injectable for tests). */
   proxyEnv?: NodeJS.ProcessEnv;
+  /** Optional voice transcript cleanup runner for `POST /api/v1/voice/cleanup` (injectable for tests). */
+  voiceCleanup?: import("@server/voice/cleanup").VoiceCleanupRunner;
   /** The writable Gateway store that holds the one `credentials` table (script credentials). */
   credentialDb?: () => Promise<Pick<Client, "execute">>;
   /** Typed daemon identity seam for source metadata and HMAC credentials. */

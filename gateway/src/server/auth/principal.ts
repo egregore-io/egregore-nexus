@@ -101,7 +101,7 @@ export function principalHasScope(
 }
 
 /**
- * Parse a stored or wire tier token. `system` is a system identity's own tier (Owner 12-10): it
+ * Parse a stored or wire tier token. `system` is a system identity's own tier: it
  * ranks with `agent` for admin gates but is carried through unchanged, because the daemon checks
  * the forwarded tier against the registered session. Unknown values fall back to `agent`.
  */
@@ -127,7 +127,7 @@ export const LOCAL_IPC_BUS_SCOPES: readonly PrincipalScope[] = [
 /**
  * The one scope list of a system identity (an SDK script), whether it arrives over the local IPC
  * bridge or with its Gateway `script` credential: the bus scopes plus the user's reach without
- * admin commands (Owner 12-10, list A): observe and control agents, manage threads. Lifecycle,
+ * admin commands (list A): observe and control agents, manage threads. Lifecycle,
  * launch, admin and MCP provider scopes stay out.
  */
 export const SYSTEM_IDENTITY_SCOPES: readonly PrincipalScope[] = [
@@ -139,7 +139,7 @@ export const SYSTEM_IDENTITY_SCOPES: readonly PrincipalScope[] = [
 
 /**
  * The user's reach across agents without any admin command (mirrors the daemon's
- * `Tier::has_user_reach`): admin, or a system identity (Owner 12-10, list A).
+ * `Tier::has_user_reach`): admin, or a system identity (list A).
  */
 export function tierHasUserReach(tier: Tier | string | undefined): boolean {
   return tier === Tier.Admin || tier === Tier.System;

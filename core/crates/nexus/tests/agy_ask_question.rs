@@ -2103,7 +2103,7 @@ async fn captured_120x40_four_blank_edit_area_submits_cleanly_and_blocks_wrapped
         "  Antigravity CLI 1.5.18\n",
         "  user@example.com (Google AI Ultra)\n",
         "  Gemini 4 Neon (High)\n",
-        "  /tmp/t118-agy-ask-question-e2e/nexus-home/agents/a_s_0123456741643b7896f99c8633b966fa/sessions/s_3387f011717547aa89533\n",
+        "  /tmp/t118-agy-ask-question-e2e/nexus-home/agents/a_s_00000000000000000000000000000002/sessions/s_000000000000000000000\n",
         "\n",
         "────────────────────────────────────────────────────────────\n",
         "> Call your ask_question tool right now with exactly 1 single-select question (is_multi_select: false), question\n",

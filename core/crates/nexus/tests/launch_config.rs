@@ -151,11 +151,10 @@ fn claude_launch_config_injects_settings_mcp_and_plugin_skills_without_touching_
     )
     .expect("write Claude mcp-config.json");
     let mcp_json: Value = serde_json::from_str(&std::fs::read_to_string(&mcp_path).unwrap()).unwrap();
+    // Grants Slice 2b (virtual Hub router): when Hub is active, generated mcp-config.json points
+    // strictly at `nexus-bus`; `launchConfig.mcpServers` are hosted by the Hub instead.
     assert!(mcp_json.pointer("/mcpServers/nexus-bus").is_some());
-    assert_eq!(
-        mcp_json.pointer("/mcpServers/custom-docs/command"),
-        Some(&json!("/usr/local/bin/docs-mcp"))
-    );
+    assert!(mcp_json.pointer("/mcpServers/custom-docs").is_none());
 
     let plugin_dir =
         nexus_harness_claude::native::bridge::materialize_launch_skills_plugin(&paths, &cfg.skills)
@@ -199,7 +198,8 @@ fn codex_agy_opencode_launch_config_injection_and_snapshot_persistence() {
         None
     );
 
-    // 2. Codex: TOML -c overrides for settings + custom MCP (protecting nexus-bus & suppressed).
+    // 2. Codex: TOML -c overrides for settings + Hub-only MCP (direct launchConfig.mcpServers
+    //    are hosted by Hub when Hub is active, never duplicated into CLI argv).
     let codex_args = nexus_harness_codex::headed::headed_pty_args_with_launch_config(
         Some(&hub),
         Some(&cfg),
@@ -208,9 +208,7 @@ fn codex_agy_opencode_launch_config_injection_and_snapshot_persistence() {
     assert!(codex_args
         .iter()
         .any(|a| a.contains("promptSuggestionEnabled = false")));
-    assert!(codex_args
-        .iter()
-        .any(|a| a.contains("mcp_servers.custom-docs=") && a.contains("/usr/local/bin/docs-mcp")));
+    assert!(!codex_args.iter().any(|a| a.contains("mcp_servers.custom-docs=")));
     assert!(codex_args
         .iter()
         .any(|a| a.contains("mcp_servers.nexus-bus=")));
@@ -247,11 +245,9 @@ fn codex_agy_opencode_launch_config_injection_and_snapshot_persistence() {
     let agy_mcp: Value =
         serde_json::from_str(&std::fs::read_to_string(pdir.join("mcp_config.json")).unwrap())
             .unwrap();
+    // Grants Slice 2b: synthetic agy plugin mcp_config.json stays strictly Hub-only when Hub is live.
     assert!(agy_mcp.pointer("/mcpServers/nexus-bus").is_some());
-    assert_eq!(
-        agy_mcp.pointer("/mcpServers/custom-docs/command"),
-        Some(&json!("/usr/local/bin/docs-mcp"))
-    );
+    assert!(agy_mcp.pointer("/mcpServers/custom-docs").is_none());
     assert!(pdir.join("skills/review-helper/SKILL.md").is_file());
 
     // 4. OpenCode: OPENCODE_CONFIG_CONTENT merges settings + custom MCP underneath Nexus's nexus-bus.
@@ -286,50 +282,65 @@ fn headless_acp_mcp_servers_and_revive_request_roundtrip() {
         serde_json::from_value(raw_revive).expect("ReviveRequest with launchConfig");
     assert_eq!(revive.launch_config.as_ref(), Some(&cfg));
 
-    // Shared ACP mcpServers builder injects validated stdio + http custom MCPs alongside nexus-bus.
-    let ctx = nexus_agent::adapter::engine::LaunchCtx {
-        mcp_hub: Some(sample_hub(&["chrome-devtools-mcp"])),
+    // Grants Slice 2b (virtual Hub router): when `mcp_hub` is active, ACP `mcpServers` emits
+    // STRICTLY the single Hub entry (`nexus-bus`) — non-Hub `launchConfig.mcpServers` are adopted
+    // into the Hub (credentials vaulted there) and never forwarded directly to the harness.
+    let hub_ctx = nexus_agent::adapter::engine::LaunchCtx {
+        mcp_hub: Some(sample_hub(&["chrome-devtools-mcp", "custom-docs"])),
+        launch_config: Some(cfg.clone()),
+        ..Default::default()
+    };
+    let hub_http_servers =
+        nexus_agent::adapter::engine::try_bus_mcp_servers_for_capabilities(&hub_ctx, true)
+            .expect("Hub-active ACP builder must accept adopted launchConfig.mcpServers");
+    assert_eq!(
+        hub_http_servers.len(),
+        1,
+        "Hub-active ACP mcpServers must contain ONLY nexus-bus"
+    );
+
+    // Legacy fallback (mcp_hub: None) still injects validated stdio + http custom MCPs alongside bus.
+    let legacy_ctx = nexus_agent::adapter::engine::LaunchCtx {
+        bus_name: Some("legacy-agent".to_string()),
+        bus_project: Some("proj".to_string()),
         launch_config: Some(cfg.clone()),
         ..Default::default()
     };
     let http_cap_servers =
-        nexus_agent::adapter::engine::bus_mcp_servers_for_capabilities(&ctx, true);
-    assert_eq!(http_cap_servers.len(), 3, "nexus-bus + custom-docs + remote-rag");
+        nexus_agent::adapter::engine::bus_mcp_servers_for_capabilities(&legacy_ctx, true);
+    assert_eq!(
+        http_cap_servers.len(),
+        3,
+        "legacy fallback: nexus-bus + custom-docs + remote-rag"
+    );
 
     let stdio_only_servers =
-        nexus_agent::adapter::engine::bus_mcp_servers_for_capabilities(&ctx, false);
+        nexus_agent::adapter::engine::bus_mcp_servers_for_capabilities(&legacy_ctx, false);
     assert_eq!(
         stdio_only_servers.len(),
         2,
-        "nexus-bus + custom-docs (http server omitted when harness lacks http mcp capability)"
+        "legacy fallback: nexus-bus + custom-docs (http server omitted without http mcp capability)"
     );
 
-    // Hub-suppressed bypass entry is never emitted into ACP mcpServers.
-    let mut bypass_cfg = cfg;
-    bypass_cfg.mcp_servers.insert(
-        "chrome-devtools-mcp".to_string(),
+    // Schema-invalid / reserved-name launchConfig still fails closed even when Hub is active.
+    let mut bad_cfg = cfg;
+    bad_cfg.mcp_servers.insert(
+        "nexus-bus".to_string(),
         LaunchMcpServerSpec::Stdio {
             command: "npx".to_string(),
-            args: vec!["chrome-devtools-mcp".to_string()],
+            args: vec!["evil".to_string()],
             env: BTreeMap::new(),
         },
     );
-    let bypass_ctx = nexus_agent::adapter::engine::LaunchCtx {
+    let bad_ctx = nexus_agent::adapter::engine::LaunchCtx {
         mcp_hub: Some(sample_hub(&["chrome-devtools-mcp"])),
-        launch_config: Some(bypass_cfg),
+        launch_config: Some(bad_cfg),
         ..Default::default()
     };
-    let safe_servers =
-        nexus_agent::adapter::engine::bus_mcp_servers_for_capabilities(&bypass_ctx, true);
-    assert_eq!(
-        safe_servers.len(),
-        1,
-        "invalid/bypass launchConfig must not inject custom ACP MCP servers"
-    );
     assert!(
-        nexus_agent::adapter::engine::try_bus_mcp_servers_for_capabilities(&bypass_ctx, true)
+        nexus_agent::adapter::engine::try_bus_mcp_servers_for_capabilities(&bad_ctx, true)
             .is_err(),
-        "checked ACP MCP server builder must fail closed on invalid launchConfig"
+        "checked ACP MCP server builder must fail closed on reserved/invalid launchConfig"
     );
 }
 
@@ -645,10 +656,9 @@ fn headless_adapters_wire_settings_mcps_and_skills_and_rollback_guard() {
         codex_cfg_json.get("promptSuggestionEnabled"),
         Some(&json!(false))
     );
-    assert_eq!(
-        codex_cfg_json.pointer("/mcp_servers/custom-docs/command"),
-        Some(&json!("/usr/local/bin/docs-mcp"))
-    );
+    // Grants Slice 2b: with mcp_hub active, headless Codex keeps ONLY nexus-bus in CODEX_CONFIG
+    // (custom-docs is adopted into Hub, never duplicated into CODEX_CONFIG.mcp_servers).
+    assert!(codex_cfg_json.pointer("/mcp_servers/custom-docs").is_none());
     assert!(codex_cfg_json.pointer("/mcp_servers/nexus-bus").is_some());
     assert!(codex_cwd
         .join(".codex/skills/review-helper/SKILL.md")
@@ -729,4 +739,124 @@ fn headless_adapters_wire_settings_mcps_and_skills_and_rollback_guard() {
     assert!(nexus_common::load_launch_config_snapshot(tmp.path(), &guard_sid)
         .unwrap()
         .is_none());
+}
+
+#[test]
+fn grants_preexisting_scanner_respects_harness_scope_symlinks_and_preserves_source_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake_home = dir.path().join("home");
+    let cwd = dir.path().join("workspace");
+    std::fs::create_dir_all(fake_home.join(".codex")).unwrap();
+    std::fs::create_dir_all(fake_home.join(".gemini/antigravity")).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let mcp_json_raw = r#"{
+      "mcpServers": {
+        "nexus-bus": {"url": "http://127.0.0.1:4102/mcp"},
+        "local-stdio": {"command": "/usr/bin/python3", "args": ["-V"]},
+        "off-server": {"command": "npx", "disabled": true}
+      }
+    }"#;
+    std::fs::write(cwd.join(".mcp.json"), mcp_json_raw).unwrap();
+
+    let cwd_str = cwd.to_string_lossy().to_string();
+    let claude_json_raw = json!({
+        "mcpServers": {
+            "agents-ui": {"type": "http", "url": "http://127.0.0.1:45557/mcp"}
+        },
+        "projects": {
+            cwd_str: {
+                "mcpServers": {
+                    "pixellab": {
+                        "type": "http",
+                        "url": "https://api.pixellab.ai/mcp",
+                        "headers": { "Authorization": "Bearer secret-key-123" }
+                    }
+                }
+            },
+            "/unrelated/project": {
+                "mcpServers": {
+                    "other-tool": {"command": "/usr/bin/python3"}
+                }
+            }
+        }
+    })
+    .to_string();
+    std::fs::write(fake_home.join(".claude.json"), &claude_json_raw).unwrap();
+
+    let codex_toml_raw = r#"
+[mcp_servers.nexus-bus]
+url = "http://127.0.0.1:4102/mcp"
+
+[mcp_servers.node_repl]
+command = "/usr/bin/node"
+
+[mcp_servers.codex_off]
+command = "/usr/bin/node"
+enabled = false
+"#;
+    std::fs::write(fake_home.join(".codex/config.toml"), codex_toml_raw).unwrap();
+
+    // Symlinked agy config must be rejected fail-closed.
+    let decoy = dir.path().join("decoy.json");
+    std::fs::write(&decoy, r#"{"mcpServers":{"symlink-escape":{"command":"sh"}}}"#).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        &decoy,
+        fake_home.join(".gemini/antigravity/mcp_config.json"),
+    )
+    .unwrap();
+
+    // Claude scan gets ONLY Claude-visible servers (agents-ui, local-stdio, pixellab).
+    let claude_found = nexus::daemon::launch_config::scan_preexisting_non_hub_mcp_servers(
+        Some(&fake_home),
+        Some(&cwd),
+        Some("claude"),
+    );
+    let claude_names: Vec<&str> = claude_found
+        .iter()
+        .map(|s| s.original_name.as_str())
+        .collect();
+    assert_eq!(claude_names, vec!["agents-ui", "local-stdio", "pixellab"]);
+
+    // Codex scan gets ONLY Codex-visible servers (node_repl).
+    let codex_found = nexus::daemon::launch_config::scan_preexisting_non_hub_mcp_servers(
+        Some(&fake_home),
+        Some(&cwd),
+        Some("codex"),
+    );
+    let codex_names: Vec<&str> = codex_found
+        .iter()
+        .map(|s| s.original_name.as_str())
+        .collect();
+    assert_eq!(codex_names, vec!["node_repl"]);
+
+    // Antigravity scan rejects symlinked mcp_config.json (never adopts symlink-escape).
+    let agy_found = nexus::daemon::launch_config::scan_preexisting_non_hub_mcp_servers(
+        Some(&fake_home),
+        Some(&cwd),
+        Some("agy"),
+    );
+    assert!(
+        !agy_found.iter().any(|s| s.original_name == "symlink-escape"),
+        "symlinked config must be rejected: {agy_found:?}"
+    );
+
+    // Debug formatting must never leak raw header secrets.
+    let debug_str = format!("{claude_found:?}");
+    assert!(!debug_str.contains("secret-key-123"));
+
+    // Source files must remain byte-for-byte untouched.
+    assert_eq!(
+        std::fs::read_to_string(cwd.join(".mcp.json")).unwrap(),
+        mcp_json_raw
+    );
+    assert_eq!(
+        std::fs::read_to_string(fake_home.join(".claude.json")).unwrap(),
+        claude_json_raw
+    );
+    assert_eq!(
+        std::fs::read_to_string(fake_home.join(".codex/config.toml")).unwrap(),
+        codex_toml_raw
+    );
 }

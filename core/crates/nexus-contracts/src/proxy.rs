@@ -331,19 +331,19 @@ pub struct ProxyDiscoveryError {
 )]
 pub enum ProxyPluginStatus {
     Absent {
-        #[serde(deserialize_with = "deserialize_discovery_v1")]
+        #[serde(deserialize_with = "deserialize_discovery_payload")]
         schema_version: u32,
         plugin_id: String,
         error: ProxyDiscoveryError,
     },
     Unavailable {
-        #[serde(deserialize_with = "deserialize_discovery_v1")]
+        #[serde(deserialize_with = "deserialize_discovery_payload")]
         schema_version: u32,
         plugin_id: String,
         error: ProxyDiscoveryError,
     },
     Ready {
-        #[serde(deserialize_with = "deserialize_discovery_v1")]
+        #[serde(deserialize_with = "deserialize_discovery_payload")]
         schema_version: u32,
         plugin_id: String,
         registration: ProxyRegistrationSummary,

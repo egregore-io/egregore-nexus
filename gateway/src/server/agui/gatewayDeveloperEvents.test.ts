@@ -342,7 +342,7 @@ describe("Gateway-owned developer message events (stream.db monotonic seq cutove
       changeBus,
     });
     const events: DeveloperEventEnvelope[] = [];
-    const subscription = source.subscribe("sys.dm.Operator", 0, {
+    const subscription = source.subscribe("sys.dm.Operator User", 0, {
       onEvent: (event) => (events.push(event), true),
     });
     await subscription.ready;
@@ -352,7 +352,7 @@ describe("Gateway-owned developer message events (stream.db monotonic seq cutove
       scope: "dm",
       fromName: "peer.delivery.failure",
       fromAgentId: null,
-      toName: "Operator",
+      toName: "Operator User",
       toAgentId: null,
       summary: "Committed peer DM: receiver delivery failed",
       body: "{}",
@@ -365,7 +365,7 @@ describe("Gateway-owned developer message events (stream.db monotonic seq cutove
       scope: "dm",
       fromName: "peer.delivery.failure",
       fromAgentId: "a_spoof",
-      toName: "Operator",
+      toName: "Operator User",
       toAgentId: null,
       summary: "forged",
       body: "{}",
@@ -373,11 +373,11 @@ describe("Gateway-owned developer message events (stream.db monotonic seq cutove
       metadata: { peerDeliveryFailure: { failedRecipientAgentId: "a_vertex", failedRecipientName: "Vertex@agent-box" } },
       createdAt: 1_780_000_000_011,
     });
-    changeBus.publish("dm-name:Operator");
+    changeBus.publish("dm-name:Operator User");
     await vi.waitFor(() => expect(events).toHaveLength(2));
 
     expect(events[0]).toEqual(expect.objectContaining({
-      topic: "sys.dm.Operator",
+      topic: "sys.dm.Operator User",
       dm: "Vertex@agent-box",
       messageId: "peer_failure_live",
     }));
@@ -385,8 +385,8 @@ describe("Gateway-owned developer message events (stream.db monotonic seq cutove
 
     // Forged agent-sourced row MUST NOT be remapped to Vertex@agent-box.
     expect(events[1]).toEqual(expect.objectContaining({
-      topic: "sys.dm.Operator",
-      dm: "Operator",
+      topic: "sys.dm.Operator User",
+      dm: "Operator User",
       from: "peer.delivery.failure",
       messageId: "peer_failure_forged",
     }));

@@ -11,6 +11,7 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
@@ -113,11 +114,6 @@ function resolveTemplateExeName(template, platform) {
 }
 
 function provisionBundledPlugins({ nativeDir, nexusHome, platform = process.platform }) {
-  const shareDir = join(nativeDir, "share");
-  if (!existsSync(shareDir) || !lstatSync(shareDir).isDirectory()) {
-    return {};
-  }
-
   const registryPath = join(nexusHome, "plugins", "registry.json");
   let registry = { schemaVersion: 1, plugins: {} };
   if (existsSync(registryPath)) {
@@ -133,6 +129,89 @@ function provisionBundledPlugins({ nativeDir, nexusHome, platform = process.plat
 
   const provisioned = {};
   let registryDirty = false;
+
+  // 1. Register full bundled plugin directories under <nativeDir>/plugins/<name>/nexus-plugin.json
+  //    (matching the local runtime's runtime/plugins/ layout: identities, mcp-hub, proxy).
+  const pluginsDir = join(nativeDir, "plugins");
+  if (existsSync(pluginsDir) && lstatSync(pluginsDir).isDirectory()) {
+    for (const entry of readdirSync(pluginsDir).sort()) {
+      const entryDir = join(pluginsDir, entry);
+      if (!lstatSync(entryDir).isDirectory()) continue;
+      const manifestSrc = join(entryDir, "nexus-plugin.json");
+      if (!existsSync(manifestSrc) || !lstatSync(manifestSrc).isFile()) continue;
+
+      let manifest;
+      try {
+        manifest = JSON.parse(readFileSync(manifestSrc, "utf8"));
+      } catch {
+        continue;
+      }
+      const pluginId = typeof manifest?.id === "string" ? manifest.id.trim() : "";
+      if (!SAFE_PLUGIN_ID_RE.test(pluginId)) continue;
+      // Non-destructive: never overwrite an already-registered plugin entry.
+      if (registry.plugins && Object.hasOwn(registry.plugins, pluginId)) {
+        provisioned[pluginId] = { status: "skipped", reason: "already_registered" };
+        continue;
+      }
+
+      const installDir = join(nexusHome, "plugins", pluginId);
+      mkdirSync(dirname(installDir), { recursive: true, mode: 0o700 });
+      rmSync(installDir, { recursive: true, force: true });
+      cpSync(entryDir, installDir, { recursive: true });
+      if (platform !== "win32" && typeof manifest.binary === "string" && manifest.binary.trim()) {
+        const installedBin = join(installDir, manifest.binary);
+        if (existsSync(installedBin) && lstatSync(installedBin).isFile()) {
+          chmodSync(installedBin, 0o755);
+        }
+      }
+
+      let activatedBinary = null;
+      const exeName = resolveTemplateExeName(manifest, platform);
+      const isDaemonOnly =
+        (manifest?.cliSubcommand === null || manifest?.cliSubcommand === undefined) &&
+        (!Array.isArray(manifest?.commands) || manifest.commands.length === 0);
+      if (!isDaemonOnly && exeName && typeof manifest.binary === "string") {
+        const srcBin = join(installDir, manifest.binary);
+        if (existsSync(srcBin) && lstatSync(srcBin).isFile()) {
+          activatedBinary = join(nexusHome, "bin", exeName);
+          atomicCopyExecutable(srcBin, activatedBinary, platform);
+        }
+      }
+
+      const now = Date.now();
+      registry.schemaVersion = 1;
+      registry.plugins = {
+        ...(registry.plugins ?? {}),
+        [pluginId]: {
+          id: pluginId,
+          state: "enabled",
+          stateDir: typeof manifest?.stateDir === "string" ? manifest.stateDir : pluginId,
+          installDir,
+          activatedBinary,
+          installedAt: now,
+          updatedAt: now,
+          manifest,
+        },
+      };
+      registryDirty = true;
+      provisioned[pluginId] = {
+        status: "provisioned",
+        installDir,
+        activatedBinary,
+        manifestPath: join(installDir, "nexus-plugin.json"),
+        registryPath,
+      };
+    }
+  }
+
+  // 2. Legacy template-based plugins under <nativeDir>/share/*/nexus-plugin.json.template
+  const shareDir = join(nativeDir, "share");
+  if (!existsSync(shareDir) || !lstatSync(shareDir).isDirectory()) {
+    if (registryDirty) {
+      atomicWritePrivateJson(registryPath, registry, platform);
+    }
+    return provisioned;
+  }
 
   for (const entry of readdirSync(shareDir).sort()) {
     const entryDir = join(shareDir, entry);
@@ -160,11 +239,16 @@ function provisionBundledPlugins({ nativeDir, nexusHome, platform = process.plat
     const installDir = join(nexusHome, "plugins", pluginId);
     const installedBinaryRel = `bin/${exeName}`;
     const installedBinary = join(installDir, "bin", exeName);
-    const activatedBinary = join(nexusHome, "bin", exeName);
+    const isDaemonOnly =
+      template?.cliSubcommand === null &&
+      (!Array.isArray(template?.commands) || template.commands.length === 0);
+    const activatedBinary = isDaemonOnly ? null : join(nexusHome, "bin", exeName);
     const manifestPath = join(installDir, "nexus-plugin.json");
 
     atomicCopyExecutable(srcBinary, installedBinary, platform);
-    atomicCopyExecutable(srcBinary, activatedBinary, platform);
+    if (activatedBinary) {
+      atomicCopyExecutable(srcBinary, activatedBinary, platform);
+    }
 
     const digest = sha256File(installedBinary);
     const manifest = {
@@ -184,7 +268,7 @@ function provisionBundledPlugins({ nativeDir, nexusHome, platform = process.plat
       [pluginId]: {
         id: pluginId,
         state: "enabled",
-        stateDir: pluginId,
+        stateDir: typeof template?.stateDir === "string" ? template.stateDir : pluginId,
         installDir,
         activatedBinary,
         installedAt: typeof prev?.installedAt === "number" ? prev.installedAt : now,
@@ -269,6 +353,149 @@ function provisionRecordingWorker({ nativeDir, nexusHome, platform = process.pla
   return { status: "provisioned", venvDir, python: venvPython };
 }
 
+function safeRealpath(p) {
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
+}
+
+function isPidAlive(pid, killFn = process.kill) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    killFn(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function parseSystemdUnitExecBinary(unitPath) {
+  if (!existsSync(unitPath)) return null;
+  try {
+    const text = readFileSync(unitPath, "utf8");
+    for (const line of text.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith("ExecStart=")) continue;
+      let rhs = trimmed.slice("ExecStart=".length).trim();
+      rhs = rhs.replace(/^[-@:+!]+/, "").trim();
+      if (!rhs) return null;
+      if (rhs.startsWith("\"")) {
+        const end = rhs.indexOf("\"", 1);
+        return end > 1 ? rhs.slice(1, end) : null;
+      }
+      return rhs.split(/\s+/)[0] || null;
+    }
+  } catch {
+    // Ignore unreadable unit files.
+  }
+  return null;
+}
+
+export function reconcileRunningDaemon({
+  nexusHome,
+  nativeBinary,
+  installedVersion = "",
+  platform = process.platform,
+  env = process.env,
+  stdout = process.stdout,
+  stderr = process.stderr,
+  spawnSyncImpl = spawnSync,
+  killImpl = process.kill,
+}) {
+  const markerPath = join(nexusHome, ".daemon-upgrade-pending.json");
+
+  // 1. On Linux, check if a systemd --user unit points to a different Nexus binary.
+  //    Safer default: never silently overwrite a user's systemd unit during `npm install`;
+  //    print the exact single command (`nexus daemon install`) to repoint it explicitly.
+  if (platform === "linux" && nativeBinary) {
+    const home = env.HOME || homedir();
+    const xdgConfig = env.XDG_CONFIG_HOME && env.XDG_CONFIG_HOME.trim()
+      ? env.XDG_CONFIG_HOME.trim()
+      : join(home, ".config");
+    const unitPath = join(xdgConfig, "systemd", "user", "nexus-daemon.service");
+    const unitExec = parseSystemdUnitExecBinary(unitPath);
+    if (unitExec) {
+      const unitReal = safeRealpath(unitExec);
+      const nativeReal = safeRealpath(nativeBinary);
+      if (unitReal !== nativeReal) {
+        stdout.write(
+          [
+            "Notice: systemd user unit nexus-daemon.service currently points to a different Nexus binary:",
+            `  ${unitExec}`,
+            "This npm install placed Nexus at:",
+            `  ${nativeBinary}`,
+            "To repoint the background daemon to this npm install, run:",
+            "  nexus daemon install",
+            "",
+          ].join("\n"),
+        );
+        return {
+          status: "foreign_systemd_unit",
+          unitPath,
+          unitExec,
+          nativeBinary,
+        };
+      }
+    }
+  }
+
+  // 2. Check if a daemon is currently running for this NEXUS_HOME.
+  const pidPath = join(nexusHome, "daemon.pid");
+  if (!existsSync(pidPath)) {
+    rmSync(markerPath, { force: true });
+    return { status: "not_running" };
+  }
+  const pid = Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10);
+  if (!isPidAlive(pid, killImpl)) {
+    rmSync(markerPath, { force: true });
+    return { status: "stale_pid", pid };
+  }
+
+  if (!nativeBinary || !existsSync(nativeBinary)) {
+    return { status: "skipped", reason: "no_native_binary", pid };
+  }
+
+  // 3. Running daemon without a foreign systemd unit: attempt a clean restart onto the new binary.
+  const restarted = spawnSyncImpl(nativeBinary, ["daemon", "restart"], {
+    encoding: "utf8",
+    env: { ...env, NEXUS_HOME: nexusHome },
+    timeout: 15_000,
+    windowsHide: true,
+  });
+  if (restarted.status === 0) {
+    rmSync(markerPath, { force: true });
+    stdout.write(`Nexus restarted the running daemon (previous pid ${pid}) onto the newly installed binary.\n`);
+    return { status: "restarted", pid };
+  }
+
+  // Restart failed while old daemon is still running: write upgrade-pending marker and warn loudly.
+  const detail = (restarted.stderr || restarted.stdout || restarted.error?.message || `exit ${restarted.status}`).trim();
+  atomicWritePrivateJson(
+    markerPath,
+    {
+      pid,
+      installedVersion,
+      nativeBinary,
+      detectedAt: new Date().toISOString(),
+      detail,
+    },
+    platform,
+  );
+  stderr.write(
+    [
+      `WARNING: An older Nexus daemon (pid ${pid}) is still running and could not be restarted automatically.`,
+      detail ? `  Reason: ${detail}` : "",
+      "  Run `nexus daemon stop` followed by `nexus daemon start` (or `nexus daemon restart`) before using the new CLI.",
+      "",
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  );
+  return { status: "restart_failed", pid, detail, markerPath };
+}
+
 export function provisionRuntimeSubsystems({
   nativeDir,
   nexusHome,
@@ -292,10 +519,11 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
     try {
       const umbrellaRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
       const nativeDir = await resolveNativeDir(umbrellaRoot);
+      const nexusHome = defaultNexusHome(process.env);
       if (nativeDir) {
         provisionRuntimeSubsystems({
           nativeDir,
-          nexusHome: defaultNexusHome(process.env),
+          nexusHome,
         });
       }
     } catch (error) {

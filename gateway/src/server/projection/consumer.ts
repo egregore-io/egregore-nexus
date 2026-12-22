@@ -242,15 +242,7 @@ export class GatewayProjectionConsumer {
    * so service replacement and recovery immediately reflect true durable ownership.
    */
   async syncDurableObligations(): Promise<DurableObligationSummary> {
-    let summary;
-    try {
-      summary = await summarizeAfterCommitObligations(this.db);
-    } catch (error) {
-      if (isMissingLegacyTableError(error)) {
-        return { pendingCount: 0, failedCount: 0, lastFailedErrorClass: null, lastFailedAt: null };
-      }
-      throw error;
-    }
+    const summary = await summarizeAfterCommitObligations(this.db);
     for (const [eventId, source] of this.pendingAfterCommit) {
       if (source === "durable") {
         this.pendingAfterCommit.delete(eventId);
@@ -291,17 +283,11 @@ export class GatewayProjectionConsumer {
 
     for (;;) {
       if (options.shouldStop?.()) break;
-      let page: AfterCommitObligationRecord[];
-      try {
-        page = await listAfterCommitObligations(this.db, {
-          states,
-          limit: pageSize,
-          after: cursor,
-        });
-      } catch (error) {
-        if (isMissingLegacyTableError(error)) break;
-        throw error;
-      }
+      const page = await listAfterCommitObligations(this.db, {
+        states,
+        limit: pageSize,
+        after: cursor,
+      });
       if (page.length === 0) break;
 
       for (const obligation of page) {
@@ -314,13 +300,24 @@ export class GatewayProjectionConsumer {
         await this.executeDurableObligation(obligation);
       }
 
-      if (page.length < pageSize) break;
+      // Never stop early on `page.length < pageSize`: daemon `plugin_db.rs` may truncate a
+      // response at its 1 MiB payload ceiling even when more rows remain after `last`.
+      // Advance keyset cursor until an empty page is returned (with progress guard).
       const last = page[page.length - 1]!;
-      cursor = {
+      const nextCursor: AfterCommitObligationCursor = {
         createdAt: last.createdAt,
         seq: last.seq,
         eventId: last.eventId,
       };
+      if (
+        cursor
+        && cursor.createdAt === nextCursor.createdAt
+        && cursor.seq === nextCursor.seq
+        && cursor.eventId === nextCursor.eventId
+      ) {
+        break;
+      }
+      cursor = nextCursor;
     }
 
     return this.syncDurableObligations();
@@ -332,28 +329,58 @@ export class GatewayProjectionConsumer {
     if (event.kind === "message.accepted") {
       notifyTransportOutbox();
     }
+    let callbackError: unknown;
+    let callbackFailed = false;
     try {
       await this.options.afterCommit?.(event, "applied", { epochChanged });
-      await settleAfterCommitObligation(this.db, obligation.eventId);
-      this.pendingAfterCommit.delete(obligation.eventId);
-      this.pendingEpochChanges.delete(obligation.eventId);
     } catch (error) {
-      if (isTransientStorageError(error)) {
-        const errorClass = sanitizeStatusErrorClass(error, "projection_error");
-        await this.safeRecordObligationFailure(obligation.eventId, "pending", errorClass);
+      callbackError = error;
+      callbackFailed = true;
+    }
+
+    if (!callbackFailed) {
+      // Separate settlement DELETE persistence from callback execution: any storage error
+      // deleting the obligation MUST retain durable pending ownership and rethrow for backoff,
+      // never be misclassified as a skipped callback failure.
+      try {
+        await settleAfterCommitObligation(this.db, obligation.eventId);
+      } catch (storageError) {
         this.markPendingAfterCommit(obligation.eventId, "durable");
-        throw error;
+        throw storageError;
       }
-      const errorClass = this.recordSkippedFailure(
-        "afterCommit",
-        event,
-        obligation.attempts + 1,
-        error,
-      );
-      await this.safeRecordObligationFailure(obligation.eventId, "failed", errorClass);
       this.pendingAfterCommit.delete(obligation.eventId);
       this.pendingEpochChanges.delete(obligation.eventId);
+      return;
     }
+
+    if (isTransientStorageError(callbackError)) {
+      const errorClass = sanitizeStatusErrorClass(callbackError, "projection_error");
+      await this.bestEffortRecordTransientFailure(obligation.eventId, errorClass);
+      this.markPendingAfterCommit(obligation.eventId, "durable");
+      throw callbackError;
+    }
+    const errorClass = this.recordSkippedFailure(
+      "afterCommit",
+      event,
+      obligation.attempts + 1,
+      callbackError,
+    );
+    // Durable state='failed' persistence MUST succeed before releasing pending ownership;
+    // if the UPDATE itself fails, retain pending ownership and rethrow for backoff.
+    try {
+      await recordAfterCommitObligationFailure(
+        this.db,
+        obligation.eventId,
+        "failed",
+        errorClass,
+        this.now(),
+      );
+    } catch (persistError) {
+      this.markPendingAfterCommit(obligation.eventId, "durable");
+      throw persistError;
+    }
+    this.pendingAfterCommit.delete(obligation.eventId);
+    this.pendingEpochChanges.delete(obligation.eventId);
   }
 
   private readonly precommitted = new WeakSet<CanonicalProjectionEvent>();
@@ -502,10 +529,7 @@ export class GatewayProjectionConsumer {
     // preserving once-only duplicate suppression once settled (e.g. lost-ACK retries).
     const durableObligation =
       result === "duplicate" && event.kind === "message.accepted"
-        ? await getAfterCommitObligation(this.db, event.eventId).catch((err) => {
-            if (isMissingLegacyTableError(err)) return null;
-            throw err;
-          })
+        ? await getAfterCommitObligation(this.db, event.eventId)
         : null;
     const retryingUnfinishedAfterCommit =
       result === "duplicate"
@@ -530,48 +554,70 @@ export class GatewayProjectionConsumer {
     }
     let afterCommitSkipped = false;
     let afterCommitErrorClass: SafeStatusErrorClass | undefined;
+    let callbackError: unknown;
+    let callbackFailed = false;
     try {
       await this.options.afterCommit?.(event, effectiveResult, {
         epochChanged: effectiveEpochChanged,
       });
+    } catch (error) {
+      callbackError = error;
+      callbackFailed = true;
+    }
+
+    if (!callbackFailed) {
       if (effectiveResult === "applied") {
         if (event.kind === "message.accepted") {
-          await settleAfterCommitObligation(this.db, event.eventId).catch((err) => {
-            if (isMissingLegacyTableError(err)) return;
-            throw err;
-          });
+          // Separate obligation settlement DELETE errors from callback failures: if settlement
+          // storage fails, retain pending ownership and rethrow WITHOUT ACKing.
+          try {
+            await settleAfterCommitObligation(this.db, event.eventId);
+          } catch (storageError) {
+            this.markPendingAfterCommit(event.eventId, "durable");
+            throw storageError;
+          }
         }
         this.pendingAfterCommit.delete(event.eventId);
       }
       this.pendingEpochChanges.delete(event.eventId);
-    } catch (error) {
-      if (isTransientStorageError(error)) {
-        // Transient storage error (e.g. SQLITE_BUSY / SQLITE_FULL):
-        // NEVER delete the durable obligation, NEVER clear pendingAfterCommit, and NEVER ACK
-        // away an unadmitted post-commit obligation. Rethrow so the caller retains the head
-        // frame with bounded backoff and visible degraded status until admission succeeds.
-        if (effectiveResult === "applied") {
-          const errorClass = sanitizeStatusErrorClass(error, "projection_error");
-          if (event.kind === "message.accepted") {
-            await this.safeRecordObligationFailure(event.eventId, "pending", errorClass);
-          }
-          this.markPendingAfterCommit(
-            event.eventId,
-            event.kind === "message.accepted" ? "durable" : "memory",
-          );
+    } else if (isTransientStorageError(callbackError)) {
+      // Transient storage error (e.g. SQLITE_BUSY / SQLITE_FULL):
+      // NEVER delete the durable obligation, NEVER clear pendingAfterCommit, and NEVER ACK
+      // away an unadmitted post-commit obligation. Rethrow so the caller retains the head
+      // frame with bounded backoff and visible degraded status until admission succeeds.
+      if (effectiveResult === "applied") {
+        const errorClass = sanitizeStatusErrorClass(callbackError, "projection_error");
+        if (event.kind === "message.accepted") {
+          await this.bestEffortRecordTransientFailure(event.eventId, errorClass);
         }
-        throw error;
+        this.markPendingAfterCommit(
+          event.eventId,
+          event.kind === "message.accepted" ? "durable" : "memory",
+        );
       }
+      throw callbackError;
+    } else {
       // Genuine non-transient afterCommit error (e.g. programmatic/schema/constraint bug):
       // Canonical row is already committed so NEVER quarantine it. Retain the durable obligation
       // in SQLite with state='failed' (NEVER delete it!) so required work remains durably owned
-      // across replacement and recoverable once the fault clears, while isolating unrelated
-      // subsequent canonical frames with visible degraded status.
+      // across replacement and recoverable once the fault clears. If persisting state='failed'
+      // itself fails, retain pending ownership and rethrow WITHOUT ACKing!
       afterCommitSkipped = true;
-      afterCommitErrorClass = this.recordSkippedFailure("afterCommit", event, 1, error);
+      afterCommitErrorClass = this.recordSkippedFailure("afterCommit", event, 1, callbackError);
       if (effectiveResult === "applied") {
         if (event.kind === "message.accepted") {
-          await this.safeRecordObligationFailure(event.eventId, "failed", afterCommitErrorClass);
+          try {
+            await recordAfterCommitObligationFailure(
+              this.db,
+              event.eventId,
+              "failed",
+              afterCommitErrorClass,
+              this.now(),
+            );
+          } catch (persistError) {
+            this.markPendingAfterCommit(event.eventId, "durable");
+            throw persistError;
+          }
         }
         this.pendingAfterCommit.delete(event.eventId);
       }
@@ -743,23 +789,22 @@ export class GatewayProjectionConsumer {
     this.pendingAfterCommit.set(eventId, source);
   }
 
-  private async safeRecordObligationFailure(
+  private async bestEffortRecordTransientFailure(
     eventId: string,
-    state: AfterCommitObligationState,
     errorClass: SafeStatusErrorClass,
   ): Promise<void> {
     try {
       await recordAfterCommitObligationFailure(
         this.db,
         eventId,
-        state,
+        "pending",
         errorClass,
         this.now(),
       );
     } catch (secondaryError) {
-      // Preserve the existing durable obligation row in SQLite; never delete on secondary write fault.
+      // Caller always rethrows the primary transient error without ACKing; preserve row on secondary write fault.
       process.stderr.write(
-        `[gateway:projection] persist afterCommit obligation failure: ${formatErrorForLog(
+        `[gateway:projection] persist transient afterCommit obligation metadata: ${formatErrorForLog(
           secondaryError,
           {
             component: "projection",
@@ -812,11 +857,6 @@ export class GatewayProjectionConsumer {
       `[gateway:projection] quarantined malformed frame event_id=${eventId}: ${error}\n`,
     );
   }
-}
-
-function isMissingLegacyTableError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return /no such table/i.test(message);
 }
 
 function extractDurableEvent(

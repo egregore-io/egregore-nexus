@@ -191,6 +191,14 @@ impl IdentityAdminService {
         } else {
             None
         };
+        let account_login_handle = if row.active
+            && row.stopped_at.is_none()
+            && presence != Presence::Offline
+        {
+            row.account_login_handle
+        } else {
+            None
+        };
         AgentRuntimeSummary {
             runtime_id: SessionId(row.runtime_id),
             agent_id: AgentId(row.agent_id),
@@ -207,6 +215,7 @@ impl IdentityAdminService {
             subagents: live_subagents,
             turn_active,
             background_tasks,
+            account_login_handle,
         }
     }
 
@@ -963,7 +972,7 @@ impl IdentityAdminService {
             .resolve_agent(req.agent_id.as_ref(), Some(&req.name))
             .await?;
         // A system identity keeps its own tier: its admin commands come only from a declared,
-        // operator-approved grant (Owner 12-10), never from a tier change.
+        // operator-approved grant, never from a tier change.
         if row.tier == Tier::System.token()
             || agent_metadata_is_system_identity(row.metadata_json.as_deref())
         {

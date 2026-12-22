@@ -83,6 +83,8 @@ fn issue_caller(hub: &Arc<McpHub>, agent_id: &str, name: &str) -> String {
             role: "agent".into(),
             harness: Some("codex".into()),
             client_key: None,
+            tier: None,
+            tier_version: None,
         })
         .unwrap()
         .token
@@ -1015,19 +1017,14 @@ async fn dynamic_provider_respects_soft_and_strict_focus() {
     assert_eq!(st, StatusCode::OK);
     let prov_tok = reg["providerToken"].as_str().unwrap().to_string();
 
-    // Disable `board_fx` for `a_foc` via per-agent focus override.
+    // Disable `board_fx` for `a_foc` via per-agent focus override (T-1923 Slice 1 removed the
+    // HTTP `/focus/*` control routes; focus updates go through Hub IPC / FocusStore).
     let mut ov = AgentFocusOverride::default();
     ov.disable.insert("board_fx".to_string());
-    let (st, _, _) = send_req(
-        &hub,
-        Method::PUT,
-        "/focus/a_foc",
-        Some("admin-secret"),
-        None,
-        Some(serde_json::to_value(&ov).unwrap()),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
+    hub.focus()
+        .set_agent_override("a_foc", ov)
+        .expect("set_agent_override");
+    let _ = hub.sessions().notify_tools_list_changed_for_agent("a_foc");
 
     // Hidden from `tools/list`...
     let (_, _, list_resp) = send_req(

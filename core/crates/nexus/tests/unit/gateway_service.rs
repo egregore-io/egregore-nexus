@@ -43,12 +43,12 @@ fn unix_npm_gateway_pins_node_from_the_installers_path() {
             allow_talk_links: true,
         };
         assert!(launchd_plist(&spec).contains(&format!(
-            "<key>ProgramArguments</key><array><string>{}</string><string>{}</string>",
+            "<key>ProgramArguments</key><array><string>{}</string><string>--optimize-for-size</string><string>{}</string>",
             node.display(),
             gateway.display()
         )));
         assert!(systemd_unit(&spec).contains(&format!(
-            "ExecStart=\"{}\" \"{}\"",
+            "ExecStart=\"{}\" \"--optimize-for-size\" \"{}\"",
             node.display(),
             gateway.display()
         )));
@@ -693,16 +693,18 @@ fn service_definitions_include_node_and_script_args_when_present() {
 
     let plist = launchd_plist(&script_spec);
     assert!(plist.contains(
-        "<key>ProgramArguments</key><array><string>/opt/homebrew/bin/node</string><string>/repo/gateway/scripts/nexus-gateway.mjs</string></array>"
+        "<key>ProgramArguments</key><array><string>/opt/homebrew/bin/node</string><string>--optimize-for-size</string><string>/repo/gateway/scripts/nexus-gateway.mjs</string></array>"
     ));
 
     let unit = systemd_unit(&script_spec);
     assert!(unit.contains(
-        "ExecStart=\"/opt/homebrew/bin/node\" \"/repo/gateway/scripts/nexus-gateway.mjs\""
+        "ExecStart=\"/opt/homebrew/bin/node\" \"--optimize-for-size\" \"/repo/gateway/scripts/nexus-gateway.mjs\""
     ));
 
     let ps = windows_runner_script(&script_spec);
-    assert!(ps.contains("& '/opt/homebrew/bin/node' '/repo/gateway/scripts/nexus-gateway.mjs'"));
+    assert!(ps.contains(
+        "& '/opt/homebrew/bin/node' '--optimize-for-size' '/repo/gateway/scripts/nexus-gateway.mjs'"
+    ));
 }
 
 #[test]
@@ -716,6 +718,60 @@ fn service_definitions_inject_talk_links_env_when_enabled() {
         launchd_plist(&talk_spec).contains("<key>NEXUS_ALLOW_TALK_LINKS</key><string>1</string>")
     );
     assert!(windows_runner_script(&talk_spec).contains("$env:NEXUS_ALLOW_TALK_LINKS = '1'"));
+}
+
+#[test]
+fn service_definitions_enforce_default_and_configured_memory_budget_mb() {
+    use nexus::gateway_lifecycle::{
+        gateway_memory_budget_mb, gateway_node_options_for_budget,
+        DEFAULT_GATEWAY_MEMORY_BUDGET_MB,
+    };
+
+    // Default 192 MB budget when nexus.toml has no [gateway] section.
+    let default_spec = spec();
+    assert_eq!(DEFAULT_GATEWAY_MEMORY_BUDGET_MB, 192);
+    assert_eq!(
+        gateway_node_options_for_budget(192),
+        "--max-old-space-size=192 --max-semi-space-size=4"
+    );
+    let unit = systemd_unit(&default_spec);
+    assert!(unit.contains("Environment=\"NODE_OPTIONS=--max-old-space-size=192 --max-semi-space-size=4\""));
+    assert!(unit.contains("Environment=MALLOC_ARENA_MAX=2"));
+    assert!(unit.contains("Environment=NEXUS_GATEWAY_MEMORY_BUDGET_MB=192"));
+    assert!(launchd_plist(&default_spec)
+        .contains("<key>NODE_OPTIONS</key><string>--max-old-space-size=192 --max-semi-space-size=4</string>"));
+    assert!(windows_runner_script(&default_spec)
+        .contains("$env:NODE_OPTIONS = '--max-old-space-size=192 --max-semi-space-size=4'"));
+
+    // Explicit [gateway].memoryBudgetMb in nexus.toml overrides default and clamps to [128, 4096].
+    let tmp = tempfile::tempdir().expect("tempdir");
+    std::fs::write(tmp.path().join("nexus.toml"), "[gateway]\nmemoryBudgetMb = 384\n").unwrap();
+    assert_eq!(gateway_memory_budget_mb(tmp.path()), 384);
+    let custom_spec = GatewayServiceSpec {
+        executable: PathBuf::from("/usr/bin/node"),
+        args: vec![OsString::from("/opt/nexus/nexus-gateway.mjs")],
+        home: tmp.path().to_path_buf(),
+        ..spec()
+    };
+    let custom_unit = systemd_unit(&custom_spec);
+    assert!(custom_unit.contains("Environment=\"NODE_OPTIONS=--max-old-space-size=384\""));
+    assert!(custom_unit.contains("Environment=NEXUS_GATEWAY_MEMORY_BUDGET_MB=384"));
+    assert!(
+        !custom_unit.contains("--optimize-for-size"),
+        "budgets > 256 MB omit --optimize-for-size"
+    );
+
+    // Non-node wrapper binaries must never receive Node CLI flags on argv.
+    assert!(!unit.contains("--optimize-for-size"));
+
+    // Floor clamping: values below 128 MB clamp to 128 MB and enable --optimize-for-size.
+    std::fs::write(tmp.path().join("nexus.toml"), "[gateway]\nmemory_budget_mb = 32\n").unwrap();
+    assert_eq!(gateway_memory_budget_mb(tmp.path()), 128);
+    let tight_unit = systemd_unit(&custom_spec);
+    assert!(tight_unit.contains(
+        "ExecStart=\"/usr/bin/node\" \"--optimize-for-size\" \"/opt/nexus/nexus-gateway.mjs\""
+    ));
+    assert!(tight_unit.contains("Environment=\"NODE_OPTIONS=--max-old-space-size=128 --max-semi-space-size=4\""));
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

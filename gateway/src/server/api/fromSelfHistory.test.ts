@@ -69,7 +69,7 @@ async function seedHistoryDb() {
   openDbs.push(db);
   await migrateGatewayStore(db);
 
-  const ownerId = "h_owner_owner";
+  const ownerId = "h_owner_main";
   const peerAgentId = "a_triage";
   const collidingAgentId = "a_owner_bot";
   const threadId = "t_nexus_chan";
@@ -77,17 +77,17 @@ async function seedHistoryDb() {
   await db.execute({
     sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
           VALUES (?, ?, NULL, 'owner', 'admin', '{}', 1000)`,
-    args: [ownerId, "Operator"],
+    args: [ownerId, "Local Owner"],
   });
   await db.execute({
     sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
           VALUES (?, ?, ?, NULL, 'agent', '{}', 1000)`,
-    args: [peerAgentId, "triage", "Operator"],
+    args: [peerAgentId, "triage", "Local Owner"],
   });
   await db.execute({
     sql: `INSERT INTO identities (agent_id, name, owner, role, tier, metadata_json, updated_at)
           VALUES (?, ?, ?, NULL, 'agent', '{}', 1000)`,
-    args: [collidingAgentId, "Owner", "Operator"],
+    args: [collidingAgentId, "Owner", "Local Owner"],
   });
   await db.execute({
     sql: `INSERT INTO threads (thread_id, name, created_at, updated_at)
@@ -95,7 +95,7 @@ async function seedHistoryDb() {
     args: [threadId],
   });
 
-  // DM messages between owner (h_owner_owner) and triage (a_triage)
+  // DM messages between owner (h_owner_main) and triage (a_triage)
   await db.execute({
     sql: `INSERT INTO bus_messages (message_id, kind, from_name, from_agent_id, to_name, to_agent_id, thread_id, topic, summary, body, provenance_json, created_at, metadata_json, mention_json)
           VALUES
@@ -123,12 +123,12 @@ async function seedHistoryDb() {
     canonicalDb: async () => db,
   };
 
-  return { db, deps, ownerId, trishaId, collidingAgentId, threadId };
+  return { db, deps, ownerId, peerAgentId, collidingAgentId, threadId };
 }
 
 describe("explicit fromSelf on DM/thread history and aguiConversation parity", () => {
   it("aguiConversation.historyRowsToPaneMessages respects explicit fromSelf:false and restricts name fallback to human senders", () => {
-    const you = { who: "Owner", glyph: "E" };
+    const you = { who: "Owner", glyph: "O" };
     const mapped = aguiHistoryToPane(
       [
         { messageId: "m_false_same_name", from: "Owner", fromKind: "human", fromSelf: false, body: "not me", when: 1 },
@@ -198,7 +198,7 @@ describe("explicit fromSelf on DM/thread history and aguiConversation parity", (
     expect(byId.get("m_th_notif_owner_id")?.fromSelf).toBe(false);
     expect(byId.get("m_th_legacy_human")?.fromSelf).toBeUndefined();
 
-    const you = { who: "Owner", glyph: "E" };
+    const you = { who: "Owner", glyph: "O" };
     const expected = [
       { id: "m_th_self_renamed", isYou: true, chip: "you", hasSystem: false },
       { id: "m_th_triage", isYou: false, chip: "agent", hasSystem: false },
@@ -230,7 +230,7 @@ describe("explicit fromSelf on DM/thread history and aguiConversation parity", (
       { messageId: "explicit-false", from: "owner", fromKind: "human", fromSelf: false, body: "not self", when: 2 },
       { messageId: "agent-same-name", from: "owner", fromKind: "agent", body: "agent row", when: 3 },
     ];
-    const you = { who: "Owner", glyph: "E" };
+    const you = { who: "Owner", glyph: "O" };
     const agui = aguiHistoryToPane(rows, you);
     const rest = messageHistoryToPane(rows, you);
     expect(Boolean(agui[0]?.isYou)).toBe(Boolean(rest[0]?.isYou));

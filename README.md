@@ -106,7 +106,9 @@ Running more than one coding agent today means:
 
 ### 1. Install
 
-Everything — the native CLI and daemon, REST Gateway, browser console, managed proxy (`@egregore/nexus-proxy`), accounts plugin, recording worker, MCP Hub, and PACT semantic memory support:
+[PACT recording](docs/distribution.md#optional-pact-recorder) is optional.
+
+This installs the native CLI and daemon, REST Gateway, browser console, managed proxy (`@egregore/nexus-proxy`), accounts plugin, MCP Hub and PACT semantic memory support.
 
 ```bash
 npm install --global @egregore/nexus
@@ -249,6 +251,34 @@ status in Lens and are recorded for daemon review.
 See [composer delivery](docs/composer-delivery.md#headed-composer-delivery-t-539).
 Ordinary mail to an adopted Codex turn with stale launch configuration waits in
 Nexus until the [turn ends and any pending archive restoration clears](docs/contracts/busy-input-delivery.md).
+
+### Disposable sandbox acceptance (Linux)
+
+Run from a trusted checkout with Node 24, Bubblewrap, dbus-daemon, python3-gi
+and installed Gateway dependencies (including tsx). Use absolute paths to
+the build directory and a compatible staged desktop runtime.
+
+```bash
+NEXUS_TEST_BUILD="$PWD/core/target/debug" \
+NEXUS_TEST_RUNTIME=/path/to/staged/runtime \
+scripts/nexus-sandbox acceptance
+```
+
+The build must contain `nexus`, `nexus_fake_codex_app_server`,
+`fake_claude_acp_agent`, `codex_fake_acp_agent` and `fake_antigravity_acp_agent`.
+The runtime supplies the Gateway. Recording checks require the optional recorder. Set
+`NEXUS_TEST_MODULES` to override the checkout's gateway/node_modules.
+Use `--mode headed` or `--mode headless` to narrow the run.
+
+Each run starts with a private filesystem, PID namespace, loopback network,
+test keyring and empty databases. A temporary operator bearer issued for
+that Gateway drives six harness fixtures in one directory. No external token
+or live account is needed. The check covers distinct session IDs, launch,
+agent restart, stop, resume, daemon restart, fresh heartbeats and original
+prompt readback. Hook state is reported separately. A waiting hook passes the
+history check only when the original per-run prompt is present. This does
+not verify that a new post-resume message can be recorded. This checks the Gateway path with simulated harnesses. It does
+not exercise provider logins, real model responses or the Lens UI.
 
 ## Core Concepts
 

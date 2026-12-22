@@ -85,8 +85,8 @@ if [[ "$WITH_GATEWAY" == true ]]; then
     src/server/peer/talkOnly.test.ts \
     src/server/peer/ownerLinkRemoteThreads.test.ts \
     src/server/peer/nodeIdentity.test.ts \
-    src/server/peer/t994LinkPolicy.test.ts \
-    src/server/peer/t994Messaging.test.ts \
+    src/server/peer/peerLinkPolicy.test.ts \
+    src/server/peer/peerMessaging.test.ts \
     src/server/api/peerMessagingControls.test.ts \
     src/server/store/migrations.test.ts \
     src/server/projection/lateSubscribeBacklog.test.ts \

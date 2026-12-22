@@ -45,6 +45,12 @@ pub struct BatchMessage {
     /// Present when the message was relayed by an upstream surface such as the Action Board.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<MessageRelay>,
+    /// Verified surface/transport the message arrived through (T-940).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// Originating node identifier (`local` or remote peer node id) (T-940).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
 }
 
 /// `consume` (drain-once) request — the held-receive window for one drain.

@@ -43,7 +43,7 @@
   --lens-fill-hover: rgba(255, 255, 255, 0.02);
   --lens-focus-halo: rgba(255, 255, 255, 0.2);
 
-  /* state hues — desaturated, never nimbus */
+  /* state hues — desaturated, never neon */
   --lens-online: #34d399;
   --lens-busy: #f59e0b;
   --lens-offline: #4b4b4b;

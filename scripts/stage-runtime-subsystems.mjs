@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { recorderSource } from "./recorder-package.mjs";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -21,13 +22,17 @@ function usage() {
   console.log(`Usage: scripts/stage-runtime-subsystems.mjs --dest DIR [options]
 
 Options:
-  --dest DIR                 Target package root (writes bin/ and share/)
+  --dest DIR                 Target package root (writes bin/, plugins/, and share/)
   --target TARGET            Target triple (default: linux-x64-gnu)
   --proxy-dir DIR            Path to @egregore/nexus-proxy package (auto-detects ../nexus-proxy)
-  --accounts-binary PATH     Path to nexus-accounts binary
-  --accounts-manifest PATH   Path to nexus-plugin.json.template for nexus-accounts
-  --memory-binary PATH       Path to pact-memory-mcp binary
-  --no-recording-worker      Skip staging pure-Python recording-worker sources
+  --identities-dir DIR       Path to bundled identities plugin directory (nexus-plugin.json + bin/nexus-identities)
+  --mcp-hub-dir DIR          Path to bundled mcp-hub plugin directory (nexus-plugin.json + bin/nexus-mcp-hub)
+  --proxy-plugin-dir DIR     Path to bundled proxy plugin directory (nexus-plugin.json + proxy files)
+  --accounts-binary PATH     Optional: path to nexus-accounts binary (excluded from default bundle)
+  --accounts-manifest PATH   Optional: path to nexus-plugin.json.template for nexus-accounts
+  --memory-binary PATH       Optional: path to pact-memory-mcp binary
+  --recording-worker DIR     Include Python worker from the pinned recorder checkout
+  --no-recording-worker      Explicitly skip staging recording-worker sources (default)
   --verify                   Verify an already-staged --dest directory against share/runtime-subsystems.json
 `);
 }
@@ -94,14 +99,75 @@ function isValidProxyDir(dir) {
   }
 }
 
+function stageBundledPluginDir({ root, pluginName, srcDir, siblingBinName, isWin }) {
+  const resolvedSrc = resolve(srcDir);
+  const manifestPath = join(resolvedSrc, "nexus-plugin.json");
+  if (!existsSync(manifestPath) || !lstatSync(manifestPath).isFile()) {
+    throw new Error(`bundled plugin '${pluginName}' missing nexus-plugin.json in ${resolvedSrc}`);
+  }
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  if (typeof manifest?.id !== "string" || !manifest.id.trim()) {
+    throw new Error(`bundled plugin '${pluginName}' has invalid manifest id`);
+  }
+  const pluginDest = join(root, "plugins", pluginName);
+  rmSync(pluginDest, { recursive: true, force: true });
+  copyTreeNoSymlinks(resolvedSrc, pluginDest);
+
+  // Verify every declared manifest file exists and matches its pinned SHA-256, and ensure executable bit on bin/*.
+  if (manifest.files && typeof manifest.files === "object") {
+    for (const [relPath, expectedSha] of Object.entries(manifest.files)) {
+      const targetFile = join(pluginDest, relPath);
+      if (!existsSync(targetFile) || !lstatSync(targetFile).isFile()) {
+        throw new Error(`bundled plugin '${pluginName}' missing manifest file: ${relPath}`);
+      }
+      const actualSha = sha256File(targetFile);
+      if (actualSha !== expectedSha) {
+        throw new Error(`bundled plugin '${pluginName}' SHA-256 mismatch for ${relPath}: expected ${expectedSha}, got ${actualSha}`);
+      }
+      if (!isWin && relPath.startsWith("bin/")) {
+        chmodSync(targetFile, 0o755);
+      }
+    }
+  }
+  if (typeof manifest.binary === "string" && manifest.binary.trim()) {
+    const binPath = join(pluginDest, manifest.binary);
+    if (existsSync(binPath) && lstatSync(binPath).isFile() && !isWin) {
+      chmodSync(binPath, 0o755);
+    }
+  }
+
+  const extraFiles = [];
+  if (siblingBinName) {
+    const srcBin = join(pluginDest, "bin", siblingBinName);
+    if (!existsSync(srcBin) || !lstatSync(srcBin).isFile()) {
+      throw new Error(`bundled plugin '${pluginName}' missing expected binary bin/${siblingBinName}`);
+    }
+    const destBinRel = `bin/${siblingBinName}`;
+    const destBin = join(root, destBinRel);
+    copyFileSync(srcBin, destBin);
+    if (!isWin) chmodSync(destBin, 0o755);
+    extraFiles.push({ path: destBinRel, sha256: sha256File(destBin), bytes: lstatSync(destBin).size });
+  }
+
+  return {
+    id: manifest.id,
+    version: manifest.version ?? null,
+    path: `plugins/${pluginName}`,
+    files: [...extraFiles, ...collectFileDigests(pluginDest, root)],
+  };
+}
+
 export function stageRuntimeSubsystems({
   dest,
   target = "linux-x64-gnu",
   proxyDir,
+  identitiesDir,
+  mcpHubDir,
+  proxyPluginDir,
   accountsBinary,
   accountsManifest,
   memoryBinary,
-  includeRecordingWorker = true,
+  recorderDir,
   repoRoot = REPO_ROOT,
 }) {
   if (!dest) throw new Error("--dest is required");
@@ -109,6 +175,7 @@ export function stageRuntimeSubsystems({
   const exeSuffix = isWin ? ".exe" : "";
   const root = resolve(dest);
   mkdirSync(join(root, "bin"), { recursive: true });
+  mkdirSync(join(root, "plugins"), { recursive: true });
   mkdirSync(join(root, "share"), { recursive: true });
 
   const subsystems = {};
@@ -116,7 +183,9 @@ export function stageRuntimeSubsystems({
   // 1. @egregore/nexus-proxy (pure Node ESM)
   const resolvedProxyDir = proxyDir
     ? resolve(proxyDir)
-    : (isValidProxyDir(resolve(repoRoot, "..", "nexus-proxy")) ? resolve(repoRoot, "..", "nexus-proxy") : null);
+    : (proxyPluginDir && isValidProxyDir(resolve(proxyPluginDir))
+      ? resolve(proxyPluginDir)
+      : (isValidProxyDir(resolve(repoRoot, "..", "nexus-proxy")) ? resolve(repoRoot, "..", "nexus-proxy") : null));
   if (resolvedProxyDir) {
     if (!isValidProxyDir(resolvedProxyDir)) {
       throw new Error(`invalid @egregore/nexus-proxy package directory: ${resolvedProxyDir}`);
@@ -137,6 +206,35 @@ export function stageRuntimeSubsystems({
       path: "share/nexus-proxy",
       files: collectFileDigests(proxyDest, root),
     };
+  }
+
+  // 1b. Bundled core plugins in plugins/{identities,mcp-hub,proxy} (auto-registered on fresh homes)
+  if (identitiesDir) {
+    subsystems.identitiesPlugin = stageBundledPluginDir({
+      root,
+      pluginName: "identities",
+      srcDir: identitiesDir,
+      siblingBinName: `nexus-identities${exeSuffix}`,
+      isWin,
+    });
+  }
+  if (mcpHubDir) {
+    subsystems.mcpHubPlugin = stageBundledPluginDir({
+      root,
+      pluginName: "mcp-hub",
+      srcDir: mcpHubDir,
+      siblingBinName: `nexus-mcp-hub${exeSuffix}`,
+      isWin,
+    });
+  }
+  if (proxyPluginDir) {
+    subsystems.proxyPlugin = stageBundledPluginDir({
+      root,
+      pluginName: "proxy",
+      srcDir: proxyPluginDir,
+      siblingBinName: null,
+      isWin,
+    });
   }
 
   // 2. nexus-accounts plugin (binary + manifest template)
@@ -186,21 +284,25 @@ export function stageRuntimeSubsystems({
   }
 
   // 4. recording-worker pure-Python sources (nexus_pact_recorder + egregore.nexus)
-  if (includeRecordingWorker) {
-    const recorderSrc = join(repoRoot, "integrations", "pact-recorder", "src", "nexus_pact_recorder");
+  const workerDest = join(root, "share", "recording-worker");
+  if (recorderDir) {
+    const source = recorderSource(recorderDir, join(repoRoot, "plugins", "official.json"));
+    const recorderSrc = join(source.root, "integrations", "pact-recorder", "src", "nexus_pact_recorder");
     const sdkSrc = join(repoRoot, "sdk", "python", "src", "egregore");
     if (!existsSync(recorderSrc) || !existsSync(sdkSrc)) {
-      throw new Error("recording-worker sources missing from repo (integrations/pact-recorder or sdk/python)");
+      throw new Error("recording-worker needs integrations/pact-recorder in the pinned checkout and sdk/python in Nexus");
     }
-    const workerDest = join(root, "share", "recording-worker");
     rmSync(workerDest, { recursive: true, force: true });
     copyTreeNoSymlinks(recorderSrc, join(workerDest, "site-packages", "nexus_pact_recorder"));
     copyTreeNoSymlinks(sdkSrc, join(workerDest, "site-packages", "egregore"));
     subsystems.recordingWorker = {
+      commit: source.plugin.commit,
       path: "share/recording-worker",
       sitePackages: "share/recording-worker/site-packages",
       files: collectFileDigests(workerDest, root),
     };
+  } else {
+    rmSync(workerDest, { recursive: true, force: true });
   }
 
   const manifest = {
@@ -248,10 +350,13 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
   let dest;
   let target = "linux-x64-gnu";
   let proxyDir;
+  let identitiesDir;
+  let mcpHubDir;
+  let proxyPluginDir;
   let accountsBinary;
   let accountsManifest;
   let memoryBinary;
-  let includeRecordingWorker = true;
+  let recorderDir;
   let verifyOnly = false;
 
   for (let i = 0; i < args.length; i += 1) {
@@ -265,14 +370,23 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
       target = args[++i];
     } else if (arg === "--proxy-dir") {
       proxyDir = args[++i];
+    } else if (arg === "--identities-dir") {
+      identitiesDir = args[++i];
+    } else if (arg === "--mcp-hub-dir") {
+      mcpHubDir = args[++i];
+    } else if (arg === "--proxy-plugin-dir") {
+      proxyPluginDir = args[++i];
     } else if (arg === "--accounts-binary") {
       accountsBinary = args[++i];
     } else if (arg === "--accounts-manifest") {
       accountsManifest = args[++i];
     } else if (arg === "--memory-binary") {
       memoryBinary = args[++i];
+    } else if (arg === "--recording-worker") {
+      recorderDir = args[++i];
+      if (!recorderDir || recorderDir.startsWith("--")) throw new Error("--recording-worker requires a checkout");
     } else if (arg === "--no-recording-worker") {
-      includeRecordingWorker = false;
+      recorderDir = undefined;
     } else if (arg === "--verify") {
       verifyOnly = true;
     } else {
@@ -289,10 +403,13 @@ if (resolve(process.argv[1] ?? "") === fileURLToPath(import.meta.url)) {
         dest,
         target,
         proxyDir,
+        identitiesDir,
+        mcpHubDir,
+        proxyPluginDir,
         accountsBinary,
         accountsManifest,
         memoryBinary,
-        includeRecordingWorker,
+        recorderDir,
       });
     }
   } catch (error) {

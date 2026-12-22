@@ -406,6 +406,8 @@ impl Notify {
             kind: Kind::Notification,
             locality: Default::default(),
             access: None,
+            via: None,
+            node: None,
             thread: None,
             topic: Some(topic.to_string()),
             stamp: None,

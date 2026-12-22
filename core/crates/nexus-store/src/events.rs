@@ -19,6 +19,7 @@ pub struct StoreEventBus {
     stream_row_appended: StoreEventTopic,
     turn_end_appended: StoreEventTopic,
     session_lifecycle_changed: StoreEventTopic,
+    runtime_activated: StoreEventTopic,
 }
 
 impl StoreEventBus {
@@ -38,6 +39,7 @@ impl StoreEventBus {
             stream_row_appended: StoreEventTopic::new(),
             turn_end_appended: StoreEventTopic::new(),
             session_lifecycle_changed: StoreEventTopic::new(),
+            runtime_activated: StoreEventTopic::new(),
         }
     }
 
@@ -81,6 +83,11 @@ impl StoreEventBus {
     /// Session/runtime lifecycle rows changed.
     pub fn session_lifecycle_changed(&self) -> &StoreEventTopic {
         &self.session_lifecycle_changed
+    }
+
+    /// An agent runtime became active or registered (wakes boot-waiting prompts with zero polling).
+    pub fn runtime_activated(&self) -> &StoreEventTopic {
+        &self.runtime_activated
     }
 }
 

@@ -452,6 +452,7 @@ async fn active_operation_pins_reap_and_revoked_queued_call_never_dispatches() {
         target: "chrome_devtools/new_page".into(),
         effect: GrantEffect::Deny,
         actor: "operator".into(),
+                origin_scope: None,
         note: None,
         expected_revision: None,
     })
@@ -767,6 +768,7 @@ async fn http_delete_then_initialize_reconnects_through_the_same_hub_session_aut
             target: "chrome_devtools".into(),
             effect: GrantEffect::Allow,
             actor: "fixture-owner".into(),
+                origin_scope: None,
             note: None,
             expected_revision: None,
         })
@@ -782,6 +784,8 @@ async fn http_delete_then_initialize_reconnects_through_the_same_hub_session_aut
             role: c.role.clone(),
             harness: None,
             client_key: None,
+            tier: None,
+            tier_version: None,
         })
         .unwrap()
         .token;

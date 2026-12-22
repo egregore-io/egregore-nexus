@@ -2257,7 +2257,7 @@ async fn stale_loaded_idle_thread_reloads_and_applies_identity_and_mcp_config() 
     std::fs::write(&req_log, "").unwrap();
 
     let bridge2 = CodexBridge::new();
-    let s_peer = SessionId("s_t997_bravo".into());
+    let s_peer = SessionId("s_bridge_bravo".into());
     let peer_opts = reconcile_agent_opts(
         &shared_dir,
         &codex_home,
@@ -2781,7 +2781,7 @@ async fn incomplete_loaded_list_fails_closed_without_persisting_digest() {
     drop(bare);
 
     let bridge2 = CodexBridge::new();
-    let s_peer = SessionId("s_t997_r1_bravo".into());
+    let s_peer = SessionId("s_bridge_one_bravo".into());
     for mode in [
         "unsupported",
         "malformed_missing_data",
@@ -3035,7 +3035,7 @@ async fn deferred_mail_reconciliation_case(hold_archive_reply: bool) {
             &effective_probe,
             &[],
             "bravo",
-            "s_t997_r2_bravo",
+            "s_bridge_two_bravo",
             "key-old",
         ),
     );
@@ -3054,7 +3054,7 @@ async fn deferred_mail_reconciliation_case(hold_archive_reply: bool) {
     // Revive with NEW config (`key-new`) while `turn-live-r2` is active.
     std::fs::write(&req_log, "").unwrap();
     let bridge2 = CodexBridge::new();
-    let s_peer = SessionId("s_t997_r2_bravo".into());
+    let s_peer = SessionId("s_bridge_two_bravo".into());
     let rec = Arc::new(RecSink::default());
     let unpublished = bridge2
         .adopt_unpublished_revive_with_timeout_base(
@@ -3176,6 +3176,8 @@ async fn deferred_mail_reconciliation_case(hold_archive_reply: bool) {
                 kind: Kind::Human,
                 locality: Default::default(),
                 access: None,
+                via: None,
+                node: None,
                 thread: None,
                 topic: None,
                 stamp: None,
@@ -3623,7 +3625,7 @@ async fn cancelled_launch_while_archive_held_still_completes_unarchive_restorati
     drop(bare);
 
     let bridge2 = Arc::new(CodexBridge::new());
-    let s_peer = SessionId("s_t997_r3c_bravo".into());
+    let s_peer = SessionId("s_bridge_c_bravo".into());
     let launch_task = tokio::spawn({
         let bridge2 = bridge2.clone();
         let s_peer = s_peer.clone();
@@ -3763,7 +3765,7 @@ async fn unarchive_failure_retains_obligation_and_recovers_without_duplicate_arc
     // Attempt 1: archive succeeds, unarchive fails -> must fail closed and retain unresolved obligation!
     std::fs::write(&req_log, "").unwrap();
     let bridge2 = CodexBridge::new();
-    let s_peer = SessionId("s_t997_r3uf_bravo".into());
+    let s_peer = SessionId("s_bridge_uf_bravo".into());
     let err = bridge2
         .launch_with_options(
             s_peer.clone(),
@@ -3950,7 +3952,7 @@ async fn held_idle_to_archive_boundary_active_refusal_defers_with_fenced_gate() 
     // sees `turn-raced-boundary`, and installs a fenced R2 deferred gate (no verified digest, no
     // false archive obligation).
     let bridge2 = CodexBridge::new();
-    let s_peer = SessionId("s_t997_r3race_bravo".into());
+    let s_peer = SessionId("s_bridge_race_bravo".into());
     bridge2
         .launch_with_options(
             s_peer.clone(),
@@ -4136,7 +4138,7 @@ async fn revocation_during_held_deferred_reconciliation_fences_prompt_and_restor
     drop(bare);
 
     let bridge2 = CodexBridge::new();
-    let s_peer = SessionId("s_t997_r2c_bravo".into());
+    let s_peer = SessionId("s_bridge_two_c_bravo".into());
     bridge2
         .launch_with_options(
             s_peer.clone(),
@@ -4329,7 +4331,7 @@ async fn concurrent_replacement_during_held_reconciliation_certifies_winner_conf
             &effective_probe,
             &[],
             "bravo",
-            "s_t997_r2rep_bravo",
+            "s_bridge_rep_bravo",
             "key-old",
         ),
     );
@@ -4347,7 +4349,7 @@ async fn concurrent_replacement_during_held_reconciliation_certifies_winner_conf
 
     // Bind published A with config `key-A` while `turn-live-replace` is active (defers gate A).
     let bridge2 = Arc::new(CodexBridge::new());
-    let s_peer = SessionId("s_t997_r2rep_bravo".into());
+    let s_peer = SessionId("s_bridge_rep_bravo".into());
     let opts_a = reconcile_agent_opts(
         &shared_dir,
         &codex_home,
@@ -4573,7 +4575,7 @@ async fn same_verified_process_reconnect_completes_unarchive_and_reconciles() {
 
     std::fs::write(&req_log, "").unwrap();
     let bridge2 = CodexBridge::new();
-    let s_peer = SessionId("s_t997_r3same_bravo".into());
+    let s_peer = SessionId("s_bridge_same_bravo".into());
     // First attempt: thread/archive succeeds, server closes that connection before unarchive,
     // detached restoration reconnects to the SAME verified PID+incarnation and unarchives `tid`.
     let _first = bridge2
@@ -4735,7 +4737,7 @@ async fn replaced_endpoint_reconnect_refused_without_mutating_q_or_clearing_obli
     drop(bare);
 
     let bridge2 = CodexBridge::new();
-    let s_peer = SessionId("s_t997_r3p_bravo".into());
+    let s_peer = SessionId("s_bridge_p_bravo".into());
     let err = bridge2
         .launch_with_options(
             s_peer.clone(),
@@ -4887,7 +4889,7 @@ async fn cancelled_cold_resume_invalidates_prior_digest_so_followup_reloads() {
 
     // 1) Certify `tid` with config B (`key-B`) so digestB is recorded in memory and runtime_store.
     let bridge2 = Arc::new(CodexBridge::new());
-    let s_peer = SessionId("s_t997_r2cancel_bravo".into());
+    let s_peer = SessionId("s_bridge_cancel_bravo".into());
     bridge2
         .launch_with_options(
             s_peer.clone(),
@@ -5105,7 +5107,7 @@ async fn finish_existing_refuses_direct_unarchive_on_rebound_client_while_p_aliv
     drop(bare);
 
     let bridge2 = CodexBridge::new();
-    let s_peer = SessionId("s_t997_r3d_bravo".into());
+    let s_peer = SessionId("s_bridge_d_bravo".into());
     let err = bridge2
         .launch_with_options(
             s_peer.clone(),
@@ -5282,7 +5284,7 @@ async fn dropped_existing_handle_reconcile_revokes_prior_live_binding() {
 
     // 1) Certify `tid` with config B (`key-B`) so Binding_B is live with `config_reconcile: None`.
     let bridge2 = Arc::new(CodexBridge::new());
-    let s_peer = SessionId("s_t997_r2drop_bravo".into());
+    let s_peer = SessionId("s_bridge_drop_bravo".into());
     bridge2
         .launch_with_options(
             s_peer.clone(),
@@ -5578,7 +5580,7 @@ async fn system_error_after_cyber_policy_turn_reconciles_and_delivers_after_upgr
             &effective_probe,
             &[],
             "bravo",
-            "s_t1249_cyber_bravo",
+            "s_cyber_bravo",
             "key-old",
         ),
     );
@@ -5596,7 +5598,7 @@ async fn system_error_after_cyber_policy_turn_reconciles_and_delivers_after_upgr
 
     // Daemon N+1 revives `tid` with NEW config (`key-new`) while `turn-cyber-live` is running.
     let bridge2 = CodexBridge::new();
-    let s_peer = SessionId("s_t1249_cyber_bravo".into());
+    let s_peer = SessionId("s_cyber_bravo".into());
     let rec = Arc::new(RecSink::default());
     let unpublished = bridge2
         .adopt_unpublished_revive_with_timeout_base(
@@ -5643,6 +5645,8 @@ async fn system_error_after_cyber_policy_turn_reconciles_and_delivers_after_upgr
                 kind: Kind::Agent,
                 locality: Default::default(),
                 access: None,
+                via: None,
+                node: None,
                 thread: None,
                 topic: None,
                 stamp: None,
@@ -5849,7 +5853,7 @@ async fn stale_active_turn_recovers_via_thread_read_and_cold_reload_clears_activ
             &effective_probe,
             &[],
             "prism",
-            "s_t1249_stale_prism",
+            "s_stale_prism",
             "key-old",
         ),
     );
@@ -5866,7 +5870,7 @@ async fn stale_active_turn_recovers_via_thread_read_and_cold_reload_clears_activ
     drop(stale_client);
 
     let bridge2 = CodexBridge::new();
-    let s_secondary = SessionId("s_t1249_stale_prism".into());
+    let s_secondary = SessionId("s_stale_prism".into());
     let rec = Arc::new(RecSink::default());
     let unpublished = bridge2
         .adopt_unpublished_revive_with_timeout_base(
@@ -5913,6 +5917,8 @@ async fn stale_active_turn_recovers_via_thread_read_and_cold_reload_clears_activ
                 kind: Kind::Agent,
                 locality: Default::default(),
                 access: None,
+                via: None,
+                node: None,
                 thread: None,
                 topic: None,
                 stamp: None,
@@ -6088,7 +6094,7 @@ async fn active_writer_on_unarchive_settles_restoration_obligation_and_delivers(
     // Step 1: trigger an unresolved archive restoration obligation (archive succeeds, unarchive fails).
     std::fs::write(&req_log, "").unwrap();
     let bridge2 = CodexBridge::new();
-    let s_peer = SessionId("s_t1273_bravo".into());
+    let s_peer = SessionId("s_rollout_bravo".into());
     let err = bridge2
         .launch_with_options(
             s_peer.clone(),
@@ -6101,7 +6107,7 @@ async fn active_writer_on_unarchive_settles_restoration_obligation_and_delivers(
                 &[],
                 "bravo",
                 &s_peer.0,
-                "key-bravo-t1273",
+                "key-bravo-rollout",
             ),
             Arc::new(RecSink::default()),
             BridgeLaunchOptions {
@@ -6136,7 +6142,7 @@ async fn active_writer_on_unarchive_settles_restoration_obligation_and_delivers(
                 &[],
                 "bravo",
                 &s_peer.0,
-                "key-bravo-t1273",
+                "key-bravo-rollout",
             ),
             Arc::new(RecSink::default()),
             BridgeLaunchOptions {
@@ -6177,7 +6183,7 @@ async fn active_writer_on_unarchive_settles_restoration_obligation_and_delivers(
     drop(bare2);
     std::fs::remove_file(&active_writer_file).unwrap();
     std::fs::write(&unarchive_fail, b"fail").unwrap();
-    let s_peer_two = SessionId("s_t1273_bravo2".into());
+    let s_peer_two = SessionId("s_rollout_bravo2".into());
     let _ = bridge2
         .launch_with_options(
             s_peer_two.clone(),
@@ -6190,7 +6196,7 @@ async fn active_writer_on_unarchive_settles_restoration_obligation_and_delivers(
                 &[],
                 "bravo2",
                 &s_peer_two.0,
-                "key-bravo2-t1273",
+                "key-bravo2-rollout",
             ),
             Arc::new(RecSink::default()),
             BridgeLaunchOptions {
@@ -6293,7 +6299,7 @@ async fn unarchive_not_archived_error_settles_obligation_and_resumes_peer() {
 
     // Step 1: seed an unresolved archive restoration obligation.
     let bridge2 = CodexBridge::new();
-    let s_peer = SessionId("s_t1285_bravo".into());
+    let s_peer = SessionId("s_resume_bravo".into());
     let _ = bridge2
         .launch_with_options(
             s_peer.clone(),
@@ -6306,7 +6312,7 @@ async fn unarchive_not_archived_error_settles_obligation_and_resumes_peer() {
                 &[],
                 "bravo",
                 &s_peer.0,
-                "key-bravo-t1285",
+                "key-bravo-resume",
             ),
             Arc::new(RecSink::default()),
             BridgeLaunchOptions {
@@ -6338,7 +6344,7 @@ async fn unarchive_not_archived_error_settles_obligation_and_resumes_peer() {
                 &[],
                 "bravo",
                 &s_peer.0,
-                "key-bravo-t1285",
+                "key-bravo-resume",
             ),
             Arc::new(RecSink::default()),
             BridgeLaunchOptions {
@@ -6433,7 +6439,7 @@ async fn unarchive_timeout_with_live_rollout_settles_obligation_and_resumes_peer
     drop(bare);
 
     let bridge2 = CodexBridge::new();
-    let s_peer = SessionId("s_t1285_to_bravo".into());
+    let s_peer = SessionId("s_resume_to_bravo".into());
     let _ = bridge2
         .launch_with_options(
             s_peer.clone(),
@@ -6446,7 +6452,7 @@ async fn unarchive_timeout_with_live_rollout_settles_obligation_and_resumes_peer
                 &[],
                 "bravo",
                 &s_peer.0,
-                "key-bravo-t1285-to",
+                "key-bravo-timeout",
             ),
             Arc::new(RecSink::default()),
             BridgeLaunchOptions {
@@ -6473,7 +6479,7 @@ async fn unarchive_timeout_with_live_rollout_settles_obligation_and_resumes_peer
                 &[],
                 "bravo",
                 &s_peer.0,
-                "key-bravo-t1285-to",
+                "key-bravo-timeout",
             ),
             Arc::new(RecSink::default()),
             BridgeLaunchOptions {
@@ -6561,7 +6567,7 @@ async fn persistent_unarchive_failure_without_live_rollout_clears_with_terminal_
     drop(bare);
 
     let bridge2 = CodexBridge::new();
-    let s_peer = SessionId("s_t1285_cap_bravo".into());
+    let s_peer = SessionId("s_resume_cap_bravo".into());
     let mut last_err = String::new();
     for _attempt in 1..=3 {
         let err = bridge2
@@ -6576,7 +6582,7 @@ async fn persistent_unarchive_failure_without_live_rollout_clears_with_terminal_
                     &[],
                     "bravo",
                     &s_peer.0,
-                    "key-bravo-t1285-cap",
+                    "key-bravo-cap",
                 ),
                 Arc::new(RecSink::default()),
                 BridgeLaunchOptions {

@@ -581,7 +581,7 @@ import sys
 from pathlib import Path
 
 path, marker = sys.argv[1:]
-module = runpy.run_path("/work/egregore-nexus/scripts/nexus-v01-release-validation")
+module = runpy.run_path("/work/egregore-nexus/scripts/nexus-release-validation")
 summary = module["summarize_codex_agui_file"](Path(path), marker)
 if summary["runErrorCount"]:
     raise SystemExit(2)
@@ -612,7 +612,7 @@ import sys
 from pathlib import Path
 
 path, marker = sys.argv[1:]
-module = runpy.run_path("/work/egregore-nexus/scripts/nexus-v01-release-validation")
+module = runpy.run_path("/work/egregore-nexus/scripts/nexus-release-validation")
 summary = module["summarize_codex_agui_file"](Path(path), marker)
 summary["sessionId"] = Path(path).with_name("session-id").read_text(encoding="utf-8").strip()
 print(json.dumps(summary, sort_keys=True))

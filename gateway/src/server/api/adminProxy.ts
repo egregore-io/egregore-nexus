@@ -1,8 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
+import { callDaemonQuery, GATEWAY_SERVICE_IPC_CALLER } from "../daemon/ipc";
 import {
   nexusLogsDbPath,
   queryNexusLogs,
+  type LogQueryFilter,
 } from "../logging/nexusLogsDb";
 import { resolveNexusHome } from "../peer/nodeIdentity";
 import {
@@ -130,6 +132,14 @@ export interface ProxyMemberLike {
   remote?: boolean;
 }
 
+export interface ProxyActivityLogRecord {
+  id?: number;
+  ts_ms: number;
+  event: string;
+  agent?: string | null;
+  session_id?: string | null;
+}
+
 export interface QueryProxyActivityOptions {
   nexusHome?: string;
   logsDbPath?: string;
@@ -139,6 +149,8 @@ export interface QueryProxyActivityOptions {
   nowMs?: number;
   runtimes?: readonly ProxyLiveRuntimeLike[];
   members?: readonly ProxyMemberLike[];
+  /** Optional seam overriding `local.logs.query` daemon IPC lookup (for tests). */
+  queryLogs?: (query: LogQueryFilter) => Promise<readonly ProxyActivityLogRecord[]>;
 }
 
 export interface QueryProxyPolicyOptions {
@@ -403,9 +415,54 @@ interface SessionTrafficCounter {
   agentId: string | null;
 }
 
-export function queryAdminProxyActivity(
+interface DaemonLogsQueryResponse {
+  items?: ReadonlyArray<{
+    id?: number | null;
+    ts_ms?: number;
+    tsMs?: number;
+    event?: string;
+    agent?: string | null;
+    session_id?: string | null;
+    sessionId?: string | null;
+  }>;
+}
+
+async function queryDaemonLogsPage(
+  query: LogQueryFilter,
+  nexusHome: string,
+): Promise<ProxyActivityLogRecord[] | null> {
+  try {
+    const res = await callDaemonQuery<DaemonLogsQueryResponse>(
+      "local.logs.query",
+      {
+        events: query.events,
+        sinceMs: query.sinceMs,
+        untilMs: query.untilMs,
+        ...(query.agent ? { agent: query.agent } : {}),
+        ...(query.afterId !== undefined ? { afterId: query.afterId } : {}),
+        ascending: query.ascending ?? true,
+        limit: query.limit,
+        drainSpools: true,
+      },
+      GATEWAY_SERVICE_IPC_CALLER,
+      { nexusHome },
+    );
+    const items = Array.isArray(res?.items) ? res.items : [];
+    return items.map((item, idx) => ({
+      id: typeof item.id === "number" ? item.id : idx + 1,
+      ts_ms: Number(item.ts_ms ?? item.tsMs ?? 0),
+      event: String(item.event ?? ""),
+      agent: item.agent ?? null,
+      session_id: item.session_id ?? item.sessionId ?? null,
+    }));
+  } catch {
+    return null;
+  }
+}
+
+export async function queryAdminProxyActivity(
   opts: QueryProxyActivityOptions = {},
-): AdminProxyActivityResponse {
+): Promise<AdminProxyActivityResponse> {
   const nexusHome = opts.nexusHome ?? resolveNexusHome();
   const dbPath = opts.logsDbPath ?? nexusLogsDbPath(nexusHome);
   const windowHours = clampWindowHours(opts.windowHours);
@@ -426,84 +483,140 @@ export function queryAdminProxyActivity(
   let errorsTotal = 0;
   const perSession = new Map<string, SessionTrafficCounter>();
 
-  // Read-only query over the local log journal and live spool files (never drain/unlink
-  // spool-*.jsonl here — the Rust daemon owns spool draining into logs.db).
+  // Query daemon-owned `logs.db` via `local.logs.query` so proxy traffic remains visible
+  // after the Rust daemon drains and removes `spool-*.jsonl`. When daemon IPC is unavailable
+  // (e.g. offline/test temp nexusHome), fall back to read-only local log journal/spool reads.
+  // Pagination matches `logs_db.rs`'s `ORDER BY ts_ms ASC, id ASC` ordering: advance `sinceMs`
+  // across distinct timestamps (with `seenIds` dedupe so backdated IDs are never double-counted
+  // or skipped) and use a bounded `(sinceMs=T, untilMs=T, afterId)` tie-drain only when an entire
+  // page shares one millisecond `T`.
   const logsDir = path.dirname(dbPath);
-  if (fs.existsSync(dbPath) || fs.existsSync(logsDir)) {
-    try {
-      const PAGE_LIMIT = 2000;
-      const MAX_PAGES = 25;
-      let afterId: number | undefined;
-      const rows: Array<{
-        ts_ms: number;
-        event: string;
-        agent: string | null;
-        session_id: string | null;
-      }> = [];
-      for (let page = 0; page < MAX_PAGES; page += 1) {
-        const batch = queryNexusLogs(
-          {
+  const canFallbackLocal = fs.existsSync(dbPath) || fs.existsSync(logsDir);
+  const PAGE_LIMIT = 2000;
+  const MAX_PAGES = 25;
+  const rows: Array<{
+    ts_ms: number;
+    event: string;
+    agent: string | null;
+    session_id: string | null;
+  }> = [];
+  const seenIds = new Set<number>();
+  let useLocalFallback = false;
+
+  const fetchLogsPage = async (pageQuery: LogQueryFilter): Promise<readonly ProxyActivityLogRecord[]> => {
+    if (opts.queryLogs) {
+      return opts.queryLogs(pageQuery);
+    }
+    if (!useLocalFallback) {
+      const remote = await queryDaemonLogsPage(pageQuery, nexusHome);
+      if (remote !== null) return remote;
+      useLocalFallback = true;
+    }
+    return canFallbackLocal
+      ? queryNexusLogs(pageQuery, { dbPath, nexusHome, drainSpools: false })
+      : [];
+  };
+
+  const pushUniqueBatch = (batch: readonly ProxyActivityLogRecord[]): void => {
+    for (const rec of batch) {
+      if (typeof rec.id === "number" && Number.isFinite(rec.id)) {
+        if (seenIds.has(rec.id)) continue;
+        seenIds.add(rec.id);
+      }
+      rows.push({
+        ts_ms: rec.ts_ms,
+        event: rec.event,
+        agent: rec.agent ?? null,
+        session_id: rec.session_id ?? null,
+      });
+    }
+  };
+
+  try {
+    let cursorTs = startMs;
+    let pagesUsed = 0;
+    while (pagesUsed < MAX_PAGES && cursorTs <= endMs) {
+      const batch = await fetchLogsPage({
+        events: ["delivery.proxy.input_seen", "delivery.proxy.error"],
+        sinceMs: cursorTs,
+        untilMs: endMs,
+        ...(filterAgentId ? { agent: filterAgentId } : {}),
+        ascending: true,
+        limit: PAGE_LIMIT,
+      });
+      pagesUsed += 1;
+      pushUniqueBatch(batch);
+      if (batch.length < PAGE_LIMIT) break;
+
+      const firstTs = Number(batch[0]?.ts_ms);
+      const lastTs = Number(batch[batch.length - 1]?.ts_ms);
+      if (!Number.isFinite(lastTs)) break;
+
+      if (Number.isFinite(firstTs) && lastTs === firstTs) {
+        // Entire page landed in a single millisecond: drain remaining ties at `lastTs` by `id ASC`
+        // (since within one `ts_ms`, `ORDER BY ts_ms ASC, id ASC` is strictly ordered by `id ASC`).
+        let tieAfterId = batch[batch.length - 1]?.id;
+        while (pagesUsed < MAX_PAGES && typeof tieAfterId === "number") {
+          const tieBatch = await fetchLogsPage({
             events: ["delivery.proxy.input_seen", "delivery.proxy.error"],
-            sinceMs: startMs,
-            untilMs: endMs,
+            sinceMs: lastTs,
+            untilMs: lastTs,
             ...(filterAgentId ? { agent: filterAgentId } : {}),
-            ...(afterId !== undefined ? { afterId } : {}),
+            afterId: tieAfterId,
             ascending: true,
             limit: PAGE_LIMIT,
-          },
-          { dbPath, nexusHome, drainSpools: false },
-        );
-        for (const rec of batch) {
-          rows.push({
-            ts_ms: rec.ts_ms,
-            event: rec.event,
-            agent: rec.agent ?? null,
-            session_id: rec.session_id ?? null,
           });
+          pagesUsed += 1;
+          pushUniqueBatch(tieBatch);
+          if (tieBatch.length < PAGE_LIMIT) break;
+          const nextId = tieBatch[tieBatch.length - 1]?.id;
+          if (typeof nextId !== "number" || nextId <= tieAfterId) break;
+          tieAfterId = nextId;
         }
-        if (batch.length < PAGE_LIMIT) break;
-        const lastId = batch[batch.length - 1]?.id;
-        if (typeof lastId !== "number") break;
-        afterId = lastId;
+        cursorTs = lastTs + 1;
+      } else {
+        // Advance `sinceMs` to `lastTs` with NO `afterId`: any unseen ties at `lastTs` or later
+        // timestamps with lower IDs remain visible, and already-seen rows at `lastTs` are deduped.
+        cursorTs = lastTs;
       }
-      rows.sort((a, b) => a.ts_ms - b.ts_ms);
-
-      for (const row of rows) {
-        const ts = Number(row.ts_ms);
-        if (!Number.isFinite(ts) || ts < startMs || ts > endMs) continue;
-        const idx = Math.min(bucketCount - 1, Math.max(0, Math.floor((ts - startMs) / bucketMs)));
-        const isInput = row.event === "delivery.proxy.input_seen";
-        const isError = row.event === "delivery.proxy.error";
-        if (isInput) {
-          counts[idx] = (counts[idx] ?? 0) + 1;
-          requestsTotal += 1;
-        } else if (isError) {
-          errors[idx] = (errors[idx] ?? 0) + 1;
-          errorsTotal += 1;
-        }
-        const sid = typeof row.session_id === "string" ? row.session_id.trim() : "";
-        if (sid) {
-          const prev = perSession.get(sid) ?? {
-            requests: 0,
-            errors: 0,
-            lastRequestMs: 0,
-            agentId: null,
-          };
-          if (isInput) {
-            prev.requests += 1;
-            if (ts > prev.lastRequestMs) prev.lastRequestMs = ts;
-          } else if (isError) {
-            prev.errors += 1;
-          }
-          if (!prev.agentId && typeof row.agent === "string" && row.agent.trim()) {
-            prev.agentId = row.agent.trim();
-          }
-          perSession.set(sid, prev);
-        }
-      }
-    } catch {
-      // Malformed or unreadable logs.db degrades cleanly to zero observed counts.
     }
+    rows.sort((a, b) => a.ts_ms - b.ts_ms);
+
+    for (const row of rows) {
+      const ts = Number(row.ts_ms);
+      if (!Number.isFinite(ts) || ts < startMs || ts > endMs) continue;
+      const idx = Math.min(bucketCount - 1, Math.max(0, Math.floor((ts - startMs) / bucketMs)));
+      const isInput = row.event === "delivery.proxy.input_seen";
+      const isError = row.event === "delivery.proxy.error";
+      if (isInput) {
+        counts[idx] = (counts[idx] ?? 0) + 1;
+        requestsTotal += 1;
+      } else if (isError) {
+        errors[idx] = (errors[idx] ?? 0) + 1;
+        errorsTotal += 1;
+      }
+      const sid = typeof row.session_id === "string" ? row.session_id.trim() : "";
+      if (sid) {
+        const prev = perSession.get(sid) ?? {
+          requests: 0,
+          errors: 0,
+          lastRequestMs: 0,
+          agentId: null,
+        };
+        if (isInput) {
+          prev.requests += 1;
+          if (ts > prev.lastRequestMs) prev.lastRequestMs = ts;
+        } else if (isError) {
+          prev.errors += 1;
+        }
+        if (!prev.agentId && typeof row.agent === "string" && row.agent.trim()) {
+          prev.agentId = row.agent.trim();
+        }
+        perSession.set(sid, prev);
+      }
+    }
+  } catch {
+    // Malformed or unreadable daemon logs degrade cleanly to zero observed counts.
   }
 
   const points: ProxyActivityPoint[] = [];

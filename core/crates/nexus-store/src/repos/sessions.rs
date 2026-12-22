@@ -523,6 +523,7 @@ impl<'a> Sessions<'a> {
             )
             .await
             .map_err(store_err)?;
+        self.store.events().runtime_activated().signal();
         Ok(session_id)
     }
 

@@ -80,6 +80,9 @@ pub struct ActivitySnapshot {
     pub proxy_request_active: bool,
     /// True when one or more tool calls are currently executing.
     pub tool_call_active: bool,
+    /// True when an ACP/agent turn is actively in progress (tool calls, command output,
+    /// thinking, streaming text, plan, or compaction before `TurnEnd`, T-1864).
+    pub turn_in_progress: bool,
     /// True for direct (non-proxy) sessions when recent transcript or hook activity indicates an
     /// active model/tool turn (same signal standard as T-1786).
     pub direct_transcript_or_hook_active: bool,
@@ -90,13 +93,14 @@ pub struct ActivitySnapshot {
 }
 
 /// Pure 4-step activity-based liveness decision shared across all harnesses:
-/// 1. proxy model request or tool call (or direct transcript/hook activity) -> `BusyModelOrTool`
+/// 1. proxy model request, tool call, active turn in progress, or direct transcript/hook activity -> `BusyModelOrTool`
 /// 2. background task running -> `BusyBackgroundTask`
 /// 3. subagent running -> `BusySubagent`
 /// 4. else -> `Idle`
 pub const fn evaluate_activity_liveness(snapshot: &ActivitySnapshot) -> ActivityStatus {
     if snapshot.proxy_request_active
         || snapshot.tool_call_active
+        || snapshot.turn_in_progress
         || snapshot.direct_transcript_or_hook_active
     {
         ActivityStatus::BusyModelOrTool
@@ -121,6 +125,7 @@ struct SessionActivityRecord {
     proxy_request_started_ms: Option<i64>,
     active_tool_calls: HashSet<String>,
     unnamed_tool_call_depth: usize,
+    turn_in_progress: bool,
     last_direct_activity_ms: Option<i64>,
     last_progress_ms: Option<i64>,
 }
@@ -248,6 +253,17 @@ impl ActivityLivenessTracker {
         }
     }
 
+    /// Record ANY live ACP/agent stream event (tool calls, command output, thinking, streaming
+    /// text, plan, or compaction start) while a turn is in progress (T-1864). Keeps presence
+    /// `busy` and refreshes `last_progress_ms` until `record_turn_ended`.
+    pub fn record_acp_turn_activity(&self, session_id: &str, ts_ms: i64) {
+        self.with_record(session_id, |rec| {
+            rec.turn_in_progress = true;
+            rec.last_direct_activity_ms = Some(ts_ms);
+            rec.last_progress_ms = Some(ts_ms);
+        });
+    }
+
     /// Record transcript or hook activity (request/output progress for direct non-proxy sessions).
     pub fn record_transcript_or_hook_activity(&self, session_id: &str, ts_ms: i64) {
         self.with_record(session_id, |rec| {
@@ -262,6 +278,7 @@ impl ActivityLivenessTracker {
             rec.proxy_request_started_ms = None;
             rec.active_tool_calls.clear();
             rec.unnamed_tool_call_depth = 0;
+            rec.turn_in_progress = false;
             rec.last_direct_activity_ms = None;
             rec.last_progress_ms = Some(ts_ms);
         });
@@ -312,18 +329,61 @@ impl ActivityLivenessTracker {
         live_background_tasks: usize,
         live_subagents: usize,
     ) -> ActivitySnapshot {
+        self.snapshot_for_session_with_turn_state(
+            session_id,
+            now_ms,
+            is_direct_non_proxy,
+            native_turn_open,
+            false,
+            live_background_tasks,
+            live_subagents,
+        )
+    }
+
+    /// Build an [`ActivitySnapshot`] with optional authoritative ACP idle confirmation.
+    ///
+    /// When `acp_verified_idle` is `true`, the bound ACP adapter has affirmatively verified that
+    /// no foreground prompt, wire request, or ACP tool call is active (`TurnState::VerifiedIdle`,
+    /// or freshly idle `is_idle_for_queue`). Stale or out-of-band proxy `input_seen` latches and
+    /// foreground turn markers are suppressed so background auxiliary HTTP calls cannot keep an
+    /// idle ACP runtime stuck in `busy_without_active_turn`, while live background tasks and
+    /// subagents still keep presence `busy`.
+    pub fn snapshot_for_session_with_turn_state(
+        &self,
+        session_id: &str,
+        now_ms: i64,
+        is_direct_non_proxy: bool,
+        native_turn_open: bool,
+        acp_verified_idle: bool,
+        live_background_tasks: usize,
+        live_subagents: usize,
+    ) -> ActivitySnapshot {
         let map = self
             .sessions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let rec = map.get(session_id);
-        let proxy_request_active = rec
-            .and_then(|r| r.proxy_request_started_ms)
-            .is_some_and(|started| now_ms.saturating_sub(started) <= DEFAULT_PROXY_INFLIGHT_MAX_AGE_MS);
-        let tool_call_active = rec.is_some_and(SessionActivityRecord::has_active_tool_calls);
-        let direct_recent = rec
-            .and_then(|r| r.last_direct_activity_ms)
-            .is_some_and(|ts| now_ms.saturating_sub(ts) <= DEFAULT_DIRECT_ACTIVITY_WINDOW_MS);
+        let proxy_request_active = !acp_verified_idle
+            && rec
+                .and_then(|r| r.proxy_request_started_ms)
+                .is_some_and(|started| {
+                    now_ms.saturating_sub(started) <= DEFAULT_PROXY_INFLIGHT_MAX_AGE_MS
+                });
+        let tool_call_active = !acp_verified_idle
+            && rec.is_some_and(SessionActivityRecord::has_active_tool_calls);
+        let turn_in_progress = !acp_verified_idle
+            && rec.is_some_and(|r| {
+                r.turn_in_progress
+                    && r.last_progress_ms.is_some_and(|ts| {
+                        now_ms.saturating_sub(ts) <= DEFAULT_PROXY_INFLIGHT_MAX_AGE_MS
+                    })
+            });
+        let direct_recent = !acp_verified_idle
+            && rec
+                .and_then(|r| r.last_direct_activity_ms)
+                .is_some_and(|ts| {
+                    now_ms.saturating_sub(ts) <= DEFAULT_DIRECT_ACTIVITY_WINDOW_MS
+                });
         let direct_transcript_or_hook_active = if is_direct_non_proxy {
             direct_recent || native_turn_open
         } else {
@@ -332,6 +392,7 @@ impl ActivityLivenessTracker {
         ActivitySnapshot {
             proxy_request_active,
             tool_call_active,
+            turn_in_progress,
             direct_transcript_or_hook_active,
             live_background_tasks,
             live_subagents,
@@ -348,6 +409,7 @@ mod tests {
         let s1 = ActivitySnapshot {
             proxy_request_active: true,
             tool_call_active: false,
+            turn_in_progress: false,
             direct_transcript_or_hook_active: false,
             live_background_tasks: 2,
             live_subagents: 1,
@@ -403,5 +465,119 @@ mod tests {
         let snap = tracker.snapshot_for_session("s_hung", t_350s, false, false, 0, 0);
         assert_eq!(evaluate_activity_liveness(&snap), ActivityStatus::BusyModelOrTool);
         assert!(!tracker.has_recent_progress("s_hung", t_350s));
+    }
+
+    #[test]
+    fn acp_tool_calls_command_output_and_thinking_keep_presence_busy_until_turn_end() {
+        let tracker = ActivityLivenessTracker::new();
+        let sid = "s_timber_codex_acp";
+        // Simulate a proxy-routed Codex/Claude/agy ACP session running 8 commands in one turn:
+        // Proxy request completes, tool #1 runs and finishes, thinking/command output arrives.
+        tracker.record_proxy_request_seen(sid, 1_000);
+        tracker.record_proxy_response_completed(sid, 2_000);
+        tracker.record_tool_call_started(sid, Some("cmd_1"), 2_500);
+        tracker.record_acp_turn_activity(sid, 2_500);
+        tracker.record_tool_call_finished(sid, Some("cmd_1"), 4_000);
+        tracker.record_acp_turn_activity(sid, 4_000);
+
+        // Between command #1 finishing and command #2 starting (30s later, proxy idle,
+        // active_tool_calls empty, native_turn_open false): MUST STAY BUSY with fresh activity!
+        let mid_snap = tracker.snapshot_for_session(sid, 34_000, false, false, 0, 0);
+        assert!(mid_snap.turn_in_progress);
+        assert_eq!(evaluate_activity_liveness(&mid_snap), ActivityStatus::BusyModelOrTool);
+        assert_eq!(evaluate_activity_liveness(&mid_snap).as_presence(), Presence::Busy);
+        assert_eq!(tracker.last_activity_ms(sid), Some(4_000));
+        assert!(tracker.has_recent_progress(sid, 34_000));
+
+        // Thinking / streaming chunk refreshes last_activity_ms and keeps busy.
+        tracker.record_acp_turn_activity(sid, 120_000);
+        let stream_snap = tracker.snapshot_for_session(sid, 125_000, false, false, 0, 0);
+        assert_eq!(evaluate_activity_liveness(&stream_snap).as_presence(), Presence::Busy);
+        assert_eq!(tracker.last_activity_ms(sid), Some(120_000));
+
+        // Explicit TurnEnd returns cleanly to Idle (online).
+        tracker.record_turn_ended(sid, 126_000);
+        let end_snap = tracker.snapshot_for_session(sid, 127_000, false, false, 0, 0);
+        assert!(!end_snap.turn_in_progress);
+        assert_eq!(evaluate_activity_liveness(&end_snap), ActivityStatus::Idle);
+        assert_eq!(evaluate_activity_liveness(&end_snap).as_presence(), Presence::Online);
+    }
+
+    #[test]
+    fn acp_verified_idle_suppresses_dangling_proxy_latch_but_preserves_background_work() {
+        let tracker = ActivityLivenessTracker::new();
+        let sid = "s_agy_acp_idle";
+        let now = 2_000_000;
+
+        // Dangling proxy request with no closing usage_observed would hold non-ACP busy for 15m.
+        tracker.record_proxy_request_seen(sid, now);
+        let non_acp = tracker.snapshot_for_session_with_turn_state(
+            sid,
+            now + 60_000,
+            false,
+            false,
+            false,
+            0,
+            0,
+        );
+        assert_eq!(
+            evaluate_activity_liveness(&non_acp),
+            ActivityStatus::BusyModelOrTool
+        );
+
+        // Authoritative ACP VerifiedIdle clears foreground proxy/turn latch -> Idle (Online).
+        let acp_idle = tracker.snapshot_for_session_with_turn_state(
+            sid,
+            now + 60_000,
+            false,
+            false,
+            true,
+            0,
+            0,
+        );
+        assert!(!acp_idle.proxy_request_active);
+        assert!(!acp_idle.turn_in_progress);
+        assert_eq!(evaluate_activity_liveness(&acp_idle), ActivityStatus::Idle);
+        assert_eq!(
+            evaluate_activity_liveness(&acp_idle).as_presence(),
+            Presence::Online
+        );
+
+        // Live background tasks and subagents still keep presence Busy even when ACP foreground is idle.
+        let acp_bg = tracker.snapshot_for_session_with_turn_state(
+            sid,
+            now + 60_000,
+            false,
+            false,
+            true,
+            1,
+            0,
+        );
+        assert_eq!(
+            evaluate_activity_liveness(&acp_bg),
+            ActivityStatus::BusyBackgroundTask
+        );
+        assert_eq!(
+            evaluate_activity_liveness(&acp_bg).as_presence(),
+            Presence::Busy
+        );
+
+        let acp_sub = tracker.snapshot_for_session_with_turn_state(
+            sid,
+            now + 60_000,
+            false,
+            false,
+            true,
+            0,
+            1,
+        );
+        assert_eq!(
+            evaluate_activity_liveness(&acp_sub),
+            ActivityStatus::BusySubagent
+        );
+        assert_eq!(
+            evaluate_activity_liveness(&acp_sub).as_presence(),
+            Presence::Busy
+        );
     }
 }

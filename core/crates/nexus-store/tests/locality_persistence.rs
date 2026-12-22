@@ -107,6 +107,8 @@ async fn message_history_and_gateway_projection_preserve_locality_and_access() {
             kind: Kind::Human,
             locality: Locality::External,
             access: Some("guest".into()),
+            via: None,
+            node: None,
             thread: None,
             topic: None,
             stamp: None,

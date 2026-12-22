@@ -186,11 +186,24 @@ impl<'a> StreamEvents<'a> {
         kind: &str,
         data: &str,
     ) -> Result<i64, NexusError> {
+        self.append_at(session_id, kind, data, now()).await
+    }
+
+    /// Append one `agent.update` to the volatile lane with an explicit `created_at` timestamp
+    /// (falling back to `now()` if `created_at <= 0`) and return its row id.
+    pub async fn append_at(
+        &self,
+        session_id: &SessionId,
+        kind: &str,
+        data: &str,
+        created_at: i64,
+    ) -> Result<i64, NexusError> {
         let bounds = self
             .store
             .has_split_authority()
             .then(StreamEventsBounds::default);
-        self.append_inner(session_id, kind, data, bounds).await
+        let ts = if created_at > 0 { created_at } else { now() };
+        self.append_inner(session_id, kind, data, bounds, ts).await
     }
 
     /// Append one `agent.update` to the volatile lane and enforce `bounds` by evicting oldest
@@ -202,7 +215,7 @@ impl<'a> StreamEvents<'a> {
         data: &str,
         bounds: StreamEventsBounds,
     ) -> Result<i64, NexusError> {
-        self.append_inner(session_id, kind, data, Some(bounds))
+        self.append_inner(session_id, kind, data, Some(bounds), now())
             .await
     }
 
@@ -212,8 +225,8 @@ impl<'a> StreamEvents<'a> {
         kind: &str,
         data: &str,
         bounds: Option<StreamEventsBounds>,
+        ts: i64,
     ) -> Result<i64, NexusError> {
-        let ts = now();
         let conn = self.store.stream_conn();
         let id = {
             let tracker_lock = self.store.stream_events_tracker();

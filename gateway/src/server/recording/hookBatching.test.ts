@@ -415,7 +415,7 @@ describe("per-lane batching, 500ms-1s flush window, and batch IPC framing", () =
     const root = join(dir, "hooks");
     const repoRoot = resolve(process.cwd(), "..");
     const pythonPath = [
-      join(repoRoot, "integrations/pact-recorder/src"),
+      resolve(process.env.PACT_RECORDER_ROOT || repoRoot, "integrations/pact-recorder/src"),
       join(repoRoot, "sdk/python/src"),
     ].join(":");
 
@@ -501,7 +501,7 @@ describe("per-lane batching, 500ms-1s flush window, and batch IPC framing", () =
     const root = join(dir, "hooks");
     const repoRoot = resolve(process.cwd(), "..");
     const pythonPath = [
-      join(repoRoot, "integrations/pact-recorder/src"),
+      resolve(process.env.PACT_RECORDER_ROOT || repoRoot, "integrations/pact-recorder/src"),
       join(repoRoot, "sdk/python/src"),
     ].join(":");
 

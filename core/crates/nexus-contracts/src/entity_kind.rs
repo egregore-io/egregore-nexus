@@ -16,6 +16,13 @@ pub fn parse(value: &str) -> Option<(Locality, Kind)> {
     Some((locality, kind))
 }
 
+/// Parse a canonical dotted entity kind and normalize legacy `notification -> system` /
+/// `app -> human` into the T-940 closed vocabulary (`agent | human | system`).
+pub fn parse_canonical(value: &str) -> Option<(Locality, Kind)> {
+    let (locality, kind) = parse(value)?;
+    Some((locality, kind.canonical()))
+}
+
 fn locality_token(locality: Locality) -> &'static str {
     match locality {
         Locality::Local => "local",
@@ -28,6 +35,7 @@ fn kind_token(kind: Kind) -> &'static str {
     match kind {
         Kind::Agent => "agent",
         Kind::Human => "human",
+        Kind::System => "system",
         Kind::Notification => "notification",
         Kind::App => "app",
     }
@@ -46,6 +54,7 @@ fn parse_kind(value: &str) -> Option<Kind> {
     match value {
         "agent" => Some(Kind::Agent),
         "human" => Some(Kind::Human),
+        "system" => Some(Kind::System),
         "notification" => Some(Kind::Notification),
         "app" => Some(Kind::App),
         _ => None,

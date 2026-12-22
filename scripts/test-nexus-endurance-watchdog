@@ -19,7 +19,7 @@ from unittest import mock
 
 
 PATH = Path(__file__).resolve().parent / "nexus-endurance-watchdog"
-ENDURANCE_GATE_PATH = Path(__file__).resolve().parent / "nexus-v010-endurance-gate"
+ENDURANCE_GATE_PATH = Path(__file__).resolve().parent / "nexus-endurance-gate"
 LOADER = importlib.machinery.SourceFileLoader("nexus_endurance_watchdog", str(PATH))
 SPEC = importlib.util.spec_from_loader("nexus_endurance_watchdog", LOADER)
 watchdog = importlib.util.module_from_spec(SPEC)

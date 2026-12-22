@@ -169,7 +169,7 @@ async fn daemon_trusts_gateway_boundary_for_owner_peer_and_device_acp_queries() 
     let home = tempfile::tempdir().unwrap();
     let ipc = spawn_daemon_ipc_with_boot_epoch(state.clone(), "boot-t1084-acp", home.path()).await;
 
-    let (agent_id, session_id) = register_agent(&state, "alpha", "ck_alpha_t1084").await;
+    let (agent_id, session_id) = register_agent(&state, "alpha", "ck_alpha_parity").await;
 
     let owner = peer_caller("peer:owner", "lnk_owner_1", "desk", "owner");
     // Notice: NO remote_device_policy / remote_devices rows exist in nexus.db!
@@ -247,7 +247,7 @@ async fn daemon_trusts_gateway_boundary_for_owner_peer_and_device_commands() {
     let worker = command_worker::spawn(state.clone());
 
     let (alpha_id, alpha_sid) = register_agent(&state, "alpha", "ck_alpha_cmd").await;
-    let (bravo_id, _peer_sid) = register_agent(&state, "bravo", "ck_bravo_cmd").await;
+    let (bravo_id, _bravo_sid) = register_agent(&state, "bravo", "ck_bravo_cmd").await;
 
     let owner = peer_caller("peer:owner", "lnk_owner_2", "desk", "owner");
     let device = device_caller("dev_phone_2", "dvs_session_2");
@@ -270,7 +270,7 @@ async fn daemon_trusts_gateway_boundary_for_owner_peer_and_device_commands() {
     for (kind, params) in [
         (
             command_kinds::harness::SWITCH_MODE,
-            json!({ "sessionId": ada_sid, "headless": true }),
+            json!({ "sessionId": alpha_sid, "headless": true }),
         ),
         (
             command_kinds::harness::STEER,
@@ -282,7 +282,7 @@ async fn daemon_trusts_gateway_boundary_for_owner_peer_and_device_commands() {
         ),
         (
             command_kinds::harness::REVIVE,
-            json!({ "sessionId": ada_sid }),
+            json!({ "sessionId": alpha_sid }),
         ),
     ] {
         if let Err((code, msg)) = call_command(home.path(), owner.clone(), kind, params).await {

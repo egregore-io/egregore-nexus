@@ -524,6 +524,13 @@ impl AppState {
         for id in ids {
             eligible.insert(id.clone(), self.is_agent_revive_eligible(&id).await?);
         }
+        let upgraded_boot = is_boot
+            && self
+                .ds()
+                .upgrade_boot_epoch()
+                .await?
+                .as_deref()
+                == Some(epoch.as_str());
         let frozen = self
             .ds()
             .mutate_startup_revive_checked_tx(label, now(), |plan, stopped| {
@@ -547,6 +554,37 @@ impl AppState {
                     ),
                 };
                 for c in &mut frozen.candidates {
+                    if upgraded_boot
+                        && enabled
+                        && c.state == CState::Failed
+                        && transient_supervision_failure(c.reason_code.as_deref())
+                        && c.supervision
+                            .as_ref()
+                            .is_none_or(|s| s.desired == HarnessDesiredState::Running)
+                    {
+                        let prev_attempts = c.attempts;
+                        let prev_reason = c.reason_code.clone();
+                        c.attempts = 0;
+                        c.state = CState::Pending;
+                        c.reason_code = None;
+                        c.notice_status = NStatus::None;
+                        c.supervision_transition(
+                            Health::Restarting,
+                            Some(Reason::DaemonRestart),
+                            self.startup_revive.max_attempts,
+                            now(),
+                            None,
+                        )?;
+                        tracing::info!(
+                            target: "nexus::revive",
+                            event = "startup_revive.upgrade_budget_reset",
+                            runtime_id = %c.runtime_id,
+                            agent_id = %c.agent_id,
+                            prev_attempts,
+                            prev_reason = prev_reason.as_deref().unwrap_or(""),
+                            "daemon binary upgraded; reset transient failed revive budget for same-session recovery"
+                        );
+                    }
                     if c.state == CState::Failed
                         && transient_supervision_failure(c.reason_code.as_deref())
                         && c.supervision
@@ -4948,7 +4986,7 @@ mod supervision_backoff_tests {
         let daemon = DaemonStore::open(path.to_str().unwrap()).await.unwrap();
         let store = Arc::new(daemon.compatibility_store());
         let (aid, sid) = ("a_t1096_live", "s_t1096_live");
-        seed_live_acp(&store, aid, "kestrel-t1096", sid).await;
+        seed_live_acp(&store, aid, "kestrel-idle", sid).await;
 
         let recent_ts = now();
         DaemonState::new(&store)
@@ -5001,7 +5039,7 @@ mod supervision_backoff_tests {
             .unwrap()
             .open_session_for(
                 SessionId(sid.into()),
-                "kestrel-t1096",
+                "kestrel-idle",
                 "proj",
                 HarnessId::new("other").unwrap(),
                 Some("/tmp".into()),
@@ -5614,7 +5652,7 @@ mod supervision_backoff_tests {
         let state = AppState::wire_pty_with_gateway_stream(store.clone(), &cfg, Some(publisher));
         state.wait_for_runtime_identity_ready().await.unwrap();
 
-        let aid = "a_s_timber_t1651";
+        let aid = "a_s_timber_rebind";
         let live_rid = "s_live_acp_t1651";
         let old_rid = "s_old_legacy_t1651";
         let ts = now();

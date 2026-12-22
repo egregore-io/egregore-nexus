@@ -73,6 +73,8 @@ import type { ApiDeps, ApiResponse, GatewayCallerIdentity, Handler, HandlerCtx }
 import { extractPreconditionDetails, ok, fail, parseBody, GatewayError, ValidationError } from "./http";
 import {
   McpHubUnavailableError,
+  hubIdentityFor,
+  hubOriginFor,
   mcpHubUnavailableResponse,
   type McpHubClient,
 } from "@server/mcp/hubClient";
@@ -80,21 +82,11 @@ import { MCP_PROVIDE_SCOPE, principalHasMcpScope, principalHasScope, principalMe
 import {
   AGENT_ACL_AUDIT_METADATA_KEY,
   MCP_ROLE_METADATA_KEY,
-  evaluateMcpAcl,
-  isLocalAgent,
   isLocalOperator,
-  loadMcpAccess,
-  mcpAclActor,
-  mcpAclMatchedGroups,
-  mcpAclSubjectMatches,
   normalizeRoleId,
   recordMcpDenial,
-  type McpAccess,
-  type McpAclAction,
-  type McpAclDocument,
-  type McpAclSubjectFacts,
-  type McpAclTarget,
 } from "@server/mcp/acl";
+import { extractLegacyGatewayMcpAclGrants } from "@server/mcp/aclMigration";
 import { isHubToolName } from "@server/mcp/http";
 import { PROVIDER_ID_PATTERN } from "@server/mcp/hubClient";
 import {
@@ -137,18 +129,16 @@ import {
   peerSharedThreadSchema,
   peerLinkRelayUpdateSchema,
   peerRelayMemberCreateSchema,
-  mcpAclPutSchema,
-  mcpAclPreviewSchema,
   mcpGrantResetSchema,
   mcpGrantSetSchema,
-  MCP_ACL_AGENT_ID_PATTERN,
-  MCP_ACL_PRINCIPAL_ID_PATTERN,
-  mcpAclResourceKind,
+  mcpGrantSetGlobalSchema,
+  mcpGrantMigrateAuthoritySchema,
   agentLifecycleSchema,
   agentLifecycleStatusQuerySchema,
   recoverySnapshotSchema,
   lifecycleExactIdSchema,
   systemIdentityEnsureSchema,
+  identityPolicyPatchSchema,
   notificationsReadBodySchema,
 } from "./schemas";
 import {
@@ -213,6 +203,7 @@ import { longPollCanonicalPage } from "@server/messagePost/longPoll";
 import { DaemonIpcError, type ResolvedDaemonReplyTarget } from "@server/daemon/ipc";
 import { reconcileGatewayProjectionMembers } from "@server/projection/service";
 import { gatewayChangeBus } from "@server/store/changeBus";
+import { publishMcpHubChange } from "@server/stream/memberEvents";
 import {
   Kind,
   Locality,
@@ -2085,7 +2076,28 @@ const LIFECYCLE_ACTION_BY_KIND: Record<string, LifecycleAction> = Object.fromEnt
 /** Daemon error reasons forwarded as typed lifecycle reasons; anything else is omitted. */
 const LIFECYCLE_REASONS = new Set([
   "busy", "draft_present", "subagents", "approval_pending", "not_running", "wait_timed_out",
+  "external_holder", "external_holder_ambiguous",
 ]);
+
+function deriveLifecycleFailureReason(error: Record<string, unknown> | undefined): {
+  reason?: string;
+  detail?: string;
+} {
+  if (!error) return {};
+  const rawMessage = typeof error.message === "string" ? error.message.trim() : "";
+  const detail = rawMessage ? rawMessage.slice(0, 300) : undefined;
+  if (typeof error.reason === "string" && LIFECYCLE_REASONS.has(error.reason)) {
+    return { reason: error.reason, ...(detail ? { detail } : {}) };
+  }
+  const lower = rawMessage.toLowerCase();
+  if (lower.includes("ambiguous external holder")) {
+    return { reason: "external_holder_ambiguous", ...(detail ? { detail } : {}) };
+  }
+  if (lower.includes("external holder") || lower.includes("open in another")) {
+    return { reason: "external_holder", ...(detail ? { detail } : {}) };
+  }
+  return detail ? { detail } : {};
+}
 
 /** True when `sessionId` is a (live or retained) runtime of exactly `agentId`. */
 async function lifecycleTargetOwned(deps: ApiDeps, agentId: string, sessionId: string): Promise<boolean> {
@@ -2291,6 +2303,49 @@ async function systemIdentityQuery(
 export const listSystemIdentities: Handler = (ctx) =>
   systemIdentityQuery(ctx, "local.system.list", {});
 
+export const getIdentityAudit: Handler = async (ctx) => {
+  assertSystemIdentityOperator(ctx.req.caller, false);
+  if (!ctx.deps.daemonQuery) throw new GatewayError(503, "daemon IPC query is unavailable");
+  const rawLimit = ctx.req.query.limit;
+  let limit = 100;
+  if (rawLimit !== undefined) {
+    if (!/^\d+$/.test(rawLimit)) {
+      throw new GatewayError(400, "limit must be a positive integer");
+    }
+    const parsed = Number(rawLimit);
+    if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 512) {
+      throw new GatewayError(400, "limit must be between 1 and 512");
+    }
+    limit = parsed;
+  }
+  try {
+    return ok(await ctx.deps.daemonQuery("local.auth.identity_audit", { limit }, ctx.req.caller));
+  } catch (err) {
+    throw mapDaemonQueryError(err);
+  }
+};
+
+export const getIdentityPolicy: Handler = async (ctx) => {
+  assertSystemIdentityOperator(ctx.req.caller, false);
+  if (!ctx.deps.daemonQuery) throw new GatewayError(503, "daemon IPC query is unavailable");
+  try {
+    return ok(await ctx.deps.daemonQuery("local.auth.identity_policy.get", {}, ctx.req.caller));
+  } catch (err) {
+    throw mapDaemonQueryError(err);
+  }
+};
+
+export const putIdentityPolicy: Handler = async (ctx) => {
+  assertSystemIdentityOperator(ctx.req.caller, false);
+  const body = parseBody(ctx, identityPolicyPatchSchema);
+  if (!ctx.deps.daemonQuery) throw new GatewayError(503, "daemon IPC query is unavailable");
+  try {
+    return ok(await ctx.deps.daemonQuery("local.auth.identity_policy.set", body, ctx.req.caller));
+  } catch (err) {
+    throw mapDaemonQueryError(err);
+  }
+};
+
 export const getSystemIdentity: Handler = (ctx) =>
   systemIdentityQuery(ctx, "local.system.show", { name: ctx.params.name ?? "" }, ctx.params.name);
 
@@ -2423,9 +2478,7 @@ export const getAgentLifecycleStatus: Handler = async ({ deps, params, req }) =>
   const error = status === "error" && row.error && typeof row.error === "object"
     ? row.error as Record<string, unknown>
     : undefined;
-  const reason = typeof error?.reason === "string" && LIFECYCLE_REASONS.has(error.reason)
-    ? error.reason
-    : undefined;
+  const { reason, detail } = deriveLifecycleFailureReason(error);
   return ok({
     commandId,
     agentId,
@@ -2433,6 +2486,7 @@ export const getAgentLifecycleStatus: Handler = async ({ deps, params, req }) =>
     action,
     phase: lifecyclePhase(action, status),
     ...(reason ? { reason } : {}),
+    ...(detail ? { detail } : {}),
     revision: Number(row.revision ?? 1),
   });
 };
@@ -2999,6 +3053,93 @@ export const postAdminChannel: Handler = async ({ deps, ...rest }) => {
   );
 };
 
+export const getDlqList: Handler = async ({ deps, req }) => {
+  const target = req.query.for?.trim() || undefined;
+  const since = req.query.since?.trim() || undefined;
+  const limitRaw = req.query.limit?.trim();
+  const limit = limitRaw ? Number(limitRaw) : undefined;
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 500)) {
+    throw new ValidationError("limit must be an integer between 1 and 500");
+  }
+  return ok(
+    await requireCommands(deps).submit(
+      "admin.dlq.list",
+      {
+        ...(target ? { for: target } : {}),
+        ...(since ? { since } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+      },
+      req.caller,
+    ),
+  );
+};
+
+export const postDlqRetry: Handler = async ({ deps, req, params }) => {
+  const inFlightId = params.inFlightId?.trim();
+  if (!inFlightId) {
+    throw new ValidationError("inFlightId is required");
+  }
+  return ok(
+    await requireCommands(deps).submit(
+      "admin.dlq.requeue",
+      { inFlightId },
+      req.caller,
+    ),
+  );
+};
+
+export const deleteDlqDismiss: Handler = async ({ deps, req, params }) => {
+  const inFlightId = params.inFlightId?.trim();
+  if (!inFlightId) {
+    throw new ValidationError("inFlightId is required");
+  }
+  return ok(
+    await requireCommands(deps).submit(
+      "admin.dlq.purge",
+      { inFlightId, yes: true },
+      req.caller,
+    ),
+  );
+};
+
+export const postCatalogRefresh: Handler = async ({ deps, req }) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const harness =
+    typeof body.harness === "string" && body.harness.trim()
+      ? body.harness.trim().toLowerCase()
+      : "claude";
+  const account =
+    typeof body.account === "string" && body.account.trim()
+      ? body.account.trim()
+      : undefined;
+  return ok(
+    await requireCommands(deps).submit(
+      "admin.catalog.refresh",
+      { harness, ...(account ? { account } : {}) },
+      req.caller,
+    ),
+  );
+};
+
+export const getSessionIdleStatus: Handler = async ({ deps, req, params }) => {
+  const sessionId = params.sessionId?.trim();
+  if (!sessionId) {
+    throw new ValidationError("sessionId is required");
+  }
+  const settleRaw = req.query.settleMs?.trim();
+  const settleMs = settleRaw ? Number(settleRaw) : 0;
+  if (!Number.isInteger(settleMs) || settleMs < 0) {
+    throw new ValidationError("settleMs must be a non-negative integer");
+  }
+  return ok(
+    await requireCommands(deps).submit(
+      "session.idle_status",
+      { sessionId, settleMs },
+      req.caller,
+    ),
+  );
+};
+
 export const postAdminRoute: Handler = async ({ deps, ...rest }) => {
   const body = parseBody({ deps, ...rest }, routeForwardSchema);
   return ok(
@@ -3101,7 +3242,7 @@ export const getAdminProxyActivity: Handler = async ({ deps, req }) => {
     : [];
 
   return ok(
-    queryAdminProxyActivity({
+    await queryAdminProxyActivity({
       nexusHome: deps.proxyNexusHome,
       windowHours,
       bucket,
@@ -4066,6 +4207,8 @@ export const deleteRelayMember: Handler = async ({ deps, params }) => {
   if (!member) {
     return fail(404, `relay member not found: ${memberId}`, "not_found");
   }
+  const tunnelRelay = deps.tunnelRelay?.() ?? gatewayTunnelRelay();
+  tunnelRelay?.revokeMember?.(memberId);
   return ok({ ok: true, member });
 };
 
@@ -4093,8 +4236,8 @@ export const getRelayStatus: Handler = async ({ deps }) => {
 // ── MCP hub provider registry proxy (`/mcp/providers`) ───────────────────────
 // Thin translators over `deps.mcpHub`, which binds each provider to the Principal that
 // registered it and keeps hub/provider tokens server-side. Order: credential cap (mcp:provide)
-// → ACL `provide` on the provider id → hub; per-provider ownership is enforced by the client.
-// Refusals by scope, ACL or ownership are recorded in the denial log.
+// → Hub grant authority (local operators/privileged agents or live Hub `grants.check`) → hub;
+// per-provider ownership is enforced by the client. Refusals are recorded in the denial log.
 type McpHubCall = (hub: McpHubClient, caller: GatewayCallerIdentity) => Promise<ApiResponse>;
 
 async function withMcpHub(ctx: HandlerCtx, providerId: unknown, call: McpHubCall): Promise<ApiResponse> {
@@ -4108,18 +4251,24 @@ async function withMcpHub(ctx: HandlerCtx, providerId: unknown, call: McpHubCall
   if (typeof providerId !== "string" || !PROVIDER_ID_PATTERN.test(providerId)) {
     return fail(400, "provider id must match ^[a-z][a-z0-9_]{0,31}$");
   }
-  let access: McpAccess;
-  try {
-    access = await loadMcpAccess(ctx.deps, caller);
-  } catch {
-    return fail(503, "MCP access control list is unavailable", "mcp_acl_unavailable");
-  }
-  const decision = access.decide("provide", { type: "provider", provider: providerId });
-  if (decision.decision !== "allow") {
-    await recordMcpDenial(ctx.deps.mcpAcl, caller, providerId, "provide", "acl", decision.decidedBy);
-    return fail(403, `not allowed to provide '${providerId}'`, "forbidden");
-  }
   if (!ctx.deps.mcpHub) return fail(503, "MCP hub is not configured or not running", "mcp_hub_unavailable");
+
+  if (!isLocalOperator(caller) && !isPrivilegedAgent(caller)) {
+    const identity = hubIdentityFor(caller);
+    const origin = hubOriginFor(caller);
+    let decision: { allowed: boolean };
+    try {
+      decision = await ctx.deps.mcpHub.checkToolGrant(identity.agentId, providerId, "*", origin);
+    } catch (err) {
+      if (err instanceof McpHubUnavailableError) return mcpHubUnavailableResponse(err);
+      return fail(503, "MCP hub grant check is unavailable", "mcp_hub_unavailable");
+    }
+    if (!decision.allowed) {
+      await recordMcpDenial(ctx.deps.mcpAcl, caller, providerId, "provide", "acl", null);
+      return fail(403, `not allowed to provide '${providerId}'`, "forbidden");
+    }
+  }
+
   let res: ApiResponse;
   try {
     res = await call(ctx.deps.mcpHub, caller);
@@ -4187,7 +4336,15 @@ function mcpAclOperatorFailure(caller: GatewayCallerIdentity | undefined): ApiRe
 }
 
 function mcpAclUnavailable(): ApiResponse {
-  return fail(503, "MCP access control list is not configured", "mcp_acl_unavailable");
+  return fail(503, "MCP access control audit store is not configured", "mcp_acl_unavailable");
+}
+
+function mcpAclRetired(): ApiResponse {
+  return fail(
+    410,
+    "Gateway MCP ACL is retired; Nexus MCP Hub (/api/v1/mcp/grants) is the sole grant authority",
+    "mcp_acl_retired",
+  );
 }
 
 function listLimit(raw: string | undefined): number | ApiResponse {
@@ -4201,27 +4358,13 @@ function listLimit(raw: string | undefined): number | ApiResponse {
 export const getMcpAcl: Handler = async (ctx) => {
   const denied = mcpAclOperatorFailure(ctx.req.caller);
   if (denied) return denied;
-  if (!ctx.deps.mcpAcl) return mcpAclUnavailable();
-  const state = await ctx.deps.mcpAcl.get();
-  return ok({ revision: state.revision, acl: state.acl, isDefault: state.isDefault });
+  return mcpAclRetired();
 };
 
 export const putMcpAcl: Handler = async (ctx) => {
   const denied = mcpAclOperatorFailure(ctx.req.caller);
   if (denied) return denied;
-  if (!ctx.deps.mcpAcl) return mcpAclUnavailable();
-  const body = parseBody(ctx, mcpAclPutSchema);
-  const result = await ctx.deps.mcpAcl.put(
-    body.acl as McpAclDocument,
-    body.expectedRevision,
-    mcpAclActor(ctx.req.caller!),
-  );
-  if (!result.ok) {
-    return fail(409, `ACL revision is ${result.currentRevision}, not ${body.expectedRevision}`, "revision_conflict", {
-      currentRevision: result.currentRevision,
-    });
-  }
-  return ok({ revision: result.state.revision, acl: result.state.acl, changes: result.changes });
+  return mcpAclRetired();
 };
 
 export const getMcpAclAudit: Handler = async (ctx) => {
@@ -4254,15 +4397,6 @@ export const getMcpAclDenials: Handler = async (ctx) => {
   return ok({ entries: await ctx.deps.mcpAcl.denials({ limit, ...(subject ? { subject } : {}) }) });
 };
 
-const ACL_SUBJECT_PATTERN = /^(agent|principal):(.+)$/;
-/** Concrete targets (and the actions that apply) for a resource string, or null when none. */
-function concreteTarget(resource: string): { target: McpAclTarget; actions: McpAclAction[] } | null {
-  const kind = mcpAclResourceKind(resource);
-  if (kind === "tool") return { target: { type: "tool", name: resource }, actions: ["list", "call"] };
-  if (kind === "provider") return { target: { type: "provider", provider: resource }, actions: ["provide"] };
-  return null;
-}
-
 /** Hub tool names (hub-local `<provider>__<tool>` only), or undefined when the hub is unusable. */
 async function currentHubTools(ctx: HandlerCtx): Promise<string[] | undefined> {
   if (!ctx.deps.mcpHub || !ctx.req.caller) return undefined;
@@ -4275,216 +4409,16 @@ async function currentHubTools(ctx: HandlerCtx): Promise<string[] | undefined> {
   }
 }
 
-/**
- * What one subject may do under the current ACL, with the deciding entry and every matching
- * entry (`considered`) per concrete resource/action, so Lens can explain why a tool is or is
- * not visible. With `action` (and `resource`), answers that single decision.
- */
 export const getMcpAclEffective: Handler = async (ctx) => {
   const denied = mcpAclOperatorFailure(ctx.req.caller);
   if (denied) return denied;
-  if (!ctx.deps.mcpAcl) return mcpAclUnavailable();
-  const q = ctx.req.query;
-
-  const subject = q.subject ?? "";
-  const match = ACL_SUBJECT_PATTERN.exec(subject);
-  const idOk = match && (match[1] === "agent"
-    ? MCP_ACL_AGENT_ID_PATTERN.test(match[2]!)
-    : MCP_ACL_PRINCIPAL_ID_PATTERN.test(match[2]!));
-  if (!match || !idOk) return fail(400, "subject must be agent:<agentId> or principal:<principalId>");
-  const isAgentSubject = match[1] === "agent";
-
-  const assumed: Record<string, string> = {};
-  const pick = <T extends string>(key: "kind" | "locality" | "tier", values: readonly T[], fallback: T): T | null => {
-    const value = q[key];
-    if (value === undefined) {
-      assumed[key] = fallback;
-      return fallback;
-    }
-    return (values as readonly string[]).includes(value) ? (value as T) : null;
-  };
-  const kind = pick("kind", Object.values(Kind), isAgentSubject ? Kind.Agent : Kind.Human);
-  const locality = pick("locality", Object.values(Locality), Locality.Local);
-  const tier = pick("tier", Object.values(Tier), Tier.Agent);
-  if (!kind || !locality || !tier) return fail(400, "kind, locality or tier is not a known value");
-
-  const facts: McpAclSubjectFacts = {
-    ...(isAgentSubject ? { agentId: match[2]! } : { principalId: match[2]! }),
-    kind,
-    locality,
-    tier,
-  };
-  let role: string | undefined;
-  let roleSource: "override" | "metadata" | null = null;
-  if (q.role !== undefined) {
-    if (q.role !== "" && !normalizeRoleId(q.role)) return fail(400, "role must match ^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$");
-    role = q.role || undefined;
-    roleSource = "override";
-  } else if (isLocalAgent(facts) && facts.agentId && ctx.deps.mcpRoles) {
-    role = normalizeRoleId(await ctx.deps.mcpRoles({ name: "", project: "", agentId: facts.agentId, kind, locality, tier }));
-    roleSource = role ? "metadata" : null;
-  }
-  // Roles count for local agents only.
-  if (role && isLocalAgent(facts)) facts.role = role;
-  else role = undefined;
-
-  const state = await ctx.deps.mcpAcl.get();
-  const doc = state.acl;
-  const decide = (action: McpAclAction, target: McpAclTarget) =>
-    evaluateMcpAcl(doc, facts, action, target, { isDefault: state.isDefault });
-  const head = {
-    subject,
-    revision: state.revision,
-    isDefault: state.isDefault,
-    assumed,
-    role: role ?? null,
-    roleSource: role ? roleSource : null,
-  };
-
-  // Single-decision form.
-  if (q.action !== undefined) {
-    const action = q.action as McpAclAction;
-    if (!["list", "call", "provide"].includes(action)) return fail(400, "action must be list, call or provide");
-    const concrete = q.resource !== undefined ? concreteTarget(q.resource) : null;
-    if (!concrete || !concrete.actions.includes(action)) {
-      return fail(400, action === "provide"
-        ? "resource must be a provider id for provide"
-        : "resource must be a <provider>__<tool> name for list or call");
-    }
-    const decision = decide(action, concrete.target);
-    return ok({ ...head, resource: q.resource, action, ...decision });
-  }
-
-  const entries = doc.entries
-    .map((entry, index) => ({ index, ...entry, effect: entry.effect ?? "allow" }))
-    .filter((entry) => mcpAclSubjectMatches(doc, entry.subject, facts));
-  const resourcesFor = (action: McpAclAction, effect: "allow" | "deny") =>
-    [...new Set(entries.filter((e) => e.effect === effect && e.actions.includes(action)).map((e) => e.resource))];
-
-  // Concrete targets: exact resources named in the subject's entries, the optional
-  // `resource=` query, and (when reachable) the hub's current tools and their providers.
-  const targets = new Map<string, { target: McpAclTarget; actions: McpAclAction[] }>();
-  const addTarget = (resource: string) => {
-    const concrete = concreteTarget(resource);
-    if (concrete) targets.set(resource, concrete);
-  };
-  for (const entry of entries) addTarget(entry.resource);
-  if (q.resource !== undefined) {
-    if (!concreteTarget(q.resource)) return fail(400, "resource must be a provider id or a <provider>__<tool> name");
-    addTarget(q.resource);
-  }
-  const hubToolNames = await currentHubTools(ctx);
-  for (const name of hubToolNames ?? []) {
-    addTarget(name);
-    addTarget(name.split("__")[0]!);
-  }
-  const decisions = [...targets.keys()].sort().flatMap((resource) => {
-    const { target, actions } = targets.get(resource)!;
-    return actions.map((action) => ({ resource, action, ...decide(action, target) }));
-  });
-
-  return ok({
-    ...head,
-    groups: mcpAclMatchedGroups(doc, facts),
-    entries,
-    list: resourcesFor("list", "allow"),
-    call: resourcesFor("call", "allow"),
-    provide: resourcesFor("provide", "allow"),
-    deny: {
-      list: resourcesFor("list", "deny"),
-      call: resourcesFor("call", "deny"),
-      provide: resourcesFor("provide", "deny"),
-    },
-    decisions,
-    ...(hubToolNames
-      ? {
-          tools: {
-            list: hubToolNames.filter((name) => decide("list", { type: "tool", name }).decision === "allow"),
-            call: hubToolNames.filter((name) => decide("call", { type: "tool", name }).decision === "allow"),
-          },
-        }
-      : { hub: "unavailable" }),
-  });
+  return mcpAclRetired();
 };
 
-/**
- * What a proposed ACL and/or role switch would change for every known local agent, over the
- * hub's current providers and tools (basis "hub") or, when the hub is unavailable, every concrete
- * resource named in the current and proposed documents (basis "acl"). Nothing is stored.
- */
 export const postMcpAclPreview: Handler = async (ctx) => {
   const denied = mcpAclOperatorFailure(ctx.req.caller);
   if (denied) return denied;
-  if (!ctx.deps.mcpAcl) return mcpAclUnavailable();
-  const body = parseBody(ctx, mcpAclPreviewSchema);
-  const current = await ctx.deps.mcpAcl.get();
-  const proposed = (body.acl as McpAclDocument | undefined) ?? current.acl;
-  const proposedIsDefault = body.acl ? false : current.isDefault;
-  const roleOverrides = body.roles ?? {};
-
-  const known = await ctx.deps.mcpAcl.knownAgents(MCP_ACL_PREVIEW_MAX_AGENTS + 1);
-  let truncated = known.length > MCP_ACL_PREVIEW_MAX_AGENTS;
-  const agents = new Map(known.slice(0, MCP_ACL_PREVIEW_MAX_AGENTS).map((a) => [a.agentId, a]));
-  for (const agentId of Object.keys(roleOverrides).sort()) {
-    if (!agents.has(agentId)) agents.set(agentId, { agentId, tier: Tier.Agent });
-  }
-
-  const targets = new Map<string, { target: McpAclTarget; actions: McpAclAction[] }>();
-  const addTarget = (resource: string) => {
-    const concrete = concreteTarget(resource);
-    if (concrete) targets.set(resource, concrete);
-  };
-  const hubToolNames = await currentHubTools(ctx);
-  const basis = hubToolNames ? "hub" : "acl";
-  if (hubToolNames) {
-    for (const name of hubToolNames) {
-      addTarget(name);
-      addTarget(name.split("__")[0]!);
-    }
-  } else {
-    for (const entry of [...current.acl.entries, ...proposed.entries]) addTarget(entry.resource);
-  }
-  const resources = [...targets.keys()].sort();
-
-  const changes: Array<{
-    subject: string; resource: string; action: McpAclAction;
-    from: "allow" | "deny"; to: "allow" | "deny";
-  }> = [];
-  let pairs = 0;
-  outer: for (const agent of [...agents.values()].sort((a, b) => a.agentId.localeCompare(b.agentId))) {
-    const base = { agentId: agent.agentId, kind: Kind.Agent, locality: Locality.Local, tier: agent.tier };
-    const before: McpAclSubjectFacts = agent.role ? { ...base, role: agent.role } : base;
-    const override = Object.prototype.hasOwnProperty.call(roleOverrides, agent.agentId)
-      ? roleOverrides[agent.agentId]
-      : undefined;
-    const afterRole = override === undefined ? agent.role : override ?? undefined;
-    const after: McpAclSubjectFacts = afterRole ? { ...base, role: afterRole } : base;
-    for (const resource of resources) {
-      if (++pairs > MCP_ACL_PREVIEW_MAX_PAIRS) {
-        truncated = true;
-        break outer;
-      }
-      const { target, actions } = targets.get(resource)!;
-      for (const action of actions) {
-        const from = evaluateMcpAcl(current.acl, before, action, target, { isDefault: current.isDefault }).decision;
-        const to = evaluateMcpAcl(proposed, after, action, target, { isDefault: proposedIsDefault }).decision;
-        if (from !== to) changes.push({ subject: `agent:${agent.agentId}`, resource, action, from, to });
-      }
-    }
-  }
-
-  return ok({
-    basis,
-    revision: current.revision,
-    agents: agents.size,
-    resources: resources.length,
-    changes,
-    counts: {
-      losing: changes.filter((c) => c.to === "deny").length,
-      gaining: changes.filter((c) => c.to === "allow").length,
-    },
-    truncated,
-  });
+  return mcpAclRetired();
 };
 
 // ── Nexus-owned MCP Hub grants (`/mcp/grants`, T-921) ────────────────────────
@@ -4512,39 +4446,49 @@ export const postMcpGrant: Handler = async (ctx) => {
   const denied = mcpAclOperatorFailure(ctx.req.caller);
   if (denied) return denied;
   const body = parseBody(ctx, mcpGrantSetSchema);
-  return ok(
-    await requireCommands(ctx.deps).submit(
-      COMMAND_KINDS.mcpHubGrant,
-      body,
-      ctx.req.caller,
-    ),
+  const res = await requireCommands(ctx.deps).submit(
+    COMMAND_KINDS.mcpHubGrant,
+    body,
+    ctx.req.caller,
   );
+  if ((res as { changed?: unknown } | null)?.changed === true) {
+    const rev = (res as { revision?: unknown } | null)?.revision;
+    publishMcpHubChange("grants", typeof rev === "number" ? rev : undefined, gatewayChangeBus);
+  }
+  return ok(res);
 };
 
 export const postMcpRevoke: Handler = async (ctx) => {
   const denied = mcpAclOperatorFailure(ctx.req.caller);
   if (denied) return denied;
   const body = parseBody(ctx, mcpGrantSetSchema);
-  return ok(
-    await requireCommands(ctx.deps).submit(
-      COMMAND_KINDS.mcpHubRevoke,
-      body,
-      ctx.req.caller,
-    ),
+  const res = await requireCommands(ctx.deps).submit(
+    COMMAND_KINDS.mcpHubRevoke,
+    body,
+    ctx.req.caller,
   );
+  if ((res as { changed?: unknown } | null)?.changed === true) {
+    const rev = (res as { revision?: unknown } | null)?.revision;
+    publishMcpHubChange("grants", typeof rev === "number" ? rev : undefined, gatewayChangeBus);
+  }
+  return ok(res);
 };
 
 export const postMcpGrantReset: Handler = async (ctx) => {
   const denied = mcpAclOperatorFailure(ctx.req.caller);
   if (denied) return denied;
   const body = parseBody(ctx, mcpGrantResetSchema);
-  return ok(
-    await requireCommands(ctx.deps).submit(
-      COMMAND_KINDS.mcpHubReset,
-      body,
-      ctx.req.caller,
-    ),
+  const res = await requireCommands(ctx.deps).submit(
+    COMMAND_KINDS.mcpHubReset,
+    body,
+    ctx.req.caller,
   );
+  const removed = (res as { removedCount?: unknown } | null)?.removedCount;
+  if (typeof removed === "number" && removed > 0) {
+    const rev = (res as { revision?: unknown } | null)?.revision;
+    publishMcpHubChange("grants", typeof rev === "number" ? rev : undefined, gatewayChangeBus);
+  }
+  return ok(res);
 };
 
 export const getMcpGrantEffective: Handler = async (ctx) => {
@@ -4579,4 +4523,64 @@ export const getMcpGrantAudit: Handler = async (ctx) => {
       ctx.req.caller,
     ),
   );
+};
+
+export const getMcpGrantGlobal: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  return ok(
+    await requireCommands(ctx.deps).submit(
+      COMMAND_KINDS.mcpHubGlobal,
+      {},
+      ctx.req.caller,
+    ),
+  );
+};
+
+export const postMcpGrantGlobal: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  const body = parseBody(ctx, mcpGrantSetGlobalSchema);
+  const res = await requireCommands(ctx.deps).submit(
+    COMMAND_KINDS.mcpHubSetGlobal,
+    body,
+    ctx.req.caller,
+  );
+  if ((res as { changed?: unknown } | null)?.changed === true) {
+    const rev = (res as { revision?: unknown } | null)?.revision;
+    publishMcpHubChange("grants", typeof rev === "number" ? rev : undefined, gatewayChangeBus);
+  }
+  return ok(res);
+};
+
+export const postMcpGrantMigrateAuthority: Handler = async (ctx) => {
+  const denied = mcpAclOperatorFailure(ctx.req.caller);
+  if (denied) return denied;
+  const body = ctx.req.body === undefined ? {} : parseBody(ctx, mcpGrantMigrateAuthoritySchema);
+  const hubToolNames = await currentHubTools(ctx);
+  const legacyAclGrants = await extractLegacyGatewayMcpAclGrants({
+    db: ctx.deps.canonicalDb ?? (async () => (await ctx.deps.db()).$client),
+    knownAgents: ctx.deps.mcpAcl
+      ? () => ctx.deps.mcpAcl!.knownAgents(MCP_ACL_PREVIEW_MAX_AGENTS)
+      : undefined,
+    hubToolNames,
+  });
+  const mergedExternalGrants = [
+    ...(body.externalGrants ?? []),
+    ...legacyAclGrants,
+  ];
+  const res = await requireCommands(ctx.deps).submit(
+    COMMAND_KINDS.mcpHubMigrateAuthority,
+    {
+      ...body,
+      externalGrants: mergedExternalGrants,
+    },
+    ctx.req.caller,
+  );
+  const imported = (res as { importedCount?: unknown } | null)?.importedCount;
+  if (typeof imported === "number" && imported > 0) {
+    const rev = (res as { revision?: unknown } | null)?.revision;
+    publishMcpHubChange("grants", typeof rev === "number" ? rev : undefined, gatewayChangeBus);
+  }
+  return ok(res);
 };

@@ -284,7 +284,7 @@ async fn exact_retained_read_follows_real_worker_rejection_after_rebind() {
     state.store.conn.execute_batch("INSERT INTO sessions (session_id,agent_id,name,agent,kind,tier,project,created_at) VALUES ('s_old','a_retained','retained','other','agent','agent','default',1);").await.unwrap();
     let enqueue = daemon_ipc::handle_request(&state, "boot-token", DaemonIpcRequest {
         version: DAEMON_IPC_PROTOCOL_VERSION, token: "boot-token".into(), request_id: "enqueue-old".into(), caller: Some(queue_operator()),
-        call: DaemonIpcCall::Enqueue { command_id:"cmd_retained".into(), kind:"harness.prompt".into(), params:serde_json::json!({"name":"retained","agentId":"a_retained","expectedSessionId":"s_old","text":"original private command","clientMessageId":"cm_retained"}), idempotency_key:Some("cm_retained".into()) },
+        call: DaemonIpcCall::Enqueue { command_id:"cmd_retained".into(), kind:"harness.prompt".into(), params:serde_json::json!({"name":"retained","agentId":"a_retained","expectedSessionId":"s_old","text":"original private command","clientMessageId":"cm_retained"}), idempotency_key:Some("cm_retained".into()), retry_failed: false, },
     }).await;
     assert!(enqueue.error.is_none(), "{:?}", enqueue.error);
     state.store.identity_conn().execute_batch("UPDATE agent_runtimes SET active=0,stopped_at=2; INSERT INTO agent_runtimes (runtime_id,agent_id,harness,active,started_at) VALUES ('s_new','a_retained','other',1,2);").await.unwrap();
@@ -408,6 +408,7 @@ async fn unsupported_prompt_options_are_rejected_before_durable_enqueue() {
                     kind: nexus_store::command_kinds::harness::PROMPT.into(),
                     params,
                     idempotency_key: None,
+                    retry_failed: false,
                 },
             },
         )
@@ -486,6 +487,7 @@ async fn malformed_exact_selector_is_rejected_before_any_durable_enqueue() {
                         kind: kind.into(),
                         params,
                         idempotency_key: None,
+                        retry_failed: false,
                     },
                 },
             )
@@ -721,6 +723,7 @@ async fn gateway_transport_enqueue_returns_a_principal_bound_durable_receipt() {
                 "body": "queued while active"
             }),
             idempotency_key: Some("client-prompt-1".into()),
+            retry_failed: false,
         },
     };
 
@@ -829,6 +832,7 @@ async fn gateway_transport_principal_bypass_rejects_every_near_miss() {
                         "body": "must not enqueue"
                     }),
                     idempotency_key: None,
+                    retry_failed: false,
                 },
             },
         )
@@ -892,6 +896,7 @@ async fn session_prompt_enqueue_is_atomically_bounded_and_retry_safe() {
                 "clientMessageId": format!("cm-capacity-{target}-{index}")
             }),
             idempotency_key: Some(format!("cm-capacity-{target}-{index}")),
+            retry_failed: false,
         },
     };
 
@@ -970,6 +975,7 @@ async fn shutdown_fence_rejects_new_enqueue_before_durable_acceptance() {
                 "clientMessageId": "client-after-shutdown-fence"
             }),
             idempotency_key: Some("client-after-shutdown-fence".into()),
+            retry_failed: false,
         },
     };
 
@@ -2130,6 +2136,7 @@ async fn registered_human_command_caller_does_not_resolve_through_same_name_agen
                     "body": "human caller remains bound to its exact client-key session"
                 }),
                 idempotency_key: None,
+                retry_failed: false,
             },
         },
     )
@@ -3243,11 +3250,11 @@ async fn tier_change_applies_immediately_with_stale_client_tier_env() {
         .identity
         .register(RegisterRequest {
             agent_id: None,
-            name: Some("triage-t1261".into()),
+            name: Some("triage-ipc".into()),
             harness: hid("claude"),
-            harness_session_id: "hs_triage_t1261".into(),
+            harness_session_id: "hs_triage_ipc".into(),
             project: "default".into(),
-            client_key: "ck_triage_t1261".into(),
+            client_key: "ck_triage_ipc".into(),
             runtime_credential: None,
             tier: Tier::Agent,
             kind: Some(Kind::Agent),
@@ -3260,12 +3267,12 @@ async fn tier_change_applies_immediately_with_stale_client_tier_env() {
         .unwrap();
 
     let coordinator_caller = |env_tier: Tier| DaemonIpcCaller {
-        name: Some("triage-t1261".into()),
+        name: Some("triage-ipc".into()),
         project: "default".into(),
         session_id: Some(registered.session_id.0.clone()),
         agent_id: registered.agent_id.as_ref().map(|id| id.0.clone()),
         runtime_id: Some(registered.session_id.0.clone()),
-        client_key: Some("ck_triage_t1261".into()),
+        client_key: Some("ck_triage_ipc".into()),
         kind: Kind::Agent,
         locality: Locality::Local,
         access: None,
@@ -3274,7 +3281,7 @@ async fn tier_change_applies_immediately_with_stale_client_tier_env() {
         device_authority: None,
     };
 
-    // 1. Operator grants `admin` tier to triage-t1261.
+    // 1. Operator grants `admin` tier to triage-ipc.
     let grant_resp = daemon_ipc::handle_request(
         &state,
         "boot-token",
@@ -3287,10 +3294,11 @@ async fn tier_change_applies_immediately_with_stale_client_tier_env() {
                 command_id: "cmd_t1261_grant_admin".into(),
                 kind: nexus_store::command_kinds::admin::GRANT_TIER.into(),
                 params: serde_json::json!({
-                    "name": "triage-t1261",
+                    "name": "triage-ipc",
                     "tier": "admin",
                 }),
                 idempotency_key: None,
+                retry_failed: false,
             },
         },
     )
@@ -3358,6 +3366,7 @@ async fn tier_change_applies_immediately_with_stale_client_tier_env() {
                     "name": "t1261-created-by-admin",
                 }),
                 idempotency_key: None,
+                retry_failed: false,
             },
         },
     )
@@ -3393,10 +3402,11 @@ async fn tier_change_applies_immediately_with_stale_client_tier_env() {
                 command_id: "cmd_t1261_revoke_admin".into(),
                 kind: nexus_store::command_kinds::admin::GRANT_TIER.into(),
                 params: serde_json::json!({
-                    "name": "triage-t1261",
+                    "name": "triage-ipc",
                     "tier": "agent",
                 }),
                 idempotency_key: None,
+                retry_failed: false,
             },
         },
     )
@@ -3447,6 +3457,7 @@ async fn tier_change_applies_immediately_with_stale_client_tier_env() {
                     "name": "t1261-must-not-create",
                 }),
                 idempotency_key: None,
+                retry_failed: false,
             },
         },
     )
@@ -3481,11 +3492,11 @@ async fn owner_peer_prompt_lookup_and_reconnect_recovery_correlation() {
         .identity
         .register(RegisterRequest {
             agent_id: None,
-            name: Some("vertex-t1084".into()),
+            name: Some("vertex-ipc".into()),
             harness: hid("claude"),
-            harness_session_id: "hs_vertex_t1084".into(),
+            harness_session_id: "hs_vertex_ipc".into(),
             project: "default".into(),
-            client_key: "ck_vertex_t1084".into(),
+            client_key: "ck_vertex_ipc".into(),
             runtime_credential: None,
             tier: Tier::Agent,
             kind: Some(Kind::Agent),
@@ -3509,7 +3520,7 @@ async fn owner_peer_prompt_lookup_and_reconnect_recovery_correlation() {
         .unwrap();
 
     let owner_peer_caller = DaemonIpcCaller {
-        name: Some("owner@pop-os".into()),
+        name: Some("operator@workstation".into()),
         project: "default".into(),
         session_id: Some("peer:link1:local-operator".into()),
         agent_id: None,
@@ -3518,7 +3529,7 @@ async fn owner_peer_prompt_lookup_and_reconnect_recovery_correlation() {
         kind: Kind::Human,
         locality: Locality::Trusted,
         access: Some("peer:owner".into()),
-        principal_id: Some("peer:link1:owner".into()),
+        principal_id: Some("peer:link1:operator".into()),
         tier: Tier::Agent,
         device_authority: None,
     };
@@ -3554,13 +3565,14 @@ async fn owner_peer_prompt_lookup_and_reconnect_recovery_correlation() {
                 command_id: "cmd_t1084_peer_1".into(),
                 kind: nexus_store::command_kinds::harness::PROMPT.into(),
                 params: serde_json::json!({
-                    "name": "vertex-t1084",
+                    "name": "vertex-ipc",
                     "agentId": agent_id,
                     "expectedSessionId": session_id,
-                    "text": "helloo from pop-os",
+                    "text": "helloo from workstation",
                     "clientMessageId": "cm_t1084_peer_1",
                 }),
                 idempotency_key: Some("cm_t1084_peer_1".into()),
+                retry_failed: false,
             },
         },
     )

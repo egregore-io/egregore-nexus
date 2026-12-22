@@ -223,7 +223,9 @@ export async function currentBearer(
   if (row.metadata.rotated_at != null && !options?.allowRotatedGrace) {
     return null;
   }
-  await touchCredential(deps.db, row.credentialId, now);
+  // Best-effort `last_used_at` touch (matching `human.ts:487`): transient write-budget
+  // contention must never turn an already-verified valid bearer into a false 401.
+  await touchCredential(deps.db, row.credentialId, now).catch(() => undefined);
   return rowToPrincipal(row);
 }
 

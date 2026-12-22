@@ -115,11 +115,7 @@ fn proxy_repo_path() -> PathBuf {
     if let Ok(path) = std::env::var("NEXUS_PROXY_REPO_DIR") {
         return PathBuf::from(path);
     }
-    let worktree = PathBuf::from("/home/developer/Builds/tmp/kernel-t1010-proxy");
-    if worktree.join("bin/nexus-proxy.mjs").is_file() {
-        return worktree;
-    }
-    PathBuf::from("/home/developer/Projects/egregore-project/nexus-proxy")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../nexus-proxy")
 }
 
 fn create_private_temp_dir(prefix: &str) -> PathBuf {

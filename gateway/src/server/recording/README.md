@@ -5,6 +5,7 @@ support these explicit environment settings:
 
 | Setting | Contract |
 | --- | --- |
+| `NEXUS_RECORDING_BINARY` | Absolute path to the packaged Rust recorder. Hook recording and history reads use the same validated binary. |
 | `NEXUS_RECORDING_PYTHON` | Absolute, qualified interpreter with the recorder, SDK and compatible native wheel installed. Trusted virtualenv interpreter symlinks are supported; invocation preserves the virtualenv and uses `-I`. |
 | `NEXUS_RECORDING_ROOT` | Absolute, owner-private recording directory, without symlink components. A missing final directory may be created under a safe existing parent. |
 | `NEXUS_RECORDING_TOKEN_FILE` | Optional private regular file containing an ordinary Gateway access token. Required outside trusted local-operator mode. |

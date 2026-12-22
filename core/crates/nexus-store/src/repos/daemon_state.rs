@@ -485,6 +485,70 @@ impl<'a> DaemonState<'a> {
         self.get_raw("boot_epoch").await
     }
 
+    pub async fn upgrade_boot_epoch(&self) -> Result<Option<String>, NexusError> {
+        Ok(self
+            .get_raw("startup_revive_upgrade_boot_epoch")
+            .await?
+            .filter(|v| !v.trim().is_empty()))
+    }
+
+    pub async fn set_upgrade_boot_epoch(&self, epoch: &str, now: i64) -> Result<(), NexusError> {
+        let tx = self
+            .store
+            .begin_identity_write_txn("set_upgrade_boot_epoch")
+            .await?;
+        let res = tx
+            .execute(
+                "INSERT INTO daemon_state (key, value, updated_at) \
+                 VALUES ('startup_revive_upgrade_boot_epoch', ?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, \
+                 updated_at = excluded.updated_at",
+                params![epoch, now],
+            )
+            .await;
+        match res {
+            Ok(_) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(error) => {
+                tx.rollback(&error).await?;
+                Err(error)
+            }
+        }
+    }
+
+    pub async fn nexus_home_owner(&self) -> Result<Option<String>, NexusError> {
+        Ok(self
+            .get_raw("nexus_home_owner")
+            .await?
+            .filter(|v| !v.trim().is_empty()))
+    }
+
+    pub async fn set_nexus_home_owner(&self, home: &str, now: i64) -> Result<(), NexusError> {
+        let tx = self
+            .store
+            .begin_identity_write_txn("set_nexus_home_owner")
+            .await?;
+        let res = tx
+            .execute(
+                "INSERT INTO daemon_state (key, value, updated_at) VALUES ('nexus_home_owner', ?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![home, now],
+            )
+            .await;
+        match res {
+            Ok(_) => {
+                tx.commit().await?;
+                Ok(())
+            }
+            Err(error) => {
+                tx.rollback(&error).await?;
+                Err(error)
+            }
+        }
+    }
+
     pub async fn runtime_binding_epoch(&self, runtime_id: &str) -> Result<String, NexusError> {
         Ok(self
             .get_raw(&runtime_binding_epoch_key(runtime_id))

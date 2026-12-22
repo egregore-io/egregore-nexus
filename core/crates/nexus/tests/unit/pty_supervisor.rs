@@ -10385,12 +10385,12 @@ async fn retired_agy_input_lane_defers_untouched_messages() {
 
 #[tokio::test]
 async fn claude_owned_bus_paste_has_no_recovery_enter_before_thirty_seconds() {
-    bus_paste_recovery::t464_no_early_enter(TuiSubmitStrategy::Claude).await;
+    bus_paste_recovery::no_early_enter(TuiSubmitStrategy::Claude).await;
 }
 
 #[tokio::test]
 async fn agy_owned_bus_paste_has_no_recovery_enter_before_thirty_seconds() {
-    bus_paste_recovery::t464_no_early_enter(TuiSubmitStrategy::Antigravity).await;
+    bus_paste_recovery::no_early_enter(TuiSubmitStrategy::Antigravity).await;
 }
 
 #[tokio::test]
@@ -12192,8 +12192,8 @@ async fn option_a_legacy_adopted_host_delivers_headed_prompt_with_local_fence_an
 {
     use nexus_mux::transport::MuxListener;
     use nexus_mux::{
-        mux_socket_path, read_client_frame, write_host_frame_v1, write_manifest, ClientFrame,
-        HostFrame, MuxManifest, LEGACY_PROTOCOL_VERSION_V1,
+        mux_socket_path, read_client_frame, write_legacy_host_frame, write_manifest, ClientFrame,
+        HostFrame, MuxManifest, LEGACY_PROTOCOL_VERSION,
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -12207,10 +12207,12 @@ async fn option_a_legacy_adopted_host_delivers_headed_prompt_with_local_fence_an
         scope_unit: None,
         socket_path: socket_path.clone(),
         token: token.to_owned(),
-        protocol_version: LEGACY_PROTOCOL_VERSION_V1,
+        protocol_version: LEGACY_PROTOCOL_VERSION,
         cols: 120,
         rows: 30,
         created_at_ms: 1,
+        host_exe: None,
+        host_version: None,
     };
     write_manifest(dir.path(), &manifest).unwrap();
 
@@ -12246,11 +12248,11 @@ async fn option_a_legacy_adopted_host_delivers_headed_prompt_with_local_fence_an
         let stream = listener.accept().await.unwrap();
         let (mut r, mut w) = tokio::io::split(stream);
         let _ = read_client_frame(&mut r).await.unwrap();
-        write_host_frame_v1(
+        write_legacy_host_frame(
             &mut w,
             &HostFrame::Hello {
                 session_id: sid.into(),
-                protocol_version: LEGACY_PROTOCOL_VERSION_V1,
+                protocol_version: LEGACY_PROTOCOL_VERSION,
                 cols: 120,
                 rows: 30,
                 child_pid: Some(4801),
@@ -12260,7 +12262,7 @@ async fn option_a_legacy_adopted_host_delivers_headed_prompt_with_local_fence_an
         .await
         .unwrap();
         let mut seq = 1u64;
-        write_host_frame_v1(
+        write_legacy_host_frame(
             &mut w,
             &HostFrame::Snapshot {
                 seq,
@@ -12284,7 +12286,7 @@ async fn option_a_legacy_adopted_host_delivers_headed_prompt_with_local_fence_an
                                 let inner = String::from_utf8_lossy(&bytes[6..bytes.len() - 6]);
                                 buf.push_str(&inner);
                                 seq += 1;
-                                let _ = write_host_frame_v1(
+                                let _ = write_legacy_host_frame(
                                     &mut w,
                                     &HostFrame::Output {
                                         seq,
@@ -12297,7 +12299,7 @@ async fn option_a_legacy_adopted_host_delivers_headed_prompt_with_local_fence_an
                                 server_submitted.lock().unwrap().push(sent);
                                 server_accepted.store(true, std::sync::atomic::Ordering::SeqCst);
                                 seq += 1;
-                                let _ = write_host_frame_v1(
+                                let _ = write_legacy_host_frame(
                                     &mut w,
                                     &HostFrame::Output {
                                         seq,
@@ -12497,8 +12499,8 @@ async fn option_a_legacy_adopted_host_native_model_choice_respects_local_key_fen
     use nexus_harness_antigravity::native::transcript::parse_hook_record;
     use nexus_mux::transport::MuxListener;
     use nexus_mux::{
-        mux_socket_path, read_client_frame, write_host_frame_v1, write_manifest, ClientFrame,
-        HostFrame, MuxManifest, LEGACY_PROTOCOL_VERSION_V1,
+        mux_socket_path, read_client_frame, write_legacy_host_frame, write_manifest, ClientFrame,
+        HostFrame, MuxManifest, LEGACY_PROTOCOL_VERSION,
     };
 
     const MODEL_ROOT: &str = "conv-v1-model-switch";
@@ -12550,10 +12552,12 @@ async fn option_a_legacy_adopted_host_native_model_choice_respects_local_key_fen
             scope_unit: None,
             socket_path: socket_path.clone(),
             token: token.to_owned(),
-            protocol_version: LEGACY_PROTOCOL_VERSION_V1,
+            protocol_version: LEGACY_PROTOCOL_VERSION,
             cols: 120,
             rows: 38,
             created_at_ms: 1,
+            host_exe: None,
+            host_version: None,
         };
         write_manifest(dir.path(), &manifest).unwrap();
 
@@ -12573,11 +12577,11 @@ async fn option_a_legacy_adopted_host_native_model_choice_respects_local_key_fen
             let stream = listener.accept().await.unwrap();
             let (mut r, mut w) = tokio::io::split(stream);
             let _ = read_client_frame(&mut r).await.unwrap();
-            write_host_frame_v1(
+            write_legacy_host_frame(
                 &mut w,
                 &HostFrame::Hello {
                     session_id: sid.into(),
-                    protocol_version: LEGACY_PROTOCOL_VERSION_V1,
+                    protocol_version: LEGACY_PROTOCOL_VERSION,
                     cols: 120,
                     rows: 38,
                     child_pid: Some(4802),
@@ -12587,7 +12591,7 @@ async fn option_a_legacy_adopted_host_native_model_choice_respects_local_key_fen
             .await
             .unwrap();
             let mut seq = 1u64;
-            write_host_frame_v1(
+            write_legacy_host_frame(
                 &mut w,
                 &HostFrame::Snapshot {
                     seq,
@@ -12614,7 +12618,7 @@ async fn option_a_legacy_adopted_host_native_model_choice_respects_local_key_fen
                                         target.record_key_input();
                                     }
                                     seq += 1;
-                                    let _ = write_host_frame_v1(
+                                    let _ = write_legacy_host_frame(
                                         &mut w,
                                         &HostFrame::Output {
                                             seq,
@@ -12624,7 +12628,7 @@ async fn option_a_legacy_adopted_host_native_model_choice_respects_local_key_fen
                                     .await;
                                 } else if bytes == b"\r" {
                                     seq += 1;
-                                    let _ = write_host_frame_v1(
+                                    let _ = write_legacy_host_frame(
                                         &mut w,
                                         &HostFrame::Output {
                                             seq,
@@ -14138,6 +14142,8 @@ async fn headed_delivery_subagent_view_never_reaches_mux_fenced_or_ordinary_writ
             cols: 120,
             rows: 30,
             created_at_ms: 1,
+            host_exe: None,
+            host_version: None,
         };
         write_manifest(dir.path(), &manifest).unwrap();
 
@@ -14641,4 +14647,54 @@ fn desktop_cli_follows_verified_current_across_swaps() {
         }
     }
     assert_eq!(launch_cli("/opt/nexus/bin/nexus"), "/opt/nexus/bin/nexus");
+}
+
+#[test]
+fn identity_env_validation_requires_full_nexus_vars_and_falls_back_name_to_agent_id() {
+    let sid = SessionId("s_t1864_id_env".into());
+    let env = nexus_runtime_env_with_home(
+        &sid,
+        "a_sup_triage",
+        Some("triage"),
+        "default",
+        "ck_secret_key",
+        "claude",
+        Some("/tmp/nexus-home"),
+    );
+    validate_nexus_identity_env(&env, &sid.0, "a_sup_triage")
+        .expect("full identity env must validate cleanly");
+
+    // When name is omitted/empty, NEXUS_NAME falls back to agent_id so it is never missing.
+    let env_unnamed = nexus_runtime_env_with_home(
+        &sid,
+        "a_sup_triage",
+        None,
+        "default",
+        "ck_secret_key",
+        "claude",
+        None,
+    );
+    validate_nexus_identity_env(&env_unnamed, &sid.0, "a_sup_triage")
+        .expect("agent_id fallback must keep NEXUS_NAME populated");
+    assert_eq!(
+        env_unnamed
+            .iter()
+            .find(|(k, _)| k == "NEXUS_NAME")
+            .map(|(_, v)| v.as_str()),
+        Some("a_sup_triage")
+    );
+
+    // Dropping NEXUS_CLIENT_KEY or NEXUS_NAME must fail closed before spawn.
+    let mut incomplete = env.clone();
+    incomplete.retain(|(k, _)| k != "NEXUS_CLIENT_KEY");
+    let err = validate_nexus_identity_env(&incomplete, &sid.0, "a_sup_triage")
+        .expect_err("missing NEXUS_CLIENT_KEY must be rejected fail-closed");
+    assert!(err.contains("NEXUS_CLIENT_KEY"));
+
+    let mut wrong_session = env;
+    wrong_session.retain(|(k, _)| k != "NEXUS_SESSION_ID");
+    wrong_session.push(("NEXUS_SESSION_ID".into(), "s_other".into()));
+    let err = validate_nexus_identity_env(&wrong_session, &sid.0, "a_sup_triage")
+        .expect_err("session mismatch must be rejected fail-closed");
+    assert!(err.contains("NEXUS_SESSION_ID mismatch"));
 }

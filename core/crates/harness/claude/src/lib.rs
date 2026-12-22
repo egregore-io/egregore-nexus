@@ -176,39 +176,32 @@ impl Harness for ClaudeHarness {
         }
     }
 
-    /// Claude's transcript jsonl is keyed by the launch cwd's project slug
-    /// (`~/.claude/projects/<slug>/<sid>.jsonl`), and our streaming/observe
-    /// capture reads that file. Spawning every session in the SAME folder makes
-    /// their transcripts collide under one slug, so a fresh claude launch gets
-    /// its own private per-SESSION folder, and the folder the caller actually
-    /// wanted to work in is granted via `--add-dir <target>` instead of being
-    /// the spawn cwd.
-    ///
-    /// Resume invariant: `--resume <sid>` must reuse the session's ORIGINAL
-    /// cwd (the transcript lives under that slug), so resume launches keep the
-    /// status-quo policy (caller-provided cwd verbatim).
+    /// T-1865 Slice 2: Spawn Claude directly in the user's chosen workspace `requested_cwd`
+    /// (or a neutral non-Nexus fallback when omitted/blank — NEVER inside `agent_root` / `.nexus`).
+    /// Claude names each transcript uniquely by its own UUID and reports the exact
+    /// `transcript_path` on `SessionStart` into Claude runtime state, so concurrent sessions in
+    /// the same workspace never collide. The shared `nexus-bus` skill lives in Nexus internal
+    /// storage and is passed via `--add-dir` on both fresh and resume launches so zero files are
+    /// written into the user's workspace.
     fn launch_spec(
         &self,
-        agent_root: &str,
-        session_id: &str,
+        _agent_root: &str,
+        _session_id: &str,
         requested_cwd: Option<String>,
-        is_resume: bool,
+        _is_resume: bool,
     ) -> HarnessLaunchSpec {
-        if is_resume {
-            return HarnessLaunchSpec::status_quo(agent_root, requested_cwd);
-        }
-        // Fresh claude: private per-session folder; the target folder (if
-        // any) is granted, not inhabited.
-        let cwd = format!("{agent_root}/sessions/{session_id}");
-        let extra_args = match requested_cwd {
-            Some(target) if !target.trim().is_empty() => {
-                vec!["--add-dir".to_string(), target]
-            }
-            _ => Vec::new(),
+        let cwd = match requested_cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(target) => target.to_string(),
+            None => neutral_non_nexus_fallback_cwd(),
         };
+        let mut extra_args = Vec::new();
+        if let Some(shared_dir) = crate::skill::ensure_shared_bus_skill_dir() {
+            extra_args.push("--add-dir".to_string());
+            extra_args.push(shared_dir.to_string_lossy().into_owned());
+        }
         HarnessLaunchSpec {
             cwd,
-            private_cwd: true,
+            private_cwd: false,
             extra_args,
         }
     }
@@ -225,6 +218,29 @@ impl Harness for ClaudeHarness {
     ) -> Option<Arc<dyn nexus_harness_core::SynchronousHookTranslator>> {
         Some(native::hook_adapter::claude_synchronous_hook_translator())
     }
+}
+
+fn neutral_non_nexus_fallback_cwd() -> String {
+    let nexus_home = nexus_common::resolve_nexus_home();
+    let canon_nexus = std::fs::canonicalize(&nexus_home).unwrap_or(nexus_home);
+    let home = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+        .map(std::path::PathBuf::from);
+    if let Some(h) = home {
+        if let Ok(canon) = std::fs::canonicalize(&h) {
+            if canon.is_dir() && canon != canon_nexus && !canon.starts_with(&canon_nexus) {
+                return canon.to_string_lossy().into_owned();
+            }
+        }
+    }
+    let tmp = std::env::temp_dir();
+    if let Ok(canon) = std::fs::canonicalize(&tmp) {
+        if canon.is_dir() && canon != canon_nexus && !canon.starts_with(&canon_nexus) {
+            return canon.to_string_lossy().into_owned();
+        }
+    }
+    "/".to_string()
 }
 
 /// Detect Claude Code's "conversation held by another background session" error output (`T-1520`),

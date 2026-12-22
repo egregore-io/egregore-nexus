@@ -39,7 +39,7 @@ impl Embedder for StubEmbedder {
             .split(|c: char| !c.is_alphanumeric())
             .filter(|t| !t.is_empty())
         {
-            let h = legacyIkdpae(&token.to_ascii_lowercase());
+            let h = hash_token_fnv(&token.to_ascii_lowercase());
             let idx = (h as usize) % STUB_DIM;
             // sign from a second hash bit so distinct tokens don't all pile up positively.
             let sign = if (h >> 33) & 1 == 0 { 1.0 } else { -1.0 };
@@ -51,7 +51,7 @@ impl Embedder for StubEmbedder {
 }
 
 /// 64-bit FNV-1a hash — small, fast, deterministic, no deps.
-fn legacyIkdpae(s: &str) -> u64 {
+fn hash_token_fnv(s: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in s.as_bytes() {
         hash ^= *b as u64;

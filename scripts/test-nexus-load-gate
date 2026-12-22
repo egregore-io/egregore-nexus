@@ -308,13 +308,13 @@ class CensusTests(unittest.TestCase):
 
 class ProvisioningTests(unittest.TestCase):
     def test_endurance_default_stops_after_watchdog_without_resurrection(self):
-        source = (_PATH.parent / "nexus-v010-endurance-gate").read_text(
+        source = (_PATH.parent / "nexus-endurance-gate").read_text(
             encoding="utf-8"
         )
 
         watchdog_wait = source.index('wait "$WATCHDOG_PID"')
         restart_guard = source.index('if [ "$RUN_RESURRECTION" != 1 ]; then')
-        resurrection = source.index("nexus-v010-resurrection-gate")
+        resurrection = source.index("nexus-resurrection-gate")
 
         self.assertIn(
             "RUN_RESURRECTION=${NEXUS_ENDURANCE_RUN_RESURRECTION:-0}", source
@@ -325,7 +325,7 @@ class ProvisioningTests(unittest.TestCase):
         self.assertNotIn("--filter label=egregore-nexus-test=true", source)
 
     def test_resurrection_runner_selects_an_isolated_fixture(self):
-        source = (_PATH.parent / "nexus-v010-resurrection-run").read_text(
+        source = (_PATH.parent / "nexus-resurrection-run").read_text(
             encoding="utf-8"
         )
 
@@ -341,10 +341,10 @@ class ProvisioningTests(unittest.TestCase):
             "NEXUS_ENDURANCE_REQUIRE_HOST_CAPACITY=${NEXUS_RESURRECTION_REQUIRE_HOST_CAPACITY:-0}",
             source,
         )
-        self.assertIn('exec "$ROOT/scripts/nexus-v010-endurance-gate"', source)
+        self.assertIn('exec "$ROOT/scripts/nexus-endurance-gate"', source)
 
     def test_concurrent_fixture_has_a_fail_closed_host_capacity_gate(self):
-        source = (_PATH.parent / "nexus-v010-endurance-gate").read_text(
+        source = (_PATH.parent / "nexus-endurance-gate").read_text(
             encoding="utf-8"
         )
 
@@ -457,7 +457,7 @@ class ProvisioningTests(unittest.TestCase):
 
 class EnduranceFixtureTests(unittest.TestCase):
     def test_controller_is_explicitly_human_and_never_enters_harness_revival(self):
-        source = (_PATH.parent / "nexus-v010-endurance-gate").read_text(
+        source = (_PATH.parent / "nexus-endurance-gate").read_text(
             encoding="utf-8"
         )
 
@@ -468,7 +468,7 @@ class EnduranceFixtureTests(unittest.TestCase):
         )
 
     def test_shared_thread_fixture_names_expose_harness_and_variant(self):
-        source = (_PATH.parent / "nexus-v010-endurance-gate").read_text(
+        source = (_PATH.parent / "nexus-endurance-gate").read_text(
             encoding="utf-8"
         )
 
@@ -478,7 +478,7 @@ class EnduranceFixtureTests(unittest.TestCase):
         )
 
     def test_shared_thread_fixture_builds_the_candidate_cli_before_launch(self):
-        source = (_PATH.parent / "nexus-v010-endurance-gate").read_text(
+        source = (_PATH.parent / "nexus-endurance-gate").read_text(
             encoding="utf-8"
         )
 
@@ -487,7 +487,7 @@ class EnduranceFixtureTests(unittest.TestCase):
         self.assertLess(build, launch)
 
     def test_candidate_binary_reports_the_canonical_release_version(self):
-        source = (_PATH.parent / "nexus-v010-endurance-gate").read_text(
+        source = (_PATH.parent / "nexus-endurance-gate").read_text(
             encoding="utf-8"
         )
 
@@ -500,7 +500,7 @@ class EnduranceFixtureTests(unittest.TestCase):
         self.assertNotIn('revision $FULL_CANDIDATE', source)
 
     def test_shared_thread_fixture_starts_and_sustains_a_bounded_debate(self):
-        source = (_PATH.parent / "nexus-v010-endurance-gate").read_text(
+        source = (_PATH.parent / "nexus-endurance-gate").read_text(
             encoding="utf-8"
         )
 
@@ -512,7 +512,7 @@ class EnduranceFixtureTests(unittest.TestCase):
         self.assertNotIn("Do not answer peer posts until", source)
 
     def test_resurrection_controls_outrank_debate_traffic(self):
-        source = (_PATH.parent / "nexus-v010-endurance-gate").read_text(
+        source = (_PATH.parent / "nexus-endurance-gate").read_text(
             encoding="utf-8"
         )
 
@@ -522,7 +522,7 @@ class EnduranceFixtureTests(unittest.TestCase):
         )
 
     def test_shared_thread_fixture_assigns_balanced_randomized_thinkers(self):
-        source = (_PATH.parent / "nexus-v010-endurance-gate").read_text(
+        source = (_PATH.parent / "nexus-endurance-gate").read_text(
             encoding="utf-8"
         )
 
@@ -535,7 +535,7 @@ class EnduranceFixtureTests(unittest.TestCase):
         self.assertIn("--thinker-assignment", source)
 
     def test_shared_thread_fixture_keys_watchdog_participants_by_stable_agent_id(self):
-        source = (_PATH.parent / "nexus-v010-endurance-gate").read_text(
+        source = (_PATH.parent / "nexus-endurance-gate").read_text(
             encoding="utf-8"
         )
 
@@ -549,7 +549,7 @@ class EnduranceFixtureTests(unittest.TestCase):
         )
 
     def test_shared_thread_fixture_is_profane_and_enables_adaptive_operator_pressure(self):
-        source = (_PATH.parent / "nexus-v010-endurance-gate").read_text(
+        source = (_PATH.parent / "nexus-endurance-gate").read_text(
             encoding="utf-8"
         )
 
@@ -562,7 +562,7 @@ class EnduranceFixtureTests(unittest.TestCase):
         self.assertIn("--operator-seed", source)
 
     def test_endurance_fixture_defaults_to_the_two_cpu_eight_gib_budget(self):
-        source = (_PATH.parent / "nexus-v010-endurance-gate").read_text(
+        source = (_PATH.parent / "nexus-endurance-gate").read_text(
             encoding="utf-8"
         )
 
@@ -577,7 +577,7 @@ class EnduranceFixtureTests(unittest.TestCase):
         self.assertIn('[ "$memory" = "$EXPECTED_MEMORY_BYTES" ]', source)
 
     def test_endurance_fixture_records_exact_harness_versions(self):
-        source = (_PATH.parent / "nexus-v010-endurance-gate").read_text(
+        source = (_PATH.parent / "nexus-endurance-gate").read_text(
             encoding="utf-8"
         )
 
@@ -586,7 +586,7 @@ class EnduranceFixtureTests(unittest.TestCase):
             self.assertIn(f'capture_harness_version "{harness}"', source)
 
     def test_endurance_fixture_preserves_container_path_when_capturing_harness_versions(self):
-        source = (_PATH.parent / "nexus-v010-endurance-gate").read_text(
+        source = (_PATH.parent / "nexus-endurance-gate").read_text(
             encoding="utf-8"
         )
         capture = source.split("capture_harness_version() {", 1)[1].split("\n}\n", 1)[0]
@@ -595,7 +595,7 @@ class EnduranceFixtureTests(unittest.TestCase):
         self.assertNotIn('bash -lc', capture)
 
     def test_endurance_fixture_preflights_hermes_acp_dependencies(self):
-        source = (_PATH.parent / "nexus-v010-endurance-gate").read_text(
+        source = (_PATH.parent / "nexus-endurance-gate").read_text(
             encoding="utf-8"
         )
 
@@ -603,7 +603,7 @@ class EnduranceFixtureTests(unittest.TestCase):
         self.assertLess(source.index('hermes acp --check'), source.index('launch_one()'))
 
     def test_endurance_fixture_preserves_container_path_for_hermes_preflight(self):
-        source = (_PATH.parent / "nexus-v010-endurance-gate").read_text(
+        source = (_PATH.parent / "nexus-endurance-gate").read_text(
             encoding="utf-8"
         )
 
@@ -615,7 +615,7 @@ class EnduranceFixtureTests(unittest.TestCase):
         )
 
     def test_endurance_fixture_requires_logged_in_claude_oauth_before_launch(self):
-        source = (_PATH.parent / "nexus-v010-endurance-gate").read_text(
+        source = (_PATH.parent / "nexus-endurance-gate").read_text(
             encoding="utf-8"
         )
 
@@ -624,7 +624,7 @@ class EnduranceFixtureTests(unittest.TestCase):
         self.assertLess(source.index("claude-auth-status.json"), source.index("launch_one()"))
 
     def test_endurance_fixture_requires_a_model_completed_readiness_dm(self):
-        source = (_PATH.parent / "nexus-v010-endurance-gate").read_text(
+        source = (_PATH.parent / "nexus-endurance-gate").read_text(
             encoding="utf-8"
         )
 
@@ -635,7 +635,7 @@ class EnduranceFixtureTests(unittest.TestCase):
         self.assertIn('[ "$ready_count" -eq 12 ]', source)
 
     def test_endurance_fixture_waits_for_all_model_turns_before_thread_traffic(self):
-        source = (_PATH.parent / "nexus-v010-endurance-gate").read_text(
+        source = (_PATH.parent / "nexus-endurance-gate").read_text(
             encoding="utf-8"
         )
 

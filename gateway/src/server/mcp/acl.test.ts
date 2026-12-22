@@ -202,7 +202,7 @@ describe("MCP ACL document validation", () => {
 
   it("preview body needs acl, roles or both; roles use the subject grammar", () => {
     expect(mcpAclPreviewSchema.safeParse({}).success).toBe(false);
-    expect(mcpAclPreviewSchema.safeParse({ roles: { a_alice: "builder", a_bob: null } }).success).toBe(true);
+    expect(mcpAclPreviewSchema.safeParse({ roles: { a_alice: "builder", a_bravo: null } }).success).toBe(true);
     expect(mcpAclPreviewSchema.safeParse({ roles: { alice: "builder" } }).success).toBe(false);
     expect(mcpAclPreviewSchema.safeParse({ roles: { a_alice: "-bad" } }).success).toBe(false);
     expect(mcpAclPreviewSchema.safeParse({ acl: DEFAULT_MCP_ACL }).success).toBe(true);
@@ -237,61 +237,16 @@ async function migratedDb(): Promise<Client> {
   return db;
 }
 
-describe("Gateway-DB MCP ACL store (real migrations)", () => {
+describe("Gateway-DB MCP audit & denial store (gateway_mcp_acl retired)", () => {
   const OTHER = doc([{ subject: "group:@operators", resource: "*", actions: ["list"] }]);
 
-  it("serves the default at revision 0, bumps on PUT, refuses stale revisions and persists", async () => {
-    const db = await migratedDb();
-    try {
-      let t = 100;
-      const store = createDbMcpAclStore(() => db, { now: () => t++ });
-      expect(await store.get()).toEqual({ revision: 0, acl: DEFAULT_MCP_ACL, isDefault: true });
-      expect(await store.put(OTHER, 1, "h_op")).toEqual({ ok: false, currentRevision: 0 });
-      const first = await store.put(OTHER, 0, "h_op");
-      expect(first).toMatchObject({ ok: true, state: { revision: 1, isDefault: false, updatedBy: "h_op" } });
-      expect(await store.put(DEFAULT_MCP_ACL, 0, "h_op")).toEqual({ ok: false, currentRevision: 1 });
-      expect((await store.put(DEFAULT_MCP_ACL, 1, "human:local:default:op")).ok).toBe(true);
-
-      const reopened = createDbMcpAclStore(() => db);
-      expect(await reopened.get()).toMatchObject({ revision: 2, acl: DEFAULT_MCP_ACL, isDefault: false, updatedBy: "human:local:default:op" });
-      const audit = await reopened.audit(10);
-      expect(audit.map((a) => [a.revision, a.actor])).toEqual([[2, "human:local:default:op"], [1, "h_op"]]);
-      expect(audit[1]!.changes.length).toBeGreaterThan(0);
-      expect(audit[0]!.acl).toEqual(DEFAULT_MCP_ACL);
-      expect(await reopened.audit(1)).toHaveLength(1);
-    } finally {
-      db.close();
-    }
-  });
-
-  it("writes no audit row on a refused PUT and neither row when the audit write fails", async () => {
+  it("retires gateway_mcp_acl get/put reads and writes cleanly", async () => {
     const db = await migratedDb();
     try {
       const store = createDbMcpAclStore(() => db);
-      await store.put(OTHER, 5, "h_op");
-      expect((await db.execute("SELECT COUNT(*) AS n FROM gateway_mcp_acl_audit")).rows[0]!.n).toBe(0);
-      await db.execute("CREATE TRIGGER fail_audit BEFORE INSERT ON gateway_mcp_acl_audit BEGIN SELECT RAISE(ABORT, 'audit down'); END");
-      await expect(store.put(OTHER, 0, "h_op")).rejects.toThrow();
-      expect((await db.execute("SELECT COUNT(*) AS n FROM gateway_mcp_acl")).rows[0]!.n).toBe(0);
-      expect(await store.get()).toMatchObject({ revision: 0, isDefault: true });
-      await db.execute("DROP TRIGGER fail_audit");
-      await store.put(OTHER, 0, "h_op");
-      await db.execute("CREATE TRIGGER fail_audit BEFORE INSERT ON gateway_mcp_acl_audit BEGIN SELECT RAISE(ABORT, 'audit down'); END");
-      await expect(store.put(DEFAULT_MCP_ACL, 1, "h_op")).rejects.toThrow();
-      expect(await store.get()).toMatchObject({ revision: 1, acl: OTHER });
-      expect((await db.execute("SELECT COUNT(*) AS n FROM gateway_mcp_acl_audit")).rows[0]!.n).toBe(1);
-    } finally {
-      db.close();
-    }
-  });
-
-  it("fails closed on a stored document that no longer validates", async () => {
-    const db = await migratedDb();
-    try {
-      await db.execute("INSERT INTO gateway_mcp_acl VALUES (1, 3, '{\"version\":1,\"entries\":[{\"subject\":\"*\",\"resource\":\"*\",\"actions\":[\"call\"]}]}', 1, 'x')");
-      const store = createDbMcpAclStore(() => db);
-      await expect(store.get()).rejects.toThrow("invalid");
-      await expect(loadMcpAccess({ mcpAcl: store }, { name: "a", project: "p" })).rejects.toThrow();
+      await expect(store.get()).rejects.toThrow("retired");
+      await expect(store.put(OTHER, 0, "h_op")).rejects.toThrow("retired");
+      expect(await store.audit(10)).toEqual([]);
     } finally {
       db.close();
     }

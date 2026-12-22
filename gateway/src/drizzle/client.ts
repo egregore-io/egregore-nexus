@@ -5,11 +5,24 @@
 //
 // `schema.gen.ts` is the introspected (`drizzle-kit pull`) mirror of the
 // Rust-owned tables; in tests/dev we run the same DDL on an in-memory libSQL DB.
-import { drizzle } from "drizzle-orm/libsql/node";
+// Use `drizzle-orm/libsql/driver-core` directly instead of `drizzle-orm/libsql/node` so
+// importing `readDb()` never pulls `@libsql/client/node` (and its native libSQL addon) into
+// the headless Gateway bundle when only wrapping the daemon-IPC read client.
+import * as libsqlDriverCore from "drizzle-orm/libsql/driver-core";
+import type { LibSQLDatabase } from "drizzle-orm/libsql/driver-core";
 import type { Client } from "@libsql/client";
 
 import { schema } from "./schema.gen";
 import { createDaemonReadClient } from "@server/daemon/readClient";
+
+type ConstructLibsqlDrizzle = <TSchema extends Record<string, unknown>>(
+  client: Client,
+  config: { schema: TSchema },
+) => LibSQLDatabase<TSchema> & { $client: Client };
+
+const constructLibsqlDrizzle = (
+  libsqlDriverCore as unknown as { construct: ConstructLibsqlDrizzle }
+).construct;
 
 /** The full Drizzle DB handle bound to the introspected schema. */
 export type Db = ReturnType<typeof makeDrizzle>;
@@ -23,7 +36,7 @@ export type Db = ReturnType<typeof makeDrizzle>;
 export type ReadDb = Omit<Db, "insert" | "update" | "delete">;
 
 function makeDrizzle(client: Client) {
-  return drizzle(client, { schema });
+  return constructLibsqlDrizzle(client, { schema });
 }
 
 /**

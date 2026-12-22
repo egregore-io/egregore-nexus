@@ -916,3 +916,23 @@ async fn removal_during_prepare_revokes_original_owner_and_never_publishes_ready
     assert!(!agent.is_live(&session()));
     attached.attachment.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn ready_session_can_respawn_after_external_process_death() {
+    let agent = agent(true);
+    let life = Arc::new(Life::default());
+    assert!(matches!(
+        open(&agent, life.clone(), false).await.unwrap(),
+        InitialLaunchOpen::AwaitingAuthentication(_)
+    ));
+    assert!(!agent.can_respawn(&session()));
+    let attached = created(&agent).await;
+    attached.promotion.promote(&Guard).await.unwrap();
+    assert_eq!(agent.session_phase(&session()), Some(InitialLaunchPhase::Ready));
+    assert!(agent.is_live(&session()));
+    // Once promoted to Ready, a dead adapter must never be blocked as "retained and not Ready".
+    assert!(agent.can_respawn(&session()));
+    attached.attachment.close().await.unwrap();
+    agent.detach_session(&session(), true).await;
+    assert!(agent.can_respawn(&session()));
+}

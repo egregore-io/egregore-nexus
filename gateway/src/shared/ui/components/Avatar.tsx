@@ -15,7 +15,7 @@ export interface AvatarProps extends HTMLAttributes<HTMLSpanElement> {
   /** Display name — initials are derived from it. */
   name: string;
   /** Mark agents (vs humans) with a subtly distinct ring. */
-  kind?: "agent" | "human" | "notification" | "app";
+  kind?: "agent" | "human" | "system" | "notification" | "app";
   presence?: PresenceValue;
   size?: AvatarSize;
 }

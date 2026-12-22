@@ -184,16 +184,16 @@ async fn two_live_claude_agents_dm_and_thread_over_the_pty_bus() {
     store.migrate().await.unwrap();
     let state = AppState::wire_pty(store.clone(), &Config::default());
 
-    let sender_agent = launch_claude(&state, "alpha").await;
+    let sender_agent = launch_claude(&state, "sender_agent").await;
     let ben = launch_claude(&state, "ben").await;
 
-    // --- DM leg: alpha DMs ben. The bus delivers the rendered <nexus from=alpha …> envelope into ben's
+    // --- DM leg: sender_agent DMs ben. The bus delivers the rendered <nexus from=sender_agent …> envelope into ben's
     // real claude PTY; ben's transcript tailer projects it (as a user_input/text row) to the store.
     let dm_marker = format!("PTY-DM-{}", &nexus_common::new_session_id().0[..8]);
     let dm_body = format!("hello ben, this is an e2e DM. marker {dm_marker}");
     let _ack: nexus_contracts::Ack = call(
         &state,
-        Some(caller_for("alpha", &sender_agent)),
+        Some(caller_for("sender_agent", &sender_agent)),
         "send",
         SendRequest {
             to: SendTarget::dm_name("ben"),
@@ -208,11 +208,11 @@ async fn two_live_claude_agents_dm_and_thread_over_the_pty_bus() {
     .await;
     let (dm_seen, dm_rows) = wait_for_event(&store, &ben, &dm_marker, 60).await;
 
-    // --- Thread leg: a thread with both members; alpha posts → fans out to ben's PTY → his transcript.
+    // --- Thread leg: a thread with both members; sender_agent posts → fans out to ben's PTY → his transcript.
     let post_marker = format!("PTY-POST-{}", &nexus_common::new_session_id().0[..8]);
     let _: serde_json::Value = call(
         &state,
-        Some(caller_for("alpha", &sender_agent)),
+        Some(caller_for("sender_agent", &sender_agent)),
         "thread.new",
         CreateThreadRequest {
             name: "standup".into(),
@@ -220,10 +220,10 @@ async fn two_live_claude_agents_dm_and_thread_over_the_pty_bus() {
         },
     )
     .await;
-    for m in ["alpha", "ben"] {
+    for m in ["sender_agent", "ben"] {
         let _: serde_json::Value = call(
             &state,
-            Some(caller_for("alpha", &sender_agent)),
+            Some(caller_for("sender_agent", &sender_agent)),
             "thread.addMember",
             ThreadMemberRequest {
                 name: "standup".into(),
@@ -235,7 +235,7 @@ async fn two_live_claude_agents_dm_and_thread_over_the_pty_bus() {
     let post_body = format!("standup: what did you do? marker {post_marker}");
     let _ack: nexus_contracts::Ack = call(
         &state,
-        Some(caller_for("alpha", &sender_agent)),
+        Some(caller_for("sender_agent", &sender_agent)),
         "send",
         SendRequest {
             to: SendTarget::Post {

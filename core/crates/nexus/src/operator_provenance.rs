@@ -7,8 +7,44 @@
 //! is granted.
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use sha2::{Digest, Sha256};
 
 const MAX_ANCESTOR_DEPTH: usize = 64;
+const MAX_SCRIPT_HASH_BYTES: u64 = 16 * 1024 * 1024;
+
+const INTERACTIVE_SHELL_NAMES: &[&str] = &[
+    "bash", "zsh", "fish", "sh", "dash", "ash", "ksh", "mksh", "tcsh", "csh", "nu", "elvish",
+    "pwsh",
+];
+
+const SCRIPT_INTERPRETER_NAMES: &[&str] = &[
+    "python", "node", "nodejs", "bun", "deno", "ruby", "perl", "php", "awk", "gawk", "mawk", "lua",
+    "pwsh",
+];
+
+const INFRASTRUCTURE_PARENT_NAMES: &[&str] = &[
+    "systemd",
+    "init",
+    "kitty",
+    "alacritty",
+    "wezterm-gui",
+    "wezterm",
+    "gnome-terminal-server",
+    "gnome-terminal",
+    "konsole",
+    "xterm",
+    "foot",
+    "ghostty",
+    "tmux",
+    "tmux: server",
+    "screen",
+    "sshd",
+    "login",
+    "su",
+    "sudo",
+];
 
 /// Every transient scope Nexus creates is `nexus-<kind>-<name>-<pid>-<n>.scope`
 /// (nexus-common/nexus-pty `systemd_scope`). Any of them hosts agent code or its descendants, and
@@ -98,6 +134,53 @@ pub struct ProcessSnapshot {
     pub cgroup_text: Option<String>,
 }
 
+/// Controlling terminal & foreground process-group state for an OS process (T-1241).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessTtyInfo {
+    /// Controlling terminal device number (`0` when detached / headless / systemd service).
+    pub tty_nr: i32,
+    /// Process group ID of the calling process.
+    pub pgrp: i32,
+    /// Foreground process group ID of the controlling terminal (`<= 0` when none).
+    pub tpgid: i32,
+}
+
+impl ProcessTtyInfo {
+    pub fn has_tty(self) -> bool {
+        self.tty_nr != 0
+    }
+
+    pub fn is_foreground(self) -> bool {
+        self.tty_nr != 0 && self.tpgid > 0 && self.pgrp == self.tpgid
+    }
+}
+
+/// OS-verified peer credential summary extracted on every daemon IPC call (T-1241 Slice 1 / T-1225).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerCredentialsSummary {
+    pub pid: Option<u32>,
+    pub uid: Option<u32>,
+    pub exe: Option<String>,
+    pub comm: Option<String>,
+    pub systemd_unit: Option<String>,
+    pub cgroup_scope: Option<String>,
+    pub harness_ancestor: Option<String>,
+    pub has_tty: Option<bool>,
+    pub is_foreground_tty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_comm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_is_interactive_shell: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_sha256: Option<String>,
+    pub ancestry_pids: Vec<u32>,
+}
+
 /// Abstraction over OS process inspection so unit and socket tests can inject synthetic process
 /// trees and cgroup contents without needing root or systemd.
 pub trait ProcessProvenanceProbe: Send + Sync {
@@ -107,9 +190,38 @@ pub trait ProcessProvenanceProbe: Send + Sync {
     fn process_exe(&self, _pid: u32) -> Option<std::path::PathBuf> {
         None
     }
+    /// Resolve the working directory of `pid` (e.g. `/proc/<pid>/cwd` on Linux) for resolving
+    /// relative script arguments such as `./notify-install.sh`.
+    fn process_cwd(&self, _pid: u32) -> Option<std::path::PathBuf> {
+        None
+    }
+    /// Compute the SHA-256 hex digest of a regular script file on disk (bounded to 16 MiB).
+    fn file_sha256(&self, path: &Path) -> Option<String> {
+        compute_file_sha256(path)
+    }
+    /// Kernel process start timestamp used to defeat OS PID reuse (`start_time_ticks` on Linux,
+    /// `FILETIME` creation ticks from `GetProcessTimes` on Windows).
+    fn process_start_ticks(&self, _pid: u32) -> Option<u64> {
+        None
+    }
+    /// Controlling terminal & foreground process group state for `pid` when available on this OS.
+    fn process_tty(&self, _pid: u32) -> Option<ProcessTtyInfo> {
+        None
+    }
 }
 
-/// Default OS-backed provenance probe (`/proc` on Linux, `ps` on macOS, safe fallback elsewhere).
+/// Compute lowercase 64-hex SHA-256 for a regular file (bounded to 16 MiB).
+pub fn compute_file_sha256(path: &Path) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_SCRIPT_HASH_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let digest = Sha256::digest(&bytes);
+    Some(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Default OS-backed provenance probe (`/proc` on Linux, `ps` on macOS, Toolhelp32 on Windows).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsProcessProvenanceProbe;
 
@@ -143,6 +255,29 @@ impl ProcessProvenanceProbe for OsProcessProvenanceProbe {
             let _ = pid;
             None
         }
+    }
+
+    fn process_cwd(&self, pid: u32) -> Option<std::path::PathBuf> {
+        #[cfg(target_os = "linux")]
+        {
+            if pid == 0 {
+                return None;
+            }
+            std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+            None
+        }
+    }
+
+    fn process_start_ticks(&self, pid: u32) -> Option<u64> {
+        os_process_start_ticks(pid)
+    }
+
+    fn process_tty(&self, pid: u32) -> Option<ProcessTtyInfo> {
+        os_process_tty(pid)
     }
 }
 
@@ -218,18 +353,141 @@ fn inspect_os_process(pid: u32) -> Result<ProcessSnapshot, String> {
     })
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+fn inspect_os_process(pid: u32) -> Result<ProcessSnapshot, String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    if pid == 0 {
+        return Err("pid 0 is invalid".to_string());
+    }
+    // SAFETY: CreateToolhelp32Snapshot takes a valid flag and returns a handle we close before returning.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE || snapshot.is_null() {
+        return Err(format!(
+            "CreateToolhelp32Snapshot failed: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut found: Option<ProcessSnapshot> = None;
+    // SAFETY: `snapshot` is valid and `entry.dwSize` is initialized to the exact struct size.
+    if unsafe { Process32FirstW(snapshot, &mut entry) } != 0 {
+        loop {
+            if entry.th32ProcessID == pid {
+                let nul = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe_name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+                let comm = (!exe_name.is_empty()).then_some(exe_name.clone());
+                let cmdline = if exe_name.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![exe_name]
+                };
+                found = Some(ProcessSnapshot {
+                    pid,
+                    ppid: Some(entry.th32ParentProcessID),
+                    comm,
+                    cmdline,
+                    cgroup_text: None,
+                });
+                break;
+            }
+            if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    // SAFETY: `snapshot` was returned by CreateToolhelp32Snapshot and is closed exactly once.
+    unsafe {
+        CloseHandle(snapshot);
+    }
+    found.ok_or_else(|| format!("process {pid} not found in Windows process snapshot"))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn inspect_os_process(pid: u32) -> Result<ProcessSnapshot, String> {
     if pid == 0 {
         return Err("pid 0 is invalid".to_string());
     }
-    Ok(ProcessSnapshot {
-        pid,
-        ppid: None,
-        comm: None,
-        cmdline: Vec::new(),
-        cgroup_text: None,
-    })
+    Err(format!(
+        "process inspection unsupported on this platform for pid {pid}"
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn os_process_start_ticks(pid: u32) -> Option<u64> {
+    nexus_common::process_ids::process_identity_for_pid(pid).and_then(|id| id.start_time_ticks)
+}
+
+#[cfg(windows)]
+fn os_process_start_ticks(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: OpenProcess with query-only access; handle is checked and closed exactly once.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut kernel = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut user = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    // SAFETY: `handle` is valid and all four FILETIME pointers reference stack storage.
+    let ok =
+        unsafe { GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user) } != 0;
+    // SAFETY: `handle` is closed exactly once.
+    unsafe {
+        CloseHandle(handle);
+    }
+    if !ok {
+        return None;
+    }
+    Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn os_process_start_ticks(_pid: u32) -> Option<u64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn os_process_tty(pid: u32) -> Option<ProcessTtyInfo> {
+    if pid == 0 {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let (_, _, tty) = parse_proc_stat_fields(&stat)?;
+    Some(tty)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn os_process_tty(_pid: u32) -> Option<ProcessTtyInfo> {
+    None
 }
 
 /// Check whether the current CLI process is eligible for implicit `local-operator` fallback.
@@ -332,6 +590,354 @@ pub fn verify_pid_operator_eligibility_with_probe(
     Ok(())
 }
 
+/// Extract OS-verified peer credentials (`SO_PEERCRED` / `GetNamedPipeClientProcessId`, exe,
+/// systemd `.service`/`.timer` unit, managed `.scope`, AI harness ancestor, TTY/foreground state,
+/// and bounded ancestry chain) for T-1241 audit & provenance classification.
+pub fn extract_peer_credentials(
+    provenance: &PeerProvenance,
+    probe: &dyn ProcessProvenanceProbe,
+) -> PeerCredentialsSummary {
+    let (pid, uid) = match provenance {
+        PeerProvenance::UnixSocket { pid, uid } => (*pid, *uid),
+        PeerProvenance::WindowsNamedPipe { pid } => (*pid, None),
+        PeerProvenance::CurrentProcess => (Some(std::process::id()), probe.current_euid()),
+        PeerProvenance::Missing | PeerProvenance::Unknown | PeerProvenance::InProcessTest => {
+            return PeerCredentialsSummary::default();
+        }
+    };
+    let Some(peer_pid) = pid else {
+        return PeerCredentialsSummary {
+            pid: None,
+            uid,
+            ..Default::default()
+        };
+    };
+
+    let exe = probe
+        .process_exe(peer_pid)
+        .map(|p| p.to_string_lossy().into_owned());
+    let tty = probe.process_tty(peer_pid);
+    let mut summary = PeerCredentialsSummary {
+        pid: Some(peer_pid),
+        uid,
+        exe,
+        has_tty: tty.map(ProcessTtyInfo::has_tty),
+        is_foreground_tty: tty.map(ProcessTtyInfo::is_foreground),
+        ..Default::default()
+    };
+
+    let Ok(start) = probe.inspect_process(peer_pid) else {
+        return summary;
+    };
+    summary.comm = start.comm.clone();
+    if let Some(cgroup) = start.cgroup_text.as_deref() {
+        summary.cgroup_scope = classify_managed_scope_from_cgroup(cgroup);
+        summary.systemd_unit = classify_systemd_unit_from_cgroup(cgroup);
+    }
+    summary.harness_ancestor = classify_process_harness(start.comm.as_deref(), &start.cmdline);
+
+    // If the connecting peer itself is a script/interpreter (not the `nexus` binary), extract its
+    // script path directly from the peer process.
+    let start_cwd = probe.process_cwd(peer_pid);
+    let start_exe = summary.exe.as_deref().map(PathBuf::from);
+    if !is_nexus_cli_process(start.comm.as_deref(), &start.cmdline) {
+        summary.script_path =
+            extract_script_path_from_process(&start, start_cwd.as_deref(), start_exe.as_deref());
+    }
+
+    let mut visited = HashSet::new();
+    visited.insert(start.pid);
+    let mut next_pid = start.ppid;
+    let mut parent_checked = false;
+    let mut stop_script_walk = false;
+    for _ in 1..MAX_ANCESTOR_DEPTH {
+        let Some(cur_pid) = next_pid else {
+            break;
+        };
+        if cur_pid == 0 || !visited.insert(cur_pid) {
+            break;
+        }
+        if summary.ancestry_pids.len() < 16 {
+            summary.ancestry_pids.push(cur_pid);
+        }
+        let Ok(snapshot) = probe.inspect_process(cur_pid) else {
+            break;
+        };
+        let is_interactive_shell =
+            classify_interactive_shell(snapshot.comm.as_deref(), &snapshot.cmdline);
+        if !parent_checked {
+            parent_checked = true;
+            summary.parent_pid = Some(cur_pid);
+            summary.parent_comm = snapshot.comm.clone();
+            summary.parent_is_interactive_shell = Some(is_interactive_shell);
+        }
+        if !stop_script_walk && summary.script_path.is_none() {
+            if is_interactive_shell
+                || cur_pid == 1
+                || is_infrastructure_parent(snapshot.comm.as_deref(), &snapshot.cmdline)
+            {
+                stop_script_walk = true;
+            } else {
+                let cwd = probe.process_cwd(cur_pid);
+                let exe = probe.process_exe(cur_pid);
+                if let Some(path) =
+                    extract_script_path_from_process(&snapshot, cwd.as_deref(), exe.as_deref())
+                {
+                    summary.script_path = Some(path);
+                }
+            }
+        }
+        if summary.harness_ancestor.is_none() {
+            summary.harness_ancestor =
+                classify_process_harness(snapshot.comm.as_deref(), &snapshot.cmdline);
+        }
+        if cur_pid == 1 {
+            break;
+        }
+        next_pid = snapshot.ppid;
+    }
+
+    if let Some(path) = summary.script_path.as_deref() {
+        summary.script_sha256 = probe.file_sha256(Path::new(path));
+    }
+
+    summary
+}
+
+fn normalized_shell_basename(raw: &str) -> String {
+    let base = normalized_exec_basename(raw);
+    base.strip_prefix('-').unwrap_or(&base).to_string()
+}
+
+fn is_nexus_cli_process(comm: Option<&str>, cmdline: &[String]) -> bool {
+    let first_argv = cmdline.first().map(|s| normalized_exec_basename(s));
+    let comm_base = comm.map(normalized_exec_basename);
+    first_argv.as_deref() == Some("nexus") || comm_base.as_deref() == Some("nexus")
+}
+
+fn is_infrastructure_parent(comm: Option<&str>, cmdline: &[String]) -> bool {
+    let first_argv = cmdline.first().map(|s| normalized_shell_basename(s));
+    let comm_base = comm.map(normalized_shell_basename);
+    first_argv
+        .as_deref()
+        .is_some_and(|b| INFRASTRUCTURE_PARENT_NAMES.contains(&b))
+        || comm_base
+            .as_deref()
+            .is_some_and(|b| INFRASTRUCTURE_PARENT_NAMES.contains(&b))
+}
+
+fn is_known_shell(comm: Option<&str>, cmdline: &[String]) -> bool {
+    let first_argv = cmdline.first().map(|s| normalized_shell_basename(s));
+    let comm_base = comm.map(normalized_shell_basename);
+    first_argv
+        .as_deref()
+        .is_some_and(|b| INTERACTIVE_SHELL_NAMES.contains(&b))
+        || comm_base
+            .as_deref()
+            .is_some_and(|b| INTERACTIVE_SHELL_NAMES.contains(&b))
+}
+
+fn is_script_interpreter(basename: &str) -> bool {
+    SCRIPT_INTERPRETER_NAMES.contains(&basename) || basename.starts_with("python3")
+}
+
+/// True ONLY when a process is an interactive shell session (e.g. `-bash`, `/bin/zsh`, `fish`)
+/// with NO `-c`/`--command` flag and NO positional script file argument (T-1225).
+pub fn classify_interactive_shell(comm: Option<&str>, cmdline: &[String]) -> bool {
+    if !is_known_shell(comm, cmdline) {
+        return false;
+    }
+    if cmdline.is_empty() {
+        return false;
+    }
+    let mut skip_next = false;
+    let mut after_double_dash = false;
+    for arg in cmdline.iter().skip(1) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if after_double_dash {
+            // Any positional argument after `--` is a script path (or `-s` arg), not interactive.
+            return false;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if arg == "-c" || arg == "--command" || arg.starts_with("--command=") {
+            return false;
+        }
+        if matches!(
+            arg.as_str(),
+            "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with("--") {
+            continue;
+        }
+        if (arg.starts_with('-') || arg.starts_with('+')) && arg.len() > 1 {
+            // Combined short flags like `-lc` or `-ec` include `c` (non-interactive command).
+            if arg.starts_with('-') && arg[1..].contains('c') {
+                return false;
+            }
+            continue;
+        }
+        // Any non-option positional argument is a script file being executed by the shell.
+        return false;
+    }
+    true
+}
+
+fn extract_shell_script_arg(cmdline: &[String]) -> Option<&str> {
+    let mut skip_next = false;
+    let mut after_double_dash = false;
+    for arg in cmdline.iter().skip(1) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if after_double_dash {
+            return (!arg.is_empty() && arg != "-").then_some(arg.as_str());
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if arg == "-c" || arg == "--command" || arg.starts_with("--command=") {
+            return None;
+        }
+        if matches!(
+            arg.as_str(),
+            "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with("--") {
+            continue;
+        }
+        if (arg.starts_with('-') || arg.starts_with('+')) && arg.len() > 1 {
+            if arg.starts_with('-') && arg[1..].contains('c') {
+                return None;
+            }
+            continue;
+        }
+        return (!arg.is_empty() && arg != "-").then_some(arg.as_str());
+    }
+    None
+}
+
+fn extract_interpreter_script_arg(cmdline: &[String]) -> Option<&str> {
+    let mut skip_next = false;
+    let mut after_double_dash = false;
+    for arg in cmdline.iter().skip(1) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if after_double_dash {
+            return (!arg.is_empty() && arg != "-").then_some(arg.as_str());
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if matches!(arg.as_str(), "-c" | "-e" | "-m" | "--eval" | "--command") {
+            return None;
+        }
+        if matches!(arg.as_str(), "-W" | "-X" | "-r" | "--require" | "-I" | "-f") {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            continue;
+        }
+        return (!arg.is_empty() && arg != "-").then_some(arg.as_str());
+    }
+    None
+}
+
+fn resolve_script_candidate(raw: &str, cwd: Option<&Path>) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(dir) = cwd {
+        dir.join(path)
+    } else {
+        return Some(trimmed.to_string());
+    };
+    let resolved = std::fs::canonicalize(&abs).unwrap_or(abs);
+    Some(resolved.to_string_lossy().into_owned())
+}
+
+/// Extract the verified script or service executable path from an OS process snapshot (T-1225).
+pub fn extract_script_path_from_process(
+    snapshot: &ProcessSnapshot,
+    cwd: Option<&Path>,
+    exe: Option<&Path>,
+) -> Option<String> {
+    if is_known_shell(snapshot.comm.as_deref(), &snapshot.cmdline) {
+        let arg = extract_shell_script_arg(&snapshot.cmdline)?;
+        return resolve_script_candidate(arg, cwd);
+    }
+    let first_argv_base = snapshot.cmdline.first().map(|s| normalized_exec_basename(s));
+    let comm_base = snapshot.comm.as_deref().map(normalized_exec_basename);
+    if first_argv_base.as_deref().is_some_and(is_script_interpreter)
+        || comm_base.as_deref().is_some_and(is_script_interpreter)
+    {
+        let arg = extract_interpreter_script_arg(&snapshot.cmdline)?;
+        return resolve_script_candidate(arg, cwd);
+    }
+    if is_infrastructure_parent(snapshot.comm.as_deref(), &snapshot.cmdline)
+        || is_nexus_cli_process(snapshot.comm.as_deref(), &snapshot.cmdline)
+    {
+        return None;
+    }
+    if let Some(exe_path) = exe {
+        if exe_path.is_absolute() {
+            return Some(exe_path.to_string_lossy().into_owned());
+        }
+    }
+    snapshot
+        .cmdline
+        .first()
+        .and_then(|raw| resolve_script_candidate(raw, cwd))
+}
+
+/// Parse Linux `/proc/<pid>/stat` into `(comm, ppid, ProcessTtyInfo)`.
+pub fn parse_proc_stat_fields(stat: &str) -> Option<(String, u32, ProcessTtyInfo)> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(") ")?;
+    if close <= open {
+        return None;
+    }
+    let comm = stat[open + 1..close].to_string();
+    let after = stat.get(close + 2..)?;
+    let mut fields = after.split_whitespace();
+    let _state = fields.next()?; // field 3
+    let ppid = fields.next()?.parse::<u32>().ok()?; // field 4
+    let pgrp = fields.next()?.parse::<i32>().ok()?; // field 5
+    let _session = fields.next()?; // field 6
+    let tty_nr = fields.next()?.parse::<i32>().ok()?; // field 7
+    let tpgid = fields.next()?.parse::<i32>().ok()?; // field 8
+    Some((
+        comm,
+        ppid,
+        ProcessTtyInfo {
+            tty_nr,
+            pgrp,
+            tpgid,
+        },
+    ))
+}
+
 /// Parse Linux `/proc/<pid>/stat` into `(comm, ppid)`.
 pub fn parse_proc_stat_comm_and_ppid(stat: &str) -> Option<(String, u32)> {
     let open = stat.find('(')?;
@@ -345,6 +951,41 @@ pub fn parse_proc_stat_comm_and_ppid(stat: &str) -> Option<(String, u32)> {
     let _state = fields.next()?;
     let ppid = fields.next()?.parse::<u32>().ok()?;
     Some((comm, ppid))
+}
+
+/// Extract the innermost non-manager systemd `.service` or `.timer` unit from `/proc/<pid>/cgroup`.
+///
+/// Interactive desktop terminals under `user@1000.service/app.slice/app-gnome-kitty-10729.scope`
+/// return `None` because their innermost unit is a `.scope` (and `user@*.service` is the systemd
+/// user manager, not an application service).
+pub fn classify_systemd_unit_from_cgroup(cgroup_text: &str) -> Option<String> {
+    for line in cgroup_text.lines() {
+        let trimmed_line = line.trim();
+        if trimmed_line.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed_line.splitn(3, ':');
+        let _id = parts.next();
+        let _controllers = parts.next();
+        let Some(path) = parts.next() else {
+            continue;
+        };
+        for segment in path.split('/').rev() {
+            let segment = segment.trim();
+            if segment.is_empty() {
+                continue;
+            }
+            if segment.ends_with(".scope") {
+                break;
+            }
+            if (segment.ends_with(".service") || segment.ends_with(".timer"))
+                && !segment.starts_with("user@")
+            {
+                return Some(segment.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Parse NUL-delimited `/proc/<pid>/cmdline` bytes into an argument list.
@@ -497,9 +1138,9 @@ mod tests {
             "nexus-hermes-s_3-300-1.scope",
             "nexus-agent-s_4-400-1.scope",
         ] {
-            let legacy_cgroup = format!("12:memory:/user.slice/app.slice/{prefix}\n");
+            let cgroup_entry = format!("12:memory:/user.slice/app.slice/{prefix}\n");
             assert_eq!(
-                classify_managed_scope_from_cgroup(&legacy_cgroup).as_deref(),
+                classify_managed_scope_from_cgroup(&cgroup_entry).as_deref(),
                 Some(prefix)
             );
         }

@@ -10,9 +10,9 @@ mod unix_single_owner_guard_tests {
     use nexus_mux::transport::{probe_socket_owner, MuxListener, SocketOwnerProbe};
     use nexus_mux::{
         manifest_path, mux_socket_path, probe_canonical_owner, read_client_frame, read_manifest,
-        spawn_detached_mux_host, write_host_frame_v1, write_manifest, ClientFrame, HostFrame,
+        spawn_detached_mux_host, write_legacy_host_frame, write_manifest, ClientFrame, HostFrame,
         MuxError, MuxManifest, MuxOwnerProbe, SpawnMuxRequest, DEFAULT_COLS, DEFAULT_ROWS,
-        LEGACY_PROTOCOL_VERSION_V1, PROTOCOL_VERSION,
+        LEGACY_PROTOCOL_VERSION, PROTOCOL_VERSION,
     };
     use tempfile::TempDir;
 
@@ -33,6 +33,8 @@ mod unix_single_owner_guard_tests {
             cols: DEFAULT_COLS,
             rows: DEFAULT_ROWS,
             created_at_ms: 1,
+            host_exe: None,
+            host_version: None,
         }
     }
 
@@ -63,18 +65,18 @@ mod unix_single_owner_guard_tests {
                             match read_client_frame(&mut r).await {
                                 Ok(ClientFrame::Auth { token, .. }) => {
                                     if token != tok {
-                                        let _ = write_host_frame_v1(
+                                        let _ = write_legacy_host_frame(
                                             &mut w,
                                             &HostFrame::Error("unauthorized".into()),
                                         )
                                         .await;
                                         return;
                                     }
-                                    let _ = write_host_frame_v1(
+                                    let _ = write_legacy_host_frame(
                                         &mut w,
                                         &HostFrame::Hello {
                                             session_id: sid,
-                                            protocol_version: LEGACY_PROTOCOL_VERSION_V1,
+                                            protocol_version: LEGACY_PROTOCOL_VERSION,
                                             cols: DEFAULT_COLS,
                                             rows: DEFAULT_ROWS,
                                             child_pid: Some(4242),
@@ -82,7 +84,7 @@ mod unix_single_owner_guard_tests {
                                         },
                                     )
                                     .await;
-                                    let _ = write_host_frame_v1(
+                                    let _ = write_legacy_host_frame(
                                         &mut w,
                                         &HostFrame::Snapshot {
                                             seq: 1,
@@ -182,7 +184,7 @@ mod unix_single_owner_guard_tests {
 
         // 2. NoOwner { stale_manifest: true } when dead manifest exists; probe NEVER deletes it.
         let dead_manifest =
-            sample_manifest(&sid, &canonical_sock, "tok-dead", LEGACY_PROTOCOL_VERSION_V1);
+            sample_manifest(&sid, &canonical_sock, "tok-dead", LEGACY_PROTOCOL_VERSION);
         write_manifest(tmp.path(), &dead_manifest).unwrap();
         assert_eq!(
             probe_canonical_owner(tmp.path(), &sid, Duration::from_secs(1)).await,
@@ -208,7 +210,7 @@ mod unix_single_owner_guard_tests {
             &sid,
             &canonical_sock,
             "tok-v1-live",
-            LEGACY_PROTOCOL_VERSION_V1,
+            LEGACY_PROTOCOL_VERSION,
         );
         write_manifest(tmp.path(), &legacy_manifest).unwrap();
 
@@ -217,7 +219,7 @@ mod unix_single_owner_guard_tests {
             MuxOwnerProbe::LiveVerified { manifest, hello } => {
                 assert_eq!(manifest, legacy_manifest);
                 assert_eq!(hello.session_id, sid);
-                assert_eq!(hello.protocol_version, LEGACY_PROTOCOL_VERSION_V1);
+                assert_eq!(hello.protocol_version, LEGACY_PROTOCOL_VERSION);
                 assert!(hello.child_alive);
             }
             other => panic!("expected LiveVerified for v1 host, got {other:?}"),
@@ -228,7 +230,7 @@ mod unix_single_owner_guard_tests {
             &sid,
             &canonical_sock,
             "tok-wrong",
-            LEGACY_PROTOCOL_VERSION_V1,
+            LEGACY_PROTOCOL_VERSION,
         );
         write_manifest(tmp.path(), &bad_tok_manifest).unwrap();
         let bad_tok_probe = probe_canonical_owner(tmp.path(), &sid, Duration::from_secs(2)).await;
@@ -652,6 +654,8 @@ mod unix_single_owner_guard_tests {
             cols: DEFAULT_COLS,
             rows: DEFAULT_ROWS,
             created_at_ms: 1,
+            host_exe: None,
+            host_version: None,
         };
         let mpath = write_manifest(tmp.path(), &expected).unwrap();
         let before_bytes = std::fs::read(&mpath).unwrap();
@@ -717,6 +721,8 @@ mod unix_single_owner_guard_tests {
             cols: DEFAULT_COLS,
             rows: DEFAULT_ROWS,
             created_at_ms: 1,
+            host_exe: None,
+            host_version: None,
         };
         let mpath = write_manifest(tmp.path(), &foreign_live_manifest).unwrap();
         let probe = probe_canonical_owner(tmp.path(), &sid, Duration::from_millis(120)).await;
@@ -809,6 +815,8 @@ mod unix_single_owner_guard_tests {
             cols: DEFAULT_COLS,
             rows: DEFAULT_ROWS,
             created_at_ms: 1,
+            host_exe: None,
+            host_version: None,
         };
         let mpath = write_manifest(tmp.path(), &expected).unwrap();
         let before_bytes = std::fs::read(&mpath).unwrap();

@@ -851,4 +851,63 @@ describe("operator lifecycle idempotency", () => {
       .rejects.toMatchObject({ code: 409 });
     expect(calls).toBe(1);
   });
+
+  it("forwards retryFailed through ingressDb with the same commandId and clientMessageId while rejecting payload changes", async () => {
+    const ingressDb = createClient({ url: ":memory:" });
+    await ingressDb.execute(`CREATE TABLE IF NOT EXISTS gateway_ingress (
+      idempotency_key TEXT PRIMARY KEY,
+      command_id TEXT NOT NULL,
+      status TEXT NOT NULL,
+      request_json TEXT NOT NULL,
+      result_json TEXT,
+      error_json TEXT,
+      caller_principal_id TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    )`);
+    const seen: Array<{ commandId?: string; idempotencyKey?: string; retryFailed?: boolean }> = [];
+    let rev = 0;
+    const options: CommandIngressOptions = {
+      ingressDb,
+      genCommandId: () => "cmd_prompt_stable",
+      now: () => 2_000,
+      daemonEnqueue: async (_kind, _req, _caller, opts) => {
+        rev += 1;
+        seen.push({
+          commandId: opts.commandId,
+          idempotencyKey: opts.idempotencyKey,
+          retryFailed: opts.retryFailed,
+        });
+        return { commandId: opts.commandId, status: "pending", createdAt: 2_000, revision: rev, seq: rev };
+      },
+    };
+    const caller = localOperatorCaller();
+    const payload = { name: "triage", agentId: "a_triage", expectedSessionId: "s_triage", text: "hehllo", clientMessageId: "cm_retry_1" };
+
+    const first = await enqueueCommandIntent(COMMAND_KINDS.harnessPrompt, payload, caller, options, "cm_retry_1", false);
+    const replay = await enqueueCommandIntent(COMMAND_KINDS.harnessPrompt, payload, caller, options, "cm_retry_1", false);
+    expect(replay).toEqual(first);
+    expect(seen).toHaveLength(1);
+
+    // Explicit retry forwards retryFailed=true with the SAME stable commandId and clientMessageId.
+    const retried = await enqueueCommandIntent(COMMAND_KINDS.harnessPrompt, payload, caller, options, "cm_retry_1", true);
+    expect(retried.commandId).toBe("cmd_prompt_stable");
+    expect(retried.revision).toBe(2);
+    expect(seen).toEqual([
+      { commandId: "cmd_prompt_stable", idempotencyKey: "cm_retry_1", retryFailed: undefined },
+      { commandId: "cmd_prompt_stable", idempotencyKey: "cm_retry_1", retryFailed: true },
+    ]);
+
+    // Retrying the same clientMessageId with different text must still fail 409.
+    await expect(
+      enqueueCommandIntent(
+        COMMAND_KINDS.harnessPrompt,
+        { ...payload, text: "tampered" },
+        caller,
+        options,
+        "cm_retry_1",
+        true,
+      ),
+    ).rejects.toMatchObject({ code: 409 });
+  });
 });

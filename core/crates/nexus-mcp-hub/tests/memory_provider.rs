@@ -85,6 +85,8 @@ fn issue_local_agent_token(
                 role: "agent".into(),
                 harness: Some(harness.into()),
                 client_key: None,
+                tier: None,
+                tier_version: None,
             },
             Some("agent".into()),
             Some(tier.into()),
@@ -95,13 +97,10 @@ fn issue_local_agent_token(
         .token
 }
 
-#[tokio::test]
-async fn mcp_hub_exposes_memory_provider_to_every_local_harness_and_enforces_grants_and_identity() {
-    let hub = test_hub();
-
+async fn register_memory(hub: &Arc<McpHub>) -> Value {
     // Register dynamic `memory` provider mirroring `pact-memory-mcp`.
     let (st, _, reg) = send_req(
-        &hub,
+        hub,
         Method::POST,
         "/providers/register",
         Some("admin-secret"),
@@ -141,6 +140,117 @@ async fn mcp_hub_exposes_memory_provider_to_every_local_harness_and_enforces_gra
     )
     .await;
     assert_eq!(st, StatusCode::OK, "register memory provider failed: {reg}");
+    reg
+}
+
+async fn memory_names(hub: &Arc<McpHub>, token: &str, sid: &str, id: u64) -> Vec<String> {
+    let (status, _, response) = send_req(
+        hub,
+        Method::POST,
+        "/mcp",
+        Some(token),
+        Some(sid),
+        Some(json!({"jsonrpc":"2.0","id":id,"method":"tools/list","params":{}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut names: Vec<_> = response["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .filter(|name| name.starts_with("memory__"))
+        .map(str::to_owned)
+        .collect();
+    names.sort();
+    names
+}
+
+async fn memory_stream(hub: &Arc<McpHub>, token: &str, sid: &str) -> Body {
+    let request = Request::get("/mcp")
+        .header("authorization", format!("Bearer {token}"))
+        .header("accept", "text/event-stream")
+        .header(MCP_SESSION_HEADER, sid)
+        .body(Body::empty())
+        .unwrap();
+    let response = hub.router().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body()
+}
+
+async fn expect_catalog_change(stream: &mut Body) {
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(2), stream.frame())
+        .await
+        .expect("missing memory catalog update")
+        .unwrap()
+        .unwrap()
+        .into_data()
+        .unwrap();
+    let data = std::str::from_utf8(&frame)
+        .unwrap()
+        .trim()
+        .strip_prefix("data:")
+        .unwrap();
+    let note: Value = serde_json::from_str(data.trim()).unwrap();
+    assert_eq!(note["method"], "notifications/tools/list_changed");
+}
+
+#[tokio::test]
+async fn memory_reconnect_refreshes_existing_session_even_before_sse_attach() {
+    for late_attach in [false, true] {
+        let hub = test_hub();
+        let token = issue_local_agent_token(&hub, "a_claude", "reader", "claude", "agent");
+        let (status, headers, _) = send_req(
+            &hub,
+            Method::POST,
+            "/mcp",
+            Some(&token),
+            None,
+            Some(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let sid = headers[MCP_SESSION_HEADER].to_str().unwrap();
+        assert!(memory_names(&hub, &token, sid, 2).await.is_empty());
+        let mut stream = if late_attach {
+            None
+        } else {
+            Some(memory_stream(&hub, &token, sid).await)
+        };
+        let reg = register_memory(&hub).await;
+        if late_attach {
+            stream = Some(memory_stream(&hub, &token, sid).await);
+        }
+        let mut stream = stream.unwrap();
+        expect_catalog_change(&mut stream).await;
+        let expected = ["memory__get", "memory__search"];
+        assert_eq!(memory_names(&hub, &token, sid, 3).await, expected);
+        let (status, _, _) = send_req(
+            &hub,
+            Method::DELETE,
+            &format!(
+                "/providers/memory?registrationId={}",
+                reg["registrationId"].as_str().unwrap()
+            ),
+            reg["providerToken"].as_str(),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        expect_catalog_change(&mut stream).await;
+        assert!(memory_names(&hub, &token, sid, 4).await.is_empty());
+        register_memory(&hub).await;
+        expect_catalog_change(&mut stream).await;
+        assert_eq!(memory_names(&hub, &token, sid, 5).await, expected);
+    }
+}
+
+#[tokio::test]
+async fn mcp_hub_exposes_memory_provider_to_every_local_harness_and_enforces_grants_and_identity() {
+    let hub = test_hub();
+
+    let reg = register_memory(&hub).await;
     let provider_tok = reg["providerToken"].as_str().unwrap().to_string();
     let reg_id = reg["registrationId"].as_str().unwrap().to_string();
 
@@ -334,6 +444,7 @@ async fn mcp_hub_exposes_memory_provider_to_every_local_harness_and_enforces_gra
             target: "memory/search".into(),
             effect: GrantEffect::Deny,
             actor: "operator:p:owner".into(),
+            origin_scope: None,
             note: Some("test revoke".into()),
             expected_revision: None,
         })

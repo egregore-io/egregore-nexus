@@ -25,7 +25,7 @@ export type Block =
       output?: string;
     };
 
-export type ChipLabel = "you" | "human" | "agent" | "notification" | "app";
+export type ChipLabel = "you" | "human" | "agent" | "system" | "notification" | "app";
 
 /** One message carried inside a system row (a delivered batch), under its real sender. */
 export interface SystemItem {

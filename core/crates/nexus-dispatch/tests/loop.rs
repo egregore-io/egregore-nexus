@@ -4952,7 +4952,7 @@ async fn back_to_back_start_turn_and_native_queue_handoff_returns_idle_and_deliv
 
     let store = Arc::new(Store::open(":memory:").await.unwrap());
     store.migrate().await.unwrap();
-    let session = SessionId("s_triage_t368".into());
+    let session = SessionId("s_triage_dispatch".into());
     let exec = Arc::new(BackToBackNativeQueueExec {
         session: session.clone(),
         turn_active: AtomicBool::new(false),
@@ -6015,4 +6015,210 @@ async fn mark_batch_injecting_backfills_null_recipient_session_for_reply_context
     let rc = rc_rows.next().await.unwrap().unwrap();
     assert_eq!(rc.get::<String>(0).unwrap(), session.0);
     assert_eq!(rc.get::<String>(1).unwrap(), msg_id.0);
+}
+
+struct RevivalHoldTurnExec {
+    fail_attempts: AtomicUsize,
+    calls: AtomicUsize,
+    error_message: String,
+    error_code: i32,
+}
+
+#[async_trait]
+impl AgentTurnExecutionPort for RevivalHoldTurnExec {
+    async fn launch(&self, _req: SpawnRequest) -> Result<SpawnResponse, ContractError> {
+        unreachable!("unused in RevivalHoldTurnExec")
+    }
+
+    async fn remove(&self, _req: RemoveRequest) -> Result<RemoveResponse, ContractError> {
+        unreachable!("unused in RevivalHoldTurnExec")
+    }
+
+    async fn inject_turn(
+        &self,
+        _session: &SessionId,
+        _batch: &NexusBatch,
+    ) -> Result<(), ContractError> {
+        let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+        let remaining = self.fail_attempts.load(Ordering::SeqCst);
+        if attempt < remaining {
+            return Err(ContractError {
+                code: self.error_code,
+                message: self.error_message.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn native_binding_replaced_holds_and_redelivers_on_revival() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_t1864_replaced".into());
+    insert(&store, &dm("m_t1864_replaced", "owner", "do not drop me")).await;
+    Inbox::new(&store)
+        .enqueue(&MessageId("m_t1864_replaced".into()), &session)
+        .await
+        .unwrap();
+
+    // First attempt fails with the exact rollback incident error `[-32004] native binding was replaced`.
+    let exec = Arc::new(RevivalHoldTurnExec {
+        fail_attempts: AtomicUsize::new(1),
+        calls: AtomicUsize::new(0),
+        error_message: "native binding was replaced".into(),
+        error_code: -32004,
+    });
+    let bell = Bell::new();
+    let registry = AgentRegistry::new();
+    let cfg = Config::default();
+    let task = EventLoop::spawn(
+        session.clone(),
+        LoopDeps {
+            store: store.clone(),
+            bell: bell.clone(),
+            registry: registry.clone(),
+            turn_exec: exec.clone(),
+            events: Arc::new(RecordingSink::default()),
+            project: PROJECT.into(),
+            drain_limit: cfg.drain_limit,
+            preview_chars: cfg.msg_preview_chars,
+            completion_timeout: Duration::from_secs(5),
+            provider_limit_default_cooldown: Duration::from_secs(300),
+        },
+    );
+
+    bell.ring(&session);
+    // Wait until the first inject attempt runs and gets restored (not terminalized).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while exec.calls.load(Ordering::SeqCst) < 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(exec.calls.load(Ordering::SeqCst) >= 1);
+
+    // Must NEVER be marked error/terminal; must remain notified (held) until revival rings the bell.
+    let mut rows = store
+        .conn
+        .query(
+            "SELECT state, error_code FROM in_flight WHERE message_id = 'm_t1864_replaced'",
+            (),
+        )
+        .await
+        .unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    let state = row.get::<String>(0).unwrap();
+    let err_code = row.get::<Option<String>>(1).unwrap();
+    assert_ne!(
+        state, "error",
+        "native binding replacement must hold delivery, never settle as terminal"
+    );
+    assert_eq!(err_code, None);
+
+    // Simulate revival completing and ringing the bell -> held message redelivers automatically.
+    bell.ring(&session);
+    wait_for_delivery_state(&store, "m_t1864_replaced", "delivered").await;
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 2);
+    task.abort();
+}
+
+#[tokio::test]
+async fn runtime_unavailable_holds_and_redelivers_on_revival() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_t1864_unavail".into());
+    insert(&store, &dm("m_t1864_unavail", "owner", "hold until revived")).await;
+    Inbox::new(&store)
+        .enqueue(&MessageId("m_t1864_unavail".into()), &session)
+        .await
+        .unwrap();
+
+    let exec = Arc::new(RevivalHoldTurnExec {
+        fail_attempts: AtomicUsize::new(1),
+        calls: AtomicUsize::new(0),
+        error_message: "session is not live (no harness bound)".into(),
+        error_code: -32004,
+    });
+    let bell = Bell::new();
+    let registry = AgentRegistry::new();
+    let cfg = Config::default();
+    let task = EventLoop::spawn(
+        session.clone(),
+        LoopDeps {
+            store: store.clone(),
+            bell: bell.clone(),
+            registry: registry.clone(),
+            turn_exec: exec.clone(),
+            events: Arc::new(RecordingSink::default()),
+            project: PROJECT.into(),
+            drain_limit: cfg.drain_limit,
+            preview_chars: cfg.msg_preview_chars,
+            completion_timeout: Duration::from_secs(5),
+            provider_limit_default_cooldown: Duration::from_secs(300),
+        },
+    );
+
+    bell.ring(&session);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while exec.calls.load(Ordering::SeqCst) < 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    bell.ring(&session);
+    wait_for_delivery_state(&store, "m_t1864_unavail", "delivered").await;
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 2);
+    task.abort();
+}
+
+#[tokio::test]
+async fn delivery_uncertain_never_replays_as_held() {
+    let store = Arc::new(Store::open(":memory:").await.unwrap());
+    store.migrate().await.unwrap();
+    let session = SessionId("s_t1864_uncertain".into());
+    insert(&store, &dm("m_t1864_uncertain", "owner", "never double-paste")).await;
+    Inbox::new(&store)
+        .enqueue(&MessageId("m_t1864_uncertain".into()), &session)
+        .await
+        .unwrap();
+
+    let exec = Arc::new(RevivalHoldTurnExec {
+        fail_attempts: AtomicUsize::new(5),
+        calls: AtomicUsize::new(0),
+        error_message: "headed_delivery_uncertain: native binding was replaced after Enter".into(),
+        error_code: -32004,
+    });
+    let bell = Bell::new();
+    let registry = AgentRegistry::new();
+    let cfg = Config::default();
+    let task = EventLoop::spawn(
+        session.clone(),
+        LoopDeps {
+            store: store.clone(),
+            bell: bell.clone(),
+            registry: registry.clone(),
+            turn_exec: exec.clone(),
+            events: Arc::new(RecordingSink::default()),
+            project: PROJECT.into(),
+            drain_limit: cfg.drain_limit,
+            preview_chars: cfg.msg_preview_chars,
+            completion_timeout: Duration::from_secs(5),
+            provider_limit_default_cooldown: Duration::from_secs(300),
+        },
+    );
+
+    bell.ring(&session);
+    wait_for_delivery_state(&store, "m_t1864_uncertain", "error").await;
+    let mut rows = store
+        .conn
+        .query(
+            "SELECT error_code FROM in_flight WHERE message_id = 'm_t1864_uncertain'",
+            (),
+        )
+        .await
+        .unwrap();
+    let row = rows.next().await.unwrap().unwrap();
+    assert_eq!(
+        row.get::<Option<String>>(0).unwrap().as_deref(),
+        Some(nexus_store::repos::inbox::DELIVERY_OUTCOME_UNKNOWN_ERROR_CODE)
+    );
+    assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+    task.abort();
 }

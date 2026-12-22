@@ -14,7 +14,10 @@ use nexus_common::{now, NexusError};
 use nexus_contracts::EventSink;
 use nexus_store::{
     repos::{
-        inbox::{DeadLetterMutation, Inbox, DELIVERY_TIMEOUT_REASON, DELIVERY_TIMEOUT_TTL_MS},
+        inbox::{
+            DeadLetterMutation, Inbox, DELIVERY_TIMEOUT_REASON, DELIVERY_TIMEOUT_TTL_MS,
+            PROMPT_STEER_DLQ_TTL_MS,
+        },
         AgentRuntimes, CommandIntents, DeveloperEvents, NewDeveloperEvent, AGENT_LIFECYCLE_TOPIC,
     },
     Store,
@@ -61,11 +64,14 @@ pub struct OperationalRetentionPolicy {
     pub materializer_retention_ms: i64,
     pub interval_ms: i64,
     pub size_threshold_mb: i64,
-    /// Delivery TTL before an undelivered `in_flight` row is dead-lettered
-    /// (`NEXUS_DELIVERY_TTL_MS`). Defaults to [`DELIVERY_TIMEOUT_TTL_MS`] (30 min);
-    /// values `<= 0` or unparsable keep the default. Override exists for the
-    /// load-regression gate, which needs the TTL→DLQ path observable in minutes.
+    /// Delivery TTL before an undelivered `in_flight` bus message (DM, thread post, notification)
+    /// is dead-lettered (`NEXUS_DELIVERY_TTL_MS`). Defaults to [`DELIVERY_TIMEOUT_TTL_MS`] (24h);
+    /// values `<= 0` or unparsable keep the default.
     pub delivery_timeout_ttl_ms: i64,
+    /// TTL before an undelivered session chat prompt or steer (`harness.prompt` / `harness.steer`)
+    /// is moved to the DLQ (`NEXUS_PROMPT_STEER_DLQ_TTL_MS`). Defaults to
+    /// [`PROMPT_STEER_DLQ_TTL_MS`] (1h); values `<= 0` or unparsable keep the default.
+    pub prompt_steer_dlq_ttl_ms: i64,
     /// Cadence of the delivery-timeout sweep (`NEXUS_DELIVERY_SWEEP_INTERVAL_MS`).
     /// Defaults to 60s; same fallback rules as the TTL. Gate-only knob.
     pub delivery_sweep_interval_ms: i64,
@@ -160,7 +166,7 @@ impl RetentionSweep {
 }
 
 impl OperationalRetentionPolicy {
-    fn from_state(state: &AppState) -> Self {
+    pub(crate) fn from_state(state: &AppState) -> Self {
         Self {
             retention_ms: state.command_intent_retention_ms(),
             materializer_retention_ms: materializer_retention_from_env(
@@ -173,6 +179,12 @@ impl OperationalRetentionPolicy {
             delivery_timeout_ttl_ms: env_ms_or(
                 std::env::var("NEXUS_DELIVERY_TTL_MS").ok().as_deref(),
                 DELIVERY_TIMEOUT_TTL_MS,
+            ),
+            prompt_steer_dlq_ttl_ms: env_ms_or(
+                std::env::var("NEXUS_PROMPT_STEER_DLQ_TTL_MS")
+                    .ok()
+                    .as_deref(),
+                PROMPT_STEER_DLQ_TTL_MS,
             ),
             delivery_sweep_interval_ms: env_ms_or(
                 std::env::var("NEXUS_DELIVERY_SWEEP_INTERVAL_MS")
@@ -434,6 +446,29 @@ async fn reap_operational_tables_with_presence(
         None => dead_letter_delivery_timeouts(store, ts, policy.delivery_timeout_ttl_ms).await?,
     };
     sweep.delivery_timeouts = delivery_timeouts.count;
+
+    // Reconcile undeliverable `harness.prompt` / `harness.steer` rows into the existing DLQ
+    // before clearing orphaned initial prompts so days-old steers never fire late.
+    let dead_lettered_prompts = CommandIntents::new(store)
+        .dead_letter_undeliverable_prompt_steers(ts, policy.prompt_steer_dlq_ttl_ms)
+        .await?;
+    if !dead_lettered_prompts.is_empty() {
+        tracing::warn!(
+            target: "nexus::retention",
+            dead_lettered_prompts = dead_lettered_prompts.len(),
+            "retention sweep moved undeliverable prompt/steer intent(s) to DLQ"
+        );
+    }
+    let orphaned_initial_prompts = nexus_store::repos::InitialPromptDeliveries::new(store)
+        .fail_orphaned_for_stopped_runtimes(ts)
+        .await?;
+    if orphaned_initial_prompts > 0 {
+        tracing::warn!(
+            target: "nexus::retention",
+            orphaned_initial_prompts,
+            "retention sweep marked orphaned pending initial_prompt_deliveries failed (runtime_stopped)"
+        );
+    }
 
     sweep.initial_prompt_deliveries = store
         .identity_conn()
@@ -888,6 +923,7 @@ mod tests {
             size_threshold_mb: 0,
             materializer_retention_ms: 0,
             delivery_timeout_ttl_ms: DELIVERY_TIMEOUT_TTL_MS,
+            prompt_steer_dlq_ttl_ms: PROMPT_STEER_DLQ_TTL_MS,
             delivery_sweep_interval_ms: 5_000,
             subscription_next_retention_ms: 0,
         };
@@ -929,6 +965,7 @@ mod tests {
             size_threshold_mb: 0,
             materializer_retention_ms: 0,
             delivery_timeout_ttl_ms: DELIVERY_TIMEOUT_TTL_MS,
+            prompt_steer_dlq_ttl_ms: PROMPT_STEER_DLQ_TTL_MS,
             delivery_sweep_interval_ms: DELIVERY_TIMEOUT_SWEEP_INTERVAL_MS,
             subscription_next_retention_ms: 0,
         };
@@ -945,6 +982,7 @@ mod tests {
             size_threshold_mb: 0,
             materializer_retention_ms: 100,
             delivery_timeout_ttl_ms: DELIVERY_TIMEOUT_TTL_MS,
+            prompt_steer_dlq_ttl_ms: PROMPT_STEER_DLQ_TTL_MS,
             delivery_sweep_interval_ms: DELIVERY_TIMEOUT_SWEEP_INTERVAL_MS,
             subscription_next_retention_ms: 0,
         };
@@ -1039,6 +1077,7 @@ mod tests {
             size_threshold_mb: 1,
             materializer_retention_ms: 0,
             delivery_timeout_ttl_ms: DELIVERY_TIMEOUT_TTL_MS,
+            prompt_steer_dlq_ttl_ms: PROMPT_STEER_DLQ_TTL_MS,
             delivery_sweep_interval_ms: DELIVERY_TIMEOUT_SWEEP_INTERVAL_MS,
             subscription_next_retention_ms: 0,
         };
@@ -1205,6 +1244,7 @@ mod tests {
             size_threshold_mb: 1_024,
             materializer_retention_ms: 0,
             delivery_timeout_ttl_ms: DELIVERY_TIMEOUT_TTL_MS,
+            prompt_steer_dlq_ttl_ms: PROMPT_STEER_DLQ_TTL_MS,
             delivery_sweep_interval_ms: DELIVERY_TIMEOUT_SWEEP_INTERVAL_MS,
             subscription_next_retention_ms: 0,
         };
@@ -1341,6 +1381,7 @@ mod tests {
             size_threshold_mb: 1_024,
             materializer_retention_ms: 0,
             delivery_timeout_ttl_ms: DELIVERY_TIMEOUT_TTL_MS,
+            prompt_steer_dlq_ttl_ms: PROMPT_STEER_DLQ_TTL_MS,
             delivery_sweep_interval_ms: DELIVERY_TIMEOUT_SWEEP_INTERVAL_MS,
             subscription_next_retention_ms: 0,
         };

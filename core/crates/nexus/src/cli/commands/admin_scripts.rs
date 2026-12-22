@@ -1,11 +1,11 @@
 //! `nexus admin scripts list|show|revoke|restore`: operator control over the SDK system
-//! identities of your scripts (Owner 12-10: script management lives under `nexus admin scripts`).
+//! identities of your scripts (script management lives under `nexus admin scripts`).
 //!
 //! A thin expression of the slice-1 daemon IPC methods (`local.system.*`); the Gateway routes
 //! under `/api/v1/system-identities` call the very same methods. `ensure` belongs to the SDK and
 //! is deliberately not exposed here.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -17,16 +17,41 @@ use serde_json::{json, Value};
 
 use crate::cli::render;
 
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct AdminScriptsArgs {
+    /// Register one or more existing scripts (path + content hash) as system identities (T-1225).
+    /// Shorthand equivalent of `nexus admin scripts register <paths...>`.
+    #[arg(long = "register", num_args = 1.., value_name = "PATH")]
+    pub register: Vec<PathBuf>,
+    /// Optional friendly system identity name when registering a single script with `--register`.
+    #[arg(long = "name")]
+    pub name: Option<String>,
+    #[command(subcommand)]
+    pub cmd: Option<ScriptsCmd>,
+}
+
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum ScriptsCmd {
     /// List the system identities you own.
     List,
     /// Show one system identity with its recent activity.
     Show(ScriptNameArgs),
+    /// Register one or more existing scripts (path + content hash) as system identities (T-1225).
+    Register(ScriptRegisterArgs),
     /// Revoke a system identity's credentials (its script stops being able to act).
     Revoke(ScriptNameArgs),
     /// Restore a revoked system identity (its script re-registers on next run).
     Restore(ScriptNameArgs),
+}
+
+#[derive(Args, Debug, Clone, PartialEq, Eq)]
+pub struct ScriptRegisterArgs {
+    /// Optional friendly system identity name (valid when registering a single script).
+    #[arg(long)]
+    pub name: Option<String>,
+    /// One or more script paths to register.
+    #[arg(required = true, num_args = 1..)]
+    pub paths: Vec<PathBuf>,
 }
 
 #[derive(Args, Debug, Clone, PartialEq, Eq)]
@@ -35,14 +60,41 @@ pub struct ScriptNameArgs {
     pub name: String,
 }
 
-/// The daemon IPC method and params a command maps to.
+/// The daemon IPC method and params a single-call command maps to.
 pub fn method_and_params(cmd: &ScriptsCmd) -> (&'static str, Value) {
     match cmd {
         ScriptsCmd::List => ("local.system.list", Value::Null),
         ScriptsCmd::Show(a) => ("local.system.show", json!({"name": a.name})),
+        ScriptsCmd::Register(_) => ("local.system.register", Value::Null),
         ScriptsCmd::Revoke(a) => ("local.system.revoke", json!({"name": a.name})),
         ScriptsCmd::Restore(a) => ("local.system.restore", json!({"name": a.name})),
     }
+}
+
+fn build_register_params(path: &Path, name: Option<&str>) -> Result<Value, ContractError> {
+    let canonical = std::fs::canonicalize(path).map_err(|error| ContractError {
+        code: codes::INVALID_PARAMS,
+        message: format!("cannot resolve script path {}: {error}", path.display()),
+    })?;
+    let sha256 = crate::operator_provenance::compute_file_sha256(&canonical).ok_or_else(|| {
+        ContractError {
+            code: codes::INVALID_PARAMS,
+            message: format!(
+                "script path {} is not a readable regular file (max 16 MiB)",
+                canonical.display()
+            ),
+        }
+    })?;
+    let mut params = json!({
+        "fingerprint": {
+            "path": canonical.to_string_lossy(),
+            "sha256": sha256,
+        }
+    });
+    if let Some(n) = name.map(str::trim).filter(|s| !s.is_empty()) {
+        params["name"] = Value::String(n.to_string());
+    }
+    Ok(params)
 }
 
 fn refuse(message: impl Into<String>) -> ContractError {
@@ -69,11 +121,11 @@ pub fn require_operator_shell() -> Result<(), ContractError> {
         .map_err(|denial| refuse(denial.message()))
 }
 
-/// Call the daemon as the local operator without re-checking the shell (the daemon still
-/// verifies the caller). Public for tests; the CLI path is [`execute`].
-#[doc(hidden)]
-pub async fn execute_as_operator(home: &Path, cmd: &ScriptsCmd) -> Result<Value, ContractError> {
-    let (method, params) = method_and_params(cmd);
+async fn call_system_method(
+    home: &Path,
+    method: &str,
+    params: Value,
+) -> Result<Value, ContractError> {
     let response = crate::daemon::daemon_ipc::call_daemon_ipc(
         home,
         DaemonIpcRequest {
@@ -100,6 +152,38 @@ pub async fn execute_as_operator(home: &Path, cmd: &ScriptsCmd) -> Result<Value,
         });
     }
     Ok(response.result.unwrap_or(Value::Null))
+}
+
+/// Call the daemon as the local operator without re-checking the shell (the daemon still
+/// verifies the caller). Public for tests; the CLI path is [`execute`].
+#[doc(hidden)]
+pub async fn execute_as_operator(home: &Path, cmd: &ScriptsCmd) -> Result<Value, ContractError> {
+    if let ScriptsCmd::Register(args) = cmd {
+        if args.paths.is_empty() {
+            return Err(ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "at least one script path is required".into(),
+            });
+        }
+        if args.name.is_some() && args.paths.len() > 1 {
+            return Err(ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "--name can only be used when registering a single script".into(),
+            });
+        }
+        let mut results = Vec::with_capacity(args.paths.len());
+        for path in &args.paths {
+            let params = build_register_params(path, args.name.as_deref())?;
+            results.push(call_system_method(home, "local.system.register", params).await?);
+        }
+        return Ok(if results.len() == 1 {
+            results.into_iter().next().unwrap_or(Value::Null)
+        } else {
+            Value::Array(results)
+        });
+    }
+    let (method, params) = method_and_params(cmd);
+    call_system_method(home, method, params).await
 }
 
 /// Operator-gated daemon call.
@@ -179,9 +263,19 @@ pub fn render(cmd: &ScriptsCmd, value: &Value) -> String {
         ScriptsCmd::Show(_) => {
             let fingerprint = value.get("fingerprint").cloned().unwrap_or(Value::Null);
             let mut out = format!(
-                "{}  [{}]\nowner:     {}\nscript:    {}\nsha256:    {}\ncreated:   {}\nlast seen: {}",
+                "{}  [{}{}{}]\nowner:     {}\nscript:    {}\nsha256:    {}\ncreated:   {}\nlast seen: {}",
                 text(value, "name"),
                 text(value, "state"),
+                if value.get("registrationMode").and_then(Value::as_str) == Some("auto") {
+                    ", auto"
+                } else {
+                    ""
+                },
+                if value.get("contentChanged").and_then(Value::as_bool) == Some(true) {
+                    ", content changed"
+                } else {
+                    ""
+                },
                 text(value, "owner"),
                 text(&fingerprint, "path"),
                 text(&fingerprint, "sha256"),
@@ -200,6 +294,25 @@ pub fn render(cmd: &ScriptsCmd, value: &Value) -> String {
                 }
             }
             out
+        }
+        ScriptsCmd::Register(_) => {
+            let items: Vec<&Value> = match value {
+                Value::Array(arr) => arr.iter().collect(),
+                single => vec![single],
+            };
+            items
+                .into_iter()
+                .map(|row| {
+                    let fp = row.get("fingerprint").cloned().unwrap_or(Value::Null);
+                    format!(
+                        "registered {} ({} sha256={})",
+                        text(row, "name"),
+                        text(&fp, "path"),
+                        text(&fp, "sha256"),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
         }
         ScriptsCmd::Revoke(_) => {
             let count = value
@@ -221,8 +334,190 @@ pub fn render(cmd: &ScriptsCmd, value: &Value) -> String {
     }
 }
 
+pub fn resolve_admin_scripts_cmd(args: AdminScriptsArgs) -> Result<ScriptsCmd, ContractError> {
+    if !args.register.is_empty() {
+        if args.cmd.is_some() {
+            return Err(ContractError {
+                code: codes::INVALID_PARAMS,
+                message: "cannot combine --register with a scripts subcommand".into(),
+            });
+        }
+        return Ok(ScriptsCmd::Register(ScriptRegisterArgs {
+            name: args.name,
+            paths: args.register,
+        }));
+    }
+    args.cmd.ok_or_else(|| ContractError {
+        code: codes::INVALID_PARAMS,
+        message: "specify a scripts subcommand (list|show|register|revoke|restore) or --register <path>...".into(),
+    })
+}
+
+pub async fn run_args(args: AdminScriptsArgs, json: bool) -> ExitCode {
+    match resolve_admin_scripts_cmd(args) {
+        Ok(cmd) => run(cmd, json).await,
+        Err(err) => render::finish_with::<Value>(Err(err), json, |_| String::new()),
+    }
+}
+
 pub async fn run(cmd: ScriptsCmd, json: bool) -> ExitCode {
     let home = crate::daemon::lifecycle::nexus_home();
     let result = execute(&home, &cmd).await;
     render::finish_with(result, json, |value| render(&cmd, value))
+}
+
+/// Read-only `nexus admin identity-audit [--limit N]` (T-1241 Slice 3).
+/// Operator-only: refuses agent shells before any daemon IPC call and never mutates policy.
+pub async fn run_identity_audit(limit: usize, json: bool) -> ExitCode {
+    let home = crate::daemon::lifecycle::nexus_home();
+    let result = execute_identity_audit(&home, limit).await;
+    render::finish_with(result, json, render_identity_audit)
+}
+
+pub async fn run_catalog_refresh(
+    harness: String,
+    account: Option<String>,
+    json: bool,
+) -> ExitCode {
+    let home = crate::daemon::lifecycle::nexus_home();
+    let result = execute_catalog_refresh(&home, &harness, account.as_deref()).await;
+    render::finish_with(result, json, |value| {
+        format!(
+            "refreshed {} catalog (version={}, account={}, options={})",
+            value["harness"].as_str().unwrap_or("claude"),
+            value["claudeVersion"].as_str().unwrap_or("unknown"),
+            value["accountKey"].as_str().unwrap_or("host"),
+            value["optionCount"].as_u64().unwrap_or(0),
+        )
+    })
+}
+
+pub async fn execute_catalog_refresh(
+    home: &Path,
+    harness: &str,
+    account: Option<&str>,
+) -> Result<Value, ContractError> {
+    require_operator_shell()?;
+    let response = crate::daemon::daemon_ipc::call_daemon_ipc(
+        home,
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: String::new(),
+            request_id: format!("catalog-refresh-{}", uuid::Uuid::new_v4()),
+            caller: Some(crate::local_operator::local_operator_ipc_caller("default")),
+            call: DaemonIpcCall::Query {
+                method: "admin.catalog.refresh".into(),
+                params: json!({
+                    "harness": harness,
+                    "account": account,
+                }),
+            },
+        },
+        Duration::from_secs(20),
+    )
+    .await
+    .map_err(|err| ContractError {
+        code: codes::INTERNAL_ERROR,
+        message: format!("daemon IPC failed: {err}"),
+    })?;
+    if let Some(err) = response.error {
+        return Err(ContractError {
+            code: err.code,
+            message: err.message,
+        });
+    }
+    Ok(response.result.unwrap_or(Value::Null))
+}
+
+pub async fn execute_identity_audit(home: &Path, limit: usize) -> Result<Value, ContractError> {
+    require_operator_shell()?;
+    let response = crate::daemon::daemon_ipc::call_daemon_ipc(
+        home,
+        DaemonIpcRequest {
+            version: DAEMON_IPC_PROTOCOL_VERSION,
+            token: String::new(),
+            request_id: format!("identity-audit-{}", uuid::Uuid::new_v4()),
+            caller: Some(crate::local_operator::local_operator_ipc_caller("default")),
+            call: DaemonIpcCall::Query {
+                method: "local.auth.identity_audit".into(),
+                params: json!({ "limit": limit }),
+            },
+        },
+        Duration::from_secs(10),
+    )
+    .await
+    .map_err(|error| ContractError {
+        code: codes::INTERNAL_ERROR,
+        message: format!("daemon unavailable: {error}"),
+    })?;
+    if let Some(error) = response.error {
+        return Err(ContractError {
+            code: error.code,
+            message: error.message,
+        });
+    }
+    response.result.ok_or_else(|| ContractError {
+        code: codes::INTERNAL_ERROR,
+        message: "daemon returned empty local.auth.identity_audit payload".into(),
+    })
+}
+
+fn render_identity_audit(value: &Value) -> String {
+    let policy = value.get("policy").unwrap_or(&Value::Null);
+    let counts = value.get("counts").unwrap_or(&Value::Null);
+    let active_keys = value
+        .get("activeSessionKeys")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let tracked_roots = value
+        .get("trackedRootProcesses")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let flag = |key: &str| {
+        if policy.get(key).and_then(Value::as_bool).unwrap_or(false) {
+            "ON"
+        } else {
+            "off (log-only)"
+        }
+    };
+    let count = |key: &str| counts.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let mut out = format!(
+        "T-1241 Process Identity Policy:\n  enforceProcessAncestry: {}\n  enforceSessionKeyProof: {}\n  enforceOperatorTty:     {}\n  enforceProvenanceKind:  {}\nActive session keys: {}  Tracked root processes: {}\nAudit counts: would_deny={}  denied={}  provenance_would_change={}  provenance_enforced={}",
+        flag("enforceProcessAncestry"),
+        flag("enforceSessionKeyProof"),
+        flag("enforceOperatorTty"),
+        flag("enforceProvenanceKind"),
+        active_keys,
+        tracked_roots,
+        count("wouldDeny"),
+        count("denied"),
+        count("provenanceWouldChange"),
+        count("provenanceEnforced"),
+    );
+    let events = value
+        .get("events")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if events.is_empty() {
+        out.push_str("\nRecent events: none");
+    } else {
+        out.push_str(&format!("\nRecent events ({}):", events.len()));
+        for ev in &events {
+            let kind = text(ev, "eventKind");
+            let gap = text(ev, "gap");
+            let reason = text(ev, "reason");
+            let method = text(ev, "method");
+            let verified = text(ev, "verifiedKind");
+            let unit = ev
+                .get("peer")
+                .and_then(|p| p.get("systemdUnit"))
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            out.push_str(&format!(
+                "\n  [{kind}] gap={gap} reason={reason} verified={verified} unit={unit} method={method}"
+            ));
+        }
+    }
+    out
 }

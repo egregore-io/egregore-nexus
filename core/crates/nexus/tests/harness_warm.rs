@@ -365,6 +365,8 @@ async fn seed_stable_agent_pending_row(store: Arc<Store>, message_id: MessageId)
                 kind: Kind::Human,
                 locality: Default::default(),
                 access: None,
+                via: None,
+                node: None,
                 thread: None,
                 topic: None,
                 stamp: None,

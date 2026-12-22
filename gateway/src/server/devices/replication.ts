@@ -142,7 +142,7 @@ export async function exportOwnerDevicesSnapshot(db: Client): Promise<OwnerDevic
 
 /**
  * Monotonic CRDT merge of replicated owner credentials & revocations from an Owner-linked Gateway:
- * - New `deviceId`: inserts verbatim so Owner's single passkey enrolment works across all owned Gateways.
+ * - New `deviceId`: inserts verbatim so The single passkey enrolment works across all owned Gateways.
  * - Existing `deviceId`: higher `(keyEpoch, grantRevision)` wins; `"revoked"` is strictly sticky
  *   against equal or lower revisions and immediately revokes all active local `gateway_device_sessions`.
  */

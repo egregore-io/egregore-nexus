@@ -832,6 +832,20 @@ pub async fn ensure_managed_proxy_provisioned(
 
     // Respect external operator grants or explicit non-managed revocations.
     if let Some(ref active) = active_grant {
+        if !crate::daemon::home_isolation::grant_belongs_to_nexus_home(active, &nexus_home) {
+            tracing::error!(
+                target: "nexus::proxy",
+                event = "proxy.supervisor.foreign_grant_refused",
+                grant_id = %active.grant_id,
+                nexus_home = %nexus_home.display(),
+                "refusing to adopt or contact proxy grant pointing outside this NEXUS_HOME"
+            );
+            return Err(format!(
+                "active proxy grant '{}' points outside NEXUS_HOME '{}'",
+                active.grant_id,
+                nexus_home.display()
+            ));
+        }
         let is_ours = existing_marker
             .as_ref()
             .is_some_and(|m| m.grant_id == active.grant_id);
@@ -1157,6 +1171,9 @@ pub async fn spawn_proxy_supervisor(
     let (ready_tx, ready_rx) = oneshot::channel();
     let sup_provisioned = provisioned.clone();
 
+    // Signal that the proxy supervisor is now spawning so the revive readiness clock starts
+    // strictly after proxy spawn (never during earlier plugin `on-enable` hooks).
+    state.mark_proxy_boot_spawned();
     let task = tokio::spawn(async move {
         run_supervisor_loop(state, sup_provisioned, shutdown_rx, Some(ready_tx)).await;
     });

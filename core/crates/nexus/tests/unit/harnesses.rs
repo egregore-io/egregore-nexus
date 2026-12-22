@@ -83,6 +83,15 @@ struct AgyState {
     /// Let a returned-composer submit echo arrive after the fenced writer returns, as the
     /// external native process does (Stop admission holds the native fact lock during enqueue).
     defer_submit_echo: bool,
+    /// Simulate an idle Ink/React `agy` TUI after restart: hides the hardware cursor (`?25l`)
+    /// and omits the software inverse-video cursor cell until refocused/redrawn (T-1856).
+    hidden_cursor_no_inverse: bool,
+    /// When `true`, receiving DECSET 1004 FocusIn (`\x1b[I`) restores the software inverse-video
+    /// cursor; when `false`, FocusIn is ignored so only a SIGWINCH resize restores focus.
+    refocus_on_focus_in: bool,
+    /// When `true`, receiving `resize()` restores the software inverse-video cursor.
+    refocus_on_resize: bool,
+    focus_in_writes: usize,
     hide_composer: bool,
     hide_composer_on_escape: bool,
 }
@@ -202,8 +211,15 @@ impl FakeAgy {
                 })
                 .collect(),
         };
-        for (prefix, line) in display_lines {
-            frame.push_str(&format!("{prefix}{line}\r\n"));
+        for (index, (prefix, line)) in display_lines.into_iter().enumerate() {
+            if !state.hidden_cursor_no_inverse
+                && index == 0
+                && (state.refocus_on_focus_in || state.refocus_on_resize)
+            {
+                frame.push_str(&format!("{prefix}{line}\x1b[7m \x1b[27m\r\n"));
+            } else {
+                frame.push_str(&format!("{prefix}{line}\r\n"));
+            }
             let width = line.chars().count() + 2;
             let wrapped = (width - 1) / cols;
             cursor_row = row + wrapped;
@@ -221,13 +237,19 @@ impl FakeAgy {
             }
         }
         if state.dialog {
-            frame.push_str(&format!("\r\n{T544_DIALOG}\r\n   1. Allow\r\n   2. Deny"));
+            frame.push_str(&format!("\r\n{DIALOG}\r\n   1. Allow\r\n   2. Deny"));
         }
         if state.cursor_away {
             cursor_row = row + 1;
             cursor_col = 1;
         }
-        frame.push_str(&format!("\x1b[{cursor_row};{cursor_col}H"));
+        if state.hidden_cursor_no_inverse || state.refocus_on_focus_in || state.refocus_on_resize {
+            frame.push_str("\x1b[?25l");
+            frame.push_str(&format!("\x1b[{};1H", row + 1));
+        } else {
+            frame.push_str("\x1b[?25h");
+            frame.push_str(&format!("\x1b[{cursor_row};{cursor_col}H"));
+        }
         frame
     }
 
@@ -305,6 +327,13 @@ impl nexus_pty::TerminalWriter for FakeAgy {
         }
         let mut submitted = None;
         match bytes {
+            b"\x1b[I" => {
+                let mut state = self.state.lock().unwrap();
+                state.focus_in_writes += 1;
+                if state.refocus_on_focus_in {
+                    state.hidden_cursor_no_inverse = false;
+                }
+            }
             b"\x1b" => {
                 let mut state = self.state.lock().unwrap();
                 if state.hide_composer_on_escape {
@@ -362,6 +391,18 @@ impl TerminalBackend for FakeAgyTerminal {
     }
     fn resize(&self, _: u16, _: u16) -> Result<(), String> {
         self.0.resizes.fetch_add(1, Ordering::SeqCst);
+        let repainted = {
+            let mut state = self.0.state.lock().unwrap();
+            if state.refocus_on_resize && state.hidden_cursor_no_inverse {
+                state.hidden_cursor_no_inverse = false;
+                true
+            } else {
+                false
+            }
+        };
+        if repainted {
+            self.0.paint();
+        }
         Ok(())
     }
     fn current_size(&self) -> Option<(u16, u16)> {
@@ -1140,7 +1181,7 @@ async fn agy_stop_waits_across_absent_and_incoherent_redraw_until_exact_composer
     for incoherent in [false, true] {
         let mut rig = agy_rig(true, &["owned queued agy input"]).await;
         let epoch_control = if incoherent {
-            let (screen, epoch, tx) = super::t539_delivery::t963_epoch_screen(
+            let (screen, epoch, tx) = super::delivery::epoch_screen(
                 rig.fake.clone(),
                 rig.fake.frame(AGY_TEST_COLS).into_bytes(),
             );
@@ -1705,6 +1746,8 @@ async fn agy_queued_bus_message_outlives_the_completion_timeout() {
                 kind: Kind::Agent,
                 locality: Default::default(),
                 access: None,
+                via: None,
+                node: None,
                 thread: None,
                 topic: None,
                 stamp: None,
@@ -2714,6 +2757,8 @@ async fn agy_tray_queued_auto_alt_m_at_10_overflow_past_16_and_queue_state_publi
                     kind: Kind::Agent,
                     locality: Default::default(),
                     access: None,
+                    via: None,
+                    node: None,
                     thread: None,
                     topic: None,
                     stamp: None,
@@ -2851,4 +2896,78 @@ async fn mixed_coalesced_batch_and_terminal_rows_count_additively_for_auto_alt_m
         (4, 1),
         "crossing 10 waiting messages via mixed batch + terminal rows must trigger auto-Alt+M once"
     );
+}
+
+#[tokio::test]
+async fn idle_agy_missing_focus_recovers_via_focus_in_and_delivers() {
+    let rig = agy_rig(false, &[]).await;
+    {
+        let mut state = rig.fake.state.lock().unwrap();
+        state.hidden_cursor_no_inverse = true;
+        state.refocus_on_focus_in = true;
+    }
+    rig.fake.paint();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !rig.screen
+            .composer_has_focus(TuiSubmitStrategy::Antigravity),
+        "idle agy with hidden cursor and no inverse cell must initially fail composer_has_focus"
+    );
+
+    let observer = Arc::new(CountAcceptance::default());
+    let msg = "<nexus id=\"m_t1856_focus_in\">hello after restart</nexus>";
+    let admission = tokio::time::timeout(
+        Duration::from_secs(5),
+        rig.harness
+            .submit_bus_prompt_observed(msg, observer.clone()),
+    )
+    .await
+    .expect("delivery should recover focus quickly")
+    .expect("delivery should succeed after FocusIn recovery");
+    assert!(matches!(
+        admission,
+        nexus_contracts::BusPromptAdmission::Submitted
+    ));
+    assert_eq!(rig.fake.snapshot(|s| s.focus_in_writes), 1);
+    assert_eq!(observer.count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn idle_agy_missing_focus_recovers_via_redraw_nudge_when_focus_in_ignored() {
+    let rig = agy_rig(false, &[]).await;
+    let resizes_before = rig.fake.resizes.load(Ordering::SeqCst);
+    {
+        let mut state = rig.fake.state.lock().unwrap();
+        state.hidden_cursor_no_inverse = true;
+        state.refocus_on_focus_in = false;
+        state.refocus_on_resize = true;
+    }
+    rig.fake.paint();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        !rig.screen
+            .composer_has_focus(TuiSubmitStrategy::Antigravity),
+        "idle agy with hidden cursor and no inverse cell must initially fail composer_has_focus"
+    );
+
+    let observer = Arc::new(CountAcceptance::default());
+    let msg = "<nexus id=\"m_t1856_nudge\">hello after restart via sigwinch</nexus>";
+    let admission = tokio::time::timeout(
+        Duration::from_secs(5),
+        rig.harness
+            .submit_bus_prompt_observed(msg, observer.clone()),
+    )
+    .await
+    .expect("delivery should recover via redraw nudge")
+    .expect("delivery should succeed after SIGWINCH width-nudge recovery");
+    assert!(matches!(
+        admission,
+        nexus_contracts::BusPromptAdmission::Submitted
+    ));
+    assert_eq!(rig.fake.snapshot(|s| s.focus_in_writes), 1);
+    assert!(
+        rig.fake.resizes.load(Ordering::SeqCst) >= resizes_before + 2,
+        "width nudge must issue resize(cols-1) + restore(cols)"
+    );
+    assert_eq!(observer.count.load(Ordering::SeqCst), 1);
 }

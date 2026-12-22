@@ -157,12 +157,7 @@ fn passive_pty_program() -> &'static str {
 }
 
 fn kind_token(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Agent => "agent",
-        Kind::Human => "human",
-        Kind::Notification => "notification",
-        Kind::App => "app",
-    }
+    kind.as_str()
 }
 
 fn tier_token(tier: Tier) -> &'static str {
@@ -451,6 +446,8 @@ async fn first_failed_bootstrap_revive_keeps_delivery_pending() {
             kind: Kind::Human,
             locality: Default::default(),
             access: None,
+            via: None,
+            node: None,
             thread: None,
             topic: None,
             stamp: None,
@@ -537,6 +534,8 @@ async fn third_failed_bootstrap_revive_moves_delivery_to_dlq() {
             kind: Kind::Human,
             locality: Default::default(),
             access: None,
+            via: None,
+            node: None,
             thread: None,
             topic: None,
             stamp: None,
@@ -607,6 +606,8 @@ async fn respawn_pending_agents_preserves_dead_recipient_failure_in_dlq() {
             kind: Kind::Human,
             locality: Default::default(),
             access: None,
+            via: None,
+            node: None,
             thread: None,
             topic: None,
             stamp: None,

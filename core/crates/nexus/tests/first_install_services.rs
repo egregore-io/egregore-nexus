@@ -7,7 +7,6 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use nexus::first_run::{run_setup, Components, SetupBackend};
-use nexus::mcp_hub_service::McpHubServiceInstallOptions;
 use nexus::pact_memory_service::{
     install, installed, launchd_plist, resolve_binary, systemd_unit, uninstall,
     PactMemoryServiceInstallOptions, PactMemoryServiceSpec,
@@ -128,21 +127,6 @@ async fn first_run_setup_installs_mcp_hub_and_pact_memory_after_daemon() {
             "accepted"
         ]
     );
-}
-
-#[test]
-fn mcp_hub_install_options_respects_bind_env_override() {
-    let _guard = ENV_LOCK.lock().unwrap();
-    let prev = std::env::var_os("NEXUS_MCP_HUB_BIND");
-    unsafe {
-        std::env::set_var("NEXUS_MCP_HUB_BIND", "127.0.0.1:45123");
-    }
-    let opts = McpHubServiceInstallOptions::default();
-    assert_eq!(opts.bind, "127.0.0.1:45123");
-    match prev {
-        Some(v) => unsafe { std::env::set_var("NEXUS_MCP_HUB_BIND", v) },
-        None => unsafe { std::env::remove_var("NEXUS_MCP_HUB_BIND") },
-    }
 }
 
 #[test]

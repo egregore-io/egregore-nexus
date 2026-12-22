@@ -1588,17 +1588,17 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
     const primaryHost = await createNode("owner", { allowTalkMode: true });
     const secondaryHost = await createNode("owner", { allowTalkMode: true });
     await seedLocalAgent(secondaryHost.db, secondaryHost.bus, {
-      agentId: "a_earlb_1",
+      agentId: "a_ownerb_1",
       name: "coder",
-      sessionId: "s_earlb_1",
+      sessionId: "s_ownerb_1",
       harness: "claude",
       status: "online",
     });
 
     await seedLocalAgent(secondaryHost.db, secondaryHost.bus, {
-      agentId: "a_earlb_2",
+      agentId: "a_ownerb_2",
       name: "reviewer",
-      sessionId: "s_earlb_2",
+      sessionId: "s_ownerb_2",
       harness: "claude",
       status: "online",
     });
@@ -1655,7 +1655,7 @@ describe("Gateway two-node peer link (link + roster + presence)", () => {
     });
     await primaryHost.db.execute({
       sql: `INSERT INTO gateway_peer_dm_deliveries (origin_node, delivery_id, caller_key, peer_node, target_name, target_agent_id, remote_message_id, local_message_id, created_at)
-            VALUES ('owner', 'd_1', 'owner', 'owner-2', 'coder', 'a_earlb_1', 'rm_dm_1', 'lm_dm_1', 100)`,
+            VALUES ('owner', 'd_1', 'owner', 'owner-2', 'coder', 'a_ownerb_1', 'rm_dm_1', 'lm_dm_1', 100)`,
     });
 
     // Colliding rename to localNodeName returns 409 node_name_conflict.

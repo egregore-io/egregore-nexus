@@ -17,6 +17,7 @@ import { chmodSync, lstatSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { parseLocalGatewayStoreUrl } from "./config";
 
 export const STREAM_DB_FILENAME = "stream.db" as const;
 export const STREAM_DB_STATE_DIR = "gateway-plugin" as const;
@@ -440,7 +441,7 @@ export class GatewayStreamDb {
     const prev = this.pendingSnapshots.get(snapshot.sessionId);
     if (prev) {
       this.counters.coalescedSnapshots += 1;
-      if (prev.daemonEpoch === snapshot.daemonEpoch && snapshot.lastSeq < prev.lastSeq) {
+      if (prev.daemonEpoch === snapshot.daemonEpoch && snapshot.lastSeq <= prev.lastSeq) {
         return;
       }
     }
@@ -494,7 +495,7 @@ export class GatewayStreamDb {
         snapshot_json = excluded.snapshot_json,
         updated_at = excluded.updated_at
       WHERE stream_live_snapshots.daemon_epoch != excluded.daemon_epoch
-         OR excluded.last_seq >= stream_live_snapshots.last_seq
+         OR excluded.last_seq > stream_live_snapshots.last_seq
     `);
     const upsertCursor = this.db.prepare(`
       INSERT INTO stream_viewer_cursors (
@@ -922,10 +923,40 @@ const boundStreamDbByClient = new WeakMap<object, GatewayStreamDb>();
 export function resolveDefaultGatewayStreamDbPath(env: NodeJS.ProcessEnv = process.env): string {
   const explicit = env.NEXUS_STREAM_DB_PATH?.trim();
   if (explicit) {
-    return explicit.startsWith("file:") ? explicit.slice("file:".length) : explicit;
+    try {
+      const parsed = parseLocalGatewayStoreUrl(explicit);
+      if (parsed.kind === "file") {
+        return path.resolve(parsed.path);
+      }
+      return ":memory:";
+    } catch {
+      return path.resolve(explicit.startsWith("file:") ? explicit.slice("file:".length) : explicit);
+    }
   }
   const nexusHome = env.NEXUS_HOME?.trim() || path.join(homedir(), ".nexus");
   return resolveGatewayStreamDbPath(nexusHome);
+}
+
+/**
+ * Resolve the filesystem path of the configured Gateway `stream.db` for a given `env`,
+ * returning `null` when configured for an in-memory database (or when neither
+ * `NEXUS_STREAM_DB_PATH` nor `NEXUS_HOME` is present and `requireExplicitOrHome` is true).
+ */
+export function resolveConfiguredGatewayStreamDbFile(
+  env: NodeJS.ProcessEnv = process.env,
+  opts?: { nexusHomeFallback?: string | null; requireExplicitOrHome?: boolean },
+): string | null {
+  const explicit = env.NEXUS_STREAM_DB_PATH?.trim();
+  if (explicit) {
+    const resolved = resolveDefaultGatewayStreamDbPath(env);
+    return resolved === ":memory:" ? null : resolved;
+  }
+  const home = env.NEXUS_HOME?.trim() || opts?.nexusHomeFallback?.trim() || "";
+  if (!home) {
+    if (opts?.requireExplicitOrHome) return null;
+    return resolveDefaultGatewayStreamDbPath(env);
+  }
+  return path.resolve(resolveGatewayStreamDbPath(home));
 }
 
 /** Return the process-wide Gateway-owned `stream.db` handle (lazily opened). */

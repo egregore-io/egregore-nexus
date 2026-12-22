@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createDaemonPushDeveloperEventSource, sharedDaemonPushConnector } from "./daemonPushRelay.mjs";
 import { gatewayPushEvents, sessionModelContentFingerprint } from "./pushEventsBus.mjs";
 import {
@@ -23,6 +23,7 @@ import {
 } from "./commandRegistry.mjs";
 import { bindWebSocketCsrf } from "../auth/browserMutationAuth.mjs";
 import {
+  HUB_GRANT_PROOF_HEADER,
   LOCAL_CLIENT_KEY_HEADER,
   LOCAL_IPC_TOKEN_HEADER,
   bindProvenSocketCaller,
@@ -61,6 +62,7 @@ const AGUI_WS_PATH = "/api/agui/ws";
 const PEER_WS_PATH = "/api/v1/peer/ws";
 const PEER_RELAY_WS_PATH = "/api/v1/peer/relay";
 const REMOTE_TUNNEL_WS_PATH = "/api/v1/remote/tunnel";
+const RELAY_BUS_WS_PATH = "/api/v1/relay/bus";
 const SESSION_EVENTS_PATH = /^\/api\/v1\/agent-sessions\/[^/]+\/events$/;
 const ACP_WS_PATH = /^\/api\/v1\/agents\/[^/]+\/acp$/;
 const MAX_BUFFERED_AMOUNT = 1024 * 1024;
@@ -84,6 +86,7 @@ const DEFAULT_COMMAND_QUEUE_EVENT_POLL_MS = 100;
 const DEFAULT_COMMAND_QUEUE_OBSERVATION_POLL_MS = 1000;
 const IDLE_COMMAND_QUEUE_OBSERVATION_POLL_MS = 60_000;
 const SESSION_OUTBOUND = new WeakMap();
+const GATEWAY_WS_BOOT_ID = randomUUID();
 
 export function handleWs(socket, request, deps = {}) {
   let currentRequest = request;
@@ -411,8 +414,22 @@ export function handleWs(socket, request, deps = {}) {
         return;
       }
       if (!response.ok) {
-        sessionLane.fail(await errorReason(response));
-        close(closeCodeForStatus(response.status), await errorReason(response));
+        const reason = await errorReason(response);
+        const closeCode = closeCodeForStatus(response.status);
+        try {
+          console.warn(JSON.stringify({
+            event: "gateway.agui.observe.failed",
+            status: response.status,
+            closeCode,
+            reason,
+            session: sessionLaneTargetFromRequest(request) ?? sessionIdFromPath(request) ?? null,
+            path: new URL(request.url).pathname,
+          }));
+        } catch {
+          // Diagnostic logging must not alter close handling.
+        }
+        sessionLane.fail(reason);
+        close(closeCode, reason);
         return;
       }
       const boundTarget = sessionLane.bindResponse(response);
@@ -578,8 +595,20 @@ export function handleWs(socket, request, deps = {}) {
       });
       close(1000, "observe ended");
     } catch (error) {
-      sessionLane.fail(messageForError(error));
-      if (!abort.signal.aborted) close(1011, messageForError(error));
+      const reason = messageForError(error);
+      try {
+        console.warn(JSON.stringify({
+          event: "gateway.agui.observe.error",
+          closeCode: 1011,
+          reason,
+          session: sessionLaneTargetFromRequest(request) ?? sessionIdFromPath(request) ?? null,
+          path: new URL(request.url).pathname,
+        }));
+      } catch {
+        // Diagnostic logging must not alter close handling.
+      }
+      sessionLane.fail(reason);
+      if (!abort.signal.aborted) close(1011, reason);
     }
   })();
 
@@ -890,6 +919,23 @@ export async function attachAguiWsUpgrade(server, options = {}) {
       Boolean(currentSocketLocality()?.remoteAddress?.startsWith("tunnel:"));
     if (!isTunneled && options.tunnelRelay?.matchesSubdomainRequest?.(req)) {
       void options.tunnelRelay.handleSubdomainWsUpgrade(req, socket, head).catch(() => socket.destroy());
+      return;
+    }
+    if (upgradePath === RELAY_BUS_WS_PATH) {
+      if (isTunneled) {
+        writeUpgradeRejection(socket, 403, "Forbidden");
+        return;
+      }
+      if (options.tunnelRelay?.handleRelayBusUpgrade) {
+        void options.tunnelRelay.handleRelayBusUpgrade(req, socket, head).catch(() => socket.destroy());
+      } else {
+        try {
+          socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+        } catch {
+          // Ignore write failure on already-closed socket.
+        }
+        socket.destroy();
+      }
       return;
     }
     if (!isTunneled && upgradePath === REMOTE_TUNNEL_WS_PATH) {
@@ -3650,6 +3696,23 @@ class DeveloperEventSubscriptions {
       : legacyStatusAdapter(deps, request);
   }
 
+  #streamEpoch() {
+    const explicit = stringField(this.#deps?.streamEpoch);
+    if (explicit) return explicit;
+    const storeBoot = stringField(this.#nowStore?.gatewayBootId);
+    if (storeBoot) return storeBoot;
+    return stringField(gatewayNowStore?.gatewayBootId) ?? GATEWAY_WS_BOOT_ID;
+  }
+
+  #sendSubscribeAck(topic, afterSeq) {
+    sendJson(this.#socket, {
+      t: "subscribe.ack",
+      topic,
+      afterSeq,
+      streamEpoch: this.#streamEpoch(),
+    });
+  }
+
   updateRequest(nextRequest) {
     this.#request = nextRequest;
     this.#cachedCaller = undefined;
@@ -3805,7 +3868,7 @@ class DeveloperEventSubscriptions {
     this.#stopTopic(topic, false);
     const state = { topic, cursor: afterSeq, active: true, ephemeral: false };
     this.#topics.set(topic, state);
-    sendJson(this.#socket, { t: "subscribe.ack", topic, afterSeq });
+    this.#sendSubscribeAck(topic, afterSeq);
     try {
       const subscription = this.#source.subscribe(topic, afterSeq, {
         onEvent: (event) => {
@@ -3914,7 +3977,7 @@ class DeveloperEventSubscriptions {
       daemonUnsubscribe: undefined,
     };
     this.#topics.set(topic, state);
-    sendJson(this.#socket, { t: "subscribe.ack", topic, afterSeq });
+    this.#sendSubscribeAck(topic, afterSeq);
     state.daemonUnsubscribe = this.#daemonToolCallSource?.subscribe(topic, afterSeq, {
       onEvent: (event) => {
         if (!state.active || this.#closed) return;
@@ -3964,7 +4027,7 @@ class DeveloperEventSubscriptions {
       daemonUnsubscribe: undefined,
     };
     this.#topics.set(topic, state);
-    sendJson(this.#socket, { t: "subscribe.ack", topic, afterSeq });
+    this.#sendSubscribeAck(topic, afterSeq);
     let fleetPending = Promise.resolve();
     let fleetQueueDepth = 0;
     const enqueueFleet = (task) => {
@@ -4311,7 +4374,7 @@ class DeveloperEventSubscriptions {
       }
     }
 
-    sendJson(this.#socket, { t: "subscribe.ack", topic, afterSeq });
+    this.#sendSubscribeAck(topic, afterSeq);
 
     let pushPending = Promise.resolve();
     const deliverEnvelope = (lifecycleFrame, envelope) => {
@@ -4355,7 +4418,7 @@ class DeveloperEventSubscriptions {
     this.#stopTopic(topic, false);
     const state = { topic, cursor: afterSeq, active: true, ephemeral: true };
     this.#topics.set(topic, state);
-    sendJson(this.#socket, { t: "subscribe.ack", topic, afterSeq });
+    this.#sendSubscribeAck(topic, afterSeq);
     const sendTranscript = (frame) => {
       if (!state.active || this.#closed || frame.sessionId !== sessionId) return;
       if (!Number.isInteger(frame.latestSeq) || frame.latestSeq <= state.cursor) return;
@@ -5390,12 +5453,16 @@ function normalizeInputFrame(frame) {
   }
   if (mode === "session") {
     rejectUnsupportedIntent(frame);
+    if (frame.retry !== undefined && typeof frame.retry !== "boolean") {
+      throw new Error("input.retry must be a boolean");
+    }
     const target = normalizeSessionTarget(frame.target);
     return {
       mode,
       target,
       text,
       clientMessageId: stringField(frame.clientMessageId),
+      ...(frame.retry === true ? { retry: true } : {}),
       ...(metadata ? { metadata } : {}),
     };
   }
@@ -5476,6 +5543,7 @@ function defaultSessionInput(deps) {
         ...(target.node ? { node: target.node } : {}),
         text: input.text,
         ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
+        ...(input.retry === true ? { retry: true } : {}),
         ...(input.metadata ? { metadata: input.metadata } : {}),
       }),
     );
@@ -5515,6 +5583,7 @@ function defaultSteerInput(deps) {
         ...(target.node ? { node: target.node } : {}),
         text: input.text,
         ...(input.clientMessageId ? { clientMessageId: input.clientMessageId } : {}),
+        ...(input.retry === true ? { retry: true } : {}),
         ...(input.metadata ? { metadata: input.metadata } : {}),
       }),
     );
@@ -5549,7 +5618,7 @@ function requestWithJson(parent, path, body, idempotencyKey, method = "POST") {
   const proven = LOCAL_SOCKET_IDENTITY.get(parent)?.current();
   if (proven) {
     // Never replay the connect-time credential: it may have rotated since the socket opened.
-    for (const name of ["authorization", "cookie", LOCAL_IPC_TOKEN_HEADER, LOCAL_CLIENT_KEY_HEADER]) {
+    for (const name of ["authorization", "cookie", LOCAL_IPC_TOKEN_HEADER, LOCAL_CLIENT_KEY_HEADER, HUB_GRANT_PROOF_HEADER]) {
       headers.delete(name);
     }
   }
@@ -5562,7 +5631,7 @@ function requestWithJson(parent, path, body, idempotencyKey, method = "POST") {
 }
 
 /**
- * Owner's rule: Stop (and every other frame) from the local Lens on this machine never depends on a
+ * Rules: Stop (and every other frame) from the local Lens on this machine never depends on a
  * credential that can go stale. A session socket opened over a direct loopback TCP connection (no
  * proxy, no tunnel, no device session) by a local human admin operator acts, for its frames, as the
  * identity proven when it opened. On an auth revision change it proves again with its connect-time

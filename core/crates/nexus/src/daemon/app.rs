@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 mod acp_host;
+pub mod agents_doctor;
 mod adoption;
 mod auto_reply;
 mod delivery_recovery;
@@ -342,6 +343,34 @@ impl Drop for StopFenceGuard {
     }
 }
 
+/// Two-phase boot readiness state for the supervised `@egregore/nexus-proxy` child (`8.3.71.1`).
+/// Prevents `wait_for_proxy_boot_ready` from starting its timeout clock before the proxy has even
+/// been spawned (e.g. while a slow plugin `on-enable` hook is running).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyBootPhase {
+    /// Proxy supervisor has not been spawned yet; revive waits event-driven with no timeout.
+    Pending,
+    /// Proxy supervisor has been spawned; post-spawn readiness budget now ticks.
+    Spawned,
+    /// Proxy supervisor has settled (ready, unavailable, or disabled).
+    Settled,
+}
+
+/// Event-driven hold for a session whose prompt was returned to `pending` after an exhausted
+/// transient provider error (T-1939). Released ONLY by a successful provider call
+/// (`usage_observed` 2xx), an explicit `provider_healthy` signal, or an operator manual retry
+/// (never by a polling timer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderRecoveryHold {
+    pub provider: Option<String>,
+    pub account_ref: Option<String>,
+    pub scope_account_only: bool,
+    pub command_id: Option<String>,
+    pub client_message_id: Option<String>,
+    pub held_at_ms: i64,
+    pub reason: String,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     /// The durable store (sole writer); also used directly for the `read` registry method.
@@ -379,11 +408,14 @@ pub struct AppState {
     revive_on_startup: bool,
     /// Built-in startup-revive coordinator (shared concurrency cap, active attempts, owed notices).
     pub(crate) startup_revive: Arc<startup_revive::StartupReviveCoordinator>,
+    /// Shared version- and account-keyed Claude model catalog cache (`<NEXUS_HOME>/runtime/claude-model-catalog-cache.json`).
+    pub(crate) claude_catalog_cache:
+        Arc<nexus_harness_claude::native::catalog_cache::ClaudeCatalogCache>,
     /// HMAC secret the gateway-forwarded `notify` signature is verified against (edge-only).
     pub hmac_secret: String,
     /// Loop-spawn wiring (present only on the [`AppState::wire`] production path). When `None`
     /// (mock-port tests), launch/register still register identity but spawn no loop.
-    loop_wiring: Option<LoopWiring>,
+    pub(crate) loop_wiring: Option<LoopWiring>,
     /// Boot/wake pending-inbox revive failures by recipient session.
     ///
     /// Pending delivery rows deliberately stay durable, but repeated revive attempts against the
@@ -395,6 +427,17 @@ pub struct AppState {
     /// before the instant (so the retried one still goes first). The row itself is pending at
     /// once, so a daemon restart (which forgets this map) retries it at once, never strands it.
     pub(crate) prompt_retry_not_before: Arc<Mutex<HashMap<String, std::time::Instant>>>,
+    /// Exact-session prompts waiting for a booting agent runtime to register/activate.
+    /// Stores `(deadline, runtime_activated_epoch_at_check)` per target session; any hold whose
+    /// recorded epoch differs from `store.events().runtime_activated().epoch()` is immediately
+    /// evicted on the ready event (zero polling for readiness).
+    pub(crate) boot_wait_prompt_holds: Arc<Mutex<HashMap<String, (std::time::Instant, u64)>>>,
+    /// Session prompts returned to `pending` after an exhausted transient provider error (T-1939).
+    /// Held strictly until an event-driven provider recovery signal (`usage_observed` 2xx or
+    /// `provider_healthy`) or explicit operator retry — zero timer polling.
+    pub(crate) provider_recovery_holds: Arc<Mutex<HashMap<String, ProviderRecoveryHold>>>,
+    /// Optional test override for the boot-time prompt wait window (defaults to 30 seconds).
+    pub(crate) boot_prompt_wait_window: Option<std::time::Duration>,
     /// Deferred `harness.compact` commands waiting out bounded per-session retry backoff after
     /// pre-entry deferral (e.g. human draft or transient dialog). Pending durably in SQLite so a
     /// restart retries cleanly without stranding.
@@ -408,13 +451,16 @@ pub struct AppState {
     /// persistent identity capsule is still being materialized.
     boot_readiness: BootReadiness,
     /// Boot barrier coordinating proxy supervisor readiness before boot adoption and startup
-    /// revive (`T-1683`). Defaults to `true` (settled) for tests and when proxy routing is
-    /// disabled; armed to `false` on daemon boot until `spawn_proxy_supervisor` settles.
-    proxy_boot_ready: Arc<tokio::sync::watch::Sender<bool>>,
+    /// revive (`T-1683` / `8.3.71.1`). Defaults to [`ProxyBootPhase::Settled`] for tests and when
+    /// proxy routing is disabled; armed to [`ProxyBootPhase::Pending`] on daemon boot until
+    /// `spawn_proxy_supervisor` spawns (`Spawned`) and settles (`Settled`).
+    proxy_boot_ready: Arc<tokio::sync::watch::Sender<ProxyBootPhase>>,
     /// One coordinator per wiring. Construction is synchronous and does not enable observers.
     pub(crate) model_reporting: Arc<ModelReporting>,
     /// Live tracked subagents and `/proc` worker scanner registry.
     pub subagents: Arc<RuntimeSubagentRegistry>,
+    /// Debounced authoritative `truly_idle` transition tracker (`session.idle.changed`).
+    pub idle_tracker: Arc<crate::daemon::authoritative_idle::SessionIdleTracker>,
     /// One-way fence for graceful daemon shutdown. Once raised, command lanes finish only the
     /// dispatch boundary they already own and refuse every later claim; newly accepted rows remain
     /// pending for the next daemon instead of becoming ambiguous during transport teardown.
@@ -427,12 +473,14 @@ pub struct AppState {
     presence_reconciler: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// Shutdown signal, join handle, immediate kick notify, and hysteresis tracking set for the
     /// proactive setup/sign-in screen monitor.
-    setup_monitor_shutdown: tokio_util::sync::CancellationToken,
+    pub(crate) setup_monitor_shutdown: tokio_util::sync::CancellationToken,
     setup_monitor: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     setup_monitor_kick: Arc<tokio::sync::Notify>,
-    setup_screen_active: Arc<Mutex<HashSet<SessionId>>>,
+    pub(crate) setup_screen_active: Arc<Mutex<HashSet<SessionId>>>,
     /// Sessions currently surfaced as `not_responding` due to `'delivery stuck'`.
-    delivery_stuck_active: Arc<Mutex<HashSet<SessionId>>>,
+    pub(crate) delivery_stuck_active: Arc<Mutex<HashSet<SessionId>>>,
+    /// Deduplication set for active bounded crash auto-resume tasks (T-1864).
+    crash_auto_resume_active: Arc<Mutex<HashSet<SessionId>>>,
     /// Per-session Stop epoch and in-flight Stop count fencing `command_worker` claims against Stop.
     stop_fence: Arc<SessionStopFence>,
     /// Unified delivery-confirmation tracker (proxy first, else harness transcript JSON, T-1786).
@@ -459,13 +507,13 @@ pub struct AppState {
     /// native harness in a PTY and tails its transcript instead of opening an ACP adapter.
     /// `None` on every other wiring (`wire`/`wire_with_registry`/`wire_with_turn_exec` for tests) →
     /// the ACP launch path is taken unchanged.
-    pty: Option<Arc<PtySupervisor>>,
+    pub(crate) pty: Option<Arc<PtySupervisor>>,
     /// Optional daemon-owned durable hook decision broker (`T-118` / `T-341`).
     pub hook_decisions: Option<Arc<crate::daemon::hook_decisions::HookDecisionBroker>>,
     /// Late-bound shared mirror of [`hook_decisions`](Self::hook_decisions) so clones captured
     /// before [`with_hook_decisions`](Self::with_hook_decisions) (such as the periodic health
     /// recovery callback) observe the attached broker.
-    shared_hook_decisions:
+    pub(crate) shared_hook_decisions:
         Arc<std::sync::OnceLock<Arc<crate::daemon::hook_decisions::HookDecisionBroker>>>,
     /// Late-bound slot forwarding the attached hook decision broker into the headed ACP bridge.
     headed_acp_requests:
@@ -486,6 +534,16 @@ pub struct AppState {
     /// Shared live slot mirroring `plugin_runtime` into `DaemonAcpHost` and `PtySupervisor`.
     shared_plugin_runtime:
         Arc<std::sync::RwLock<Option<Arc<crate::daemon::plugin_runtime::PluginRuntime>>>>,
+    /// Per-session ephemeral Ed25519 verifying key registry & root start-ticks cache (`T-1241`).
+    pub session_key_proofs: Arc<crate::daemon::session_key_proof::SessionKeyProofRegistry>,
+    /// Cryptographic session mint service: per-boot operator session key + Nexus-held identity
+    /// mint keys + signed session mint issuance/verification (`T-1917` Slice 1).
+    pub session_mints: Arc<crate::daemon::session_mint::SessionMintService>,
+    /// Per-gap enforcement switches for T-1241 process identity & provenance (all OFF by default).
+    pub process_identity_policy: Arc<std::sync::RwLock<crate::daemon::process_identity::ProcessIdentityPolicy>>,
+    /// Thread-safe structured logger & ring buffer for `auth.identity.would_deny` and
+    /// `auth.provenance.would_change` audit telemetry (`T-1241` Slice 1).
+    pub process_identity_auditor: Arc<crate::daemon::process_identity::ProcessIdentityAuditor>,
 }
 
 impl AppState {
@@ -585,10 +643,10 @@ impl AppState {
             None,
             retention_registry.clone(),
         );
+        plugin_manager.set_gateway_stream(ws.gateway_stream_publisher());
         let plugin_runtime = crate::daemon::plugin_runtime::PluginRuntime::new(
             plugin_manager.clone(),
             plugin_manager.worker_pool().clone(),
-            crate::daemon::plugin_runtime::McpToolGrantEngine::new(),
         );
         AppState {
             acp_channel_registry: Arc::new(super::services::acp_channel::ChannelRegistry::default()),
@@ -596,6 +654,7 @@ impl AppState {
             acp_sessions: Arc::new(super::services::acp_session::UnsupportedAcpSessions),
             model_reporting,
             subagents,
+            idle_tracker: Arc::new(crate::daemon::authoritative_idle::SessionIdleTracker::default()),
             store,
             ws,
             identity,
@@ -620,14 +679,24 @@ impl AppState {
             startup_revive: Arc::new(startup_revive::StartupReviveCoordinator::from_config(
                 &Config::default(),
             )),
+            claude_catalog_cache: Arc::new(
+                nexus_harness_claude::native::catalog_cache::ClaudeCatalogCache::load_or_new(
+                    nexus_harness_claude::native::catalog_cache::ClaudeCatalogCache::default_path(
+                        &default_nexus_home,
+                    ),
+                ),
+            ),
             hmac_secret: String::new(),
             loop_wiring: None,
             pending_respawn_backoff: Arc::new(Mutex::new(HashMap::new())),
             prompt_retry_not_before: Arc::new(Mutex::new(HashMap::new())),
+            boot_wait_prompt_holds: Arc::new(Mutex::new(HashMap::new())),
+            provider_recovery_holds: Arc::new(Mutex::new(HashMap::new())),
+            boot_prompt_wait_window: None,
             compact_retry_not_before: Arc::new(Mutex::new(HashMap::new())),
             runtime_revive_gate: RuntimeReviveGate::default(),
             boot_readiness: BootReadiness::unmanaged(),
-            proxy_boot_ready: Arc::new(tokio::sync::watch::channel(true).0),
+            proxy_boot_ready: Arc::new(tokio::sync::watch::channel(ProxyBootPhase::Settled).0),
             command_worker_shutting_down: Arc::new(AtomicBool::new(false)),
             shutdown_requested: Arc::new(tokio::sync::Notify::new()),
             presence_reconciler_shutdown: tokio_util::sync::CancellationToken::new(),
@@ -637,6 +706,7 @@ impl AppState {
             setup_monitor_kick: Arc::new(tokio::sync::Notify::new()),
             setup_screen_active: Arc::new(Mutex::new(HashSet::new())),
             delivery_stuck_active: Arc::new(Mutex::new(HashSet::new())),
+            crash_auto_resume_active: Arc::new(Mutex::new(HashSet::new())),
             stop_fence: Arc::default(),
             delivery_confirmation: Arc::new(
                 crate::daemon::delivery_confirmation::DeliveryConfirmationTracker::new(),
@@ -658,6 +728,20 @@ impl AppState {
             plugin_manager,
             shared_plugin_runtime: Arc::new(std::sync::RwLock::new(Some(plugin_runtime.clone()))),
             plugin_runtime,
+            session_key_proofs: Arc::new(
+                crate::daemon::session_key_proof::SessionKeyProofRegistry::new(),
+            ),
+            session_mints: Arc::new(
+                crate::daemon::session_mint::SessionMintService::in_memory(),
+            ),
+            process_identity_policy: Arc::new(std::sync::RwLock::new(
+                crate::daemon::process_identity::ProcessIdentityPolicy::load(
+                    &crate::daemon::lifecycle::nexus_home(),
+                ),
+            )),
+            process_identity_auditor: Arc::new(
+                crate::daemon::process_identity::ProcessIdentityAuditor::new(),
+            ),
         }
     }
 
@@ -669,16 +753,18 @@ impl AppState {
             Some(engine),
             self.retention_registry.clone(),
         );
+        self.plugin_manager
+            .set_gateway_stream(self.ws.gateway_stream_publisher());
         self.plugin_runtime = crate::daemon::plugin_runtime::PluginRuntime::new(
             self.plugin_manager.clone(),
             self.plugin_manager.worker_pool().clone(),
-            self.plugin_runtime.mcp_grants().clone(),
         );
         if let Ok(mut guard) = self.shared_plugin_runtime.write() {
             *guard = Some(self.plugin_runtime.clone());
         }
         if let Some(pty) = &self.pty {
             pty.attach_plugin_runtime(self.plugin_runtime.clone());
+            pty.attach_ws_sink(self.ws.clone());
         }
         self
     }
@@ -695,10 +781,12 @@ impl AppState {
                 nexus_home: std::path::PathBuf::from(self.nexus_home()),
                 plugin_runtime: self.shared_plugin_runtime.clone(),
                 pty: self.pty.clone(),
+                ws: self.ws.clone(),
             }));
         }
         if let Some(pty) = &self.pty {
             pty.attach_plugin_runtime(self.plugin_runtime.clone());
+            pty.attach_ws_sink(self.ws.clone());
             if let Some(wiring) = &self.loop_wiring {
                 broker.attach_delivery_bell(wiring.bell.clone());
             }
@@ -1155,10 +1243,135 @@ impl AppState {
     }
 
     /// Clear any pending Lens prompt or compact retry backoff hold for `session` so a held
-    /// command can be claimed immediately (for example as soon as a setup screen clears).
+    /// command can be claimed immediately (for example as soon as a setup screen clears or an
+    /// operator clicks Retry).
     pub fn clear_prompt_retry_hold(&self, session: &SessionId) {
         clear_prompt_retry_hold_in(&self.prompt_retry_not_before, session);
         clear_prompt_retry_hold_in(&self.compact_retry_not_before, session);
+        self.boot_wait_prompt_holds.lock().unwrap().remove(&session.0);
+        let removed_provider_hold = self
+            .provider_recovery_holds
+            .lock()
+            .unwrap()
+            .remove(&session.0)
+            .is_some();
+        if removed_provider_hold {
+            self.store.notify_command_intent_inserted();
+        }
+    }
+
+    /// Hold a session's requeued `pending` prompt until an event-driven provider recovery signal
+    /// arrives (zero timer). Must be called BEFORE updating `command_intents` to `pending` so the
+    /// prompt worker cannot race to claim it before the hold is installed.
+    pub fn hold_prompt_for_provider_recovery(
+        &self,
+        session_id: String,
+        hold: ProviderRecoveryHold,
+    ) {
+        self.provider_recovery_holds
+            .lock()
+            .unwrap()
+            .insert(session_id, hold);
+    }
+
+    /// Remove a provisional provider recovery hold without waking ingress (e.g. when no eligible
+    /// prompt row existed to requeue).
+    pub fn cancel_provider_recovery_hold(&self, session_id: &str) {
+        self.provider_recovery_holds
+            .lock()
+            .unwrap()
+            .remove(session_id);
+    }
+
+    /// Inspect an active provider recovery hold for a session, if any.
+    pub fn provider_recovery_hold_for_session(
+        &self,
+        session_id: &str,
+    ) -> Option<ProviderRecoveryHold> {
+        self.provider_recovery_holds
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .cloned()
+    }
+
+    /// Event-driven release of provider recovery holds when a successful provider call
+    /// (`usage_observed` 2xx) or explicit `provider_healthy` signal arrives. Wakes the prompt
+    /// worker immediately whenever at least one session is released.
+    pub fn release_provider_recovery_holds(
+        &self,
+        session_id: Option<&str>,
+        provider: Option<&str>,
+        account_ref: Option<&str>,
+    ) -> Vec<String> {
+        let norm_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
+        let norm_provider = provider.map(str::trim).filter(|s| !s.is_empty());
+        let norm_account = account_ref.map(str::trim).filter(|s| !s.is_empty());
+
+        let mut released = Vec::new();
+        {
+            let mut holds = self.provider_recovery_holds.lock().unwrap();
+            holds.retain(|held_sid, hold| {
+                let sid_matches = norm_sid.is_some_and(|sid| sid == held_sid);
+                let provider_matches = norm_provider.is_some_and(|p| {
+                    hold.provider
+                        .as_deref()
+                        .is_some_and(|hp| hp.eq_ignore_ascii_case(p))
+                });
+                let account_matches = !hold.scope_account_only
+                    || match (hold.account_ref.as_deref(), norm_account) {
+                        (Some(ha), Some(na)) => ha == na,
+                        (None, _) => true,
+                        (Some(_), None) => sid_matches,
+                    };
+                let should_release = sid_matches || (provider_matches && account_matches);
+                if should_release {
+                    released.push(held_sid.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if !released.is_empty() {
+            self.store.notify_command_intent_inserted();
+        }
+        released
+    }
+
+    /// Minimum time a prompt targeting a known-but-booting agent session waits in `pending`
+    /// state before failing (default 30 seconds, overridable for tests).
+    pub(crate) fn boot_prompt_wait_window(&self) -> std::time::Duration {
+        if let Some(window) = self.boot_prompt_wait_window {
+            return window;
+        }
+        std::env::var("NEXUS_BOOT_PROMPT_WAIT_MS")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .map(std::time::Duration::from_millis)
+            .unwrap_or_else(|| std::time::Duration::from_secs(30))
+    }
+
+    #[doc(hidden)]
+    pub fn with_boot_prompt_wait_window(mut self, window: std::time::Duration) -> Self {
+        self.boot_prompt_wait_window = Some(window);
+        self
+    }
+
+    /// Hold a boot-waiting exact-session prompt until `until` OR until `runtime_activated`
+    /// advances past `ready_epoch` (whichever happens first).
+    pub(crate) fn hold_boot_wait_prompt(
+        &self,
+        session: String,
+        until: std::time::Instant,
+        ready_epoch: u64,
+    ) {
+        if self.store.events().runtime_activated().epoch() != ready_epoch {
+            return;
+        }
+        let mut held = self.boot_wait_prompt_holds.lock().unwrap();
+        held.insert(session, (until, ready_epoch));
     }
 
     /// A retried `harness.compact` command for `session` is claimed no sooner than `until`.
@@ -1202,34 +1415,93 @@ impl AppState {
     /// Sessions whose retried Lens prompt is still within its backoff (expired ones dropped).
     pub(crate) fn prompt_retry_held_sessions(&self) -> Vec<String> {
         let now = std::time::Instant::now();
-        let mut held = self.prompt_retry_not_before.lock().unwrap();
-        held.retain(|_, until| *until > now);
-        held.keys().cloned().collect()
+        let ready_epoch = self.store.events().runtime_activated().epoch();
+        let mut sessions = {
+            let mut held = self.prompt_retry_not_before.lock().unwrap();
+            held.retain(|_, until| *until > now);
+            held.keys().cloned().collect::<Vec<_>>()
+        };
+        let mut boot_held = self.boot_wait_prompt_holds.lock().unwrap();
+        boot_held.retain(|_, (until, epoch)| *until > now && *epoch == ready_epoch);
+        for session in boot_held.keys() {
+            if !sessions.contains(session) {
+                sessions.push(session.clone());
+            }
+        }
+        let provider_held = self.provider_recovery_holds.lock().unwrap();
+        for session in provider_held.keys() {
+            if !sessions.contains(session) {
+                sessions.push(session.clone());
+            }
+        }
+        sessions
     }
 
     /// Remaining duration until the earliest pending prompt retry backoff expires, if any.
     /// Returns `Some(Duration::ZERO)` if a hold was still recorded and just expired so the
     /// prompt worker retries immediately instead of falling back to an idle poll.
-    pub(crate) fn next_prompt_retry_hold_remaining(&self) -> Option<std::time::Duration> {
+    pub fn next_prompt_retry_hold_remaining(&self) -> Option<std::time::Duration> {
         let now = std::time::Instant::now();
-        let mut held = self.prompt_retry_not_before.lock().unwrap();
-        if held.is_empty() {
-            return None;
+        let ready_epoch = self.store.events().runtime_activated().epoch();
+        let earliest_retry = {
+            let mut held = self.prompt_retry_not_before.lock().unwrap();
+            if held.is_empty() {
+                None
+            } else {
+                let earliest = held
+                    .values()
+                    .min()
+                    .map(|until| until.saturating_duration_since(now));
+                held.retain(|_, until| *until > now);
+                earliest
+            }
+        };
+        let earliest_boot = {
+            let mut boot_held = self.boot_wait_prompt_holds.lock().unwrap();
+            if boot_held.is_empty() {
+                None
+            } else {
+                let earliest = boot_held
+                    .values()
+                    .map(|(until, epoch)| {
+                        if *epoch != ready_epoch {
+                            std::time::Duration::ZERO
+                        } else {
+                            until.saturating_duration_since(now)
+                        }
+                    })
+                    .min();
+                boot_held.retain(|_, (until, epoch)| *until > now && *epoch == ready_epoch);
+                earliest
+            }
+        };
+        match (earliest_retry, earliest_boot) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
-        let earliest = held
-            .values()
-            .min()
-            .map(|until| until.saturating_duration_since(now));
-        held.retain(|_, until| *until > now);
-        earliest
     }
 
     #[doc(hidden)]
     pub fn is_prompt_retry_held(&self, session: &SessionId) -> bool {
         let now = std::time::Instant::now();
-        let mut held = self.prompt_retry_not_before.lock().unwrap();
-        held.retain(|_, until| *until > now);
-        held.contains_key(&session.0)
+        let ready_epoch = self.store.events().runtime_activated().epoch();
+        let retry_held = {
+            let mut held = self.prompt_retry_not_before.lock().unwrap();
+            held.retain(|_, until| *until > now);
+            held.contains_key(&session.0)
+        };
+        if retry_held {
+            return true;
+        }
+        let mut boot_held = self.boot_wait_prompt_holds.lock().unwrap();
+        boot_held.retain(|_, (until, epoch)| *until > now && *epoch == ready_epoch);
+        if boot_held.contains_key(&session.0) {
+            return true;
+        }
+        self.provider_recovery_holds
+            .lock()
+            .unwrap()
+            .contains_key(&session.0)
     }
 
     #[doc(hidden)]
@@ -1449,6 +1721,7 @@ impl AppState {
             Some(subagents),
         );
         state.headed_acp_requests = Some(headed_acp_requests);
+        supervisor.attach_session_key_proofs(state.session_key_proofs.clone());
 
         if let Some(broker) = hook_decisions {
             state = state.with_hook_decisions(broker);
@@ -1467,7 +1740,7 @@ impl AppState {
         // revive, or plugin dispatch can race ahead of post-IPC `boot_reconcile()`.
         state.plugin_manager.arm_boot_migration_barrier();
         if wait_for_proxy_boot {
-            state.proxy_boot_ready.send_replace(false);
+            state.proxy_boot_ready.send_replace(ProxyBootPhase::Pending);
         }
         // Post-commit retry lane. Do not keep a stopped daemon or disabled
         // worker alive. A lost ACK remains pending across process restarts.
@@ -1492,33 +1765,71 @@ impl AppState {
         state
     }
 
+    /// Arm the boot-time proxy readiness barrier to [`ProxyBootPhase::Pending`].
+    pub fn arm_proxy_boot_pending(&self) {
+        self.proxy_boot_ready.send_replace(ProxyBootPhase::Pending);
+    }
+
+    /// Signal that the proxy supervisor child has actually been spawned so the post-spawn
+    /// readiness budget can begin ticking (`8.3.71.1`). Never regresses [`ProxyBootPhase::Settled`].
+    pub fn mark_proxy_boot_spawned(&self) {
+        self.proxy_boot_ready.send_if_modified(|phase| {
+            if *phase == ProxyBootPhase::Pending {
+                *phase = ProxyBootPhase::Spawned;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     /// Signal that initial proxy supervisor startup has settled (ready, unavailable, or disabled)
     /// so boot adoption and startup revive can proceed (`T-1683`).
     pub fn mark_proxy_boot_settled(&self) {
-        self.proxy_boot_ready.send_replace(true);
+        self.proxy_boot_ready.send_replace(ProxyBootPhase::Settled);
     }
 
     /// Whether the boot-time proxy readiness barrier has settled.
     pub fn is_proxy_boot_settled(&self) -> bool {
-        *self.proxy_boot_ready.borrow()
+        *self.proxy_boot_ready.borrow() == ProxyBootPhase::Settled
     }
 
-    /// Wait up to `budget` for initial proxy supervisor startup to settle before reviving or
-    /// adopting agents (`T-1683`). Returns `true` when settled, `false` on timeout or shutdown.
+    /// Wait event-driven for initial proxy supervisor startup to settle before reviving or
+    /// adopting agents (`T-1683` / `8.3.71.1`).
+    ///
+    /// Two-phase event-driven barrier:
+    /// 1. While [`ProxyBootPhase::Pending`] (proxy not spawned yet), waits event-driven with NO
+    ///    premature timeout so slow plugin `on-enable` hooks cannot starve proxy startup and force
+    ///    headed session respawns.
+    /// 2. Once [`ProxyBootPhase::Spawned`], starts the `budget` clock and wakes immediately when
+    ///    [`ProxyBootPhase::Settled`] fires (or returns `false` on timeout / shutdown).
     pub async fn wait_for_proxy_boot_ready(&self, budget: std::time::Duration) -> bool {
         let mut rx = self.proxy_boot_ready.subscribe();
-        if *rx.borrow_and_update() {
+        let phase = *rx.borrow_and_update();
+        if phase == ProxyBootPhase::Settled {
             return true;
         }
+        if phase == ProxyBootPhase::Pending {
+            let phase_after_wait = tokio::select! {
+                res = rx.wait_for(|p| *p != ProxyBootPhase::Pending) => match res {
+                    Ok(p) => *p,
+                    Err(_) => return false,
+                },
+                _ = self.startup_revive.shutdown.cancelled() => return false,
+            };
+            if phase_after_wait == ProxyBootPhase::Settled {
+                return true;
+            }
+        }
         tokio::select! {
-            res = rx.wait_for(|ready| *ready) => res.is_ok(),
+            res = rx.wait_for(|p| *p == ProxyBootPhase::Settled) => res.is_ok(),
             _ = self.startup_revive.shutdown.cancelled() => false,
             _ = tokio::time::sleep(budget) => {
                 tracing::warn!(
                     target: "nexus::proxy",
                     event = "proxy.boot_wait_timeout",
                     budget_ms = budget.as_millis() as u64,
-                    "timed out waiting for proxy supervisor readiness on boot; proceeding with startup revive"
+                    "timed out waiting for proxy supervisor readiness after spawn; proceeding with startup revive"
                 );
                 false
             }
@@ -1622,8 +1933,19 @@ impl AppState {
         if let Some(persistent_path) = state.store.persistent_db_path() {
             if let Some(parent) = persistent_path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 state.nexus_home = parent.to_string_lossy().into_owned();
+                state.session_mints = Arc::new(
+                    crate::daemon::session_mint::SessionMintService::with_key_dir(
+                        parent.join("identity-keys"),
+                    ),
+                );
+                if let Ok(mut policy) = state.process_identity_policy.write() {
+                    *policy = crate::daemon::process_identity::ProcessIdentityPolicy::load(parent);
+                }
             }
-            match nexus_store::PluginDbEngine::open(persistent_path) {
+            match nexus_store::PluginDbEngine::open_with_core_writers(
+                persistent_path,
+                Some(state.store.core_writers_active_counter()),
+            ) {
                 Ok(engine) => state.plugin_db = Some(engine),
                 Err(err) => {
                     tracing::warn!(
@@ -1638,16 +1960,19 @@ impl AppState {
                 state.plugin_db.clone(),
                 state.retention_registry.clone(),
             );
+            state
+                .plugin_manager
+                .set_gateway_stream(state.ws.gateway_stream_publisher());
             state.plugin_runtime = crate::daemon::plugin_runtime::PluginRuntime::new(
                 state.plugin_manager.clone(),
                 state.plugin_manager.worker_pool().clone(),
-                state.plugin_runtime.mcp_grants().clone(),
             );
             if let Ok(mut guard) = state.shared_plugin_runtime.write() {
                 *guard = Some(state.plugin_runtime.clone());
             }
             if let Some(pty) = &state.pty {
                 pty.attach_plugin_runtime(state.plugin_runtime.clone());
+                pty.attach_ws_sink(state.ws.clone());
             }
         }
         state.wire_auto_reply(&bus_svc, agent_concrete.as_ref(), message_hooks);
@@ -1701,6 +2026,17 @@ impl AppState {
         state.startup_revive = Arc::new(startup_revive::StartupReviveCoordinator::from_config(
             config,
         ));
+        let catalog_cache = Arc::new(
+            nexus_harness_claude::native::catalog_cache::ClaudeCatalogCache::load_or_new(
+                nexus_harness_claude::native::catalog_cache::ClaudeCatalogCache::default_path(
+                    &state.nexus_home,
+                ),
+            ),
+        );
+        if let Some(supervisor) = &pty {
+            supervisor.attach_claude_catalog_cache(catalog_cache.clone());
+        }
+        state.claude_catalog_cache = catalog_cache;
         state.loop_wiring = Some(loop_wiring);
         if let Some(routed_acp) = acp_sessions {
             state.acp_sessions = routed_acp;

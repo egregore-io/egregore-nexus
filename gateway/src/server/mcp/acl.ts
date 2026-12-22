@@ -566,10 +566,12 @@ export function createMemoryMcpAclStore(options: {
 }
 
 /**
- * T-1868 boundary-clean MCP ACL store over Gateway-owned `gateway_mcp_acl` (singleton row),
- * `gateway_mcp_acl_audit`, and `gateway_mcp_access_denials` tables (portable SQL, zero
- * `AUTOINCREMENT`, zero SQLite-only `changes()`, atomic `db.batch` compatible with both
- * `PluginDbClientAdapter` and libsql). Agent directory/metadata reads strictly use declared
+ * Gateway MCP audit & denial store over Gateway-owned `gateway_mcp_acl_audit` and
+ * `gateway_mcp_access_denials` tables (portable SQL, zero `AUTOINCREMENT`, zero SQLite-only
+ * `changes()`, atomic `db.batch` compatible with both `PluginDbClientAdapter` and libsql).
+ *
+ * The duplicate `gateway_mcp_acl` policy table is retired (Grants Slice 2): the Nexus MCP Hub
+ * is the sole grant authority. Agent directory/metadata reads strictly use declared
  * `identities_directory_v1` and `identities_metadata_v1` read-only views.
  */
 export function createDbMcpAclStore(
@@ -578,82 +580,13 @@ export function createDbMcpAclStore(
 ): McpAclStore {
   const now = options.now ?? Date.now;
 
-  async function read(db: Client): Promise<McpAclState> {
-    const res = await db.execute(
-      "SELECT revision, doc_json, updated_at, updated_by FROM gateway_mcp_acl WHERE id = 1",
-    );
-    const row = res.rows[0];
-    if (!row) return defaultMcpAclState();
-    return {
-      revision: Number(row.revision),
-      acl: parseStoredMcpAcl(String(row.doc_json)),
-      isDefault: false,
-      updatedAt: Number(row.updated_at),
-      updatedBy: String(row.updated_by),
-    };
-  }
-
   return {
     async get() {
-      return read(await getDb());
+      throw new Error("gateway_mcp_acl is retired; use Nexus MCP Hub grants");
     },
 
-    async put(acl, expectedRevision, actor) {
-      const db = await getDb();
-      const previous = await read(db);
-      if (previous.revision !== expectedRevision) {
-        return { ok: false, currentRevision: previous.revision };
-      }
-      const changes = diffMcpAcl(previous.acl, acl);
-      const revision = expectedRevision + 1;
-      const docJson = JSON.stringify(acl);
-      const changesJson = JSON.stringify(changes);
-      const at = now();
-
-      // Atomic compare-and-set + audit insert in one write batch (portable ANSI SQL, zero
-      // `changes()` and zero `AUTOINCREMENT`, works identically on PluginDbClientAdapter and libsql).
-      const aclWrite: InStatement =
-        expectedRevision === 0
-          ? {
-              sql: `INSERT INTO gateway_mcp_acl (id, revision, doc_json, updated_at, updated_by)
-                    SELECT 1, ?, ?, ?, ?
-                    WHERE NOT EXISTS (SELECT 1 FROM gateway_mcp_acl WHERE id = 1)`,
-              args: [revision, docJson, at, actor],
-            }
-          : {
-              sql: `UPDATE gateway_mcp_acl
-                    SET revision = ?, doc_json = ?, updated_at = ?, updated_by = ?
-                    WHERE id = 1 AND revision = ?`,
-              args: [revision, docJson, at, actor, expectedRevision],
-            };
-      const auditId = await allocateDurableSequenceId(db, "gateway_mcp_acl_audit");
-      const auditWrite: InStatement = {
-        sql: `INSERT INTO gateway_mcp_acl_audit (id, revision, actor, at, doc_json, changes_json)
-              SELECT ?, ?, ?, ?, ?, ?
-              WHERE EXISTS (SELECT 1 FROM gateway_mcp_acl WHERE id = 1 AND revision = ?)
-                AND NOT EXISTS (
-                  SELECT 1 FROM gateway_mcp_acl_audit
-                  WHERE revision = ? AND changes_json NOT LIKE '[{"op":"role"%'
-                )`,
-        args: [auditId, revision, actor, at, docJson, changesJson, revision, revision],
-      };
-
-      const results = await db.batch([aclWrite, auditWrite], "write");
-      const applied = results[0]?.rowsAffected ?? 0;
-      if (applied !== 1) {
-        return { ok: false, currentRevision: (await read(db)).revision };
-      }
-      return {
-        ok: true,
-        state: {
-          revision,
-          acl: cloneDoc(acl),
-          isDefault: false,
-          updatedAt: at,
-          updatedBy: actor,
-        },
-        changes,
-      };
+    async put() {
+      throw new Error("gateway_mcp_acl is retired; use Nexus MCP Hub grants");
     },
 
     async audit(limit) {
@@ -873,10 +806,7 @@ export async function agentRoleChangeAuditStatement(
   const auditId = await allocateDurableSequenceId(exec, "gateway_mcp_acl_audit");
   return {
     sql: `INSERT INTO gateway_mcp_acl_audit (id, revision, actor, at, doc_json, changes_json)
-          SELECT ?,
-                 COALESCE((SELECT revision FROM gateway_mcp_acl WHERE id = 1), 0),
-                 ?, ?,
-                 COALESCE((SELECT doc_json FROM gateway_mcp_acl WHERE id = 1), ?), ?
+          SELECT ?, 0, ?, ?, ?, ?
           WHERE NOT EXISTS (
             SELECT 1 FROM gateway_mcp_acl_audit
             WHERE json_extract(changes_json, '$[0].op') = 'role'

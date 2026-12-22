@@ -6,15 +6,18 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use nexus::cli::plugin_registry::{
-    validate_manifest, PluginManifest, PluginOwnedFileSpec, PluginRequires, PluginStorageAccess,
+    ensure_bundled_plugins_registered, load_registry, registry_path, validate_manifest,
+    PluginManifest, PluginOwnedFileSpec, PluginRequires, PluginState, PluginStorageAccess,
     PluginStorageConsume, PluginStorageSpec, PluginTableRetentionMode, PluginTableRetentionSpec,
     PluginTier,
 };
 use nexus::daemon::app::AppState;
 use nexus::daemon::daemon_ipc;
+use nexus::daemon::plugin_manager::PluginManager;
 use nexus_common::Config;
 use nexus_contracts::{
-    DaemonIpcCall, DaemonIpcRequest, ThreadId, DAEMON_IPC_PROTOCOL_VERSION,
+    DaemonIpcCall, DaemonIpcCaller, DaemonIpcRequest, Kind, Locality, ThreadId, Tier,
+    DAEMON_IPC_PROTOCOL_VERSION,
 };
 use nexus_store::daemon_store::{DaemonStore, CORE_SHARED_READ_VIEWS};
 use nexus_store::repos::routing_threads::RoutingThreads;
@@ -78,11 +81,12 @@ fn gateway_manifest() -> PluginManifest {
         "gateway_remote_access_policy",
         "gateway_id_sequences",
         "gateway_subject_bindings",
-        "gateway_mcp_acl",
         "gateway_processing_jobs",
         "gateway_processing_handoffs",
         "gateway_projection_cursors",
         "gateway_after_commit_obligations",
+        "gateway_hook_pipeline_evaluations",
+        "gateway_hook_receipt_completion",
         "gateway_durable_queue_meta",
     ] {
         tables.insert(name.to_string(), keep());
@@ -92,9 +96,7 @@ fn gateway_manifest() -> PluginManifest {
         ("gateway_access_audit", "occurred_at"),
         ("gateway_device_challenges", "created_at"),
         ("gateway_hook_verdicts", "created_ms"),
-        ("gateway_hook_pipeline_evaluations", "started_at"),
         ("gateway_hook_handler_executions", "started_at"),
-        ("gateway_hook_receipt_completion", "claimed_at"),
         ("gateway_hook_receipt_merge_inflight", "acquired_at"),
         ("gateway_hotcache_cursors", "updated_ms"),
         ("gateway_hotcache_gaps", "to_ms"),
@@ -113,7 +115,7 @@ fn gateway_manifest() -> PluginManifest {
     ] {
         tables.insert(name.to_string(), d14(ts_col));
     }
-    assert_eq!(tables.len(), 58, "58 Gateway durable tables per T-1868 Path A");
+    assert_eq!(tables.len(), 57, "57 Gateway durable tables per T-1868 Path A (gateway_mcp_acl retired)");
 
     let consumes = CORE_SHARED_READ_VIEWS
         .iter()
@@ -142,7 +144,7 @@ fn gateway_manifest() -> PluginManifest {
         state_dir: Some("gateway-plugin".into()),
         tier: PluginTier::Privileged,
         requires: PluginRequires {
-            min_nexus_version: Some("0.2.5".into()),
+            min_nexus_version: Some("0.3.0".into()),
             ..Default::default()
         },
         dependencies: vec![],
@@ -185,7 +187,7 @@ fn gateway_current_manifest_validates_and_pins_stream_db_owner_and_tier() {
     assert_eq!(real_manifest.tier, PluginTier::Privileged);
     assert_eq!(real_manifest.state_dir.as_deref(), Some("gateway-plugin"));
     let real_storage = real_manifest.storage.as_ref().expect("gateway storage");
-    assert_eq!(real_storage.tables.len(), 58);
+    assert_eq!(real_storage.tables.len(), 57);
     assert_eq!(real_storage.owned_files.len(), 1);
     assert_eq!(real_storage.owned_files[0].file, "stream.db");
     assert_eq!(real_storage.consumes.len(), 18);
@@ -437,4 +439,299 @@ async fn gateway_plugin_db_authorizer_allows_gateway_tables_and_core_views_only(
             "authorizer must refuse foreign write: {forbidden_write}"
         );
     }
+}
+
+#[tokio::test]
+async fn gateway_boot_auto_registers_runs_on_enable_hands_off_capability_token_and_exports_legacy_readonly()
+{
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let db_path = home.join("nexus.db");
+    let daemon = DaemonStore::open(db_path.to_str().unwrap()).await.unwrap();
+    let store = Arc::new(daemon.compatibility_store());
+    let engine = PluginDbEngine::open(&db_path).unwrap();
+
+    // 1. Seed a real legacy `.70` gateway.db with a paired phone & remote access policy.
+    let legacy_path = home.join("gateway.db");
+    {
+        let legacy_db = libsql::Builder::new_local(&legacy_path)
+            .build()
+            .await
+            .unwrap();
+        let legacy_conn = legacy_db.connect().unwrap();
+        legacy_conn
+            .execute_batch(
+                "CREATE TABLE owner_devices (
+                    device_id TEXT PRIMARY KEY,
+                    label TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    grant_revision INTEGER NOT NULL,
+                    core_sync_pending INTEGER NOT NULL DEFAULT 0,
+                    last_synced_grant_revision INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO owner_devices VALUES ('dev_pixel_70', 'Owner Pixel', 'active', 1, 0, 0);
+                CREATE TABLE remote_access_policy (
+                    id INTEGER PRIMARY KEY,
+                    enabled INTEGER NOT NULL,
+                    policy_revision INTEGER NOT NULL
+                );
+                INSERT INTO remote_access_policy VALUES (1, 1, 2);",
+            )
+            .await
+            .unwrap();
+    }
+    let legacy_bytes_before = std::fs::read(&legacy_path).unwrap();
+
+    // 2. Stage a realistic `<runtime>/gateway` package directory with real manifest template,
+    //    `scripts/nexus-gateway.mjs` (executable Node hook script), and `dist-gateway/headless.mjs`.
+    let pkg_dir = tmp.path().join("runtime").join("gateway");
+    std::fs::create_dir_all(pkg_dir.join("scripts")).unwrap();
+    std::fs::create_dir_all(pkg_dir.join("dist-gateway")).unwrap();
+    let repo_template = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .join("gateway/nexus-plugin.json.template");
+    std::fs::copy(&repo_template, pkg_dir.join("nexus-plugin.json.template")).unwrap();
+    let hook_marker = tmp.path().join("hook-ran.json");
+    let hook_script = format!(
+        "#!/usr/bin/env node\nimport {{ writeFileSync }} from 'node:fs';\nconst out = {{ argv: process.argv.slice(2), hasToken: (process.env.NEXUS_PLUGIN_DB_TOKEN || '').startsWith('nx_plg_'), phase: process.env.NEXUS_PLUGIN_PHASE || '' }};\nif (!out.hasToken) process.exit(2);\nwriteFileSync({}, JSON.stringify(out));\n",
+        serde_json::to_string(&hook_marker.to_string_lossy().into_owned()).unwrap()
+    );
+    std::fs::write(pkg_dir.join("scripts/nexus-gateway.mjs"), hook_script).unwrap();
+    std::fs::write(pkg_dir.join("dist-gateway/headless.mjs"), "export {};\n").unwrap();
+
+    // 3. Auto-register via `NEXUS_GATEWAY_PACKAGE_DIR`, verify manifest SHA-256 pinning, and boot-reconcile.
+    std::env::set_var("NEXUS_GATEWAY_PACKAGE_DIR", &pkg_dir);
+    let registered = ensure_bundled_plugins_registered(&home, None).unwrap();
+    assert_eq!(registered, vec!["gateway".to_string()]);
+    // Idempotent second call registers nothing new.
+    assert!(ensure_bundled_plugins_registered(&home, None)
+        .unwrap()
+        .is_empty());
+
+    let retention = Arc::new(std::sync::RwLock::new(
+        nexus_store::RetentionRegistry::new(),
+    ));
+    let plugin_manager = PluginManager::new(home.clone(), Some(engine.clone()), retention);
+    let report = plugin_manager.boot_reconcile().await.unwrap();
+    assert!(
+        report.loaded_plugins.iter().any(|p| p == "gateway"),
+        "gateway plugin must load on boot_reconcile: {report:?}"
+    );
+    assert!(
+        report.migrated_plugins.iter().any(|p| p == "gateway"),
+        "gateway plugin must run on-enable migration hook: {report:?}"
+    );
+    let hook_evidence: Value =
+        serde_json::from_str(&std::fs::read_to_string(&hook_marker).unwrap()).unwrap();
+    assert_eq!(hook_evidence["argv"][0], json!("on-enable"));
+    assert_eq!(hook_evidence["hasToken"], json!(true));
+    assert_eq!(hook_evidence["phase"], json!("boot_migrate"));
+
+    // Wire AppState with this PluginManager & PluginDbEngine for IPC tests (`AppState::wire`
+    // derives `nexus_home` from `store.persistent_db_path().parent()`).
+    let mut cfg = Config::default();
+    cfg.db_path = db_path.to_string_lossy().into_owned();
+    let mut state = AppState::wire(store.clone(), &cfg).with_plugin_db(engine.clone());
+    state.plugin_manager = plugin_manager.clone();
+
+    let operator_caller = Some(DaemonIpcCaller {
+        name: Some("local-operator".into()),
+        project: "default".into(),
+        agent_id: None,
+        session_id: Some("local-operator".into()),
+        runtime_id: Some("local-operator".into()),
+        client_key: None,
+        kind: Kind::Human,
+        locality: Locality::Local,
+        access: None,
+        principal_id: None,
+        tier: Tier::Admin,
+        device_authority: None,
+    });
+    let gateway_service_caller = Some(DaemonIpcCaller {
+        name: Some("Nexus Gateway".into()),
+        project: "default".into(),
+        agent_id: None,
+        session_id: Some("gateway-service".into()),
+        runtime_id: Some("gateway-service".into()),
+        client_key: None,
+        kind: Kind::App,
+        locality: Locality::Local,
+        access: Some("gateway".into()),
+        principal_id: Some("gateway".into()),
+        tier: Tier::Admin,
+        device_authority: None,
+    });
+    let agent_caller = Some(DaemonIpcCaller {
+        name: Some("agent-1".into()),
+        project: "default".into(),
+        agent_id: Some("a_1".into()),
+        session_id: Some("s_1".into()),
+        runtime_id: None,
+        client_key: None,
+        kind: Kind::Agent,
+        locality: Locality::Local,
+        access: None,
+        principal_id: None,
+        tier: Tier::Admin,
+        device_authority: None,
+    });
+
+    // 4. `plugin.db.capability_token` refuses agents and disallowed capabilities, admits strict local operator.
+    let denied_agent = daemon_ipc::handle_request(
+        &state,
+        "test-gw-ipc-tok",
+        DaemonIpcRequest {
+            caller: agent_caller.clone(),
+            ..ipc_query(
+                "plugin.db.capability_token",
+                json!({ "capability": "gateway.remote" }),
+            )
+        },
+    )
+    .await;
+    assert!(denied_agent.error.is_some(), "agent caller must be denied capability token");
+
+    let denied_cap = daemon_ipc::handle_request(
+        &state,
+        "test-gw-ipc-tok",
+        DaemonIpcRequest {
+            caller: operator_caller.clone(),
+            ..ipc_query(
+                "plugin.db.capability_token",
+                json!({ "capability": "proxy.routing" }),
+            )
+        },
+    )
+    .await;
+    assert!(denied_cap.error.is_some(), "disallowed capability must be refused");
+
+    let token_resp = daemon_ipc::handle_request(
+        &state,
+        "test-gw-ipc-tok",
+        DaemonIpcRequest {
+            caller: operator_caller.clone(),
+            ..ipc_query(
+                "plugin.db.capability_token",
+                json!({ "capability": "gateway.remote" }),
+            )
+        },
+    )
+    .await;
+    assert!(token_resp.error.is_none(), "strict local operator must get gateway token: {token_resp:?}");
+    let gw_service_token_resp = daemon_ipc::handle_request(
+        &state,
+        "test-gw-ipc-tok",
+        DaemonIpcRequest {
+            caller: gateway_service_caller.clone(),
+            ..ipc_query(
+                "plugin.db.capability_token",
+                json!({ "capability": "gateway.remote" }),
+            )
+        },
+    )
+    .await;
+    assert!(
+        gw_service_token_resp.error.is_none(),
+        "gateway service principal must get gateway token: {gw_service_token_resp:?}"
+    );
+    assert_eq!(
+        gw_service_token_resp.result.as_ref().unwrap()["pluginToken"],
+        token_resp.result.as_ref().unwrap()["pluginToken"],
+        "both operator and gateway service callers must receive the same active boot token"
+    );
+    let handed_token = token_resp.result.unwrap()["pluginToken"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(handed_token.starts_with("nx_plg_"));
+
+    // Normal runtime token MUST be denied `mode: "migration"` outside active hook.
+    let normal_mig_denied = daemon_ipc::handle_request(
+        &state,
+        "test-gw-ipc-tok",
+        ipc_query(
+            "plugin.db.batch",
+            json!({
+                "pluginToken": handed_token,
+                "mode": "migration",
+                "statements": [{ "sql": "CREATE TABLE IF NOT EXISTS gateway_probe (id BIGINT PRIMARY KEY)" }]
+            }),
+        ),
+    )
+    .await;
+    assert!(
+        normal_mig_denied.error.is_some(),
+        "normal runtime gateway token must be refused mode=migration"
+    );
+
+    // 5. `plugin.legacy.export_gateway_store` refuses non-migration token, succeeds in migration hook,
+    //    and leaves legacy `.70` gateway.db byte-for-byte untouched!
+    let export_denied = daemon_ipc::handle_request(
+        &state,
+        "test-gw-ipc-tok",
+        ipc_query(
+            "plugin.legacy.export_gateway_store",
+            json!({ "pluginToken": handed_token }),
+        ),
+    )
+    .await;
+    assert!(export_denied.error.is_some(), "non-migration plugin token must be denied legacy export");
+
+    engine.set_migration_mode("gateway", true).unwrap();
+    let export_list = daemon_ipc::handle_request(
+        &state,
+        "test-gw-ipc-tok",
+        ipc_query(
+            "plugin.legacy.export_gateway_store",
+            json!({ "pluginToken": handed_token }),
+        ),
+    )
+    .await;
+    assert!(export_list.error.is_none(), "migration hook must list legacy tables: {export_list:?}");
+    let list_val = export_list.result.unwrap();
+    assert_eq!(list_val["present"], json!(true));
+    assert!(list_val["availableTables"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("owner_devices")));
+
+    let export_page = daemon_ipc::handle_request(
+        &state,
+        "test-gw-ipc-tok",
+        ipc_query(
+            "plugin.legacy.export_gateway_store",
+            json!({ "pluginToken": handed_token, "table": "owner_devices", "afterRowid": 0, "limit": 50 }),
+        ),
+    )
+    .await;
+    engine.set_migration_mode("gateway", false).unwrap();
+    assert!(export_page.error.is_none(), "migration hook must read legacy table page: {export_page:?}");
+    let page_val = export_page.result.unwrap();
+    assert_eq!(page_val["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(page_val["rows"][0][0], json!("dev_pixel_70"));
+    assert_eq!(
+        std::fs::read(&legacy_path).unwrap(),
+        legacy_bytes_before,
+        "legacy .70 gateway.db must remain byte-for-byte untouched for rollback"
+    );
+
+    // 6. Respect explicit operator `Disabled` choice on future boots.
+    let mut reg = load_registry(&home).unwrap();
+    reg.plugins.get_mut("gateway").unwrap().state = PluginState::Disabled;
+    std::fs::write(
+        registry_path(&home),
+        serde_json::to_vec_pretty(&reg).unwrap(),
+    )
+    .unwrap();
+    assert!(ensure_bundled_plugins_registered(&home, None)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        load_registry(&home).unwrap().plugins["gateway"].state,
+        PluginState::Disabled
+    );
+
+    std::env::remove_var("NEXUS_GATEWAY_PACKAGE_DIR");
 }

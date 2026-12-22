@@ -35,7 +35,7 @@ async fn test_state() -> AppState {
 
 fn local_operator_caller() -> DaemonIpcCaller {
     DaemonIpcCaller {
-        name: Some("Operator".into()),
+        name: Some("Operator User".into()),
         project: "default".into(),
         session_id: Some("local-operator".into()),
         runtime_id: Some("local-operator".into()),
@@ -419,7 +419,7 @@ async fn agent_and_non_operator_callers_are_denied_on_local_operator_token_and_c
 
     // 3. Non-operator callers (None, registered agent, device, peer, owner-passkey) get FORBIDDEN.
     let state = test_state().await;
-    let (_, _) = register_headed_agent(&state, "alpha", "ck_alpha_t1108b").await;
+    let (_, _) = register_headed_agent(&state, "alpha", "ck_alpha_operator").await;
     let clean_temp = tempfile::tempdir().unwrap();
     let clean_ipc = daemon_ipc::spawn_daemon_ipc_with_provenance_probe(
         state,
@@ -435,7 +435,7 @@ async fn agent_and_non_operator_callers_are_denied_on_local_operator_token_and_c
         session_id: None,
         runtime_id: None,
         agent_id: None,
-        client_key: Some("ck_alpha_t1108b".into()),
+        client_key: Some("ck_alpha_operator".into()),
         kind: Kind::Agent,
         locality: Locality::Local,
         access: None,
@@ -484,7 +484,7 @@ async fn agent_and_non_operator_callers_are_denied_on_local_operator_token_and_c
             let exe = std::env::current_exe().unwrap();
             let out_file = clean_temp.path().join("isolated-keyring-check.txt");
             let mut cmd = std::process::Command::new(exe);
-            cmd.args(["t1108b_isolated_keyring_child_probe", "--exact", "--nocapture"]);
+            cmd.args(["isolated_keyring_child_probe", "--exact", "--nocapture"]);
             cmd.env("NEXUS_T1108B_HOME", clean_temp.path());
             cmd.env("NEXUS_T1108B_OUT", &out_file);
             unsafe {
@@ -546,7 +546,7 @@ async fn gateway_owner_passkey_is_accepted_on_ipc_and_admin_while_device_peer_ta
         .identity_conn()
         .execute(
             "UPDATE sessions SET transport = 'pty' WHERE session_id = ?1",
-            libsql::params![ada_session.clone()],
+            libsql::params![alpha_session.clone()],
         )
         .await
         .unwrap();
@@ -561,7 +561,7 @@ async fn gateway_owner_passkey_is_accepted_on_ipc_and_admin_while_device_peer_ta
         .assign_agent_role(
             &owner_domain,
             nexus_contracts::AssignRoleRequest {
-                agent_id: Some(nexus_contracts::AgentId(_ada_id.clone())),
+                agent_id: Some(nexus_contracts::AgentId(_alpha_id.clone())),
                 name: "alpha".into(),
                 role: "reviewer".into(),
             },
@@ -601,11 +601,11 @@ async fn gateway_owner_passkey_is_accepted_on_ipc_and_admin_while_device_peer_ta
         temp.path(),
         Some(owner_ipc.clone()),
         "local.terminal.describe",
-        json!({ "target": ada_session }),
+        json!({ "target": alpha_session }),
     )
     .await
     .expect("owner-passkey local.terminal.describe must succeed");
-    assert_eq!(terminal["sessionId"], ada_session);
+    assert_eq!(terminal["sessionId"], alpha_session);
 
     let switched = ipc_query(
         temp.path(),
@@ -615,7 +615,7 @@ async fn gateway_owner_passkey_is_accepted_on_ipc_and_admin_while_device_peer_ta
     )
     .await
     .expect("owner-passkey local.terminal.switchSession must succeed");
-    assert_eq!(switched, ada_session);
+    assert_eq!(switched, alpha_session);
 
     // 4. Session queue read (resolve_queue_requester) accepted.
     let queue_snapshot = ipc_query(
@@ -626,13 +626,13 @@ async fn gateway_owner_passkey_is_accepted_on_ipc_and_admin_while_device_peer_ta
             "project": "default",
             "requester": owner_ipc.clone(),
             "name": "alpha",
-            "agentId": _ada_id,
-            "expectedSessionId": ada_session,
+            "agentId": _alpha_id,
+            "expectedSessionId": alpha_session,
         }),
     )
     .await
     .expect("owner-passkey local.sessionQueue.read must succeed");
-    assert_eq!(queue_snapshot["sessionId"], ada_session);
+    assert_eq!(queue_snapshot["sessionId"], alpha_session);
 
     // 5. Command acceptance + command_worker execution accepted for owner-passkey caller.
     let send_resp = daemon_ipc::call_daemon_ipc(
@@ -705,7 +705,7 @@ async fn gateway_owner_passkey_is_accepted_on_ipc_and_admin_while_device_peer_ta
         temp.path(),
         Some(device_ipc_caller("dev_1", "dvs_dev_1")),
         "local.terminal.describe",
-        json!({ "target": ada_session }),
+        json!({ "target": alpha_session }),
     )
     .await
     .expect_err("device caller must be denied on local.terminal.describe");
@@ -715,7 +715,7 @@ async fn gateway_owner_passkey_is_accepted_on_ipc_and_admin_while_device_peer_ta
         temp.path(),
         Some(peer_talk_ipc_caller("link1", "box", "alpha")),
         "local.terminal.describe",
-        json!({ "target": ada_session }),
+        json!({ "target": alpha_session }),
     )
     .await
     .expect_err("peer:talk caller must be denied on local.terminal.describe");
@@ -734,7 +734,7 @@ async fn gateway_owner_passkey_is_accepted_on_ipc_and_admin_while_device_peer_ta
         temp.path(),
         Some(local_locality_owner),
         "local.terminal.describe",
-        json!({ "target": ada_session }),
+        json!({ "target": alpha_session }),
     )
     .await
     .expect_err("owner caller claiming Locality::Local must be denied");
@@ -942,7 +942,7 @@ async fn gateway_read_client_attaches_operator_token_when_eligible_and_omits_in_
 async fn reparented_nexus_acp_descendant_is_denied_on_local_operator_token() {
     use nexus::operator_provenance::classify_managed_scope_from_cgroup;
 
-    const LIVE_ACP_SCOPE: &str = "nexus-acp-a_s_0123456732ea830b950c30b98a0142ba-2285789-2.scope";
+    const LIVE_ACP_SCOPE: &str = "nexus-acp-a_s_55555555555555555555555555555555-2285789-2.scope";
     let live_cgroup = format!(
         "0::/user.slice/user-1000.slice/user@1000.service/app.slice/{LIVE_ACP_SCOPE}\n"
     );

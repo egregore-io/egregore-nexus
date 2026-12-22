@@ -192,6 +192,8 @@ async fn transport_reconciles_injecting_as_unknown_and_drops_orphan_pending() {
                 kind: Kind::Agent,
                 locality: Default::default(),
                 access: None,
+                via: None,
+                node: None,
                 thread: None,
                 topic: None,
                 stamp: None,

@@ -95,7 +95,7 @@ fn adaptive_resume_timeout_scales_for_large_rollouts_and_respects_cap() {
     );
     assert!(
         revive_timeout_1_3_gb > rpc_1_3 && revive_timeout_1_3_gb <= ADAPTIVE_ATTEMPT_MAX_TIMEOUT,
-        "1.3 GiB attempt timeout must include startup headroom over RPC timeout, got {attempt_1_3:?} vs {rpc_1_3:?}"
+        "1.3 GiB attempt timeout must include startup headroom over RPC timeout, got {revive_timeout_1_3_gb:?} vs {rpc_1_3:?}"
     );
 
     let rpc_1_6 = adaptive_resume_timeout_for_rollout_bytes(base, Some(rollout_1_6_gb));

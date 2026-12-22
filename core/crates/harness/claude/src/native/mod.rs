@@ -5,6 +5,7 @@
 //! it does not add daemon RPC, WebSocket, Unix-socket, or gateway control surfaces.
 
 pub mod bridge;
+pub mod catalog_cache;
 pub mod codec;
 pub mod compaction;
 pub mod content;

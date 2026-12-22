@@ -450,6 +450,30 @@ impl<'a> SessionBindings<'a> {
         Ok(out)
     }
 
+    async fn upsert_active_binding_tx(
+        tx: &crate::state::WriteTxn,
+        agent_id: &str,
+        session_id: &str,
+        tier: IdentityTierLevel,
+        scopes_json: &str,
+        now_ms: i64,
+    ) -> Result<SessionBindingRow, NexusError> {
+        tx.execute(
+            "INSERT INTO session_bindings \
+               (agent_id, active_session_id, status, revoked_key_ids_json, tier, tier_version, scopes_json, updated_at) \
+             VALUES (?1, ?2, 'active', '[]', ?3, 0, ?4, ?5) \
+             ON CONFLICT(agent_id) DO UPDATE SET \
+               active_session_id = excluded.active_session_id, \
+               status = 'active', \
+               updated_at = excluded.updated_at",
+            params![agent_id, session_id, tier.as_str(), scopes_json, now_ms],
+        )
+        .await?;
+        query_binding_tx(tx, agent_id)
+            .await?
+            .ok_or_else(|| NexusError::Store("session_binding vanished after upsert".into()))
+    }
+
     /// Bind `agent_id` to `session_id` and mark `active`. Refuses if `agent_id` is `archived`.
     pub async fn set(
         &self,
@@ -478,20 +502,60 @@ impl<'a> SessionBindings<'a> {
             let default_scopes =
                 serde_json::to_string(&IdentityTierLevel::Agent.effective_scopes())
                     .map_err(|e| NexusError::Store(e.to_string()))?;
-            tx.execute(
-                "INSERT INTO session_bindings \
-                   (agent_id, active_session_id, status, revoked_key_ids_json, tier, tier_version, scopes_json, updated_at) \
-                 VALUES (?1, ?2, 'active', '[]', 'agent', 0, ?3, ?4) \
-                 ON CONFLICT(agent_id) DO UPDATE SET \
-                   active_session_id = excluded.active_session_id, \
-                   status = 'active', \
-                   updated_at = excluded.updated_at",
-                params![agent_id.clone(), session_id, default_scopes, now_ms],
+            Self::upsert_active_binding_tx(
+                &tx,
+                &agent_id,
+                session_id,
+                IdentityTierLevel::Agent,
+                &default_scopes,
+                now_ms,
             )
+            .await
+        }
+        .await;
+        match result {
+            Ok(row) => {
+                tx.commit().await?;
+                Ok(row)
+            }
+            Err(error) => match tx.rollback(&error).await {
+                Ok(()) => Err(error),
+                Err(rollback_err) => Err(rollback_err),
+            },
+        }
+    }
+
+    /// Seed a brand-new `session_bindings` row with an explicit tier and scope list (T-1917
+    /// Slice 3: used when materializing a fork identity inheriting the original's tier+grants, or
+    /// wrapping an unminted session at the lowest `Restricted` tier). Refuses if `agent_id`
+    /// already has a binding row so existing bindings can never be overwritten or downgraded.
+    pub async fn seed_tier_and_scopes(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        tier: IdentityTierLevel,
+        scopes: &[String],
+        now_ms: i64,
+    ) -> Result<SessionBindingRow, NexusError> {
+        let agent_id = validate_binding_agent_id(agent_id)?;
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return Err(NexusError::Invalid("sessionId must not be empty".into()));
+        }
+        let scopes_json = serde_json::to_string(scopes)
+            .map_err(|e| NexusError::Store(format!("serialize scopes: {e}")))?;
+        let tx = self
+            .store
+            .begin_identity_write_txn("session_binding_seed_tier_and_scopes")
             .await?;
-            query_binding_tx(&tx, &agent_id)
-                .await?
-                .ok_or_else(|| NexusError::Store("session_binding vanished after upsert".into()))
+        let result: Result<SessionBindingRow, NexusError> = async {
+            if query_binding_tx(&tx, &agent_id).await?.is_some() {
+                return Err(NexusError::Conflict(format!(
+                    "session_binding already exists for '{agent_id}'"
+                )));
+            }
+            Self::upsert_active_binding_tx(&tx, &agent_id, session_id, tier, &scopes_json, now_ms)
+                .await
         }
         .await;
         match result {

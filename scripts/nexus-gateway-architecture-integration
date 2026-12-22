@@ -115,7 +115,7 @@ docker exec --user "$(id -u):$(id -g)" -e CI=1 "$CONTAINER" sh -c '
   ' 2>&1 | tee "$LOG_DIR/gateway-failure-injection.log"
 
 scripts/nexus-architecture-ownership-gate 2>&1 | tee "$LOG_DIR/ownership.log"
-python3 scripts/test-nexus-v010-ws-cutoff-gate 2>&1 | tee "$LOG_DIR/ws-fixture-contract.log"
+python3 scripts/test-nexus-ws-cutoff-gate 2>&1 | tee "$LOG_DIR/ws-fixture-contract.log"
 
 LIVE_STATUS=skipped
 if ((UNIT_ONLY == 0)); then
@@ -132,7 +132,7 @@ if ((UNIT_ONLY == 0)); then
     || fail "canonical Gateway store handle was not observed"
 
   WS_OUTPUT="$(dirname "$OUTPUT")/ws-cutoff.json"
-  scripts/nexus-v010-ws-cutoff-gate \
+  scripts/nexus-ws-cutoff-gate \
     --candidate architecture \
     --container "$CONTAINER" \
     --host-port "$HOST_PORT" \

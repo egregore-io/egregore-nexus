@@ -38,7 +38,6 @@ nexus-admin = { workspace = true }
 nexus-mux = { workspace = true }
 nexus-pty = { workspace = true }
 nexus-transcript = { workspace = true }
-nexus-mcp-hub = { workspace = true }
 portable-pty = "0.9.0"
 vt100 = "0.15"
 tokio = { workspace = true }
@@ -63,6 +62,8 @@ http-body-util = { workspace = true }
 uuid = { workspace = true }
 hmac = { workspace = true }
 sha2 = { workspace = true }
+ed25519-dalek = { workspace = true }
+base64 = "0.22"
 hex = "0.4"
 libc = "0.2"
 
@@ -75,7 +76,9 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_Security",
   "Win32_Storage_FileSystem",
   "Win32_System_Console",
+  "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_JobObjects",
+  "Win32_System_Pipes",
   "Win32_System_Threading",
 ] }
 
@@ -90,9 +93,7 @@ path = "../../crates/harness/codex/src/bin/fake_codex_app_server.rs"
 test-support = ["nexus-harness-codex/test-support"]
 
 [dev-dependencies]
-base64 = "0.22"
-ed25519-dalek = { workspace = true }
-egregore-nexus = { version = "=0.2.5", path = ".", features = ["test-support"] }
+egregore-nexus = { version = "=0.3.0", path = ".", features = ["test-support"] }
 nexus-harness-codex = { workspace = true, features = ["test-stream"] }
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3"

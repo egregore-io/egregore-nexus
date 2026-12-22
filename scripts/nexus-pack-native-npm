@@ -4,7 +4,9 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage: scripts/nexus-pack-native-npm --binary PATH --output DIR [--target TARGET]
-       [--platform-package]
+       [--platform-package] [--recording-worker DIR | --no-recording-worker]
+       [--identities-dir DIR] [--mcp-hub-dir DIR] [--proxy-plugin-dir DIR]
+       [--allow-unpublished-buildbox-paths]
        [--version-output TEXT --expected-sha256 HEX]
 
 Stage an already-built Nexus binary in an @egregore/nexus-cli package assembly.
@@ -14,6 +16,8 @@ locked JS adapter bundle on the release host.
 --platform-package stages one @egregore/nexus-cli-TARGET package at DIR, including
 bin/nexus[.exe], pinned acp/ adapters and integrity.json for both. Without this
 flag, the existing DIR/native/TARGET layout is unchanged.
+
+Recorder sources are omitted by default. --recording-worker takes a pinned local checkout.
 
 Cross-host packaging may supply the exact --version output and SHA-256 recorded
 by the native validation host. Both evidence arguments are required together.
@@ -27,10 +31,14 @@ VERSION_OUTPUT=
 EXPECTED_SHA256=
 PLATFORM_PACKAGE=0
 PROXY_DIR=
+IDENTITIES_DIR=
+MCP_HUB_DIR=
+PROXY_PLUGIN_DIR=
 ACCOUNTS_BINARY=
 ACCOUNTS_MANIFEST=
 MEMORY_BINARY=
-NO_RECORDING_WORKER=0
+RECORDER_DIR=
+ALLOW_UNPUBLISHED_BUILDBOX_PATHS=0
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 "$ROOT/scripts/nexus-version" check >/dev/null
 VERSION=$(tr -d '\r\n' < "$ROOT/VERSION")
@@ -44,10 +52,15 @@ while [ "$#" -gt 0 ]; do
     --version-output) VERSION_OUTPUT=${2:?missing value for --version-output}; shift 2 ;;
     --expected-sha256) EXPECTED_SHA256=${2:?missing value for --expected-sha256}; shift 2 ;;
     --proxy-dir) PROXY_DIR=${2:?missing value for --proxy-dir}; shift 2 ;;
+    --identities-dir) IDENTITIES_DIR=${2:?missing value for --identities-dir}; shift 2 ;;
+    --mcp-hub-dir) MCP_HUB_DIR=${2:?missing value for --mcp-hub-dir}; shift 2 ;;
+    --proxy-plugin-dir) PROXY_PLUGIN_DIR=${2:?missing value for --proxy-plugin-dir}; shift 2 ;;
     --accounts-binary) ACCOUNTS_BINARY=${2:?missing value for --accounts-binary}; shift 2 ;;
     --accounts-manifest) ACCOUNTS_MANIFEST=${2:?missing value for --accounts-manifest}; shift 2 ;;
     --memory-binary) MEMORY_BINARY=${2:?missing value for --memory-binary}; shift 2 ;;
-    --no-recording-worker) NO_RECORDING_WORKER=1; shift ;;
+    --recording-worker) RECORDER_DIR=${2:?missing recorder checkout}; shift 2 ;;
+    --no-recording-worker) RECORDER_DIR=; shift ;;
+    --allow-unpublished-buildbox-paths) ALLOW_UNPUBLISHED_BUILDBOX_PATHS=1; shift ;;
     *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
@@ -211,7 +224,14 @@ if [[ "$TARGET" == darwin-* ]]; then
   fi
 fi
 
-if LC_ALL=C grep -aEq \
+if [ "$ALLOW_UNPUBLISHED_BUILDBOX_PATHS" -eq 1 ]; then
+  if LC_ALL=C grep -aEq '(/home/[^/[:space:]]+/(\.rustup|Projects)/|/Users/[^/[:space:]]+/(\.cargo|\.rustup|Projects)/|[A-Za-z]:[\\/]+Users[\\/]+[^\\/[:space:]]+[\\/]+(\.cargo|\.rustup|Projects)[\\/])' "$TMP/$EXECUTABLE" \
+    || LC_ALL=C grep -aEo '/home/[^/[:space:]]+/\.cargo/' "$TMP/$EXECUTABLE" | grep -vq '^/home/builder/\.cargo/$'; then
+    echo "native binary exposes a private build-home path" >&2
+    exit 1
+  fi
+  echo "warning: staging unpublished local bundle containing /home/builder/.cargo/ paths (rebuild with --remap-path-prefix before npm publish)" >&2
+elif LC_ALL=C grep -aEq \
   '(/home/[^/[:space:]]+|/Users/[^/[:space:]]+)/(\.cargo|\.rustup|Projects)/|[A-Za-z]:[\\/]+Users[\\/]+[^\\/[:space:]]+[\\/]+(\.cargo|\.rustup|Projects)[\\/]' \
   "$TMP/$EXECUTABLE"; then
   echo "native binary exposes a private build-home path" >&2
@@ -234,8 +254,9 @@ fi
 if [ "$PLATFORM_PACKAGE" -eq 1 ]; then
   node --input-type=module - "$ROOT/packages/nexus-cli-$TARGET" "$TMP/$EXECUTABLE" \
     "$OUTPUT" "$EXECUTABLE" "$TARGET" "$VERSION" "$ROOT/scripts/stage-acp.mjs" \
-    "$ROOT/scripts/stage-runtime-subsystems.mjs" "$PROXY_DIR" "$ACCOUNTS_BINARY" \
-    "$ACCOUNTS_MANIFEST" "$MEMORY_BINARY" "$NO_RECORDING_WORKER" <<'JS'
+    "$ROOT/scripts/stage-runtime-subsystems.mjs" "$PROXY_DIR" "$IDENTITIES_DIR" \
+    "$MCP_HUB_DIR" "$PROXY_PLUGIN_DIR" "$ACCOUNTS_BINARY" \
+    "$ACCOUNTS_MANIFEST" "$MEMORY_BINARY" "$RECORDER_DIR" <<'JS'
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, chmodSync, createReadStream, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -243,7 +264,8 @@ import { join, resolve } from "node:path";
 
 const [
   template, binary, output, executable, target, version, stageAcp,
-  stageSubsystems, proxyDir, accountsBinary, accountsManifest, memoryBinary, noRecordingWorker,
+  stageSubsystems, proxyDir, identitiesDir, mcpHubDir, proxyPluginDir,
+  accountsBinary, accountsManifest, memoryBinary, recorderDir,
 ] = process.argv.slice(2);
 try {
   const manifest = JSON.parse(readFileSync(join(template, "package.json"), "utf8"));
@@ -253,7 +275,7 @@ try {
       || JSON.stringify(manifest.os) !== JSON.stringify([os])
       || JSON.stringify(manifest.cpu) !== JSON.stringify([cpu])
       || (os === "linux" ? JSON.stringify(manifest.libc) !== '["glibc"]' : manifest.libc !== undefined)
-      || JSON.stringify(manifest.files) !== JSON.stringify(["bin", "acp", "share", "integrity.json"])
+      || JSON.stringify(manifest.files) !== JSON.stringify(["bin", "acp", "plugins", "share", "integrity.json"])
       || ["scripts", "bin", "dependencies", "optionalDependencies", "devDependencies", "peerDependencies"].some(key => Object.hasOwn(manifest, key))) {
     throw new Error("platform package template does not match the exact target/version/runtime contract");
   }
@@ -277,13 +299,16 @@ try {
   chmodSync(destination, 0o755);
   writeFileSync(join(output, "integrity.json"), JSON.stringify(integrity, null, 2) + "\n", { flag: "wx" });
 
-  // Stage runtime subsystems (nexus-proxy, nexus-accounts, pact-memory-mcp, recording-worker) into bin/ + share/.
+  // Stage runtime subsystems (bundled plugins: identities, mcp-hub, proxy; optional accounts/recorder omitted by default).
   const subArgs = [stageSubsystems, "--dest", resolve(output), "--target", target];
   if (proxyDir) subArgs.push("--proxy-dir", proxyDir);
+  if (identitiesDir) subArgs.push("--identities-dir", identitiesDir);
+  if (mcpHubDir) subArgs.push("--mcp-hub-dir", mcpHubDir);
+  if (proxyPluginDir) subArgs.push("--proxy-plugin-dir", proxyPluginDir);
   if (accountsBinary) subArgs.push("--accounts-binary", accountsBinary);
   if (accountsManifest) subArgs.push("--accounts-manifest", accountsManifest);
   if (memoryBinary) subArgs.push("--memory-binary", memoryBinary);
-  if (noRecordingWorker === "1") subArgs.push("--no-recording-worker");
+  if (recorderDir) subArgs.push("--recording-worker", recorderDir);
   execFileSync(process.execPath, subArgs);
   execFileSync(process.execPath, [stageSubsystems, "--dest", resolve(output), "--verify"]);
 

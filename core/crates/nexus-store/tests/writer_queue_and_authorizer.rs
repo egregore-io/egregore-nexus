@@ -1148,3 +1148,376 @@ async fn reindex_verifies_owning_table_and_blocks_core_indexes() {
         );
     }
 }
+
+#[tokio::test]
+async fn privileged_plugin_concurrent_read_burst_queues_without_spurious_rate_limit() {
+    let dir = TempDir::new("priv-read-burst");
+    let db_path = dir.path().join("nexus.db");
+    let _daemon = DaemonStore::open(db_path.to_str().unwrap()).await.unwrap();
+    let engine = PluginDbEngine::open(&db_path).unwrap();
+
+    let mut priv_policy = make_policy("gateway", "gateway_");
+    priv_policy.tier = PluginStorageTier::Privileged;
+    let tok = engine.issue_credential(priv_policy).unwrap();
+
+    engine
+        .plugin_execute(
+            &tok,
+            SqlStatement::new(
+                "CREATE TABLE gateway_burst_items (id INTEGER PRIMARY KEY, body TEXT NOT NULL)",
+                vec![],
+            ),
+        )
+        .await
+        .unwrap();
+    engine
+        .plugin_execute(
+            &tok,
+            SqlStatement::new(
+                "INSERT INTO gateway_burst_items (id, body) VALUES (1, 'archived71dm canary')",
+                vec![],
+            ),
+        )
+        .await
+        .unwrap();
+
+    // 20 simultaneous Privileged reads exceed both the old per-plugin cap (4) and the new
+    // Privileged concurrency ceiling (16); bounded queueing must let all 20 succeed cleanly
+    // instead of failing fast with PluginDbError::RateLimited.
+    let mut joins = Vec::new();
+    for _ in 0..20 {
+        let engine = engine.clone();
+        let tok = tok.clone();
+        joins.push(tokio::spawn(async move {
+            engine
+                .plugin_query(
+                    &tok,
+                    SqlStatement::new(
+                        "SELECT id, body FROM gateway_burst_items WHERE lower(body) LIKE ?",
+                        vec![SqlParam::Text("%archived71dm%".into())],
+                    ),
+                    None,
+                )
+                .await
+        }));
+    }
+
+    for (idx, handle) in joins.into_iter().enumerate() {
+        let res = handle
+            .await
+            .expect("join read task")
+            .unwrap_or_else(|err| panic!("concurrent privileged read #{idx} failed: {err:?}"));
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0][0], json!(1));
+    }
+}
+
+#[tokio::test]
+async fn migration_mode_exempt_from_normal_rate_and_global_budgets_and_table_digest_verifies_content() {
+    let dir = TempDir::new("migration-budget-and-digest");
+    let db_path = dir.path().join("nexus.db");
+    let _daemon = DaemonStore::open(db_path.to_str().unwrap()).await.unwrap();
+    let engine = PluginDbEngine::open(&db_path).unwrap();
+    // Tighten global write budget aggressively to prove migration mode is exempt while normal
+    // mode remains strictly bounded.
+    engine.set_global_write_budget_ms_per_sec(5);
+
+    let mut pol = make_policy("gw_mig", "gateway_");
+    pol.tier = PluginStorageTier::Privileged;
+    pol.in_migration_hook = true;
+    let tok = engine.issue_credential(pol).unwrap();
+
+    engine
+        .plugin_batch(
+            &tok,
+            vec![SqlStatement::new(
+                "CREATE TABLE gateway_mig_rows (id INTEGER PRIMARY KEY, body TEXT NOT NULL)",
+                vec![],
+            )],
+            PluginBatchMode::Migration,
+        )
+        .await
+        .unwrap();
+
+    // Run 80 consecutive migration batches (> old 50/sec burst cap and > 5ms/sec global budget).
+    for batch_idx in 0..80i64 {
+        let mut stmts = Vec::with_capacity(20);
+        for i in 0..20i64 {
+            let id = batch_idx * 20 + i + 1;
+            stmts.push(SqlStatement::new(
+                "INSERT INTO gateway_mig_rows (id, body) VALUES (?, ?)",
+                vec![SqlParam::Integer(id), SqlParam::Text(format!("row-{id}"))],
+            ));
+        }
+        engine
+            .plugin_batch(&tok, stmts, PluginBatchMode::Migration)
+            .await
+            .unwrap_or_else(|err| panic!("migration batch #{batch_idx} must not be rate limited: {err:?}"));
+    }
+
+    // Verify deterministic table digest across row order and cross-prefix isolation.
+    let digest_a = engine
+        .plugin_table_digest(
+            &tok,
+            "gateway_mig_rows",
+            vec!["id".into(), "body".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(digest_a.row_count, 1600);
+    assert_eq!(digest_a.digest.len(), 64);
+
+    // Cross-prefix digest must be denied.
+    let denied = engine
+        .plugin_table_digest(&tok, "agents", vec!["agent_id".into()])
+        .await;
+    assert!(matches!(denied, Err(PluginDbError::AuthorizerDenied { .. })));
+
+    // Create a second table with the exact same rows inserted in reverse order -> identical digest.
+    engine
+        .plugin_batch(
+            &tok,
+            vec![SqlStatement::new(
+                "CREATE TABLE gateway_mig_rows_rev (id INTEGER PRIMARY KEY, body TEXT NOT NULL)",
+                vec![],
+            )],
+            PluginBatchMode::Migration,
+        )
+        .await
+        .unwrap();
+    for batch_idx in (0..80i64).rev() {
+        let mut stmts = Vec::with_capacity(20);
+        for i in (0..20i64).rev() {
+            let id = batch_idx * 20 + i + 1;
+            stmts.push(SqlStatement::new(
+                "INSERT INTO gateway_mig_rows_rev (id, body) VALUES (?, ?)",
+                vec![SqlParam::Integer(id), SqlParam::Text(format!("row-{id}"))],
+            ));
+        }
+        engine
+            .plugin_batch(&tok, stmts, PluginBatchMode::Migration)
+            .await
+            .unwrap();
+    }
+    let digest_b = engine
+        .plugin_table_digest(
+            &tok,
+            "gateway_mig_rows_rev",
+            vec!["id".into(), "body".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(digest_a, digest_b);
+
+    // Mutating a single byte changes the digest immediately.
+    engine
+        .plugin_batch(
+            &tok,
+            vec![SqlStatement::new(
+                "UPDATE gateway_mig_rows_rev SET body = 'row-1-tampered' WHERE id = 1",
+                vec![],
+            )],
+            PluginBatchMode::Migration,
+        )
+        .await
+        .unwrap();
+    let digest_tampered = engine
+        .plugin_table_digest(
+            &tok,
+            "gateway_mig_rows_rev",
+            vec!["id".into(), "body".into()],
+        )
+        .await
+        .unwrap();
+    assert_eq!(digest_tampered.row_count, 1600);
+    assert_ne!(digest_a.digest, digest_tampered.digest);
+
+    // Once `in_migration_hook` is cleared, `Migration` mode is strictly refused again.
+    engine.set_migration_mode("gw_mig", false).unwrap();
+    let refused = engine
+        .plugin_batch(
+            &tok,
+            vec![SqlStatement::new(
+                "INSERT INTO gateway_mig_rows (id, body) VALUES (9999, 'nope')",
+                vec![],
+            )],
+            PluginBatchMode::Migration,
+        )
+        .await;
+    assert!(matches!(refused, Err(PluginDbError::Unauthorized(_))));
+}
+
+#[test]
+fn privileged_write_budget_allows_post_boot_wal_headroom_while_keeping_standard_tight() {
+    let privileged = PluginWriteBudget::for_tier(PluginStorageTier::Privileged);
+    let standard = PluginWriteBudget::for_tier(PluginStorageTier::Standard);
+    let migration = PluginWriteBudget::migration();
+
+    assert_eq!(privileged.max_txn_ms, 150);
+    assert_eq!(standard.max_txn_ms, 25);
+    assert_eq!(migration.max_txn_ms, 2_000);
+    assert!(standard.max_txn_ms < privileged.max_txn_ms);
+    assert!(privileged.max_txn_ms < migration.max_txn_ms);
+}
+
+#[tokio::test]
+async fn concurrent_daemon_store_write_batches_and_plugin_writes_have_zero_busy_or_spurious_timeout_errors() {
+    let dir = TempDir::new("rc72_lock_contention");
+    let db_path = dir.path().join("nexus.db");
+    let daemon = std::sync::Arc::new(
+        nexus_store::Store::open(db_path.to_str().unwrap())
+            .await
+            .expect("open persistent daemon store"),
+    );
+    daemon
+        .conn
+        .execute(
+            "CREATE TABLE IF NOT EXISTS core_lock_probe (id INTEGER PRIMARY KEY, seq INTEGER NOT NULL, body TEXT NOT NULL)",
+            (),
+        )
+        .await
+        .expect("create core probe table");
+
+    let engine = PluginDbEngine::open_with_core_writers(
+        &db_path,
+        Some(daemon.core_writers_active_counter()),
+    )
+    .expect("open plugin db engine");
+
+    // Deliberately use a tight 30ms override on a Privileged policy to prove that waiting behind
+    // a 60ms Core write lock NEVER steals from the plugin's in-transaction execution budget!
+    let mut pol = make_policy("gateway", "gateway_");
+    pol.tier = PluginStorageTier::Privileged;
+    pol.budget_override = Some(PluginWriteBudget {
+        max_txn_ms: 30,
+        ..PluginWriteBudget::for_tier(PluginStorageTier::Privileged)
+    });
+    let tok = engine.issue_credential(pol).expect("issue gateway token");
+
+    engine
+        .plugin_execute(
+            &tok,
+            SqlStatement::new(
+                "CREATE TABLE gateway_lock_probe (id INTEGER PRIMARY KEY, body TEXT NOT NULL)",
+                vec![],
+            ),
+        )
+        .await
+        .expect("create gateway probe table");
+
+    // Phase 1: Hold a Core WriteTxn for 60ms (> 30ms plugin budget) while firing a plugin write
+    // concurrently. Before this fix, `started` was captured BEFORE `BEGIN IMMEDIATE`, so the
+    // plugin write immediately timed out after acquiring the lock at t=60ms.
+    let txn = daemon
+        .begin_write_txn("core_long_hold_probe")
+        .await
+        .expect("begin core txn");
+    txn.execute(
+        "INSERT INTO core_lock_probe (id, seq, body) VALUES (1, 1, 'held')",
+        (),
+    )
+    .await
+    .expect("core insert");
+
+    let plugin_during_hold = {
+        let engine = engine.clone();
+        let tok = tok.clone();
+        tokio::spawn(async move {
+            engine
+                .plugin_execute(
+                    &tok,
+                    SqlStatement::new(
+                        "INSERT INTO gateway_lock_probe (id, body) VALUES (1, 'after-core-hold')",
+                        vec![],
+                    ),
+                )
+                .await
+        })
+    };
+
+    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+    txn.commit().await.expect("commit core hold txn");
+
+    plugin_during_hold
+        .await
+        .expect("join plugin hold task")
+        .expect("plugin write after 60ms Core lock wait must NOT falsely exceed 30ms txn budget");
+
+    // Phase 2: Hammer concurrent `Store::execute_write_batch` (read+write batches mimicking
+    // `delivery_obligation_upsert`) + `Store::execute_parameterized_write` against 100
+    // concurrent Gateway `plugin_execute` writes on the same `nexus.db`.
+    // Previously `execute_write_batch` used DEFERRED `BEGIN TRANSACTION` and failed instantly
+    // with `SQLITE_BUSY: database is locked` whenever `PluginDbEngine` committed mid-batch.
+    let core_task = {
+        let daemon = daemon.clone();
+        tokio::spawn(async move {
+            for i in 2..=61i64 {
+                let sql = format!(
+                    "SELECT COUNT(*) FROM core_lock_probe; \
+                     INSERT INTO core_lock_probe (id, seq, body) VALUES ({i}, {i}, 'batch-{i}') \
+                     ON CONFLICT(id) DO UPDATE SET seq = excluded.seq, body = excluded.body;"
+                );
+                daemon
+                    .execute_write_batch("delivery_obligation_upsert_probe", &sql)
+                    .await
+                    .unwrap_or_else(|err| {
+                        panic!("core execute_write_batch #{i} failed under plugin contention: {err:?}")
+                    });
+            }
+            for i in 62..=101i64 {
+                daemon
+                    .execute_parameterized_write(
+                        "core_param_write_probe",
+                        "INSERT INTO core_lock_probe (id, seq, body) VALUES (?1, ?2, ?3)",
+                        (i, i, format!("param-{i}")),
+                    )
+                    .await
+                    .unwrap_or_else(|err| {
+                        panic!("core execute_parameterized_write #{i} failed under contention: {err:?}")
+                    });
+            }
+        })
+    };
+
+    let plugin_task = {
+        let engine = engine.clone();
+        let tok = tok.clone();
+        tokio::spawn(async move {
+            for i in 2..=101i64 {
+                engine
+                    .plugin_execute(
+                        &tok,
+                        SqlStatement::new(
+                            "INSERT INTO gateway_lock_probe (id, body) VALUES (?1, ?2)",
+                            vec![SqlParam::Integer(i), SqlParam::Text(format!("gw-{i}"))],
+                        ),
+                    )
+                    .await
+                    .unwrap_or_else(|err| {
+                        panic!("plugin_execute #{i} failed under Core contention: {err:?}")
+                    });
+            }
+        })
+    };
+
+    core_task.await.expect("join core stress task");
+    plugin_task.await.expect("join plugin stress task");
+
+    let mut rows = daemon
+        .conn
+        .query("SELECT COUNT(*) FROM core_lock_probe", ())
+        .await
+        .expect("count core rows");
+    let core_count = rows.next().await.unwrap().unwrap().get::<i64>(0).unwrap();
+    assert_eq!(core_count, 101);
+
+    let gw_res = engine
+        .plugin_query(
+            &tok,
+            SqlStatement::new("SELECT COUNT(*) FROM gateway_lock_probe", vec![]),
+            None,
+        )
+        .await
+        .expect("count gateway rows");
+    assert_eq!(gw_res.rows[0][0], json!(101));
+}

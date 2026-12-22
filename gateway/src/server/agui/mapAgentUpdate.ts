@@ -76,7 +76,9 @@ const COMPACTION_FIELDS = [
 export const NEXUS_DELIVERY_STATUS_EVENT = "nexus.delivery_status";
 const DELIVERY_STATUS_FIELDS = [
   "kind", "tier", "state", "confirmed", "confirmedBy", "proxyRouted", "nativePosition", "orderKey",
-  "agentId", "clientMessageId", "provider", "status", "errorKind", "retryAfterMs", "reason", "ts",
+  "agentId", "clientMessageId", "provider", "harness", "accountRef", "model",
+  "status", "errorKind", "retryAfterMs", "quotaExhausted", "resetAt", "reason",
+  "externalHolder", "externalHolderCleared", "clearStaleTools", "clearNotResponding", "ts",
 ] as const;
 
 /** CUSTOM event name carrying a content-free unresolved equal-text pairing record. */
@@ -151,24 +153,58 @@ export function newBracket(): AguiBracket {
 
 // --- event constructors (typed; widened to BaseEvent) -----------------------
 
-const textStart = (messageId: string): BaseEvent =>
-  ({ type: EventType.TEXT_MESSAGE_START, messageId, role: "assistant" }) as BaseEvent;
-const userStart = (messageId: string): BaseEvent =>
-  ({ type: EventType.TEXT_MESSAGE_START, messageId, role: "user" }) as BaseEvent;
-const textContent = (messageId: string, delta: string): BaseEvent =>
-  ({ type: EventType.TEXT_MESSAGE_CONTENT, messageId, delta }) as BaseEvent;
-const textEnd = (messageId: string): BaseEvent =>
-  ({ type: EventType.TEXT_MESSAGE_END, messageId }) as BaseEvent;
+const textStart = (messageId: string, createdAt?: number): BaseEvent =>
+  ({
+    type: EventType.TEXT_MESSAGE_START,
+    messageId,
+    role: "assistant",
+    ...(createdAt !== undefined ? { createdAt } : {}),
+  }) as BaseEvent;
+const userStart = (messageId: string, createdAt?: number): BaseEvent =>
+  ({
+    type: EventType.TEXT_MESSAGE_START,
+    messageId,
+    role: "user",
+    ...(createdAt !== undefined ? { createdAt } : {}),
+  }) as BaseEvent;
+const textContent = (messageId: string, delta: string, createdAt?: number): BaseEvent =>
+  ({
+    type: EventType.TEXT_MESSAGE_CONTENT,
+    messageId,
+    delta,
+    ...(createdAt !== undefined ? { createdAt } : {}),
+  }) as BaseEvent;
+const textEnd = (messageId: string, createdAt?: number): BaseEvent =>
+  ({
+    type: EventType.TEXT_MESSAGE_END,
+    messageId,
+    ...(createdAt !== undefined ? { createdAt } : {}),
+  }) as BaseEvent;
 
-const reasoningStart = (messageId: string): BaseEvent =>
-  ({ type: EventType.REASONING_MESSAGE_START, messageId, role: "reasoning" }) as BaseEvent;
-const reasoningContent = (messageId: string, delta: string): BaseEvent =>
-  ({ type: EventType.REASONING_MESSAGE_CONTENT, messageId, delta }) as BaseEvent;
+const reasoningStart = (messageId: string, createdAt?: number): BaseEvent =>
+  ({
+    type: EventType.REASONING_MESSAGE_START,
+    messageId,
+    role: "reasoning",
+    ...(createdAt !== undefined ? { createdAt } : {}),
+  }) as BaseEvent;
+const reasoningContent = (messageId: string, delta: string, createdAt?: number): BaseEvent =>
+  ({
+    type: EventType.REASONING_MESSAGE_CONTENT,
+    messageId,
+    delta,
+    ...(createdAt !== undefined ? { createdAt } : {}),
+  }) as BaseEvent;
 const reasoningEnd = (messageId: string): BaseEvent =>
   ({ type: EventType.REASONING_MESSAGE_END, messageId }) as BaseEvent;
 
-const toolStart = (toolCallId: string, toolCallName: string): BaseEvent =>
-  ({ type: EventType.TOOL_CALL_START, toolCallId, toolCallName }) as BaseEvent;
+const toolStart = (toolCallId: string, toolCallName: string, createdAt?: number): BaseEvent =>
+  ({
+    type: EventType.TOOL_CALL_START,
+    toolCallId,
+    toolCallName,
+    ...(createdAt !== undefined ? { createdAt } : {}),
+  }) as BaseEvent;
 const toolArgs = (toolCallId: string, delta: string): BaseEvent =>
   // Canonical input is a whole structured value, not a string fragment. Older
   // consumers must be paired before rollout; absence of append remains a delta.
@@ -207,6 +243,27 @@ const str = (v: unknown): string | undefined =>
 
 const has = (obj: Record<string, unknown>, key: string): boolean =>
   Object.prototype.hasOwnProperty.call(obj, key);
+
+function extractCreatedAtMs(data: Record<string, unknown>): number | undefined {
+  for (const key of ["createdAt", "created_at", "timestamp", "when"] as const) {
+    const raw = data[key];
+    if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+      return Math.floor(raw);
+    }
+    if (typeof raw === "string") {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      if (/^\d+$/.test(trimmed)) {
+        const parsed = Number(trimmed);
+        if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
+      } else {
+        const parsed = Date.parse(trimmed);
+        if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
+      }
+    }
+  }
+  return undefined;
+}
 
 function userInputMetadata(data: Record<string, unknown>): Record<string, unknown> {
   const metadata: Record<string, unknown> = {};
@@ -334,6 +391,7 @@ export function acpToAguiEvents(
   };
   const out: BaseEvent[] = [];
   const data = asRecord(ev.data);
+  const createdAt = extractCreatedAtMs(data);
   const blockId = (ev as MaterializedUpdate)[materializedBlock];
 
   switch (ev.kind) {
@@ -362,14 +420,18 @@ export function acpToAguiEvents(
         b.messageId = messageId;
         b.messageItemId = itemId;
         b.messageBlockId = itemId === null ? blockId ?? null : null;
-        out.push(channel === "text" ? textStart(messageId) : reasoningStart(messageId));
+        out.push(
+          channel === "text"
+            ? textStart(messageId, createdAt)
+            : reasoningStart(messageId, createdAt),
+        );
       }
       const delta = str(data.text) ?? "";
       const messageId = b.messageId as string;
       out.push(
         channel === "text"
-          ? textContent(messageId, delta)
-          : reasoningContent(messageId, delta),
+          ? textContent(messageId, delta, createdAt)
+          : reasoningContent(messageId, delta, createdAt),
       );
       break;
     }
@@ -404,7 +466,7 @@ export function acpToAguiEvents(
         // (for ACP harnesses it is the whole command line) and only a fallback here.
         const name = str(data.tool) ?? str(data.title) ?? str(data.kind) ?? "tool";
         b.openToolIds.add(id);
-        out.push(toolStart(id, name));
+        out.push(toolStart(id, name, createdAt));
       }
 
       // Structured args (`input`, an object) → ARGS, stringified exactly ONCE — the
@@ -539,9 +601,9 @@ export function acpToAguiEvents(
       }
       const metadata = userInputMetadata(data);
       out.push(
-        { ...(userStart(messageId) as Record<string, unknown>), ...metadata } as unknown as BaseEvent,
-        { ...(textContent(messageId, text) as Record<string, unknown>), ...metadata } as unknown as BaseEvent,
-        { ...(textEnd(messageId) as Record<string, unknown>), ...metadata } as unknown as BaseEvent,
+        { ...(userStart(messageId, createdAt) as Record<string, unknown>), ...metadata } as unknown as BaseEvent,
+        { ...(textContent(messageId, text, createdAt) as Record<string, unknown>), ...metadata } as unknown as BaseEvent,
+        { ...(textEnd(messageId, createdAt) as Record<string, unknown>), ...metadata } as unknown as BaseEvent,
       );
       break;
     }

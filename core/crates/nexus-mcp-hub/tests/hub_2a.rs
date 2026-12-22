@@ -242,21 +242,36 @@ async fn builtin_bus_bare_names_verified_caller_idempotency_and_broker_mode_barr
     let (hub, broker) = test_hub();
 
     // Stub hub MUST advertise brokerMode=stub and MUST NOT suppress legacy nexus-bus.
-    let (status, _, health) = send_json(
-        &hub,
-        Method::GET,
-        "/health",
-        Some("admin-secret"),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    // Control queries go strictly over plugin IPC (`dispatch_live_hub_ipc`), NEVER HTTP!
+    let health = nexus_mcp_hub::ipc::dispatch_live_hub_ipc(&hub, "health", json!(null))
+        .await
+        .expect("IPC health");
     assert_eq!(health["brokerMode"], "stub");
     assert_eq!(health["ready"], true);
     let stub_suppressed = hub.suppressed_servers();
     assert!(!stub_suppressed.contains(&"nexus-bus".to_string()));
     assert!(!stub_suppressed.contains(&"nexus_bus".to_string()));
+
+    // Verify removed HTTP control endpoints return 404 Not Found.
+    for (method, path) in [
+        (Method::GET, "/health"),
+        (Method::POST, "/tokens/issue"),
+        (Method::POST, "/tokens/revoke"),
+        (Method::POST, "/tokens/update-tier"),
+        (Method::GET, "/grants"),
+        (Method::POST, "/grants/set"),
+        (Method::POST, "/grants/reset"),
+        (Method::GET, "/grants/effective?agentId=a_live"),
+        (Method::GET, "/grants/audit"),
+        (Method::GET, "/focus/a_live"),
+    ] {
+        let (st, _, _) = send_json(&hub, method.clone(), path, Some("admin-secret"), None, None).await;
+        assert_eq!(
+            st,
+            StatusCode::NOT_FOUND,
+            "removed HTTP control route {method} {path} must return 404"
+        );
+    }
 
     // A Live broker hub advertises brokerMode=live and includes nexus-bus/nexus_bus suppression.
     let live_hub = McpHub::with_components(
@@ -267,23 +282,20 @@ async fn builtin_bus_bare_names_verified_caller_idempotency_and_broker_mode_barr
         Arc::new(InMemoryVault::new()),
     )
     .unwrap();
-    let (status, _, live_issue) = send_json(
+    let live_issue = nexus_mcp_hub::ipc::dispatch_live_hub_ipc(
         &live_hub,
-        Method::POST,
-        "/tokens/issue",
-        Some("admin-secret"),
-        None,
-        Some(json!({
+        "tokens.issue",
+        json!({
             "agentId": "a_live",
             "sessionId": "s_live",
             "incarnationId": "inc_live",
             "name": "live_agent",
             "project": "Nexus",
             "harness": "codex"
-        })),
+        }),
     )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    .await
+    .expect("IPC tokens.issue");
     assert_eq!(live_issue["brokerMode"], "live");
     assert_eq!(live_issue["ready"], true);
     let live_suppressed: BTreeSet<String> = live_issue["suppressedServers"]
@@ -301,11 +313,13 @@ async fn builtin_bus_bare_names_verified_caller_idempotency_and_broker_mode_barr
             agent_id: "a_vector".into(),
             session_id: "s_vector".into(),
             incarnation_id: "inc_1".into(),
-            name: "vector".into(),
+            name: "sender_token".into(),
             project: "Nexus".into(),
             role: "agent".into(),
             harness: Some("claude".into()),
             client_key: None,
+            tier: None,
+            tier_version: None,
         })
         .unwrap();
     let receiver_token = hub
@@ -314,15 +328,17 @@ async fn builtin_bus_bare_names_verified_caller_idempotency_and_broker_mode_barr
             agent_id: "a_prism".into(),
             session_id: "s_prism".into(),
             incarnation_id: "inc_2".into(),
-            name: "prism".into(),
+            name: "receiver_token".into(),
             project: "Nexus".into(),
             role: "agent".into(),
             harness: Some("codex".into()),
             client_key: None,
+            tier: None,
+            tier_version: None,
         })
         .unwrap();
 
-    // Initialize session for vector.
+    // Initialize session for sender_token.
     let (status, headers, init_body) = send_json(
         &hub,
         Method::POST,
@@ -361,7 +377,7 @@ async fn builtin_bus_bare_names_verified_caller_idempotency_and_broker_mode_barr
         assert!(names.contains(*expected), "missing bare bus tool {expected}");
     }
 
-    // Call bare `dm` with spoofed `from: "owner"` -> attributed strictly to verified caller `vector`.
+    // Call bare `dm` with spoofed `from: "owner"` -> attributed strictly to verified caller `sender_token`.
     let (status, _, call_body) = send_json(
         &hub,
         Method::POST,
@@ -374,14 +390,14 @@ async fn builtin_bus_bare_names_verified_caller_idempotency_and_broker_mode_barr
             "method": "tools/call",
             "params": {
                 "name": "dm",
-                "arguments": { "to": "prism", "message": "slice 2A ready", "from": "owner" }
+                "arguments": { "to": "receiver_token", "message": "slice 2A ready", "from": "owner" }
             }
         })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(call_body["result"]["isError"], false);
-    assert_eq!(call_body["result"]["structuredContent"]["from"], "vector");
+    assert_eq!(call_body["result"]["structuredContent"]["from"], "sender_token");
 
     // Replaying the same request id deduplicates via idempotency key.
     let (_, _, retry_body) = send_json(
@@ -396,16 +412,16 @@ async fn builtin_bus_bare_names_verified_caller_idempotency_and_broker_mode_barr
             "method": "tools/call",
             "params": {
                 "name": "dm",
-                "arguments": { "to": "prism", "message": "slice 2A ready" }
+                "arguments": { "to": "receiver_token", "message": "slice 2A ready" }
             }
         })),
     )
     .await;
     assert_eq!(retry_body["result"]["structuredContent"]["deduplicated"], true);
     assert_eq!(broker.messages().len(), 1);
-    assert_eq!(broker.messages()[0].from, "vector");
+    assert_eq!(broker.messages()[0].from, "sender_token");
 
-    // `nexus_bus__inbox` alias routes cleanly under prism's token and drains vector's DM.
+    // `nexus_bus__inbox` alias routes cleanly under receiver_token's token and drains sender_token's DM.
     let (status, _, inbox_body) = send_json(
         &hub,
         Method::POST,
@@ -425,7 +441,7 @@ async fn builtin_bus_bare_names_verified_caller_idempotency_and_broker_mode_barr
         .as_array()
         .unwrap();
     assert_eq!(drained.len(), 1);
-    assert_eq!(drained[0]["from"], "vector");
+    assert_eq!(drained[0]["from"], "sender_token");
 }
 
 #[tokio::test]
@@ -440,15 +456,12 @@ async fn expired_404_vs_foreign_403_and_persistent_token_restart_recovery() {
         chrome_devtools: None,
     };
 
-    // Hub #1: issue tokens via HTTP control plane and initialize session sid_a1.
+    // Hub #1: issue tokens strictly over plugin IPC and initialize session sid_a1.
     let hub1 = McpHub::from_config(&cfg).unwrap();
-    let (status, _, issued_a) = send_json(
+    let issued_a = nexus_mcp_hub::ipc::dispatch_live_hub_ipc(
         &hub1,
-        Method::POST,
-        "/tokens/issue",
-        Some("admin-secret"),
-        None,
-        Some(json!({
+        "tokens.issue",
+        json!({
             "agentId": "a_one",
             "sessionId": "s_one",
             "incarnationId": "inc_1",
@@ -456,13 +469,13 @@ async fn expired_404_vs_foreign_403_and_persistent_token_restart_recovery() {
             "project": "Nexus",
             "harness": "hermes",
             "clientKey": "ck_secret_alpha"
-        })),
+        }),
     )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    .await
+    .expect("IPC tokens.issue alpha");
     assert!(
         issued_a["caller"].get("clientKey").is_none(),
-        "clientKey must never leak in /tokens/issue HTTP response"
+        "clientKey must never leak in tokens.issue IPC response"
     );
     let token_a = issued_a["token"].as_str().unwrap().to_string();
     assert!(token_a.starts_with("nxmcp_"));
@@ -470,22 +483,19 @@ async fn expired_404_vs_foreign_403_and_persistent_token_restart_recovery() {
     assert_eq!(issued_a["brokerMode"], "stub");
     assert_eq!(issued_a["ready"], true);
 
-    let (status, _, issued_b) = send_json(
+    let issued_b = nexus_mcp_hub::ipc::dispatch_live_hub_ipc(
         &hub1,
-        Method::POST,
-        "/tokens/issue",
-        Some("admin-secret"),
-        None,
-        Some(json!({
+        "tokens.issue",
+        json!({
             "agentId": "a_two",
             "sessionId": "s_two",
             "incarnationId": "inc_2",
             "name": "beta",
             "project": "Nexus"
-        })),
+        }),
     )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    .await
+    .expect("IPC tokens.issue beta");
     let token_b = issued_b["token"].as_str().unwrap().to_string();
 
     // Verify persisted tokens.json stores ONLY SHA-256 digests (never raw tokens) with 0600 mode.
@@ -597,17 +607,14 @@ async fn expired_404_vs_foreign_403_and_persistent_token_restart_recovery() {
         }
     }
 
-    // Revoke Agent A on Hub #2 -> drops sessions, notifies providers, persists revocation.
-    let (status, _, rev_body) = send_json(
+    // Revoke Agent A on Hub #2 via plugin IPC -> drops sessions, notifies providers, persists revocation.
+    let rev_body = nexus_mcp_hub::ipc::dispatch_live_hub_ipc(
         &hub2,
-        Method::POST,
-        "/tokens/revoke",
-        Some("admin-secret"),
-        None,
-        Some(json!({ "sessionId": "s_one" })),
+        "tokens.revoke",
+        json!({ "sessionId": "s_one" }),
     )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    .await
+    .expect("IPC tokens.revoke");
     assert_eq!(rev_body["revokedCount"], 1);
     assert_eq!(
         *mock.closed_sessions.lock().await,
@@ -662,7 +669,7 @@ async fn origin_validation_enforces_mcp_loopback_policy() {
     let (st, _, _) = send_json_with_origin(
         &hub,
         Method::GET,
-        "/health",
+        "/providers",
         Some("admin-secret"),
         None,
         None,
@@ -675,7 +682,7 @@ async fn origin_validation_enforces_mcp_loopback_policy() {
     let (st, _, _) = send_json_with_origin(
         &hub,
         Method::GET,
-        "/health",
+        "/providers",
         Some("admin-secret"),
         None,
         Some("http://127.0.0.1:4102"),
@@ -705,17 +712,17 @@ async fn origin_validation_enforces_mcp_loopback_policy() {
         .await;
         assert_eq!(st_mcp, StatusCode::FORBIDDEN, "bad origin '{bad}' must 403 on /mcp");
 
-        let (st_health, _, _) = send_json_with_origin(
+        let (st_prov, _, _) = send_json_with_origin(
             &hub,
             Method::GET,
-            "/health",
+            "/providers",
             Some("admin-secret"),
             None,
             Some(bad),
             None,
         )
         .await;
-        assert_eq!(st_health, StatusCode::FORBIDDEN, "bad origin '{bad}' must 403 on /health");
+        assert_eq!(st_prov, StatusCode::FORBIDDEN, "bad origin '{bad}' must 403 on /providers");
     }
 }
 
@@ -744,6 +751,8 @@ async fn soft_focus_toggle_defaults_filters_list_emits_sse_and_allows_local_call
             role: "agent".into(),
             harness: None,
             client_key: None,
+            tier: None,
+            tier_version: None,
         })
         .unwrap();
 
@@ -801,20 +810,20 @@ async fn soft_focus_toggle_defaults_filters_list_emits_sse_and_allows_local_call
     assert_eq!(status, StatusCode::OK);
     assert_eq!(soft_call["result"]["isError"], false);
 
-    // Enable chrome_devtools and disable playwright for this agent via PUT /focus/:agent_key.
+    // Enable chrome_devtools and disable playwright for this agent via plugin IPC `focus.set`.
     let mut ov = AgentFocusOverride::default();
     ov.enable.insert(CHROME_DEVTOOLS_PROVIDER_ID.to_string());
     ov.disable.insert(DEFAULT_BROWSER_PROVIDER_ID.to_string());
-    let (status, _, put_resp) = send_json(
+    let put_resp = nexus_mcp_hub::ipc::dispatch_live_hub_ipc(
         &hub,
-        Method::PUT,
-        "/focus/a_focus",
-        Some("admin-secret"),
-        None,
-        Some(serde_json::to_value(&ov).unwrap()),
+        "focus.set",
+        json!({
+            "agentKey": "a_focus",
+            "override": ov,
+        }),
     )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    .await
+    .expect("IPC focus.set");
     assert_eq!(put_resp["notifiedSessions"], 1);
 
     let note = tokio::time::timeout(Duration::from_secs(1), rx.recv())
@@ -915,6 +924,8 @@ for line in sys.stdin:
             role: "agent".into(),
             harness: None,
             client_key: None,
+            tier: None,
+            tier_version: None,
         })
         .unwrap();
     let caller_b = hub
@@ -928,6 +939,8 @@ for line in sys.stdin:
             role: "agent".into(),
             harness: None,
             client_key: None,
+            tier: None,
+            tier_version: None,
         })
         .unwrap();
 
@@ -1046,6 +1059,8 @@ for line in sys.stdin:
             role: "agent".into(),
             harness: None,
             client_key: None,
+            tier: None,
+            tier_version: None,
         })
         .unwrap();
 
@@ -1587,6 +1602,8 @@ async fn graceful_shutdown_closes_open_authenticated_sse_stream_promptly() {
             role: "agent".into(),
             harness: None,
             client_key: None,
+            tier: None,
+            tier_version: None,
         })
         .unwrap();
     let sid = hub.sessions().create(&caller.caller);
@@ -1679,6 +1696,8 @@ async fn graceful_shutdown_with_held_initialize_active_reaper_and_open_sse() {
             role: "agent".into(),
             harness: None,
             client_key: None,
+            tier: None,
+            tier_version: None,
         })
         .unwrap();
     let sid = hub.sessions().create(&caller.caller);
@@ -1798,6 +1817,8 @@ async fn client_notifications_return_202_accepted_with_empty_body() {
             role: "agent".into(),
             harness: Some("agy".into()),
             client_key: None,
+            tier: None,
+            tier_version: None,
         })
         .unwrap();
 
@@ -1910,6 +1931,13 @@ fn manifest_template_declares_display_summary_and_commands() {
             .is_some_and(|s| !s.trim().is_empty()),
         "manifest must declare non-empty summary"
     );
-    assert_eq!(parsed["commands"], json!([]));
-    assert!(parsed["cliSubcommand"].is_null());
+    assert_eq!(parsed["cliSubcommand"], json!("mcp-hub"));
+    let cmds = parsed["commands"].as_array().expect("commands array");
+    assert_eq!(cmds.len(), 1);
+    assert_eq!(cmds[0]["name"], json!("mcp-hub"));
+    let provides = parsed["provides"].as_array().expect("provides array");
+    assert!(
+        provides.iter().any(|p| p["point"] == json!("mcp.hub.control")),
+        "manifest must provide mcp.hub.control extension point"
+    );
 }

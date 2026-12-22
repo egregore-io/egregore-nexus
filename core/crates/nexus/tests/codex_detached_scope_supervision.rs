@@ -975,7 +975,7 @@ fn stop_verified_stale_current_mux_owner_aborts_fail_closed_when_upstream_recove
         );
 
         let res = sup
-            .stop_verified_stale_v2_mux_owner_with_budget(
+            .stop_verified_stale_mux_owner_with_budget(
                 &sid,
                 &manifest,
                 &codex_sock,
@@ -1013,7 +1013,7 @@ fn stop_verified_stale_current_mux_owner_aborts_fail_closed_when_upstream_recove
         )
         .unwrap();
         let res2 = sup
-            .stop_verified_stale_v2_mux_owner_with_budget(
+            .stop_verified_stale_mux_owner_with_budget(
                 &sid,
                 &manifest,
                 &codex_sock,
@@ -1100,6 +1100,8 @@ fn stop_verified_stale_current_mux_owner_bounds_stalled_viewer_handshake_and_kee
             cols: 80,
             rows: 24,
             created_at_ms: now() as u64,
+            host_exe: None,
+            host_version: None,
         };
         write_manifest(&nexus_home, &manifest).unwrap();
 
@@ -1121,7 +1123,7 @@ fn stop_verified_stale_current_mux_owner_bounds_stalled_viewer_handshake_and_kee
 
         let started = std::time::Instant::now();
         let res = sup
-            .stop_verified_stale_v2_mux_owner_with_budget(
+            .stop_verified_stale_mux_owner_with_budget(
                 &sid,
                 &manifest,
                 &codex_sock,
@@ -1496,6 +1498,8 @@ fn stop_verified_stale_current_mux_owner_vetoes_kill_when_upstream_recovers_duri
             cols: 80,
             rows: 24,
             created_at_ms: now() as u64,
+            host_exe: None,
+            host_version: None,
         };
         write_manifest(&nexus_home, &manifest).unwrap();
 
@@ -1509,7 +1513,7 @@ fn stop_verified_stale_current_mux_owner_vetoes_kill_when_upstream_recovers_duri
         match case.as_str() {
             "held_handshake" => {
                 let (res, recovered) = tokio::join!(
-                    sup.stop_verified_stale_v2_mux_owner_with_budget(
+                    sup.stop_verified_stale_mux_owner_with_budget(
                         &sid,
                         &manifest,
                         &codex_sock,
@@ -1573,7 +1577,7 @@ fn stop_verified_stale_current_mux_owner_vetoes_kill_when_upstream_recovers_duri
                 .unwrap();
 
                 let (res, ()) = tokio::join!(
-                    sup.stop_verified_stale_v2_mux_owner_with_budget(
+                    sup.stop_verified_stale_mux_owner_with_budget(
                         &sid,
                         &manifest,
                         &codex_sock,
@@ -1622,7 +1626,7 @@ fn stop_verified_stale_current_mux_owner_vetoes_kill_when_upstream_recovers_duri
             }
             "unchanged_death_positive" => {
                 let res = sup
-                    .stop_verified_stale_v2_mux_owner_with_budget(
+                    .stop_verified_stale_mux_owner_with_budget(
                         &sid,
                         &manifest,
                         &codex_sock,

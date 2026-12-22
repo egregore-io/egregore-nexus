@@ -142,8 +142,8 @@
       "name": "whoami",
       "call": "whoami", "args": [], "kwargs": {},
       "request": {"method": "GET", "path": "/api/v1/whoami", "query": {}, "body": null},
-      "response": {"status": 200, "body": {"name": "inspector", "agentId": "a_indigo", "sessionId": "s_1", "kind": "agent", "locality": "local", "entityKind": "local.agent"}},
-      "result": {"name": "inspector", "agentId": "a_indigo", "sessionId": "s_1", "kind": "agent", "locality": "local", "entityKind": "local.agent"}
+      "response": {"status": 200, "body": {"name": "worker", "agentId": "a_worker", "sessionId": "s_1", "kind": "agent", "locality": "local", "entityKind": "local.agent"}},
+      "result": {"name": "worker", "agentId": "a_worker", "sessionId": "s_1", "kind": "agent", "locality": "local", "entityKind": "local.agent"}
     }
   ],
   "failures": [

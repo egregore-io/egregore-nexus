@@ -14,6 +14,7 @@ use nexus_contracts::{codes, AgentId, ContractError, HarnessId, Kind, RegisterRe
 const AGENT_SHELL_MARKERS: &[&str] = &[
     "NEXUS_SESSION_ID",
     "NEXUS_CLIENT_KEY",
+    "NEXUS_SESSION_KEY_FILE",
     "NEXUS_AGENT",
     "NEXUS_MCP_TOKEN",
     "CODEX_THREAD_ID",
@@ -35,6 +36,7 @@ const AGENT_SHELL_MARKERS: &[&str] = &[
 const IDENTITY_ENV_KEYS: &[&str] = &[
     "NEXUS_NAME",
     "NEXUS_CLIENT_KEY",
+    "NEXUS_SESSION_KEY_FILE",
     "NEXUS_PROJECT",
     "NEXUS_AGENT",
     "NEXUS_AGENT_ID",
@@ -120,6 +122,7 @@ pub fn identity_from_env_result() -> Result<Option<RegisterRequest>, ContractErr
     let kind = match std::env::var("NEXUS_KIND").ok().as_deref() {
         Some("agent") => Some(Kind::Agent),
         Some("human") => Some(Kind::Human),
+        Some("system") => Some(Kind::System),
         Some("app") => Some(Kind::App),
         Some("notification") => Some(Kind::Notification),
         _ if agent_id.is_some() => Some(Kind::Agent),

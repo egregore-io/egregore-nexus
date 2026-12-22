@@ -31,6 +31,7 @@ const runtimeRow = z.object({
   modelReport:z.unknown().optional(),
   supervisionReport:z.unknown().optional(),
   subagents:z.array(runtimeSubagentSchema).optional(),
+  accountLoginHandle:z.string().min(1).nullable().optional(),
   remote:z.boolean().optional(),
   node:z.string().optional(),
 });
@@ -43,13 +44,18 @@ function parseRows(value:unknown,agentId:string):AgentRuntimeSummary[] {
   return parsed.runtimes.map(row => {
     if((agentId!=="*" && row.agentId!==agentId) || seen.has(row.runtimeId)) throw new Error("canonical runtime ownership mismatch");
     seen.add(row.runtimeId);
-    const {subagents,...rest}=row;
+    const {subagents,accountLoginHandle,...rest}=row;
+    const normalizedLoginHandle =
+      row.active && typeof accountLoginHandle === "string" && accountLoginHandle.trim().length > 0
+        ? accountLoginHandle.trim()
+        : undefined;
     return {
       ...rest,
       presence: row.presence as Presence,
       modelReport:row.modelReport==null ? undefined : parseRuntimeModelReport(row.modelReport),
       supervisionReport:row.supervisionReport==null ? undefined : parseRuntimeSupervisionReport(row.supervisionReport),
       ...(row.active && subagents && subagents.length > 0 ? {subagents} : {}),
+      ...(normalizedLoginHandle ? {accountLoginHandle: normalizedLoginHandle} : {}),
     };
   });
 }

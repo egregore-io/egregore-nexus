@@ -12,7 +12,7 @@ use crate::protocol::{
     HostFrame, ScreenState,
 };
 use crate::transport::MuxStream;
-use crate::{MuxError, LEGACY_PROTOCOL_VERSION_V1, PROTOCOL_VERSION};
+use crate::{MuxError, LEGACY_PROTOCOL_VERSION, PROTOCOL_VERSION};
 
 const CLIENT_OUT_QUEUE_CAP: usize = 2048;
 const EVENT_QUEUE_CAP: usize = 4096;
@@ -298,7 +298,7 @@ pub async fn probe_canonical_owner(
     }
 
     if manifest.protocol_version != PROTOCOL_VERSION
-        && manifest.protocol_version != LEGACY_PROTOCOL_VERSION_V1
+        && manifest.protocol_version != LEGACY_PROTOCOL_VERSION
     {
         return MuxOwnerProbe::LiveUnverified {
             socket_path: manifest.socket_path.clone(),
@@ -350,7 +350,7 @@ pub async fn probe_canonical_owner(
                 };
             }
             if hello.protocol_version != PROTOCOL_VERSION
-                && hello.protocol_version != LEGACY_PROTOCOL_VERSION_V1
+                && hello.protocol_version != LEGACY_PROTOCOL_VERSION
             {
                 return MuxOwnerProbe::LiveUnverified {
                     socket_path: manifest.socket_path.clone(),
@@ -481,7 +481,7 @@ impl MuxClient {
         };
 
         let negotiated_version = hello.protocol_version;
-        if negotiated_version != PROTOCOL_VERSION && negotiated_version != LEGACY_PROTOCOL_VERSION_V1
+        if negotiated_version != PROTOCOL_VERSION && negotiated_version != LEGACY_PROTOCOL_VERSION
         {
             return Err(MuxError::UnsupportedProtocolVersion {
                 expected: PROTOCOL_VERSION,
@@ -626,7 +626,7 @@ impl MuxClient {
                         key_seq,
                         key_bearing,
                     }) => {
-                        let (seq, key_seq) = if negotiated_version == LEGACY_PROTOCOL_VERSION_V1 {
+                        let (seq, key_seq) = if negotiated_version == LEGACY_PROTOCOL_VERSION {
                             legacy_viewer_seq = legacy_viewer_seq.saturating_add(1);
                             if key_bearing {
                                 legacy_viewer_key_seq = legacy_viewer_key_seq.saturating_add(1);
@@ -704,7 +704,7 @@ impl MuxClient {
         let manifest = read_manifest(nexus_home, session_id)?
             .ok_or_else(|| MuxError::NotFound(session_id.to_owned()))?;
         if manifest.protocol_version != PROTOCOL_VERSION
-            && manifest.protocol_version != LEGACY_PROTOCOL_VERSION_V1
+            && manifest.protocol_version != LEGACY_PROTOCOL_VERSION
         {
             return Err(MuxError::UnsupportedProtocolVersion {
                 expected: PROTOCOL_VERSION,

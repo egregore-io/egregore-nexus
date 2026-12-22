@@ -121,7 +121,13 @@ import {
 } from "@server/peer/sessionProxy";
 import { gatewayRecordingReader, gatewayRecordingUnavailable, type RecordingReader, type HistoryQuery } from "@server/recording/registry";
 import { RecordingError } from "@server/recording/config";
-import { gatewayMcpHub, type McpHubClient } from "@server/mcp/hubClient";
+import {
+  gatewayMcpHub,
+  type HubBusReadTool,
+  type HubCallerGrantCheck,
+  type HubForwardGrantVerification,
+  type McpHubClient,
+} from "@server/mcp/hubClient";
 import {
   createDbMcpAclStore,
   createDbMcpRoleResolver,
@@ -222,6 +228,38 @@ function isAgentAutoApprovePutPath(path: string, method: string): boolean {
     method.toUpperCase() === "PUT" &&
     /^\/api\/v1\/agents\/[^/]+\/permissions\/auto-approve$/.test(path.replace(/\/+$/, ""))
   );
+}
+
+function metadataDaemonErrorResponse(error: unknown, fallbackMessage: string): Response {
+  const ipcCode =
+    error instanceof DaemonIpcError
+      ? error.code
+      : error && typeof error === "object" && "code" in error
+        ? (error as { code?: unknown }).code
+        : undefined;
+  const message =
+    error instanceof Error && error.message.trim().length > 0
+      ? error.message
+      : fallbackMessage;
+  if (ipcCode === -32003 || ipcCode === 404) {
+    return json({ error: { code: "not_found", message } }, 404);
+  }
+  if (ipcCode === -32015 || ipcCode === -32001 || ipcCode === 403) {
+    return json({ error: { code: "forbidden", message } }, 403);
+  }
+  if (ipcCode === -32602 || ipcCode === 400) {
+    return json({ error: { code: "bad_request", message } }, 400);
+  }
+  if (ipcCode === -32012 || ipcCode === 409) {
+    return json({ error: { code: "conflict", message } }, 409);
+  }
+  if (ipcCode === -32014 || ipcCode === 412) {
+    return json({ error: { code: "precondition_failed", message } }, 412);
+  }
+  if (ipcCode === 503 || error instanceof DaemonIpcError) {
+    return json({ error: { code: "daemon_unavailable", message } }, 503);
+  }
+  return json({ error: { code: "bad_gateway", message: fallbackMessage } }, 502);
 }
 
 /** Local-only structured log ingest; reads bounded body inside handleLogsHttpIngest after auth checks. */
@@ -350,6 +388,18 @@ export interface DispatchDeps {
   verifyLocalOperatorToken?: (token: string) => Promise<boolean>;
   /** Optional local daemon client-key resolver for local CLI/MCP agent requests. */
   resolveLocalClientKey?: (clientKey: string) => Promise<ResolvedLocalCaller | null>;
+  /** Optional verifier for Hub-forwarded bus read proofs (`x-nexus-hub-grant-proof`). */
+  verifyHubForwardGrant?: (
+    proof: string,
+    tool: HubBusReadTool,
+  ) => Promise<HubForwardGrantVerification>;
+  /** Optional Hub grant checker for direct local-IPC bus reads (`x-nexus-client-key`). */
+  checkHubToolGrant?: (
+    agentId: string,
+    providerId: string,
+    toolId: string,
+    origin?: "local" | "remote",
+  ) => Promise<HubCallerGrantCheck>;
   /** Authoritative daemon reply-context resolver for implicit `{ verb: "reply" }` sends. */
   resolveReplyTarget?: (
     caller: GatewayCallerIdentity,
@@ -562,7 +612,8 @@ export function makeDispatch(deps: DispatchDeps) {
     action: "restart" | "stop" | "resume";
     journalStatus: "pending" | "claimed" | "done" | "error";
     phase: "queued" | "waiting_for_idle" | "stopping" | "resuming" | "stopped" | "resumed" | "failed" | "unknown" | "cancelled";
-    reason?: "busy" | "not_running" | "resume_failed" | "outcome_unconfirmed";
+    reason?: "busy" | "not_running" | "resume_failed" | "outcome_unconfirmed" | "external_holder" | "external_holder_ambiguous";
+    detail?: string;
     createdAt: number;
     revision: number;
     seq: number;
@@ -659,7 +710,22 @@ export function makeDispatch(deps: DispatchDeps) {
           );
         }
       }
-      const identity = (publicHealth || (publicDeviceAuth && !isDeviceAuthInfo)) ? { caller: undefined } : await resolveGatewayCaller(request, { ...deps, authMode: mode }, {
+      const hubClientForAuth = deps.mcpHub?.();
+      const identity = (publicHealth || (publicDeviceAuth && !isDeviceAuthInfo)) ? { caller: undefined } : await resolveGatewayCaller(request, {
+        ...deps,
+        authMode: mode,
+        verifyHubForwardGrant:
+          deps.verifyHubForwardGrant ??
+          (hubClientForAuth
+            ? (proof, tool) => hubClientForAuth.verifyForwardGrant(proof, tool)
+            : undefined),
+        checkHubToolGrant:
+          deps.checkHubToolGrant ??
+          (hubClientForAuth
+            ? (agentId, providerId, toolId, origin) =>
+                hubClientForAuth.checkToolGrant(agentId, providerId, toolId, origin)
+            : undefined),
+      }, {
         rejectInvalidExplicit:
           isDeviceAuthInfo
             ? false
@@ -877,26 +943,46 @@ export function makeDispatch(deps: DispatchDeps) {
             403,
           );
         }
+        if (!deps.daemonQuery) {
+          return json({ error: { code: "unavailable", message: "daemon query unavailable" } }, 503);
+        }
+        let fetched: unknown;
+        try {
+          fetched = await deps.daemonQuery(
+            "metadata.get",
+            { entity: "agent", id: targetAgentId },
+            apiReq.caller,
+          );
+        } catch (error) {
+          return metadataDaemonErrorResponse(error, "failed to read agent auto-approve setting");
+        }
+        if (!fetched || typeof fetched !== "object" || Array.isArray(fetched)) {
+          return json(
+            { error: { code: "bad_gateway", message: "invalid agent metadata response" } },
+            502,
+          );
+        }
+        const rawMeta = (fetched as { metadata?: unknown }).metadata;
+        if (
+          rawMeta !== undefined &&
+          rawMeta !== null &&
+          (typeof rawMeta !== "object" || Array.isArray(rawMeta))
+        ) {
+          return json(
+            { error: { code: "bad_gateway", message: "invalid agent metadata payload" } },
+            502,
+          );
+        }
         let enabled = true;
-        if (deps.canonicalDb) {
-          const canonicalDb = await Promise.resolve().then(() => deps.canonicalDb!());
-          const rows = await canonicalDb
-            .execute({
-              sql: "SELECT metadata_json FROM identities_metadata_v1 WHERE agent_id = ? LIMIT 1",
-              args: [targetAgentId],
-            })
-            .catch(() => ({ rows: [] as any[] }));
-          const rawMeta = rows.rows[0]?.metadata_json;
-          if (typeof rawMeta === "string") {
-            try {
-              const parsed = JSON.parse(rawMeta);
-              if (typeof parsed?.autoApprovePermissions === "boolean") {
-                enabled = parsed.autoApprovePermissions;
-              } else if (typeof parsed?.auto_approve_permissions === "boolean") {
-                enabled = parsed.auto_approve_permissions;
-              }
-            } catch {
-              // Keep default ON on malformed JSON.
+        if (rawMeta && typeof rawMeta === "object") {
+          const parsed = rawMeta as Record<string, unknown>;
+          if (Object.prototype.hasOwnProperty.call(parsed, "autoApprovePermissions")) {
+            if (typeof parsed.autoApprovePermissions === "boolean") {
+              enabled = parsed.autoApprovePermissions;
+            }
+          } else if (Object.prototype.hasOwnProperty.call(parsed, "auto_approve_permissions")) {
+            if (typeof parsed.auto_approve_permissions === "boolean") {
+              enabled = parsed.auto_approve_permissions;
             }
           }
         }
@@ -944,15 +1030,19 @@ export function makeDispatch(deps: DispatchDeps) {
       if (!deps.daemonQuery) {
         return json({ error: { code: "unavailable", message: "daemon query unavailable" } }, 503);
       }
-      await deps.daemonQuery(
-        "metadata.set",
-        {
-          entity: "agent",
-          id: targetAgentId,
-          patch: { autoApprovePermissions: parsedBody.enabled },
-        },
-        apiReq.caller,
-      );
+      try {
+        await deps.daemonQuery(
+          "metadata.set",
+          {
+            entity: "agent",
+            id: targetAgentId,
+            metadata: { autoApprovePermissions: parsedBody.enabled },
+          },
+          apiReq.caller,
+        );
+      } catch (error) {
+        return metadataDaemonErrorResponse(error, "failed to update agent auto-approve setting");
+      }
       gatewayChangeBus.publish("permissions");
       gatewayChangeBus.publish("fleet-roster");
       return json({
@@ -1435,7 +1525,10 @@ export function makeDispatch(deps: DispatchDeps) {
         try {
           const state = parseSessionAcpState(await backend.state(binding, apiReq.caller, request.signal), binding);
           if (acpRoute[2] !== "models") return bound(state);
-          const report = state.backend === "headed" ? await canonicalSessionModelReport(canonicalDb, state.binding) : undefined;
+          const report =
+            state.backend === "headed"
+              ? await canonicalSessionModelReport(canonicalDb, state.binding, deps.nowStore).catch(() => undefined)
+              : undefined;
           return bound(projectSessionModels(state, report));
         } catch (error) {
           const status = error instanceof DaemonIpcError ? (error.code === -32003 ? 404 : error.code === -32001 ? 403 : 503) : 502;
@@ -1471,7 +1564,7 @@ export function makeDispatch(deps: DispatchDeps) {
                 const parsed = parseSessionAcpState(stateObj, binding);
                 const report =
                   parsed.backend === "headed"
-                    ? await canonicalSessionModelReport(canonicalDb, parsed.binding).catch(() => undefined)
+                    ? await canonicalSessionModelReport(canonicalDb, parsed.binding, deps.nowStore).catch(() => undefined)
                     : undefined;
                 const projected = projectSessionModels(parsed, report);
                 gatewayPushEvents.publishSessionModel(
@@ -1914,6 +2007,47 @@ export function makeDispatch(deps: DispatchDeps) {
       }
     }
 
+    // ── T-1864: Operator takeover of an external non-Nexus conversation holder ──
+    const takeoverMatch = /^\/api\/v1\/sessions\/([^/]+)\/takeover$/.exec(apiReq.path);
+    if (takeoverMatch && apiReq.method.toUpperCase() === "POST") {
+      if (peerAuth || apiReq.caller?.devicePrincipal || !isLocalOperatorCaller(apiReq.caller)) {
+        return json({ error: { code: "forbidden", message: "takeover is restricted to local operators" } }, 403);
+      }
+      let sessionId: string;
+      try {
+        sessionId = decodeURIComponent(takeoverMatch[1]!).trim();
+      } catch {
+        return json({ error: { code: "bad_request", message: "invalid sessionId path segment" } }, 400);
+      }
+      if (!sessionId) {
+        return json({ error: { code: "bad_request", message: "sessionId is required" } }, 400);
+      }
+      if (!deps.daemonQuery) {
+        return json({ error: { code: "unavailable", message: "daemon takeover IPC unavailable" } }, 503);
+      }
+      try {
+        const result = await deps.daemonQuery(
+          "takeover",
+          { sessionId },
+          apiReq.caller,
+        );
+        return json({ ok: true, sessionId, result }, 200);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        const status =
+          err instanceof DaemonIpcError
+            ? err.code === -32001
+              ? 401
+              : err.code === -32003
+                ? 404
+                : err.code === -32004
+                  ? 409
+                  : 502
+            : 502;
+        return json({ error: { code: "takeover_failed", message } }, status);
+      }
+    }
+
     // ── T-1084: Owner-peer fallback border handlers for /api/v1/sessions/:id/(steer|compact) ──
     const sessionControlMatch = /^\/api\/v1\/sessions\/([^/]+)\/(steer|compact)$/.exec(apiReq.path);
     if (sessionControlMatch && apiReq.method.toUpperCase() === "POST" && peerAuth) {
@@ -2075,10 +2209,19 @@ export function makeDispatch(deps: DispatchDeps) {
             record.journalStatus = "done";
             record.phase = action === "stop" ? "stopped" : "resumed";
             record.revision += 1;
-          } catch {
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err ?? "");
+            const lower = msg.toLowerCase();
             record.journalStatus = "error";
             record.phase = "failed";
-            record.reason = action === "resume" ? "resume_failed" : "outcome_unconfirmed";
+            record.reason = lower.includes("ambiguous external holder")
+              ? "external_holder_ambiguous"
+              : (lower.includes("external holder") || lower.includes("open in another"))
+                ? "external_holder"
+                : action === "resume" ? "resume_failed" : "outcome_unconfirmed";
+            if (msg.trim()) {
+              record.detail = msg.trim().slice(0, 300);
+            }
             record.revision += 1;
           }
         })();
@@ -2154,6 +2297,7 @@ export function makeDispatch(deps: DispatchDeps) {
             action: rec.action,
             phase: rec.phase,
             ...(rec.reason ? { reason: rec.reason } : {}),
+            ...(rec.detail ? { detail: rec.detail } : {}),
             revision: rec.revision,
           },
           200,
@@ -2659,7 +2803,10 @@ function routePolicyFor(apiReq: ApiRequest): RoutePolicy {
   ) {
     return { action: "agent.admin" };
   }
-  if (method === "POST" && /^\/api\/v1\/sessions\/[^/]+\/switch-mode$/.test(path)) {
+  if (
+    (method === "POST" && /^\/api\/v1\/sessions\/[^/]+\/switch-mode$/.test(path)) ||
+    (method === "POST" && /^\/api\/v1\/sessions\/[^/]+\/takeover$/.test(path))
+  ) {
     return { action: "agent.lifecycle" };
   }
   if (

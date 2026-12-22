@@ -6,6 +6,10 @@
  * obeying the daemon's SQLite authorizer and writer queue with zero direct `nexus.db` file opens.
  */
 
+import { existsSync, watch, type FSWatcher } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+
 import {
   callDaemonQuery,
   DaemonIpcError,
@@ -85,10 +89,273 @@ export class GatewayPluginDbError extends Error {
 export interface GatewayPluginDbClientOptions {
   /** Boot-scoped `nx_plg_*` credential minted by the daemon for the Gateway plugin. */
   pluginToken?: string;
+  /** Optional dynamic token provider for daemon-restart token refresh (`plugin.db.capability_token`). */
+  tokenProvider?: () => Promise<string>;
   /** Optional explicit `$NEXUS_HOME` override (defaults to `process.env.NEXUS_HOME` or `~/.nexus`). */
   nexusHome?: string;
   /** Default IPC timeout in milliseconds (defaults to 10_000). */
   timeoutMs?: number;
+}
+
+export interface GatewayCapabilityTokenResponse {
+  pluginId: string;
+  pluginToken: string;
+  migrationCompleted: boolean;
+  identitiesPluginActive?: boolean;
+}
+
+export interface GatewayPluginDbProbeResult {
+  status: "ready" | "migrating" | "failed";
+  pluginId: string;
+  pluginToken?: string;
+  migrationCompleted: boolean;
+  reason?: string;
+}
+
+export interface PluginTableDigestResult {
+  rowCount: number;
+  digest: string;
+}
+
+function isTransientDaemonBootError(err: unknown): boolean {
+  if (err instanceof DaemonIpcError) {
+    if (err.code === -32001 || err.code === -32002 || err.code === -32602) {
+      return false;
+    }
+    return /not ready|starting|migrating|not registered|unavailable|temporarily/i.test(err.message);
+  }
+  const code = (err as { code?: unknown })?.code;
+  if (
+    code === "ENOENT" ||
+    code === "ECONNREFUSED" ||
+    code === "ECONNRESET" ||
+    code === "EPIPE"
+  ) {
+    return true;
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /ENOENT|ECONNREFUSED|ECONNRESET|EPIPE|daemon-ipc-endpoint\.json|socket.*not found/i.test(msg);
+}
+
+/**
+ * Event-driven wait for `daemon-ipc-endpoint.json` / `daemon-ipc.sock` changes under `nexusHome`
+ * using `fs.watch`, with a bounded fallback timer so socket-bind races or platforms that coalesce
+ * watcher events still make forward progress without tight polling.
+ */
+export function waitForDaemonIpcBootEvent(
+  nexusHome: string,
+  fallbackMs: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  const boundedFallbackMs = Math.max(10, Math.floor(fallbackMs));
+  return new Promise<void>((resolveWait) => {
+    let settled = false;
+    let watcher: FSWatcher | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      if (watcher) {
+        try {
+          watcher.close();
+        } catch {
+          // Best-effort close.
+        }
+      }
+      signal?.removeEventListener("abort", finish);
+      resolveWait();
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", finish, { once: true });
+    }
+
+    const watchDir = existsSync(nexusHome) ? nexusHome : dirname(resolve(nexusHome));
+    try {
+      watcher = watch(watchDir, { persistent: false }, (_eventType, filename) => {
+        if (
+          !filename ||
+          filename === "daemon-ipc-endpoint.json" ||
+          filename === "daemon-ipc.sock" ||
+          filename === "daemon.lock" ||
+          filename === resolve(nexusHome).split(/[\\/]/).pop()
+        ) {
+          finish();
+        }
+      });
+      watcher.on("error", () => {
+        if (watcher) {
+          try {
+            watcher.close();
+          } catch {
+            // Ignore close failure.
+          }
+          watcher = undefined;
+        }
+      });
+    } catch {
+      watcher = undefined;
+    }
+
+    timer = setTimeout(finish, boundedFallbackMs);
+    if (typeof timer === "object" && timer !== null && "unref" in timer) {
+      (timer as { unref?: () => void }).unref?.();
+    }
+  });
+}
+
+/**
+ * Acquire the daemon's live boot-scoped `nx_plg_*` DB token for the active `gateway.remote`
+ * plugin over local daemon IPC (`plugin.db.capability_token`). Strictly authorized on the daemon
+ * side by OS-verified local operator / `nexus-gateway.service` provenance.
+ *
+ * Includes event-driven startup wait (`fs.watch` on `nexusHome`) when `nexus-daemon` is
+ * concurrently binding `daemon-ipc-endpoint.json`, with a bounded fallback timer.
+ */
+export async function fetchGatewayPluginDbToken(
+  opts?: DaemonIpcCallOptions & { waitForDaemonMs?: number },
+): Promise<GatewayCapabilityTokenResponse> {
+  const waitBudgetMs = opts?.waitForDaemonMs ?? 30_000;
+  const resolvedNexusHome =
+    opts?.nexusHome?.trim() || process.env.NEXUS_HOME?.trim() || join(homedir(), ".nexus");
+  const deadline = Date.now() + waitBudgetMs;
+  let attempt = 0;
+  while (true) {
+    try {
+      const raw = (await callDaemonQuery(
+        "plugin.db.capability_token",
+        { capability: "gateway.remote" },
+        GATEWAY_SERVICE_IPC_CALLER,
+        {
+          nexusHome: opts?.nexusHome,
+          timeoutMs: opts?.timeoutMs ?? 35_000,
+          requestId: opts?.requestId,
+          signal: opts?.signal,
+        },
+      )) as Partial<GatewayCapabilityTokenResponse>;
+      const token = resolvePluginToken(typeof raw?.pluginToken === "string" ? raw.pluginToken : "");
+      return {
+        pluginId: typeof raw?.pluginId === "string" && raw.pluginId ? raw.pluginId : "gateway",
+        pluginToken: token,
+        migrationCompleted: raw?.migrationCompleted === true,
+        ...(typeof raw?.identitiesPluginActive === "boolean"
+          ? { identitiesPluginActive: raw.identitiesPluginActive }
+          : {}),
+      };
+    } catch (err) {
+      const remainingMs = deadline - Date.now();
+      if (
+        isTransientDaemonBootError(err) &&
+        !opts?.signal?.aborted &&
+        remainingMs > 0
+      ) {
+        const fallbackMs = Math.min(remainingMs, Math.min(1_000, 100 * Math.pow(2, attempt)));
+        attempt += 1;
+        await waitForDaemonIpcBootEvent(resolvedNexusHome, fallbackMs, opts?.signal);
+        continue;
+      }
+      throw mapDaemonError(err);
+    }
+  }
+}
+
+/**
+ * Non-blocking probe of Gateway's daemon-managed `plugin.db` migration readiness.
+ * Never throws on in-progress or failed migration: returns structured `{ status: "ready" | "migrating" | "failed" }`.
+ */
+export async function probeGatewayPluginDbReady(
+  opts?: DaemonIpcCallOptions & { waitMs?: number },
+): Promise<GatewayPluginDbProbeResult> {
+  const waitMs = Math.max(0, Math.min(opts?.waitMs ?? 500, 30_000));
+  try {
+    const raw = (await callDaemonQuery(
+      "plugin.db.capability_token",
+      { capability: "gateway.remote", probe: true, waitMs },
+      GATEWAY_SERVICE_IPC_CALLER,
+      {
+        nexusHome: opts?.nexusHome,
+        timeoutMs: Math.max(waitMs + 5_000, opts?.timeoutMs ?? 10_000),
+        requestId: opts?.requestId,
+        signal: opts?.signal,
+      },
+    )) as Partial<GatewayPluginDbProbeResult>;
+    const pluginId = typeof raw?.pluginId === "string" && raw.pluginId ? raw.pluginId : "gateway";
+    const status = raw?.status;
+    if (
+      status === "ready" &&
+      raw?.migrationCompleted === true &&
+      typeof raw?.pluginToken === "string" &&
+      raw.pluginToken.startsWith(PLUGIN_CREDENTIAL_PREFIX)
+    ) {
+      return {
+        status: "ready",
+        pluginId,
+        pluginToken: raw.pluginToken,
+        migrationCompleted: true,
+      };
+    }
+    if (status === "failed") {
+      return {
+        status: "failed",
+        pluginId,
+        migrationCompleted: false,
+        reason: typeof raw?.reason === "string" ? raw.reason : "gateway migration failed",
+      };
+    }
+    return {
+      status: "migrating",
+      pluginId,
+      migrationCompleted: false,
+      reason: typeof raw?.reason === "string" ? raw.reason : "gateway migration in progress",
+    };
+  } catch (err) {
+    if (isTransientDaemonBootError(err)) {
+      return {
+        status: "migrating",
+        pluginId: "gateway",
+        migrationCompleted: false,
+        reason: "waiting for daemon IPC endpoint",
+      };
+    }
+    const msg = err instanceof Error ? err.message : String(err ?? "gateway migration check failed");
+    return {
+      status: "failed",
+      pluginId: "gateway",
+      migrationCompleted: false,
+      reason: msg,
+    };
+  }
+}
+
+/**
+ * Ask the daemon to automatically resume/retry Gateway's idempotent `on-enable` migration hook.
+ * Strictly permitted for local operator or `GATEWAY_SERVICE_IPC_CALLER` on `pluginId === "gateway"`.
+ */
+export async function retryGatewayPluginMigration(
+  opts?: DaemonIpcCallOptions,
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    await callDaemonQuery(
+      "plugin.retry",
+      { pluginId: "gateway", yes: true },
+      GATEWAY_SERVICE_IPC_CALLER,
+      {
+        nexusHome: opts?.nexusHome,
+        timeoutMs: opts?.timeoutMs ?? 300_000,
+        requestId: opts?.requestId,
+        signal: opts?.signal,
+      },
+    );
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err ?? "gateway migration retry failed"),
+    };
+  }
 }
 
 const FORBIDDEN_SQL_KEYWORD_RE =
@@ -305,14 +572,65 @@ function mapDaemonError(err: unknown): GatewayPluginDbError {
  * inside `nexus.db`.
  */
 export class GatewayPluginDbClient {
-  private readonly pluginToken: string;
+  private pluginToken: string;
+  private readonly tokenProvider?: () => Promise<string>;
+  private pendingTokenRefresh?: Promise<string>;
   private readonly nexusHome?: string;
   private readonly timeoutMs: number;
 
   constructor(opts: GatewayPluginDbClientOptions = {}) {
     this.pluginToken = resolvePluginToken(opts.pluginToken);
+    this.tokenProvider = opts.tokenProvider;
     this.nexusHome = opts.nexusHome;
     this.timeoutMs = opts.timeoutMs ?? DEFAULT_PLUGIN_DB_TIMEOUT_MS;
+  }
+
+  /** Explicitly configured `NEXUS_HOME` directory (undefined for in-memory test mocks). */
+  get configuredNexusHome(): string | undefined {
+    return this.nexusHome;
+  }
+
+  /** Current boot-scoped `nx_plg_*` bearer token held by this client. */
+  get currentPluginToken(): string {
+    return this.pluginToken;
+  }
+
+  private async refreshPluginTokenIfSupported(staleToken: string): Promise<string | null> {
+    if (!this.tokenProvider) return null;
+    if (this.pluginToken !== staleToken) {
+      return this.pluginToken;
+    }
+    if (!this.pendingTokenRefresh) {
+      const provider = this.tokenProvider;
+      this.pendingTokenRefresh = (async () => {
+        const next = resolvePluginToken(await provider());
+        this.pluginToken = next;
+        return next;
+      })().finally(() => {
+        this.pendingTokenRefresh = undefined;
+      });
+    }
+    return this.pendingTokenRefresh;
+  }
+
+  private async runWithTokenRefresh<T>(run: (token: string) => Promise<T>): Promise<T> {
+    const token = this.pluginToken;
+    try {
+      return await run(token);
+    } catch (err) {
+      const mapped = mapDaemonError(err);
+      if (mapped.kind === "unauthorized" && this.tokenProvider) {
+        try {
+          const refreshed = await this.refreshPluginTokenIfSupported(token);
+          if (refreshed && refreshed !== token) {
+            return await run(refreshed);
+          }
+        } catch (refreshErr) {
+          throw mapDaemonError(refreshErr);
+        }
+      }
+      throw mapped;
+    }
   }
 
   private ipcOpts(opts?: DaemonIpcCallOptions): DaemonIpcCallOptions {
@@ -324,36 +642,52 @@ export class GatewayPluginDbClient {
     };
   }
 
-  /** Execute one read-only SQL query via `plugin.db.query`. */
+  /** Execute one read-only SQL query via `plugin.db.query` with bounded retry on transient backpressure. */
   async query(
     sql: string,
     params?: readonly PluginSqlParam[],
     opts?: DaemonIpcCallOptions & { maxRows?: number },
   ): Promise<PluginQueryResult> {
     const checkedSql = assertPortablePluginSql(sql);
-    const wireParams: Record<string, unknown> = {
-      pluginToken: this.pluginToken,
-      sql: checkedSql,
-      params: encodeSqlParams(params),
-    };
-    if (opts?.maxRows !== undefined) {
-      wireParams.maxRows = opts.maxRows;
+    const encodedParams = encodeSqlParams(params);
+    const maxAttempts = 4;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      try {
+        return await this.runWithTokenRefresh(async (token) => {
+          const wireParams: Record<string, unknown> = {
+            pluginToken: token,
+            sql: checkedSql,
+            params: encodedParams,
+          };
+          if (opts?.maxRows !== undefined) {
+            wireParams.maxRows = opts.maxRows;
+          }
+          const raw = (await callDaemonQuery(
+            "plugin.db.query",
+            wireParams,
+            GATEWAY_SERVICE_IPC_CALLER,
+            this.ipcOpts(opts),
+          )) as Partial<PluginQueryResult>;
+          return {
+            columns: Array.isArray(raw?.columns) ? raw.columns.map(String) : [],
+            rows: decodeSqlRows(raw?.rows),
+            truncated: raw?.truncated === true,
+          };
+        });
+      } catch (err) {
+        const mapped = mapDaemonError(err);
+        const retryable =
+          mapped.kind === "rate_limited"
+          || mapped.kind === "timeout"
+          || mapped.kind === "transport";
+        if (!retryable || attempt + 1 >= maxAttempts || opts?.signal?.aborted) {
+          throw mapped;
+        }
+        const delayMs = 25 * Math.pow(2, attempt);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
     }
-    try {
-      const raw = (await callDaemonQuery(
-        "plugin.db.query",
-        wireParams,
-        GATEWAY_SERVICE_IPC_CALLER,
-        this.ipcOpts(opts),
-      )) as Partial<PluginQueryResult>;
-      return {
-        columns: Array.isArray(raw?.columns) ? raw.columns.map(String) : [],
-        rows: decodeSqlRows(raw?.rows),
-        truncated: raw?.truncated === true,
-      };
-    } catch (err) {
-      throw mapDaemonError(err);
-    }
+    throw new GatewayPluginDbError("store", "plugin.db.query retry loop exhausted");
   }
 
   /** Execute a read-only query and map rows to column-keyed plain objects. */
@@ -381,13 +715,14 @@ export class GatewayPluginDbClient {
     opts?: DaemonIpcCallOptions,
   ): Promise<PluginBatchResult> {
     const checkedSql = assertPortablePluginSql(sql);
-    try {
+    const encodedParams = encodeSqlParams(params);
+    return this.runWithTokenRefresh(async (token) => {
       const raw = (await callDaemonQuery(
         "plugin.db.execute",
         {
-          pluginToken: this.pluginToken,
+          pluginToken: token,
           sql: checkedSql,
-          params: encodeSqlParams(params),
+          params: encodedParams,
         },
         GATEWAY_SERVICE_IPC_CALLER,
         this.ipcOpts(opts),
@@ -399,9 +734,7 @@ export class GatewayPluginDbClient {
           : [],
         elapsedMs: Number(raw?.elapsedMs ?? 0),
       };
-    } catch (err) {
-      throw mapDaemonError(err);
-    }
+    });
   }
 
   /** Execute an atomic write or schema-migration batch via `plugin.db.batch`. */
@@ -417,11 +750,11 @@ export class GatewayPluginDbClient {
       sql: assertPortablePluginSql(stmt.sql),
       params: encodeSqlParams(stmt.params),
     }));
-    try {
+    return this.runWithTokenRefresh(async (token) => {
       const raw = (await callDaemonQuery(
         "plugin.db.batch",
         {
-          pluginToken: this.pluginToken,
+          pluginToken: token,
           statements: wireStatements,
           mode,
         },
@@ -435,24 +768,49 @@ export class GatewayPluginDbClient {
           : [],
         elapsedMs: Number(raw?.elapsedMs ?? 0),
       };
-    } catch (err) {
-      throw mapDaemonError(err);
-    }
+    });
   }
 
   /** List tables and shared views visible to the Gateway credential via `plugin.db.tables`. */
   async listTables(opts?: DaemonIpcCallOptions): Promise<PluginTableInfo[]> {
-    try {
+    return this.runWithTokenRefresh(async (token) => {
       const raw = (await callDaemonQuery(
         "plugin.db.tables",
-        { pluginToken: this.pluginToken },
+        { pluginToken: token },
         GATEWAY_SERVICE_IPC_CALLER,
         this.ipcOpts(opts),
       )) as { tables?: PluginTableInfo[] };
       return Array.isArray(raw?.tables) ? raw.tables : [];
-    } catch (err) {
-      throw mapDaemonError(err);
+    });
+  }
+
+  /**
+   * Read-only deterministic `(rowCount, digest)` summary for one Gateway-owned `gateway_*` table
+   * inside `nexus.db`, computed directly in Core SQLite without serializing rows over IPC.
+   */
+  async tableDigest(
+    table: string,
+    columns: readonly string[],
+    opts?: DaemonIpcCallOptions,
+  ): Promise<PluginTableDigestResult> {
+    if (!table.startsWith("gateway_")) {
+      throw new GatewayPluginDbError(
+        "invalid",
+        `tableDigest requires a gateway_* table, got '${table}'`,
+      );
     }
+    const raw = (await this.runWithTokenRefresh((token) =>
+      callDaemonQuery(
+        "plugin.db.table_digest",
+        { pluginToken: token, table, columns: [...columns] },
+        GATEWAY_SERVICE_IPC_CALLER,
+        this.ipcOpts(opts),
+      ),
+    )) as Partial<PluginTableDigestResult>;
+    return {
+      rowCount: Number(raw?.rowCount ?? 0),
+      digest: typeof raw?.digest === "string" ? raw.digest : "",
+    };
   }
 
   /**

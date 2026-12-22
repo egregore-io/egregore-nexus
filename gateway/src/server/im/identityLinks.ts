@@ -78,7 +78,7 @@ function mapLink(row: Row): ImIdentityLink {
 
 /**
  * Reserved principal an IM user is linked to when their IM messages should show as the local
- * operator (Owner's Slack decision, design 8). It carries `guest` access and is never derived
+ * operator (The Slack decision, design 8). It carries `guest` access and is never derived
  * from a client key, so it grants nothing: IM traffic keeps the external guest caller shape.
  */
 export const LOCAL_OPERATOR_LINK_PRINCIPAL_ID = "local-operator";

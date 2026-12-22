@@ -2537,6 +2537,7 @@ async fn daemon_accepted_human_command_survives_only_a_real_boot_change() {
                 kind: command_kinds::thread::CREATE.into(),
                 params: serde_json::json!({"name": "restart-boundary", "members": []}),
                 idempotency_key: None,
+                retry_failed: false,
             },
         },
     )
@@ -2670,6 +2671,7 @@ async fn split_daemon_restart_executes_the_pre_restart_validated_human_command()
                         "members": []
                     }),
                     idempotency_key: None,
+                    retry_failed: false,
                 },
             },
         )
@@ -3033,7 +3035,7 @@ async fn idle_native_queue_session_claims_operator_prompt_despite_older_pending_
 
     let operator = state
         .identity
-        .register(human_register("owner", "ck_owner_t368"))
+        .register(human_register("owner", "ck_owner_worker"))
         .await
         .unwrap();
 
@@ -3088,7 +3090,7 @@ async fn idle_native_queue_session_claims_operator_prompt_despite_older_pending_
         "cmd_legacy_blocked",
         &operator,
         "owner",
-        "ck_owner_t368",
+        "ck_owner_worker",
         "hello legacy",
         20,
     );
@@ -3104,7 +3106,7 @@ async fn idle_native_queue_session_claims_operator_prompt_despite_older_pending_
         "cmd_triage_immediate",
         &operator,
         "owner",
-        "ck_owner_t368",
+        "ck_owner_worker",
         "hello triage",
         21,
     );
@@ -3247,6 +3249,8 @@ async fn busy_presence_agent_is_not_held_offline_on_dm_and_still_holds_truly_off
                     kind: nexus_contracts::Kind::Human,
                     locality: Default::default(),
                     access: None,
+                    via: None,
+                    node: None,
                     thread: None,
                     topic: None,
                     stamp: None,
@@ -3551,6 +3555,8 @@ async fn pty_already_live_ensure_harness_live_resets_offline_hold_to_wakeable() 
                 kind: nexus_contracts::Kind::Human,
                 locality: Default::default(),
                 access: None,
+                via: None,
+                node: None,
                 thread: None,
                 topic: None,
                 stamp: None,
@@ -3706,6 +3712,8 @@ async fn pty_already_live_stale_row_after_completed_pause_preserves_paused_and_n
                 kind: nexus_contracts::Kind::Human,
                 locality: Default::default(),
                 access: None,
+                via: None,
+                node: None,
                 thread: None,
                 topic: None,
                 stamp: None,
@@ -3913,6 +3921,8 @@ async fn pty_already_live_raced_against_stop_does_not_overwrite_offline_or_wake(
                 kind: nexus_contracts::Kind::Human,
                 locality: Default::default(),
                 access: None,
+                via: None,
+                node: None,
                 thread: None,
                 topic: None,
                 stamp: None,

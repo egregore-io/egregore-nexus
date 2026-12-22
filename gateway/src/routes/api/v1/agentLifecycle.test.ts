@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { makeDispatch } from "./$";
 import { resolveGatewayCaller } from "@server/auth/requestIdentity";
@@ -30,6 +31,7 @@ async function fixture(recoveryReply: unknown = recoverySnapshot) {
   // Emulates the daemon's `local.lifecycle.status` query over the seeded command_intents rows:
   // only the three lifecycle kinds are visible; anything else reads as no command.
   const daemonQuery = vi.fn(async (method: string, params?: unknown) => {
+    if (method === "takeover") return params;
     if (method === "recoverySnapshot") return recoveryReply;
     if (method !== "local.lifecycle.status") throw new Error(`unexpected daemon query ${method}`);
     const { commandId } = params as { commandId: string };
@@ -176,6 +178,40 @@ describe("GET /api/v1/agents/:agentId/lifecycle/:commandId", () => {
     const other = await (await f.dispatch(status("a_ben", "cmd_other", "s_ben"))).json();
     expect(other).toMatchObject({ phase: "failed" });
     expect(other).not.toHaveProperty("reason");
+  });
+
+  it("surfaces external_holder and external_holder_ambiguous reasons with detail on async revive failure", async () => {
+    const f = await fixture();
+    await f.insertIntent(
+      "cmd_holder",
+      "harness.revive",
+      "error",
+      { sessionId: "s_ben" },
+      {
+        code: -32004,
+        message: "external holder active in interactive terminal; awaiting takeover or exit: pid 4242 (claude --resume sess-1)",
+      },
+    );
+    await f.insertIntent(
+      "cmd_ambig",
+      "harness.revive",
+      "error",
+      { sessionId: "s_ben" },
+      {
+        code: -32004,
+        message: "ambiguous external holder; refusing unsafe takeover: shared bg-pty-host",
+      },
+    );
+    expect(await (await f.dispatch(status("a_ben", "cmd_holder", "s_ben"))).json()).toMatchObject({
+      phase: "failed",
+      reason: "external_holder",
+      detail: expect.stringContaining("pid 4242"),
+    });
+    expect(await (await f.dispatch(status("a_ben", "cmd_ambig", "s_ben"))).json()).toMatchObject({
+      phase: "failed",
+      reason: "external_holder_ambiguous",
+      detail: expect.stringContaining("ambiguous external holder"),
+    });
   });
 
   it("returns 404 for unknown, non-lifecycle or mismatched targets", async () => {
@@ -393,5 +429,28 @@ describe("a privileged agent (local admin-tier agent with its own credential)", 
     const res = await f.dispatch(new Request("http://localhost/api/v1/agents/a_ben", { method: "DELETE" }));
     expect(res.status).not.toBe(403);
     expect(f.submit).toHaveBeenCalled();
+  });
+});
+
+describe("exact session takeover", () => {
+  const takeover = () => new Request("http://localhost/api/v1/sessions/s_ben/takeover", {
+    method: "POST", headers: { "content-type": "application/json" }, body: "{}",
+  });
+
+  it("forwards the resolved local operator and session ID", async () => {
+    const f = await fixture();
+    const caller = { ...operator, credentialFacet: "local" as const };
+    vi.mocked(resolveGatewayCaller).mockResolvedValueOnce({ caller });
+    const res = await f.dispatch(takeover());
+    expect(res.status).toBe(200);
+    expect(f.daemonQuery).toHaveBeenCalledWith("takeover", { sessionId: "s_ben" }, caller);
+    expect(await res.json()).toMatchObject({ ok: true, sessionId: "s_ben" });
+  });
+
+  it("refuses an admin without a local operator credential before daemon dispatch", async () => {
+    const f = await fixture();
+    const res = await f.dispatch(takeover());
+    expect(res.status).toBe(403);
+    expect(f.daemonQuery).not.toHaveBeenCalled();
   });
 });

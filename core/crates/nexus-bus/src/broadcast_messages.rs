@@ -86,6 +86,8 @@ pub(crate) async fn broadcast_messages(
     created_at: i64,
     idempotency_key: Option<&str>,
     sender_kind: Kind,
+    sender_via: Option<String>,
+    sender_node: Option<String>,
     from_agent_id: Option<AgentId>,
     explicit_send_commit: Option<(Arc<dyn ExplicitSendObserver>, CommittedExplicitSend)>,
 ) -> Result<(MessageId, u32), NexusError> {
@@ -95,6 +97,8 @@ pub(crate) async fn broadcast_messages(
         kind: sender_kind,
         locality: caller.locality,
         access: caller.access.clone(),
+        via: sender_via,
+        node: sender_node,
         thread: spec.thread_name.clone(),
         topic: spec.topic_name.clone(),
         stamp: None,

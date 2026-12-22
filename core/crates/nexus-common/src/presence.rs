@@ -36,19 +36,22 @@ pub fn presence_token(p: Presence) -> &'static str {
         Presence::Offline => "offline",
         Presence::NeedsSetup => "needs_setup",
         Presence::NotResponding => "not_responding",
+        Presence::QuotaExhausted => "quota_exhausted",
     }
 }
 
 /// Parse a stored presence token back into [`Presence`]. `Some("online")` → `Online`,
 /// `Some("busy")` → `Busy`, `Some("needs_setup")` → `NeedsSetup`,
-/// `Some("not_responding")` → `NotResponding`; any other value, including `None` and unknown
-/// tokens, → `Offline` (the safe default for a row with no/unrecognized presence written).
+/// `Some("not_responding")` → `NotResponding`, `Some("quota_exhausted")` → `QuotaExhausted`;
+/// any other value, including `None` and unknown tokens, → `Offline` (the safe default for a row
+/// with no/unrecognized presence written).
 pub fn presence_from_token(s: Option<&str>) -> Presence {
     match s {
         Some("online") => Presence::Online,
         Some("busy") => Presence::Busy,
         Some("needs_setup") => Presence::NeedsSetup,
         Some("not_responding") => Presence::NotResponding,
+        Some("quota_exhausted") => Presence::QuotaExhausted,
         _ => Presence::Offline,
     }
 }
@@ -85,6 +88,7 @@ mod tests {
         assert_eq!(presence_token(Presence::Offline), "offline");
         assert_eq!(presence_token(Presence::NeedsSetup), "needs_setup");
         assert_eq!(presence_token(Presence::NotResponding), "not_responding");
+        assert_eq!(presence_token(Presence::QuotaExhausted), "quota_exhausted");
     }
 
     #[test]
@@ -95,6 +99,7 @@ mod tests {
             Presence::Offline,
             Presence::NeedsSetup,
             Presence::NotResponding,
+            Presence::QuotaExhausted,
         ] {
             assert_eq!(presence_from_token(Some(presence_token(p))), p);
         }

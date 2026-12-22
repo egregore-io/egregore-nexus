@@ -4046,7 +4046,7 @@ async fn mid_turn_and_non_idle_auxiliary_session_start_cannot_hijack_root() {
         writeln!(f, "{value}").unwrap();
     };
 
-    // 1. Real Nimbus root starts and opens a foreground turn.
+    // 1. Real Neon root starts and opens a foreground turn.
     append(json!({
         "event": "SessionStart", "at": 1797496700000_u64,
         "payload": {
@@ -4087,7 +4087,7 @@ async fn mid_turn_and_non_idle_auxiliary_session_start_cannot_hijack_root() {
         .unwrap();
     assert_eq!(stored0.antigravity_session_id.as_deref(), Some(root_conv));
 
-    // 2. While the Nimbus turn is open, an auxiliary Hydrogen invocation emits SessionStart..Stop
+    // 2. While the Neon turn is open, an auxiliary Hydrogen invocation emits SessionStart..Stop
     // with rootConversationId == conversationId. It must NOT hijack or retire root_conv.
     for ev in ["SessionStart", "PreInvocation", "PostInvocation", "Stop"] {
         append(json!({
@@ -4121,7 +4121,7 @@ async fn mid_turn_and_non_idle_auxiliary_session_start_cannot_hijack_root() {
     assert_eq!(
         stored.antigravity_session_id.as_deref(),
         Some(root_conv),
-        "mid-turn auxiliary Hydrogen SessionStart must not hijack Nimbus root"
+        "mid-turn auxiliary Hydrogen SessionStart must not hijack Neon root"
     );
     assert!(
         !stored.retired_roots.iter().any(|r| r == root_conv),
@@ -4174,7 +4174,7 @@ async fn mid_turn_and_non_idle_auxiliary_session_start_cannot_hijack_root() {
     assert_eq!(
         stored2.antigravity_session_id.as_deref(),
         Some(root_conv),
-        "fullyIdle=false auxiliary Hydrogen SessionStart must not hijack Nimbus root"
+        "fullyIdle=false auxiliary Hydrogen SessionStart must not hijack Neon root"
     );
     assert!(!stored2.retired_roots.iter().any(|r| r == root_conv));
 }

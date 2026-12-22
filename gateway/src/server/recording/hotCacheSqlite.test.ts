@@ -154,13 +154,13 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
     const activeId = store.activeChunkId;
     const ro = store.openReadOnlyChunk(activeId);
     try {
-      const rows = ro.prepare("SELECT seq, invocation_id FROM gateway_hotcache_events").all() as Array<Record<string, unknown>>;
+      const rows = ro.prepare("SELECT seq, invocation_id FROM events").all() as Array<Record<string, unknown>>;
       expect(rows).toEqual([{ seq: 1, invocation_id: "iso-1" }]);
       expect(() =>
-        ro.prepare("INSERT INTO gateway_hotcache_events (seq, lane_key, event_kind, invocation_id, created_ms, payload) VALUES (?, ?, ?, ?, ?, ?)")
+        ro.prepare("INSERT INTO events (seq, lane_key, event_kind, invocation_id, created_ms, payload) VALUES (?, ?, ?, ?, ?, ?)")
           .run(99, "bad", "text", "bad", 1, Buffer.from("{}")),
       ).toThrow(/readonly/i);
-      expect(() => ro.prepare("DELETE FROM gateway_hotcache_events").run()).toThrow(/readonly/i);
+      expect(() => ro.prepare("DELETE FROM events").run()).toThrow(/readonly/i);
     } finally {
       store.closeReadOnlyChunk(activeId, ro);
     }
@@ -170,9 +170,9 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
     const sealedId = store.listChunks()[0]!.chunkId;
     const roSealed = store.openReadOnlyChunk(sealedId);
     try {
-      const rows = roSealed.prepare("SELECT seq, invocation_id FROM gateway_hotcache_events").all() as Array<Record<string, unknown>>;
+      const rows = roSealed.prepare("SELECT seq, invocation_id FROM events").all() as Array<Record<string, unknown>>;
       expect(rows).toEqual([{ seq: 1, invocation_id: "iso-1" }]);
-      expect(() => roSealed.prepare("DELETE FROM gateway_hotcache_events").run()).toThrow(/readonly/i);
+      expect(() => roSealed.prepare("DELETE FROM events").run()).toThrow(/readonly/i);
     } finally {
       store.closeReadOnlyChunk(sealedId, roSealed);
     }
@@ -488,7 +488,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
     const pactRoot = join(base, "hooks");
     const repoRoot = resolve(process.cwd(), "..");
     const pythonPath = [
-      join(repoRoot, "integrations/pact-recorder/src"),
+      resolve(process.env.PACT_RECORDER_ROOT || repoRoot, "integrations/pact-recorder/src"),
       join(repoRoot, "sdk/python/src"),
     ].join(":");
 
@@ -893,7 +893,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
     const pactRoot = join(base, "hooks");
     const repoRoot = resolve(process.cwd(), "..");
     const pythonPath = [
-      join(repoRoot, "integrations/pact-recorder/src"),
+      resolve(process.env.PACT_RECORDER_ROOT || repoRoot, "integrations/pact-recorder/src"),
       join(repoRoot, "sdk/python/src"),
     ].join(":");
 
@@ -1256,7 +1256,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
     const repoRoot = resolve(process.cwd(), "..");
     const prevPythonPath = process.env.PYTHONPATH;
     process.env.PYTHONPATH = [
-      join(repoRoot, "integrations/pact-recorder/src"),
+      resolve(process.env.PACT_RECORDER_ROOT || repoRoot, "integrations/pact-recorder/src"),
       join(repoRoot, "sdk/python/src"),
     ].join(":");
 
@@ -1712,7 +1712,7 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
     const pactRoot = join(base, "hooks");
     const repoRoot = resolve(process.cwd(), "..");
     const pythonPath = [
-      join(repoRoot, "integrations/pact-recorder/src"),
+      resolve(process.env.PACT_RECORDER_ROOT || repoRoot, "integrations/pact-recorder/src"),
       join(repoRoot, "sdk/python/src"),
     ].join(":");
 

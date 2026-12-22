@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use nexus_common::NexusError;
-use nexus_contracts::enums::Tier;
+use nexus_contracts::enums::{Kind, Tier};
 use nexus_contracts::ports::Caller;
 
 const TABLE: &str = include_str!("../../../../gateway/src/server/permissions/actions.json");
@@ -65,4 +65,24 @@ pub fn authorize(caller: &Caller, action: &str) -> Result<(), NexusError> {
     } else {
         Err(NexusError::Unauthorized)
     }
+}
+
+/// Decide one action for `caller` with its daemon-verified [`Kind`] (T-940).
+///
+/// A canonical `system` sender (`Kind::System` or legacy `Kind::Notification`) is strictly capped
+/// at system reach (`Tier::Agent` and `userReach` actions) and can never pass admin-only actions
+/// even if a legacy row or caller carries `Tier::Admin`.
+pub fn authorize_with_kind(caller: &Caller, kind: Kind, action: &str) -> Result<(), NexusError> {
+    let Some(rule) = table().get(action) else {
+        return Err(NexusError::Unauthorized);
+    };
+    if kind.canonical() == Kind::System {
+        let allowed = rule.tier == Tier::Agent || rule.user_reach;
+        return if allowed {
+            Ok(())
+        } else {
+            Err(NexusError::Unauthorized)
+        };
+    }
+    authorize(caller, action)
 }

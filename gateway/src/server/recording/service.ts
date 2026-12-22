@@ -6,6 +6,7 @@ import { isTransientStorageError } from "../store/storageErrors";
 import { isLocalOperatorWebAuthMode, localOperatorCaller, webAuthModeFromEnv } from "../auth/webAuthMode";
 import { currentBearer, issueBearerToken, revokeBearerToken } from "../identity/bearer";
 import { canonicalAgentAccessGrantsByAgentId, canonicalAgentSessionTarget } from "../read/canonical";
+import { isIdentitiesPluginActive } from "../read/identitiesPluginPresence";
 import { canObserveAgentSession } from "../httpApi/agui.observe";
 import { acquireRecordingRoot, readPrivateToken, recordingConfig, recordingDisabledReason, RecordingError, type RecordingConfig } from "./config";
 import { pruneSupersededUserInputs, type HistoryPageLike } from "./activeBranch";
@@ -111,15 +112,25 @@ export class RecordingManager implements RecordingReader {
     this.chain = this.chain.then(async () => {
       if (this.stopped) return;
       this.release?.assertHeld();
-      const rows = await (await this.db()).execute(
-        "SELECT r.agent_id, COALESCE(r.session_id, d.active_session_id) AS session_id " +
-          "FROM core_shared_runtime_status_v1 r " +
-          "LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id " +
-          "WHERE COALESCE(r.session_id, d.active_session_id) IS NOT NULL " +
-          "AND COALESCE(r.session_id, d.active_session_id) != '' " +
-          "AND lower(r.status) NOT IN ('stopped','offline') " +
-          "ORDER BY r.agent_id, session_id",
-      );
+      const db = await this.db();
+      const useIdentitiesPlugin = await isIdentitiesPluginActive(db);
+      const rows = useIdentitiesPlugin
+        ? await db.execute(
+            "SELECT r.agent_id, COALESCE(r.session_id, d.active_session_id) AS session_id " +
+              "FROM core_shared_runtime_status_v1 r " +
+              "LEFT JOIN identities_directory_v1 d ON d.agent_id = r.agent_id " +
+              "WHERE COALESCE(r.session_id, d.active_session_id) IS NOT NULL " +
+              "AND COALESCE(r.session_id, d.active_session_id) != '' " +
+              "AND lower(r.status) NOT IN ('stopped','offline') " +
+              "ORDER BY r.agent_id, session_id",
+          )
+        : await db.execute(
+            "SELECT r.agent_id, COALESCE(NULLIF(trim(COALESCE(r.session_id, '')), ''), NULLIF(trim(COALESCE(r.runtime_id, '')), '')) AS session_id " +
+              "FROM core_shared_runtime_status_v1 r " +
+              "WHERE COALESCE(NULLIF(trim(COALESCE(r.session_id, '')), ''), NULLIF(trim(COALESCE(r.runtime_id, '')), '')) IS NOT NULL " +
+              "AND lower(r.status) NOT IN ('stopped','offline') " +
+              "ORDER BY r.agent_id, session_id",
+          );
       const active = new Set<string>();
       for (const row of rows.rows) {
         const binding = { gateway: this.gateway, agentId: String(row.agent_id), sessionId: String(row.session_id) };

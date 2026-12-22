@@ -9,9 +9,45 @@ use std::time::{Duration, Instant};
 pub const MANUAL: &str = "needs_confirmation_in_terminal";
 pub const QUEUED: &str = "waiting_for_idle";
 pub const AWAITING_NATIVE: &str = "waiting_for_native_model_record";
-const STAGE_WAIT: Duration = Duration::from_secs(8);
+/// Unified 8-second ceiling for every state that holds input or bus delivery:
+/// `check_composer`, staged/confirming states (`MANUAL`, `AWAITING_NATIVE`),
+/// unproved-stage waits (`TurnUnknown`, `HookUnobserved`, etc.), and `/compact`.
+pub const HOLD_TIMEOUT: Duration = Duration::from_secs(8);
+const STAGE_WAIT: Duration = HOLD_TIMEOUT;
+/// Hard time limit for a `QUEUED` switch blocked on an unproved native boundary
+/// (`TurnUnknown`, `HookUnobserved`, `HookAdvanced`, `TurnAmbiguous`, `AwaitingSubmit`,
+/// `InputLaneBusy`) when no turn is open.
+pub const QUEUED_UNPROVED_STAGE_WAIT: Duration = HOLD_TIMEOUT;
 const PENDING_AUTH_RECHECK: Duration = Duration::from_secs(5);
-const NATIVE_RECORD_WAIT: Duration = Duration::from_secs(12);
+const NATIVE_RECORD_WAIT: Duration = HOLD_TIMEOUT;
+/// Upper bound on how long a post-switch `check_composer` fence may hold prompt delivery when
+/// the terminal layout cannot be positively matched as `EmptyComposer`.
+pub const COMPOSER_CHECK_WAIT: Duration = HOLD_TIMEOUT;
+
+/// Typed outcome emitted once when a native `/model` or `/effort` switch cannot be staged or
+/// confirmed in time. Consumed by the daemon's proxy fallback (`proxy_control::claude_route`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelSwitchNotConfirmed {
+    pub binding_id: String,
+    pub request_id: u64,
+    pub native_session_id: String,
+    pub requested_model: String,
+    pub resolved_model_id: Option<String>,
+    /// Set when the `/model` step succeeded natively and only `/effort` failed to confirm.
+    pub confirmed_model: Option<String>,
+    pub requested_effort: Option<String>,
+    pub reason: &'static str,
+    pub stage_guard: Option<&'static str>,
+}
+
+/// Native `PostModelSwitch` observation emitted for both queued and manual terminal `/model`
+/// switches so the daemon can clear any active proxy fallback override.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostModelSwitchObserved {
+    pub native_session_id: String,
+    pub requested: String,
+    pub resolved: String,
+}
 
 /// A current-binding precondition that prevented staging any bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,14 +109,19 @@ pub struct SwitchControl {
     rejected: Option<Value>,
     not_sent: Option<Value>,
     unconfirmed: Option<Value>,
+    pending_fallback: Option<ModelSwitchNotConfirmed>,
+    pending_post_model_switch: Option<PostModelSwitchObserved>,
     // A superseded command can still own a draft or a modal.
     barrier: Option<String>,
     saw_dialog: bool,
     last_response: Option<(String, String)>,
     last_confirmed_choice: Option<(String, String)>,
     pub startup_offset: Option<u64>,
-    /// A settled selection must yield its composer before another prompt is written.
+    /// A settled selection must yield its composer before another prompt is written,
+    /// bounded by `COMPOSER_CHECK_WAIT` so an unverifiable screen layout can never hold
+    /// the delivery queue head indefinitely.
     pub check_composer: bool,
+    check_composer_since: Option<Instant>,
     pub hook_len: Option<u64>,
     pub awaiting_submit: Option<std::time::Instant>,
 }
@@ -94,12 +135,15 @@ impl Default for SwitchControl {
             rejected: None,
             not_sent: None,
             unconfirmed: None,
+            pending_fallback: None,
+            pending_post_model_switch: None,
             barrier: None,
             saw_dialog: false,
             last_response: None,
             last_confirmed_choice: None,
             startup_offset: None,
             check_composer: false,
+            check_composer_since: None,
             hook_len: None,
             awaiting_submit: None,
         }
@@ -135,6 +179,7 @@ struct Request {
     submitted_generation: Option<u64>,
     confirmation_attempted_at: Option<Instant>,
     phase_started_at: Option<Instant>,
+    unproved_wait_started_at: Option<Instant>,
     stage_guard: Option<ModelStageGuard>,
     stage_write_unsettled: bool,
     last_pending_auth_check: Option<Instant>,
@@ -303,6 +348,7 @@ impl SwitchControl {
             submitted_generation: None,
             confirmation_attempted_at: None,
             phase_started_at: None,
+            unproved_wait_started_at: None,
             stage_guard: None,
             stage_write_unsettled: false,
             last_pending_auth_check: None,
@@ -310,6 +356,7 @@ impl SwitchControl {
             confirmed: None,
             reason: Some(QUEUED),
         });
+        self.pending_fallback = None;
         Ok(true)
     }
 
@@ -322,8 +369,11 @@ impl SwitchControl {
             self.rejected = Some(request.failure_fact(reason));
             self.request = None;
             // A successful Stage already wrote editable text. Keep prompts fenced
-            // until the operator clears it; dropping a request must never press Enter.
-            self.check_composer |= self.barrier.take().is_some();
+            // until the operator clears it (bounded by COMPOSER_CHECK_WAIT); dropping a
+            // request must never press Enter.
+            if self.barrier.take().is_some() {
+                self.arm_composer_check(Instant::now());
+            }
             return false;
         }
         true
@@ -346,7 +396,7 @@ impl SwitchControl {
                     .as_ref()
                     .is_some_and(|r| record.session_id.as_ref() != Some(&r.root))
                 {
-                    self.check_composer = false;
+                    self.clear_composer_check();
                     self.request = None;
                     self.barrier = None;
                     self.saw_dialog = false;
@@ -362,6 +412,15 @@ impl SwitchControl {
                     .is_some_and(|offset| record.end_offset > offset)
                 {
                     self.startup_offset = Some(record.end_offset);
+                }
+                if let (Some(session_id), Some(fact)) =
+                    (record.session_id.as_ref(), record.model_switch.as_ref())
+                {
+                    self.pending_post_model_switch = Some(PostModelSwitchObserved {
+                        native_session_id: session_id.clone(),
+                        requested: fact.requested.clone(),
+                        resolved: fact.resolved.clone(),
+                    });
                 }
             }
             _ => {}
@@ -383,6 +442,7 @@ impl SwitchControl {
                 let reason = "terminal_input_resumed_without_confirmation";
                 r.reason = Some(reason);
                 self.unconfirmed = Some(r.failure_fact(reason));
+                self.pending_fallback = Some(r.not_confirmed_outcome(reason, None));
             }
         }
         let Some(fact) = record.model_switch.as_ref() else {
@@ -394,7 +454,7 @@ impl SwitchControl {
         }
         let should_complete = r.confirmed.is_none()
             && r.step == ActiveStep::Model
-            && r.model_id == fact.requested
+            && (r.model_id == fact.requested || r.matches_observed_model(&fact.resolved))
             && r.reason != Some(QUEUED);
         if should_complete {
             self.complete_model_step(
@@ -548,13 +608,78 @@ impl SwitchControl {
         true
     }
 
+    fn arm_composer_check(&mut self, now: Instant) {
+        self.check_composer = true;
+        self.check_composer_since.get_or_insert(now);
+    }
+
+    fn clear_composer_check(&mut self) {
+        self.check_composer = false;
+        self.check_composer_since = None;
+    }
+
+    /// Returns `true` while a post-switch composer check is still within its bounded lifetime.
+    /// Once `COMPOSER_CHECK_WAIT` elapses, returns `false` so delivery is never held forever.
+    pub fn composer_check_active(&self, now: Instant) -> bool {
+        if !self.check_composer {
+            return false;
+        }
+        self.check_composer_since
+            .is_none_or(|since| now.saturating_duration_since(since) < COMPOSER_CHECK_WAIT)
+    }
+
+    /// Expire an armed `check_composer` fence once `HOLD_TIMEOUT` (8s) has elapsed.
+    /// Returns `true` if the fence was cleared.
+    pub fn expire_composer_check_if_due(&mut self, now: Instant) -> bool {
+        if !self.check_composer {
+            self.check_composer_since = None;
+            return false;
+        }
+        let since = *self.check_composer_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= COMPOSER_CHECK_WAIT {
+            self.clear_composer_check();
+            return true;
+        }
+        false
+    }
+
+    /// Unified 8-second expiry for any holding state (`check_composer`, `MANUAL`, or
+    /// `AWAITING_NATIVE`). On expiry, clears pending state completely (`barrier`, `saw_dialog`,
+    /// `check_composer`), records a visible `unconfirmed` outcome + `ModelSwitchNotConfirmed`
+    /// fallback, and releases the delivery queue so later messages never trip over stale state.
+    pub fn expire_holding_state_if_due(&mut self, now: Instant) -> bool {
+        let mut changed = self.expire_composer_check_if_due(now);
+        let expired = self.request.as_ref().is_some_and(|r| {
+            matches!(r.reason, Some(MANUAL | AWAITING_NATIVE))
+                && r.phase_started_at
+                    .is_some_and(|at| now.saturating_duration_since(at) >= HOLD_TIMEOUT)
+        });
+        if expired {
+            if let Some(r) = self.request.as_mut() {
+                let reason = if r.reason == Some(MANUAL) {
+                    "model_switch_confirmation_timeout"
+                } else {
+                    "native_model_record_not_observed"
+                };
+                self.saw_dialog = false;
+                self.barrier = None;
+                r.reason = Some(reason);
+                r.stage_write_unsettled = false;
+                self.unconfirmed = Some(r.failure_fact(reason));
+                self.pending_fallback = Some(r.not_confirmed_outcome(reason, None));
+                self.clear_composer_check();
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn complete_model_step(&mut self, resolved_model: &str, source: &str, at: i64) {
         let Some(r) = self.request.as_mut() else {
             return;
         };
         r.confirmed_model = Some(resolved_model.to_owned());
         self.last_confirmed_choice = Some((r.root.clone(), r.model_id.clone()));
-        self.check_composer = true;
         self.unconfirmed = None;
         self.barrier = None;
         self.saw_dialog = false;
@@ -571,7 +696,9 @@ impl SwitchControl {
             r.evidence_after = at.max(nexus_common::now());
         } else {
             r.confirm(resolved_model, source, at);
+            self.pending_fallback = None;
         }
+        self.arm_composer_check(Instant::now());
     }
 
     fn complete_effort_step(&mut self, source: &str, at: i64) {
@@ -584,11 +711,24 @@ impl SwitchControl {
             .or_else(|| r.resolved_model_id.clone())
             .unwrap_or_else(|| r.model_id.clone());
         self.last_confirmed_choice = Some((r.root.clone(), r.model_id.clone()));
-        self.check_composer = true;
         self.unconfirmed = None;
+        self.pending_fallback = None;
         self.barrier = None;
         self.saw_dialog = false;
         r.confirm(&model, source, at);
+        self.arm_composer_check(Instant::now());
+    }
+
+    /// Drain the pending not-confirmed switch outcome once so the daemon can invoke
+    /// the proxy fallback (`proxy_control::claude_route`).
+    pub fn take_not_confirmed_fallback(&mut self) -> Option<ModelSwitchNotConfirmed> {
+        self.pending_fallback.take()
+    }
+
+    /// Drain the most recent native `PostModelSwitch` observation (from either a queued or
+    /// manual terminal `/model` command) so the daemon can clear any active proxy override.
+    pub fn take_post_model_switch_observed(&mut self) -> Option<PostModelSwitchObserved> {
+        self.pending_post_model_switch.take()
     }
 
     pub fn last_confirmed_choice(&self, root: &str) -> Option<&str> {
@@ -695,24 +835,38 @@ impl SwitchControl {
         true
     }
 
-    /// Only a composer/write-fence wait after native idle spends STAGE_WAIT.
-    /// If a new turn begins while waiting for the composer, reset that budget.
+    /// Bound every holding `QUEUED` wait to `HOLD_TIMEOUT` (8s):
+    /// - Composer/write-fence waits spend `STAGE_WAIT` (8s).
+    /// - Unproved native boundaries (`TurnUnknown`, `HookUnobserved`, `HookAdvanced`,
+    ///   `TurnAmbiguous`, `AwaitingSubmit`, `InputLaneBusy`) spend `QUEUED_UNPROVED_STAGE_WAIT` (8s).
+    /// - `TurnOpen` holds nothing (bus delivery proceeds mid-turn), so a switch merely waiting
+    ///   for an active turn to finish may keep waiting until idle.
     pub fn wait_for_stage(&mut self, guard: ModelStageGuard, now: Instant) -> bool {
         let Some(r) = self.request.as_mut().filter(|r| r.reason == Some(QUEUED)) else {
             return false;
         };
         r.stage_guard = Some(guard);
-        if !guard.waiting_for_composer() {
+        let timed_out = if guard.waiting_for_composer() {
+            r.unproved_wait_started_at = None;
+            now.saturating_duration_since(*r.phase_started_at.get_or_insert(now)) >= STAGE_WAIT
+        } else if guard == ModelStageGuard::TurnOpen {
             r.phase_started_at = None;
-            return true;
-        }
-        if now.saturating_duration_since(*r.phase_started_at.get_or_insert(now)) < STAGE_WAIT {
+            r.unproved_wait_started_at = None;
+            false
+        } else {
+            r.phase_started_at = None;
+            let unproved_since = *r.unproved_wait_started_at.get_or_insert(now);
+            now.saturating_duration_since(unproved_since) >= QUEUED_UNPROVED_STAGE_WAIT
+        };
+        if !timed_out {
             return true;
         }
         let reason = "model_command_not_sent";
         r.reason = Some(reason);
+        r.stage_write_unsettled = false;
         let mut fact = r.failure_fact(reason);
         fact["stageGuard"] = guard.as_str().into();
+        let outcome = r.not_confirmed_outcome(reason, Some(guard.as_str()));
         if r.sent_at.is_some() {
             // A prior model step may already have applied before the effort
             // step got blocked. The complete selection is not safe to replay.
@@ -720,14 +874,26 @@ impl SwitchControl {
         } else {
             self.not_sent = Some(fact);
         }
+        self.pending_fallback = Some(outcome);
+        self.clear_composer_check();
         false
     }
 
     pub fn terminal_surface(&mut self, surface: super::model_catalog::CommandSurface) -> bool {
+        self.terminal_surface_at(surface, Instant::now())
+    }
+
+    pub fn terminal_surface_at(
+        &mut self,
+        surface: super::model_catalog::CommandSurface,
+        now: Instant,
+    ) -> bool {
         use super::model_catalog::CommandSurface::*;
         let previous_reason = self.reason();
         if surface == EmptyComposer {
-            self.check_composer = false;
+            self.clear_composer_check();
+        } else {
+            self.expire_composer_check_if_due(now);
         }
         let Some(r) = self
             .request
@@ -740,32 +906,37 @@ impl SwitchControl {
             self.saw_dialog = true;
             r.reason = Some(MANUAL);
         }
-        if surface == EmptyComposer {
-            let waiting_for_hook = r
-                .confirmation_attempted_at
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(5));
-            let expired = r
-                .phase_started_at
-                .is_some_and(|at| at.elapsed() >= NATIVE_RECORD_WAIT);
-            let reason = if r.picker_cancelled {
-                Some("native_model_picker_canceled")
-            } else if self.saw_dialog && !waiting_for_hook {
-                Some("terminal_confirmation_closed_without_native_evidence")
-            } else if expired && !waiting_for_hook {
-                Some("native_model_record_not_observed")
+        let expired = r
+            .phase_started_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= NATIVE_RECORD_WAIT);
+        let waiting_for_hook = r
+            .confirmation_attempted_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(5));
+        let reason = if surface == EmptyComposer && r.picker_cancelled {
+            Some("native_model_picker_canceled")
+        } else if surface == EmptyComposer && self.saw_dialog && !waiting_for_hook {
+            Some("terminal_confirmation_closed_without_native_evidence")
+        } else if expired {
+            Some(match surface {
+                Other => "terminal_surface_unverifiable",
+                Confirmation | ModelPicker => "model_switch_confirmation_timeout",
+                EmptyComposer => "native_model_record_not_observed",
+            })
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            self.saw_dialog = false;
+            self.barrier = None;
+            r.reason = Some(reason);
+            r.stage_write_unsettled = false;
+            if r.picker_cancelled && surface == EmptyComposer {
+                self.rejected = Some(r.failure_fact(reason));
             } else {
-                None
-            };
-            if let Some(reason) = reason {
-                self.saw_dialog = false;
-                self.barrier = None;
-                r.reason = Some(reason);
-                if r.picker_cancelled {
-                    self.rejected = Some(r.failure_fact(reason));
-                } else {
-                    self.unconfirmed = Some(r.failure_fact(reason));
-                }
+                self.unconfirmed = Some(r.failure_fact(reason));
+                self.pending_fallback = Some(r.not_confirmed_outcome(reason, None));
             }
+            self.clear_composer_check();
         }
         self.reason() != previous_reason
     }
@@ -925,6 +1096,24 @@ impl Request {
             fact["effort"] = json!(effort);
         }
         fact
+    }
+
+    fn not_confirmed_outcome(
+        &self,
+        reason: &'static str,
+        stage_guard: Option<&'static str>,
+    ) -> ModelSwitchNotConfirmed {
+        ModelSwitchNotConfirmed {
+            binding_id: self.binding_id.clone(),
+            request_id: self.id,
+            native_session_id: self.root.clone(),
+            requested_model: self.model_id.clone(),
+            resolved_model_id: self.resolved_model_id.clone(),
+            confirmed_model: self.confirmed_model.clone(),
+            requested_effort: self.effort.clone(),
+            reason,
+            stage_guard,
+        }
     }
 
     fn confirm(&mut self, model: &str, source: &str, at: i64) {

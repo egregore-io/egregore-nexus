@@ -801,8 +801,10 @@ impl LoopWiring {
                                 .ok()
                                 .flatten()
                                 .and_then(|row| row.presence);
-                            if session_presence.as_deref() == Some("needs_setup")
-                                || turn_exec.bus_delivery_held(s)
+                            if matches!(
+                                session_presence.as_deref(),
+                                Some("needs_setup") | Some("quota_exhausted")
+                            ) || turn_exec.bus_delivery_held(s)
                             {
                                 unresponsive_strikes.remove(s);
                                 if shutdown.is_cancelled()

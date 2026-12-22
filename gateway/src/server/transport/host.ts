@@ -58,7 +58,7 @@ import { evaluateImPolicy } from "@server/im/policy";
 import {
   TRANSPORT_MAX_FRAME_BYTES,
   TRANSPORT_MAX_UNSETTLED,
-  TRANSPORT_PROTOCOL_V2,
+  TRANSPORT_PROTOCOL_CURRENT,
   TRANSPORT_PROTOCOL_VERSION,
   TRANSPORT_PROTOCOL_VERSIONS,
   type AdapterHealth,
@@ -341,7 +341,7 @@ class TransportController {
   }
 
   reportedState(): TransportState {
-    if (this.state !== "running" || this.protocol !== TRANSPORT_PROTOCOL_V2) return this.state;
+    if (this.state !== "running" || this.protocol !== TRANSPORT_PROTOCOL_CURRENT) return this.state;
     switch (this.health) {
       case "ready": return "running";
       case "connecting": return "starting";
@@ -352,7 +352,7 @@ class TransportController {
   }
 
   async adapterQuery(op: "rooms" | "members", room?: string): Promise<unknown[]> {
-    if (this.state !== "running" || this.protocol !== TRANSPORT_PROTOCOL_V2 || this.health !== "ready") {
+    if (this.state !== "running" || this.protocol !== TRANSPORT_PROTOCOL_CURRENT || this.health !== "ready") {
       throw new Error(`${this.name} is not ready`);
     }
     const result = await this.query(this.generation, { op, room });
@@ -601,7 +601,7 @@ class TransportController {
         await this.disable(new Error(`unsupported transport protocol ${frame.protocolVersion}`));
         return;
       }
-      if (this.account && frame.protocolVersion !== TRANSPORT_PROTOCOL_V2) {
+      if (this.account && frame.protocolVersion !== TRANSPORT_PROTOCOL_CURRENT) {
         await this.disable(new Error("IM account adapters must speak transport protocol 2"));
         return;
       }
@@ -609,7 +609,7 @@ class TransportController {
       this.helloTimer = undefined;
       this.protocol = frame.protocolVersion;
       this.state = "running";
-      if (this.protocol === TRANSPORT_PROTOCOL_V2) {
+      if (this.protocol === TRANSPORT_PROTOCOL_CURRENT) {
         this.health = "connecting";
         this.writeFrame({
           t: "transport/init",
@@ -649,7 +649,7 @@ class TransportController {
         return;
       case "transport/bind":
       case "transport/bindLane":
-        if (this.protocol === TRANSPORT_PROTOCOL_V2) {
+        if (this.protocol === TRANSPORT_PROTOCOL_CURRENT) {
           // Room mapping is operator-owned: a v2 adapter never binds subjects or lanes.
           await this.disable(new Error(`${frame.t} is not allowed from a protocol 2 adapter`));
           return;
@@ -689,7 +689,7 @@ class TransportController {
         await this.log(frame.level, frame.message, generation);
         return;
       case "transport/reject": {
-        if (this.protocol !== TRANSPORT_PROTOCOL_V2) break;
+        if (this.protocol !== TRANSPORT_PROTOCOL_CURRENT) break;
         const obligationId = required(frame.obligationId, "obligationId");
         if (!this.sent.has(obligationId)) return;
         await rejectObligation(db, obligationId);
@@ -702,7 +702,7 @@ class TransportController {
         return;
       }
       case "transport/retry": {
-        if (this.protocol !== TRANSPORT_PROTOCOL_V2) break;
+        if (this.protocol !== TRANSPORT_PROTOCOL_CURRENT) break;
         const obligationId = required(frame.obligationId, "obligationId");
         if (!this.sent.has(obligationId)) return;
         // Clear the attempt before freeing the slot: no window where it looks abandoned.
@@ -717,7 +717,7 @@ class TransportController {
         return;
       }
       case "transport/uncertain": {
-        if (this.protocol !== TRANSPORT_PROTOCOL_V2) break;
+        if (this.protocol !== TRANSPORT_PROTOCOL_CURRENT) break;
         const obligationId = required(frame.obligationId, "obligationId");
         if (!this.sent.has(obligationId)) return;
         await settleObligationUncertain(db, obligationId);
@@ -730,7 +730,7 @@ class TransportController {
         return;
       }
       case "transport/health": {
-        if (this.protocol !== TRANSPORT_PROTOCOL_V2) break;
+        if (this.protocol !== TRANSPORT_PROTOCOL_CURRENT) break;
         const state = adapterHealth(frame.state);
         const reason = frame.reason === undefined ? undefined : safeCode(frame.reason);
         if (state === "ready") {
@@ -768,12 +768,12 @@ class TransportController {
         return;
       }
       case "transport/result": {
-        if (this.protocol !== TRANSPORT_PROTOCOL_V2) break;
+        if (this.protocol !== TRANSPORT_PROTOCOL_CURRENT) break;
         this.queries.get(required(frame.id, "id"))?.(frame);
         return;
       }
       case "transport/session": {
-        if (this.protocol !== TRANSPORT_PROTOCOL_V2 || !this.account) break;
+        if (this.protocol !== TRANSPORT_PROTOCOL_CURRENT || !this.account) break;
         // SDK 1.0 has no SecretStore; keep refreshed session tokens in memory for redaction only.
         const credentials = stringRecord(frame.credentials);
         this.secretValues = [...new Set([...this.secretValues, ...Object.values(credentials).filter(Boolean)])];
@@ -848,7 +848,7 @@ class TransportController {
         imUserId: externalUserId,
         principalId: principal.principalId,
         textLength: text.length,
-        roomKind: this.protocol === TRANSPORT_PROTOCOL_V2 ? roomKind(frame.roomKind) : undefined,
+        roomKind: this.protocol === TRANSPORT_PROTOCOL_CURRENT ? roomKind(frame.roomKind) : undefined,
       }, this.options.imSeams);
       if (route.action === "drop") {
         // The decision is final for this message: keep its dedupe row so redelivery stays dropped.
@@ -906,7 +906,7 @@ class TransportController {
     const db = await this.options.db();
     const senders = await senderNames(db, pending.map((row) => row.messageId));
     if (generation !== this.generation || this.stopping || this.state !== "running") return;
-    if (this.protocol !== TRANSPORT_PROTOCOL_V2) {
+    if (this.protocol !== TRANSPORT_PROTOCOL_CURRENT) {
       for (const obligation of pending) {
         if (this.sent.has(obligation.obligationId)) continue;
         this.sent.add(obligation.obligationId);

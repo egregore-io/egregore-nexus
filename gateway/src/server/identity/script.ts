@@ -68,7 +68,8 @@ export async function currentScript(
   if (!row) return null;
   const principal = rowToPrincipal(row);
   if (!principal) return null;
-  await touchCredential(deps.db, row.credentialId, now);
+  // Best-effort `last_used_at` touch after valid verification (matching `human.ts:487`).
+  await touchCredential(deps.db, row.credentialId, now).catch(() => undefined);
   return principal;
 }
 

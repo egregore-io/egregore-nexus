@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-//! T-473 (prism HOLD 3e9c8d1, R1): the policy a headed Codex launch resolves must reach the
+//! T-473 (launch policy invariant): the policy a headed Codex launch resolves must reach the
 //! app-server thread the bridge itself starts or resumes, read from the Codex home the bridge
 //! actually uses. Driven through `CodexBridge::launch_with_options` against the hermetic fake
 //! app-server, asserting the native `thread/start` / `thread/resume` request it received.
@@ -160,7 +160,7 @@ async fn resume_reads_policy_from_the_resumed_codex_home() {
     assert_eq!(resume["sandbox"], "workspace-write", "{resume}");
 }
 
-/// prism (d6e4608) residual R1: the exact selected granular policy reaches the native thread.
+/// Policy invariant: the exact selected granular policy reaches the native thread.
 #[tokio::test]
 async fn selected_granular_profile_reaches_the_thread_exactly() {
     let dir = tempdir("granular");
@@ -200,7 +200,7 @@ async fn selected_granular_profile_reaches_the_resumed_thread_exactly() {
     );
 }
 
-/// prism (d6e4608) R1: an unsupported selected policy refuses the launch before any thread request.
+/// Policy invariant: an unsupported selected policy refuses the launch before any thread request.
 #[tokio::test]
 async fn unsupported_selected_policy_refuses_the_launch_before_any_thread() {
     let dir = tempdir("unsupported");

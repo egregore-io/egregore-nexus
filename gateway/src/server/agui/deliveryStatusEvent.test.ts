@@ -166,4 +166,113 @@ describe("delivery_status agent.update", () => {
       ts: 1797505404000,
     });
   });
+
+  it("preserves quotaExhausted, resetAt, harness, accountRef, and model on nexus.delivery_status", () => {
+    const mapped = acpToAguiEvents(
+      update("delivery_status", {
+        kind: "quota_exhausted",
+        state: "quota_exhausted",
+        harness: "agy",
+        provider: "google",
+        accountRef: "acc_01ROOKGOOGLE",
+        model: "gemini-2.5-pro",
+        quotaExhausted: true,
+        resetAt: "in 3h 45m",
+        retryAfterMs: 13500000,
+        reason: "quota_exhausted (resets in 3h 45m)",
+        ts: 1797505405000,
+      }),
+      newBracket(),
+    );
+    const custom = mapped.events.filter((e) => e.type === EventType.CUSTOM);
+    expect(custom).toHaveLength(1);
+    const ev = custom[0] as unknown as {
+      name: string;
+      value: Record<string, unknown>;
+    };
+    expect(ev.name).toBe(NEXUS_DELIVERY_STATUS_EVENT);
+    expect(ev.value).toEqual({
+      sessionId: "s_agy",
+      kind: "quota_exhausted",
+      state: "quota_exhausted",
+      harness: "agy",
+      provider: "google",
+      accountRef: "acc_01ROOKGOOGLE",
+      model: "gemini-2.5-pro",
+      quotaExhausted: true,
+      resetAt: "in 3h 45m",
+      retryAfterMs: 13500000,
+      reason: "quota_exhausted (resets in 3h 45m)",
+      ts: 1797505405000,
+    });
+  });
+
+  it("preserves externalHolder and externalHolderCleared on nexus.delivery_status", () => {
+    const mapped = acpToAguiEvents(
+      update("delivery_status", {
+        kind: "external_holder",
+        agentId: "a_triage",
+        harness: "claude",
+        externalHolder: {
+          pid: 4242,
+          harness: "claude",
+          command: "claude --resume sess-1",
+          terminal: "/dev/pts/3",
+          interactive: true,
+          nativeSessionId: "sess-1",
+          detectedAtMs: 1797505406000,
+        },
+        externalHolderCleared: false,
+        ts: 1797505406000,
+      }),
+      newBracket(),
+    );
+    const custom = mapped.events.filter((e) => e.type === EventType.CUSTOM);
+    expect(custom).toHaveLength(1);
+    const ev = custom[0] as unknown as {
+      name: string;
+      value: Record<string, unknown>;
+    };
+    expect(ev.name).toBe(NEXUS_DELIVERY_STATUS_EVENT);
+    expect(ev.value.externalHolder).toEqual({
+      pid: 4242,
+      harness: "claude",
+      command: "claude --resume sess-1",
+      terminal: "/dev/pts/3",
+      interactive: true,
+      nativeSessionId: "sess-1",
+      detectedAtMs: 1797505406000,
+    });
+    expect(ev.value.externalHolderCleared).toBe(false);
+  });
+
+  it("preserves clearStaleTools and clearNotResponding on runtime_revived delivery_status", () => {
+    const mapped = acpToAguiEvents(
+      update("delivery_status", {
+        kind: "runtime_revived",
+        agentId: "a_triage",
+        externalHolderCleared: true,
+        clearStaleTools: true,
+        clearNotResponding: true,
+        ts: 1797505407000,
+      }),
+      newBracket(),
+    );
+    const custom = mapped.events.filter((e) => e.type === EventType.CUSTOM);
+    expect(custom).toHaveLength(1);
+    const ev = custom[0] as unknown as {
+      name: string;
+      value: Record<string, unknown>;
+    };
+    expect(ev.name).toBe(NEXUS_DELIVERY_STATUS_EVENT);
+    expect(ev.value).toMatchObject({
+      sessionId: "s_agy",
+      kind: "runtime_revived",
+      agentId: "a_triage",
+      externalHolderCleared: true,
+      clearStaleTools: true,
+      clearNotResponding: true,
+      ts: 1797505407000,
+    });
+  });
 });

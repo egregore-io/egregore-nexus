@@ -127,3 +127,60 @@ pub fn is_setup_screen(screen: &str) -> bool {
     let lower = screen.to_ascii_lowercase();
     has_codex_setup_chrome(&lower)
 }
+
+/// Whether a Codex terminal screen displays a usage/quota/rate-limit prompt or blocking banner
+/// (distinct from normal conversation scrollback above an interactive ready composer).
+pub fn is_quota_screen(screen: &str) -> bool {
+    let non_empty: Vec<&str> = screen
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return false;
+    }
+    let tail_start = non_empty.len().saturating_sub(24);
+    let tail_lower = non_empty[tail_start..].join("\n").to_ascii_lowercase();
+    let has_quota_phrase = [
+        "you've hit your usage limit",
+        "you have hit your usage limit",
+        "you've reached your usage limit",
+        "you have reached your usage limit",
+        "usage limit reached",
+        "rate limit reached",
+        "rate limit exceeded",
+        "insufficient_quota",
+        "quota exceeded",
+        "quota limit reached",
+        "out of usage",
+    ]
+    .iter()
+    .any(|needle| tail_lower.contains(needle))
+        || (tail_lower.contains("upgrade to pro")
+            && (tail_lower.contains("limit")
+                || tail_lower.contains("try again")
+                || tail_lower.contains("resets")));
+    if !has_quota_phrase {
+        return false;
+    }
+    if !prompt_rendered(screen) {
+        return true;
+    }
+    // If prompt_rendered fired on a `›` or `>` line inside a quota dialog, only trigger when the
+    // quota prompt itself sits in the active bottom 8 lines AND does not carry normal ready footer.
+    let active_start = non_empty.len().saturating_sub(8);
+    let active_lower = non_empty[active_start..].join("\n").to_ascii_lowercase();
+    let normal_footer = active_lower.contains("context left")
+        || active_lower.contains("tab to queue")
+        || active_lower.contains("? for shortcuts");
+    !normal_footer
+        && [
+            "usage limit",
+            "rate limit",
+            "insufficient_quota",
+            "quota exceeded",
+            "quota limit",
+        ]
+        .iter()
+        .any(|needle| active_lower.contains(needle))
+}

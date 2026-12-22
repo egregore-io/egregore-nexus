@@ -630,6 +630,8 @@ async fn routing_repositories_resolve_identity_without_cross_database_sql() {
             kind: Kind::Agent,
             locality: Default::default(),
             access: None,
+            via: None,
+            node: None,
             thread: None,
             topic: None,
             stamp: None,
@@ -776,6 +778,8 @@ async fn restore_deferred_and_not_submitted_preserve_recipient_runtime_id() {
             kind: Kind::Agent,
             locality: Default::default(),
             access: None,
+            via: None,
+            node: None,
             thread: None,
             topic: None,
             stamp: None,
@@ -1546,4 +1550,626 @@ async fn core_shared_views_soft_leave_and_single_message_read() {
         .get(0)
         .unwrap();
     assert_eq!(receipt_count, 1);
+}
+
+#[tokio::test]
+async fn hook_metadata_merge_propagates_to_durable_thread_readback() {
+    use nexus_store::repos::thread_history::{flush, read_thread_message_by_id};
+    use nexus_store::repos::Metadata;
+
+    let daemon = DaemonStore::open(":memory:").await.unwrap();
+    let store = daemon.compatibility_store();
+    let repo = Metadata::new(&store);
+
+    // 1. Post-drain thread message: already flushed into core_thread_messages, then merged.
+    store
+        .conn
+        .execute_batch(
+            "INSERT INTO messages(message_id,kind,thread_id,body,created_at,metadata_json)
+             VALUES('m_thread_post','thread','t_hooks','post-drain',100,'{\"orig\":true}');",
+        )
+        .await
+        .unwrap();
+    flush(&store).await;
+
+    let patch_post = serde_json::json!({
+        "hookTag": "post-drain-merged",
+        "_nexus": {"hooks": {"executedBy": [{"invocationId": "hi_post", "hookId": "tagger"}]}}
+    });
+    let merged_post = repo
+        .merge_message_hook_metadata("m_thread_post", "hr_post", &patch_post)
+        .await
+        .unwrap();
+    assert_eq!(merged_post["orig"], true);
+    assert_eq!(merged_post["hookTag"], "post-drain-merged");
+
+    // Durable thread view (`core_shared_thread_messages_v1`) and `read_thread_message_by_id`
+    // must immediately reflect the merged hook metadata.
+    let view_raw: String = daemon
+        .identity()
+        .conn
+        .query(
+            "SELECT metadata_json FROM core_shared_thread_messages_v1 WHERE message_id = 'm_thread_post'",
+            (),
+        )
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    let view_json: serde_json::Value = serde_json::from_str(&view_raw).unwrap();
+    assert_eq!(view_json["orig"], true);
+    assert_eq!(view_json["hookTag"], "post-drain-merged");
+    assert_eq!(
+        view_json["_nexus"]["hooks"]["executedBy"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let readback = read_thread_message_by_id(&store, "m_thread_post", None, true)
+        .await
+        .unwrap()
+        .expect("thread message must be readable via thread_history");
+    let readback_json: serde_json::Value = serde_json::from_str(&readback.metadata_json).unwrap();
+    assert_eq!(readback_json, view_json);
+
+    // Replay same invocation idempotently.
+    let replay = repo
+        .merge_message_hook_metadata("m_thread_post", "hr_post", &patch_post)
+        .await
+        .unwrap();
+    assert_eq!(replay, merged_post);
+
+    // 2. Pre-drain thread message: hook.metadata.merge runs BEFORE history_outbox drains.
+    store
+        .conn
+        .execute_batch(
+            "INSERT INTO messages(message_id,kind,thread_id,body,created_at,metadata_json)
+             VALUES('m_thread_pre','thread','t_hooks','pre-drain',200,'{\"orig\":\"pre\"}');",
+        )
+        .await
+        .unwrap();
+    let patch_pre = serde_json::json!({
+        "hookTag": "pre-drain-merged",
+        "_nexus": {"hooks": {"executedBy": [{"invocationId": "hi_pre", "hookId": "tagger"}]}}
+    });
+    repo.merge_message_hook_metadata("m_thread_pre", "hr_pre", &patch_pre)
+        .await
+        .unwrap();
+    flush(&store).await;
+
+    let pre_view_raw: String = daemon
+        .identity()
+        .conn
+        .query(
+            "SELECT metadata_json FROM core_shared_thread_messages_v1 WHERE message_id = 'm_thread_pre'",
+            (),
+        )
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    let pre_view_json: serde_json::Value = serde_json::from_str(&pre_view_raw).unwrap();
+    assert_eq!(pre_view_json["orig"], "pre");
+    assert_eq!(pre_view_json["hookTag"], "pre-drain-merged");
+
+    // 3. Post-eviction thread message: deleted from transport.db (`messages` + settled),
+    //    present ONLY in durable `core_thread_messages`.
+    store
+        .conn
+        .execute_batch(
+            "DELETE FROM messages WHERE message_id = 'm_thread_post';
+             DELETE FROM settled_message_hook_metadata WHERE message_id = 'm_thread_post';",
+        )
+        .await
+        .unwrap();
+    let patch_evicted = serde_json::json!({
+        "lateHook": "merged-after-eviction",
+        "_nexus": {"hooks": {"executedBy": [{"invocationId": "hi_late", "hookId": "late"}]}}
+    });
+    let merged_evicted = repo
+        .merge_message_hook_metadata("m_thread_post", "hr_late", &patch_evicted)
+        .await
+        .unwrap();
+    assert_eq!(merged_evicted["hookTag"], "post-drain-merged");
+    assert_eq!(merged_evicted["lateHook"], "merged-after-eviction");
+    assert_eq!(
+        merged_evicted["_nexus"]["hooks"]["executedBy"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let evicted_readback = read_thread_message_by_id(&store, "m_thread_post", None, true)
+        .await
+        .unwrap()
+        .expect("evicted thread message must remain in core_thread_messages");
+    let evicted_json: serde_json::Value =
+        serde_json::from_str(&evicted_readback.metadata_json).unwrap();
+    assert_eq!(evicted_json, merged_evicted);
+
+    // 4. DM (non-thread) message: updates transport `messages` cleanly; core_shared_thread_messages_v1 stays thread-only.
+    store
+        .conn
+        .execute_batch(
+            "INSERT INTO messages(message_id,kind,thread_id,body,created_at,metadata_json)
+             VALUES('m_dm_1','dm',NULL,'private dm',300,'{\"dmOrig\":1}');",
+        )
+        .await
+        .unwrap();
+    let dm_merged = repo
+        .merge_message_hook_metadata("m_dm_1", "hr_dm", &serde_json::json!({"dmHook": true}))
+        .await
+        .unwrap();
+    assert_eq!(dm_merged["dmOrig"], 1);
+    assert_eq!(dm_merged["dmHook"], true);
+    let dm_in_thread_view: i64 = daemon
+        .identity()
+        .conn
+        .query(
+            "SELECT COUNT(*) FROM core_shared_thread_messages_v1 WHERE message_id = 'm_dm_1'",
+            (),
+        )
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(dm_in_thread_view, 0);
+}
+
+#[tokio::test]
+async fn hook_metadata_merge_and_history_outbox_crash_replay_reconcile_without_conflict() {
+    use nexus_store::repos::thread_history::{flush, read_thread_message_by_id};
+    use nexus_store::repos::Metadata;
+
+    let daemon = DaemonStore::open(":memory:").await.unwrap();
+    let store = daemon.compatibility_store();
+
+    // 1. Crash Scenario A: stale durable row already committed (`{"status":"draft"}`),
+    //    then post-merge outbox payload replays after crash -> must reconcile without Conflict!
+    store
+        .conn
+        .execute_batch(
+            "INSERT INTO messages(message_id,kind,thread_id,body,created_at,metadata_json)
+             VALUES('m_crash_1','thread','t_crash','original-body',100,'{\"status\":\"draft\"}');",
+        )
+        .await
+        .unwrap();
+    flush(&store).await;
+
+    let merged_meta = serde_json::json!({
+        "status": "enriched",
+        "hookTag": "crash-replayed",
+        "_nexus": {"hooks": {"executedBy": [{"invocationId": "hi_c1", "hookId": "enricher"}]}}
+    });
+    let merged_meta_str = serde_json::to_string(&merged_meta).unwrap();
+    let updated_payload = serde_json::to_string(&serde_json::json!([
+        "m_crash_1", "thread", null, null, null, null, "t_crash", null, null,
+        "original-body", "{}", 100, merged_meta_str, "[]", null, null, null
+    ]))
+    .unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO history_outbox(message_id, payload) VALUES('m_crash_1', ?1)",
+            libsql::params![updated_payload],
+        )
+        .await
+        .unwrap();
+    flush(&store).await;
+
+    let remaining_a: i64 = daemon
+        .transport()
+        .conn
+        .query("SELECT COUNT(*) FROM history_outbox", ())
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(remaining_a, 0, "updated outbox replay must reconcile and drain cleanly");
+    let row_a = read_thread_message_by_id(&store, "m_crash_1", None, true)
+        .await
+        .unwrap()
+        .unwrap();
+    let meta_a: serde_json::Value = serde_json::from_str(&row_a.metadata_json).unwrap();
+    assert_eq!(meta_a["status"], "enriched");
+    assert_eq!(meta_a["hookTag"], "crash-replayed");
+
+    // 2. Crash Scenario B: merged durable row already exists, stale pre-merge outbox replays ->
+    //    must NOT conflict and must NOT regress enriched metadata back to "draft".
+    let stale_payload = serde_json::to_string(&serde_json::json!([
+        "m_crash_1", "thread", null, null, null, null, "t_crash", null, null,
+        "original-body", "{}", 100, "{\"status\":\"draft\"}", "[]", null, null, null
+    ]))
+    .unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO history_outbox(message_id, payload) VALUES('m_crash_1', ?1)",
+            libsql::params![stale_payload],
+        )
+        .await
+        .unwrap();
+    flush(&store).await;
+
+    let remaining_b: i64 = daemon
+        .transport()
+        .conn
+        .query("SELECT COUNT(*) FROM history_outbox", ())
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(remaining_b, 0, "stale outbox replay must reconcile without conflict");
+    let row_b = read_thread_message_by_id(&store, "m_crash_1", None, true)
+        .await
+        .unwrap()
+        .unwrap();
+    let meta_b: serde_json::Value = serde_json::from_str(&row_b.metadata_json).unwrap();
+    assert_eq!(meta_b["status"], "enriched");
+    assert_eq!(meta_b["hookTag"], "crash-replayed");
+
+    // 3. Concurrent flush vs merge_message_hook_metadata serialization across 20 thread messages:
+    //    zero lost hook metadata in core_shared_thread_messages_v1 and empty outbox.
+    for i in 0..20 {
+        let mid = format!("m_race_{i}");
+        store
+            .conn
+            .execute(
+                "INSERT INTO messages(message_id,kind,thread_id,body,created_at,metadata_json)
+                 VALUES(?1,'thread','t_race','race-body',?2,'{\"orig\":true}')",
+                libsql::params![mid.as_str(), 1000 + i],
+            )
+            .await
+            .unwrap();
+        let patch = serde_json::json!({
+            "hookTag": format!("merged-{i}"),
+            "_nexus": {"hooks": {"executedBy": [{"invocationId": format!("hi_r_{i}"), "hookId": "race"}]}}
+        });
+        let merge_fut = async {
+            Metadata::new(&store)
+                .merge_message_hook_metadata(&mid, &format!("hr_r_{i}"), &patch)
+                .await
+                .unwrap()
+        };
+        let flush_fut = flush(&store);
+        let (_merged, ()) = tokio::join!(merge_fut, flush_fut);
+        // Ensure any remaining outbox entry after merge drains cleanly.
+        flush(&store).await;
+
+        let readback = read_thread_message_by_id(&store, &mid, None, true)
+            .await
+            .unwrap()
+            .expect("durable thread row must exist");
+        let parsed: serde_json::Value = serde_json::from_str(&readback.metadata_json).unwrap();
+        assert_eq!(parsed["orig"], true);
+        assert_eq!(
+            parsed["hookTag"],
+            format!("merged-{i}"),
+            "concurrent drain+merge must never lose merged hook metadata for {mid}"
+        );
+    }
+    let remaining_race: i64 = daemon
+        .transport()
+        .conn
+        .query("SELECT COUNT(*) FROM history_outbox", ())
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(remaining_race, 0);
+
+    // 4. Immutable field tamper still fails closed (body cannot be overwritten on replay).
+    let tampered_payload = serde_json::to_string(&serde_json::json!([
+        "m_crash_1", "thread", null, null, null, null, "t_crash", null, null,
+        "TAMPERED-BODY", "{}", 100, merged_meta_str, "[]", null, null, null
+    ]))
+    .unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO history_outbox(message_id, payload) VALUES('m_crash_1', ?1)",
+            libsql::params![tampered_payload],
+        )
+        .await
+        .unwrap();
+    flush(&store).await;
+    let row_tamper = read_thread_message_by_id(&store, "m_crash_1", None, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row_tamper.body, "original-body");
+    let remaining_tamper: i64 = daemon
+        .transport()
+        .conn
+        .query("SELECT COUNT(*) FROM history_outbox", ())
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(
+        remaining_tamper, 1,
+        "tampered immutable body must reject replay and NOT retire outbox"
+    );
+}
+
+#[tokio::test]
+async fn non_thread_history_persists_on_commit_supports_merge_retention_and_search_paging() {
+    use nexus_store::delivery_retention::run_retention_sweep_once;
+    use nexus_store::repos::messages::LocalMessagePageQuery;
+    use nexus_store::repos::metadata::Metadata;
+    use nexus_store::repos::thread_history::prune_non_thread;
+
+    let daemon = DaemonStore::open(":memory:").await.unwrap();
+    let store = daemon.compatibility_store();
+    assert!(table_exists(daemon.identity(), "core_non_thread_messages").await);
+    assert!(!table_exists(daemon.transport(), "core_non_thread_messages").await);
+
+    // Commit-time persistence for DM, topic, and notification (zero polling).
+    let dm_1 = Message {
+        id: MessageId("m_nt_dm_1".into()),
+        project: ProjectId("default".into()),
+        from: "kernel".into(),
+        scope: Scope::Dm,
+        thread: None,
+        topic: None,
+        body: "HOLD on rc71 gateway boot".into(),
+        summary: Some("rc71 check".into()),
+        provenance: Provenance {
+            from: "kernel".into(),
+            kind: Kind::Agent,
+            locality: Default::default(),
+            access: None,
+            via: None,
+            node: None,
+            thread: None,
+            topic: None,
+            stamp: None,
+        },
+        created_at: 1000,
+        auto_reply: false,
+        relay: None,
+    };
+    Messages::new(&store)
+        .insert_with_agents(&dm_1, Some("a_kernel"), Some("a_triage"))
+        .await
+        .unwrap();
+
+    let dm_2 = Message {
+        id: MessageId("m_nt_dm_2".into()),
+        project: ProjectId("default".into()),
+        from: "triage".into(),
+        scope: Scope::Dm,
+        thread: None,
+        topic: None,
+        body: "approved T-1868 plan".into(),
+        summary: None,
+        provenance: Provenance {
+            from: "triage".into(),
+            kind: Kind::Agent,
+            locality: Default::default(),
+            access: None,
+            via: None,
+            node: None,
+            thread: None,
+            topic: None,
+            stamp: None,
+        },
+        created_at: 2000,
+        auto_reply: false,
+        relay: None,
+    };
+    Messages::new(&store)
+        .insert_with_agents(&dm_2, Some("a_triage"), Some("a_kernel"))
+        .await
+        .unwrap();
+
+    let dm_private = Message {
+        id: MessageId("m_nt_dm_private".into()),
+        project: ProjectId("default".into()),
+        from: "rover".into(),
+        scope: Scope::Dm,
+        thread: None,
+        topic: None,
+        body: "HOLD secret between rover and vector".into(),
+        summary: None,
+        provenance: Provenance {
+            from: "rover".into(),
+            kind: Kind::Agent,
+            locality: Default::default(),
+            access: None,
+            via: None,
+            node: None,
+            thread: None,
+            topic: None,
+            stamp: None,
+        },
+        created_at: 2500,
+        auto_reply: false,
+        relay: None,
+    };
+    Messages::new(&store)
+        .insert_with_agents(&dm_private, Some("a_rover"), Some("a_vector"))
+        .await
+        .unwrap();
+
+    let topic_msg = Message {
+        id: MessageId("m_nt_topic_1".into()),
+        project: ProjectId("default".into()),
+        from: "vector".into(),
+        scope: Scope::Topic,
+        thread: None,
+        topic: Some(nexus_contracts::ids::TopicId("releases".into())),
+        body: "rc71 HOLD cleared for gateway".into(),
+        summary: Some("release update".into()),
+        provenance: Provenance {
+            from: "vector".into(),
+            kind: Kind::Agent,
+            locality: Default::default(),
+            access: None,
+            via: None,
+            node: None,
+            thread: None,
+            topic: Some("releases".into()),
+            stamp: None,
+        },
+        created_at: 3000,
+        auto_reply: false,
+        relay: None,
+    };
+    Messages::new(&store)
+        .insert_with_agents(&topic_msg, Some("a_vector"), None)
+        .await
+        .unwrap();
+
+    // Also test notification kind persisted via trigger & drained.
+    store
+        .conn
+        .execute(
+            "INSERT INTO messages(message_id,kind,from_name,to_name,to_agent_id,summary,body,provenance,created_at,metadata_json,mention_json,project)
+             VALUES('m_nt_notif_1','notification','github','kernel','a_kernel','ci','T-1868 build green','{}',3500,'{}','[]','default')",
+            (),
+        )
+        .await
+        .unwrap();
+    nexus_store::repos::thread_history::flush(&store).await;
+
+    // Wipe transport.db messages completely — durable history in nexus.db must survive intact!
+    store.conn.execute("DELETE FROM messages", ()).await.unwrap();
+
+    // Post-settlement hook metadata merge must update core_non_thread_messages even after transport wipe.
+    Metadata::new(&store)
+        .merge_message_hook_metadata("m_nt_dm_1", "hr_nt_1", &serde_json::json!({"tag": "verified"}))
+        .await
+        .unwrap();
+
+    let msgs = Messages::new(&store);
+
+    // 1. Bidirectional DM query with agent_id/name alias expansion.
+    let dm_rows = msgs
+        .page_durable_non_thread_messages(&LocalMessagePageQuery {
+            kind: Some("dm".into()),
+            participant: Some("a_kernel".into()),
+            participant_aliases: vec!["a_kernel".into(), "kernel".into()],
+            peer: Some("a_triage".into()),
+            peer_aliases: vec!["a_triage".into(), "triage".into()],
+            ascending: true,
+            limit: 50,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let dm_ids: Vec<&str> = dm_rows.iter().map(|r| r.message_id.as_str()).collect();
+    assert_eq!(dm_ids, vec!["m_nt_dm_1", "m_nt_dm_2"]);
+    let merged_meta: serde_json::Value = serde_json::from_str(&dm_rows[0].metadata_json).unwrap();
+    assert_eq!(merged_meta["tag"], "verified");
+
+    // 2. SQL search + visibility_participant: sees kernel's DM + public topic, hides rover<->vector DM.
+    let vis_search = msgs
+        .page_durable_non_thread_messages(&LocalMessagePageQuery {
+            visibility_participant: Some("a_kernel".into()),
+            visibility_participant_aliases: vec!["a_kernel".into(), "kernel".into()],
+            search: Some("hold".into()),
+            ascending: false,
+            limit: 50,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let vis_ids: Vec<&str> = vis_search.iter().map(|r| r.message_id.as_str()).collect();
+    assert_eq!(vis_ids, vec!["m_nt_topic_1", "m_nt_dm_1"]);
+
+    // 3. exclude_dms = true returns only public topics & notifications.
+    let pub_search = msgs
+        .page_durable_non_thread_messages(&LocalMessagePageQuery {
+            exclude_dms: true,
+            search: Some("t-1868".into()),
+            ascending: false,
+            limit: 50,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let pub_ids: Vec<&str> = pub_search.iter().map(|r| r.message_id.as_str()).collect();
+    assert_eq!(pub_ids, vec!["m_nt_notif_1"]);
+
+    // 4. Default retention (Keep::Always) keeps ALL non-thread history even 10 years later.
+    let far_future = 10_000_000_000i64;
+    run_retention_sweep_once(&store, far_future, 500)
+        .await
+        .unwrap();
+    let count_default: i64 = daemon
+        .identity()
+        .conn
+        .query("SELECT COUNT(*) FROM core_non_thread_messages", ())
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(count_default, 5);
+
+    // 5. Opt-in retention prunes only configured kinds older than cutoff.
+    let dm_cutoff = far_future - 3_600_000;
+    let pruned_dms = prune_non_thread(&store, Some(dm_cutoff), None, None, 500)
+        .await
+        .unwrap();
+    assert_eq!(pruned_dms, 3, "opt-in dm_retention must prune 3 expired DMs");
+    let remaining_kinds: i64 = daemon
+        .identity()
+        .conn
+        .query("SELECT COUNT(*) FROM core_non_thread_messages WHERE kind = 'dm'", ())
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(remaining_kinds, 0, "opt-in dm_retention must prune expired DMs");
+    let remaining_non_dm: i64 = daemon
+        .identity()
+        .conn
+        .query("SELECT COUNT(*) FROM core_non_thread_messages WHERE kind != 'dm'", ())
+        .await
+        .unwrap()
+        .next()
+        .await
+        .unwrap()
+        .unwrap()
+        .get(0)
+        .unwrap();
+    assert_eq!(remaining_non_dm, 2, "topic and notification remain Keep::Always");
 }

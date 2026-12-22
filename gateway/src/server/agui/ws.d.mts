@@ -80,6 +80,8 @@ export interface AguiWsPumpOptions {
 export interface AguiWsDeps {
   /** Trusted server configuration, never forwarded request headers. */
   publicOrigin?: string;
+  /** Optional explicit stream epoch echoed in `sys.*` `subscribe.ack` frames. */
+  streamEpoch?: string;
   acpTransport?: ReturnType<typeof import("../acp/channel").createAcpWebSocketTransport>;
   acpLaneBridge?: import("./acpLaneBridge").AguiAcpLaneBridge;
   runtimeSnapshots?: import("./runtimeSnapshots").RuntimeSnapshotSource;

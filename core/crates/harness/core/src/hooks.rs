@@ -39,7 +39,7 @@ pub const DEFAULT_SYNCHRONOUS_HOOK_DEADLINE_MS: u64 = 25_000;
 /// staying strictly below 32-bit signed int millisecond overflow in Node/Bun `setTimeout`).
 pub const MAX_SYNCHRONOUS_HOOK_DEADLINE_MS: u64 = 2_147_483_000;
 
-/// Owner's two fundamental hook shapes: either it sends something to a person/policy and waits,
+/// The two fundamental hook shapes: either it sends something to a person/policy and waits,
 /// or it only listens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -2635,7 +2635,7 @@ async fn unsupported_and_malformed_cancel_notifications_close_without_answer_or_
     }
 }
 
-/// T-1214 (Owner 12-10): ACP `session/cancel` is a notification. With nothing of ours in flight (an
+/// T-1214: ACP `session/cancel` is a notification. With nothing of ours in flight (an
 /// idle attachment, or a turn that has already ended: a Stop racing the turn end) it is a no-op:
 /// never forwarded to native, never answered, and the channel stays open for the next prompt.
 #[tokio::test]

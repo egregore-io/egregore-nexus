@@ -4,6 +4,11 @@ import type { Client, InStatement, Row } from "@libsql/client";
 import type { DevicePrincipal } from "../api/http";
 import type { DeviceAuthoritySync } from "./coreSync";
 import {
+  classifyCoreSyncError,
+  notifyCoreDeviceSyncPending,
+  runWithSharedDeviceSyncFlight,
+} from "./coreSyncRecovery";
+import {
   lookupCredential,
   mintCredential,
   revokeCredential,
@@ -196,11 +201,74 @@ function parseResourcesJson(raw: unknown): DeviceResourceSelection {
   }
 }
 
+function requireFiniteSyncColumn(
+  row: Record<string, unknown>,
+  field: "core_sync_pending" | "last_synced_grant_revision",
+): number {
+  const raw = row[field];
+  if (raw === null || raw === undefined || raw === "") {
+    throw new DeviceStoreError(
+      500,
+      "device_sync_state_invalid",
+      `missing required column ${field} on gateway_owner_devices`,
+    );
+  }
+  const num = Number(raw);
+  if (!Number.isFinite(num)) {
+    throw new DeviceStoreError(
+      500,
+      "device_sync_state_invalid",
+      `invalid required column ${field} on gateway_owner_devices`,
+    );
+  }
+  return num;
+}
+
+/**
+ * Fail-closed check for initial Core approval sync confirmation (D4, D5, D6):
+ * - Owner passkeys do not use Core device authority sync.
+ * - Any missing/null/non-finite sync column throws 500 (fail closed).
+ * - Returns `true` when initial approval is still pending Core confirmation
+ *   (`core_sync_pending === 1 && last_synced_grant_revision === 0`, OR `last_synced_grant_revision < 1`).
+ */
+function assertDeviceSyncStateAndCheckPending(row: Record<string, unknown>): boolean {
+  if (String(row.role ?? "device") === "owner") return false;
+  const pending = requireFiniteSyncColumn(row, "core_sync_pending");
+  const lastSynced = requireFiniteSyncColumn(row, "last_synced_grant_revision");
+  if ((pending === 1 && lastSynced === 0) || lastSynced < 1) {
+    return true;
+  }
+  return false;
+}
+
+function isSessionDeviceSyncStateBlocked(row: Record<string, unknown>): boolean {
+  if (String(row.role ?? "device") === "owner") return false;
+  const rawPending = row.core_sync_pending;
+  const rawLastSynced = row.last_synced_grant_revision;
+  if (
+    rawPending === null ||
+    rawPending === undefined ||
+    rawPending === "" ||
+    rawLastSynced === null ||
+    rawLastSynced === undefined ||
+    rawLastSynced === ""
+  ) {
+    return true;
+  }
+  const pending = Number(rawPending);
+  const lastSynced = Number(rawLastSynced);
+  if (!Number.isFinite(pending) || !Number.isFinite(lastSynced)) {
+    return true;
+  }
+  return (pending === 1 && lastSynced === 0) || lastSynced < 1;
+}
+
 function wrapSyncError(error: unknown): DeviceStoreError {
   if (error instanceof DeviceStoreError) return error;
+  const { permanent, httpStatus } = classifyCoreSyncError(error);
   return new DeviceStoreError(
-    503,
-    "device_authority_sync_failed",
+    httpStatus,
+    permanent ? "device_authority_sync_rejected" : "device_authority_sync_failed",
     error instanceof Error ? error.message : "daemon device authority sync failed",
   );
 }
@@ -265,25 +333,87 @@ function validateOptionalEndpointUrl(
   return parsed.toString().replace(/\/+$/, "");
 }
 
-async function hasDeviceSyncColumns(db: Pick<Client, "execute">): Promise<boolean> {
-  try {
-    await db.execute({
-      sql: "SELECT core_sync_pending FROM gateway_remote_access_policy LIMIT 0",
-      args: [],
-    });
-    return true;
-  } catch {
-    return false;
+/**
+ * Conditional durable acknowledgement for a confirmed Core `syncDevice` RPC (D5, D9):
+ * - Only clears `core_sync_pending = 0` when `(device_id, status, key_epoch, grant_revision)`
+ *   still matches the exact synced state AND `core_sync_pending = 1`.
+ * - On `rowsAffected === 0`, rechecks durable state:
+ *   - Already confirmed at the exact same `(status, key_epoch, grant_revision)` -> `"confirmed"` (duplicate no-op).
+ *   - Newer revision or status (e.g. concurrent revocation) still pending -> `"more_work"` (never clears newer pending work!).
+ *   - Missing linked device -> fail closed.
+ */
+async function acknowledgeConfirmedDeviceSync(
+  db: Client,
+  synced: {
+    deviceId: string;
+    status: "active" | "revoked";
+    keyEpoch: number;
+    grantRevision: number;
+  },
+): Promise<"confirmed" | "more_work"> {
+  const upd = await db.execute({
+    sql: `UPDATE gateway_owner_devices
+          SET core_sync_pending = 0,
+              last_synced_grant_revision = MAX(last_synced_grant_revision, ?)
+          WHERE device_id = ?
+            AND status = ?
+            AND key_epoch = ?
+            AND grant_revision = ?
+            AND core_sync_pending = 1`,
+    args: [
+      synced.grantRevision,
+      synced.deviceId,
+      synced.status,
+      synced.keyEpoch,
+      synced.grantRevision,
+    ],
+  });
+  if ((upd.rowsAffected ?? 0) === 1) {
+    return "confirmed";
   }
+
+  // Zero affected rows: recheck durable state before deciding outcome (D5 / D9).
+  const check = await db.execute({
+    sql: `SELECT status, key_epoch, grant_revision, core_sync_pending, last_synced_grant_revision
+          FROM gateway_owner_devices
+          WHERE device_id = ?
+          LIMIT 1`,
+    args: [synced.deviceId],
+  });
+  const current = check.rows[0];
+  if (!current) {
+    throw new DeviceStoreError(
+      500,
+      "device_missing_during_sync_ack",
+      `device ${synced.deviceId} missing during Core sync acknowledgement`,
+    );
+  }
+  const curStatus = String(current.status);
+  const curKeyEpoch = Number(current.key_epoch);
+  const curGrantRevision = Number(current.grant_revision);
+  const curPending = requireFiniteSyncColumn(current as Record<string, unknown>, "core_sync_pending");
+  const curLastSynced = requireFiniteSyncColumn(
+    current as Record<string, unknown>,
+    "last_synced_grant_revision",
+  );
+
+  if (
+    curStatus === synced.status &&
+    curKeyEpoch === synced.keyEpoch &&
+    curGrantRevision === synced.grantRevision &&
+    curPending === 0 &&
+    curLastSynced >= synced.grantRevision
+  ) {
+    return "confirmed";
+  }
+  return "more_work";
 }
 
-export async function reconcilePendingCoreDeviceAuthoritySync(
+export async function reconcilePendingRemoteAccessPolicy(
   db: Client,
   sync: DeviceAuthoritySync | undefined,
 ): Promise<void> {
   if (!sync) return;
-  if (!(await hasDeviceSyncColumns(db))) return;
-
   const policyRes = await db.execute({
     sql: `SELECT enabled, policy_revision, updated_at, core_sync_pending
           FROM gateway_remote_access_policy
@@ -312,17 +442,29 @@ export async function reconcilePendingCoreDeviceAuthoritySync(
       args: [policyRevision, policyRevision],
     });
   }
+}
 
-  const devRes = await db.execute({
-    sql: `SELECT device_id, label, status, key_epoch, grant_revision, resources_json,
-                 operate_expires_at, approved_at, revoked_at
-          FROM gateway_owner_devices
-          WHERE core_sync_pending = 1
-            AND COALESCE(role, 'device') = 'device'`,
-    args: [],
-  });
-  for (const row of devRes.rows) {
-    const deviceId = String(row.device_id);
+export async function reconcileSinglePendingDevice(
+  db: Client,
+  sync: DeviceAuthoritySync,
+  deviceId: string,
+): Promise<"confirmed" | "more_work" | "idle"> {
+  return runWithSharedDeviceSyncFlight(deviceId, async () => {
+    const devRes = await db.execute({
+      sql: `SELECT device_id, label, status, key_epoch, grant_revision, resources_json,
+                   operate_expires_at, approved_at, revoked_at, core_sync_pending
+            FROM gateway_owner_devices
+            WHERE device_id = ?
+              AND core_sync_pending = 1
+              AND COALESCE(role, 'device') = 'device'
+            LIMIT 1`,
+      args: [deviceId],
+    });
+    const row = devRes.rows[0];
+    if (!row) return "idle";
+
+    const status: "active" | "revoked" = String(row.status) === "revoked" ? "revoked" : "active";
+    const keyEpoch = Number(row.key_epoch);
     const grantRevision = Number(row.grant_revision ?? 1);
     const grantRows = await db.execute({
       sql: "SELECT scope FROM gateway_device_grants WHERE device_id = ?",
@@ -340,8 +482,8 @@ export async function reconcilePendingCoreDeviceAuthoritySync(
       await sync.syncDevice({
         deviceId,
         label: String(row.label),
-        status: String(row.status) === "revoked" ? "revoked" : "active",
-        keyEpoch: Number(row.key_epoch),
+        status,
+        keyEpoch,
         grantRevision,
         scopes,
         resources,
@@ -351,13 +493,33 @@ export async function reconcilePendingCoreDeviceAuthoritySync(
     } catch (error) {
       throw wrapSyncError(error);
     }
-    await db.execute({
-      sql: `UPDATE gateway_owner_devices
-            SET core_sync_pending = CASE WHEN grant_revision = ? THEN 0 ELSE core_sync_pending END,
-                last_synced_grant_revision = MAX(last_synced_grant_revision, ?)
-            WHERE device_id = ?`,
-      args: [grantRevision, grantRevision, deviceId],
+    return acknowledgeConfirmedDeviceSync(db, {
+      deviceId,
+      status,
+      keyEpoch,
+      grantRevision,
     });
+  });
+}
+
+export async function reconcilePendingCoreDeviceAuthoritySync(
+  db: Client,
+  sync: DeviceAuthoritySync | undefined,
+): Promise<void> {
+  if (!sync) return;
+  await reconcilePendingRemoteAccessPolicy(db, sync);
+
+  const devRes = await db.execute({
+    sql: `SELECT device_id
+          FROM gateway_owner_devices
+          WHERE core_sync_pending = 1
+            AND COALESCE(role, 'device') = 'device'
+          ORDER BY approved_at ASC, device_id ASC`,
+    args: [],
+  });
+  for (const row of devRes.rows) {
+    const deviceId = String(row.device_id);
+    await reconcileSinglePendingDevice(db, sync, deviceId);
   }
 }
 
@@ -383,7 +545,7 @@ export async function updateRemoteAccessPolicy(
   // Authority reductions (enabled: false) MUST commit locally and retire live streams BEFORE Core sync,
   // and MUST NEVER roll back if Core sync fails or hangs.
   if (!params.enabled) {
-    const syncCols = await hasDeviceSyncColumns(db);
+    const syncCols = true;
     const tx = await db.transaction("write");
     let committed = false;
     let nextState: RemoteAccessPolicyState | undefined;
@@ -529,13 +691,14 @@ export async function updateRemoteAccessPolicy(
         outcome: "warn",
         reason: `rev=${committedState.policyRevision};err=${warning.slice(0, 160)}`,
       }).catch(() => undefined);
+      notifyCoreDeviceSyncPending(db);
       return { ...committedState, synced: false, coreSyncWarning: warning };
     }
   }
 
   // Expansion (enabled: true): reconcile pending reductions and fail closed if Core sync rejects.
   await reconcilePendingCoreDeviceAuthoritySync(db, params.sync);
-  const syncCols = await hasDeviceSyncColumns(db);
+  const syncCols = true;
   const tx = await db.transaction("write");
   let committed = false;
   let nextState: RemoteAccessPolicyState | undefined;
@@ -1020,9 +1183,6 @@ export async function approveDeviceEnrollment(
   const role: DeviceRole = params.role === "owner" ? "owner" : "device";
   const ownerName =
     role === "owner" ? (params.ownerName?.trim().slice(0, 80) || "Owner") : null;
-  if (role === "device") {
-    await reconcilePendingCoreDeviceAuthoritySync(db, params.sync);
-  }
   const now = params.now ?? Date.now();
   const confirmationCode = params.confirmationCode.trim();
   if (!confirmationCode) {
@@ -1094,14 +1254,41 @@ export async function approveDeviceEnrollment(
   const deviceId = `dev_${randomUUID()}`;
   const initialResources = emptyDeviceResources();
   const initialGrants: DeviceScope[] = role === "owner" ? ["read", "message", "operate"] : ["read"];
+  const needsInitialCoreSync = Boolean(params.sync && role === "device");
 
   // Atomic dependent batch FIRST (before Core sync): every child INSERT (device, grants, audit)
   // is gated on our exact enrollment CAS winning (`status = 'approved' AND approved_device_id = ?`),
   // and `db.batch` returns real `rowsAffected` on BOTH `PluginDbClientAdapter` and libSQL.
-  // A concurrent refusal or expiry after the initial SELECT commits 0 dependent rows, fails with
-  // 409, and NEVER calls `params.sync.syncDevice` (zero daemon orphan).
+  // Always writes required production columns `core_sync_pending` and `last_synced_grant_revision`
+  // unconditionally (never infers an older schema on probe error).
   const approvalGuardSql =
     "EXISTS (SELECT 1 FROM gateway_device_enrollments WHERE enrollment_id = ? AND status = 'approved' AND approved_device_id = ?)";
+  const insertDeviceStatement: InStatement = {
+    sql: `INSERT INTO gateway_owner_devices
+            (device_id, label, role, owner_name, device_kind, auth_kind, public_key_spki_b64, credential_id,
+             key_epoch, status, grant_revision, resources_json, operate_expires_at, created_at, approved_at,
+             core_sync_pending, last_synced_grant_revision)
+          SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, NULL, ?, ?, ?, ?
+          WHERE ${approvalGuardSql}`,
+    args: [
+      deviceId,
+      label,
+      role,
+      ownerName,
+      deviceKind,
+      authKind,
+      publicKeySpkiB64,
+      credentialId,
+      params.keyEpoch,
+      JSON.stringify(initialResources),
+      now,
+      now,
+      needsInitialCoreSync ? 1 : 0,
+      needsInitialCoreSync ? 0 : 1,
+      params.enrollmentId,
+      deviceId,
+    ],
+  };
   const statements: InStatement[] = [
     {
       sql: `UPDATE gateway_device_enrollments
@@ -1113,29 +1300,7 @@ export async function approveDeviceEnrollment(
               AND expires_at > ?`,
       args: [now, deviceId, params.enrollmentId, now],
     },
-    {
-      sql: `INSERT INTO gateway_owner_devices
-              (device_id, label, role, owner_name, device_kind, auth_kind, public_key_spki_b64, credential_id,
-               key_epoch, status, grant_revision, resources_json, operate_expires_at, created_at, approved_at)
-            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 1, ?, NULL, ?, ?
-            WHERE ${approvalGuardSql}`,
-      args: [
-        deviceId,
-        label,
-        role,
-        ownerName,
-        deviceKind,
-        authKind,
-        publicKeySpkiB64,
-        credentialId,
-        params.keyEpoch,
-        JSON.stringify(initialResources),
-        now,
-        now,
-        params.enrollmentId,
-        deviceId,
-      ],
-    },
+    insertDeviceStatement,
     ...initialGrants.map(
       (scope): InStatement => ({
         sql: `INSERT INTO gateway_device_grants (device_id, scope, granted_at, updated_at)
@@ -1161,53 +1326,105 @@ export async function approveDeviceEnrollment(
       ],
     },
   ];
-  const batchRes = await db.batch(statements, "write");
+  let batchRes;
+  try {
+    batchRes = await db.batch(statements, "write");
+  } catch (error) {
+    // D6/D7: Route ANY uncertain commit unconditionally through automatic durable reread/retry,
+    // even if an immediate reread would fail with SQLITE_BUSY or precede a late commit.
+    if (needsInitialCoreSync) {
+      notifyCoreDeviceSyncPending(db, deviceId);
+    }
+    throw error;
+  }
   if ((batchRes[0]?.rowsAffected ?? 0) !== 1) {
     throw new DeviceStoreError(409, "enrollment_not_claimed", "enrollment state changed concurrently");
   }
 
-  // Only the winning CAS publishes active authority to Core; if Core sync rejects, fail closed
-  // by compensating our newly created local approval rows atomically.
-  if (params.sync && role === "device") {
+  // Only the winning CAS publishes active authority to Core, under shared per-device in-flight
+  // ownership so concurrent recovery/reconcile coalesces instead of duplicating the RPC.
+  if (needsInitialCoreSync) {
+    let ackOutcome: "confirmed" | "more_work";
     try {
-      await params.sync.syncDevice({
-        deviceId,
-        label,
-        status: "active",
-        keyEpoch: params.keyEpoch,
-        grantRevision: 1,
-        scopes: initialGrants,
-        resources: initialResources,
-        operateExpiresAt: null,
-        updatedAt: now,
+      ackOutcome = await runWithSharedDeviceSyncFlight(deviceId, async () => {
+        // Reread current durable state under shared ownership before calling Core:
+        // if automatic recovery already won and confirmed rev=1 (or revocation superseded it),
+        // avoid issuing a duplicate or stale Core `syncDevice` RPC.
+        const currentRes = await db.execute({
+          sql: `SELECT status, key_epoch, grant_revision, core_sync_pending, last_synced_grant_revision
+                FROM gateway_owner_devices
+                WHERE device_id = ?
+                LIMIT 1`,
+          args: [deviceId],
+        });
+        const cur = currentRes.rows[0];
+        if (!cur) {
+          throw new DeviceStoreError(
+            500,
+            "device_missing_during_sync_ack",
+            `device ${deviceId} missing before Core sync`,
+          );
+        }
+        const curStatus = String(cur.status);
+        const curKeyEpoch = Number(cur.key_epoch);
+        const curRev = Number(cur.grant_revision);
+        const curPending = requireFiniteSyncColumn(cur as Record<string, unknown>, "core_sync_pending");
+        const curSynced = requireFiniteSyncColumn(
+          cur as Record<string, unknown>,
+          "last_synced_grant_revision",
+        );
+        if (
+          curStatus === "active" &&
+          curKeyEpoch === params.keyEpoch &&
+          curRev === 1 &&
+          curPending === 0 &&
+          curSynced >= 1
+        ) {
+          return "confirmed";
+        }
+        if (curStatus !== "active" || curKeyEpoch !== params.keyEpoch || curRev !== 1) {
+          return "more_work";
+        }
+        await params.sync!.syncDevice({
+          deviceId,
+          label,
+          status: "active",
+          keyEpoch: params.keyEpoch,
+          grantRevision: 1,
+          scopes: initialGrants,
+          resources: initialResources,
+          operateExpiresAt: null,
+          updatedAt: now,
+        });
+        return acknowledgeConfirmedDeviceSync(db, {
+          deviceId,
+          status: "active",
+          keyEpoch: params.keyEpoch,
+          grantRevision: 1,
+        });
       });
     } catch (error) {
-      await db
-        .batch(
-          [
-            {
-              sql: "DELETE FROM gateway_device_grants WHERE device_id = ?",
-              args: [deviceId],
-            },
-            {
-              sql: "DELETE FROM gateway_owner_devices WHERE device_id = ?",
-              args: [deviceId],
-            },
-            {
-              sql: "DELETE FROM gateway_access_audit WHERE event_type = 'enrollment.approved' AND device_id = ?",
-              args: [deviceId],
-            },
-            {
-              sql: `UPDATE gateway_device_enrollments
-                    SET status = 'claimed', resolved_at = NULL, approved_device_id = NULL
-                    WHERE enrollment_id = ? AND status = 'approved' AND approved_device_id = ?`,
-              args: [params.enrollmentId, deviceId],
-            },
-          ],
-          "write",
-        )
-        .catch(() => undefined);
+      await recordAccessAudit(db, {
+        occurredAt: now,
+        eventType: "device.core_sync_pending",
+        actorKind: "local_admin",
+        actorId: params.actorId ?? "local-operator",
+        deviceId,
+        targetScope: initialGrants.join(","),
+        outcome: "denied",
+        reason: error instanceof Error ? error.message : "device_authority_sync_failed",
+      }).catch(() => undefined);
+      notifyCoreDeviceSyncPending(db, deviceId);
       throw wrapSyncError(error);
+    }
+    if (ackOutcome !== "confirmed") {
+      // D9: Concurrent revocation or newer pending revision won while initial sync was in flight.
+      notifyCoreDeviceSyncPending(db, deviceId);
+      throw new DeviceStoreError(
+        409,
+        "device_state_changed_during_approval",
+        "device state changed concurrently before approval confirmation",
+      );
     }
   }
 
@@ -1343,7 +1560,35 @@ export async function getDeviceEnrollmentStatus(
     status = "expired";
   }
 
-  if (status === "approved" && typeof row.approved_device_id === "string" && row.approved_device_id) {
+  if (status === "approved") {
+    if (typeof row.approved_device_id !== "string" || !row.approved_device_id) {
+      throw new DeviceStoreError(
+        500,
+        "approved_device_missing",
+        "approved enrollment is missing linked device_id",
+      );
+    }
+    const devSyncRes = await db.execute({
+      sql: `SELECT device_id, COALESCE(role, 'device') AS role, status, core_sync_pending, last_synced_grant_revision
+            FROM gateway_owner_devices
+            WHERE device_id = ?
+            LIMIT 1`,
+      args: [row.approved_device_id],
+    });
+    const devRow = devSyncRes.rows[0] as Record<string, unknown> | undefined;
+    if (!devRow) {
+      throw new DeviceStoreError(
+        500,
+        "approved_device_missing",
+        "approved enrollment linked device not found",
+      );
+    }
+    if (String(devRow.status) !== "active") {
+      throw new DeviceStoreError(403, "device_not_active", "device is not active");
+    }
+    if (assertDeviceSyncStateAndCheckPending(devRow)) {
+      return { status: "pending_approval", enrollmentId, expiresAt };
+    }
     return {
       status: "approved",
       enrollmentId,
@@ -1609,8 +1854,15 @@ async function applyDeviceGrantSnapshotTx(
       }
     }
 
-    await tx.commit();
-    committed = true;
+    try {
+      await tx.commit();
+      committed = true;
+    } catch (commitError) {
+      if (params.markCoreSyncPending) {
+        notifyCoreDeviceSyncPending(db, params.deviceId);
+      }
+      throw commitError;
+    }
   } finally {
     if (!committed) await tx.rollback().catch(() => undefined);
   }
@@ -1699,7 +1951,7 @@ export async function updateDeviceGrants(
     operateExpiresAt,
   };
   const diff = analyzeGrantDiff(prevSnapshot, nextSnapshot);
-  const syncCols = await hasDeviceSyncColumns(db);
+  const syncCols = true;
 
   // Case 1: Reduction (pure or mixed) commits the reduction FIRST and notifies live streams BEFORE awaiting Core sync.
   if (diff.hasReduction) {
@@ -1830,7 +2082,7 @@ export async function revokeDevice(
 ): Promise<RevokeDeviceResult> {
   const now = params.now ?? Date.now();
   const reason = params.reason?.trim() || "operator_revoked";
-  const syncCols = await hasDeviceSyncColumns(db);
+  const syncCols = true;
   const tx = await db.transaction("write");
   let committed = false;
   let revokedSessions = 0;
@@ -1957,8 +2209,19 @@ export async function revokeDevice(
       reason,
     });
 
-    await tx.commit();
-    committed = true;
+    try {
+      await tx.commit();
+      committed = true;
+    } catch (commitError) {
+      // D9: Lost commit reply on revoke must unconditionally wake automatic durable recovery.
+      if (params.sync) {
+        notifyCoreDeviceSyncPending(db, params.deviceId, {
+          expectedStatus: "revoked",
+          minRevision: nextGrantRevision,
+        });
+      }
+      throw commitError;
+    }
   } finally {
     if (!committed) await tx.rollback().catch(() => undefined);
   }
@@ -2035,6 +2298,7 @@ export async function revokeDevice(
       outcome: "warn",
       reason: `grant_rev=${nextGrantRevision};policy_rev=${policyRevision};err=${syncFailure.slice(0, 140)}`,
     }).catch(() => undefined);
+    notifyCoreDeviceSyncPending(db, params.deviceId);
     return { ...baseResult, synced: false, coreSyncWarning: syncFailure };
   }
 
@@ -2060,7 +2324,7 @@ export async function revokeAllOwnerPasskeys(
 ): Promise<RevokeOwnerPasskeysResult> {
   const now = params.now ?? Date.now();
   const reason = params.reason?.trim() || "owner_revoked";
-  const syncCols = await hasDeviceSyncColumns(db);
+  const syncCols = true;
   const tx = await db.transaction("write");
   let committed = false;
   let revokedDeviceIds: string[] = [];
@@ -2539,7 +2803,7 @@ export async function issueDeviceAuthChallenge(
       throw new DeviceStoreError(400, "device_id_required", "deviceId is required");
     }
     const deviceRes = await db.execute({
-      sql: "SELECT device_id, COALESCE(role, 'device') AS role, status, key_epoch FROM gateway_owner_devices WHERE device_id = ? LIMIT 1",
+      sql: "SELECT device_id, COALESCE(role, 'device') AS role, status, key_epoch, core_sync_pending, last_synced_grant_revision FROM gateway_owner_devices WHERE device_id = ? LIMIT 1",
       args: [targetDeviceId],
     });
     const device = deviceRes.rows[0];
@@ -2553,6 +2817,21 @@ export async function issueDeviceAuthChallenge(
         reason: !device ? "device_not_found" : "device_revoked",
       });
       throw new DeviceStoreError(403, "device_not_active", "device is not active");
+    }
+    if (assertDeviceSyncStateAndCheckPending(device as Record<string, unknown>)) {
+      await recordAccessAudit(db, {
+        occurredAt: now,
+        eventType: "device.challenge_denied",
+        actorKind: "remote_device",
+        deviceId: targetDeviceId,
+        outcome: "denied",
+        reason: "device_approval_sync_pending",
+      });
+      throw new DeviceStoreError(
+        403,
+        "device_approval_sync_pending",
+        "device approval is pending core authority sync",
+      );
     }
     if (String(device.role ?? "device") !== "owner" && Number(device.key_epoch) !== params.keyEpoch) {
       await recordAccessAudit(db, {
@@ -2721,10 +3000,10 @@ export async function verifyDeviceAuthChallenge(
   } else {
     const devRes = await db.execute({
       sql: `SELECT device_id, COALESCE(role, 'device') AS role, owner_name, auth_kind, public_key_spki_b64, key_epoch, status,
-                   grant_revision, resources_json, operate_expires_at
-            FROM gateway_owner_devices
-            WHERE device_id = ?
-            LIMIT 1`,
+                  grant_revision, resources_json, operate_expires_at, core_sync_pending, last_synced_grant_revision
+           FROM gateway_owner_devices
+           WHERE device_id = ?
+           LIMIT 1`,
       args: [challengeDeviceId],
     });
     dev = devRes.rows[0];
@@ -2740,6 +3019,21 @@ export async function verifyDeviceAuthChallenge(
       reason: !dev ? "device_not_found" : "device_revoked",
     });
     throw new DeviceStoreError(403, "device_not_active", "device is not active");
+  }
+  if (assertDeviceSyncStateAndCheckPending(dev as Record<string, unknown>)) {
+    await recordAccessAudit(db, {
+      occurredAt: now,
+      eventType: "device.auth_denied",
+      actorKind: "remote_device",
+      deviceId: String(dev.device_id),
+      outcome: "denied",
+      reason: "device_approval_sync_pending",
+    });
+    throw new DeviceStoreError(
+      403,
+      "device_approval_sync_pending",
+      "device approval is pending core authority sync",
+    );
   }
 
   const resolvedDeviceId = String(dev.device_id);
@@ -2935,16 +3229,17 @@ export async function resolveActiveDeviceSession(
     // The session is the verified credential's, never one found by the raw token.
     res = await db.execute({
       sql: `SELECT COALESCE((SELECT enabled FROM gateway_remote_access_policy WHERE id = 1 LIMIT 1), 0) AS policy_enabled,
-                   COALESCE((SELECT policy_revision FROM gateway_remote_access_policy WHERE id = 1 LIMIT 1), 1) AS current_policy_revision,
-                   s.session_id, s.device_id, s.key_epoch AS session_key_epoch,
-                   s.policy_revision, s.expires_at, s.revoked_at, s.created_at, s.last_seen_at, s.last_activity_at,
-                   COALESCE(d.role, 'device') AS role, d.owner_name,
-                   d.label, d.device_kind, d.auth_kind, d.key_epoch AS device_key_epoch, d.status,
-                   d.grant_revision, d.resources_json, d.operate_expires_at
-            FROM (SELECT 1 AS anchor) _anchor
-            LEFT JOIN gateway_device_sessions s ON s.session_id = ? AND ? = 1
-            LEFT JOIN gateway_owner_devices d ON d.device_id = s.device_id
-            LIMIT 1`,
+                  COALESCE((SELECT policy_revision FROM gateway_remote_access_policy WHERE id = 1 LIMIT 1), 1) AS current_policy_revision,
+                  s.session_id, s.device_id, s.key_epoch AS session_key_epoch,
+                  s.policy_revision, s.expires_at, s.revoked_at, s.created_at, s.last_seen_at, s.last_activity_at,
+                  COALESCE(d.role, 'device') AS role, d.owner_name,
+                  d.label, d.device_kind, d.auth_kind, d.key_epoch AS device_key_epoch, d.status,
+                  d.grant_revision, d.resources_json, d.operate_expires_at,
+                  d.core_sync_pending, d.last_synced_grant_revision
+           FROM (SELECT 1 AS anchor) _anchor
+           LEFT JOIN gateway_device_sessions s ON s.session_id = ? AND ? = 1
+           LEFT JOIN gateway_owner_devices d ON d.device_id = s.device_id
+           LIMIT 1`,
       args: [credentialId, credentialId ? 1 : 0],
     });
   } catch {
@@ -2975,6 +3270,7 @@ export async function resolveActiveDeviceSession(
     credential.revokedAt !== null ||
     (row.revoked_at !== null && row.revoked_at !== undefined) ||
     String(row.status) !== "active" ||
+    isSessionDeviceSyncStateBlocked(row as Record<string, unknown>) ||
     Number(row.session_key_epoch) !== Number(row.device_key_epoch) ||
     Number(row.policy_revision) !== currentPolicyRevision
   ) {

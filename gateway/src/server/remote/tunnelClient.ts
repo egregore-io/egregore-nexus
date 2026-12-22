@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Duplex, Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import * as tls from "node:tls";
 import type { Client } from "@libsql/client";
 import WebSocket, { type RawData } from "ws";
@@ -26,6 +27,9 @@ import {
   MAX_REQ_BODY_BYTES,
   MAX_STREAM_BUFFER_BYTES,
   MAX_TCP_TUNNEL_CHUNK_BYTES,
+  TUNNEL_INTERACTIVE_CHUNK_BYTES,
+  TUNNEL_WS_BULK_HIGH_WATER_BYTES,
+  TUNNEL_WS_INTERACTIVE_HIGH_WATER_BYTES,
   MAX_TUNNEL_CHUNK_BYTES,
   MAX_TUNNEL_FRAME_BYTES,
   parseTunnelFrame,
@@ -381,6 +385,13 @@ export class TunnelClient {
       maxPayload: MAX_TUNNEL_FRAME_BYTES,
     });
     this.ws = ws;
+
+    ws.once("open", () => {
+      // Disable Nagle on the desktop <-> relay tunnel TCP socket so small TLS handshake
+      // and interactive Lens frames never incur 40ms delayed-ACK stalls.
+      const rawSocket = (ws as WebSocket & { _socket?: { setNoDelay?: (noDelay?: boolean) => void } })._socket;
+      rawSocket?.setNoDelay?.(true);
+    });
 
     ws.on("message", (raw) => {
       if (this.stopped || gen !== this.generation || this.ws !== ws) return;
@@ -1312,7 +1323,14 @@ export class TunnelClient {
       stream.writer = new TcpWriteWindow(
         chunk => sendFrame(ws, { t: "tcp.data", streamId: stream.streamId, flow: 1,
           chunkB64: chunk.toString("base64") }),
-        () => ws.readyState === WebSocket.OPEN && ws.bufferedAmount < MAX_STREAM_BUFFER_BYTES / 2,
+        (nextChunkBytes = 0) => {
+          if (ws.readyState !== WebSocket.OPEN) return false;
+          const limit =
+            nextChunkBytes > 0 && nextChunkBytes <= TUNNEL_INTERACTIVE_CHUNK_BYTES
+              ? TUNNEL_WS_INTERACTIVE_HIGH_WATER_BYTES
+              : TUNNEL_WS_BULK_HIGH_WATER_BYTES;
+          return ws.bufferedAmount < limit;
+        },
         () => this.closeTcpStream(ws, stream, "tcp_write_stalled"),
       );
     }
@@ -1650,37 +1668,12 @@ export class TunnelClient {
       const response = await runWithSocketLocality(ctx.locality, () =>
         this.fetchHandler(request),
       );
-      if (abortController.signal.aborted || res.destroyed) {
-        await response.body?.cancel?.().catch(() => undefined);
-        return;
-      }
-
-      res.statusCode = response.status;
-      const setCookies =
-        (response.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie?.() ?? [];
-      response.headers.forEach((value, key) => {
-        const lower = key.toLowerCase();
-        if (lower === "set-cookie" || isHopByHopHeader(lower)) return;
-        res.setHeader(key, value);
-      });
-      if (setCookies.length > 0) {
-        res.setHeader("set-cookie", setCookies);
-      }
-
-      if (!response.body) {
-        res.end();
-        return;
-      }
-
-      const nodeBody = Readable.fromWeb(
-        response.body as Parameters<typeof Readable.fromWeb>[0],
-      );
-      nodeBody.on("error", () => {
-        if (!res.destroyed) res.destroy();
-      });
-      nodeBody.pipe(res);
+      await writeTunnelFetchResponse(res, response, abortController.signal);
     } catch (error) {
-      if (!res.destroyed && !res.headersSent) {
+      if (isTunnelClientDisconnectError(error, req, res, abortController.signal)) {
+        return;
+      }
+      if (!isTunnelResponseClosed(res) && !res.headersSent) {
         sendJsonError(
           502,
           "tunnel_upstream_error",
@@ -2121,4 +2114,79 @@ function sendFrame(ws: WebSocket, frame: TunnelFrame): void {
   } catch {
     // Socket error/close handlers clean up.
   }
+}
+
+export function isTunnelResponseClosed(
+  res: Pick<ServerResponse, "destroyed" | "writableEnded" | "writableFinished"> & {
+    socket?: { destroyed?: boolean } | null;
+  },
+): boolean {
+  return Boolean(
+    res.destroyed || res.writableEnded || res.writableFinished || res.socket?.destroyed,
+  );
+}
+
+export function isTunnelClientDisconnectError(
+  err: unknown,
+  req: Pick<IncomingMessage, "destroyed">,
+  res: Pick<ServerResponse, "destroyed" | "writableEnded">,
+  signal: AbortSignal,
+): boolean {
+  if (!(signal.aborted || req.destroyed || res.destroyed || res.writableEnded)) {
+    return false;
+  }
+  const code = (err as { code?: unknown } | null)?.code;
+  const name = err instanceof Error ? err.name : "";
+  const message = err instanceof Error ? err.message : "";
+  return (
+    code === "ERR_STREAM_PREMATURE_CLOSE" ||
+    code === "ERR_STREAM_DESTROYED" ||
+    code === "ERR_STREAM_WRITE_AFTER_END" ||
+    code === "ECONNRESET" ||
+    code === "EPIPE" ||
+    code === "ABORT_ERR" ||
+    name === "AbortError" ||
+    message === "Premature close" ||
+    message === "Cannot pipe to a closed or destroyed stream"
+  );
+}
+
+/**
+ * Pipe a Fetch `Response` to a local TLS tunnel `ServerResponse`, cancelling the body and
+ * returning cleanly if the remote client already disconnected before or during streaming (T-1892).
+ */
+export async function writeTunnelFetchResponse(
+  res: ServerResponse,
+  response: Response,
+  signal: AbortSignal,
+): Promise<void> {
+  if (signal.aborted || isTunnelResponseClosed(res)) {
+    await response.body?.cancel?.().catch(() => undefined);
+    return;
+  }
+  if (!res.headersSent) {
+    res.statusCode = response.status;
+    const setCookies =
+      (response.headers as Headers & { getSetCookie?: () => string[] }).getSetCookie?.() ?? [];
+    response.headers.forEach((value, key) => {
+      const lower = key.toLowerCase();
+      if (lower === "set-cookie" || isHopByHopHeader(lower)) return;
+      res.setHeader(key, value);
+    });
+    if (setCookies.length > 0) {
+      res.setHeader("set-cookie", setCookies);
+    }
+  }
+  if (!response.body) {
+    if (!isTunnelResponseClosed(res)) res.end();
+    return;
+  }
+  if (signal.aborted || isTunnelResponseClosed(res)) {
+    await response.body.cancel().catch(() => undefined);
+    return;
+  }
+  const nodeBody = Readable.fromWeb(
+    response.body as Parameters<typeof Readable.fromWeb>[0],
+  );
+  await pipeline(nodeBody, res);
 }

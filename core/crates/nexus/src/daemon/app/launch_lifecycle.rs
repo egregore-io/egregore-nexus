@@ -582,14 +582,13 @@ impl AppState {
         let durable_needs_recovery =
             matches!(row.presence.as_deref(), Some("offline" | "not_responding"));
         let queue_wait_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let (sid, outcome) = match self
-            .ensure_via_two_stage_with_queue_wait(
-                row.clone(),
-                requested_key,
-                authority,
-                Some(queue_wait_ms.clone()),
-            )
-            .await
+        let (sid, outcome) = match Box::pin(self.ensure_via_two_stage_with_queue_wait(
+            row.clone(),
+            requested_key,
+            authority,
+            Some(queue_wait_ms.clone()),
+        ))
+        .await
         {
             Ok(res) => res,
             Err(err) => {
@@ -618,6 +617,58 @@ impl AppState {
             }
         };
         if row.is_agent() && matches!(outcome, EnsureOutcome::AlreadyLive) {
+            // T-1864: never report AlreadyLive as a successful wake/resume unless we have
+            // positive prompt/queue readiness proof. Unknown readiness is reported honestly
+            // without cycling a healthy owner.
+            match self.agent.check_prompt_readiness(&sid) {
+                nexus_contracts::PromptReadiness::Ready => {}
+                nexus_contracts::PromptReadiness::NotReady(reason) => {
+                    let err = NexusError::Invalid(format!(
+                        "runtime {} is bound but prompt is not ready ({reason})",
+                        sid
+                    ))
+                    .to_contract_error();
+                    tracing::error!(
+                        target: "nexus::launch",
+                        event = "agent.resume.fail",
+                        outcome = "fail",
+                        agent = %resume_agent,
+                        session_id = %sid,
+                        harness = %resume_harness,
+                        mode = resume_mode,
+                        prompt_readiness = %reason,
+                        duration_ms = resume_started.elapsed().as_millis() as u64,
+                        error = %err.message,
+                        error_code = %err.code,
+                        "agent resume refused unready AlreadyLive runtime"
+                    );
+                    return Err(err);
+                }
+                nexus_contracts::PromptReadiness::Unknown(reason) => {
+                    let err = ContractError {
+                        code: nexus_contracts::codes::PRECONDITION_FAILED,
+                        message: format!(
+                            "runtime {} is live but prompt readiness is unknown ({reason}); not cycling healthy owner",
+                            sid
+                        ),
+                    };
+                    tracing::warn!(
+                        target: "nexus::launch",
+                        event = "agent.resume.fail",
+                        outcome = "fail",
+                        agent = %resume_agent,
+                        session_id = %sid,
+                        harness = %resume_harness,
+                        mode = resume_mode,
+                        prompt_readiness = %format!("unknown:{reason}"),
+                        duration_ms = resume_started.elapsed().as_millis() as u64,
+                        error = %err.message,
+                        error_code = %err.code,
+                        "agent resume could not prove prompt readiness on AlreadyLive runtime"
+                    );
+                    return Err(err);
+                }
+            }
             if durable_needs_recovery {
                 self.mark_rebound_agent_live(&sid).await?;
             }

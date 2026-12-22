@@ -18,9 +18,9 @@ use nexus_harness_codex::storage::{CodexRuntimeLaunch, CodexRuntimeStateRepo};
 use nexus_harness_codex::{BridgeLaunchOptions, CodexAppServer, CodexBridge, SupervisorOpts};
 use nexus_mux::transport::MuxListener;
 use nexus_mux::{
-    manifest_path, mux_socket_path, read_client_frame, read_manifest, write_host_frame_v1,
+    manifest_path, mux_socket_path, read_client_frame, read_manifest, write_legacy_host_frame,
     write_manifest, ClientFrame, ClientRole, HostFrame, MuxManifest, DEFAULT_COLS, DEFAULT_ROWS,
-    LEGACY_PROTOCOL_VERSION_V1,
+    LEGACY_PROTOCOL_VERSION,
 };
 use nexus_pty::systemd_scope::NO_SYSTEMD_SCOPE_ENV;
 use nexus_store::repos::{
@@ -109,7 +109,7 @@ impl MockLegacyViewer {
                                 return;
                             };
                             if token != tok {
-                                let _ = write_host_frame_v1(
+                                let _ = write_legacy_host_frame(
                                     &mut w,
                                     &HostFrame::Error("unauthorized".into()),
                                 )
@@ -125,11 +125,11 @@ impl MockLegacyViewer {
                                 }
                                 ClientRole::Driver => {}
                             }
-                            let _ = write_host_frame_v1(
+                            let _ = write_legacy_host_frame(
                                 &mut w,
                                 &HostFrame::Hello {
                                     session_id: sid,
-                                    protocol_version: LEGACY_PROTOCOL_VERSION_V1,
+                                    protocol_version: LEGACY_PROTOCOL_VERSION,
                                     cols: DEFAULT_COLS,
                                     rows: DEFAULT_ROWS,
                                     child_pid: Some(std::process::id()),
@@ -137,7 +137,7 @@ impl MockLegacyViewer {
                                 },
                             )
                             .await;
-                            let _ = write_host_frame_v1(
+                            let _ = write_legacy_host_frame(
                                 &mut w,
                                 &HostFrame::Snapshot {
                                     seq: 1,
@@ -153,7 +153,7 @@ impl MockLegacyViewer {
                                 match frame {
                                     ClientFrame::Kill => {
                                         killed_conn.store(true, Ordering::SeqCst);
-                                        let _ = write_host_frame_v1(
+                                        let _ = write_legacy_host_frame(
                                             &mut w,
                                             &HostFrame::Exit { exit_code: Some(0) },
                                         )
@@ -161,7 +161,7 @@ impl MockLegacyViewer {
                                         break;
                                     }
                                     ClientFrame::Ping => {
-                                        let _ = write_host_frame_v1(&mut w, &HostFrame::Pong).await;
+                                        let _ = write_legacy_host_frame(&mut w, &HostFrame::Pong).await;
                                     }
                                     _ => {}
                                 }
@@ -200,10 +200,12 @@ fn write_legacy_manifest(
         scope_unit: Some("nexus-mux-v1-test.scope".to_owned()),
         socket_path: socket_path.to_owned(),
         token: token.to_owned(),
-        protocol_version: LEGACY_PROTOCOL_VERSION_V1,
+        protocol_version: LEGACY_PROTOCOL_VERSION,
         cols: DEFAULT_COLS,
         rows: DEFAULT_ROWS,
         created_at_ms: 1,
+        host_exe: None,
+        host_version: None,
     };
     write_manifest(nexus_home, &manifest).unwrap();
     manifest

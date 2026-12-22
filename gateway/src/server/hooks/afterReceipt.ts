@@ -17,6 +17,7 @@ import {
   sanitizeStatusErrorClass,
   type SafeStatusErrorClass,
 } from "../store/storageErrors";
+import { isPluginDbClientAdapter } from "../store/pluginDbClientAdapter";
 import {
   countAfterCommitObligations,
   DEFAULT_AFTER_COMMIT_OBLIGATION_PAGE_SIZE,
@@ -28,7 +29,13 @@ import {
   type AfterCommitObligationState,
 } from "../store/repos/afterCommitObligations";
 import { isPlainObject } from "./merge";
-import { HookAuditStore, type HookReceiptRecord, type MergeAttemptReservation } from "./store";
+import {
+  DEFAULT_PENDING_RECEIPT_PAGE_SIZE,
+  HookAuditStore,
+  type HookReceiptCursor,
+  type HookReceiptRecord,
+  type MergeAttemptReservation,
+} from "./store";
 import {
   HotCacheConsumerRunner,
   type HotCacheStore,
@@ -200,14 +207,23 @@ export class AfterReceiptProcessor {
       onBatch: async ({ rows }) => {
         for (const row of rows) {
           if (this.#closed) return;
-          let parsed: { messageId?: string; invocationId?: string; original?: HookMessage };
+          let parsed: {
+            messageId?: string;
+            invocationId?: string;
+            original?: HookMessage;
+            admitted?: boolean;
+          };
           try {
             parsed = JSON.parse(row.payload.toString("utf8"));
           } catch {
             continue;
           }
           if (!parsed.messageId || !parsed.invocationId || !parsed.original) continue;
-          const task = this.#acceptAdmitted(parsed.messageId, parsed.invocationId, parsed.original);
+          const task = parsed.admitted
+            ? this.#processAdmitted(parsed.messageId).catch(() => "pending" as const)
+            : this.#acceptAdmitted(parsed.messageId, parsed.invocationId, parsed.original).catch(
+                () => "pending" as const,
+              );
           this.#admitted.add(task);
           void task.then(
             () => this.#admitted.delete(task),
@@ -231,13 +247,13 @@ export class AfterReceiptProcessor {
     const original = projectionMessage(event.payload);
     const hotCache = this.options.hotCache;
     if (hotCache && !hotCache.isClosed && this.#hotCacheConsumer) {
-      hotCache.append({
-        laneKey: AFTER_RECEIPT_HOTCACHE_LANE,
-        eventKind: "after_receipt",
-        invocationId,
-        payload: { messageId, invocationId, original },
-      });
-      return Promise.resolve("pending");
+      // Durably claim ownership in `gateway_hook_pipeline_evaluations` +
+      // `gateway_hook_receipt_completion` BEFORE returning or settling
+      // `gateway_after_commit_obligations`. If volatile HotCache rolls off or crashes
+      // before its consumer runs, `retryPending()` recovers from durable storage.
+      return this.#trackAdmitted(
+        this.#acceptViaHotCache(hotCache, messageId, invocationId, original),
+      );
     }
     // Register admitted work synchronously before the first await so close() owns and joins
     // the evaluation/claim prefix as well as active hook execution.
@@ -267,11 +283,11 @@ export class AfterReceiptProcessor {
     return "completed";
   }
 
-  async #acceptAdmitted(
+  async #admitDurable(
     messageId: string,
     invocationId: string,
     original: HookMessage,
-  ): Promise<AfterReceiptStatus> {
+  ): Promise<void> {
     try {
       await this.#audit.beginEvaluation({
         evaluationId: invocationId,
@@ -287,9 +303,51 @@ export class AfterReceiptProcessor {
       this.#scheduleRetry();
       throw error;
     }
-    // Durable ownership has transferred to hook_pipeline_evaluations + hook_receipt_completion;
-    // settle any matching durable projection after-commit obligation (best-effort; idempotent).
+    // Durable ownership has transferred to gateway_hook_pipeline_evaluations +
+    // gateway_hook_receipt_completion; settle any matching durable projection after-commit
+    // obligation (best-effort; idempotent).
     await this.#safeSettleAfterCommitObligation(messageId);
+  }
+
+  async #acceptViaHotCache(
+    hotCache: HotCacheStore,
+    messageId: string,
+    invocationId: string,
+    original: HookMessage,
+  ): Promise<AfterReceiptStatus> {
+    await this.#admitDurable(messageId, invocationId, original);
+    if (this.#closed || hotCache.isClosed || !this.#hotCacheConsumer) {
+      await this.#refreshCounts(1);
+      this.#scheduleRetry();
+      return "pending";
+    }
+    try {
+      hotCache.append({
+        laneKey: AFTER_RECEIPT_HOTCACHE_LANE,
+        eventKind: "after_receipt",
+        invocationId,
+        payload: { messageId, invocationId, original, admitted: true },
+      });
+    } catch (error) {
+      // Durable claim already succeeded; schedule retry so the receipt is never lost even if
+      // volatile HotCache rejects append (e.g. closed or full).
+      this.#recordFailure(error, "hook_receipt_error", "accept.hotcache", messageId);
+      await this.#refreshCounts(1);
+      this.#scheduleRetry();
+    }
+    return "pending";
+  }
+
+  async #acceptAdmitted(
+    messageId: string,
+    invocationId: string,
+    original: HookMessage,
+  ): Promise<AfterReceiptStatus> {
+    await this.#admitDurable(messageId, invocationId, original);
+    return this.#processAdmitted(messageId);
+  }
+
+  async #processAdmitted(messageId: string): Promise<AfterReceiptStatus> {
     if (this.#closed) {
       await this.#refreshCounts(1);
       return "pending";
@@ -366,8 +424,16 @@ export class AfterReceiptProcessor {
         }
       }
 
-      if (page.length < pageSize) break;
       const last = page[page.length - 1]!;
+      if (
+        cursor
+        && (last.createdAt < cursor.createdAt
+          || (last.createdAt === cursor.createdAt
+            && (last.seq < cursor.seq
+              || (last.seq === cursor.seq && last.eventId <= cursor.eventId))))
+      ) {
+        break;
+      }
       cursor = {
         createdAt: last.createdAt,
         seq: last.seq,
@@ -375,31 +441,54 @@ export class AfterReceiptProcessor {
       };
     }
 
-    let pending: HookReceiptRecord[];
-    try {
-      pending = await this.#audit.pendingReceipts();
-    } catch (error) {
-      this.#recordFailure(error, "hook_receipt_error");
-      this.#scheduleRetry();
-      return completed;
-    }
-    for (const receipt of pending) {
+    let receiptCursor: HookReceiptCursor | undefined;
+    for (;;) {
       if (this.#closed) return completed;
-      if (handledMessages.has(receipt.messageId)) continue;
+      let page: HookReceiptRecord[];
       try {
-        const result = await this.#exclusive(receipt.messageId, () => this.#process(receipt.messageId));
-        if (result === "completed") completed += 1;
-        else if (result === "pending") hadFailure = true;
+        page = await this.#audit.listPendingReceiptsPage({
+          limit: DEFAULT_PENDING_RECEIPT_PAGE_SIZE,
+          after: receiptCursor,
+        });
       } catch (error) {
-        hadFailure = true;
         this.#recordFailure(error, "hook_receipt_error");
+        this.#scheduleRetry();
+        return completed;
       }
+      if (page.length === 0) break;
+
+      for (const receipt of page) {
+        if (this.#closed) return completed;
+        if (handledMessages.has(receipt.messageId)) continue;
+        try {
+          const result = await this.#exclusive(receipt.messageId, () => this.#process(receipt.messageId));
+          if (result === "completed") completed += 1;
+          else if (result === "pending") hadFailure = true;
+        } catch (error) {
+          hadFailure = true;
+          this.#recordFailure(error, "hook_receipt_error");
+        }
+      }
+
+      const lastReceipt = page[page.length - 1]!;
+      if (
+        receiptCursor
+        && (lastReceipt.claimedAt < receiptCursor.claimedAt
+          || (lastReceipt.claimedAt === receiptCursor.claimedAt
+            && lastReceipt.messageId <= receiptCursor.messageId))
+      ) {
+        break;
+      }
+      receiptCursor = {
+        claimedAt: lastReceipt.claimedAt,
+        messageId: lastReceipt.messageId,
+      };
     }
     if (this.#closed) return completed;
     try {
-      const [remaining, abandonedCount, remainingPendingObligations, remainingFailedObligations] =
+      const [remainingPendingCount, abandonedCount, remainingPendingObligations, remainingFailedObligations] =
         await Promise.all([
-          this.#audit.pendingReceipts(),
+          this.#audit.pendingReceiptCount(),
           this.#audit.abandonedReceiptCount(),
           countAfterCommitObligations(this.db, {
             states: ["pending"],
@@ -411,7 +500,7 @@ export class AfterReceiptProcessor {
           }),
         ]);
       const totalUnsettled =
-        remaining.length + remainingPendingObligations + remainingFailedObligations;
+        remainingPendingCount + remainingPendingObligations + remainingFailedObligations;
       this.#state.pendingCount = totalUnsettled;
       this.#state.abandonedCount = abandonedCount;
       if (totalUnsettled === 0 && !hadFailure) {
@@ -423,7 +512,7 @@ export class AfterReceiptProcessor {
           this.#state.since ??= this.#now();
           this.#state.consecutiveFailures = Math.max(1, this.#state.consecutiveFailures);
         }
-        if (remaining.length > 0 || remainingPendingObligations > 0) {
+        if (remainingPendingCount > 0 || remainingPendingObligations > 0) {
           this.#scheduleRetry();
         }
       }
@@ -774,6 +863,12 @@ export class AfterReceiptProcessor {
 
   async #ensureInflightTable(): Promise<boolean> {
     if (this.#inflightTableReady) return true;
+    if (isPluginDbClientAdapter(this.db)) {
+      // `gateway_hook_receipt_merge_inflight` is provisioned during boot migration
+      // (`GATEWAY_EXTENDED_DURABLE_SCHEMA_STATEMENTS`); `plugin.db.execute` forbids DDL.
+      this.#inflightTableReady = true;
+      return true;
+    }
     try {
       await this.db.execute(
         `CREATE TABLE IF NOT EXISTS gateway_hook_receipt_merge_inflight (
@@ -1006,11 +1101,11 @@ export class AfterReceiptProcessor {
 
   async #refreshCounts(minPending: number): Promise<void> {
     try {
-      const [pending, abandonedCount] = await Promise.all([
-        this.#audit.pendingReceipts(),
+      const [pendingCount, abandonedCount] = await Promise.all([
+        this.#audit.pendingReceiptCount(),
         this.#audit.abandonedReceiptCount(),
       ]);
-      this.#state.pendingCount = Math.max(minPending, pending.length);
+      this.#state.pendingCount = Math.max(minPending, pendingCount);
       this.#state.abandonedCount = abandonedCount;
     } catch {
       this.#state.pendingCount = Math.max(minPending, this.#state.pendingCount);
@@ -1020,8 +1115,8 @@ export class AfterReceiptProcessor {
   async #refreshAfterTerminal(abandoned: boolean): Promise<void> {
     if (!abandoned && this.#state.status === "ok" && this.#state.pendingCount === 0) return;
     try {
-      const [pending, abandonedCount, pendingObligations, failedObligations] = await Promise.all([
-        this.#audit.pendingReceipts(),
+      const [pendingCount, abandonedCount, pendingObligations, failedObligations] = await Promise.all([
+        this.#audit.pendingReceiptCount(),
         this.#audit.abandonedReceiptCount(),
         countAfterCommitObligations(this.db, {
           states: ["pending"],
@@ -1032,7 +1127,7 @@ export class AfterReceiptProcessor {
           kind: "message.accepted",
         }),
       ]);
-      const totalUnsettled = pending.length + pendingObligations + failedObligations;
+      const totalUnsettled = pendingCount + pendingObligations + failedObligations;
       this.#state.pendingCount = totalUnsettled;
       this.#state.abandonedCount = abandonedCount;
       if (totalUnsettled === 0) this.#clearDegraded();

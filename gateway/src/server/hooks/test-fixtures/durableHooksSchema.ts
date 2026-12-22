@@ -133,6 +133,7 @@ const SHARED_VIEW_BRIDGE_STATEMENTS: readonly string[] = [
           r.updated_at AS started_at,
           r.updated_at,
           NULL AS account_ref,
+          NULL AS account_login_handle,
           COALESCE(r.model_report_revision, 0) AS model_report_revision,
           COALESCE(r.supervision_revision, 0) AS supervision_revision
    FROM runtime_descriptors r`,

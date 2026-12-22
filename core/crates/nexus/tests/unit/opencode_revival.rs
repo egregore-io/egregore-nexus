@@ -27,7 +27,7 @@ const ROOT: &str = "ses_fixture_exact";
 // captures the ready owner, launches a real PTY, persists bindings, and attaches its transport.
 // This shim follows the generated serve wrapper's exact session/isolation selection rules and
 // stores native roots in SQLite, so an accidental fresh launch creates a detectably different ID.
-const NATIVE_VIEWER: &str = include_str!("../support/t636_native/opencode.py");
+const NATIVE_VIEWER: &str = include_str!("../support/native_harness/opencode.py");
 
 struct Fixture<E = crate::cli::ambient::TestEnvGuard> {
     state: Option<AppState>,
@@ -54,7 +54,7 @@ impl Fixture {
         let native = dir.path().join("native-viewer");
         std::fs::write(
             dir.path().join("controls.py"),
-            include_str!("../support/t636_native/controls.py"),
+            include_str!("../support/native_harness/controls.py"),
         )
         .unwrap();
         std::fs::write(&native, NATIVE_VIEWER).unwrap();

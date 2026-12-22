@@ -700,7 +700,7 @@ describe("gateway_processing_owner drain fence, 9A2 work transfer & 14 wholesale
     fence.transitionPhase("cutover_complete", { legacyDb });
     fence.release();
 
-    // Cross-check exact 15 retired tables + 2 cursor tables against scripts/t1868/tables.txt.
+    // Cross-check exact 15 retired tables + 2 cursor tables against scripts/store-parity/tables.txt.
     const tablesTxt = readFileSync(
       path.resolve(__dirname, "../../../../scripts/store-parity/tables.txt"),
       "utf8",

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
@@ -41,7 +41,7 @@ function makeFakeProxy(dir) {
   writeFileSync(join(dir, "src", "model-http.mjs"), "export const ok = true;\n");
 }
 
-test("stages, verifies, and tamper-detects all 4 runtime subsystems", () => {
+test("stages, verifies, and tamper-detects runtime subsystems without the optional recorder", () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "nexus-t1700-stage-")));
   try {
     const proxyDir = join(root, "src-proxy");
@@ -66,7 +66,6 @@ test("stages, verifies, and tamper-detects all 4 runtime subsystems", () => {
       accountsBinary: accountsBin,
       accountsManifest: accountsTpl,
       memoryBinary: memoryBin,
-      includeRecordingWorker: true,
       repoRoot: REPO_ROOT,
     });
 
@@ -74,12 +73,11 @@ test("stages, verifies, and tamper-detects all 4 runtime subsystems", () => {
     assert.ok(manifest.subsystems.proxy);
     assert.ok(manifest.subsystems.accounts);
     assert.ok(manifest.subsystems.memory);
-    assert.ok(manifest.subsystems.recordingWorker);
+    assert.equal(manifest.subsystems.recordingWorker, undefined);
     assert.ok(existsSync(join(dest, "bin", "pact-memory-mcp")));
     assert.ok(existsSync(join(dest, "bin", "nexus-accounts")));
     assert.ok(existsSync(join(dest, "share", "nexus-proxy", "package.json")));
-    assert.ok(existsSync(join(dest, "share", "recording-worker", "site-packages", "nexus_pact_recorder")));
-    assert.ok(existsSync(join(dest, "share", "recording-worker", "site-packages", "egregore")));
+    assert.ok(!existsSync(join(dest, "share", "recording-worker")));
 
     verifyRuntimeSubsystems(dest);
 
@@ -102,7 +100,6 @@ test("refuses symlinks while staging proxy directory", () => {
         stageRuntimeSubsystems({
           dest: join(root, "pkg"),
           proxyDir,
-          includeRecordingWorker: false,
           repoRoot: REPO_ROOT,
         }),
       /symlink/,
@@ -112,7 +109,7 @@ test("refuses symlinks while staging proxy directory", () => {
   }
 });
 
-test("materializeNativeBinary + provisionRuntimeSubsystems deliver all 4 subsystems with zero manual steps", () => {
+test("materializeNativeBinary + provisionRuntimeSubsystems deliver bundled subsystems with zero manual steps", () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "nexus-t1700-e2e-")));
   try {
     const host = {
@@ -186,7 +183,6 @@ test("materializeNativeBinary + provisionRuntimeSubsystems deliver all 4 subsyst
       accountsBinary: accountsBin,
       accountsManifest: accountsTpl,
       memoryBinary: memoryBin,
-      includeRecordingWorker: true,
       repoRoot: REPO_ROOT,
     });
 
@@ -231,14 +227,7 @@ test("materializeNativeBinary + provisionRuntimeSubsystems deliver all 4 subsyst
     assert.equal(registry.plugins.accounts.activatedBinary, join(nexusHome, "bin", "nexus-accounts"));
     assert.equal(registry.plugins.accounts.manifest.files["bin/nexus-accounts"], expectedSha);
 
-    assert.equal(prov.recordingWorker.status, "provisioned");
-    const pyCheck = spawnSync(
-      prov.recordingWorker.python,
-      ["-I", "-c", "import nexus_pact_recorder.evidence, egregore.nexus.hooks.events; print('ok')"],
-      { encoding: "utf8" },
-    );
-    assert.equal(pyCheck.status, 0, `venv import failed: ${pyCheck.stderr}`);
-    assert.equal(pyCheck.stdout.trim(), "ok");
+    assert.deepEqual(prov.recordingWorker, { status: "skipped", reason: "not_bundled" });
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -290,6 +279,64 @@ test("provisionRuntimeSubsystems discovers arbitrary bundled plugins from share/
     assert.equal(registry.plugins.alpha.state, "enabled");
     assert.equal(registry.plugins.alpha.stateDir, "alpha");
     assert.equal(Object.keys(registry.plugins).length, 1);
+
+    // Daemon-only plugin (`cliSubcommand: null`, no `commands`) skips `nexusHome/bin/` and sets `activatedBinary: null`.
+    mkdirSync(join(nativeDir, "share", "daemon-only"), { recursive: true });
+    const daemonBin = join(nativeDir, "bin", "nexus-daemon-only");
+    writeFileSync(daemonBin, "#!/bin/sh\nexit 0\n");
+    chmodSync(daemonBin, 0o755);
+    writeFileSync(
+      join(nativeDir, "share", "daemon-only", "nexus-plugin.json.template"),
+      JSON.stringify({
+        schemaVersion: 2,
+        id: "daemon-only",
+        version: "0.1.0",
+        cliSubcommand: null,
+        binary: "bin/nexus-daemon-only",
+        files: { "bin/nexus-daemon-only": "__REPLACE_WITH_64_HEX_SHA256__" },
+      }),
+    );
+    const secondProvision = provisionRuntimeSubsystems({ nativeDir, nexusHome });
+    assert.equal(secondProvision.plugins["daemon-only"].status, "provisioned");
+    assert.equal(secondProvision.plugins["daemon-only"].activatedBinary, null);
+    assert.ok(existsSync(join(nexusHome, "plugins", "daemon-only", "bin", "nexus-daemon-only")));
+    assert.ok(!existsSync(join(nexusHome, "bin", "nexus-daemon-only")));
+    const registry2 = JSON.parse(readFileSync(join(nexusHome, "plugins", "registry.json"), "utf8"));
+    assert.equal(registry2.plugins["daemon-only"].activatedBinary, null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("worker staging requires a matching clean recorder checkout and removes stale staged files", () => {
+  const root = mkdtempSync(join(tmpdir(), "optional-worker-"));
+  try {
+    const repoRoot = join(root, "core");
+    const dest = join(root, "dest");
+    const recorderDir = join(root, "external");
+    const src = join(recorderDir, "integrations/pact-recorder/src/nexus_pact_recorder");
+    mkdirSync(src, { recursive: true });
+    mkdirSync(join(repoRoot, "plugins"), { recursive: true });
+    mkdirSync(join(repoRoot, "sdk/python/src/egregore"), { recursive: true });
+    const file = join(src, "worker.py");
+    writeFileSync(file, "# fixture");
+    const git = (...args) => execFileSync("git", args, { cwd: recorderDir, encoding: "utf8" }).trim();
+    git("init", "-q");
+    git("add", ".");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "Fixture");
+    const pin = commit => writeFileSync(join(repoRoot, "plugins/official.json"), JSON.stringify([
+      { name: "pact-recorder", distribution: "optional", commit },
+    ]));
+    const stage = () => stageRuntimeSubsystems({ repoRoot, dest, recorderDir });
+    pin("0".repeat(40));
+    assert.throws(stage, /clean .*checkout/);
+    pin(git("rev-parse", "HEAD"));
+    assert.equal(stage().subsystems.recordingWorker.commit, git("rev-parse", "HEAD"));
+    verifyRuntimeSubsystems(dest);
+    writeFileSync(file, "# changed");
+    assert.throws(stage, /clean .*checkout/);
+    stageRuntimeSubsystems({ repoRoot, dest });
+    assert.ok(!existsSync(join(dest, "share/recording-worker")));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

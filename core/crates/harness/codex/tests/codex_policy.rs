@@ -57,7 +57,7 @@ fn config_policy_values_are_carried_explicitly() {
     );
 }
 
-/// prism HOLD (33fd28c) case 1: a profile selected on the launch must reach the bridge thread as
+/// Review case 1: a profile selected on the launch must reach the bridge thread as
 /// explicit values; the app-server is never started with that profile.
 #[test]
 fn launch_selected_profile_values_reach_the_bridge_thread() {
@@ -86,7 +86,7 @@ fn launch_selected_profile_values_reach_the_bridge_thread() {
     );
 }
 
-/// prism (d6e4608) R1: an unsupported selected policy is refused, never translated.
+/// Policy invariant: an unsupported selected policy is refused, never translated.
 #[test]
 fn unsupported_selected_policy_is_refused_not_translated() {
     for config in [
@@ -163,7 +163,7 @@ fn explicit_bypass_stays_autonomous_even_over_a_config_policy() {
     }
 }
 
-/// prism (d6e4608) residual R1: a valid granular approval policy is preserved exactly.
+/// Policy invariant: a valid granular approval policy is preserved exactly.
 #[test]
 fn valid_granular_policy_is_carried_verbatim() {
     let config = "[profiles.g]\napproval_policy = { granular = { sandbox_approval = false, rules = false, mcp_elicitations = false, request_permissions = false } }\nsandbox_mode = \"read-only\"\n";

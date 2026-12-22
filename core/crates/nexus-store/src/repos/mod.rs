@@ -35,6 +35,8 @@ pub mod proxy_state;
 pub mod remote_devices;
 pub mod routing_threads;
 pub mod session_bindings;
+pub mod session_mint_checkpoints;
+pub mod session_mints;
 pub mod sessions;
 pub mod sources;
 pub mod stream_events;
@@ -68,6 +70,7 @@ pub use child_stream_events::{
 };
 pub use command_intents::{
     CommandIntentDepth, CommandIntentReceipt, CommandIntentRow, CommandIntents, NewCommandIntent,
+    RequeuedProviderPrompt,
     PromptCommandOutcome,
 };
 pub use command_queue::{CommandQueue, CommandQueueEventsPage, CommandQueueMutationOutcome};
@@ -124,6 +127,14 @@ pub use session_bindings::{
     operator_key_fingerprint, validate_binding_agent_id, verify_signed_tier, IdentityTierLevel,
     SessionBindingRow, SessionBindingStatus, SessionBindings, SignedTierPayload,
     UpdateAuthOutcome, UpdateSessionBindingAuth, SIGNED_TIER_DOMAIN,
+};
+pub use session_mint_checkpoints::{
+    ArchivedSessionMintRow, SessionMintCheckpointRow, SessionMintCheckpoints,
+    SESSION_MINT_CHECKPOINT_SCHEMA_SQL,
+};
+pub use session_mints::{
+    AdvanceHeadOutcome, IdentityHeadRow, IdentityMintKeyRow, MintContinuityKind, MintLedgerSummary,
+    MintReason, SessionMintRow, SessionMints, SESSION_MINT_SCHEMA_SQL,
 };
 pub use sessions::{NewSession, Sessions};
 pub use sources::{SourceRow, Sources};

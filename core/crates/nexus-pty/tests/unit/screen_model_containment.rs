@@ -228,7 +228,7 @@ mod screen_model_containment {
         }));
         assert_unavailable(&model);
 
-        // Prism's exact control at restored width: closed 80-col composer without clear or BSU/ESU.
+        // Exact control at restored width: closed 80-col composer without clear or BSU/ESU.
         backend.outputs.send(partial.into_bytes()).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert_unavailable(&model);
@@ -640,7 +640,7 @@ mod screen_model_containment {
 
     #[test]
     fn agy_tall_closed_composers_grant_focus_and_ink_while_open_composer_refuses_authority() {
-        // 80x24 live geometry (vector/pulse): scrolled inline paste shows `> ↑ 22 more lines`
+        // 80x24 live geometry (scrolled geometry): scrolled inline paste shows `> ↑ 22 more lines`
         // 15 non-empty lines from the bottom inside a closed composer.
         let border_80 = "─".repeat(80);
         let mut frame_80 = String::from("\x1b[2J\x1b[H");
@@ -676,7 +676,7 @@ mod screen_model_containment {
         assert!(TuiSubmitStrategy::Antigravity.composer_has_focus(&screen_80));
         assert!(TuiSubmitStrategy::Antigravity.has_full_width_composer(&screen_80));
 
-        // 125x64 live geometry (quartz): tall inline paste pushes `>` 22 non-empty lines above
+        // 125x64 live geometry (tall geometry): tall inline paste pushes `>` 22 non-empty lines above
         // the bottom inside a closed composer.
         let border_125 = "─".repeat(125);
         let mut frame_125 = String::from("\x1b[2J\x1b[H");

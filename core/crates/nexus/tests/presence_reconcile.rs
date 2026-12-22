@@ -370,6 +370,8 @@ async fn heartbeat_dead_probe_terminalizes_owned_injecting_delivery() {
                 kind: Kind::Agent,
                 locality: Default::default(),
                 access: None,
+                via: None,
+                node: None,
                 thread: None,
                 topic: None,
                 stamp: None,

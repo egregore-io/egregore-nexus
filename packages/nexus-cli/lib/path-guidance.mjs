@@ -75,6 +75,9 @@ export function findOtherNexusBinaries({
   for (const rawEntry of pathValue.split(separator)) {
     const trimmed = trimSeparators(rawEntry);
     if (!trimmed) continue;
+    // Ignore npm's own transient lifecycle `node_modules/.bin` entries so `npm install -g`
+    // does not emit a false-positive PATH shadowing warning against itself.
+    if (isNpmLifecycleBinEntry(trimmed, platform)) continue;
     const normEntry = normalize(trimmed);
     if (targetDirNorm && normEntry === targetDirNorm) {
       sawTargetDir = true;
@@ -101,6 +104,14 @@ export function findOtherNexusBinaries({
   }
 
   return { preceding, trailing };
+}
+
+function isNpmLifecycleBinEntry(entry, platform) {
+  const normalized = entry.replace(/\\/g, "/").replace(/\/+$/, "");
+  const lower = platform === "win32" ? normalized.toLowerCase() : normalized;
+  return lower.endsWith("/node_modules/.bin")
+    && (lower.includes("/node_modules/@egregore/nexus/")
+      || lower.includes("/node_modules/@egregore/nexus-cli/"));
 }
 
 function shadowedBinaryWarning({ binDir, onPath, preceding, trailing }) {

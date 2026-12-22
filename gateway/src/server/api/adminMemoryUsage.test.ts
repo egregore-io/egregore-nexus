@@ -53,8 +53,8 @@ describe("GET /api/v1/admin/memory", () => {
       now: () => nowMs,
       memoryTracker: tracker,
       fetchAgentMemoryBytes: async () => ({
-        a_theo: 2 * 1024 ** 3,
-        a_rook: 1024 ** 3,
+        a_timber: 2 * 1024 ** 3,
+        a_rover: 1024 ** 3,
       }),
       daemonQuery: async () => ({
         defaults: { memoryMax: "3G" },

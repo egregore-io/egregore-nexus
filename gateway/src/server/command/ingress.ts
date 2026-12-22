@@ -94,6 +94,9 @@ export const COMMAND_KINDS = {
   mcpHubList: "mcp_hub.list",
   mcpHubEffective: "mcp_hub.effective",
   mcpHubAudit: "mcp_hub.audit",
+  mcpHubGlobal: "mcp_hub.global",
+  mcpHubSetGlobal: "mcp_hub.set_global",
+  mcpHubMigrateAuthority: "mcp_hub.migrate_authority",
 } as const;
 
 type DbProvider = Client | (() => Client | Promise<Client>);
@@ -186,7 +189,14 @@ export function createCommandIngressSubmitter(
     submit: (kind, req, caller, submitOpts) =>
       submitCommandIntent(kind, req, caller, opts, submitOpts?.idempotencyKey),
     enqueue: (kind, req, caller, enqueueOpts) =>
-      enqueueCommandIntent(kind, req, caller, opts, enqueueOpts?.idempotencyKey),
+      enqueueCommandIntent(
+        kind,
+        req,
+        caller,
+        opts,
+        enqueueOpts?.idempotencyKey,
+        enqueueOpts?.retryFailed,
+      ),
   };
 }
 
@@ -276,6 +286,7 @@ export async function enqueueCommandIntent(
   caller?: GatewayCallerIdentity,
   opts: CommandIngressOptions = {},
   idempotencyKey?: string,
+  retryFailed?: boolean,
 ): Promise<CommandEnqueueReceipt> {
   const lifecycleAction = lifecycleActionForCommand(kind, req);
   const now = opts.now ?? Date.now;
@@ -293,9 +304,11 @@ export async function enqueueCommandIntent(
         idempotencyKey,
         commandId,
         now,
+        retryFailed,
         invoke: (stableCommandId) => invoke(kind, req, daemonCaller(commandCaller), {
           commandId: stableCommandId,
           idempotencyKey,
+          ...(retryFailed ? { retryFailed: true } : {}),
           ...(opts.nexusHome ? { nexusHome: opts.nexusHome } : {}),
           timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
         }) as Promise<CommandEnqueueReceipt>,
@@ -311,6 +324,7 @@ export async function enqueueCommandIntent(
     const receipt = await invoke(kind, req, daemonCaller(commandCaller), {
       commandId,
       ...(idempotencyKey ? { idempotencyKey } : {}),
+      ...(retryFailed ? { retryFailed: true } : {}),
       ...(opts.nexusHome ? { nexusHome: opts.nexusHome } : {}),
       timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     }) as CommandEnqueueReceipt;
@@ -461,6 +475,7 @@ interface GatewayIngressSubmission<T> {
   idempotencyKey: string;
   commandId: string;
   now: () => number;
+  retryFailed?: boolean;
   invoke: (commandId: string) => Promise<T>;
 }
 
@@ -478,14 +493,21 @@ async function submitThroughGatewayIngress<T>(input: GatewayIngressSubmission<T>
     now: input.now(),
   });
   if (!begun.created) {
-    if (LIFECYCLE_COMMAND_KINDS.has(input.kind)) {
+    if (LIFECYCLE_COMMAND_KINDS.has(input.kind) || input.retryFailed) {
       const previous = begun.row.request as { kind?: unknown; params?: unknown } | null;
       if (previous?.kind !== input.kind || !isDeepStrictEqual(previous.params, input.req)) {
-        throw new GatewayError(409, "Idempotency-Key is already bound to a different lifecycle request");
+        throw new GatewayError(
+          409,
+          input.retryFailed
+            ? "clientMessageId is already bound to a different prompt request"
+            : "Idempotency-Key is already bound to a different lifecycle request",
+        );
       }
     }
-    if (begun.row.status === "accepted") return begun.row.result as T;
-    if (begun.row.status === "rejected") throwIngressError(begun.row);
+    if (!input.retryFailed) {
+      if (begun.row.status === "accepted") return begun.row.result as T;
+      if (begun.row.status === "rejected") throwIngressError(begun.row);
+    }
   }
   const commandId = begun.row.commandId ?? input.commandId;
   try {

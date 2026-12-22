@@ -355,6 +355,7 @@ impl<'a> AgentRuntimes<'a> {
             }
         };
         if let SelectedRuntimeActivation::Applied(changes) = &outcome {
+            self.store.events().runtime_activated().signal();
             for (id, _) in changes.stopped_sibling_pairs() {
                 // Preserve late name attribution and the original append error. These captured
                 // bindings describe committed runtime changes, not an event-name snapshot.
@@ -578,6 +579,9 @@ impl<'a> AgentRuntimes<'a> {
                 .await?;
         }
         self.store.events().session_lifecycle_changed().signal();
+        if runtime.active {
+            self.store.events().runtime_activated().signal();
+        }
         Ok(runtime_id)
     }
 
@@ -592,6 +596,30 @@ impl<'a> AgentRuntimes<'a> {
             params![agent_id],
         )
         .await
+    }
+
+    /// Return runtime IDs that are currently marked active or still hold a recorded OS PID.
+    /// Used by daemon startup home-isolation checks to refuse booting against an un-scrubbed
+    /// copy of another `NEXUS_HOME`'s database.
+    pub async fn list_active_or_pid_runtime_ids(&self) -> Result<Vec<String>, NexusError> {
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
+                "SELECT runtime_id FROM agent_runtimes \
+                 WHERE active = 1 OR os_pid IS NOT NULL OR os_pgid IS NOT NULL \
+                 ORDER BY runtime_id ASC",
+                (),
+            )
+            .await
+            .map_err(store_err)?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            if let Ok(id) = row.get::<String>(0) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
     }
 
     /// Legacy standalone retention, without daemon-local observer exclusion. Managed callers
@@ -930,6 +958,7 @@ impl<'a> AgentRuntimes<'a> {
             .store
             .begin_identity_write_txn("agent_runtime_mark_live")
             .await?;
+        let mut updated = false;
         let result = async {
             let mut before_rows = tx
                 .query(
@@ -970,11 +999,15 @@ impl<'a> AgentRuntimes<'a> {
                 )
                 .await?;
             }
+            updated = changed > 0;
             Ok(())
         }
         .await;
         finish_runtime_tx(tx, result).await?;
         self.store.events().session_lifecycle_changed().signal();
+        if updated {
+            self.store.events().runtime_activated().signal();
+        }
         Ok(())
     }
 
@@ -991,6 +1024,7 @@ impl<'a> AgentRuntimes<'a> {
         } else {
             Vec::new()
         };
+        let mut orphaned_initial_prompts: Vec<(String, String, String, i64)> = Vec::new();
         let tx = self
             .store
             .begin_identity_write_txn("agent_runtime_set_active")
@@ -1024,6 +1058,30 @@ impl<'a> AgentRuntimes<'a> {
                     "UPDATE agent_runtimes SET active = 0, stopped_at = COALESCE(stopped_at, ?2), \
                  os_pid = NULL, os_pgid = NULL \
                  WHERE agent_id = ?1 AND runtime_id <> ?3 AND active = 1",
+                    params![runtime.agent_id.clone(), ts, runtime_id],
+                )
+                .await?;
+                let mut pending_init = tx
+                    .query(
+                        "SELECT runtime_id, agent_id, rendered_prompt, created_at_ms \
+                         FROM initial_prompt_deliveries \
+                         WHERE agent_id = ?1 AND runtime_id <> ?2 AND status = 'pending'",
+                        params![runtime.agent_id.clone(), runtime_id],
+                    )
+                    .await?;
+                while let Some(row) = pending_init.next().await.map_err(store_err)? {
+                    orphaned_initial_prompts.push((
+                        get_text(&row, 0)?,
+                        get_text(&row, 1)?,
+                        get_text(&row, 2)?,
+                        get_opt_int(&row, 3)?.unwrap_or(ts),
+                    ));
+                }
+                drop(pending_init);
+                tx.execute(
+                    "UPDATE initial_prompt_deliveries \
+                 SET status = 'failed', error = 'runtime_stopped', failed_at_ms = ?2 \
+                 WHERE agent_id = ?1 AND runtime_id <> ?3 AND status = 'pending'",
                     params![runtime.agent_id, ts, runtime_id],
                 )
                 .await?;
@@ -1045,8 +1103,32 @@ impl<'a> AgentRuntimes<'a> {
                 invalidate_model_owner(&tx, runtime_id, ts).await?;
                 tx.execute(
                     "UPDATE agent_runtimes SET active = 0, stopped_at = COALESCE(stopped_at, ?2), \
-                 os_pid = NULL, os_pgid = NULL \
+                 os_pid = NULL, os_pgid = NULL, account_login_handle = NULL \
                  WHERE runtime_id = ?1",
+                    params![runtime_id, ts],
+                )
+                .await?;
+                let mut pending_init = tx
+                    .query(
+                        "SELECT runtime_id, agent_id, rendered_prompt, created_at_ms \
+                         FROM initial_prompt_deliveries \
+                         WHERE runtime_id = ?1 AND status = 'pending'",
+                        params![runtime_id],
+                    )
+                    .await?;
+                while let Some(row) = pending_init.next().await.map_err(store_err)? {
+                    orphaned_initial_prompts.push((
+                        get_text(&row, 0)?,
+                        get_text(&row, 1)?,
+                        get_text(&row, 2)?,
+                        get_opt_int(&row, 3)?.unwrap_or(ts),
+                    ));
+                }
+                drop(pending_init);
+                tx.execute(
+                    "UPDATE initial_prompt_deliveries \
+                 SET status = 'failed', error = 'runtime_stopped', failed_at_ms = ?2 \
+                 WHERE runtime_id = ?1 AND status = 'pending'",
                     params![runtime_id, ts],
                 )
                 .await?;
@@ -1055,6 +1137,8 @@ impl<'a> AgentRuntimes<'a> {
         }
         .await;
         finish_runtime_tx(tx, result).await?;
+        self.record_stopped_initial_prompt_dlq(&orphaned_initial_prompts, ts)
+            .await;
         for stopped_runtime_id in stopped_siblings {
             self.append_stopped_lifecycle(&stopped_runtime_id, ts)
                 .await?;
@@ -1063,6 +1147,9 @@ impl<'a> AgentRuntimes<'a> {
             self.append_stopped_lifecycle(runtime_id, ts).await?;
         }
         self.store.events().session_lifecycle_changed().signal();
+        if active {
+            self.store.events().runtime_activated().signal();
+        }
         Ok(())
     }
 
@@ -1070,6 +1157,7 @@ impl<'a> AgentRuntimes<'a> {
     pub async fn stop(&self, runtime_id: &str) -> Result<(), NexusError> {
         let before = self.find_by_runtime_id(runtime_id).await?;
         let ts = now();
+        let mut orphaned_initial_prompts: Vec<(String, String, String, i64)> = Vec::new();
         let tx = self
             .store
             .begin_identity_write_txn("agent_runtime_stop")
@@ -1079,8 +1167,32 @@ impl<'a> AgentRuntimes<'a> {
             tx.execute(
                 "UPDATE agent_runtimes SET active = 0, presence = 'offline', \
                  stopped_at = COALESCE(stopped_at, ?2), \
-                 os_pid = NULL, os_pgid = NULL \
+                 os_pid = NULL, os_pgid = NULL, account_login_handle = NULL \
                  WHERE runtime_id = ?1",
+                params![runtime_id, ts],
+            )
+            .await?;
+            let mut pending_init = tx
+                .query(
+                    "SELECT runtime_id, agent_id, rendered_prompt, created_at_ms \
+                     FROM initial_prompt_deliveries \
+                     WHERE runtime_id = ?1 AND status = 'pending'",
+                    params![runtime_id],
+                )
+                .await?;
+            while let Some(row) = pending_init.next().await.map_err(store_err)? {
+                orphaned_initial_prompts.push((
+                    get_text(&row, 0)?,
+                    get_text(&row, 1)?,
+                    get_text(&row, 2)?,
+                    get_opt_int(&row, 3)?.unwrap_or(ts),
+                ));
+            }
+            drop(pending_init);
+            tx.execute(
+                "UPDATE initial_prompt_deliveries \
+                 SET status = 'failed', error = 'runtime_stopped', failed_at_ms = ?2 \
+                 WHERE runtime_id = ?1 AND status = 'pending'",
                 params![runtime_id, ts],
             )
             .await?;
@@ -1088,6 +1200,8 @@ impl<'a> AgentRuntimes<'a> {
         }
         .await;
         finish_runtime_tx(tx, result).await?;
+        self.record_stopped_initial_prompt_dlq(&orphaned_initial_prompts, ts)
+            .await;
         if before
             .as_ref()
             .map(|row| row.active && row.stopped_at.is_none())
@@ -1097,6 +1211,59 @@ impl<'a> AgentRuntimes<'a> {
         }
         self.store.events().session_lifecycle_changed().signal();
         Ok(())
+    }
+
+    async fn record_stopped_initial_prompt_dlq(
+        &self,
+        rows: &[(String, String, String, i64)],
+        ts: i64,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        let inbox = crate::repos::Inbox::new(self.store);
+        for (runtime_id, agent_id, rendered_prompt, created_at_ms) in rows {
+            let body = if rendered_prompt.len() > 2000 {
+                format!("{}…", &rendered_prompt[..2000])
+            } else {
+                rendered_prompt.clone()
+            };
+            let _ = inbox
+                .record_dead_letter_entry(crate::repos::inbox::NewDeadLetterRecord {
+                    in_flight_id: format!("dlq_init_{runtime_id}"),
+                    message_id: format!("dlq_msg_init_{runtime_id}"),
+                    from_name: "system".to_string(),
+                    recipient_name: Some(agent_id.clone()),
+                    recipient_session: runtime_id.clone(),
+                    recipient_agent_id: Some(agent_id.clone()),
+                    sender_session_id: None,
+                    project: "default".to_string(),
+                    summary: "Initial prompt failed: runtime stopped".to_string(),
+                    body,
+                    created_at_ms: *created_at_ms,
+                    dead_lettered_at_ms: ts,
+                    attempt_count: 1,
+                    error_code: "runtime_stopped".to_string(),
+                    error_reason: format!(
+                        "initial prompt was pending when runtime {runtime_id} stopped"
+                    ),
+                    error_details_json: serde_json::json!({
+                        "dlqSource": "initial_prompt",
+                        "runtimeId": runtime_id,
+                        "agentId": agent_id,
+                    })
+                    .to_string(),
+                    idempotency_key: Some(format!("dlq:init:{runtime_id}")),
+                    metadata_json: Some(
+                        serde_json::json!({
+                            "dlqSource": "initial_prompt",
+                            "runtimeId": runtime_id,
+                        })
+                        .to_string(),
+                    ),
+                })
+                .await;
+        }
     }
 
     /// Stop only the exact captured durable runtime binding.
@@ -1164,7 +1331,7 @@ impl<'a> AgentRuntimes<'a> {
                 .execute(
                     "UPDATE agent_runtimes SET active = 0, presence = 'offline', \
                      stopped_at = COALESCE(stopped_at, ?2), \
-                     os_pid = NULL, os_pgid = NULL \
+                     os_pid = NULL, os_pgid = NULL, account_login_handle = NULL \
                      WHERE runtime_id = ?1 AND agent_id = ?3",
                     params![runtime_id, ts, agent_id],
                 )
@@ -1266,7 +1433,7 @@ impl<'a> AgentRuntimes<'a> {
                     .execute(
                         "UPDATE agent_runtimes \
                      SET active = 0, presence = 'offline', stopped_at = ?1, \
-                         os_pid = NULL, os_pgid = NULL \
+                         os_pid = NULL, os_pgid = NULL, account_login_handle = NULL \
                      WHERE runtime_id = ?2 AND agent_id = ?3 AND active = 1 AND stopped_at IS NULL",
                         params![now_ms, runtime_id.as_str(), agent_id.clone()],
                     )
@@ -1809,6 +1976,38 @@ impl<'a> AgentRuntimes<'a> {
         finish_runtime_tx(tx, result).await
     }
 
+    /// Record or clear the observed live harness account login handle for an active runtime (T-1927).
+    ///
+    /// Strictly records observed live login handles (never bound accountRef/expectedHandle).
+    /// Refuses to write onto stopped/inactive runtimes so stale/stopped runtimes stay null.
+    pub async fn set_account_login_handle(
+        &self,
+        runtime_id: &str,
+        handle: Option<&str>,
+    ) -> Result<(), NexusError> {
+        let normalized = handle
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 254 && !s.chars().any(char::is_control))
+            .map(str::to_string);
+        let tx = self
+            .store
+            .begin_identity_write_txn("agent_runtime_set_account_login_handle")
+            .await?;
+        let result = tx
+            .execute(
+                "UPDATE agent_runtimes \
+                 SET account_login_handle = ?2 \
+                 WHERE runtime_id = ?1 AND active = 1 AND stopped_at IS NULL",
+                params![runtime_id, normalized],
+            )
+            .await
+            .map(|_| ())
+            .map_err(|e| NexusError::Store(e.to_string()));
+        finish_runtime_tx(tx, result).await?;
+        self.store.events().session_lifecycle_changed().signal();
+        Ok(())
+    }
+
     /// Clear the runtime's OS process ids after the process group has been verified dead.
     pub async fn clear_process_ids(&self, runtime_id: &str) -> Result<(), NexusError> {
         let ts = now();
@@ -1985,7 +2184,7 @@ impl<'a> AgentRuntimes<'a> {
             .query(
                 &format!(
                     "{SELECT} WHERE active = 1 AND stopped_at IS NULL \
-                     AND presence IN ('online', 'busy', 'not_responding', 'needs_setup') \
+                     AND presence IN ('online', 'busy', 'not_responding', 'needs_setup', 'quota_exhausted') \
                      AND transport IS NOT NULL \
                      ORDER BY started_at DESC"
                 ),
@@ -2166,10 +2365,10 @@ fn runtime_is_stale(
 ) -> bool {
     if matches!(
         runtime.presence.as_deref(),
-        Some("not_responding") | Some("needs_setup")
+        Some("not_responding") | Some("needs_setup") | Some("quota_exhausted")
     ) || matches!(
         live.and_then(|row| row.presence.as_deref()),
-        Some("not_responding") | Some("needs_setup")
+        Some("not_responding") | Some("needs_setup") | Some("quota_exhausted")
     ) {
         return false;
     }
@@ -2187,7 +2386,7 @@ fn runtime_is_stale(
 
 const SELECT: &str = "SELECT runtime_id, agent_id, harness, cwd, transport, presence, active, \
      started_at, stopped_at, last_heartbeat, os_pid, os_pgid, model_observer_token, \
-     model_observer_sequence, model_report_revision, model_report_json FROM agent_runtimes";
+     model_observer_sequence, model_report_revision, model_report_json, account_login_handle FROM agent_runtimes";
 
 pub(crate) fn row_to_runtime(row: &libsql::Row) -> Result<AgentRuntimeRow, NexusError> {
     let (token, sequence, revision) = decode_authority(row, 12)?;
@@ -2209,6 +2408,7 @@ pub(crate) fn row_to_runtime(row: &libsql::Row) -> Result<AgentRuntimeRow, Nexus
         model_observer_sequence: sequence,
         model_report_revision: revision,
         model_report: report,
+        account_login_handle: get_opt_text(row, 16)?,
     })
 }
 

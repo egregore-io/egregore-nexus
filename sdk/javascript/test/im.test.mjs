@@ -9,7 +9,7 @@ import {
   retry,
   uncertain,
   reject,
-  TRANSPORT_PROTOCOL_V2,
+  TRANSPORT_PROTOCOL_VERSION,
 } from '../src/im.mjs';
 
 function runAdapter(handlers, inboundFrames) {
@@ -96,7 +96,7 @@ test('ImAdapter speaks transport v2 hello, init, ingress, deliver outcomes, quer
 
   assert.equal(seenToken, 'xoxb-test');
   assert.equal(disconnected, true);
-  assert.deepEqual(frames[0], { t: 'transport/hello', protocolVersion: TRANSPORT_PROTOCOL_V2 });
+  assert.deepEqual(frames[0], { t: 'transport/hello', protocolVersion: TRANSPORT_PROTOCOL_VERSION });
   assert.ok(frames.some((f) => f.t === 'transport/health' && f.state === 'ready' && f.self?.workspace === 'T1'));
   assert.ok(frames.some((f) => f.t === 'transport/ingress' && f.ingressId === 'm_ext_1' && f.mentionsSelf === true));
   assert.ok(frames.some((f) => f.t === 'transport/receipt' && f.obligationId === 'ob_ok' && f.externalMessageId === 'ext_100'));

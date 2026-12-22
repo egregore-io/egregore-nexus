@@ -6,7 +6,7 @@ import { join } from "node:path";
 
 import { dispatchNetworkMcp } from "../httpApi/mcp";
 import type { Client } from "@libsql/client";
-import { dispatchVersionedApi, dispatchPeerAuthorizedApi, authorizeGatewayAcp, resolveGatewayAcpContextOwner } from "../httpApi/v1/$";
+import { dispatchApi, dispatchPeerAuthorizedApi, authorizeGatewayAcp, resolveGatewayAcpContextOwner } from "../httpApi/v1/$";
 import { handleConversationPromptPost } from "../httpApi/conversation.prompt";
 import { handleConversationQueueGet } from "../command/sessionQueue";
 import { handleConversationInterruptPost } from "../httpApi/conversation.interrupt";
@@ -33,12 +33,14 @@ import {
 import { gatewayPushEvents } from "../agui/pushEventsBus.mjs";
 import { startStatusPublisher } from "../projection/statusPublisher";
 import { gatewayChangeBus } from "../store/changeBus";
+import { publishMcpHubChange } from "../stream/memberEvents";
 import { gatewayNowStore, hasDeviceReadScope, type GatewayNowStore, type NowStoreCaller } from "../now/index";
 import {
   canonicalAgentAccessGrantsByAgentId,
   canonicalAgentSessionTarget,
   canonicalMemberByTarget,
 } from "../read/canonical";
+import { setIdentitiesPluginActive } from "../read/identitiesPluginPresence";
 import type { GatewayCallerIdentity } from "../api/http";
 import { closeSharedDaemonPushConnector } from "../agui/daemonPushRelay.mjs";
 import { closeSharedHookDecisionsClient, getSharedHookDecisionsClient } from "../hookDecisionsClient.mjs";
@@ -58,6 +60,11 @@ import {
   type GatewayHookService,
 } from "../hooks/service";
 import { dispatchWebuiApi, isWebuiApiPath } from "./webuiApi";
+import { createDaemonDeviceAuthoritySync } from "../devices/coreSync";
+import {
+  startGatewayCoreDeviceSyncRecovery,
+  type CoreDeviceAuthorityRecoveryCoordinator,
+} from "../devices/coreSyncRecovery";
 import { serveWebconsoleStatic, type WebconsoleStaticOptions } from "./webconsoleStatic";
 import {
   ANDROID_ASSET_LINKS_PATH,
@@ -68,6 +75,7 @@ import {
   currentSocketLocality,
   hasForwardedProxyHeaders,
   isLoopbackSocketAddress,
+  HUB_GRANT_PROOF_HEADER,
   LOCAL_CLIENT_KEY_HEADER,
   LOCAL_IPC_TOKEN_HEADER,
   runWithSocketLocality,
@@ -82,9 +90,20 @@ import {
   createGatewayStore,
   getGatewayStore,
   readSqliteStorageMetrics,
+  shouldUseDaemonPluginDb,
 } from "../store/client";
 import { gatewayAcpContextAliasesEnabled, gatewayStoreConfig } from "../store/config";
-import { CURRENT_GATEWAY_SCHEMA_VERSION } from "../store/migrations";
+import {
+  CURRENT_GATEWAY_SCHEMA_VERSION,
+  runGatewayPluginLifecycleMigration,
+  type GatewayPluginLifecycleMigrationResult,
+} from "../store/migrations";
+import {
+  GatewayPluginDbClient,
+  probeGatewayPluginDbReady,
+  retryGatewayPluginMigration,
+  type GatewayPluginDbProbeResult,
+} from "../store/pluginDbClient";
 import { formatErrorForLog } from "../store/storageErrors";
 import {
   createTransportHost,
@@ -107,6 +126,7 @@ import { serveLens } from "../remote/lens";
 import { registerPeerSessionHandlers } from "../peer/sessionProxy";
 import { TunnelClient, type TunneledWsUpgradeHandler } from "../remote/tunnelClient";
 import { classifyTunnelHttpRoute, inspectTunnelAuthHeaders } from "../remote/tunnelProtocol";
+import { resolveRelayRoleConfig } from "../remote/relayRoleConfig";
 import { TunnelRelay } from "../remote/tunnelRelay";
 import {
   publishGatewayTunnelClient,
@@ -136,6 +156,26 @@ let activeCommandQueueHub:
     }
   | undefined;
 
+let defaultCoreDeviceSyncRecovery: CoreDeviceAuthorityRecoveryCoordinator | undefined;
+
+export function startDefaultGatewayCoreDeviceSyncRecovery(): CoreDeviceAuthorityRecoveryCoordinator {
+  if (!defaultCoreDeviceSyncRecovery) {
+    defaultCoreDeviceSyncRecovery = startGatewayCoreDeviceSyncRecovery({
+      db: getGatewayStore,
+      sync: createDaemonDeviceAuthoritySync(),
+    });
+  }
+  return defaultCoreDeviceSyncRecovery;
+}
+
+export async function stopDefaultGatewayCoreDeviceSyncRecovery(): Promise<void> {
+  const active = defaultCoreDeviceSyncRecovery;
+  defaultCoreDeviceSyncRecovery = undefined;
+  if (active) {
+    await active.stop();
+  }
+}
+
 export {
   attachGatewayRecording,
   authorizeGatewayAcp,
@@ -155,10 +195,50 @@ export {
 
 const AUTO_VACUUM_MIGRATE_THRESHOLD_BYTES = 64 * 1024 * 1024;
 
+/**
+ * Execute Gateway's `onEnable` / `onUpgrade` lifecycle migration hook over daemon `plugin.db.*`
+ * IPC using the daemon-minted `NEXUS_PLUGIN_DB_TOKEN` (`in_migration_hook = true`).
+ */
+export async function runGatewayPluginLifecycleMigrationFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<GatewayPluginLifecycleMigrationResult> {
+  const resolvedNexusHome = env.NEXUS_HOME?.trim() || join(homedir(), ".nexus");
+  const pluginDb = new GatewayPluginDbClient({
+    pluginToken: env.NEXUS_PLUGIN_DB_TOKEN,
+    nexusHome: resolvedNexusHome,
+  });
+  return runGatewayPluginLifecycleMigration(pluginDb, { nexusHome: resolvedNexusHome });
+}
+
 /** Apply the local canonical-store schema without starting REST, WS, MCP, or WebUI listeners. */
 export async function migrateHeadlessGatewayStore(
   env: NodeJS.ProcessEnv = process.env,
-): Promise<{ schemaVersion: number }> {
+): Promise<{ schemaVersion: number; migrating?: boolean }> {
+  if (shouldUseDaemonPluginDb(env)) {
+    if (env.NEXUS_PLUGIN_PHASE?.trim()) {
+      const result = await runGatewayPluginLifecycleMigrationFromEnv(env);
+      return { schemaVersion: result.schemaVersion };
+    }
+    const resolvedNexusHome = env.NEXUS_HOME?.trim() || join(homedir(), ".nexus");
+    const probe = await probeGatewayPluginDbReady({
+      nexusHome: resolvedNexusHome,
+      waitMs: 1_500,
+    });
+    if (probe.status !== "ready") {
+      // Do not fail systemd ExecStartPre or fall back to legacy gateway.db while the daemon's
+      // idempotent gateway migration is still running or awaiting automatic retry. The API server
+      // binds immediately in `migrating` state (never 500s) and transitions once `completed.gateway`
+      // is verified.
+      process.stderr.write(
+        `[gateway:store] plugin migration not yet complete (${probe.status}: ${probe.reason ?? "pending"}); deferring readiness to gateway server\n`,
+      );
+      return { schemaVersion: CURRENT_GATEWAY_SCHEMA_VERSION, migrating: true };
+    }
+    // Packaged runtime startup: acquire/verify the daemon-managed `plugin.db` store read-only
+    // without touching any local `gateway.db` file or requesting `mode: "migration"`.
+    await getGatewayStore(env);
+    return { schemaVersion: CURRENT_GATEWAY_SCHEMA_VERSION };
+  }
   const db = await createGatewayStore(gatewayStoreConfig(env));
   try {
     const migrateSetting = env.NEXUS_GATEWAY_AUTO_VACUUM_MIGRATE?.trim().toLowerCase();
@@ -235,6 +315,13 @@ export interface HeadlessGatewayLifecycle {
   startProjection(options: GatewayProjectionServiceOptions): Promise<unknown>;
   stopProjection(): Promise<void>;
   stopHooks(): Promise<void>;
+  startCoreDeviceSyncRecovery?():
+    | CoreDeviceAuthorityRecoveryCoordinator
+    | Promise<CoreDeviceAuthorityRecoveryCoordinator | undefined>
+    | undefined;
+  stopCoreDeviceSyncRecovery?(
+    coordinator: CoreDeviceAuthorityRecoveryCoordinator | undefined,
+  ): Promise<void> | void;
   startTransports?(): Promise<TransportHost | undefined>;
   stopTransports?(host: TransportHost | undefined): Promise<void>;
   startPeerLinks?(): Promise<PeerLinkManager | undefined>;
@@ -309,6 +396,12 @@ const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
   startProjection: startGatewayProjectionService,
   stopProjection: stopGatewayProjectionService,
   stopHooks: stopGatewayHookService,
+  startCoreDeviceSyncRecovery: () =>
+    startGatewayCoreDeviceSyncRecovery({
+      db: getGatewayStore,
+      sync: createDaemonDeviceAuthoritySync(),
+    }),
+  stopCoreDeviceSyncRecovery: (coordinator) => coordinator?.stop(),
   startTransports: async () => {
     const host = createTransportHost({
       nexusHome: process.env.NEXUS_HOME?.trim() || join(homedir(), ".nexus"),
@@ -358,22 +451,28 @@ const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
   },
   stopPeerLinks: async (manager) => manager?.stop(),
   startPeerRelay: async () => {
-    if (process.env.NEXUS_PEER_RELAY !== "1") return undefined;
+    const role = resolveRelayRoleConfig();
+    if (!role.enabled) return undefined;
     const relay = new PeerRelay({
       db: getGatewayStore,
       enabled: true,
+      requireToken: role.requireToken,
     });
     await relay.start();
     return relay;
   },
   stopPeerRelay: async (relay) => relay?.stop(),
   startTunnelRelay: async () => {
-    if (process.env.NEXUS_PEER_RELAY !== "1" && process.env.NEXUS_REMOTE_TUNNEL !== "1") {
+    const role = resolveRelayRoleConfig();
+    if (!role.enabled) {
       return undefined;
     }
     const relay = new TunnelRelay({
       db: getGatewayStore,
       enabled: true,
+      publicUrl: role.publicUrl,
+      sniListenPort: role.sniPort,
+      requireToken: role.requireToken,
     });
     await relay.start();
     return relay;
@@ -398,7 +497,7 @@ const DEFAULT_LIFECYCLE: HeadlessGatewayLifecycle = {
 const DEFAULT_DISPATCHERS: HeadlessGatewayDispatchers = {
   acp: () => gatewayAcpOptions(),
   aguiObserve: (request) => observeScoped(request, { canonicalDb: getGatewayStore }),
-  apiV1: dispatchVersionedApi,
+  apiV1: dispatchApi,
   networkMcp: dispatchNetworkMcp,
   webuiApi: dispatchWebuiApi,
 };
@@ -529,9 +628,11 @@ export function guardGatewayBrowserRequest(
 export async function createHeadlessGatewayServer(
   dispatchers: HeadlessGatewayDispatchers = DEFAULT_DISPATCHERS,
   lifecycle: HeadlessGatewayLifecycle = DEFAULT_LIFECYCLE,
+  options?: { existingServer?: ReturnType<typeof createServer> },
 ) {
   await lifecycle.startHotCache?.();
   let hooks: Pick<GatewayHookService, "afterReceipt"> | undefined;
+  let coreDeviceSyncRecovery: CoreDeviceAuthorityRecoveryCoordinator | undefined;
   let transportHost: TransportHost | undefined;
   let unpublishTransportHost: (() => void) | undefined;
   let peerLinkManager: PeerLinkManager | undefined;
@@ -573,9 +674,13 @@ export async function createHeadlessGatewayServer(
       },
     });
     await lifecycle.readyHotCache?.();
+    coreDeviceSyncRecovery = await lifecycle.startCoreDeviceSyncRecovery?.();
     transportHost = await lifecycle.startTransports?.();
     if (transportHost) unpublishTransportHost = publishGatewayTransportHost(transportHost);
   } catch (error) {
+    await Promise.resolve(
+      lifecycle.stopCoreDeviceSyncRecovery?.(coreDeviceSyncRecovery),
+    ).catch(() => undefined);
     unpublishTunnelRelay?.();
     await lifecycle.stopTunnelRelay?.(tunnelRelay).catch(() => undefined);
     unpublishPeerRelay?.();
@@ -599,14 +704,16 @@ export async function createHeadlessGatewayServer(
       serveWebconsoleStatic: true,
       webconsoleStatic: lifecycle.webconsoleStatic,
     });
-  const server = createServer((req, res) => {
+  const requestHandler = (req: IncomingMessage, res: ServerResponse) => {
     void (async () => {
       if (tunnelRelay && (await tunnelRelay.handleHttpRequest(req, res))) {
         return;
       }
       await handleNodeRequest(req, res, dispatchers);
     })();
-  });
+  };
+  const server = options?.existingServer ?? createServer();
+  server.on("request", requestHandler);
   let sockets: Awaited<ReturnType<typeof attachHeadlessGatewayWs>> | undefined;
   let recording: { stop(): Promise<void> } | undefined;
   try {
@@ -641,6 +748,7 @@ export async function createHeadlessGatewayServer(
     unpublishPeerLinkManager?.();
     unpublishTransportHost?.();
     for (const stop of [
+      () => lifecycle.stopCoreDeviceSyncRecovery?.(coreDeviceSyncRecovery),
       () => lifecycle.stopTunnelRelay?.(tunnelRelay),
       () => lifecycle.stopPeerRelay?.(peerRelay),
       () => lifecycle.stopPeerLinks?.(peerLinkManager),
@@ -660,6 +768,7 @@ export async function createHeadlessGatewayServer(
     const run = (async () => {
       const failures: unknown[] = [];
       for (const stop of [
+        () => lifecycle.stopCoreDeviceSyncRecovery?.(coreDeviceSyncRecovery),
         () => { unpublishTunnelClient?.(); unpublishTunnelClient = undefined; },
         () => lifecycle.stopTunnelClient?.(tunnelClient),
         () => { unpublishTunnelRelay?.(); unpublishTunnelRelay = undefined; },
@@ -723,6 +832,220 @@ export async function createHeadlessGatewayServer(
       await stopServices();
       const errors = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
       if (errors.length) throw new AggregateError(errors.map(result => result.reason), "Gateway connection shutdown failed");
+    },
+  });
+}
+
+export interface MigrationGateDeps {
+  env?: NodeJS.ProcessEnv;
+  probe?: () => Promise<GatewayPluginDbProbeResult>;
+  retryMigration?: () => Promise<{ ok: boolean; error?: string }>;
+  retryIntervalMs?: number;
+  dispatchers?: HeadlessGatewayDispatchers;
+  lifecycle?: HeadlessGatewayLifecycle;
+  createFullServer?: (existingServer: ReturnType<typeof createServer>) => Promise<{ shutdown(): Promise<void> }>;
+}
+
+/**
+ * Create the headless Gateway HTTP server gated on `plugin.migration.completed.gateway`.
+ *
+ * - If daemon `plugin.db` is not in use OR migration is already complete, starts the normal
+ *   headless Gateway immediately with zero extra overhead.
+ * - If `completed.gateway` is missing (migration still running or previously failed), binds the
+ *   HTTP server immediately in `migrating` mode:
+ *     - `GET /api/v1/health/live` -> `200 { status: "ok", migrating: true }`
+ *     - `GET /api/v1/health`      -> `200 { status: "migrating", migrating: true, ... }`
+ *     - All other HTTP routes     -> `503 { status: "migrating", error: { code: "gateway_migrating", ... } }`
+ *     - All WebSocket upgrades    -> `503 Service Unavailable` with `Retry-After: 2`
+ *   Concurrently retries `plugin.retry({ pluginId: "gateway", yes: true })` automatically when
+ *   needed, and atomically attaches the full Gateway handlers onto the exact same listening server
+ *   the moment `completed.gateway` is verified — never returning 500s during migration.
+ */
+export async function createMigrationAwareHeadlessGatewayServer(
+  deps: MigrationGateDeps = {},
+) {
+  const env = deps.env ?? process.env;
+  const dispatchers = deps.dispatchers ?? DEFAULT_DISPATCHERS;
+  const lifecycle = deps.lifecycle ?? DEFAULT_LIFECYCLE;
+  const resolvedNexusHome = env.NEXUS_HOME?.trim() || join(homedir(), ".nexus");
+  const probeFn =
+    deps.probe ??
+    (() => probeGatewayPluginDbReady({ nexusHome: resolvedNexusHome, waitMs: 1_500 }));
+  const retryFn =
+    deps.retryMigration ??
+    (() => retryGatewayPluginMigration({ nexusHome: resolvedNexusHome }));
+
+  if (!deps.probe && !shouldUseDaemonPluginDb(env)) {
+    return createHeadlessGatewayServer(dispatchers, lifecycle);
+  }
+
+  const initialProbe = await probeFn();
+  if (initialProbe.status === "ready") {
+    return createHeadlessGatewayServer(dispatchers, lifecycle);
+  }
+
+  const server = createServer();
+  let stopped = false;
+  let ready = false;
+  let attempt = 1;
+  let phase: "migrating" | "retrying" | "activating" =
+    initialProbe.status === "failed" ? "retrying" : "migrating";
+  let lastReason = initialProbe.reason ?? "waiting for gateway migration completion";
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let fullServerHandle: { shutdown(): Promise<void> } | undefined;
+
+  const migratingRequestHandler = (req: IncomingMessage, res: ServerResponse) => {
+    const reqPath = (req.url ?? "/").split("?")[0] ?? "/";
+    const method = (req.method ?? "GET").toUpperCase();
+    if (method === "GET" && reqPath === "/api/v1/health/live") {
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "x-nexus-gateway-state": "migrating",
+      });
+      res.end(JSON.stringify({ status: "ok", migrating: true }));
+      return;
+    }
+    if (method === "GET" && reqPath === "/api/v1/health") {
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "x-nexus-gateway-state": "migrating",
+      });
+      res.end(
+        JSON.stringify({
+          status: "migrating",
+          migrating: true,
+          phase,
+          attempt,
+          message: "Gateway is migrating durable storage; retrying automatically.",
+        }),
+      );
+      return;
+    }
+    res.writeHead(503, {
+      "content-type": "application/json",
+      "retry-after": "2",
+      "x-nexus-gateway-state": "migrating",
+    });
+    res.end(
+      JSON.stringify({
+        status: "migrating",
+        migrating: true,
+        phase,
+        attempt,
+        error: {
+          code: "gateway_migrating",
+          message: "Gateway is migrating durable storage; retrying automatically.",
+        },
+      }),
+    );
+  };
+
+  const migratingUpgradeHandler = (
+    _req: IncomingMessage,
+    socket: import("node:stream").Duplex,
+  ) => {
+    try {
+      socket.write(
+        "HTTP/1.1 503 Service Unavailable\r\n" +
+          "Content-Type: application/json\r\n" +
+          "Retry-After: 2\r\n" +
+          "X-Nexus-Gateway-State: migrating\r\n" +
+          "Connection: close\r\n\r\n" +
+          JSON.stringify({
+            status: "migrating",
+            error: {
+              code: "gateway_migrating",
+              message: "Gateway is migrating durable storage; retrying automatically.",
+            },
+          }),
+      );
+    } catch {
+      // Socket already closed.
+    }
+    socket.destroy();
+  };
+
+  server.on("request", migratingRequestHandler);
+  server.on("upgrade", migratingUpgradeHandler);
+
+  const retryIntervalMs = Math.max(50, deps.retryIntervalMs ?? 2_000);
+
+  const runMigrationLoop = async (): Promise<void> => {
+    let probe = initialProbe;
+    while (!stopped && !ready) {
+      if (probe.status === "failed") {
+        phase = "retrying";
+        process.stderr.write(
+          `[gateway:migration] completed.gateway missing (attempt ${attempt}, reason=${lastReason}); triggering automatic plugin.retry\n`,
+        );
+        const retried = await retryFn();
+        if (!retried.ok && retried.error) {
+          lastReason = retried.error;
+        }
+      }
+      if (stopped) return;
+      probe = await probeFn();
+      if (probe.status === "ready") {
+        phase = "activating";
+        try {
+          const factory =
+            deps.createFullServer ??
+            ((existingServer: ReturnType<typeof createServer>) =>
+              createHeadlessGatewayServer(dispatchers, lifecycle, { existingServer }));
+          // Remove migrating listeners right before attaching full handlers so requests transition
+          // cleanly with zero double-responses.
+          server.off("request", migratingRequestHandler);
+          server.off("upgrade", migratingUpgradeHandler);
+          fullServerHandle = await factory(server);
+          ready = true;
+          process.stderr.write(
+            `[gateway:migration] plugin.migration.completed.gateway verified; Gateway serving normally\n`,
+          );
+          return;
+        } catch (err) {
+          // Restore migrating listeners if activation transiently failed so we never serve 500s.
+          server.on("request", migratingRequestHandler);
+          server.on("upgrade", migratingUpgradeHandler);
+          phase = "retrying";
+          lastReason = err instanceof Error ? err.message : String(err);
+        }
+      } else {
+        phase = probe.status === "failed" ? "retrying" : "migrating";
+        lastReason = probe.reason ?? lastReason;
+      }
+      attempt += 1;
+      await new Promise<void>((resolve) => {
+        retryTimer = setTimeout(resolve, Math.min(retryIntervalMs * Math.min(attempt, 3), 5_000));
+      });
+    }
+  };
+
+  const loopPromise = runMigrationLoop().catch((err) => {
+    process.stderr.write(
+      `[gateway:migration] unexpected retry loop error: ${err instanceof Error ? err.message : String(err)}\n`,
+    );
+  });
+
+  return Object.assign(server, {
+    async shutdown(): Promise<void> {
+      stopped = true;
+      if (retryTimer) {
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+      }
+      if (fullServerHandle) {
+        await fullServerHandle.shutdown();
+        return;
+      }
+      if (server.listening) {
+        await new Promise<void>((resolve, reject) => {
+          server.close((error) => (error ? reject(error) : resolve()));
+        });
+      }
+      await Promise.race([
+        loopPromise,
+        new Promise<void>((resolve) => setTimeout(resolve, 250)),
+      ]);
     },
   });
 }
@@ -815,6 +1138,21 @@ export async function attachHeadlessGatewayWs(
       nowStore,
     });
   });
+  const unregisterMcpHubChanged = gatewayPushEvents.registerMcpHubChangedHandler((payload) => {
+    publishMcpHubChange(
+      payload.scope === "tools" ? "tools" : "grants",
+      payload.revision,
+      gatewayChangeBus,
+    );
+  });
+  const unregisterPluginChanged = gatewayPushEvents.registerPluginChangedHandler((payload) => {
+    if (payload.plugin !== "identities") return;
+    void Promise.resolve(resolveCanonicalDb())
+      .then((db) => {
+        if (db) setIdentitiesPluginActive(db, payload.active);
+      })
+      .catch(() => undefined);
+  });
   const resolveFleetMember = async (
     target: { agentId?: string; sessionId?: string },
   ): Promise<Record<string, unknown> | undefined> => {
@@ -867,6 +1205,8 @@ export async function attachHeadlessGatewayWs(
     }
   } catch (error) {
     unregisterDaemonModelState();
+    unregisterMcpHubChanged();
+    unregisterPluginChanged();
     await Promise.allSettled([acpTransport?.close(), acpLaneBridge?.close()]);
     if (ownsDeveloperEvents) developerEvents.close();
     if (ownsRuntimeSnapshots) runtimeSnapshots.close();
@@ -880,6 +1220,8 @@ export async function attachHeadlessGatewayWs(
       activeCommandQueueHub = undefined;
     }
     unregisterDaemonModelState();
+    unregisterMcpHubChanged();
+    unregisterPluginChanged();
     if (ownsDeveloperEvents) developerEvents.close();
     if (ownsRuntimeSnapshots) runtimeSnapshots.close();
     if (ownsSessionModels) sessionModels.close();
@@ -891,7 +1233,7 @@ export async function attachHeadlessGatewayWs(
 async function main(): Promise<void> {
   const port = parsePort(process.env.PORT ?? process.env.NEXUS_GATEWAY_PORT) ?? 4100;
   const host = process.env.HOST ?? process.env.NEXUS_GATEWAY_BIND ?? "127.0.0.1";
-  const server = await createHeadlessGatewayServer();
+  const server = await createMigrationAwareHeadlessGatewayServer();
   server.listen(port, host, () => {
     process.stdout.write(`Nexus headless gateway listening on http://${host}:${port}\n`);
   });
@@ -922,7 +1264,8 @@ async function handleNodeRequest(
   try {
     if (
       req.headers[LOCAL_IPC_TOKEN_HEADER] !== undefined ||
-      req.headers[LOCAL_CLIENT_KEY_HEADER] !== undefined
+      req.headers[LOCAL_CLIENT_KEY_HEADER] !== undefined ||
+      req.headers[HUB_GRANT_PROOF_HEADER] !== undefined
     ) {
       if (
         !isLoopbackSocketAddress(req.socket?.remoteAddress) ||

@@ -49,6 +49,9 @@ pub struct ProxyDeliveryEvent {
     /// Bound immutable account reference (`acc_<ulid>`) when known at launch time.
     #[serde(default)]
     pub account_ref: Option<String>,
+    /// Observed account login handle for the credential actually sent by the proxy (T-1915 Slice 3 / T-1927).
+    #[serde(default)]
+    pub account_login_handle: Option<String>,
     /// Bounded model identifier (e.g. `"claude-opus-4-6"`, `"gpt-5.4"`) for `usage_observed`.
     #[serde(default)]
     pub model: Option<String>,
@@ -70,6 +73,12 @@ pub struct ProxyDeliveryEvent {
     /// Wait duration in milliseconds for `rate_limit_wait` or cumulative wait on completion (T-1924).
     #[serde(default)]
     pub wait_ms: Option<u64>,
+    /// True when a `proxy_error` occurred mid-stream after response headers/bytes reached the harness (T-1939).
+    #[serde(default)]
+    pub mid_stream: Option<bool>,
+    /// True when pre-byte transient proxy retries were exhausted before emitting `proxy_error` (T-1939).
+    #[serde(default)]
+    pub retries_exhausted: Option<bool>,
     /// Parsed `Retry-After` delay in seconds for passive quota observations.
     #[serde(default)]
     pub retry_after_sec: Option<f64>,
@@ -183,6 +192,11 @@ fn human_reason(event: &ProxyDeliveryEvent) -> Option<String> {
             None => format!("{provider} upstream error"),
         },
     };
+    let base = if event.mid_stream == Some(true) {
+        format!("{base} (mid-stream)")
+    } else {
+        base
+    };
     if let Some(ms) = event.retry_after_ms {
         let secs = ms.div_ceil(1000).max(1);
         return Some(format!("{base}; retry in {secs}s"));
@@ -219,6 +233,62 @@ pub fn proxy_prompt_occupancy_tokens(
     }
 }
 
+/// Update an active runtime's observed `account_login_handle` from the credential the proxy
+/// actually sent upstream (T-1915 Slice 3 / T-1927 Path A).
+///
+/// Under proxy-swap, the harness process may share a host login while the proxy swaps in a
+/// different account's token per request (and can switch accounts mid-session without restart).
+/// Only active, non-stopped runtimes are updated, and steady-state repeats are a no-op so we
+/// avoid redundant SQLite writes and `RuntimeUpserted` broadcasts.
+async fn update_runtime_account_login_from_proxy(
+    state: &AppState,
+    session_id: &str,
+    agent_id: Option<&str>,
+    account_login_handle: Option<&str>,
+) {
+    let Some(handle) = account_login_handle
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 256 && !s.bytes().any(|b| b.is_ascii_control()))
+    else {
+        return;
+    };
+    let runtimes = nexus_store::repos::AgentRuntimes::new(&state.store);
+    let Ok(Some(row)) = runtimes.find_by_runtime_id(session_id).await else {
+        return;
+    };
+    if !row.active || row.stopped_at.is_some() {
+        return;
+    }
+    if row.account_login_handle.as_deref() == Some(handle) {
+        return;
+    }
+    if let Err(err) = runtimes
+        .set_account_login_handle(session_id, Some(handle))
+        .await
+    {
+        tracing::warn!(
+            target: "nexus::proxy",
+            session_id = %session_id,
+            error = %err,
+            "failed to update runtime account_login_handle from proxy event"
+        );
+        return;
+    }
+    let resolved_agent_id = agent_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&row.agent_id);
+    if !resolved_agent_id.is_empty() {
+        state
+            .ws
+            .project_runtime_binding(
+                &SessionId(session_id.to_string()),
+                &nexus_contracts::AgentId(resolved_agent_id.to_string()),
+            )
+            .await;
+    }
+}
+
 /// Ingest a structured proxy delivery/error event in the daemon, correlate session/agent metadata,
 /// log centrally for T-1414, and fan out `WsEvent::AgentUpdate { kind: DeliveryStatus }` to
 /// Gateway and Lens.
@@ -238,10 +308,11 @@ pub async fn ingest_proxy_event(
         && kind != "usage_observed"
         && kind != "quota_observed"
         && kind != "credential_retry_after_401"
+        && kind != "provider_healthy"
     {
         return Err(ContractError {
             code: nexus_contracts::codes::INVALID_PARAMS,
-            message: "proxy.event kind must be 'input_seen', 'proxy_error', 'rate_limit_wait', 'pact_recorded', 'usage_observed', 'quota_observed', or 'credential_retry_after_401'".into(),
+            message: "proxy.event kind must be 'input_seen', 'proxy_error', 'rate_limit_wait', 'pact_recorded', 'usage_observed', 'quota_observed', 'credential_retry_after_401', or 'provider_healthy'".into(),
         });
     }
 
@@ -319,6 +390,31 @@ pub async fn ingest_proxy_event(
         });
     }
 
+    if kind == "provider_healthy" {
+        let released = state.release_provider_recovery_holds(
+            Some(&resolved_session_id),
+            event.provider.as_deref(),
+            event.account_ref.as_deref(),
+        );
+        tracing::info!(
+            target: "nexus::proxy",
+            event = "proxy.provider.healthy",
+            outcome = "ok",
+            session_id = %resolved_session_id,
+            agent_id = agent_id.as_deref().unwrap_or(""),
+            provider = event.provider.as_deref().unwrap_or(""),
+            account_ref = event.account_ref.as_deref().unwrap_or(""),
+            released_sessions = released.len(),
+            "provider health recovery signal received"
+        );
+        return Ok(ProxyDeliveryEventAck {
+            accepted: true,
+            session_id: resolved_session_id,
+            state: "healthy".to_string(),
+            confirmed_by: tier,
+        });
+    }
+
     if kind == "usage_observed" {
         let model = sanitize_model_id(event.model.as_deref());
         let observed_at = event.ts.unwrap_or_else(nexus_common::now);
@@ -379,6 +475,40 @@ pub async fn ingest_proxy_event(
             "Authenticated upstream usage observed",
         )
         .await;
+        crate::daemon::quota_exhausted::clear_quota_exhausted_on_usage(
+            state,
+            &SessionId(resolved_session_id.clone()),
+            event.ts,
+            event.status,
+            "Authenticated upstream usage observed",
+        )
+        .await;
+        update_runtime_account_login_from_proxy(
+            state,
+            &resolved_session_id,
+            agent_id.as_deref(),
+            event.account_login_handle.as_deref(),
+        )
+        .await;
+        if event.status.is_none_or(|code| (200..300).contains(&code)) {
+            let released = state.release_provider_recovery_holds(
+                Some(&resolved_session_id),
+                event.provider.as_deref(),
+                event.account_ref.as_deref(),
+            );
+            if !released.is_empty() {
+                tracing::info!(
+                    target: "nexus::delivery",
+                    event = "delivery.provider_recovery.released",
+                    outcome = "ok",
+                    session_id = %resolved_session_id,
+                    provider = event.provider.as_deref().unwrap_or(""),
+                    account_ref = event.account_ref.as_deref().unwrap_or(""),
+                    released_sessions = released.len(),
+                    "released provider-recovery prompt holds on successful upstream usage"
+                );
+            }
+        }
         return Ok(ProxyDeliveryEventAck {
             accepted: true,
             session_id: resolved_session_id,
@@ -426,6 +556,16 @@ pub async fn ingest_proxy_event(
             "Authenticated upstream usage observed",
         )
         .await;
+        update_runtime_account_login_from_proxy(
+            state,
+            &resolved_session_id,
+            agent_id.as_deref(),
+            event.account_login_handle.as_deref(),
+        )
+        .await;
+        // Passive quota headers (`quota_observed`) are emitted even on HTTP 429 responses
+        // immediately after `proxy_error` (nexus-proxy model-http.mjs:942-968); never clear
+        // `quota_exhausted` on passive headers.
         return Ok(ProxyDeliveryEventAck {
             accepted: true,
             session_id: resolved_session_id,
@@ -443,15 +583,41 @@ pub async fn ingest_proxy_event(
     let ts = event.ts.unwrap_or_else(nexus_common::now);
     let reason = human_reason(&event);
 
-    if kind == "input_seen" || kind == "rate_limit_wait" {
+    if kind == "rate_limit_wait" {
         state
             .activity_liveness
             .record_proxy_request_seen(&resolved_session_id, ts);
+    } else if kind == "input_seen" {
+        // Headless ACP runtimes (such as agy ACP) expose authoritative protocol turn state.
+        // Skip latching `proxy_request_started_ms` on out-of-band/auxiliary proxy `input_seen`
+        // sightings while the ACP adapter is verified idle so background housekeeping calls
+        // cannot hold presence at `busy` (`busy_without_active_turn`) for 15 minutes.
+        let resolved_sid = SessionId(resolved_session_id.clone());
+        let session_transport = Sessions::new(&state.store)
+            .find_by_session_id(&resolved_sid)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|row| row.transport);
+        if !state.is_acp_session_verified_idle(&resolved_sid, session_transport.as_deref()) {
+            state
+                .activity_liveness
+                .record_proxy_request_seen(&resolved_session_id, ts);
+        }
     } else if kind == "proxy_error" {
         state
             .activity_liveness
             .record_proxy_response_completed(&resolved_session_id, ts);
     }
+
+    let mut proxy_error_account_ref: Option<String> = None;
+    let mut proxy_error_model: Option<String> = None;
+    let mut proxy_error_quota_exhausted = false;
+    let mut proxy_error_reset_at: Option<String> = None;
+    let mut proxy_error_requeued_command_id: Option<String> = None;
+    let mut proxy_error_requeued_client_message_id: Option<String> = None;
+
+    let mut pending_quota_report: Option<crate::daemon::quota_exhausted::QuotaExhaustedInfo> = None;
 
     if kind == "rate_limit_wait" {
         let trace_id = event
@@ -483,6 +649,57 @@ pub async fn ingest_proxy_event(
             "proxy rate limit wait reported to daemon"
         );
     } else if kind == "proxy_error" {
+        let resolved_sid = SessionId(resolved_session_id.clone());
+        let harness_label = event
+            .harness
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| match event.provider.as_deref() {
+                Some("google") | Some("google.cloudcode") => Some("agy"),
+                Some("anthropic") => Some("claude"),
+                Some("openai") => Some("codex"),
+                other => other,
+            })
+            .unwrap_or("unknown");
+        let (agent_name, attr_account_ref, attr_model) =
+            crate::daemon::quota_exhausted::resolve_session_attribution(
+                state,
+                &resolved_sid,
+                agent_id.as_deref(),
+                harness_label,
+                event.account_ref.as_deref(),
+                event.model.as_deref(),
+            )
+            .await;
+        let quota_class = crate::daemon::quota_exhausted::classify_proxy_quota_error(
+            event.provider.as_deref(),
+            event.status,
+            event.error_kind.as_deref(),
+            event.reason.as_deref(),
+        );
+        let reset_at = event
+            .reason
+            .as_deref()
+            .and_then(nexus_pty::extract_quota_reset_hint)
+            .or_else(|| {
+                event
+                    .retry_after_ms
+                    .map(crate::daemon::quota_exhausted::format_retry_after_hint)
+            })
+            .or_else(|| {
+                event
+                    .retry_after_sec
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .map(|s| {
+                        crate::daemon::quota_exhausted::format_retry_after_hint((s * 1000.0) as u64)
+                    })
+            });
+
+        proxy_error_account_ref = attr_account_ref.clone();
+        proxy_error_model = attr_model.clone();
+        proxy_error_quota_exhausted = quota_class.is_some();
+        proxy_error_reset_at = reset_at.clone();
         tracing::warn!(
             target: "nexus::delivery",
             event = "delivery.proxy.error",
@@ -492,54 +709,251 @@ pub async fn ingest_proxy_event(
             delivery_state = delivery_state,
             trace_id = event.trace_id.as_deref().unwrap_or(""),
             session_id = %resolved_session_id,
+            agent = agent_name.as_deref().unwrap_or(""),
             agent_id = agent_id.as_deref().unwrap_or(""),
             client_message_id = event.client_message_id.as_deref().unwrap_or(""),
+            harness = harness_label,
             provider = event.provider.as_deref().unwrap_or(""),
-            account_ref = event.account_ref.as_deref().unwrap_or(""),
+            account_ref = attr_account_ref.as_deref().unwrap_or(""),
+            model = attr_model.as_deref().unwrap_or(""),
             status = ?event.status,
             error_kind = event.error_kind.as_deref().unwrap_or(""),
+            quota_exhausted = quota_class.is_some(),
+            reset_at = reset_at.as_deref().unwrap_or(""),
             error = reason.as_deref().unwrap_or("upstream proxy error"),
             retry_after_ms = ?event.retry_after_ms,
             retry_count = event.retry_count.unwrap_or(0),
             wait_ms = event.wait_ms.unwrap_or(0),
             "proxy upstream error reported to daemon"
         );
-        let err_harness = event
-            .harness
-            .as_deref()
-            .or(event.provider.as_deref())
-            .unwrap_or("unknown");
-        let resolved_account_ref = match event
-            .account_ref
+        if quota_class.is_some() {
+            pending_quota_report = Some(crate::daemon::quota_exhausted::QuotaExhaustedInfo {
+                session_id: resolved_sid.clone(),
+                agent_id: agent_id.clone(),
+                agent_name,
+                harness: harness_label.to_string(),
+                provider: event.provider.clone(),
+                account_ref: attr_account_ref,
+                model: attr_model,
+                reset_at,
+                retry_after_ms: event.retry_after_ms,
+                source: "proxy_error".to_string(),
+                reason: reason
+                    .clone()
+                    .unwrap_or_else(|| "provider quota or rate limit exhausted".to_string()),
+                detected_at_ms: ts,
+            });
+        } else {
+            let err_harness = harness_label;
+            let resolved_account_ref = match attr_account_ref {
+                Some(acc) => Some(acc),
+                None => match agent_id.as_deref() {
+                    Some(aid) => {
+                        crate::daemon::account_launch::lookup_account_ref(
+                            &state.store,
+                            aid,
+                            err_harness,
+                        )
+                        .await
+                    }
+                    None => None,
+                },
+            };
+            if let Some(req) = crate::daemon::auth_sign_in::detect_sign_in_required(
+                err_harness,
+                &resolved_sid,
+                agent_id.as_deref(),
+                resolved_account_ref.as_deref(),
+                event.reason.as_deref(),
+                event.status,
+                event.error_kind.as_deref(),
+            ) {
+                let (_, requeued) =
+                    crate::daemon::auth_sign_in::report_sign_in_required_for_message(
+                        state,
+                        req,
+                        event.client_message_id.as_deref(),
+                    )
+                    .await;
+                if let Some(requeued) = requeued {
+                    proxy_error_requeued_command_id = Some(requeued.command_id);
+                    proxy_error_requeued_client_message_id = requeued.client_message_id;
+                }
+            } else if let Some(failure_class) =
+                crate::daemon::proxy_control::route_recovery::classify_proxy_route_failure(
+                    event.status,
+                    event.error_kind.as_deref(),
+                    event.reason.as_deref(),
+                )
+            {
+                crate::daemon::proxy_control::route_recovery::flag_and_schedule_proxy_relaunch(
+                    state,
+                    resolved_sid.clone(),
+                    harness_label.to_string(),
+                    failure_class,
+                    reason
+                        .clone()
+                        .unwrap_or_else(|| "proxy rejected or failed for session".to_string()),
+                );
+            } else if event.mid_stream != Some(true)
+                && matches!(
+                    event.error_kind.as_deref(),
+                    Some("network" | "timeout" | "server_error" | "overload" | "rate_limit")
+                )
+            {
+                // Requeue ONLY on positive correlation to a specific prompt (`client_message_id`)
+                // whose delivery is NOT already confirmed (`in_context` / `pact_recorded` /
+                // `delivered = true`). Without positive correlation, requeue nothing and log it.
+                let correlated_cid = event
+                    .client_message_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match correlated_cid {
+                    None => {
+                        tracing::info!(
+                            target: "nexus::delivery",
+                            event = "delivery.provider_error.requeue_skipped",
+                            reason = "uncorrelated_missing_client_message_id",
+                            session_id = %resolved_session_id,
+                            agent_id = agent_id.as_deref().unwrap_or(""),
+                            provider = event.provider.as_deref().unwrap_or(""),
+                            error_kind = event.error_kind.as_deref().unwrap_or(""),
+                            "skipped provider-error prompt requeue: event has no client_message_id correlation"
+                        );
+                    }
+                    Some(cid)
+                        if state
+                            .delivery_confirmation
+                            .is_delivery_confirmed_or_in_context(&resolved_session_id, cid) =>
+                    {
+                        tracing::info!(
+                            target: "nexus::delivery",
+                            event = "delivery.provider_error.requeue_skipped",
+                            reason = "already_confirmed_in_context",
+                            session_id = %resolved_session_id,
+                            agent_id = agent_id.as_deref().unwrap_or(""),
+                            client_message_id = cid,
+                            provider = event.provider.as_deref().unwrap_or(""),
+                            error_kind = event.error_kind.as_deref().unwrap_or(""),
+                            "skipped provider-error prompt requeue: prompt delivery already confirmed in context"
+                        );
+                    }
+                    Some(cid) => {
+                        let hold_reason = reason
+                            .clone()
+                            .unwrap_or_else(|| "provider error; queued for recovery".to_string());
+                        let scope_account_only = event.error_kind.as_deref() == Some("rate_limit");
+                        let had_existing_hold = state
+                            .provider_recovery_hold_for_session(&resolved_session_id)
+                            .is_some();
+                        state.hold_prompt_for_provider_recovery(
+                            resolved_session_id.clone(),
+                            crate::daemon::app::ProviderRecoveryHold {
+                                provider: event.provider.clone(),
+                                account_ref: resolved_account_ref.clone(),
+                                scope_account_only,
+                                command_id: None,
+                                client_message_id: Some(cid.to_string()),
+                                held_at_ms: ts,
+                                reason: hold_reason.clone(),
+                            },
+                        );
+                        match nexus_store::repos::CommandIntents::new(&state.store)
+                            .requeue_prompt_after_provider_error(
+                                &resolved_session_id,
+                                agent_id.as_deref(),
+                                Some(cid),
+                                ts,
+                            )
+                            .await
+                        {
+                            Ok(Some(requeued)) => {
+                                state.hold_prompt_for_provider_recovery(
+                                    resolved_session_id.clone(),
+                                    crate::daemon::app::ProviderRecoveryHold {
+                                        provider: event.provider.clone(),
+                                        account_ref: resolved_account_ref.clone(),
+                                        scope_account_only,
+                                        command_id: Some(requeued.command_id.clone()),
+                                        client_message_id: requeued.client_message_id.clone(),
+                                        held_at_ms: ts,
+                                        reason: hold_reason,
+                                    },
+                                );
+                                tracing::info!(
+                                    target: "nexus::delivery",
+                                    event = "delivery.provider_error.requeued",
+                                    outcome = "ok",
+                                    session_id = %resolved_session_id,
+                                    agent_id = agent_id.as_deref().unwrap_or(""),
+                                    command_id = %requeued.command_id,
+                                    client_message_id = requeued.client_message_id.as_deref().unwrap_or(""),
+                                    provider = event.provider.as_deref().unwrap_or(""),
+                                    already_pending = requeued.already_pending,
+                                    "returned user prompt to pending delivery queue pending provider recovery"
+                                );
+                                proxy_error_requeued_command_id = Some(requeued.command_id);
+                                proxy_error_requeued_client_message_id = requeued.client_message_id;
+                            }
+                            Ok(None) => {
+                                if !had_existing_hold {
+                                    state.cancel_provider_recovery_hold(&resolved_session_id);
+                                }
+                                tracing::info!(
+                                    target: "nexus::delivery",
+                                    event = "delivery.provider_error.requeue_skipped",
+                                    reason = "no_unconfirmed_matching_prompt",
+                                    session_id = %resolved_session_id,
+                                    agent_id = agent_id.as_deref().unwrap_or(""),
+                                    client_message_id = cid,
+                                    provider = event.provider.as_deref().unwrap_or(""),
+                                    error_kind = event.error_kind.as_deref().unwrap_or(""),
+                                    "skipped provider-error prompt requeue: no unconfirmed matching prompt found"
+                                );
+                            }
+                            Err(err) => {
+                                if !had_existing_hold {
+                                    state.cancel_provider_recovery_hold(&resolved_session_id);
+                                }
+                                tracing::warn!(
+                                    target: "nexus::delivery",
+                                    event = "delivery.provider_error.requeue_failed",
+                                    session_id = %resolved_session_id,
+                                    error = %err,
+                                    "failed to return user prompt to pending queue after provider error"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if kind == "pact_recorded" {
+        state
+            .delivery_confirmation
+            .mark_pact_recorded(&resolved_session_id, event.client_message_id.as_deref());
+        if let Some(cid) = event
+            .client_message_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(acc) => Some(acc.to_string()),
-            None => match agent_id.as_deref() {
-                Some(aid) => {
-                    crate::daemon::account_launch::lookup_account_ref(
-                        &state.store,
-                        aid,
-                        err_harness,
-                    )
-                    .await
-                }
-                None => None,
-            },
-        };
-        if let Some(req) = crate::daemon::auth_sign_in::detect_sign_in_required(
-            err_harness,
-            &SessionId(resolved_session_id.clone()),
-            agent_id.as_deref(),
-            resolved_account_ref.as_deref(),
-            event.reason.as_deref(),
-            event.status,
-            event.error_kind.as_deref(),
-        ) {
-            crate::daemon::auth_sign_in::report_sign_in_required(state, req).await;
+            let delivered = serde_json::json!({
+                "delivered": true,
+                "inContext": true,
+                "pactRecorded": true,
+                "sessionId": resolved_session_id,
+                "clientMessageId": cid,
+            });
+            let _ = nexus_store::repos::CommandIntents::new(&state.store)
+                .confirm_prompt_delivered_by_client_message_id(
+                    &resolved_session_id,
+                    cid,
+                    &delivered.to_string(),
+                )
+                .await;
         }
-    } else if kind == "pact_recorded" {
         let confirm_duration_ms = event.latency_ms.or_else(|| {
             event
                 .native_position
@@ -627,6 +1041,24 @@ pub async fn ingest_proxy_event(
                 session_id = %resolved_session_id,
                 "proxy input_seen did not produce a delivery confirmation"
             );
+        } else if let Some(cid) = message_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let delivered = serde_json::json!({
+                "delivered": true,
+                "inContext": true,
+                "sessionId": resolved_session_id,
+                "clientMessageId": cid,
+            });
+            let _ = nexus_store::repos::CommandIntents::new(&state.store)
+                .confirm_prompt_delivered_by_client_message_id(
+                    &resolved_session_id,
+                    cid,
+                    &delivered.to_string(),
+                )
+                .await;
         }
         crate::daemon::auth_sign_in::clear_sign_in_if_active(
             state,
@@ -653,7 +1085,12 @@ pub async fn ingest_proxy_event(
         if let Some(aid) = agent_id.as_ref() {
             map.insert("agentId".into(), json!(aid));
         }
-        if let Some(cid) = event.client_message_id.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(cid) = event
+            .client_message_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(proxy_error_requeued_client_message_id.as_deref())
+        {
             map.insert("clientMessageId".into(), json!(cid));
         }
         if let Some(provider) = event.provider.as_deref().filter(|s| !s.is_empty()) {
@@ -683,8 +1120,31 @@ pub async fn ingest_proxy_event(
         if let Some(wait_ms) = event.wait_ms {
             map.insert("waitMs".into(), json!(wait_ms));
         }
+        if let Some(mid_stream) = event.mid_stream {
+            map.insert("midStream".into(), json!(mid_stream));
+        }
+        if let Some(retries_exhausted) = event.retries_exhausted {
+            map.insert("retriesExhausted".into(), json!(retries_exhausted));
+        }
+        if let Some(cmd_id) = proxy_error_requeued_command_id.as_deref() {
+            map.insert("requeued".into(), json!(true));
+            map.insert("queuedForProviderRecovery".into(), json!(true));
+            map.insert("requeuedCommandId".into(), json!(cmd_id));
+        }
         if let Some(r) = reason.as_deref() {
             map.insert("reason".into(), json!(r));
+        }
+        if let Some(acc) = proxy_error_account_ref.as_deref() {
+            map.insert("accountRef".into(), json!(acc));
+        }
+        if let Some(model) = proxy_error_model.as_deref() {
+            map.insert("model".into(), json!(model));
+        }
+        if proxy_error_quota_exhausted {
+            map.insert("quotaExhausted".into(), json!(true));
+            if let Some(reset_at) = proxy_error_reset_at.as_deref() {
+                map.insert("resetAt".into(), json!(reset_at));
+            }
         }
     }
 
@@ -696,6 +1156,10 @@ pub async fn ingest_proxy_event(
             data,
         })
         .await;
+
+    if let Some(quota_info) = pending_quota_report {
+        crate::daemon::quota_exhausted::report_quota_exhausted(state, quota_info).await;
+    }
 
     Ok(ProxyDeliveryEventAck {
         accepted: true,
@@ -1444,7 +1908,7 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
-        assert!(verified, "expected Nimbus context preserved and Hydrogen side call ignored");
+        assert!(verified, "expected Neon context preserved and Hydrogen side call ignored");
 
         // Verify cross-harness model matching helper for agy, Claude, and Codex.
         use crate::daemon::model_reporting::proxy_model_matches_selected;

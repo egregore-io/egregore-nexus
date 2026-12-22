@@ -34,7 +34,7 @@ test('redactSecrets strips headers, tokens, CLI flags, env vars, query params, P
   assert.equal(redactSecrets(longCmd).length, 240);
 });
 
-test('parseGitCommand + branch naming trigger on non-conforming branch only', () => {
+test('parseGitCommand + R1 branch naming trigger on non-conforming branch only', () => {
   const wt = parseGitCommand('git worktree add -b my-random-branch /tmp/wt-1');
   assert.equal(wt.kind, 'git.worktree');
   assert.equal(wt.branch, 'my-random-branch');
@@ -44,7 +44,7 @@ test('parseGitCommand + branch naming trigger on non-conforming branch only', ()
   assert.equal(r1Bad?.trigger, 'R1');
   assert.equal(r1Bad?.text, R1_BRANCH_NAMING_TEXT);
 
-  const r1Good = evaluateR1BranchNaming('fix/t1234-short-slug-vector');
+  const r1Good = evaluateR1BranchNaming('fix/t42-short-slug-vector');
   assert.equal(r1Good, null);
 
   const { envelope, reminder } = normalizeToolCallEvent({

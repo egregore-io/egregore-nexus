@@ -26,6 +26,15 @@ pub enum ComposerDraftState {
     Uncertain(String),
 }
 
+/// Detected quota or rate-limit prompt/screen on a headed TUI (T-1864).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuotaScreenHit {
+    /// Machine-readable reason tag (`"quota_exhausted"` or `"rate_limited"`).
+    pub reason: &'static str,
+    /// Concise, sanitized reset time or retry window parsed from the screen when shown.
+    pub reset_at: Option<String>,
+}
+
 /// What a headed composer shows after the driver's own paste.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ComposerInk {
@@ -95,6 +104,21 @@ impl TuiSubmitStrategy {
                     || (composer.closed && agy_task_tray_below(pane, composer.end_idx).is_ok())
             }
         }
+    }
+
+    /// Positive prompt or valid busy-queue readiness check (T-1864).
+    ///
+    /// Rejects any blocking dialog first, then requires positive evidence of either a rendered
+    /// interactive composer or a valid Antigravity busy task tray (`esc to cancel` below a closed
+    /// composer with bounded `● [HH:MM:SS]` task rows).
+    pub fn prompt_or_busy_queue_ready(self, pane: &str) -> bool {
+        if self.detect_quota_exhausted(pane).is_some() {
+            return false;
+        }
+        if self.blocking_dialog(pane).is_some() {
+            return false;
+        }
+        self.prompt_rendered(pane)
     }
 
     /// Inspect active footer rows strictly below a closed composer border for Claude's active-turn
@@ -174,6 +198,57 @@ impl TuiSubmitStrategy {
             return None;
         }
         detect_sign_in_screen(self, screen)
+    }
+
+    /// Detect a provider quota or rate-limit screen blocking this headed TUI (T-1864).
+    ///
+    /// Guards against false positives from normal chat scrollback mentioning "quota" or
+    /// "rate limit" above a live interactive composer while catching both bare quota screens
+    /// and boxed quota picker dialogs (e.g. agy's quota-limit prompt or Claude's usage-limit
+    /// prompt) and extracting the reset time when shown.
+    pub fn detect_quota_exhausted(self, screen: &str) -> Option<QuotaScreenHit> {
+        let non_empty: Vec<&str> = screen
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            return None;
+        }
+        let tail_start = non_empty.len().saturating_sub(24);
+        let tail = non_empty[tail_start..].join("\n");
+        let tail_lower = tail.to_ascii_lowercase();
+
+        // When a normal interactive composer is rendered with no blocking dialog, ignore
+        // scrollback above it unless the active composer/dialog region itself IS a quota picker.
+        if self.prompt_rendered(screen) && self.blocking_dialog(screen).is_none() {
+            let located = self.locate_composer_region(screen);
+            let region_is_quota_picker = located.as_ref().is_some_and(|loc| {
+                let active_from = loc.prompt_idx.saturating_sub(4);
+                let active_text: String = screen
+                    .lines()
+                    .skip(active_from)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let active_lower = active_text.to_ascii_lowercase();
+                let region_lower = loc.region.to_ascii_lowercase();
+                let looks_like_picker = region_lower.trim_start().starts_with("1.")
+                    || region_lower.trim_start().starts_with("2.")
+                    || active_lower.contains("switch model")
+                    || active_lower.contains("switch to extra usage")
+                    || active_lower.contains("stop and wait for limit")
+                    || active_lower.contains("wait for quota")
+                    || active_lower.contains("enter to select");
+                looks_like_picker && matches_quota_screen_lower(self, &active_lower).is_some()
+            });
+            if !region_is_quota_picker {
+                return None;
+            }
+        }
+
+        let reason = matches_quota_screen_lower(self, &tail_lower)?;
+        let reset_at = extract_quota_reset_hint(&tail);
+        Some(QuotaScreenHit { reason, reset_at })
     }
 
     /// Whether the bottom composer currently contains non-empty draft text.
@@ -1992,6 +2067,227 @@ pub fn codex_prompt_rendered(screen: &str) -> bool {
 /// terminal session.
 pub fn detect_codex_setup_screen(screen: &str) -> Option<&'static str> {
     nexus_harness_codex::setup_screen::is_setup_screen(screen).then_some(crate::WAITING_FOR_SETUP)
+}
+
+/// Detect a Codex usage/quota/rate-limit screen and extract its reset time when shown (T-1864).
+pub fn detect_codex_quota_screen(screen: &str) -> Option<QuotaScreenHit> {
+    if !nexus_harness_codex::setup_screen::is_quota_screen(screen) {
+        return None;
+    }
+    let non_empty: Vec<&str> = screen
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let tail_start = non_empty.len().saturating_sub(24);
+    let tail = non_empty[tail_start..].join("\n");
+    let lower = tail.to_ascii_lowercase();
+    let reason = if lower.contains("rate limit") && !lower.contains("usage limit") && !lower.contains("quota") {
+        "rate_limited"
+    } else {
+        "quota_exhausted"
+    };
+    Some(QuotaScreenHit {
+        reason,
+        reset_at: extract_quota_reset_hint(&tail),
+    })
+}
+
+fn matches_quota_screen_lower(strategy: TuiSubmitStrategy, lower: &str) -> Option<&'static str> {
+    let shared_quota = [
+        "you have reached your quota",
+        "you've reached your quota",
+        "quota limit reached",
+        "model quota limit",
+        "quota exceeded",
+        "quota exhausted",
+        "quota_exhausted",
+        "exhausted your capacity",
+        "capacity exhausted",
+        "out of quota",
+        "no quota remaining",
+        "out of ai credits",
+        "your quota will reset",
+        "quota resets",
+        "resource_exhausted",
+        "usage limit reached",
+        "you've hit your limit",
+        "you have hit your limit",
+        "you've hit your 5-hour limit",
+        "you've hit your weekly limit",
+        "overage limit reached",
+    ];
+    if shared_quota.iter().any(|needle| lower.contains(needle)) {
+        return Some("quota_exhausted");
+    }
+
+    let shared_rate = [
+        "rate limit exceeded",
+        "rate limit reached",
+        "too many requests",
+        "rate_limit_exceeded",
+    ];
+    if shared_rate.iter().any(|needle| lower.contains(needle)) {
+        return Some("rate_limited");
+    }
+
+    match strategy {
+        TuiSubmitStrategy::Antigravity => {
+            if (lower.contains("quota") || lower.contains("allowance"))
+                && (lower.contains("reset")
+                    || lower.contains("switch model")
+                    || lower.contains("limit")
+                    || lower.contains("try again")
+                    || lower.contains("upgrade"))
+            {
+                return Some("quota_exhausted");
+            }
+        }
+        TuiSubmitStrategy::Claude => {
+            if (lower.contains("hit your limit") || lower.contains("claude usage limit"))
+                && (lower.contains("resets")
+                    || lower.contains("extra usage")
+                    || lower.contains("upgrade")
+                    || lower.contains("stop and wait"))
+            {
+                return Some("quota_exhausted");
+            }
+        }
+    }
+
+    None
+}
+
+/// Extract a concise, sanitized reset time / retry window from a quota or rate-limit message
+/// (e.g. `"in 4h 32m"`, `"at 11:00 PM"`, `"5pm (Asia/Manila)"`, `"Dec 20, 4am"`).
+pub fn extract_quota_reset_hint(text: &str) -> Option<String> {
+    const PREFIXES: &[(&str, &str)] = &[
+        ("your quota will reset after ", "in "),
+        ("quota will reset after ", "in "),
+        ("will reset after ", "in "),
+        ("resets after ", "in "),
+        ("reset after ", "in "),
+        ("your quota will reset in ", "in "),
+        ("quota will reset in ", "in "),
+        ("will reset in ", "in "),
+        ("resets in ", "in "),
+        ("reset in ", "in "),
+        ("your quota will reset at ", "at "),
+        ("quota will reset at ", "at "),
+        ("will reset at ", "at "),
+        ("resets at ", "at "),
+        ("reset at ", "at "),
+        ("try again in ", "in "),
+        ("try again at ", "at "),
+        ("retry after ", "in "),
+        ("retry in ", "in "),
+        ("available again at ", "at "),
+        ("available in ", "in "),
+        ("resets ", ""),
+    ];
+
+    for raw_line in text.lines() {
+        let line = raw_line.replace('\u{a0}', " ");
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        for &(needle, out_prefix) in PREFIXES {
+            let Some(pos) = lower.find(needle) else {
+                continue;
+            };
+            let after_start = pos + needle.len();
+            if after_start >= trimmed.len() {
+                continue;
+            }
+            let tail = trimmed[after_start..].trim_start();
+            if tail.is_empty() {
+                continue;
+            }
+            // For bare "resets ", require a time/date-like token so prose like "resets the cache"
+            // never gets misread as a reset timestamp.
+            if needle == "resets " {
+                let first = tail.as_bytes()[0];
+                let lower_tail = tail.to_ascii_lowercase();
+                let date_like = first.is_ascii_digit()
+                    || [
+                        "mon", "tue", "wed", "thu", "fri", "sat", "sun", "jan", "feb", "mar",
+                        "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec", "today",
+                        "tomorrow", "midnight", "noon",
+                    ]
+                    .iter()
+                    .any(|tok| lower_tail.starts_with(tok));
+                if !date_like {
+                    continue;
+                }
+            }
+            let cut = cut_reset_clause(tail);
+            let cleaned = sanitize_reset_hint(cut);
+            if cleaned.is_empty() {
+                continue;
+            }
+            let formatted = if out_prefix.is_empty()
+                || cleaned
+                    .to_ascii_lowercase()
+                    .starts_with(out_prefix)
+            {
+                cleaned
+            } else {
+                format!("{out_prefix}{cleaned}")
+            };
+            return Some(truncate_reset_hint(&formatted, 64));
+        }
+    }
+    None
+}
+
+fn cut_reset_clause(s: &str) -> &str {
+    let mut end = s.len();
+    let bytes = s.as_bytes();
+    for (idx, ch) in s.char_indices() {
+        if matches!(ch, ';' | '|' | '│' | '─' | '·' | '\n' | '\r') {
+            end = idx;
+            break;
+        }
+        if ch == '.' && (idx + 1 >= bytes.len() || bytes[idx + 1].is_ascii_whitespace()) {
+            end = idx;
+            break;
+        }
+    }
+    &s[..end]
+}
+
+fn sanitize_reset_hint(s: &str) -> String {
+    let filtered: String = s
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .collect();
+    let mut trimmed = filtered
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':'))
+        .trim()
+        .to_string();
+    // Strip an unmatched trailing ')' (e.g. from "(resets at 5pm)") while keeping "(Asia/Manila)".
+    while trimmed.ends_with(')')
+        && trimmed.chars().filter(|&c| c == ')').count()
+            > trimmed.chars().filter(|&c| c == '(').count()
+    {
+        trimmed.pop();
+        trimmed = trimmed.trim_end().to_string();
+    }
+    trimmed
+}
+
+fn truncate_reset_hint(s: &str, max_len: usize) -> String {
+    if s.len() <= max_len {
+        return s.to_string();
+    }
+    let mut end = max_len;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].trim_end().to_string()
 }
 
 /// Detect an interactive setup, onboarding, folder-trust, or sign-in screen when the composer

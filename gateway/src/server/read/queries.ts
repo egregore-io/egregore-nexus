@@ -188,6 +188,8 @@ export interface AgentRuntimeRow {
   turnActive?: boolean;
   /** Count of live non-subagent background processes/tasks (T-1184). */
   backgroundTasks?: number;
+  /** Observed live harness account login handle for this active runtime (T-1927). */
+  accountLoginHandle?: string | null;
   runtimeId: string;
   agentId: string;
   harness: string;
@@ -258,7 +260,7 @@ function opt<T>(v: T | null): T | undefined {
   return v === null ? undefined : v;
 }
 
-const NON_EXPIRING_PRESENCES = new Set(["not_responding", "needs_setup"]);
+const NON_EXPIRING_PRESENCES = new Set(["not_responding", "needs_setup", "quota_exhausted"]);
 
 function effectivePresence(
   presence: string | null,
@@ -305,7 +307,7 @@ export async function listMembers(
   const liveOnly = opts.includeOffline === true
     ? undefined
     : or(
-        inArray(sessions.presence, ["not_responding", "needs_setup"]),
+        inArray(sessions.presence, ["not_responding", "needs_setup", "quota_exhausted"]),
         and(
           isNotNull(sessions.lastHeartbeat),
           gte(sessions.lastHeartbeat, now - heartbeatTtlMs),
@@ -775,7 +777,7 @@ export async function threadHeader(
       eq(agentRuntimes.active, 1),
       isNull(agentRuntimes.stoppedAt),
       or(
-        inArray(sessions.presence, ["not_responding", "needs_setup"]),
+        inArray(sessions.presence, ["not_responding", "needs_setup", "quota_exhausted"]),
         and(
           isNotNull(sessions.lastHeartbeat),
           gte(sessions.lastHeartbeat, now - heartbeatTtlMs),

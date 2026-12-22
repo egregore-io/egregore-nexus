@@ -51,7 +51,7 @@ def await_line(process, expected, timeout=10):
 
 
 class Scratch:
-    """Same private setup and native assets as shared_t636_native_fixture.rs."""
+    """Same private setup and native assets as shared_native_fixture.rs."""
     def __init__(self, args):
         self.args = args
         self.temporary = tempfile.TemporaryDirectory(prefix='nxe-', dir='/tmp')
@@ -80,7 +80,7 @@ class Scratch:
                 source = Path('/bin') / tool
             if source.exists():
                 (self.sysbin / tool).symlink_to(source)
-        assets = args.native_source / 'core/crates/nexus/tests/support/t636_native'
+        assets = args.native_source / 'core/crates/nexus/tests/support/native_harness'
         shutil.copy2(assets / 'controls.py', self.bin / 'controls.py')
         shutil.copy2(assets / 'claude.py', self.bin / 'claude')
         (self.bin / 'claude').chmod(0o755)

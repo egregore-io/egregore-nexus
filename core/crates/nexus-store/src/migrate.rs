@@ -371,6 +371,18 @@ impl Store {
 
         if self.object_exists("table", "agent_runtimes").await? {
             self.upgrade_model_report(MigrationFault::None).await?;
+            if !self
+                .column_exists("agent_runtimes", "account_login_handle")
+                .await?
+            {
+                self.conn
+                    .execute(
+                        "ALTER TABLE agent_runtimes ADD COLUMN account_login_handle TEXT",
+                        (),
+                    )
+                    .await
+                    .map_err(|e| NexusError::Store(e.to_string()))?;
+            }
         }
         if self.object_exists("table", "agents").await? {
             self.ensure_agent_metadata_revision_column().await?;
@@ -512,6 +524,19 @@ impl Store {
         let has_account_bindings = self.object_exists("table", "account_bindings").await?;
         let needs_account_binding_proxy_col = has_account_bindings
             && !self.column_exists("account_bindings", "proxy_url").await?;
+        let has_session_mints = self.object_exists("table", "session_mints").await?;
+        let needs_mint_override_pubkey = has_session_mints
+            && !self
+                .column_exists("session_mints", "operator_override_pubkey")
+                .await?;
+        let needs_mint_override_sig = has_session_mints
+            && !self
+                .column_exists("session_mints", "operator_override_sig")
+                .await?;
+        let needs_mint_override_reason = has_session_mints
+            && !self
+                .column_exists("session_mints", "operator_override_reason")
+                .await?;
         let tx = self
             .begin_write_txn("remote_device_authority_schema")
             .await?;
@@ -591,6 +616,10 @@ impl Store {
                  );",
             )
             .await?;
+            tx.execute_batch(crate::repos::SESSION_MINT_SCHEMA_SQL)
+                .await?;
+            tx.execute_batch(crate::repos::SESSION_MINT_CHECKPOINT_SCHEMA_SQL)
+                .await?;
             if needs_device_auth_col {
                 tx.execute(
                     "ALTER TABLE command_intents ADD COLUMN caller_device_authority_json TEXT",
@@ -601,6 +630,27 @@ impl Store {
             if needs_account_binding_proxy_col {
                 tx.execute(
                     "ALTER TABLE account_bindings ADD COLUMN proxy_url TEXT",
+                    (),
+                )
+                .await?;
+            }
+            if needs_mint_override_pubkey {
+                tx.execute(
+                    "ALTER TABLE session_mints ADD COLUMN operator_override_pubkey TEXT",
+                    (),
+                )
+                .await?;
+            }
+            if needs_mint_override_sig {
+                tx.execute(
+                    "ALTER TABLE session_mints ADD COLUMN operator_override_sig TEXT",
+                    (),
+                )
+                .await?;
+            }
+            if needs_mint_override_reason {
+                tx.execute(
+                    "ALTER TABLE session_mints ADD COLUMN operator_override_reason TEXT",
                     (),
                 )
                 .await?;
@@ -1267,7 +1317,7 @@ impl Store {
         self.validate_caller_validation_schema().await
     }
 
-    async fn column_exists(&self, object: &str, column: &str) -> Result<bool, NexusError> {
+    pub(crate) async fn column_exists(&self, object: &str, column: &str) -> Result<bool, NexusError> {
         let escaped = object.replace('"', "\"\"");
         let mut rows = self
             .conn

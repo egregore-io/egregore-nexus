@@ -585,7 +585,12 @@ async function exerciseRemotePackedLanes(
         (frame.event as { messageId?: unknown } | undefined)?.messageId === "m_replay_packed"
       ),
     );
-    expect(subscribeFrames).toContainEqual({ t: "subscribe.ack", topic, afterSeq: 0 });
+    expect(subscribeFrames).toContainEqual(expect.objectContaining({
+      t: "subscribe.ack",
+      topic,
+      afterSeq: 0,
+      streamEpoch: expect.stringMatching(/\S/),
+    }));
     expect(subscribeFrames).toContainEqual(expect.objectContaining({
       type: "developer.event",
       event: expect.objectContaining({

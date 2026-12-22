@@ -40,6 +40,9 @@ pub struct DeliveryRetention {
     pub dm_cleanup_on_delivery: bool,
     pub channel_subscriber_cap_hours: u32,
     pub thread_retention: HistoryWindow,
+    pub dm_retention: HistoryWindow,
+    pub topic_retention: HistoryWindow,
+    pub notification_retention: HistoryWindow,
     pub receipt_retention: HistoryWindow,
 }
 
@@ -49,6 +52,9 @@ impl Default for DeliveryRetention {
             dm_cleanup_on_delivery: true,
             channel_subscriber_cap_hours: 72,
             thread_retention: HistoryWindow::Permanent(Keep::Always),
+            dm_retention: HistoryWindow::Permanent(Keep::Always),
+            topic_retention: HistoryWindow::Permanent(Keep::Always),
+            notification_retention: HistoryWindow::Permanent(Keep::Always),
             receipt_retention: HistoryWindow::Permanent(Keep::Always),
         }
     }
@@ -104,6 +110,9 @@ impl Store {
             startup, dm_cleanup_on_delivery = config.dm_cleanup_on_delivery,
             channel_subscriber_cap_hours = config.channel_subscriber_cap_hours,
             thread_retention = ?config.thread_retention,
+            dm_retention = ?config.dm_retention,
+            topic_retention = ?config.topic_retention,
+            notification_retention = ?config.notification_retention,
             receipt_retention = ?config.receipt_retention,
             "history.retention.effective");
     }
@@ -180,6 +189,14 @@ pub async fn run_retention_sweep_once(
         store,
         config.thread_retention.cutoff(now),
         config.receipt_retention.cutoff(now),
+        batch_limit,
+    )
+    .await?;
+    let _non_thread_pruned = crate::repos::thread_history::prune_non_thread(
+        store,
+        config.dm_retention.cutoff(now),
+        config.topic_retention.cutoff(now),
+        config.notification_retention.cutoff(now),
         batch_limit,
     )
     .await?;
@@ -451,6 +468,7 @@ mod queue_tests {
                 channel_subscriber_cap_hours: 72,
                 thread_retention: HistoryWindow::Hours(NonZeroU32::new(24).unwrap()),
                 receipt_retention: HistoryWindow::Permanent(Keep::Always),
+                ..DeliveryRetention::default()
             },
             false,
         );

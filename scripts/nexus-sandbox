@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve real script path even when invoked through a symlink (e.g. ~/.local/bin/nexus-sandbox).
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+  TARGET="$(readlink "$SOURCE")"
+  if [[ "$TARGET" = /* ]]; then
+    SOURCE="$TARGET"
+  else
+    SOURCE="$DIR/$TARGET"
+  fi
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+
+# Resolve real OS user home via passwd (immune to isolated account $HOME overrides).
+REAL_HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+REAL_HOME="${REAL_HOME:-${HOME:-}}"
+
+pick_node() {
+  local cand major
+  if [ -n "${NEXUS_SANDBOX_NODE:-}" ] && [ -x "${NEXUS_SANDBOX_NODE}" ]; then
+    echo "${NEXUS_SANDBOX_NODE}"
+    return 0
+  fi
+  if command -v node >/dev/null 2>&1; then
+    cand="$(command -v node)"
+    major="$("$cand" -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+    if [ "${major:-0}" -ge 20 ] 2>/dev/null; then
+      echo "$cand"
+      return 0
+    fi
+  fi
+  if [ -n "$REAL_HOME" ] && [ -d "$REAL_HOME/.nvm/versions/node" ]; then
+    for cand in "$REAL_HOME"/.nvm/versions/node/v24.*/bin/node \
+                "$REAL_HOME"/.nvm/versions/node/v22.*/bin/node \
+                "$REAL_HOME"/.nvm/versions/node/v20.*/bin/node; do
+      if [ -x "$cand" ]; then
+        echo "$cand"
+        return 0
+      fi
+    done
+  fi
+  echo "nexus-sandbox: Node.js >= 20 required (set NEXUS_SANDBOX_NODE or install nvm Node 24)" >&2
+  return 1
+}
+
+NODE_BIN="$(pick_node)"
+export NEXUS_SANDBOX_NODE="$NODE_BIN"
+exec "$NODE_BIN" "$SCRIPT_DIR/lib/nexus-sandbox-cli.mjs" "$@"

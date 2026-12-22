@@ -9,6 +9,13 @@ export interface LocalHookHandlerManifest {
   passEnv: string[];
 }
 
+export interface HookMatchFilter {
+  /** Match when `message.metadata.origin` equals any listed value. */
+  metadataOrigin?: readonly string[];
+  /** Match when any listed key in `message.metadata` is strictly `true`. */
+  metadataBoolTrue?: readonly string[];
+}
+
 export interface HookManifest {
   version: 1;
   id: string;
@@ -18,6 +25,7 @@ export interface HookManifest {
   onFailure: HookFailurePolicy;
   enabled: boolean;
   manifestPath: string;
+  match?: HookMatchFilter;
   handler: LocalHookHandlerManifest;
 }
 

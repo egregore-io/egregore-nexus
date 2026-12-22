@@ -12,7 +12,7 @@ directory:
 
 ```bash
 RELEASE_VERSION=$(tr -d '\n' < VERSION)
-scripts/nexus-release-evidence \
+scripts/nexus-v010-release-evidence \
   --artifacts "output/v${RELEASE_VERSION}/artifacts" \
   --output "output/v${RELEASE_VERSION}/evidence" \
   --revision "$(git rev-parse HEAD)"

@@ -14,6 +14,8 @@ import {
 } from "../hooks/blockingOutboundGate";
 import { setGatewayBlockingGateStatus } from "../hooks/diagnostics";
 import type { HookVerdictStore } from "../store/repos/hookVerdicts";
+import { recordAgentSessionLiveEventSnapshot } from "../agui/agentSessionProjection";
+import type { GatewayStreamDb } from "../store/streamDb";
 
 const FANOUT_HOTCACHE_LANE_PREFIX = "fanout:";
 const GATE_HOTCACHE_LANE_PREFIX = "gate:";
@@ -104,11 +106,20 @@ export class SessionFanoutHub {
   private hotCache?: { store: HotCacheStore; consumer: HotCacheConsumerRunner };
   private outboundGate?: ActiveOutboundGate;
   private outboundPolicyConfigured = false;
+  private streamDb?: GatewayStreamDb;
 
   constructor(
     private readonly upstream: SessionUpstreamFactory = daemonSessionUpstream,
     private readonly ringLimit = 512,
-  ) {}
+    options: { streamDb?: GatewayStreamDb } = {},
+  ) {
+    this.streamDb = options.streamDb;
+  }
+
+  /** Configure an explicit `GatewayStreamDb` for single-writer upstream turn snapshot persistence. */
+  setStreamDb(streamDb?: GatewayStreamDb): void {
+    this.streamDb = streamDb;
+  }
 
   /**
    * Attach a shared HotCacheStore so agent outbound frames land raw-first in SQLite
@@ -319,6 +330,16 @@ export class SessionFanoutHub {
       state.droppedThrough.clear();
     }
     state.daemonBootId = frame.epoch;
+    // Persist coalesced turn snapshots ONCE upstream of fanout (never per viewer),
+    // covering both canonical `/api/v1/agent-sessions/:id/events` and noncanonical paths.
+    if (frame.lane === "agent") {
+      recordAgentSessionLiveEventSnapshot(sessionId, frame.event, {
+        streamDb: this.streamDb,
+        agentId: state.binding?.agentId ?? null,
+        daemonEpoch: frame.epoch,
+        seq: frame.id,
+      });
+    }
     state.ring.push(frame);
     if (state.ring.length > this.ringLimit) {
       const dropped = state.ring.splice(0, state.ring.length - this.ringLimit);

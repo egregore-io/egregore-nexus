@@ -487,30 +487,23 @@ export function assertNoEgregorePackages(runtimeDir, { forbidPythonWorker = fals
   return { ok: true, runtimeDir: root, forbidPythonWorker, violations: [] };
 }
 
-function resolveRecordingBinary(explicit, candidateBinary) {
-  const candidateSibling = candidateBinary
-    ? resolve(dirname(candidateBinary), "../plugins/pact-recorder/bin/nexus-pact-recorder")
-    : null;
-  for (const p of [explicit, process.env.NEXUS_RECORDING_BINARY, candidateSibling]) {
-    if (p && existsSync(p)) return resolve(p);
+// Only the candidate or an explicit provider can prove a candidate readback.
+// The baseline can have a worker even when the new runtime intentionally omits it.
+function recordingProvider(binary, python, candidateBinary) {
+  const requestedBinary = binary || process.env.NEXUS_RECORDING_BINARY;
+  const requestedPython = python || process.env.NEXUS_RECORDING_PYTHON;
+  assert.ok(!(requestedBinary && requestedPython), "choose one recording provider");
+  if (requestedBinary) return { binary: resolve(requestedBinary) };
+  if (requestedPython) return { python: resolve(requestedPython) };
+  if (!candidateBinary) return null;
+  const runtime = resolve(dirname(candidateBinary), "..");
+  const plugin = join(runtime, "plugins", "pact-recorder");
+  const worker = join(runtime, "recording-worker");
+  if (lstatSync(plugin, { throwIfNoEntry: false })) {
+    return { binary: join(plugin, "bin", "nexus-pact-recorder") };
   }
-  return null;
-}
-
-function resolveRecordingPython(explicit, candidateBinary, baselineBinary) {
-  const candidateSibling = candidateBinary
-    ? resolve(dirname(candidateBinary), "../recording-worker/bin/python")
-    : null;
-  const baselineSibling = baselineBinary
-    ? resolve(dirname(baselineBinary), "../recording-worker/bin/python")
-    : null;
-  for (const [path, isolated] of [
-    [explicit, true],
-    [process.env.NEXUS_RECORDING_PYTHON, true],
-    [candidateSibling, true],
-    [baselineSibling, false],
-  ]) {
-    if (path && existsSync(path)) return { python: path, isolated };
+  if (lstatSync(worker, { throwIfNoEntry: false })) {
+    return { python: join(worker, "bin", "python") };
   }
   return null;
 }
@@ -541,10 +534,18 @@ export async function verifyRecordingHistoryReadback({
   recordingBinary = null,
   recordingPython = null,
   candidateBinary = null,
-  baselineBinary = null,
   recorderSrcDir = null,
 } = {}) {
-  const resolvedBinary = resolveRecordingBinary(recordingBinary, candidateBinary);
+  const provider = recordingProvider(recordingBinary, recordingPython, candidateBinary);
+  const sourceRoot = process.env.PACT_RECORDER_ROOT;
+  if (!provider && !recorderSrcDir && !sourceRoot) {
+    return { mode: "absent", skipped: true, reason: "optional recorder absent" };
+  }
+  const resolvedBinary = provider?.binary;
+  if (provider) {
+    const file = provider.binary || provider.python;
+    assert.ok(existsSync(file), `recording provider missing: ${file}`);
+  }
   const canaryText = "zero-credit recording readback canary";
 
   if (resolvedBinary) {
@@ -636,10 +637,13 @@ export async function verifyRecordingHistoryReadback({
     }
   }
 
-  const resolved = resolveRecordingPython(recordingPython, candidateBinary, baselineBinary);
-  const resolvedPython = resolved?.python || null;
-  const repoRecorderSrc = recorderSrcDir || join(REPO_ROOT, "integrations/pact-recorder/src");
-  const useInstalledIsolated = Boolean(resolved?.isolated);
+  const resolvedPython = provider?.python;
+  const repoRecorderSrc = recorderSrcDir || resolve(sourceRoot || REPO_ROOT, "integrations/pact-recorder/src");
+  const useInstalledIsolated = Boolean(resolvedPython);
+  if (!resolvedPython) {
+    assert.ok(existsSync(join(repoRecorderSrc, "nexus_pact_recorder", "hook_codec.py")),
+      `recorder sources missing: ${repoRecorderSrc}`);
+  }
   const pythonBin = resolvedPython || "python3";
   const tmpRoot = mkdtempSync(join(tmpdir(), "nexus-zero-credit-recording-"));
   chmodSync(tmpRoot, 0o700);
@@ -721,7 +725,7 @@ export async function verifyRecordingHistoryReadback({
  *   Part A: Real baseline -> candidate daemon + proxy in-place upgrade on isolated home.
  *   Part B: Real harness CLIs (claude, codex, agy) + zstd Codex body through candidate
  *           nexus-proxy (standing instructions active) to strict local fake upstream.
- *   Part C: Recording write + saved-history readback (verifies fresh u64 created_at_ns
+ *   Part C: When present, recorder write + saved-history readback (verifies fresh u64 created_at_ns
  *           records decode cleanly and emit wire-safe string ns + safe int ms).
  */
 export async function runZeroCreditReleaseGate({
@@ -868,7 +872,7 @@ export async function runZeroCreditReleaseGate({
         env: cleanDaemonEnv(nexusHome, resolvedBaseProxy, daemonPort),
         stdio: ["ignore", "pipe", "pipe"],
       });
-      const firstRevision = await waitReady(nexusHome, 1);
+      const baselineReady = await waitReady(nexusHome, 1);
 
       const nativeDigest = createHash("sha256").update("zero-credit-gate").digest("hex");
       const defs = [
@@ -887,11 +891,11 @@ export async function runZeroCreditReleaseGate({
       });
       for (const r of defs) {
         const lres = await sendControl({
-          controlPort: firstRevision.marker.controlPort,
-          key: firstRevision.key,
-          grantId: firstRevision.cfg.grantId,
-          manifestDigest: firstRevision.cfg.manifestDigest,
-          instanceId: firstRevision.instanceId,
+          controlPort: baselineReady.marker.controlPort,
+          key: baselineReady.key,
+          grantId: baselineReady.cfg.grantId,
+          manifestDigest: baselineReady.cfg.manifestDigest,
+          instanceId: baselineReady.instanceId,
           coreEpoch: 1,
           operation: "launch",
           payload: {
@@ -904,13 +908,13 @@ export async function runZeroCreditReleaseGate({
             leaseExpiresAtMs: Date.now() + 60_000,
           },
         });
-        assert.equal(lres.status, 200, `v1 launch ${r.harness} failed: ${JSON.stringify(lres)}`);
+        assert.equal(lres.status, 200, `baselineReady launch ${r.harness} failed: ${JSON.stringify(lres)}`);
         const rres = await sendControl({
-          controlPort: firstRevision.marker.controlPort,
-          key: firstRevision.key,
-          grantId: firstRevision.cfg.grantId,
-          manifestDigest: firstRevision.cfg.manifestDigest,
-          instanceId: firstRevision.instanceId,
+          controlPort: baselineReady.marker.controlPort,
+          key: baselineReady.key,
+          grantId: baselineReady.cfg.grantId,
+          manifestDigest: baselineReady.cfg.manifestDigest,
+          instanceId: baselineReady.instanceId,
           coreEpoch: 1,
           operation: "renew",
           payload: {
@@ -920,7 +924,7 @@ export async function runZeroCreditReleaseGate({
             leaseExpiresAtMs: Date.now() + 60_000,
           },
         });
-        assert.equal(rres.status, 200, `v1 renew ${r.harness} failed: ${JSON.stringify(rres)}`);
+        assert.equal(rres.status, 200, `baselineReady renew ${r.harness} failed: ${JSON.stringify(rres)}`);
       }
 
       await stopDaemon(d1);
@@ -930,19 +934,19 @@ export async function runZeroCreditReleaseGate({
         env: cleanDaemonEnv(nexusHome, resolvedProxyDir, daemonPort),
         stdio: ["ignore", "pipe", "pipe"],
       });
-      const secondRevision = await waitReady(nexusHome, 2);
+      const candidateReady = await waitReady(nexusHome, 2);
 
-      assert.equal(secondRevision.marker.grantId, firstRevision.marker.grantId, "upgrade must preserve grantId");
-      assert.equal(secondRevision.marker.modelPort, firstRevision.marker.modelPort, "upgrade must preserve modelPort");
-      assert.equal(secondRevision.marker.controlPort, firstRevision.marker.controlPort, "upgrade must preserve controlPort");
+      assert.equal(candidateReady.marker.grantId, baselineReady.marker.grantId, "upgrade must preserve grantId");
+      assert.equal(candidateReady.marker.modelPort, baselineReady.marker.modelPort, "upgrade must preserve modelPort");
+      assert.equal(candidateReady.marker.controlPort, baselineReady.marker.controlPort, "upgrade must preserve controlPort");
 
       for (const r of defs) {
         const rebindRes = await sendControl({
-          controlPort: secondRevision.marker.controlPort,
-          key: secondRevision.key,
-          grantId: secondRevision.cfg.grantId,
-          manifestDigest: secondRevision.cfg.manifestDigest,
-          instanceId: secondRevision.instanceId,
+          controlPort: candidateReady.marker.controlPort,
+          key: candidateReady.key,
+          grantId: candidateReady.cfg.grantId,
+          manifestDigest: candidateReady.cfg.manifestDigest,
+          instanceId: candidateReady.instanceId,
           coreEpoch: 2,
           operation: "rebind",
           payload: {
@@ -955,7 +959,7 @@ export async function runZeroCreditReleaseGate({
             firstRequestWitnessId: null,
           },
         });
-        assert.equal(rebindRes.status, 200, `v2 rebind ${r.harness} failed: ${JSON.stringify(rebindRes)}`);
+        assert.equal(rebindRes.status, 200, `candidateReady rebind ${r.harness} failed: ${JSON.stringify(rebindRes)}`);
       }
       report.upgradePreservedPortAndGrant = true;
     } finally {
@@ -1126,8 +1130,17 @@ export async function runZeroCreditReleaseGate({
       recordingBinary,
       recordingPython,
       candidateBinary,
-      baselineBinary,
     });
+    if (checkedRegistryCapabilities) {
+      const { plugins } = JSON.parse(readFileSync(checkedRegistryCapabilities.registryPath, "utf8"));
+      const enabledRecorder = Object.values(plugins).some(
+        plugin => plugin?.state === "enabled" && plugin.manifest?.capabilities?.includes("recording.pact"),
+      );
+      if (enabledRecorder) {
+        assert.equal(report.recordingHistoryReadback.mode, "rust_pactree_roundtrip",
+          "enabled recorder requires a real readback, pass --recording-binary with the installed binary");
+      }
+    }
     const noEgregoreTarget =
       assertNoEgregoreIn ||
       (report.recordingHistoryReadback.mode === "rust_pactree_roundtrip" && candidateBinary
@@ -1135,7 +1148,7 @@ export async function runZeroCreditReleaseGate({
         : null);
     if (noEgregoreTarget) {
       report.noEgregorePackages = assertNoEgregorePackages(noEgregoreTarget, {
-        forbidPythonWorker: report.recordingHistoryReadback.mode === "rust_pactree_roundtrip",
+        forbidPythonWorker: ["absent", "rust_pactree_roundtrip"].includes(report.recordingHistoryReadback.mode),
       });
     }
   } finally {
@@ -1158,6 +1171,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const candidateBinary = getArg("--binary") || process.env.NEXUS_BIN || null;
   const baselineBinary = getArg("--baseline-binary") || null;
   const proxyDir = getArg("--proxy-dir") || null;
+  for (const flag of ["--recording-binary", "--recording-python"]) {
+    if (args.includes(flag) && (!getArg(flag) || getArg(flag).startsWith("--"))) {
+      throw new Error(`${flag} requires a path`);
+    }
+  }
   const recordingBinary = getArg("--recording-binary") || null;
   const recordingPython = getArg("--recording-python") || null;
   const registryHome = getArg("--registry-home") || process.env.NEXUS_RELEASE_GATE_REGISTRY_HOME || null;

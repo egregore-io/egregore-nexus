@@ -104,6 +104,24 @@ export interface GatewayPushEvents {
     handler: (payload: DaemonSessionModelStatePayload) => void | Promise<void>,
   ): () => void;
   notifyDaemonModelState(payload: DaemonSessionModelStatePayload): void;
+  registerMcpHubChangedHandler(
+    handler: (payload: {
+      scope: string;
+      revision?: number;
+      agentId?: string;
+      op: string;
+    }) => void | Promise<void>,
+  ): () => void;
+  notifyMcpHubChanged(payload: {
+    scope: string;
+    revision?: number;
+    agentId?: string;
+    op: string;
+  }): void;
+  registerPluginChangedHandler(
+    handler: (payload: { plugin: string; active: boolean }) => void | Promise<void>,
+  ): () => void;
+  notifyPluginChanged(payload: { plugin: string; active: boolean }): void;
 }
 
 export function canonicalJsonFingerprint(value: unknown): string;

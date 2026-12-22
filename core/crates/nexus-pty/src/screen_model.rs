@@ -154,6 +154,7 @@ pub struct ScreenModelBackend {
     /// Canonical committed output, published under the same lock as parser application/seed.
     /// Cleared (`None`) when `read_screen` exits so attached viewers observe `RecvError::Closed`.
     viewer_output: Mutex<Option<broadcast::Sender<Vec<u8>>>>,
+    output_notify: std::sync::RwLock<Option<Arc<Notify>>>,
     output_coherent: AtomicBool,
     consumer_epoch: Mutex<Option<Arc<LosslessConsumerEpoch>>>,
     parser_faulted: AtomicBool,
@@ -417,6 +418,7 @@ impl ScreenModelBackend {
             inner,
             parsers: Mutex::new(initial_parsers),
             viewer_output: Mutex::new(Some(viewer_output)),
+            output_notify: std::sync::RwLock::new(None),
             output_coherent: AtomicBool::new(initial_coherent),
             consumer_epoch: Mutex::new(initial_epoch),
             parser_faulted: AtomicBool::new(initial_parser_faulted),
@@ -473,6 +475,17 @@ impl ScreenModelBackend {
             .and_then(|tx| tx.as_ref().map(broadcast::Sender::subscribe))
     }
 
+    /// Register an event-driven wakeup notifier invoked whenever new PTY output commits to this
+    /// screen model (e.g. sign-in screen detection and prompt-return resolution).
+    pub fn set_output_notify(&self, notify: Arc<Notify>) {
+        if let Ok(mut guard) = self.output_notify.write() {
+            if guard.as_ref().is_some_and(|existing| Arc::ptr_eq(existing, &notify)) {
+                return;
+            }
+            *guard = Some(notify);
+        }
+    }
+
     fn send_viewer_output(&self, bytes: Vec<u8>) {
         if bytes.is_empty() {
             return;
@@ -480,6 +493,11 @@ impl ScreenModelBackend {
         if let Ok(tx) = self.viewer_output.lock() {
             if let Some(sender) = tx.as_ref() {
                 let _ = sender.send(bytes);
+            }
+        }
+        if let Ok(guard) = self.output_notify.read() {
+            if let Some(notify) = guard.as_ref() {
+                notify.notify_one();
             }
         }
     }
@@ -756,6 +774,11 @@ impl ScreenModelBackend {
     pub fn draft_panes_for(&self, strategy: TuiSubmitStrategy) -> (String, String) {
         self.input_screen(|model| model.draft_panes(Some(strategy)))
             .unwrap_or_default()
+    }
+
+    /// Capture both panes only when the coherent input screen is available.
+    pub fn draft_panes_for_input(&self, strategy: TuiSubmitStrategy) -> Option<(String, String)> {
+        self.input_screen(|model| model.draft_panes(Some(strategy)))
     }
 
     /// Verify the current screen grants the harness's composer keyboard ownership.
@@ -1107,6 +1130,34 @@ impl ScreenModelBackend {
         self.begin_automated_delivery_write(bytes, expected_mux_viewer_seq)
             .wait()
             .await
+    }
+
+    /// Issue a non-destructive 1-column width nudge (`cols - 1` -> `cols`) so an idle headed
+    /// TUI (such as Antigravity after a daemon restart) receives SIGWINCH and repaints its
+    /// focused composer cursor. Serializes against `self.size` so concurrent viewer resizes
+    /// are preserved, and never invalidates a coherent lossless-epoch screen model.
+    pub async fn nudge_composer_redraw(&self) -> Result<(), String> {
+        let (orig_cols, orig_rows, nudge_cols) = {
+            let size = self.size.lock().unwrap();
+            let (cols, rows) = *size;
+            let nudge_cols = if cols > 2 { cols - 1 } else { cols + 1 };
+            self.inner.resize(nudge_cols, rows)?;
+            self.nudged_width.store(true, Ordering::Release);
+            (cols, rows, nudge_cols)
+        };
+        tokio::time::sleep(RESIZE_NUDGE).await;
+        let mut size = self.size.lock().unwrap();
+        let current = *size;
+        let (target_cols, target_rows) = if current == (nudge_cols, orig_rows)
+            || current == (orig_cols, orig_rows)
+        {
+            *size = (orig_cols, orig_rows);
+            (orig_cols, orig_rows)
+        } else {
+            current
+        };
+        self.nudged_width.store(false, Ordering::Release);
+        self.inner.resize(target_cols, target_rows)
     }
 }
 

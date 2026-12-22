@@ -951,4 +951,454 @@ describe("projection cutover parity, restart/rollback, and pending-work reconcil
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("throws loudly on missing required gateway_after_commit_obligations and drains keyset pages past <500 byte truncation and startup failed-obligation retries", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nexus-t1868-r4-obligations-"));
+    const sqlitePath = join(dir, "durable.db");
+    const streamDb = new GatewayStreamDb({ dbPath: join(dir, "stream.db") });
+
+    const openAdapter = (opts: {
+      maxObligationPageRows?: number;
+      failFirstObligationSelect?: boolean;
+    } = {}) => {
+      const nativeDb = new DatabaseSync(sqlitePath);
+      const toSqliteParams = (params?: readonly PluginSqlParam[]): Array<string | number | Uint8Array | null> =>
+        (params ?? []).map((p) => (typeof p === "boolean" ? (p ? 1 : 0) : p));
+      let selectPageCalls = 0;
+      let failedOnce = false;
+      const fakePluginDb = {
+        async query(sql: string, params?: readonly PluginSqlParam[]): Promise<PluginQueryResult> {
+          if (
+            opts.failFirstObligationSelect
+            && !failedOnce
+            && /FROM\s+gateway_after_commit_obligations/i.test(sql)
+            && /ORDER BY created_at,\s*seq,\s*event_id/i.test(sql)
+          ) {
+            failedOnce = true;
+            throw new Error("SQLITE_BUSY: transient startup drain error");
+          }
+          const stmt = nativeDb.prepare(sql);
+          let rawRows = stmt.all(...toSqliteParams(params)) as Array<Record<string, unknown>>;
+          let truncated = false;
+          if (
+            opts.maxObligationPageRows
+            && /FROM\s+gateway_after_commit_obligations/i.test(sql)
+            && /ORDER BY created_at,\s*seq,\s*event_id/i.test(sql)
+          ) {
+            selectPageCalls += 1;
+            if (rawRows.length > opts.maxObligationPageRows) {
+              rawRows = rawRows.slice(0, opts.maxObligationPageRows);
+              truncated = true;
+            }
+          }
+          const columns = rawRows.length > 0 ? Object.keys(rawRows[0]!) : [];
+          return {
+            columns,
+            rows: rawRows.map((row) => columns.map((c) => row[c] ?? null)),
+            truncated,
+          };
+        },
+        async execute(sql: string, params?: readonly PluginSqlParam[]): Promise<PluginBatchResult> {
+          const res = nativeDb.prepare(sql).run(...toSqliteParams(params));
+          const changes = Number(res.changes ?? 0);
+          return { totalChanges: changes, statementChanges: [changes], elapsedMs: 1 };
+        },
+        async batch(statements: readonly PluginSqlStatement[]): Promise<PluginBatchResult> {
+          const statementChanges: number[] = [];
+          nativeDb.exec("BEGIN IMMEDIATE");
+          try {
+            for (const s of statements) {
+              const res = nativeDb.prepare(s.sql).run(...toSqliteParams(s.params));
+              statementChanges.push(Number(res.changes ?? 0));
+            }
+            nativeDb.exec("COMMIT");
+          } catch (err) {
+            nativeDb.exec("ROLLBACK");
+            throw err;
+          }
+          return {
+            totalChanges: statementChanges.reduce((a, b) => a + b, 0),
+            statementChanges,
+            elapsedMs: 1,
+          };
+        },
+      } as unknown as GatewayPluginDbClient;
+      const client = createPluginDbClientAdapter(fakePluginDb);
+      bindGatewayStreamDb(client, streamDb);
+      return {
+        client,
+        getSelectPageCalls: () => selectPageCalls,
+        close: () => nativeDb.close(),
+      };
+    };
+
+    try {
+      // 1. Seed 5 durable obligations (3 pending + 2 failed at the tail) and simulate
+      // plugin_db.rs 1 MiB page truncation returning at most 2 rows when LIMIT 500 is requested.
+      const run1 = openAdapter({ maxObligationPageRows: 2 });
+      try {
+        await bootstrapGatewayCutoverTestDb(run1.client);
+        for (let i = 1; i <= 5; i += 1) {
+          const state = i >= 4 ? "failed" : "pending";
+          const ev: CanonicalProjectionEvent = {
+            eventId: `ev_ob_${i}`,
+            daemonEpoch: "ep-r4",
+            seq: i,
+            occurredAt: 1_780_000_000_000 + i,
+            kind: "message.accepted",
+            version: 1,
+            payload: {
+              messageId: `msg_ob_${i}`,
+              kind: "dm",
+              body: "x".repeat(64),
+              provenance: { from: "a_alpha", kind: "agent", locality: "local" },
+              to: "a_bravo",
+              createdAt: 1_780_000_000_000 + i,
+            },
+          };
+          await run1.client.execute({
+            sql: `INSERT INTO gateway_after_commit_obligations (
+                    event_id, daemon_epoch, seq, kind, message_id, event_json,
+                    state, attempts, last_error, created_at, updated_at
+                  ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?)`,
+            args: [
+              ev.eventId,
+              ev.daemonEpoch,
+              ev.seq,
+              ev.kind,
+              `msg_ob_${i}`,
+              JSON.stringify(ev),
+              state,
+              ev.occurredAt,
+              ev.occurredAt,
+            ],
+          });
+        }
+
+        const handledIds: string[] = [];
+        const consumer = new GatewayProjectionConsumer(
+          run1.client,
+          { ack: vi.fn() },
+          {
+            afterCommit: async (ev) => {
+              handledIds.push(ev.eventId);
+            },
+          },
+        );
+        const drainSummary = await consumer.drainDurableObligations({ includeFailed: true });
+        expect(drainSummary.pendingCount).toBe(0);
+        expect(drainSummary.failedCount).toBe(0);
+        expect(handledIds).toEqual(["ev_ob_1", "ev_ob_2", "ev_ob_3", "ev_ob_4", "ev_ob_5"]);
+        expect(run1.getSelectPageCalls()).toBeGreaterThanOrEqual(3);
+      } finally {
+        run1.close();
+      }
+
+      // 2. Startup retry in GatewayProjectionService: seed 1 failed obligation, fail the first
+      // startup drain attempt transiently, then verify pump() still drains failed obligations!
+      const run2 = openAdapter({ failFirstObligationSelect: true });
+      try {
+        const retryEv: CanonicalProjectionEvent = {
+          eventId: "ev_retry_failed",
+          daemonEpoch: "ep-r4",
+          seq: 9,
+          occurredAt: 1_780_000_009_000,
+          kind: "message.accepted",
+          version: 1,
+          payload: {
+            messageId: "msg_retry_failed",
+            kind: "dm",
+            body: "retry me",
+            provenance: { from: "a_alpha", kind: "agent", locality: "local" },
+            to: "a_bravo",
+            createdAt: 1_780_000_009_000,
+          },
+        };
+        await run2.client.execute({
+          sql: `INSERT INTO gateway_after_commit_obligations (
+                  event_id, daemon_epoch, seq, kind, message_id, event_json,
+                  state, attempts, last_error, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'failed', 1, 'storage_busy', ?, ?)`,
+          args: [
+            retryEv.eventId,
+            retryEv.daemonEpoch,
+            retryEv.seq,
+            retryEv.kind,
+            "msg_retry_failed",
+            JSON.stringify(retryEv),
+            retryEv.occurredAt,
+            retryEv.occurredAt,
+          ],
+        });
+
+        const retriedIds: string[] = [];
+        const service = new GatewayProjectionService(
+          run2.client,
+          {
+            ready: Promise.resolve(),
+            close() {},
+            subscribeProjections() {
+              return () => {};
+            },
+            ackProjection() {},
+          },
+          undefined,
+          {
+            retryInitialDelayMs: 10,
+            retryMaxDelayMs: 20,
+            reconcileIntervalMs: 60_000,
+            enableRetention: false,
+            afterReceipt: async (ev) => {
+              retriedIds.push(ev.eventId);
+            },
+          },
+        );
+        await service.start();
+        await new Promise((r) => setTimeout(r, 80));
+        await service.close();
+        expect(retriedIds).toEqual(["ev_retry_failed"]);
+
+        // 3. Missing REQUIRED gateway_after_commit_obligations must throw loudly (never silently ACK),
+        // including on duplicate replay of an already-applied message.accepted event!
+        const ackSpy = vi.fn();
+        const dupFrame = {
+          t: "projection" as const,
+          event: {
+            eventId: "msg:msg_missing_ob_dup",
+            daemonEpoch: "ep-r4",
+            seq: 1,
+            occurredAt: 1_780_000_010_000,
+            kind: "message.accepted" as const,
+            version: 1,
+            payload: {
+              messageId: "msg_missing_ob_dup",
+              scope: "dm",
+              toName: "bravo",
+              fromName: "alpha",
+              body: "must fail closed",
+              createdAt: 1_780_000_010_000,
+            },
+          },
+        };
+        const strictConsumer = new GatewayProjectionConsumer(
+          run2.client,
+          { ack: ackSpy },
+          { afterCommit: async () => {} },
+        );
+        // First apply commits cursor seq=1 while table exists.
+        await strictConsumer.handleFrame(dupFrame);
+        expect(ackSpy).toHaveBeenCalledTimes(1);
+
+        // Now drop REQUIRED gateway_after_commit_obligations: sync, drain, duplicate replay, AND
+        // fresh apply must ALL throw loudly (never silently ACK!).
+        await run2.client.execute("DROP TABLE gateway_after_commit_obligations");
+        await expect(strictConsumer.syncDurableObligations()).rejects.toThrow(/no such table/i);
+        await expect(strictConsumer.drainDurableObligations()).rejects.toThrow(/no such table/i);
+        await expect(strictConsumer.handleFrame(dupFrame)).rejects.toThrow(/no such table/i);
+        await expect(
+          strictConsumer.handleFrame({
+            t: "projection",
+            event: {
+              ...dupFrame.event,
+              eventId: "msg:msg_missing_ob_fresh",
+              seq: 2,
+              payload: { ...dupFrame.event.payload, messageId: "msg_missing_ob_fresh" },
+            },
+          }),
+        ).rejects.toThrow(/no such table/i);
+        expect(ackSpy).toHaveBeenCalledTimes(1);
+      } finally {
+        run2.close();
+      }
+    } finally {
+      streamDb.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("separates obligation DELETE and UPDATE persistence failures from callback failures on both normal and startup paths without ACKing", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "nexus-t1868-r5-obligation-faults-"));
+    const sqlitePath = join(dir, "durable.db");
+    const streamDb = new GatewayStreamDb({ dbPath: join(dir, "stream.db") });
+
+    const openFaultyAdapter = (faults: {
+      failDelete?: () => boolean;
+      failUpdate?: () => boolean;
+    }) => {
+      const nativeDb = new DatabaseSync(sqlitePath);
+      const toSqliteParams = (params?: readonly PluginSqlParam[]): Array<string | number | Uint8Array | null> =>
+        (params ?? []).map((p) => (typeof p === "boolean" ? (p ? 1 : 0) : p));
+      const fakePluginDb = {
+        async query(sql: string, params?: readonly PluginSqlParam[]): Promise<PluginQueryResult> {
+          const stmt = nativeDb.prepare(sql);
+          const rawRows = stmt.all(...toSqliteParams(params)) as Array<Record<string, unknown>>;
+          const columns = rawRows.length > 0 ? Object.keys(rawRows[0]!) : [];
+          return {
+            columns,
+            rows: rawRows.map((row) => columns.map((c) => row[c] ?? null)),
+            truncated: false,
+          };
+        },
+        async execute(sql: string, params?: readonly PluginSqlParam[]): Promise<PluginBatchResult> {
+          if (/DELETE\s+FROM\s+gateway_after_commit_obligations/i.test(sql) && faults.failDelete?.()) {
+            throw new Error("disk I/O error on obligation DELETE");
+          }
+          if (/UPDATE\s+gateway_after_commit_obligations/i.test(sql) && faults.failUpdate?.()) {
+            throw new Error("disk I/O error on obligation UPDATE");
+          }
+          const res = nativeDb.prepare(sql).run(...toSqliteParams(params));
+          const changes = Number(res.changes ?? 0);
+          return { totalChanges: changes, statementChanges: [changes], elapsedMs: 1 };
+        },
+        async batch(statements: readonly PluginSqlStatement[]): Promise<PluginBatchResult> {
+          const statementChanges: number[] = [];
+          nativeDb.exec("BEGIN IMMEDIATE");
+          try {
+            for (const s of statements) {
+              const res = nativeDb.prepare(s.sql).run(...toSqliteParams(s.params));
+              statementChanges.push(Number(res.changes ?? 0));
+            }
+            nativeDb.exec("COMMIT");
+          } catch (err) {
+            nativeDb.exec("ROLLBACK");
+            throw err;
+          }
+          return {
+            totalChanges: statementChanges.reduce((a, b) => a + b, 0),
+            statementChanges,
+            elapsedMs: 1,
+          };
+        },
+      } as unknown as GatewayPluginDbClient;
+      const client = createPluginDbClientAdapter(fakePluginDb);
+      bindGatewayStreamDb(client, streamDb);
+      return { client, close: () => nativeDb.close() };
+    };
+
+    try {
+      let failDelete = false;
+      let failUpdate = false;
+      const run = openFaultyAdapter({
+        failDelete: () => failDelete,
+        failUpdate: () => failUpdate,
+      });
+      try {
+        await bootstrapGatewayCutoverTestDb(run.client);
+
+        // A. Normal path: callback succeeds, obligation DELETE fails -> MUST NOT classify as callback
+        // failure, MUST throw without ACKing, and MUST settle cleanly once fault clears.
+        const ackNormalDelete = vi.fn();
+        const normalDeleteConsumer = new GatewayProjectionConsumer(
+          run.client,
+          { ack: ackNormalDelete },
+          { afterCommit: async () => {} },
+        );
+        const frame1 = {
+          t: "projection" as const,
+          event: {
+            eventId: "msg:r5_normal_del",
+            daemonEpoch: "ep-r5",
+            seq: 1,
+            occurredAt: 1_780_000_100_000,
+            kind: "message.accepted" as const,
+            version: 1,
+            payload: {
+              messageId: "r5_normal_del",
+              scope: "dm",
+              toName: "bravo",
+              fromName: "alpha",
+              body: "normal delete fault",
+              createdAt: 1_780_000_100_000,
+            },
+          },
+        };
+        failDelete = true;
+        await expect(normalDeleteConsumer.handleFrame(frame1)).rejects.toThrow(/obligation DELETE/);
+        expect(ackNormalDelete).not.toHaveBeenCalled();
+        expect(normalDeleteConsumer.diagnostics().skippedAfterCommit).toBe(0);
+        expect((await normalDeleteConsumer.syncDurableObligations()).pendingCount).toBe(1);
+
+        // Fault clears -> retry succeeds and ACKs cleanly.
+        failDelete = false;
+        await normalDeleteConsumer.handleFrame(frame1);
+        expect(ackNormalDelete).toHaveBeenCalledTimes(1);
+        expect((await normalDeleteConsumer.syncDurableObligations()).pendingCount).toBe(0);
+
+        // B. Normal path: callback fails non-transiently AND obligation UPDATE fails -> MUST NOT
+        // swallow UPDATE error or ACK; MUST throw so caller backs off!
+        const ackNormalUpdate = vi.fn();
+        const normalUpdateConsumer = new GatewayProjectionConsumer(
+          run.client,
+          { ack: ackNormalUpdate },
+          {
+            afterCommit: async () => {
+              throw new Error("non-transient callback bug");
+            },
+          },
+        );
+        const frame2 = {
+          t: "projection" as const,
+          event: {
+            eventId: "msg:r5_normal_upd",
+            daemonEpoch: "ep-r5",
+            seq: 2,
+            occurredAt: 1_780_000_101_000,
+            kind: "message.accepted" as const,
+            version: 1,
+            payload: {
+              messageId: "r5_normal_upd",
+              scope: "dm",
+              toName: "bravo",
+              fromName: "alpha",
+              body: "normal update fault",
+              createdAt: 1_780_000_101_000,
+            },
+          },
+        };
+        failUpdate = true;
+        await expect(normalUpdateConsumer.handleFrame(frame2)).rejects.toThrow(/obligation UPDATE/);
+        expect(ackNormalUpdate).not.toHaveBeenCalled();
+        expect((await normalUpdateConsumer.syncDurableObligations()).pendingCount).toBe(1);
+
+        // C. Startup path (`drainDurableObligations`): fault-inject BOTH DELETE failure (when callback
+        // succeeds) AND UPDATE failure (when callback fails non-transiently) -> BOTH must throw and
+        // retain pending ownership without misclassifying or swallowing!
+        failUpdate = false;
+        const startupDeleteConsumer = new GatewayProjectionConsumer(
+          run.client,
+          { ack: vi.fn() },
+          { afterCommit: async () => {} },
+        );
+        failDelete = true;
+        await expect(startupDeleteConsumer.drainDurableObligations({ includeFailed: true })).rejects.toThrow(/obligation DELETE/);
+        expect(startupDeleteConsumer.diagnostics().skippedAfterCommit).toBe(0);
+        expect((await startupDeleteConsumer.syncDurableObligations()).pendingCount).toBe(1);
+
+        failDelete = false;
+        const startupUpdateConsumer = new GatewayProjectionConsumer(
+          run.client,
+          { ack: vi.fn() },
+          {
+            afterCommit: async () => {
+              throw new Error("startup non-transient callback bug");
+            },
+          },
+        );
+        failUpdate = true;
+        await expect(startupUpdateConsumer.drainDurableObligations({ includeFailed: true })).rejects.toThrow(/obligation UPDATE/);
+        expect((await startupUpdateConsumer.syncDurableObligations()).pendingCount).toBe(1);
+
+        // Once UPDATE succeeds, obligation transitions durably to state='failed'.
+        failUpdate = false;
+        const failedSummary = await startupUpdateConsumer.drainDurableObligations({ includeFailed: false });
+        expect(failedSummary.pendingCount).toBe(0);
+        expect(failedSummary.failedCount).toBe(1);
+      } finally {
+        run.close();
+      }
+    } finally {
+      streamDb.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
 });

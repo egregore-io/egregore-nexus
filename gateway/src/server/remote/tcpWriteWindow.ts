@@ -1,4 +1,8 @@
-import { MAX_TCP_TUNNEL_CHUNK_BYTES, TCP_WRITE_WINDOW } from "./tunnelProtocol";
+import {
+  MAX_TCP_TUNNEL_CHUNK_BYTES,
+  TCP_WRITE_WINDOW,
+  TUNNEL_BACKPRESSURE_POLL_MS,
+} from "./tunnelProtocol";
 
 // One suspended Duplex write, never a second queue. Other multiplexed
 // streams, control frames and the reverse direction can keep flowing.
@@ -12,7 +16,7 @@ export class TcpWriteWindow {
 
   constructor(
     private readonly send: (data: Buffer) => void,
-    private readonly writable: () => boolean,
+    private readonly writable: (nextChunkBytes?: number) => boolean,
     private readonly stalled: () => void,
   ) {}
 
@@ -21,21 +25,23 @@ export class TcpWriteWindow {
     const pump = () => {
       while (offset < data.length) {
         const credit = TCP_WRITE_WINDOW - (this.sent - this.confirmed);
-        if (!credit || !this.writable()) {
+        const nextSize = credit
+          ? Math.min(credit, data.length - offset, MAX_TCP_TUNNEL_CHUNK_BYTES)
+          : 0;
+        if (!credit || !this.writable(nextSize)) {
           this.resume = pump;
           this.release = done;
           this.deadline ??= setTimeout(() => this.stalled(), 30_000);
           this.deadline.unref();
           if (credit) {
-            this.retry = setTimeout(pump, 20);
+            this.retry = setTimeout(pump, TUNNEL_BACKPRESSURE_POLL_MS);
             this.retry.unref();
           }
           return;
         }
-        const size = Math.min(credit, data.length - offset, MAX_TCP_TUNNEL_CHUNK_BYTES);
-        this.sent += size;
-        this.send(data.subarray(offset, offset + size));
-        offset += size;
+        this.sent += nextSize;
+        this.send(data.subarray(offset, offset + nextSize));
+        offset += nextSize;
       }
       this.clear();
       done();

@@ -35,8 +35,8 @@ fn preservation_codex_launch_config_keeps_user_inline_settings() {
     let hooks = config["hooks"]["SessionStart"].as_array().unwrap();
     assert_eq!(hooks.len(), 2);
     assert_eq!(hooks[0], caller["hooks"]["SessionStart"][0]);
-    let expected_script = std::fs::canonicalize(root.join(".nexus/bootstrap-register.sh"))
-        .unwrap_or_else(|_| root.join(".nexus/bootstrap-register.sh"));
+    let raw_script = nexus_harness_codex::skill::shared_bootstrap_script_path();
+    let expected_script = std::fs::canonicalize(&raw_script).unwrap_or(raw_script);
     let expected_cmd = format!(
         "[ ! -x '{}' ] || '{}'",
         expected_script.display(),
@@ -47,7 +47,21 @@ fn preservation_codex_launch_config_keeps_user_inline_settings() {
         .as_str()
         .unwrap()
         .contains("./.nexus/bootstrap-register.sh"));
-    assert!(!root.join(".codex/hooks.json").exists());
+    assert!(!root.join(".codex").exists());
+    assert!(!root.join(".nexus").exists());
+    let codex_home = adapter
+        .command()
+        .env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "CODEX_HOME")
+        .map(|(_, v)| std::path::PathBuf::from(v))
+        .expect("CodexAdapter::new must wire synthetic CODEX_HOME for skill discovery");
+    assert!(
+        codex_home.join("skills/nexus-bus/SKILL.md").exists(),
+        "synthetic CODEX_HOME must expose nexus-bus skill at {}",
+        codex_home.display()
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 

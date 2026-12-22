@@ -204,6 +204,8 @@ fn representative_dm_and_thread_frames_are_smaller_and_accept_legacy_nulls() {
             kind: Kind::Agent,
             locality: Default::default(),
             access: None,
+            via: None,
+            node: None,
             thread: provenance_thread,
             topic: None,
             stamp: None,

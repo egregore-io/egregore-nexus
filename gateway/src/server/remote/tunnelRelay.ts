@@ -13,6 +13,7 @@ import WebSocket, { WebSocketServer, type RawData } from "ws";
 import { computeSpkiFingerprint, verifyNodeStatement } from "../peer/nodeIdentity";
 import { authenticatePeerRelayMember } from "../peer/store";
 import { startLensHeartbeat } from "./lensHeartbeat";
+import { RelayBusHub } from "./relayBus";
 import { endAfterDrain } from "./responseDrain";
 import { MAX_CLIENT_HELLO_BYTES, parseTlsClientHello } from "./tlsSni";
 import {
@@ -35,6 +36,11 @@ import {
   MAX_STREAM_BUFFER_BYTES,
   MAX_TCP_TUNNEL_CHUNK_BYTES,
   TCP_ACK_INTERVAL,
+  TUNNEL_BACKPRESSURE_POLL_MS,
+  TUNNEL_INTERACTIVE_CHUNK_BYTES,
+  TUNNEL_WS_BULK_HIGH_WATER_BYTES,
+  TUNNEL_WS_BULK_LOW_WATER_BYTES,
+  TUNNEL_WS_INTERACTIVE_HIGH_WATER_BYTES,
   MAX_TUNNEL_CHUNK_BYTES,
   MAX_TUNNEL_FRAME_BYTES,
   parseTunnelFrame,
@@ -159,6 +165,7 @@ export class TunnelRelay {
   private refusedCount = 0;
   private failedCount = 0;
   private sweepTimer?: ReturnType<typeof setInterval>;
+  private readonly relayBus?: RelayBusHub;
   private stopped = false;
 
   constructor(options: TunnelRelayOptions) {
@@ -198,7 +205,26 @@ export class TunnelRelay {
         noServer: true,
         maxPayload: MAX_TUNNEL_FRAME_BYTES,
       });
+      this.relayBus = new RelayBusHub({
+        db: this.getDb,
+        enabled: true,
+        requireToken: this.requireToken,
+        authTimeoutMs: this.authTimeoutMs,
+      });
     }
+  }
+
+  async handleRelayBusUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
+    if (!this.relayBus) {
+      socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    await this.relayBus.handleUpgrade(req, socket, head);
+  }
+
+  revokeMember(memberId: string): void {
+    this.relayBus?.revokeMember(memberId);
   }
 
   async start(): Promise<void> {
@@ -261,6 +287,7 @@ export class TunnelRelay {
       this.clientWss
         ? new Promise<void>((resolve) => this.clientWss!.close(() => resolve()))
         : Promise.resolve(),
+      this.relayBus ? this.relayBus.stop() : Promise.resolve(),
     ]);
   }
 
@@ -701,6 +728,9 @@ export class TunnelRelay {
   }
 
   private onTunnelControlSocket(ws: WebSocket, upgradeReq: IncomingMessage): void {
+    // Disable Nagle on the relay <-> desktop tunnel WebSocket TCP socket.
+    const rawSocket = (ws as WebSocket & { _socket?: { setNoDelay?: (noDelay?: boolean) => void } })._socket;
+    rawSocket?.setNoDelay?.(true);
     this.pendingAuthSockets.add(ws);
     const nonce = randomBytes(24).toString("base64url");
     let registeredTunnel: ActiveTunnel | undefined;
@@ -995,6 +1025,9 @@ export class TunnelRelay {
       socket.destroy();
       return;
     }
+    // Disable Nagle on the phone <-> relay SNI TCP socket so TLS ClientHello/ServerHello
+    // and small interactive Lens WebSocket frames flush immediately.
+    socket.setNoDelay(true);
     this.pendingSniSockets.add(socket);
 
     const chunks: Buffer[] = [];
@@ -1063,9 +1096,24 @@ export class TunnelRelay {
       const streamId = randomUUID();
       const remoteIp = socket.remoteAddress ?? "unknown";
       let drainTimer: ReturnType<typeof setInterval> | undefined;
+      const pendingChunks: Buffer[] = [];
+      let pendingOffset = 0;
+      let pendingBytes = 0;
+      let pendingFin = false;
+
+      const clearDrainTimer = () => {
+        if (drainTimer) {
+          clearInterval(drainTimer);
+          drainTimer = undefined;
+        }
+      };
 
       const sendTcpCloseAndDestroy = (reason: string) => {
         if (stream.ended) return;
+        pendingChunks.length = 0;
+        pendingOffset = 0;
+        pendingBytes = 0;
+        pendingFin = false;
         stream.reportClose(reason);
         stream.ended = true;
         stream.cleanupListeners();
@@ -1080,17 +1128,56 @@ export class TunnelRelay {
         if (!socket.destroyed) socket.destroy();
       };
 
-      const onData = (data: Buffer) => {
-        if (stream.ended || tunnel.closed || tunnel.ws.readyState !== WebSocket.OPEN) {
+      const ensureDrainTimer = () => {
+        if (drainTimer) return;
+        drainTimer = setInterval(() => {
+          if (stream.ended || tunnel.closed) {
+            clearDrainTimer();
+            return;
+          }
+          pumpOutbound();
+        }, TUNNEL_BACKPRESSURE_POLL_MS);
+        drainTimer.unref?.();
+      };
+
+      const pumpOutbound = () => {
+        if (stream.ended) {
+          clearDrainTimer();
+          return;
+        }
+        if (tunnel.closed || tunnel.ws.readyState !== WebSocket.OPEN) {
           sendTcpCloseAndDestroy("tunnel_unavailable");
           return;
         }
-        if (tunnel.ws.bufferedAmount > MAX_STREAM_BUFFER_BYTES) {
-          sendTcpCloseAndDestroy("tcp_outbound_overflow");
-          return;
-        }
-        for (let offset = 0; offset < data.length; offset += MAX_TCP_TUNNEL_CHUNK_BYTES) {
-          const slice = data.subarray(offset, offset + MAX_TCP_TUNNEL_CHUNK_BYTES);
+        while (pendingChunks.length > 0) {
+          const head = pendingChunks[0]!;
+          const remaining = head.length - pendingOffset;
+          if (remaining <= 0) {
+            pendingChunks.shift();
+            pendingOffset = 0;
+            continue;
+          }
+          const sliceLen = Math.min(remaining, MAX_TCP_TUNNEL_CHUNK_BYTES);
+          // Gate BEFORE enqueuing each slice on the shared tunnel WebSocket so concurrent
+          // bulk uploads cannot blow past the interactive headroom before backpressure engages.
+          const limit =
+            sliceLen <= TUNNEL_INTERACTIVE_CHUNK_BYTES
+              ? TUNNEL_WS_INTERACTIVE_HIGH_WATER_BYTES
+              : TUNNEL_WS_BULK_HIGH_WATER_BYTES;
+          if (tunnel.ws.bufferedAmount >= limit) {
+            if (!socket.destroyed && !socket.isPaused()) {
+              socket.pause();
+            }
+            ensureDrainTimer();
+            return;
+          }
+          const slice = head.subarray(pendingOffset, pendingOffset + sliceLen);
+          pendingOffset += sliceLen;
+          pendingBytes -= sliceLen;
+          if (pendingOffset >= head.length) {
+            pendingChunks.shift();
+            pendingOffset = 0;
+          }
           this.totalBytesIn += slice.length;
           sendTunnelFrame(tunnel.ws, {
             t: "tcp.data",
@@ -1098,29 +1185,54 @@ export class TunnelRelay {
             chunkB64: slice.toString("base64"),
           });
         }
-        if (tunnel.ws.bufferedAmount > MAX_STREAM_BUFFER_BYTES / 2 && !socket.isPaused()) {
-          socket.pause();
-          if (!drainTimer) {
-            drainTimer = setInterval(() => {
-              if (stream.ended || tunnel.closed || socket.destroyed) {
-                if (drainTimer) {
-                  clearInterval(drainTimer);
-                  drainTimer = undefined;
-                }
-                return;
-              }
-              if (tunnel.ws.bufferedAmount <= MAX_STREAM_BUFFER_BYTES / 4) {
-                clearInterval(drainTimer);
-                drainTimer = undefined;
-                socket.resume();
-              }
-            }, 20);
-            drainTimer.unref?.();
+        if (pendingFin) {
+          clearDrainTimer();
+          sendTcpCloseAndDestroy("client_closed");
+          return;
+        }
+        if (socket.isPaused()) {
+          if (tunnel.ws.bufferedAmount <= TUNNEL_WS_BULK_LOW_WATER_BYTES) {
+            clearDrainTimer();
+            if (!socket.destroyed) socket.resume();
+          } else {
+            ensureDrainTimer();
           }
+        } else {
+          clearDrainTimer();
         }
       };
 
-      const onClose = () => {
+      const onData = (data: Buffer) => {
+        if (stream.ended || tunnel.closed || tunnel.ws.readyState !== WebSocket.OPEN) {
+          sendTcpCloseAndDestroy("tunnel_unavailable");
+          return;
+        }
+        if (pendingBytes + data.length > MAX_STREAM_BUFFER_BYTES) {
+          sendTcpCloseAndDestroy("tcp_outbound_overflow");
+          return;
+        }
+        pendingChunks.push(data);
+        pendingBytes += data.length;
+        pumpOutbound();
+      };
+
+      const onEnd = () => {
+        if (stream.ended) return;
+        if (pendingChunks.length > 0) {
+          pendingFin = true;
+          pumpOutbound();
+          return;
+        }
+        sendTcpCloseAndDestroy("client_closed");
+      };
+
+      const onClose = (hadError: boolean) => {
+        if (stream.ended) return;
+        if (!hadError && pendingChunks.length > 0) {
+          pendingFin = true;
+          pumpOutbound();
+          return;
+        }
         sendTcpCloseAndDestroy("client_closed");
       };
       const onError = () => {
@@ -1144,11 +1256,9 @@ export class TunnelRelay {
         socket,
         ended: false,
         cleanupListeners: () => {
-          if (drainTimer) {
-            clearInterval(drainTimer);
-            drainTimer = undefined;
-          }
+          clearDrainTimer();
           socket.removeListener("data", onData);
+          socket.removeListener("end", onEnd);
           socket.removeListener("close", onClose);
           socket.removeListener("error", onError);
         },
@@ -1156,6 +1266,7 @@ export class TunnelRelay {
 
       tunnel.streams.set(streamId, stream);
       socket.on("data", onData);
+      socket.once("end", onEnd);
       socket.once("close", onClose);
       socket.on("error", onError);
 

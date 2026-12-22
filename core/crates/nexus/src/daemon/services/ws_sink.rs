@@ -283,6 +283,7 @@ impl WsSink {
                     Some("offline") => Some(Presence::Offline),
                     Some("needs_setup") => Some(Presence::NeedsSetup),
                     Some("not_responding") => Some(Presence::NotResponding),
+                    Some("quota_exhausted") => Some(Presence::QuotaExhausted),
                     _ => None,
                 };
                 if let Some(parsed) = parsed {
@@ -326,6 +327,9 @@ impl WsSink {
         session_id: &nexus_contracts::SessionId,
         target: nexus_contracts::Presence,
     ) -> bool {
+        if let Ok(mut cache) = self.turn_presence_cache.lock() {
+            cache.remove(&session_id.0);
+        }
         if let Some(status_event) = self.sync_turn_presence(store, session_id, target).await {
             self.emit(status_event).await;
             true
@@ -435,6 +439,10 @@ impl WsSink {
     /// Subscribe a local observer to the in-process notification stream.
     pub fn subscribe(&self) -> broadcast::Receiver<Notification> {
         self.tx.subscribe()
+    }
+
+    pub fn publish_notification(&self, notification: Notification) {
+        let _ = self.tx.send(notification);
     }
 
     fn publish_projection_effect(&self, effect: GatewayProjectionEffect) {
@@ -578,6 +586,14 @@ impl WsSink {
                     "agentMetadata": agent_metadata,
                     "metadataRevision": agent.metadata_revision,
                 });
+                let nexus_home_for_sanitize = store
+                    .persistent_db_path()
+                    .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+                    .unwrap_or_else(nexus_common::resolve_nexus_home);
+                let projected_cwd = crate::daemon::workspace_cwd::sanitize_projected_cwd(
+                    runtime.cwd.as_deref(),
+                    &nexus_home_for_sanitize,
+                );
                 let mut runtime_payload = serde_json::json!({
                     "runtimeId": runtime.runtime_id,
                     "sessionId": session_id.0,
@@ -586,7 +602,7 @@ impl WsSink {
                     "harness": runtime.harness,
                     "mode": capsule.as_ref().map(|row| row.mode.as_str()),
                     "backend": capsule.as_ref().and_then(|row| row.backend.as_deref()),
-                    "cwd": runtime.cwd,
+                    "cwd": projected_cwd,
                     "transport": runtime.transport,
                     "presence": runtime.presence,
                     "active": runtime.active,
@@ -624,6 +640,25 @@ impl WsSink {
                 if let Some(turn_active) = self.is_foreground_turn_active(&session_id.0) {
                     runtime_payload["turnActive"] = serde_json::json!(turn_active);
                 }
+                let presence_allows_login = runtime
+                    .presence
+                    .as_deref()
+                    .map(|p| !matches!(p.to_ascii_lowercase().as_str(), "stopped" | "offline" | "stale"))
+                    .unwrap_or(true);
+                let observed_login =
+                    if runtime.active && runtime.stopped_at.is_none() && presence_allows_login {
+                        runtime
+                            .account_login_handle
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    } else {
+                        None
+                    };
+                runtime_payload["accountLoginHandle"] = match observed_login {
+                    Some(handle) => serde_json::json!(handle),
+                    None => serde_json::Value::Null,
+                };
                 vec![
                     lifecycle_effect(
                         "identity",
@@ -968,14 +1003,27 @@ impl EventSink for WsSink {
                             } else {
                                 tracker.record_tool_call_started(&session_id.0, tool_id, now_ms);
                             }
+                            // T-1864: any tool call or command execution update proves live turn
+                            // activity for Codex/Claude/agy ACP and keeps presence busy until TurnEnd.
+                            tracker.record_acp_turn_activity(&session_id.0, now_ms);
                         }
                         nexus_contracts::AgentUpdateKind::Text
                         | nexus_contracts::AgentUpdateKind::Thinking
                         | nexus_contracts::AgentUpdateKind::Plan
                         | nexus_contracts::AgentUpdateKind::UserInput => {
-                            tracker.record_transcript_or_hook_activity(&session_id.0, now_ms);
+                            tracker.record_acp_turn_activity(&session_id.0, now_ms);
+                        }
+                        nexus_contracts::AgentUpdateKind::Compaction
+                            if data.get("phase").and_then(|v| v.as_str()) == Some("started") =>
+                        {
+                            tracker.record_acp_turn_activity(&session_id.0, now_ms);
                         }
                         nexus_contracts::AgentUpdateKind::TurnEnd => {
+                            tracker.record_turn_ended(&session_id.0, now_ms);
+                        }
+                        nexus_contracts::AgentUpdateKind::DeliveryStatus
+                            if data.get("kind").and_then(|v| v.as_str()) == Some("turn_error") =>
+                        {
                             tracker.record_turn_ended(&session_id.0, now_ms);
                         }
                         _ => {}
@@ -997,6 +1045,11 @@ impl EventSink for WsSink {
                 let has_bg = self.has_live_background_work(&session_id.0);
                 let effective_target =
                     crate::daemon::idle::effective_presence_for_activity(turn_active, has_bg);
+                if effective_target == nexus_contracts::Presence::Online {
+                    if let Ok(mut cache) = self.turn_presence_cache.lock() {
+                        cache.remove(&session_id.0);
+                    }
+                }
                 derived_status_event = self
                     .sync_turn_presence(store, session_id, effective_target)
                     .await;
@@ -1027,8 +1080,34 @@ impl EventSink for WsSink {
                 .and_then(|v| v.as_str().map(str::to_string))
                 .unwrap_or_default();
             warn_if_missing_producer_id(session_id, *kind, data);
+            let event_created_at = extract_agent_update_created_at_ms(data)
+                .unwrap_or_else(nexus_common::now);
+            let mut stamped_data = data.clone();
+            if matches!(
+                *kind,
+                nexus_contracts::AgentUpdateKind::Text
+                    | nexus_contracts::AgentUpdateKind::Thinking
+                    | nexus_contracts::AgentUpdateKind::ToolCall
+                    | nexus_contracts::AgentUpdateKind::UserInput
+                    | nexus_contracts::AgentUpdateKind::Plan
+                    | nexus_contracts::AgentUpdateKind::Compaction
+                    | nexus_contracts::AgentUpdateKind::DeliveryStatus
+            ) && extract_agent_update_created_at_ms(&stamped_data).is_none()
+            {
+                if let Some(obj) = stamped_data.as_object_mut() {
+                    obj.insert(
+                        "createdAt".to_string(),
+                        serde_json::Value::Number(event_created_at.into()),
+                    );
+                }
+            }
             match nexus_store::repos::StreamEvents::new(store)
-                .append(session_id, &kind_str, &data.to_string())
+                .append_at(
+                    session_id,
+                    &kind_str,
+                    &stamped_data.to_string(),
+                    event_created_at,
+                )
                 .await
             {
                 Ok(stream_event_id) => {
@@ -1037,7 +1116,7 @@ impl EventSink for WsSink {
                             session_id,
                             stream_event_id,
                             *kind,
-                            data.clone(),
+                            stamped_data,
                         );
                     }
                     if !store.has_split_authority() {
@@ -1121,6 +1200,17 @@ fn turn_presence_for_agent_update(
         }
         _ => None,
     }
+}
+
+fn extract_agent_update_created_at_ms(data: &serde_json::Value) -> Option<i64> {
+    let raw = data
+        .get("createdAt")
+        .or_else(|| data.get("created_at"))
+        .or_else(|| data.get("timestamp"))
+        .or_else(|| data.get("when"))?;
+    raw.as_i64()
+        .or_else(|| raw.as_u64().and_then(|u| i64::try_from(u).ok()))
+        .filter(|&ms| ms > 0)
 }
 
 fn has_non_empty_str(data: &serde_json::Value, keys: &[&str]) -> bool {

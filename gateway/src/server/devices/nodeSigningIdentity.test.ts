@@ -86,17 +86,17 @@ describe("nodeSigningIdentity", () => {
     const home = await makeTempHome();
     const readMachineId = () => "node-rotate-machine-id-0123456789abcdef";
 
-    const firstRevision = loadOrCreateNodeSigningIdentity({ nexusHome: home, readMachineId, now: () => 100 });
-    const secondRevision = rotateNodeSigningIdentity({ nexusHome: home, readMachineId, now: () => 200 });
+    const initialIdentity = loadOrCreateNodeSigningIdentity({ nexusHome: home, readMachineId, now: () => 100 });
+    const rotatedIdentity = rotateNodeSigningIdentity({ nexusHome: home, readMachineId, now: () => 200 });
     const reloaded = loadOrCreateNodeSigningIdentity({ nexusHome: home, readMachineId });
 
-    expect(firstRevision.keyEpoch).toBe(1);
-    expect(secondRevision.keyEpoch).toBe(2);
-    expect(secondRevision.nodeId).toBe(firstRevision.nodeId);
-    expect(secondRevision.publicKeySpkiB64).not.toBe(firstRevision.publicKeySpkiB64);
-    expect(secondRevision.fingerprint).not.toBe(firstRevision.fingerprint);
+    expect(initialIdentity.keyEpoch).toBe(1);
+    expect(rotatedIdentity.keyEpoch).toBe(2);
+    expect(rotatedIdentity.nodeId).toBe(initialIdentity.nodeId);
+    expect(rotatedIdentity.publicKeySpkiB64).not.toBe(initialIdentity.publicKeySpkiB64);
+    expect(rotatedIdentity.fingerprint).not.toBe(initialIdentity.fingerprint);
     expect(reloaded.keyEpoch).toBe(2);
-    expect(reloaded.fingerprint).toBe(secondRevision.fingerprint);
+    expect(reloaded.fingerprint).toBe(rotatedIdentity.fingerprint);
   });
 
   it("never exposes private key material on the returned identity handle", async () => {

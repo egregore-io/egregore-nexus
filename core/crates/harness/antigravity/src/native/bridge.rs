@@ -98,6 +98,18 @@ pub fn bridge_dir(state_root: &Path, runtime_id: &SessionId) -> PathBuf {
         .join("bridge")
 }
 
+/// Deterministic internal-storage plugin workspace root for an Antigravity runtime (T-1865 Slice 3).
+///
+/// Passed to `agy` via `--add-dir <plugin_workspace_dir>` so `agy` discovers
+/// `.agents/plugins/nx-<8hex>/{plugin.json,hooks.json,mcp_config.json,skills/,rules/}` while
+/// `cwd` stays the user's clean workspace `X` with zero Nexus files written into `X`.
+pub fn plugin_workspace_dir(state_root: &Path, runtime_id: &SessionId) -> PathBuf {
+    state_root
+        .join("antigravity-sessions")
+        .join(runtime_id.0.as_str())
+        .join("plugin-workspace")
+}
+
 /// Plugin folder name under `<cwd>/.agents/plugins/` for a specific runtime session.
 ///
 /// Using a short, strict kebab-case, per-session unique plugin name (`nx-<8hex>`, 11 chars)
@@ -3166,6 +3178,13 @@ pub fn write_launch_bridge_with_custom_settings_and_mcp_hub(
         hub.validate()
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
     }
+    let plugin_root = paths
+        .bridge_dir
+        .parent()
+        .unwrap_or(&paths.bridge_dir)
+        .join("plugin-workspace");
+    ensure_owned_dir_no_symlink(&plugin_root, 0o700)?;
+    let plugin_root_text = path_to_text(&plugin_root);
     let owned_agents_root = paths.owned_agents_root();
     let mut settings = session_settings_with_custom_mcp_hub_and_owned_root(
         &path_to_text(cwd),
@@ -3176,6 +3195,20 @@ pub fn write_launch_bridge_with_custom_settings_and_mcp_hub(
         mcp_hub,
         owned_agents_root.as_deref(),
     )?;
+    // Explicitly trust the daemon-owned internal `plugin-workspace` directory (derived strictly
+    // from `paths.bridge_dir`, never caller-supplied) so `agy --add-dir <plugin-workspace>` loads
+    // `.agents/plugins/nx-<8hex>/` without prompting an interactive trust dialog.
+    if let Some(trusted_arr) = settings
+        .get_mut("trustedWorkspaces")
+        .and_then(Value::as_array_mut)
+    {
+        let mut trusted_strs: Vec<String> = trusted_arr
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect();
+        push_trusted_workspace(&mut trusted_strs, &plugin_root_text);
+        *trusted_arr = trusted_strs.into_iter().map(Value::String).collect();
+    }
     let statusline_script_cmd = path_to_text(&paths.statusline_script_path);
     let chain_statusline = extract_statusline_command(&settings)
         .or_else(|| {
@@ -3218,7 +3251,7 @@ pub fn write_launch_bridge_with_custom_settings_and_mcp_hub(
     write_file_atomic_no_symlink(&paths.hook_script_path, hook_script.as_bytes(), 0o700)?;
 
     let plugin_name = plugin_name_for_session(session_id);
-    let pdir = ensure_chain_no_symlink(cwd, &[".agents", "plugins", &plugin_name], 0o700)?;
+    let pdir = ensure_chain_no_symlink(&plugin_root, &[".agents", "plugins", &plugin_name], 0o700)?;
     write_file_atomic_no_symlink(
         &pdir.join("plugin.json"),
         &serde_json::to_vec_pretty(&json!({
@@ -3255,7 +3288,7 @@ pub fn write_launch_bridge_with_custom_settings_and_mcp_hub(
     }
 
     install_plugin_bus_skill(&pdir)?;
-    remove_stale_legacy_plugin_dir(cwd, session_id, &plugin_name)?;
+    remove_stale_legacy_plugin_dir(&plugin_root, session_id, &plugin_name)?;
 
     Ok(settings)
 }
@@ -3486,8 +3519,16 @@ pub fn write_launch_bridge_with_launch_config(
         .map(|h| h.suppressed_servers.as_slice())
         .unwrap_or(&[]);
     if let Some(cfg) = launch_config {
-        cfg.validate(suppressed)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+        if mcp_hub.is_some() {
+            let mut stripped = cfg.clone();
+            stripped.mcp_servers.clear();
+            stripped
+                .validate(suppressed)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+        } else {
+            cfg.validate(suppressed)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+        }
     }
     let user_settings_path = default_user_settings_path();
     let nexus_settings = write_launch_bridge_with_custom_settings_and_mcp_hub(
@@ -3506,7 +3547,12 @@ pub fn write_launch_bridge_with_launch_config(
     )?;
 
     let plugin_name = plugin_name_for_session(session_id);
-    let pdir = ensure_chain_no_symlink(cwd, &[".agents", "plugins", &plugin_name], 0o700)?;
+    let plugin_root = paths
+        .bridge_dir
+        .parent()
+        .unwrap_or(&paths.bridge_dir)
+        .join("plugin-workspace");
+    let pdir = ensure_chain_no_symlink(&plugin_root, &[".agents", "plugins", &plugin_name], 0o700)?;
     let desired_skills = launch_config.map(|c| c.skills.as_slice()).unwrap_or(&[]);
     let skills_root = ensure_chain_no_symlink(&pdir, &["skills"], 0o700)?;
     nexus_common::materialize_managed_launch_skills(&skills_root, desired_skills)?;
@@ -3542,7 +3588,10 @@ pub fn write_launch_bridge_with_launch_config(
         nexus_settings
     };
 
-    if !cfg.mcp_servers.is_empty() {
+    // Grants Slice 2b (virtual Hub router): when the MCP Hub is active, keep the synthetic
+    // plugin `mcp_config.json` strictly Hub-only (`nexus-bus`); `cfg.mcp_servers` are adopted
+    // into the Hub with credentials vaulted there and never duplicated into harness configs.
+    if mcp_hub.is_none() && !cfg.mcp_servers.is_empty() {
         let mcp_path = pdir.join("mcp_config.json");
         reject_existing_symlink(&mcp_path)?;
         let raw = std::fs::read_to_string(&mcp_path)?;
@@ -3573,9 +3622,17 @@ pub fn write_headless_launch_settings(
     let suppressed = mcp_hub
         .map(|h| h.suppressed_servers.as_slice())
         .unwrap_or(&[]);
-    launch_config
-        .validate(suppressed)
-        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+    if mcp_hub.is_some() {
+        let mut stripped = launch_config.clone();
+        stripped.mcp_servers.clear();
+        stripped
+            .validate(suppressed)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+    } else {
+        launch_config
+            .validate(suppressed)
+            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+    }
     let Some(caller_settings) = launch_config.settings.as_ref() else {
         return Ok(None);
     };

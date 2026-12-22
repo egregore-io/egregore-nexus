@@ -504,6 +504,29 @@ impl ClaudeTurnCompletion {
         cache.retry_max = max;
     }
 
+    pub(crate) fn set_shared_catalog_cache(
+        &self,
+        cache: Arc<nexus_harness_claude::native::catalog_cache::ClaudeCatalogCache>,
+        account_key: String,
+        launch_version: Option<String>,
+    ) {
+        *self.shared_catalog_cache.lock().unwrap() = Some(cache);
+        *self.catalog_account_key.lock().unwrap() =
+            nexus_harness_claude::native::catalog_cache::normalize_account_key(&account_key);
+        if launch_version.is_some() {
+            *self.launch_claude_version.lock().unwrap() = launch_version;
+        }
+    }
+
+    pub(crate) fn clear_cached_model_catalog(&self) {
+        if let Ok(mut cache) = self.model_catalog.try_lock() {
+            cache.cached = None;
+            cache.consecutive_failures = 0;
+            cache.retry_not_before = None;
+        }
+        *self.cached_catalog_snapshot.lock().unwrap() = None;
+    }
+
     pub(crate) async fn discover_model_catalog(&self) -> Option<ModelCatalog> {
         let mut cache = self.model_catalog.lock().await;
         if let Some(catalog) = cache.cached.as_ref() {
@@ -517,7 +540,27 @@ impl ClaudeTurnCompletion {
             return None;
         }
         let ctx = self.probe_context.lock().unwrap().clone();
-        match nexus_harness_claude::native::model_catalog::discover(&ctx).await {
+        let shared = self.shared_catalog_cache.lock().unwrap().clone();
+        let discovered = if let Some(shared) = shared {
+            let account_key = self.catalog_account_key.lock().unwrap().clone();
+            let launch_ver = self.launch_claude_version.lock().unwrap().clone();
+            match shared
+                .get_or_discover(&ctx, launch_ver.as_deref(), &account_key)
+                .await
+            {
+                Some((ver, catalog)) => {
+                    let mut launch_slot = self.launch_claude_version.lock().unwrap();
+                    if launch_slot.is_none() {
+                        *launch_slot = Some(ver);
+                    }
+                    Some(catalog)
+                }
+                None => None,
+            }
+        } else {
+            nexus_harness_claude::native::model_catalog::discover(&ctx).await
+        };
+        match discovered {
             Some(catalog) => {
                 cache.cached = Some(catalog.clone());
                 cache.consecutive_failures = 0;
@@ -573,6 +616,94 @@ mod model_push_tests {
         assert_eq!(
             frames[0]["modelCatalog"]["source"],
             "claude.cli.initialize"
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_catalog_cache_serves_launch_version_without_probing_and_supports_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(
+            nexus_harness_claude::native::catalog_cache::ClaudeCatalogCache::load_or_new(
+                nexus_harness_claude::native::catalog_cache::ClaudeCatalogCache::default_path(
+                    dir.path(),
+                ),
+            ),
+        );
+        let cat_old = ModelCatalog {
+            options: vec![ModelOption {
+                model_id: "claude-opus-5-5".into(),
+                name: "Opus 5.5".into(),
+                description: None,
+                resolved_model_id: Some("claude-opus-5-5".into()),
+                alias: false,
+                efforts: vec!["high".into()],
+                effort_availability: EffortAvailability::Available,
+            }],
+            effort_availability: EffortAvailability::Available,
+            effort_reason: None,
+        };
+        let cat_new = ModelCatalog {
+            options: vec![ModelOption {
+                model_id: "claude-opus-5-6".into(),
+                name: "Opus 5.6".into(),
+                description: None,
+                resolved_model_id: Some("claude-opus-5-6".into()),
+                alias: false,
+                efforts: vec!["high".into()],
+                effort_availability: EffortAvailability::Available,
+            }],
+            effort_availability: EffortAvailability::Available,
+            effort_reason: None,
+        };
+        cache
+            .put("2.1.354", "acc_ultra", Some("/bin/claude"), cat_old.clone())
+            .unwrap();
+        cache
+            .put("2.1.355", "acc_ultra", Some("/bin/claude"), cat_new.clone())
+            .unwrap();
+
+        // Older session pinned to launch version 2.1.354 serves 2.1.354 from memory with 0 probes.
+        let older_session = ClaudeTurnCompletion::new(Some("native_old".into()), None);
+        older_session.set_shared_catalog_cache(
+            cache.clone(),
+            "acc_ultra".into(),
+            Some("2.1.354".into()),
+        );
+        assert_eq!(older_session.discover_model_catalog().await, Some(cat_old));
+
+        // Newer session launched on 2.1.355 serves 2.1.355 from memory with 0 probes.
+        let newer_session = ClaudeTurnCompletion::new(Some("native_new".into()), None);
+        newer_session.set_shared_catalog_cache(
+            cache.clone(),
+            "acc_ultra".into(),
+            Some("2.1.355".into()),
+        );
+        assert_eq!(
+            newer_session.discover_model_catalog().await,
+            Some(cat_new.clone())
+        );
+
+        // Clearing per-session cache allows picking up an updated catalog entry on next read.
+        let cat_refreshed = ModelCatalog {
+            options: vec![ModelOption {
+                model_id: "claude-sonnet-5-6".into(),
+                name: "Sonnet 5.6".into(),
+                description: None,
+                resolved_model_id: Some("claude-sonnet-5-6".into()),
+                alias: false,
+                efforts: vec!["medium".into(), "high".into()],
+                effort_availability: EffortAvailability::Available,
+            }],
+            effort_availability: EffortAvailability::Available,
+            effort_reason: None,
+        };
+        cache
+            .put("2.1.355", "acc_ultra", Some("/bin/claude"), cat_refreshed.clone())
+            .unwrap();
+        newer_session.clear_cached_model_catalog();
+        assert_eq!(
+            newer_session.discover_model_catalog().await,
+            Some(cat_refreshed)
         );
     }
 }

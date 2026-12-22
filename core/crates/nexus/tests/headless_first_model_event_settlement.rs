@@ -103,6 +103,8 @@ fn dm(id: &str, from: &str, body: &str) -> Message {
             kind: Kind::Agent,
             locality: Default::default(),
             access: None,
+            via: None,
+            node: None,
             thread: None,
             topic: None,
             stamp: None,
@@ -262,7 +264,7 @@ async fn real_agy_acp_long_turn_and_mid_turn_steer_settle_before_completion_time
         .await
         .expect("fake agy ACP open_session must succeed");
 
-    let session = SessionId("s_t1183_nimbus_agy".into());
+    let session = SessionId("s_settle_nimbus_agy".into());
     agent.bind_session(session.clone(), "nimbus", PROJECT, adapter.clone(), false);
     assert_eq!(
         agent.steer_capability(&session),
@@ -405,7 +407,7 @@ async fn real_agy_acp_silent_wedged_turn_still_fails_with_completion_timeout() {
     }));
     adapter.open_session().await.unwrap();
 
-    let session = SessionId("s_t1183_nimbus_silent".into());
+    let session = SessionId("s_settle_nimbus_silent".into());
     agent.bind_session(session.clone(), "nimbus-silent", PROJECT, adapter.clone(), false);
 
     let service = DispatchService::new(ServiceDeps {

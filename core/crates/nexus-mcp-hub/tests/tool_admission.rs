@@ -123,6 +123,8 @@ async fn setup_hub_and_token(grants: GrantStore) -> (Arc<McpHub>, String, String
             role: "builder".into(),
             harness: None,
             client_key: Some("secret_client_key".into()),
+            tier: None,
+            tier_version: None,
         })
         .expect("issue token");
     let hub = McpHub::with_all_components_and_grants(
@@ -211,6 +213,7 @@ async fn admission_hook_enforces_pass_deny_ask_rewrite_reroute_and_fail_closed()
                 target: provider.into(),
                 effect: GrantEffect::Allow,
                 actor: "operator".into(),
+                origin_scope: None,
                 note: None,
                 expected_revision: None,
             })
@@ -222,6 +225,7 @@ async fn admission_hook_enforces_pass_deny_ask_rewrite_reroute_and_fail_closed()
             target: "denied_target".into(),
             effect: GrantEffect::Deny,
             actor: "operator".into(),
+                origin_scope: None,
             note: None,
             expected_revision: None,
         })

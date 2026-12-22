@@ -39,7 +39,11 @@ const OPERATOR: GatewayCallerIdentity = {
 const SECRET_PATTERN = /nxmcp_|nxprov_|fake-admin-secret/;
 
 function setup(hub = new FakeMcpHub()) {
-  const client = createMcpHubClient({ resolveEndpoint: async () => hub.endpoint(), fetch: hub.fetch as typeof fetch });
+  const client = createMcpHubClient({
+    resolveEndpoint: async () => hub.endpoint(),
+    fetch: hub.fetch as typeof fetch,
+    ipcCall: hub.ipcCall,
+  });
   const bodies: unknown[] = [];
   const deps: ApiDeps = {
     db: async () => { throw new Error("read DB must not be reached"); },

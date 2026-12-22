@@ -77,7 +77,7 @@ describe("visibility --add/--remove selectors", () => {
     expect(result.unchanged).toEqual([{ kind: "agent", agentId: "a_alice" }]);
     expect(() => applyVisibilityDelta(all, delta({}, { agentIds: ["a_alice"] }), "owner")).toThrow(VisibilityIsAll);
     expect(() => applyVisibilityDelta(all, delta({ agentIds: ["a_bravo"] }, { agentIds: ["a_alice"] }), "owner"))
-      .toThrow(/Visibility for earl is 'all'; set an explicit list first \(nexus link visibility earl <list>\)/);
+      .toThrow(/Visibility for owner is 'all'; set an explicit list first \(nexus link visibility owner <list>\)/);
   });
 
   it("enforces the 512-selector and 32-group limits on the result", () => {

@@ -161,7 +161,7 @@ test("invite sends exact grant-free body, prints inviteCode/expiry/mode, and nev
         return {
           body: [
             { name: "claude", agentId: "a_remote_claude", remote: true, kind: "trusted.agent" },
-            { name: "claude", agentId: "a_owner_claude", remote: false, kind: "local.agent" },
+            { name: "claude", agentId: "a_local_claude", remote: false, kind: "local.agent" },
           ],
         };
       }
@@ -169,7 +169,7 @@ test("invite sends exact grant-free body, prints inviteCode/expiry/mode, and nev
         return {
           status: 201,
           body: {
-            localNode: "owner",
+            localNode: "localnode",
             token: "nxinv_secret_token_1234567890",
             inviteCode: "nxinvite_encoded_code_here",
             invite: {
@@ -178,7 +178,7 @@ test("invite sends exact grant-free body, prints inviteCode/expiry/mode, and nev
               mode: "talk",
               expiresAt: Date.now() + 900_000,
               grants: [
-                { subjectKind: "agent", subjectId: "a_owner_claude" },
+                { subjectKind: "agent", subjectId: "a_local_claude" },
                 { subjectKind: "thread", subjectId: "ops" },
               ],
             },
@@ -198,7 +198,7 @@ test("invite sends exact grant-free body, prints inviteCode/expiry/mode, and nev
           "--ttl",
           "15m",
           "--public-url",
-          "https://peer.example.invalid:4100",
+          "https://operator-node.example.net:4100",
         ],
         env,
       );
@@ -215,7 +215,7 @@ test("invite sends exact grant-free body, prints inviteCode/expiry/mode, and nev
         node: "milan",
         mode: "talk",
         expiresInMs: 900_000,
-        publicUrl: "https://peer.example.invalid:4100",
+        publicUrl: "https://operator-node.example.net:4100",
       });
       for (const req of requests) {
         assert.equal(req.headers["x-nexus-local-ipc-token"], undefined);
@@ -230,7 +230,7 @@ test("invite prints token and hint when inviteCode is absent", async () => {
     () => ({
       status: 201,
       body: {
-        localNode: "owner",
+        localNode: "localnode",
         token: "nxinv_only_token_1234567890",
         invite: {
           inviteId: "inv_2",
@@ -264,12 +264,12 @@ test("accept, approve, refuse, share, unshare, invites, invite-revoke, remove hi
           body: {
             localNode: "milan",
             link: {
-              node: "owner",
+              node: "localnode",
               mode: "talk",
               direction: "outbound",
               approvalState: "pending",
               status: "connecting",
-              url: "https://relay.example.com/owner#slot_secret_abc",
+              url: "https://relay.example.com/localnode#slot_secret_abc",
             },
           },
         };
@@ -302,20 +302,20 @@ test("accept, approve, refuse, share, unshare, invites, invite-revoke, remove hi
           },
         };
       }
-      if (req.method === "POST" && req.path === "/api/v1/links/owner/grants") {
+      if (req.method === "POST" && req.path === "/api/v1/links/localnode/grants") {
         return {
           status: 201,
-          body: { grant: { node: "owner", ...req.body } },
+          body: { grant: { node: "localnode", ...req.body } },
         };
       }
-      if (req.method === "DELETE" && req.path === "/api/v1/links/owner/grants") {
-        return { body: { ok: true, node: "owner", revokedCount: 2 } };
+      if (req.method === "DELETE" && req.path === "/api/v1/links/localnode/grants") {
+        return { body: { ok: true, node: "localnode", revokedCount: 2 } };
       }
-      if (req.method === "DELETE" && req.path === "/api/v1/links/owner/grants/agent/a_milan_bot") {
-        return { body: { ok: true, node: "owner", subjectKind: "agent", subjectId: "a_milan_bot" } };
+      if (req.method === "DELETE" && req.path === "/api/v1/links/localnode/grants/agent/a_milan_bot") {
+        return { body: { ok: true, node: "localnode", subjectKind: "agent", subjectId: "a_milan_bot" } };
       }
-      if (req.method === "DELETE" && req.path === "/api/v1/links/owner/grants/thread/ops") {
-        return { body: { ok: true, node: "owner", subjectKind: "thread", subjectId: "ops" } };
+      if (req.method === "DELETE" && req.path === "/api/v1/links/localnode/grants/thread/ops") {
+        return { body: { ok: true, node: "localnode", subjectKind: "thread", subjectId: "ops" } };
       }
       if (req.method === "POST" && req.path === "/api/v1/links/milan/threads") {
         return {
@@ -329,7 +329,7 @@ test("accept, approve, refuse, share, unshare, invites, invite-revoke, remove hi
       if (req.method === "GET" && req.path === "/api/v1/links/invites") {
         return {
           body: {
-            node: "owner",
+            node: "localnode",
             invites: [
               {
                 inviteId: "inv_99",
@@ -337,7 +337,7 @@ test("accept, approve, refuse, share, unshare, invites, invite-revoke, remove hi
                 mode: "talk",
                 status: "active",
                 expiresAt: Date.now() + 60_000,
-                grants: [{ subjectKind: "agent", subjectId: "a_owner_claude" }],
+                grants: [{ subjectKind: "agent", subjectId: "a_local_claude" }],
               },
             ],
           },
@@ -396,8 +396,8 @@ test("list and show mask relay slots/fragments and support --json raw output", a
       if (req.method === "GET" && req.path === "/api/v1/links") {
         return {
           body: {
-            node: "owner",
-            ownerName: "Owner",
+            node: "localnode",
+            ownerName: "Operator",
             fingerprint: "nxk_123456",
             links: [
               {
@@ -423,7 +423,7 @@ test("list and show mask relay slots/fragments and support --json raw output", a
               status: "connected",
               url: "https://relay.example.com/ws#relay-cap-xyz",
             },
-            grants: [{ subjectKind: "agent", subjectId: "a_owner", capabilities: ["dm"] }],
+            grants: [{ subjectKind: "agent", subjectId: "a_local", capabilities: ["dm"] }],
             sharedThreads: [{ threadName: "ops" }],
             remoteAgents: [{ qualifiedName: "bot@milan", presence: "online" }],
           },
@@ -447,7 +447,7 @@ test("list and show mask relay slots/fragments and support --json raw output", a
       const jsonRes = await runWithHome(["--json", "list"], env);
       assert.equal(jsonRes.code, 0);
       const parsed = JSON.parse(jsonRes.stdout);
-      assert.equal(parsed.node, "owner");
+      assert.equal(parsed.node, "localnode");
       assert.equal(parsed.links[0].node, "milan");
     },
   );
@@ -458,8 +458,8 @@ test("refuses non-loopback gateway.json URLs before making any HTTP call", async
   try {
     for (const badUrl of [
       "https://example.com:4100",
-      "http://192.168.1.50:4100",
-      "http://milan.peer.example.invalid:4100",
+      "http://192.0.2.50:4100",
+      "http://peer-node.example.net:4100",
     ]) {
       writeFileSync(
         join(home, "gateway.json"),

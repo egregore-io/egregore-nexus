@@ -621,19 +621,47 @@ async fn install_service_inner(
         supervisor.kind_label()
     );
     if include_companions {
-        let hub_status = crate::mcp_hub_service::status(Some(&paths.home));
-        if !hub_status.installed || !hub_status.ready {
-            let hub_opts = crate::mcp_hub_service::McpHubServiceInstallOptions {
-                nexus_home: Some(paths.home.clone()),
-                binary: Some(binary.clone()),
-                ..crate::mcp_hub_service::McpHubServiceInstallOptions::default()
-            };
-            crate::mcp_hub_service::install(hub_opts)
+        if let Some(hub_bin) = crate::cli::plugin_registry::find_enabled_plugin_binary_by_capability(
+            &paths.home,
+            crate::cli::plugin_registry::MCP_HUB_CAPABILITY,
+        ) {
+            let already_ready = tokio::process::Command::new(&hub_bin)
+                .args(["--json", "status", "--nexus-home"])
+                .arg(&paths.home)
+                .output()
                 .await
-                .map_err(LifecycleError::Command)?;
-            println!("nexus mcp-hub service installed and started");
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+                .is_some_and(|v| {
+                    v.get("installed").and_then(|b| b.as_bool()) == Some(true)
+                        && v.get("ready").and_then(|b| b.as_bool()) == Some(true)
+                });
+            if !already_ready {
+                let out = tokio::process::Command::new(&hub_bin)
+                    .args(["install", "--nexus-home"])
+                    .arg(&paths.home)
+                    .output()
+                    .await
+                    .map_err(|e| LifecycleError::Command(format!("MCP hub plugin install failed: {e}")))?;
+                if !out.status.success() {
+                    return Err(LifecycleError::Command(format!(
+                        "MCP hub plugin install failed: {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    )));
+                }
+                println!("nexus MCP hub plugin service installed and started");
+            }
         }
-        if let Some(memory_bin) = crate::pact_memory_service::resolve_binary(Some(&binary)) {
+        if crate::cli::plugin_registry::is_memory_mcp_plugin_enabled_and_migrated(&paths.home) {
+            if crate::pact_memory_service::installed_for_home(&paths.home) {
+                crate::pact_memory_service::retire_for_home(&paths.home)
+                    .map_err(LifecycleError::Command)?;
+                println!(
+                    "retired legacy nexus pact-memory-mcp service (memory plugin enabled and migrated)"
+                );
+            }
+        } else if let Some(memory_bin) = crate::pact_memory_service::resolve_binary(Some(&binary)) {
             let mem_opts = crate::pact_memory_service::PactMemoryServiceInstallOptions {
                 nexus_home: Some(paths.home.clone()),
                 binary: Some(memory_bin),
@@ -673,9 +701,32 @@ async fn uninstall_service() -> Result<(), LifecycleError> {
         crate::pact_memory_service::uninstall().map_err(LifecycleError::Command)?;
         println!("nexus pact-memory-mcp service uninstalled");
     }
-    if crate::mcp_hub_service::installed() {
-        crate::mcp_hub_service::uninstall().map_err(LifecycleError::Command)?;
-        println!("nexus mcp-hub service uninstalled");
+    if let Some(hub_bin) = crate::cli::plugin_registry::find_enabled_plugin_binary_by_capability(
+        &paths.home,
+        crate::cli::plugin_registry::MCP_HUB_CAPABILITY,
+    ) {
+        let installed = std::process::Command::new(&hub_bin)
+            .args(["--json", "status", "--nexus-home"])
+            .arg(&paths.home)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+            .and_then(|v| v.get("installed").and_then(|b| b.as_bool()))
+            .unwrap_or(false);
+        if installed {
+            let out = std::process::Command::new(&hub_bin)
+                .arg("uninstall")
+                .output()
+                .map_err(|e| LifecycleError::Command(format!("MCP hub plugin uninstall failed: {e}")))?;
+            if !out.status.success() {
+                return Err(LifecycleError::Command(format!(
+                    "MCP hub plugin uninstall failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+            println!("nexus MCP hub plugin service uninstalled");
+        }
     }
     if crate::gateway_service::gateway_service_status()
         .map(|status| status.installed)
@@ -1708,6 +1759,15 @@ impl CommandSpec {
     }
 }
 
+/// Persisted or live-runtime failure record for a desired-enabled plugin surfaced by `doctor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedPluginDiagnostic {
+    pub plugin_id: String,
+    pub version: String,
+    pub phase: String,
+    pub reason: String,
+}
+
 /// Collected `nexus daemon status` state.
 #[derive(Debug, Clone)]
 pub struct DaemonStatus {
@@ -1730,6 +1790,7 @@ pub struct DaemonStatus {
     pub gateway_storage: Option<crate::gateway_lifecycle::GatewayStorageDiagnostics>,
     pub gateway_retention: Option<crate::gateway_lifecycle::GatewayRetentionDiagnostics>,
     pub unlinked_agents: Vec<crate::daemon::account_launch::UnlinkedAgent>,
+    pub failed_plugins: Vec<FailedPluginDiagnostic>,
     pub store_error: Option<String>,
 }
 
@@ -1742,6 +1803,7 @@ impl DaemonStatus {
             || !self.gateway.ok()
             || self.wedged_intents > 0
             || self.store_error.is_some()
+            || !self.failed_plugins.is_empty()
             || self
                 .startup_revive
                 .as_ref()
@@ -1820,6 +1882,7 @@ async fn collect_status() -> DaemonStatus {
     let node_id = snapshot_node_id.or_else(|| nexus_common::derive_node_id().ok());
     let (binary_current, binary_running, restart_pending) = binary_status(pid);
     let uptime_hint = pid.and_then(|_| file_age_hint(&paths.pid_file));
+    let failed_plugins = collect_failed_plugins(&paths.home, running).await;
     DaemonStatus {
         paths,
         node_id,
@@ -1840,8 +1903,93 @@ async fn collect_status() -> DaemonStatus {
         gateway_storage,
         gateway_retention,
         unlinked_agents,
+        failed_plugins,
         store_error,
     }
+}
+
+/// Read persisted plugin failure records from `$NEXUS_HOME/plugins/registry.json` (works offline
+/// and across restarts so `doctor` always reports desired-enabled plugins whose boot/migration failed).
+pub fn collect_failed_plugins_from_registry(nexus_home: &Path) -> Vec<FailedPluginDiagnostic> {
+    let Ok(reg) = crate::cli::plugin_registry::load_registry(nexus_home) else {
+        return Vec::new();
+    };
+    reg.plugins
+        .into_values()
+        .filter_map(|rec| {
+            if rec.state != crate::cli::plugin_registry::PluginState::Enabled {
+                return None;
+            }
+            let failure = rec.last_failure?;
+            Some(FailedPluginDiagnostic {
+                plugin_id: rec.id,
+                version: rec.manifest.version,
+                phase: failure.phase,
+                reason: failure.reason,
+            })
+        })
+        .collect()
+}
+
+async fn collect_failed_plugins(nexus_home: &Path, running: bool) -> Vec<FailedPluginDiagnostic> {
+    let mut by_id: std::collections::BTreeMap<String, FailedPluginDiagnostic> =
+        collect_failed_plugins_from_registry(nexus_home)
+            .into_iter()
+            .map(|d| (d.plugin_id.clone(), d))
+            .collect();
+    if running {
+        if let Ok(caller) = crate::cli::read_client::ambient_daemon_ipc_caller() {
+            let req = DaemonIpcRequest {
+                version: nexus_contracts::DAEMON_IPC_PROTOCOL_VERSION,
+                request_id: uuid::Uuid::new_v4().to_string(),
+                token: String::new(),
+                caller: Some(caller),
+                call: DaemonIpcCall::Query {
+                    method: "plugin.list".to_string(),
+                    params: serde_json::json!({}),
+                },
+            };
+            if let Ok(resp) = crate::daemon::daemon_ipc::call_daemon_ipc(
+                nexus_home,
+                req,
+                Duration::from_secs(3),
+            )
+            .await
+            {
+                if let Some(entries) = resp
+                    .result
+                    .and_then(|v| v.get("plugins").cloned())
+                    .and_then(|v| {
+                        serde_json::from_value::<
+                            Vec<crate::daemon::plugin_manager::PluginListEntry>,
+                        >(v)
+                        .ok()
+                    })
+                {
+                    for entry in entries {
+                        if entry.desired_state == crate::cli::plugin_registry::PluginState::Enabled
+                            && !entry.active_in_daemon
+                        {
+                            by_id.insert(
+                                entry.record.id.clone(),
+                                FailedPluginDiagnostic {
+                                    plugin_id: entry.record.id,
+                                    version: entry.record.manifest.version,
+                                    phase: entry
+                                        .failure_phase
+                                        .unwrap_or_else(|| entry.actual_state.clone()),
+                                    reason: entry.failure_reason.unwrap_or_else(|| {
+                                        "desired enabled but not active in daemon".to_string()
+                                    }),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    by_id.into_values().collect()
 }
 
 async fn collect_store_status() -> (
@@ -2166,6 +2314,12 @@ pub fn doctor_findings(status: &DaemonStatus) -> Vec<String> {
         findings.push(format!(
             "agent '{}' ({}, harness: {}) has no linked account and may fail to restart; run `nexus identities attach-account {} <account>` or `nexus doctor --link-accounts`",
             agent.name, agent.agent_id, agent.harness, agent.agent_id
+        ));
+    }
+    for plugin in &status.failed_plugins {
+        findings.push(format!(
+            "plugin '{}' (v{}) failed {} (desired: enabled): {}; run `nexus plugins retry {}` after resolving the error",
+            plugin.plugin_id, plugin.version, plugin.phase, plugin.reason, plugin.plugin_id
         ));
     }
     for bin in ["node", "tmux", "codex", "opencode", "claude"] {

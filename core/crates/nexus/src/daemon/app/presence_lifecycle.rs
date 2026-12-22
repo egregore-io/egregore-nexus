@@ -97,6 +97,7 @@ impl AppState {
                             "failed to reconcile stale presence during daemon boot"
                         );
                     }
+                    st.sweep_stale_session_key_files().await;
                     Ok(InitialPresenceOutcome {
                         presume_dead: presume_dead.map_err(|error| error.to_string()),
                         stale: stale.map_err(|error| error.to_string()),
@@ -375,7 +376,7 @@ impl AppState {
                 || !current.is_agent()
                 || !matches!(
                     current.presence.as_deref(),
-                    Some("online" | "busy" | "needs_setup" | "not_responding")
+                    Some("online" | "busy" | "needs_setup" | "not_responding" | "quota_exhausted")
                 )
                 || self
                     .is_stopped_checked(&session.0, agent)
@@ -497,10 +498,45 @@ impl AppState {
 
     /// Apply the same offline transition used by the heartbeat keeper when a harness probe reports
     /// a definitely dead transport.
+    /// Sweep stale on-disk ephemeral session key files left behind by dead/stopped sessions
+    /// from prior boots while preserving keys for live-adopted, startup-revive-pending, or
+    /// freshly launched runtimes.
+    pub(crate) async fn sweep_stale_session_key_files(&self) -> usize {
+        let mut active_sessions = std::collections::HashSet::new();
+        if let Ok(runtimes) = AgentRuntimes::new(&self.store).list_active_runtime_pids().await {
+            for (runtime_id, _) in runtimes {
+                active_sessions.insert(runtime_id);
+            }
+        }
+        if let Ok(Some(plan)) = nexus_store::repos::DaemonState::new(&self.store)
+            .startup_revive_state()
+            .await
+        {
+            for cand in plan.candidates {
+                active_sessions.insert(cand.runtime_id);
+            }
+        }
+        let removed = self
+            .session_key_proofs
+            .sweep_stale_key_files(std::path::Path::new(&self.nexus_home), &active_sessions);
+        if removed > 0 {
+            tracing::info!(
+                target: "nexus::auth",
+                removed,
+                "swept stale ephemeral session key files on boot"
+            );
+        }
+        removed
+    }
+
     pub async fn handle_dead_harness_probe(&self, session: &SessionId) -> Result<(), NexusError> {
         if self.presence.is_background_offline_fenced() {
             return Ok(());
         }
+        self.session_key_proofs.revoke_session_with_home(
+            std::path::Path::new(&self.nexus_home),
+            &session.0,
+        );
         if let Some(w) = &self.loop_wiring {
             w.teardown_session_transports(session);
         }
@@ -711,6 +747,27 @@ impl AppState {
             .expect("presence reconciler handle poisoned") = Some(handle);
     }
 
+    /// True when `sid` is an ACP-transport session whose live ACP adapter affirmatively confirms
+    /// zero active foreground turns, zero unresolved wire prompt requests, and zero pending tool
+    /// calls (`TurnState::VerifiedIdle`, or freshly idle `TurnState::Unknown` with
+    /// `is_idle_for_queue`).
+    pub(crate) fn is_acp_session_verified_idle(
+        &self,
+        sid: &SessionId,
+        transport: Option<&str>,
+    ) -> bool {
+        if transport != Some("acp") {
+            return false;
+        }
+        match self.agent.observe_turn(sid).state {
+            nexus_contracts::TurnState::VerifiedIdle => true,
+            nexus_contracts::TurnState::Unknown => self.agent.is_idle_for_queue(sid),
+            nexus_contracts::TurnState::NativeOpen | nexus_contracts::TurnState::Unavailable => {
+                false
+            }
+        }
+    }
+
     /// Run one 4-step activity-based liveness reconciliation pass across all active online/busy
     /// agent sessions (T-1147), plus the separate evidence-backed wedge check for long-silent busy
     /// sessions. `needs_setup` and `offline` sessions are preserved untouched.
@@ -743,14 +800,262 @@ impl AppState {
                 continue;
             }
             let sid = &row.session_id;
-            let os_pid = runtimes
-                .find_by_runtime_id(&sid.0)
-                .await
-                .ok()
-                .flatten()
+            let runtime_row = runtimes.find_by_runtime_id(&sid.0).await.ok().flatten();
+            let mut os_pid = runtime_row
+                .as_ref()
                 .and_then(|rt| rt.os_pid)
                 .and_then(|p| u32::try_from(p).ok())
                 .filter(|p| *p > 0);
+
+            // T-1864 periodic registry truth reconciliation:
+            // 1. Stamp missing os_pid on bound PTYs.
+            // 2. Re-adopt live verified mux-host PTYs that weren't adopted yet (e.g. across
+            //    daemon upgrade restarts).
+            // 3. Move dead runtimes with positive dead-process / stale-manifest proof out of
+            //    active/online/busy so registry truth matches observed processes.
+            if row.transport.as_deref() == Some("pty") {
+                if let Some(supervisor) = &self.pty {
+                    if supervisor.transport().is_bound(sid) {
+                        if os_pid.is_none() {
+                            match supervisor.try_stamp_bound_process_ledger(sid).await {
+                                Ok(true) => {
+                                    os_pid = runtimes
+                                        .find_by_runtime_id(&sid.0)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|rt| rt.os_pid)
+                                        .and_then(|p| u32::try_from(p).ok())
+                                        .filter(|p| *p > 0);
+                                    if os_pid.is_some() {
+                                        tracing::warn!(
+                                            target: "nexus::presence",
+                                            event = "presence.reconcile.drift",
+                                            outcome = "ok",
+                                            session_id = %sid.0,
+                                            agent = %row.display_name(),
+                                            drift = "stamped_missing_os_pid",
+                                            os_pid = ?os_pid,
+                                            "reconciled missing os_pid on live bound PTY runtime"
+                                        );
+                                    } else {
+                                        tracing::warn!(
+                                            target: "nexus::presence",
+                                            event = "presence.reconcile.drift",
+                                            outcome = "fail",
+                                            session_id = %sid.0,
+                                            agent = %row.display_name(),
+                                            drift = "stamp_missing_os_pid_not_persisted",
+                                            "attempted os_pid stamp on bound PTY runtime but registry row still has os_pid=NULL"
+                                        );
+                                    }
+                                }
+                                Ok(false) => {
+                                    tracing::warn!(
+                                        target: "nexus::presence",
+                                        event = "presence.reconcile.drift",
+                                        outcome = "skip",
+                                        session_id = %sid.0,
+                                        agent = %row.display_name(),
+                                        drift = "bound_pty_missing_process_ids",
+                                        "bound PTY runtime has no observable OS process IDs to stamp"
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        target: "nexus::presence",
+                                        event = "presence.reconcile.drift",
+                                        outcome = "fail",
+                                        session_id = %sid.0,
+                                        agent = %row.display_name(),
+                                        drift = "stamp_missing_os_pid_error",
+                                        error = %err,
+                                        "failed to persist os_pid ledger on bound PTY runtime"
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        let aid = row.agent_id.as_deref().unwrap_or_default();
+                        let operator_stopped = match self.is_stopped_checked(&sid.0, aid).await {
+                            Ok(stopped) => stopped,
+                            Err(err) => {
+                                tracing::warn!(
+                                    target: "nexus::presence",
+                                    event = "presence.reconcile.drift",
+                                    outcome = "skip",
+                                    session_id = %sid.0,
+                                    agent = %row.display_name(),
+                                    drift = "stop_lookup_failed_closed",
+                                    error = %err,
+                                    "skipping periodic PTY reconciliation: operator stop lookup failed closed"
+                                );
+                                continue;
+                            }
+                        };
+                        match supervisor.probe_mux_owner(sid).await {
+                            nexus_mux::MuxOwnerProbe::LiveVerified { manifest, .. }
+                                if !operator_stopped =>
+                            {
+                                // Acquire the revive lease and re-verify stop state, active
+                                // runtime row, and unbound backend so a concurrent `nexus stop`
+                                // during `probe_mux_owner` can never be overridden or re-rung.
+                                let Some(_lease) = self
+                                    .runtime_revive_gate
+                                    .try_acquire_for_runtime(row.agent_id.as_deref(), sid)
+                                else {
+                                    continue;
+                                };
+                                let stopped_under_lease =
+                                    match self.is_stopped_checked(&sid.0, aid).await {
+                                        Ok(stopped) => stopped,
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                target: "nexus::presence",
+                                                event = "presence.reconcile.drift",
+                                                outcome = "skip",
+                                                session_id = %sid.0,
+                                                agent = %row.display_name(),
+                                                drift = "stop_recheck_under_lease_failed_closed",
+                                                error = %err,
+                                                "aborting periodic mux re-adopt: stop recheck under lease failed closed"
+                                            );
+                                            continue;
+                                        }
+                                    };
+                                if stopped_under_lease || supervisor.transport().is_bound(sid) {
+                                    continue;
+                                }
+                                let still_active = runtimes
+                                    .find_by_runtime_id(&sid.0)
+                                    .await
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|rt| rt.active);
+                                if !still_active {
+                                    continue;
+                                }
+                                let cwd = row
+                                    .cwd
+                                    .clone()
+                                    .or_else(|| runtime_row.as_ref().and_then(|rt| rt.cwd.clone()))
+                                    .unwrap_or_else(|| {
+                                        default_agent_cwd_for(
+                                            row.agent_id.as_deref(),
+                                            &row.display_name(),
+                                        )
+                                    });
+                                let headed_runtime =
+                                    headed_runtime_from_agent_token(row.agent.as_deref());
+                                if supervisor
+                                    .adopt_pty_backend(sid, &cwd, headed_runtime)
+                                    .await
+                                    .is_ok()
+                                {
+                                    let pid_stamp_res =
+                                        supervisor.try_stamp_bound_process_ledger(sid).await;
+                                    os_pid = runtimes
+                                        .find_by_runtime_id(&sid.0)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|rt| rt.os_pid)
+                                        .and_then(|p| u32::try_from(p).ok())
+                                        .filter(|p| *p > 0);
+                                    let pid_persisted =
+                                        matches!(pid_stamp_res, Ok(true)) && os_pid.is_some();
+                                    self.spawn_raw_stream_writer_for_terminal(sid).await;
+                                    match headed_runtime {
+                                        HeadedRuntimeKind::ClaudeNative => {
+                                            self.spawn_claude_native_forwarder_if_needed(sid).await;
+                                        }
+                                        HeadedRuntimeKind::AntigravityNative => {
+                                            self.spawn_antigravity_native_forwarder_if_needed(sid)
+                                                .await;
+                                        }
+                                        HeadedRuntimeKind::OpenCodePlugin => {
+                                            self.spawn_opencode_native_forwarder_if_needed(sid)
+                                                .await;
+                                        }
+                                        HeadedRuntimeKind::HermesGateway => {
+                                            self.spawn_hermes_native_forwarder_if_needed(sid).await;
+                                        }
+                                        HeadedRuntimeKind::CodexAppServer => {}
+                                        HeadedRuntimeKind::Screen => {
+                                            self.spawn_generic_pty_reader_if_needed(
+                                                sid,
+                                                row.agent.as_deref().unwrap_or("other"),
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                    if let Some(w) = &self.loop_wiring {
+                                        w.spawn_loop(sid, &row.project).await;
+                                        w.ring(sid);
+                                    }
+                                    tracing::warn!(
+                                        target: "nexus::presence",
+                                        event = "presence.reconcile.drift",
+                                        outcome = if pid_persisted { "ok" } else { "skip" },
+                                        session_id = %sid.0,
+                                        agent = %row.display_name(),
+                                        drift = "periodic_mux_readopt",
+                                        mux_host_pid = manifest.pid,
+                                        child_pid = ?manifest.child_pid,
+                                        mux_host_exe = ?manifest.resolved_host_exe(),
+                                        os_pid = ?os_pid,
+                                        pid_persisted,
+                                        "periodically re-adopted live mux-host PTY"
+                                    );
+                                }
+                            }
+                            nexus_mux::MuxOwnerProbe::NoOwner { stale_manifest }
+                                if stale_manifest
+                                    || os_pid.is_some_and(|p| !os_pid_is_alive(p)) =>
+                            {
+                                if stale_manifest {
+                                    supervisor.remove_stale_mux_manifest(sid);
+                                }
+                                tracing::warn!(
+                                    target: "nexus::presence",
+                                    event = "presence.reconcile.drift",
+                                    outcome = "ok",
+                                    session_id = %sid.0,
+                                    agent = %row.display_name(),
+                                    drift = "dead_unbound_pty_routed_to_recovery",
+                                    stale_manifest,
+                                    os_pid = ?os_pid,
+                                    "dead unbound PTY detected; routing through fenced dead-session recovery"
+                                );
+                                self.report_unhealthy_session(sid).await;
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            } else if row.transport.as_deref() == Some("acp") {
+                if let Some(agent) = &self.agent_concrete {
+                    if !agent.is_live(sid)
+                        && agent.can_respawn(sid)
+                        && os_pid.is_some_and(|p| !os_pid_is_alive(p))
+                    {
+                        tracing::warn!(
+                            target: "nexus::presence",
+                            event = "presence.reconcile.drift",
+                            outcome = "ok",
+                            session_id = %sid.0,
+                            agent = %row.display_name(),
+                            drift = "dead_acp_pid_detected",
+                            os_pid = ?os_pid,
+                            "periodic truth check detected dead ACP os_pid; routing through crash handler"
+                        );
+                        self.report_unhealthy_session(sid).await;
+                        continue;
+                    }
+                }
+            }
+
             let subagent_entries = if let Some(pid) = os_pid {
                 let roots = vec![(sid.0.clone(), pid)];
                 self.subagents.snapshot_for_runtime(&sid.0, &roots)
@@ -761,19 +1066,51 @@ impl AppState {
                 split_live_background_work(&subagent_entries);
             let is_direct_non_proxy = !self.has_attached_proxy_route(sid)
                 && !self.activity_liveness.has_seen_proxy_traffic(&sid.0);
-            let native_turn_open =
-                self.agent.observe_turn(sid).state == nexus_contracts::TurnState::NativeOpen;
-            let snapshot = self.activity_liveness.snapshot_for_session(
+            let effective_transport = row
+                .transport
+                .as_deref()
+                .or_else(|| runtime_row.as_ref().and_then(|rt| rt.transport.as_deref()));
+            let turn_state = self.agent.observe_turn(sid).state;
+            let native_turn_open = turn_state == nexus_contracts::TurnState::NativeOpen;
+            let claude_pty_verified_idle = effective_transport != Some("acp")
+                && row.agent.as_deref() == Some("claude")
+                && turn_state == nexus_contracts::TurnState::VerifiedIdle
+                && self
+                    .activity_liveness
+                    .last_activity_ms(&sid.0)
+                    .is_none_or(|ts| now_ms.saturating_sub(ts) > 15_000)
+                && self.pty.as_ref().is_some_and(|pty| {
+                    pty.terminal_screen(sid)
+                        .filter(|screen| screen.input_screen_available())
+                        .is_some_and(|screen| {
+                            nexus_pty::TuiSubmitStrategy::Claude
+                                .claude_footer_shows_interrupt_hint(&screen.contents())
+                                == Some(false)
+                        })
+                });
+            let verified_idle =
+                self.is_acp_session_verified_idle(sid, effective_transport)
+                    || claude_pty_verified_idle;
+            let snapshot = self.activity_liveness.snapshot_for_session_with_turn_state(
                 &sid.0,
                 now_ms,
                 is_direct_non_proxy,
                 native_turn_open,
+                verified_idle,
                 live_background_tasks,
                 live_subagents,
             );
             let status = evaluate_activity_liveness(&snapshot);
+            if crate::daemon::quota_exhausted::active_for_session(sid).is_some() {
+                // Quota-exhausted sessions must NEVER report `busy`.
+                let _ = self.presence.set_quota_exhausted(sid).await;
+                continue;
+            }
             let target_presence = status.as_presence();
             let current_token = row.presence.as_deref();
+            let runtime_presence_token = runtime_row
+                .as_ref()
+                .and_then(|rt| rt.presence.as_deref());
             let target_token = match target_presence {
                 Presence::Busy => "busy",
                 Presence::Online => "online",
@@ -785,13 +1122,43 @@ impl AppState {
                     .sync_activity_presence(&self.store, sid, target_presence)
                     .await
             {
-                tracing::debug!(
+                if current_token == Some("busy") && target_token == "online" {
+                    tracing::info!(
+                        target: "nexus::presence",
+                        event = "presence.reconcile.drift",
+                        outcome = "ok",
+                        session_id = %sid.0,
+                        agent = %row.display_name(),
+                        drift = "stale_busy_cleared",
+                        from = "busy",
+                        to = "online",
+                        "cleared stale busy presence with no active turn or background work"
+                    );
+                } else {
+                    tracing::debug!(
+                        target: "nexus::presence",
+                        session_id = %sid.0,
+                        from = current_token.unwrap_or("unknown"),
+                        to = target_token,
+                        activity_reason = status.reason(),
+                        "T-1147 activity liveness transition"
+                    );
+                }
+            } else if runtime_presence_token != Some(target_token)
+                && runtime_row.as_ref().is_some_and(|rt| rt.active)
+            {
+                // Keep agent_runtimes.presence strictly in sync with sessions.presence (T-1864).
+                let _ = runtimes.set_presence(&sid.0, target_presence).await;
+                tracing::warn!(
                     target: "nexus::presence",
+                    event = "presence.reconcile.drift",
+                    outcome = "ok",
                     session_id = %sid.0,
-                    from = current_token.unwrap_or("unknown"),
+                    agent = %row.display_name(),
+                    drift = "runtime_presence_synced",
+                    from = runtime_presence_token.unwrap_or("unknown"),
                     to = target_token,
-                    activity_reason = status.reason(),
-                    "T-1147 activity liveness transition"
+                    "reconciled agent_runtimes presence mismatch with sessions"
                 );
             }
 
@@ -860,16 +1227,33 @@ impl AppState {
         let handle = tokio::spawn(async move {
             let mut tick = tokio::time::interval(std::time::Duration::from_millis(500));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut last_scan = tokio::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(100))
+                .unwrap_or_else(tokio::time::Instant::now);
             loop {
-                tokio::select! {
+                let kicked = tokio::select! {
                     biased;
                     _ = shutdown.cancelled() => break,
-                    _ = kick.notified() => {}
-                    _ = tick.tick() => {}
+                    _ = kick.notified() => true,
+                    _ = tick.tick() => false,
+                };
+                if kicked {
+                    // Coalesce high-throughput PTY streaming bursts so output wakeups never turn
+                    // into a continuous CPU/SQLite scan loop while still reacting within ~100ms.
+                    let wait =
+                        std::time::Duration::from_millis(100).saturating_sub(last_scan.elapsed());
+                    if !wait.is_zero() {
+                        tokio::select! {
+                            biased;
+                            _ = shutdown.cancelled() => break,
+                            _ = tokio::time::sleep(wait) => {}
+                        }
+                    }
                 }
                 if shutdown.is_cancelled() || st.presence.is_background_offline_fenced() {
                     break;
                 }
+                last_scan = tokio::time::Instant::now();
                 st.poll_setup_screens_once().await;
             }
         });
@@ -907,10 +1291,69 @@ impl AppState {
             .retain(|session| live_sessions.contains(session));
 
         for (session, screen, kind) in screens {
+            // Wire event-driven PTY output wakeup on every live headed screen (agy, Claude, Codex,
+            // etc.) so sign-in screens and prompt returns trigger reconciliation immediately.
+            screen.set_output_notify(self.setup_monitor_kick.clone());
+            let quota_hit = inspect_quota_screen(&screen, kind);
             let screen_state = inspect_setup_screen(&screen, kind);
             let detected_setup = matches!(screen_state, Some((true, _)));
+            if let Some(hit) = quota_hit.as_ref() {
+                if !detected_setup
+                    && supervisor
+                        .terminal_screen(&session)
+                        .is_some_and(|current| Arc::ptr_eq(&current, &screen))
+                {
+                    let harness_name = setup_kind_harness_name(kind);
+                    let provider_name = match harness_name {
+                        "agy" => Some("google".to_string()),
+                        "claude" => Some("anthropic".to_string()),
+                        "codex" => Some("openai".to_string()),
+                        _ => None,
+                    };
+                    let (agent_name, account_ref, model) =
+                        crate::daemon::quota_exhausted::resolve_session_attribution(
+                            self,
+                            &session,
+                            None,
+                            harness_name,
+                            None,
+                            None,
+                        )
+                        .await;
+                    let agent_id = Sessions::new(&self.store)
+                        .find_by_session_id(&session)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|r| r.agent_id);
+                    let reason = match &hit.reset_at {
+                        Some(reset) => format!("{} (resets {})", hit.reason, reset),
+                        None => hit.reason.to_string(),
+                    };
+                    crate::daemon::quota_exhausted::report_quota_exhausted(
+                        self,
+                        crate::daemon::quota_exhausted::QuotaExhaustedInfo {
+                            session_id: session.clone(),
+                            agent_id,
+                            agent_name,
+                            harness: harness_name.to_string(),
+                            provider: provider_name,
+                            account_ref,
+                            model,
+                            reset_at: hit.reset_at.clone(),
+                            retry_after_ms: None,
+                            source: "tui_screen".to_string(),
+                            reason,
+                            detected_at_ms: nexus_common::now(),
+                        },
+                    )
+                    .await;
+                    continue;
+                }
+            }
             if let Some(reason) = screen.delivery_stuck_reason() {
                 if !detected_setup
+                    && quota_hit.is_none()
                     && !self.setup_screen_active.lock().unwrap().contains(&session)
                     && supervisor
                         .terminal_screen(&session)
@@ -966,19 +1409,7 @@ impl AppState {
                     );
                 }
                 let screen_text = screen.contents();
-                let harness_name = match kind {
-                    crate::daemon::pty_supervisor::SetupScreenKind::AppServerTerminal => "codex",
-                    crate::daemon::pty_supervisor::SetupScreenKind::Tui(
-                        nexus_pty::TuiSubmitStrategy::Claude,
-                    ) => "claude",
-                    crate::daemon::pty_supervisor::SetupScreenKind::Tui(
-                        nexus_pty::TuiSubmitStrategy::Antigravity,
-                    ) => "agy",
-                    crate::daemon::pty_supervisor::SetupScreenKind::OpenCode => "opencode",
-                    crate::daemon::pty_supervisor::SetupScreenKind::Hermes => "hermes",
-                    crate::daemon::pty_supervisor::SetupScreenKind::Pi => "pi",
-                    crate::daemon::pty_supervisor::SetupScreenKind::None => "unknown",
-                };
+                let harness_name = setup_kind_harness_name(kind);
                 if let Some(req) = crate::daemon::auth_sign_in::detect_sign_in_required(
                     harness_name,
                     &session,
@@ -1006,22 +1437,27 @@ impl AppState {
                         .flatten()
                         .is_some_and(|row| row.presence.as_deref() == Some("needs_setup"))
                 };
-                if durably_needs_setup
-                    && supervisor
-                        .terminal_screen(&session)
-                        .is_some_and(|current| Arc::ptr_eq(&current, &screen))
+                if supervisor
+                    .terminal_screen(&session)
+                    .is_some_and(|current| Arc::ptr_eq(&current, &screen))
                     && inspect_setup_screen(&screen, kind) == Some((false, true))
                 {
-                    self.setup_wake_context()
-                        .on_setup_cleared(&session, Some(&screen))
-                        .await;
+                    if durably_needs_setup {
+                        self.setup_wake_context()
+                            .on_setup_cleared(&session, Some(&screen))
+                            .await;
+                    }
+                    // Always auto-resolve any active sign-in attention (including proxy-401-raised
+                    // cards) the instant the harness prompt returns.
                     crate::daemon::auth_sign_in::clear_sign_in_if_active(
                         self,
                         &session,
-                        "Sign-in screen cleared",
+                        "Harness prompt returned",
                     )
                     .await;
-                } else if screen.delivery_stuck_reason().is_none()
+                }
+                if !durably_needs_setup
+                    && screen.delivery_stuck_reason().is_none()
                     && self
                         .delivery_stuck_active
                         .lock()
@@ -1049,6 +1485,51 @@ impl AppState {
                             );
                         }
                     }
+                } else if quota_hit.is_none()
+                    && supervisor
+                        .terminal_screen(&session)
+                        .is_some_and(|current| Arc::ptr_eq(&current, &screen))
+                {
+                    let quota_active =
+                        crate::daemon::quota_exhausted::active_for_session(&session).is_some()
+                            || Sessions::new(&self.store)
+                                .find_by_session_id(&session)
+                                .await
+                                .ok()
+                                .flatten()
+                                .is_some_and(|row| {
+                                    row.presence.as_deref() == Some("quota_exhausted")
+                                });
+                    if quota_active && inspect_quota_screen(&screen, kind).is_none() {
+                        crate::daemon::quota_exhausted::clear_quota_exhausted_if_active(
+                            self,
+                            &session,
+                            "Quota screen cleared; prompt ready",
+                        )
+                        .await;
+                    }
+                }
+            } else if supervisor
+                .terminal_screen(&session)
+                .is_some_and(|current| Arc::ptr_eq(&current, &screen))
+            {
+                // Mid-session blocking OAuth / sign-in screens (agy, Claude, Codex) that aren't
+                // classified as initial onboarding setup still raise sign-in attention with
+                // signInUrl + agent name, and auto-resolve as soon as `normal_prompt_confirmed`
+                // returns. Uses strict structural dialog detection so active streaming code/diffs
+                // mentioning OAuth URLs or auth strings never trigger false positives.
+                let screen_text = screen.contents();
+                let harness_name = setup_kind_harness_name(kind);
+                if let Some(req) =
+                    crate::daemon::auth_sign_in::detect_blocking_pty_sign_in_screen(
+                        harness_name,
+                        &session,
+                        None,
+                        None,
+                        &screen_text,
+                    )
+                {
+                    crate::daemon::auth_sign_in::report_sign_in_required(self, req).await;
                 }
             }
         }
@@ -1096,6 +1577,71 @@ impl AppState {
                 .map(Arc::downgrade)
                 .unwrap_or_default(),
         }
+    }
+
+    /// Resume a session whose sign-in / setup hold has cleared (e.g. after `nexus accounts verify`
+    /// succeeds, T-1736): clears setup-screen markers, drops prompt/compact retry backoffs,
+    /// transitions `ProviderLimited -> Idle` in the dispatch registry, and rings the delivery bell.
+    pub(crate) async fn resume_session_after_sign_in_cleared(&self, session: &SessionId) {
+        self.setup_screen_active.lock().unwrap().remove(session);
+        if let Some(pty) = self.pty.as_ref() {
+            if let Some(screen) = pty.terminal_screen(session) {
+                screen.set_waiting_for_setup(false);
+            }
+            let has_pending_lens_prompt = nexus_store::repos::CommandIntents::new(&self.store)
+                .has_pending_harness_prompt_for_session(&session.0, now())
+                .await
+                .unwrap_or(false);
+            if has_pending_lens_prompt {
+                pty.reserve_operator_retry_for_session(
+                    session,
+                    crate::daemon::pty_supervisor::OPERATOR_RETRY_RESERVE,
+                );
+            }
+        }
+        self.clear_prompt_retry_hold(session);
+        self.store.notify_command_intent_inserted();
+        if let Some(wiring) = self.loop_wiring.as_ref() {
+            wiring.registry.compare_and_set(
+                session,
+                nexus_dispatch::AgentState::ProviderLimited,
+                nexus_dispatch::AgentState::Idle,
+            );
+            wiring.bell.ring(session);
+        }
+    }
+}
+
+fn setup_kind_harness_name(kind: crate::daemon::pty_supervisor::SetupScreenKind) -> &'static str {
+    match kind {
+        crate::daemon::pty_supervisor::SetupScreenKind::AppServerTerminal => "codex",
+        crate::daemon::pty_supervisor::SetupScreenKind::Tui(
+            nexus_pty::TuiSubmitStrategy::Claude,
+        ) => "claude",
+        crate::daemon::pty_supervisor::SetupScreenKind::Tui(
+            nexus_pty::TuiSubmitStrategy::Antigravity,
+        ) => "agy",
+        crate::daemon::pty_supervisor::SetupScreenKind::OpenCode => "opencode",
+        crate::daemon::pty_supervisor::SetupScreenKind::Hermes => "hermes",
+        crate::daemon::pty_supervisor::SetupScreenKind::Pi => "pi",
+        crate::daemon::pty_supervisor::SetupScreenKind::None => "unknown",
+    }
+}
+
+fn inspect_quota_screen(
+    screen: &nexus_pty::ScreenModelBackend,
+    kind: crate::daemon::pty_supervisor::SetupScreenKind,
+) -> Option<nexus_pty::QuotaScreenHit> {
+    use crate::daemon::pty_supervisor::SetupScreenKind;
+
+    if kind == SetupScreenKind::None || !screen.input_screen_available() {
+        return None;
+    }
+    let contents = screen.contents();
+    match kind {
+        SetupScreenKind::Tui(strategy) => strategy.detect_quota_exhausted(&contents),
+        SetupScreenKind::AppServerTerminal => nexus_pty::detect_codex_quota_screen(&contents),
+        _ => None,
     }
 }
 

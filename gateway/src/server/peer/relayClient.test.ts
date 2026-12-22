@@ -753,7 +753,7 @@ describe("Peer relay client + E2E integration", () => {
 
     const hostNode = await createPeerNode("owner", "Owner", {
       relayUrl: relayHarness.httpUrl,
-      relayToken: earlRelayToken,
+      relayToken: ownerRelayToken,
     });
     // Milan is behind NAT too and needs NO relay token to dial.
     const milan = await createPeerNode("milan", "Milan");
@@ -876,7 +876,7 @@ describe("Peer relay client + E2E integration", () => {
     await hostNode.manager.stop();
     const restartedHost = await createPeerNode("owner", "Owner", {
       relayUrl: relayHarness.httpUrl,
-      relayToken: earlRelayToken,
+      relayToken: ownerRelayToken,
       existingDb: { db: hostNode.db, folder: hostNode.folder },
     });
     expect(await getOrCreatePeerRelaySlot(restartedHost.db)).toBe(slot);
@@ -1561,7 +1561,7 @@ describe("Peer relay client + E2E integration", () => {
 
     const hostBytes = await createPeerNode("owner-r3-bytes", "Owner", {
       relayUrl: relayHarness.httpUrl,
-      relayToken: earlRelayToken,
+      relayToken: ownerRelayToken,
       maxPendingRelayAccepts: 4,
       maxPreAuthBytesPerChannel: 4096,
       maxTotalPreAuthBytes: 5120,

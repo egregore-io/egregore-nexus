@@ -148,7 +148,7 @@ export async function applyGatewayDurableTestSchema(db: Client): Promise<void> {
       CREATE VIEW IF NOT EXISTS core_shared_runtime_status_v1 AS
       SELECT
         runtime_id, session_id, agent_id, harness, mode, backend, status,
-        started_at, updated_at, NULL AS account_ref,
+        started_at, updated_at, NULL AS account_ref, NULL AS account_login_handle,
         model_report_revision, 0 AS supervision_revision,
         model_report_json, supervision_report_json
       FROM runtime_descriptors

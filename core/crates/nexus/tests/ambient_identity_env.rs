@@ -148,7 +148,7 @@ fn ambient_identity_refuses_operator_fallback_inside_agent_harness_shells() {
         ("CLAUDE_CODE_ENTRYPOINT", "cli"),
         ("ANTIGRAVITY_AGENT", "1"),
         ("ANTIGRAVITY_CONVERSATION_ID", "conv-123"),
-        ("NEXUS_SESSION_ID", "s_0123456727afab774060d3c14e75af5c"),
+        ("NEXUS_SESSION_ID", "s_33333333333333333333333333333333"),
         ("NEXUS_CLIENT_KEY", "ck_orphan"),
         ("NEXUS_AGENT", "codex"),
         ("NEXUS_MCP_TOKEN", "tok_mcp_agent"),

@@ -960,6 +960,8 @@ mod tests {
             body: "hello from dm".into(),
             truncated: false,
             auto_reply: false,
+            via: None,
+            node: None,
             relay: None,
         };
         let notif = channel::channel_notification_for_message(&dm);
@@ -985,6 +987,8 @@ mod tests {
             body: "preview...".into(),
             truncated: true,
             auto_reply: false,
+            node: None,
+            via: None,
             relay: None,
         };
         let notif2 = channel::channel_notification_for_message(&thread_msg);

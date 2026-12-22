@@ -20,7 +20,7 @@ import type { PresenceValue } from "@shared/ui";
 export function normalizePresence(value: string | undefined): PresenceValue {
   const v = value?.trim().toLowerCase();
   if (!v || v === "offline" || v === "stopped") return "offline";
-  if (v === "busy" || v === "needs_setup" || v === "not_responding" || v === "unreachable") return v;
+  if (v === "busy" || v === "needs_setup" || v === "not_responding" || v === "quota_exhausted" || v === "unreachable") return v;
   // `online`, `active`, `idle` and any other present status the Gateway passes through.
   return "online";
 }
@@ -42,6 +42,7 @@ const PRESENCE_LABEL: Record<string, string> = {
   unreachable: "Unreachable",
   needs_setup: "Needs setup",
   not_responding: "Not responding",
+  quota_exhausted: "Quota exhausted",
 };
 
 /** A short human label for a member presence ("Working" for busy). */

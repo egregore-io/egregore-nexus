@@ -38,7 +38,7 @@ test("prints an exact Bash profile command when the global bin directory is miss
 
   assert.match(guidance, /not on PATH/);
   assert.match(guidance, /\.bashrc/);
-  assert.match(guidance, /\/home\/ada\/\.npm-global\/bin/);
+  assert.match(guidance, /\/home\/alpha\/\.npm-global\/bin/);
   assert.match(guidance, /source "\$HOME\/\.bashrc"/);
 });
 
@@ -79,7 +79,7 @@ test("prints a user-scoped PowerShell PATH command on Windows", () => {
   assert.match(guidance, /PowerShell/);
   assert.match(guidance, /SetEnvironmentVariable/);
   assert.match(guidance, /'User'/);
-  assert.match(guidance, /C:\\Users\\Ada\\AppData\\Roaming\\npm/);
+  assert.match(guidance, /C:\\Users\\Alpha\\AppData\\Roaming\\npm/);
   assert.doesNotMatch(guidance, /\.TrimEnd/, "an empty Windows user PATH must not throw");
 });
 
@@ -115,9 +115,9 @@ test("warns when an older nexus binary appears ahead of or behind the installed 
   });
 
   assert.ok(guidance, "expected shadowed/shadowing PATH warning");
-  assert.match(guidance, /ahead of \/home\/ada\/\.npm-global\/bin on PATH/);
+  assert.match(guidance, /ahead of \/home\/alpha\/\.npm-global\/bin on PATH/);
   assert.match(guidance, /20261201-old\/nexus/);
-  assert.match(guidance, /shadowed behind \/home\/ada\/\.npm-global\/bin on PATH/);
+  assert.match(guidance, /shadowed behind \/home\/alpha\/\.npm-global\/bin on PATH/);
   assert.match(guidance, /\.cargo\/bin\/nexus/);
   assert.doesNotMatch(guidance, /not on PATH/);
 });

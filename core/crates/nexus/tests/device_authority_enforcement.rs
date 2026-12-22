@@ -136,6 +136,7 @@ async fn ipc_enqueue(
                 kind: kind.into(),
                 params,
                 idempotency_key: None,
+                retry_failed: false,
             },
         },
     )

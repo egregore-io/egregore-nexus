@@ -15,6 +15,7 @@ pub(super) struct InitialLaunchLifecycle {
     store: Arc<Store>,
     identity: Arc<dyn IdentityPort>,
     reporting: Arc<ModelReporting>,
+    session_key_proofs: Arc<crate::daemon::session_key_proof::SessionKeyProofRegistry>,
     observation: Arc<Mutex<Option<AdapterObservation>>>,
     session: SessionId,
     agent: String,
@@ -30,6 +31,7 @@ impl InitialLaunchLifecycle {
             store: state.store.clone(),
             identity: state.identity.clone(),
             reporting: state.model_reporting.clone(),
+            session_key_proofs: state.session_key_proofs.clone(),
             observation: Arc::new(Mutex::new(observation)),
             session: registered.session.clone(),
             agent: registered.agent_id.clone(),
@@ -52,6 +54,12 @@ impl InitialLaunchLifecycle {
         Ok(())
     }
     async fn ledger(&self, ids: RuntimeProcessIds) -> Result<(), ContractError> {
+        if ids.os_pid != 0 {
+            let start_ticks = nexus_common::process_ids::process_identity_for_pid(ids.os_pid)
+                .and_then(|id| id.start_time_ticks);
+            self.session_key_proofs
+                .record_root_process(&self.session.0, ids.os_pid, start_ticks);
+        }
         AgentRuntimes::new(&self.store)
             .set_process_ids(&self.session.0, ids)
             .await

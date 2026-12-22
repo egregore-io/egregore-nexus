@@ -1279,7 +1279,7 @@ impl TerminalBackend for MuxHarness {
         if client.supports_fenced_input() {
             return self.begin_automated_fenced_write(bytes, expected_mux_viewer_seq);
         }
-        if client.protocol_version() == nexus_mux::LEGACY_PROTOCOL_VERSION_V1 {
+        if client.protocol_version() == nexus_mux::LEGACY_PROTOCOL_VERSION {
             let actual = self.inner.human_input.snapshot().mux_viewer_seq;
             if actual != expected_mux_viewer_seq {
                 return PendingAutomatedWrite::Ready(Err(PtyError::HumanInputInterrupted {
@@ -1333,5 +1333,17 @@ impl HarnessInput for MuxHarness {
 
     fn check_input_health(&self) -> InputHealth {
         self.check_input_health()
+    }
+
+    fn check_prompt_readiness(&self) -> crate::PromptReadiness {
+        match self.check_input_health() {
+            InputHealth::Healthy => {
+                crate::PromptReadiness::Unknown("generic_mux_no_prompt_parser".into())
+            }
+            InputHealth::Dead => crate::PromptReadiness::NotReady("backend_dead".into()),
+            InputHealth::Unresponsive(reason) => {
+                crate::PromptReadiness::NotReady(format!("unresponsive:{reason}"))
+            }
+        }
     }
 }

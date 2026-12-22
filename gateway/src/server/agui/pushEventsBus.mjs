@@ -54,6 +54,8 @@ export function createGatewayPushEvents() {
   const sessionModelListeners = new Set();
   const sessionModelInvalidationListeners = new Set();
   const daemonModelStateHandlers = new Set();
+  const mcpHubChangedHandlers = new Set();
+  const pluginChangedHandlers = new Set();
 
   const lifecycleRevisionByAgent = new Map();
   const activeCommandByAgent = new Map();
@@ -342,6 +344,36 @@ export function createGatewayPushEvents() {
     }
   }
 
+  function registerMcpHubChangedHandler(handler) {
+    mcpHubChangedHandlers.add(handler);
+    return () => mcpHubChangedHandlers.delete(handler);
+  }
+
+  function notifyMcpHubChanged(payload) {
+    for (const handler of [...mcpHubChangedHandlers]) {
+      try {
+        void Promise.resolve(handler(payload)).catch(() => {});
+      } catch {
+        // Isolate handler errors.
+      }
+    }
+  }
+
+  function registerPluginChangedHandler(handler) {
+    pluginChangedHandlers.add(handler);
+    return () => pluginChangedHandlers.delete(handler);
+  }
+
+  function notifyPluginChanged(payload) {
+    for (const handler of [...pluginChangedHandlers]) {
+      try {
+        void Promise.resolve(handler(payload)).catch(() => {});
+      } catch {
+        // Isolate handler errors.
+      }
+    }
+  }
+
   return {
     rememberLifecycleCommand,
     resolveAgentId,
@@ -359,6 +391,10 @@ export function createGatewayPushEvents() {
     subscribeSessionModelInvalidations,
     registerDaemonModelStateHandler,
     notifyDaemonModelState,
+    registerMcpHubChangedHandler,
+    notifyMcpHubChanged,
+    registerPluginChangedHandler,
+    notifyPluginChanged,
   };
 }
 

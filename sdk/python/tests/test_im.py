@@ -3,7 +3,7 @@ import json
 import pytest
 
 from egregore.nexus.im import (
-    TRANSPORT_PROTOCOL_V2,
+    TRANSPORT_PROTOCOL_VERSION,
     ImAdapter,
     receipt,
     reject,
@@ -89,7 +89,7 @@ async def test_im_adapter_roundtrip_and_redaction():
     assert "xoxb-secret-py" not in seen_creds_repr
     assert "xoxb-secret-py" not in out_buf.getvalue()
     assert closed is True
-    assert frames[0] == {"t": "transport/hello", "protocolVersion": TRANSPORT_PROTOCOL_V2}
+    assert frames[0] == {"t": "transport/hello", "protocolVersion": TRANSPORT_PROTOCOL_VERSION}
     assert any(f.get("t") == "transport/ingress" and f.get("ingressId") == "m_py_1" for f in frames)
     assert any(f.get("t") == "transport/receipt" and f.get("externalMessageId") == "ext_200" for f in frames)
     assert any(f.get("t") == "transport/retry" and f.get("retryAfterMs") == 3000 for f in frames)

@@ -207,6 +207,7 @@ async fn commit_turn_end_fold(
                     user.content,
                     user.first_event_id.unwrap_or(first_event_id),
                     user.last_event_id.unwrap_or(first_event_id),
+                    user.first_created_at.unwrap_or(ts),
                     ts,
                 )?,
             )
@@ -224,6 +225,7 @@ async fn commit_turn_end_fold(
                     assistant.content,
                     assistant.first_event_id.unwrap_or(last_event_id),
                     assistant.last_event_id.unwrap_or(last_event_id),
+                    assistant.first_created_at.unwrap_or(ts),
                     ts,
                 )?,
             )
@@ -401,7 +403,7 @@ fn replay_stream_event(
         if let Ok(data) = serde_json::from_str::<Value>(&row.data) {
             if data.get("status").and_then(Value::as_str) == Some("unresolved_text_pairing") {
                 push_unresolved_text_pairing_record(&mut assistant.content, &data, row.id);
-                assistant.mark(row.id);
+                assistant.mark(row.id, (row.created_at > 0).then_some(row.created_at));
             }
         }
         return Ok(());
@@ -414,7 +416,7 @@ fn replay_stream_event(
             Ok(data) => {
                 if data.get("outcome").and_then(Value::as_str) == Some("error") {
                     push_turn_error_block(&mut assistant.content, &data, row.id);
-                    assistant.mark(row.id);
+                    assistant.mark(row.id, (row.created_at > 0).then_some(row.created_at));
                 }
             }
             Err(_) => {
@@ -429,11 +431,12 @@ fn replay_stream_event(
     }
     let data: Value = serde_json::from_str(&row.data)
         .map_err(|e| NexusError::Store(format!("invalid stream event data: {e}")))?;
+    let event_created_at = extract_created_at_ms(&data).or_else(|| (row.created_at > 0).then_some(row.created_at));
 
     if kind == AgentUpdateKind::UserInput {
         let text = text_field(&data);
-        user.mark(row.id);
-        push_user_input_block(&mut user.content, &data, text);
+        user.mark(row.id, event_created_at);
+        push_user_input_block(&mut user.content, &data, text, event_created_at);
         return Ok(());
     }
 
@@ -443,14 +446,18 @@ fn replay_stream_event(
             "text",
             text_field(&data),
             native_item_id(&data),
+            event_created_at,
         ),
         AgentUpdateKind::Thinking => push_text_block(
             &mut assistant.content,
             "thinking",
             text_field(&data),
             native_item_id(&data),
+            event_created_at,
         ),
-        AgentUpdateKind::ToolCall => merge_tool_call(&mut assistant.content, &data, row.id),
+        AgentUpdateKind::ToolCall => {
+            merge_tool_call(&mut assistant.content, &data, row.id, event_created_at)
+        }
         AgentUpdateKind::Plan => push_plan_block(&mut assistant.content, &data),
         AgentUpdateKind::Commands
         | AgentUpdateKind::TurnEnd
@@ -458,7 +465,7 @@ fn replay_stream_event(
         | AgentUpdateKind::Compaction
         | AgentUpdateKind::DeliveryStatus => {}
     }
-    assistant.mark(row.id);
+    assistant.mark(row.id, event_created_at);
     Ok(())
 }
 
@@ -496,6 +503,7 @@ struct MaterializedLane {
     content: MaterializedContent,
     first_event_id: Option<i64>,
     last_event_id: Option<i64>,
+    first_created_at: Option<i64>,
 }
 
 impl MaterializedLane {
@@ -504,12 +512,16 @@ impl MaterializedLane {
             content: empty_content(),
             first_event_id: None,
             last_event_id: None,
+            first_created_at: None,
         }
     }
 
-    fn mark(&mut self, event_id: i64) {
+    fn mark(&mut self, event_id: i64, created_at: Option<i64>) {
         self.first_event_id = Some(self.first_event_id.unwrap_or(event_id).min(event_id));
         self.last_event_id = Some(self.last_event_id.unwrap_or(event_id).max(event_id));
+        if self.first_created_at.is_none() {
+            self.first_created_at = created_at.filter(|&ts| ts > 0);
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -517,6 +529,7 @@ impl MaterializedLane {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn materialized_row(
     session_id: &SessionId,
     turn_id: &str,
@@ -525,7 +538,8 @@ fn materialized_row(
     content: MaterializedContent,
     first_stream_event_id: i64,
     last_stream_event_id: i64,
-    ts: i64,
+    created_at: i64,
+    updated_at: i64,
 ) -> Result<NewAgentSessionMessage, NexusError> {
     let content_json = serde_json::to_string(&content)
         .map_err(|e| NexusError::Store(format!("serialize materialized content_json: {e}")))?;
@@ -540,10 +554,21 @@ fn materialized_row(
         status: "streaming".to_string(),
         first_stream_event_id,
         last_stream_event_id,
-        created_at: ts,
-        updated_at: ts,
+        created_at,
+        updated_at,
         finalized_at: None,
     })
+}
+
+fn extract_created_at_ms(data: &Value) -> Option<i64> {
+    let raw = data
+        .get("createdAt")
+        .or_else(|| data.get("created_at"))
+        .or_else(|| data.get("timestamp"))
+        .or_else(|| data.get("when"))?;
+    raw.as_i64()
+        .or_else(|| raw.as_u64().and_then(|u| i64::try_from(u).ok()))
+        .filter(|&ms| ms > 0)
 }
 
 fn text_field(data: &Value) -> String {
@@ -627,6 +652,7 @@ fn push_text_block(
     block_type: &str,
     text: String,
     item_id: Option<&str>,
+    created_at: Option<i64>,
 ) {
     let matching_index = match item_id {
         Some(item_id) => content.blocks.iter().position(|block| {
@@ -643,6 +669,11 @@ fn push_text_block(
         if let Some(last) = content.blocks.get_mut(index) {
             let current = last.get("text").and_then(Value::as_str).unwrap_or_default();
             last["text"] = Value::String(format!("{current}{text}"));
+            if last.get("createdAt").is_none() {
+                if let Some(ts) = created_at.filter(|&v| v > 0) {
+                    last["createdAt"] = Value::Number(ts.into());
+                }
+            }
             return;
         }
     }
@@ -650,10 +681,18 @@ fn push_text_block(
     if let Some(item_id) = item_id {
         block["itemId"] = Value::String(item_id.to_string());
     }
+    if let Some(ts) = created_at.filter(|&v| v > 0) {
+        block["createdAt"] = Value::Number(ts.into());
+    }
     content.blocks.push(block);
 }
 
-fn push_user_input_block(content: &mut MaterializedContent, data: &Value, text: String) {
+fn push_user_input_block(
+    content: &mut MaterializedContent,
+    data: &Value,
+    text: String,
+    created_at: Option<i64>,
+) {
     let client_message_id = data
         .get("clientMessageId")
         .or_else(|| data.get("client_message_id"))
@@ -688,6 +727,9 @@ fn push_user_input_block(content: &mut MaterializedContent, data: &Value, text: 
                 replacement["id"] = Value::String(id.to_string());
                 replacement["clientMessageId"] = Value::String(id.to_string());
             }
+            if let Some(ts) = created_at.filter(|&v| v > 0) {
+                replacement["createdAt"] = Value::Number(ts.into());
+            }
             copy_user_input_metadata(&mut replacement, data);
             *existing = replacement;
             return;
@@ -708,6 +750,11 @@ fn push_user_input_block(content: &mut MaterializedContent, data: &Value, text: 
                         block["clientMessageId"] = Value::String(id.to_string());
                     }
                 }
+                if block.get("createdAt").is_none() {
+                    if let Some(ts) = created_at.filter(|&v| v > 0) {
+                        block["createdAt"] = Value::Number(ts.into());
+                    }
+                }
                 copy_user_input_metadata(block, data);
                 return;
             }
@@ -717,6 +764,9 @@ fn push_user_input_block(content: &mut MaterializedContent, data: &Value, text: 
     if let Some(id) = client_message_id {
         block["id"] = Value::String(id.to_string());
         block["clientMessageId"] = Value::String(id.to_string());
+    }
+    if let Some(ts) = created_at.filter(|&v| v > 0) {
+        block["createdAt"] = Value::Number(ts.into());
     }
     copy_user_input_metadata(&mut block, data);
     content.blocks.push(block);
@@ -759,7 +809,12 @@ fn push_plan_block(content: &mut MaterializedContent, data: &Value) {
     }
 }
 
-fn merge_tool_call(content: &mut MaterializedContent, data: &Value, stream_event_id: i64) {
+fn merge_tool_call(
+    content: &mut MaterializedContent,
+    data: &Value,
+    stream_event_id: i64,
+    created_at: Option<i64>,
+) {
     let id = data
         .get("id")
         .or_else(|| data.get("toolCallId"))
@@ -780,14 +835,23 @@ fn merge_tool_call(content: &mut MaterializedContent, data: &Value, stream_event
                 .or_else(|| data.get("kind"))
                 .and_then(Value::as_str)
                 .unwrap_or("tool");
-            content.blocks.push(json!({
+            let mut created = json!({
                 "type": "tool_call",
                 "id": id,
                 "name": name,
-            }));
+            });
+            if let Some(ts) = created_at.filter(|&v| v > 0) {
+                created["createdAt"] = Value::Number(ts.into());
+            }
+            content.blocks.push(created);
             content.blocks.last_mut().expect("tool block inserted")
         }
     };
+    if block.get("createdAt").is_none() {
+        if let Some(ts) = created_at.filter(|&v| v > 0) {
+            block["createdAt"] = Value::Number(ts.into());
+        }
+    }
 
     if let Some(name) = data
         .get("title")

@@ -13,9 +13,11 @@ import type { CommandIntentSender } from "@server/api/http";
 import {
   approveDeviceEnrollment,
   claimDeviceEnrollment,
+  getDeviceEnrollmentStatus,
   issueDeviceAuthChallenge,
   issueDeviceEnrollment,
   readRemoteAccessPolicy,
+  reconcilePendingCoreDeviceAuthoritySync,
   refuseDeviceEnrollment,
   resolveActiveDeviceSession,
   revokeAllOwnerPasskeys,
@@ -73,14 +75,14 @@ function makeEs256Passkey() {
  * rules relevant to Domain 2: rejects `sqlite_master`, `pragma_*`, and `PRAGMA` statements,
  * and runs ZERO SQLite triggers (proving atomic application-level credential revocation).
  */
-async function startStrictPluginDbDaemon(): Promise<{
+async function startStrictPluginDbDaemon(dbPath = ":memory:"): Promise<{
   nexusHome: string;
   db: DatabaseSync;
   close: () => Promise<void>;
 }> {
   const dir = mkdtempSync(path.join(os.tmpdir(), "gw-domain2-adapter-"));
   const sockPath = path.join(dir, "daemon-ipc.sock");
-  const db = new DatabaseSync(":memory:");
+  const db = new DatabaseSync(dbPath);
 
   const assertAuthorizerAllows = (sql: string) => {
     if (/\bsqlite_master\b/i.test(sql) || /\bpragma_/i.test(sql) || /^\s*PRAGMA\b/i.test(sql)) {
@@ -394,7 +396,7 @@ describe("Domain 2 cutover proofs (PluginDbClientAdapter + real shared views + F
       CREATE VIEW core_shared_runtime_status_v1 AS
       SELECT
         runtime_id, NULL AS session_id, agent_id, harness, mode, backend, status,
-        started_at, updated_at, NULL AS account_ref, model_report_revision,
+        started_at, updated_at, NULL AS account_ref, NULL AS account_login_handle, model_report_revision,
         0 AS supervision_revision
       FROM core_runtime_backing;
 
@@ -608,7 +610,7 @@ describe("Domain 2 cutover proofs (PluginDbClientAdapter + real shared views + F
     expect(approvedAuditCount.n).toBe(0);
   });
 
-  it("mcp/acl.ts runs put, CAS refusal, denials, and same-revision post-commit + replay role-change audit from production DDL over real PluginDbClientAdapter", async () => {
+  it("mcp/acl.ts retires gateway_mcp_acl while denials and same-revision post-commit + replay role-change audit run from production DDL over real PluginDbClientAdapter", async () => {
     const mock = await startStrictPluginDbDaemon();
     closers.push(mock.close);
 
@@ -641,11 +643,9 @@ describe("Domain 2 cutover proofs (PluginDbClientAdapter + real shared views + F
       groups: {},
       entries: [{ subject: "role:lead", resource: "*", actions: ["call" as const] }],
     };
-    const put1 = await store.put(nextDoc, 0, "h_owner");
-    expect(put1).toMatchObject({ ok: true, state: { revision: 1, updatedBy: "h_owner" } });
-    // Stale revision refused without adding a duplicate audit row
-    expect(await store.put(DEFAULT_MCP_ACL, 0, "h_owner")).toEqual({ ok: false, currentRevision: 1 });
-    expect((await store.audit(10)).length).toBe(1);
+    await expect(store.get()).rejects.toThrow("retired");
+    await expect(store.put(nextDoc, 0, "h_owner")).rejects.toThrow("retired");
+    expect((await store.audit(10)).length).toBe(0);
 
     // Post-commit same-revision role audit (identities_metadata_v1 already at revision=2)
     const committedMeta = {
@@ -698,7 +698,7 @@ describe("Domain 2 cutover proofs (PluginDbClientAdapter + real shared views + F
     expect(await recordAgentRoleChangeAudit(db, "a_worker", thirdRevisionMeta, 3, 701)).toBe(false);
 
     const audit = await store.audit(10);
-    expect(audit).toHaveLength(3);
+    expect(audit).toHaveLength(2);
     expect(audit[0]!.actor).toBe("principal:h_owner");
     expect(audit[0]!.changes).toEqual([
       { op: "role", agentId: "a_worker", role: { from: "lead", to: "reviewer" }, metadataRevision: 3 },
@@ -716,5 +716,316 @@ describe("Domain 2 cutover proofs (PluginDbClientAdapter + real shared views + F
       decidedBy: null,
     });
     expect(await store.denials({ limit: 5, subject: "agent:a_worker" })).toHaveLength(1);
+  });
+
+  it("approveDeviceEnrollment persists durable pending witness atomically, withholds approval across crash/reopen, and reconciles same deviceId", async () => {
+    const persistDir = mkdtempSync(path.join(os.tmpdir(), "gw-domain2-crash-reopen-"));
+    closers.push(async () => rmSync(persistDir, { recursive: true, force: true }));
+    const dbFile = path.join(persistDir, "nexus.db");
+
+    const mock1 = await startStrictPluginDbDaemon(dbFile);
+    let mock1Closed = false;
+    const closeMock1 = async () => {
+      if (!mock1Closed) {
+        mock1Closed = true;
+        await mock1.close();
+      }
+    };
+    closers.push(closeMock1);
+
+    for (const sql of GATEWAY_DURABLE_SCHEMA_STATEMENTS) mock1.db.exec(sql);
+    for (const sql of GATEWAY_EXTENDED_DURABLE_SCHEMA_STATEMENTS) mock1.db.exec(sql);
+
+    const db1 = createPluginDbClientAdapter(
+      new GatewayPluginDbClient({
+        pluginToken: "nx_plg_gateway_crash_1",
+        nexusHome: mock1.nexusHome,
+      }),
+    );
+
+    const ownerPasskey = makeEs256Passkey();
+    const now = 1_770_000_200_000;
+    await db1.execute({
+      sql: `INSERT INTO gateway_owner_devices
+              (device_id, label, role, owner_name, device_kind, auth_kind, public_key_spki_b64,
+               credential_id, key_epoch, status, grant_revision, resources_json, operate_expires_at,
+               created_at, approved_at)
+            VALUES ('dev_owner_crash', 'Owner Phone', 'owner', 'Owner', 'phone', 'webauthn_es256', ?, ?, 1,
+                    'active', 1, '{}', NULL, ?, ?)`,
+      args: [ownerPasskey.spkiB64, ownerPasskey.credentialId, now, now],
+    });
+
+    const devKey = makeEd25519Key();
+    const devFingerprint = normalizeAndValidateDevicePublicKey("ed25519", devKey.spkiB64).fingerprint;
+    const issued = await issueDeviceEnrollment(db1, { now });
+    const proofMsg = canonicalEnrollmentProofPayload({
+      nodeId: "node_crash_1",
+      enrollmentCode: issued.pairingCode,
+      publicKeyFingerprint: devFingerprint,
+    });
+    const claimed = await claimDeviceEnrollment(db1, {
+      pairingCode: issued.pairingCode,
+      label: "Crash Test Laptop",
+      deviceKind: "desktop",
+      authKind: "ed25519",
+      publicKeySpkiB64: devKey.spkiB64,
+      nodeId: "node_crash_1",
+      proofSignatureB64: devKey.sign(proofMsg),
+      allowedOrigins: ["https://node.example.com"],
+      now: now + 1,
+    });
+
+    // Simulate process crash right after approveDeviceEnrollment's winning db.batch commits,
+    // BEFORE syncDevice ever executes.
+    const crashSentinel = new Error("simulated_process_crash_after_cas_batch");
+    const crashingDb1 = new Proxy(db1, {
+      get(target, prop, receiver) {
+        if (prop === "batch") {
+          return async (...args: Parameters<typeof target.batch>) => {
+            const res = await target.batch(...args);
+            throw crashSentinel;
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    let preCrashSyncCalls = 0;
+    await expect(
+      approveDeviceEnrollment(crashingDb1, {
+        enrollmentId: claimed.enrollmentId,
+        confirmationCode: claimed.confirmationCode,
+        keyEpoch: 1,
+        now: now + 2,
+        sync: {
+          syncPolicy: async () => undefined,
+          syncDevice: async () => {
+            preCrashSyncCalls += 1;
+          },
+        },
+      }),
+    ).rejects.toBe(crashSentinel);
+    expect(preCrashSyncCalls).toBe(0);
+
+    // Close DB #1 and reopen a brand-new daemon + DB connection on the persisted SQLite file.
+    await closeMock1();
+    const mock2 = await startStrictPluginDbDaemon(dbFile);
+    closers.push(mock2.close);
+    const db2 = createPluginDbClientAdapter(
+      new GatewayPluginDbClient({
+        pluginToken: "nx_plg_gateway_crash_2",
+        nexusHome: mock2.nexusHome,
+      }),
+    );
+
+    const persistedRow = mock2.db
+      .prepare(
+        `SELECT device_id, status, core_sync_pending, last_synced_grant_revision
+         FROM gateway_owner_devices
+         WHERE label = 'Crash Test Laptop'`,
+      )
+      .get() as {
+      device_id: string;
+      status: string;
+      core_sync_pending: number;
+      last_synced_grant_revision: number;
+    };
+    expect(persistedRow).toBeTruthy();
+    expect(persistedRow.status).toBe("active");
+    expect(persistedRow.core_sync_pending).toBe(1);
+    expect(persistedRow.last_synced_grant_revision).toBe(0);
+
+    // Approval must stay withheld while core_sync_pending=1 & last_synced_grant_revision=0.
+    const statusBeforeReconcile = await getDeviceEnrollmentStatus(db2, {
+      enrollmentId: claimed.enrollmentId,
+      publicKeyFingerprint: devFingerprint,
+      nodeId: "node_crash_1",
+      keyEpoch: 1,
+      now: now + 3,
+    });
+    expect(statusBeforeReconcile.status).toBe("pending_approval");
+
+    await expect(
+      issueDeviceAuthChallenge(db2, {
+        deviceId: persistedRow.device_id,
+        nodeId: "node_crash_1",
+        keyEpoch: 1,
+        now: now + 3,
+      }),
+    ).rejects.toMatchObject({ status: 403, code: "device_approval_sync_pending" });
+
+    // Reconcile on restart: must sync the EXACT SAME deviceId and unlock approval/auth.
+    const syncedDeviceIds: string[] = [];
+    await reconcilePendingCoreDeviceAuthoritySync(db2, {
+      syncPolicy: async () => undefined,
+      syncDevice: async (input) => {
+        syncedDeviceIds.push(input.deviceId);
+      },
+    });
+    expect(syncedDeviceIds).toEqual([persistedRow.device_id]);
+
+    const afterReconcileRow = mock2.db
+      .prepare(
+        `SELECT core_sync_pending, last_synced_grant_revision
+         FROM gateway_owner_devices
+         WHERE device_id = ?`,
+      )
+      .get(persistedRow.device_id) as {
+      core_sync_pending: number;
+      last_synced_grant_revision: number;
+    };
+    expect(afterReconcileRow).toEqual({ core_sync_pending: 0, last_synced_grant_revision: 1 });
+
+    const statusAfterReconcile = await getDeviceEnrollmentStatus(db2, {
+      enrollmentId: claimed.enrollmentId,
+      publicKeyFingerprint: devFingerprint,
+      nodeId: "node_crash_1",
+      keyEpoch: 1,
+      now: now + 4,
+    });
+    expect(statusAfterReconcile).toMatchObject({
+      status: "approved",
+      deviceId: persistedRow.device_id,
+    });
+
+    const chg = await issueDeviceAuthChallenge(db2, {
+      deviceId: persistedRow.device_id,
+      nodeId: "node_crash_1",
+      keyEpoch: 1,
+      now: now + 4,
+    });
+    expect(chg.deviceId).toBe(persistedRow.device_id);
+  });
+
+  it("approveDeviceEnrollment preserves local identity on lost reply after daemon commit and reconciles the exact same deviceId", async () => {
+    const mock = await startStrictPluginDbDaemon();
+    closers.push(mock.close);
+
+    for (const sql of GATEWAY_DURABLE_SCHEMA_STATEMENTS) mock.db.exec(sql);
+    for (const sql of GATEWAY_EXTENDED_DURABLE_SCHEMA_STATEMENTS) mock.db.exec(sql);
+
+    const db = createPluginDbClientAdapter(
+      new GatewayPluginDbClient({
+        pluginToken: "nx_plg_gateway_lost_reply",
+        nexusHome: mock.nexusHome,
+      }),
+    );
+
+    const ownerPasskey = makeEs256Passkey();
+    const now = 1_770_000_300_000;
+    await db.execute({
+      sql: `INSERT INTO gateway_owner_devices
+              (device_id, label, role, owner_name, device_kind, auth_kind, public_key_spki_b64,
+               credential_id, key_epoch, status, grant_revision, resources_json, operate_expires_at,
+               created_at, approved_at)
+            VALUES ('dev_owner_lost', 'Owner Phone', 'owner', 'Owner', 'phone', 'webauthn_es256', ?, ?, 1,
+                    'active', 1, '{}', NULL, ?, ?)`,
+      args: [ownerPasskey.spkiB64, ownerPasskey.credentialId, now, now],
+    });
+
+    const devKey = makeEd25519Key();
+    const devFingerprint = normalizeAndValidateDevicePublicKey("ed25519", devKey.spkiB64).fingerprint;
+    const issued = await issueDeviceEnrollment(db, { now });
+    const proofMsg = canonicalEnrollmentProofPayload({
+      nodeId: "node_lost_1",
+      enrollmentCode: issued.pairingCode,
+      publicKeyFingerprint: devFingerprint,
+    });
+    const claimed = await claimDeviceEnrollment(db, {
+      pairingCode: issued.pairingCode,
+      label: "Lost Reply Laptop",
+      deviceKind: "desktop",
+      authKind: "ed25519",
+      publicKeySpkiB64: devKey.spkiB64,
+      nodeId: "node_lost_1",
+      proofSignatureB64: devKey.sign(proofMsg),
+      allowedOrigins: ["https://node.example.com"],
+      now: now + 1,
+    });
+
+    // Daemon commits the device authority, then the reply is lost (transport timeout).
+    const daemonCommitted = new Map<string, number>();
+    await expect(
+      approveDeviceEnrollment(db, {
+        enrollmentId: claimed.enrollmentId,
+        confirmationCode: claimed.confirmationCode,
+        keyEpoch: 1,
+        now: now + 2,
+        sync: {
+          syncPolicy: async () => undefined,
+          syncDevice: async (input) => {
+            daemonCommitted.set(input.deviceId, input.grantRevision);
+            throw new Error("ETIMEDOUT: daemon reply lost after commit");
+          },
+        },
+      }),
+    ).rejects.toMatchObject({ status: 503, code: "device_authority_sync_failed" });
+
+    expect(daemonCommitted.size).toBe(1);
+    const committedDeviceId = [...daemonCommitted.keys()][0]!;
+
+    // Local identity MUST NOT be deleted; it stays pending sync until confirmed.
+    const localRow = mock.db
+      .prepare(
+        `SELECT device_id, status, core_sync_pending, last_synced_grant_revision
+         FROM gateway_owner_devices
+         WHERE device_id = ?`,
+      )
+      .get(committedDeviceId) as {
+      device_id: string;
+      status: string;
+      core_sync_pending: number;
+      last_synced_grant_revision: number;
+    };
+    expect(localRow).toEqual({
+      device_id: committedDeviceId,
+      status: "active",
+      core_sync_pending: 1,
+      last_synced_grant_revision: 0,
+    });
+
+    // Approval withheld until reconciled; second approveDeviceEnrollment does NOT create a new ID.
+    expect(
+      (
+        await getDeviceEnrollmentStatus(db, {
+          enrollmentId: claimed.enrollmentId,
+          publicKeyFingerprint: devFingerprint,
+          nodeId: "node_lost_1",
+          keyEpoch: 1,
+          now: now + 3,
+        })
+      ).status,
+    ).toBe("pending_approval");
+    await expect(
+      issueDeviceAuthChallenge(db, {
+        deviceId: committedDeviceId,
+        nodeId: "node_lost_1",
+        keyEpoch: 1,
+        now: now + 3,
+      }),
+    ).rejects.toMatchObject({ status: 403, code: "device_approval_sync_pending" });
+
+    // Reconcile converges the exact same deviceId idempotently.
+    const reconciledIds: string[] = [];
+    await reconcilePendingCoreDeviceAuthoritySync(db, {
+      syncPolicy: async () => undefined,
+      syncDevice: async (input) => {
+        daemonCommitted.set(input.deviceId, input.grantRevision);
+        reconciledIds.push(input.deviceId);
+      },
+    });
+    expect(reconciledIds).toEqual([committedDeviceId]);
+    expect(daemonCommitted.size).toBe(1);
+
+    const statusConfirmed = await getDeviceEnrollmentStatus(db, {
+      enrollmentId: claimed.enrollmentId,
+      publicKeyFingerprint: devFingerprint,
+      nodeId: "node_lost_1",
+      keyEpoch: 1,
+      now: now + 4,
+    });
+    expect(statusConfirmed).toMatchObject({
+      status: "approved",
+      deviceId: committedDeviceId,
+    });
   });
 });

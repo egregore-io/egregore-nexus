@@ -37,10 +37,12 @@ pub use logs_db::{
 #[doc(hidden)]
 pub use migrate::{migrate_identity_with_fault, MigrationFault};
 pub use plugin_db::{
-    is_core_protected_table, validate_table_prefix, validate_table_prefix_for_tier,
-    AuthorizerDenial, PluginBatchMode, PluginBatchResult, PluginDbEngine, PluginDbError,
-    PluginDbPolicy, PluginQueryResult, PluginStorageTier, PluginTableInfo, PluginWriteBudget,
-    SqlParam, SqlStatement, PLUGIN_CREDENTIAL_PREFIX, PRIVILEGED_ONLY_PREFIXES,
+    compute_sqlite_table_digest_sync, is_core_protected_table, list_legacy_sqlite_tables_sync,
+    read_legacy_sqlite_table_digest_sync, read_legacy_sqlite_table_page_sync,
+    validate_table_prefix, validate_table_prefix_for_tier, AuthorizerDenial, LegacyTablePage,
+    PluginBatchMode, PluginBatchResult, PluginDbEngine, PluginDbError, PluginDbPolicy,
+    PluginQueryResult, PluginStorageTier, PluginTableInfo, PluginWriteBudget, SqlParam,
+    SqlStatement, TableDigestSummary, PLUGIN_CREDENTIAL_PREFIX, PRIVILEGED_ONLY_PREFIXES,
     RESERVED_PLUGIN_PREFIXES,
 };
 pub use repos::{RemoteDevicePolicyRow, RemoteDeviceResources, RemoteDeviceRow};

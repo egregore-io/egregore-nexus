@@ -118,6 +118,137 @@ impl<'a> InitialPromptDeliveries<'a> {
         Ok(())
     }
 
+    /// Mark a pending initial prompt for `runtime_id` as failed without overwriting an already
+    /// accepted or failed row. Returns the number of rows transitioned (`0` or `1`).
+    pub async fn fail_if_pending_for_runtime(
+        &self,
+        runtime_id: &str,
+        error: &str,
+        failed_at_ms: i64,
+    ) -> Result<u64, NexusError> {
+        let updated = self
+            .store
+            .identity_conn()
+            .execute(
+                "UPDATE initial_prompt_deliveries SET status = 'failed', error = ?2, \
+                 failed_at_ms = ?3 WHERE runtime_id = ?1 AND status = 'pending'",
+                params![runtime_id, error, failed_at_ms],
+            )
+            .await
+            .map_err(store_err)?;
+        if updated > 0 {
+            self.store.notify_command_queue_changed();
+        }
+        Ok(updated)
+    }
+
+    /// Reconcile any orphaned `status = 'pending'` initial prompts whose runtime is stopped or
+    /// missing from `agent_runtimes`, marking them `failed` (`runtime_stopped`) and recording each
+    /// in the existing dead-letter queue so nothing is silently dropped.
+    pub async fn fail_orphaned_for_stopped_runtimes(
+        &self,
+        failed_at_ms: i64,
+    ) -> Result<u64, NexusError> {
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
+                "UPDATE initial_prompt_deliveries \
+                 SET status = 'failed', error = 'runtime_stopped', failed_at_ms = ?1 \
+                 WHERE status = 'pending' \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM agent_runtimes r \
+                     WHERE r.runtime_id = initial_prompt_deliveries.runtime_id \
+                       AND r.active = 1 \
+                   ) \
+                 RETURNING runtime_id, agent_id, session_id, harness, rendered_prompt, \
+                           client_message_id, created_at_ms",
+                params![failed_at_ms],
+            )
+            .await
+            .map_err(store_err)?;
+        let mut orphaned = Vec::new();
+        while let Some(row) = rows.next().await.map_err(store_err)? {
+            orphaned.push((
+                row.get::<String>(0).map_err(store_err)?,
+                row.get::<String>(1).map_err(store_err)?,
+                row.get::<String>(2).map_err(store_err)?,
+                row.get::<String>(3).map_err(store_err)?,
+                row.get::<String>(4).map_err(store_err)?,
+                row.get::<String>(5).map_err(store_err)?,
+                row.get::<i64>(6).map_err(store_err)?,
+            ));
+        }
+        drop(rows);
+        let inbox = crate::repos::Inbox::new(self.store);
+        for (runtime_id, agent_id, session_id, harness, rendered_prompt, client_message_id, created_at_ms) in &orphaned {
+            let details = serde_json::json!({
+                "dlqSource": "initial_prompt",
+                "runtimeId": runtime_id,
+                "agentId": agent_id,
+                "targetSessionId": session_id,
+                "harness": harness,
+                "clientMessageId": client_message_id,
+                "reason": "runtime_stopped",
+            })
+            .to_string();
+            let _ = inbox
+                .record_dead_letter_entry(crate::repos::inbox::NewDeadLetterRecord {
+                    in_flight_id: format!("dlq_init_{runtime_id}"),
+                    message_id: format!("dlq_msg_init_{runtime_id}"),
+                    from_name: "system".into(),
+                    recipient_name: None,
+                    recipient_session: session_id.clone(),
+                    recipient_agent_id: Some(agent_id.clone()),
+                    sender_session_id: None,
+                    project: "default".into(),
+                    summary: "Initial prompt undelivered (runtime stopped)".into(),
+                    body: rendered_prompt.clone(),
+                    idempotency_key: Some(client_message_id.clone()),
+                    metadata_json: Some(details.clone()),
+                    created_at_ms: *created_at_ms,
+                    dead_lettered_at_ms: failed_at_ms,
+                    attempt_count: 0,
+                    error_code: "runtime_stopped".into(),
+                    error_reason: "Initial prompt could not be delivered because the target runtime stopped.".into(),
+                    error_details_json: details,
+                })
+                .await;
+        }
+        let updated = orphaned.len() as u64;
+        if updated > 0 {
+            self.store.notify_command_queue_changed();
+        }
+        Ok(updated)
+    }
+
+    /// Count orphaned `status = 'pending'` initial prompts for `agent_id` whose runtime is no
+    /// longer active in `agent_runtimes`.
+    pub async fn orphaned_pending_count_for_agent(&self, agent_id: &str) -> Result<u64, NexusError> {
+        if agent_id.is_empty() {
+            return Ok(0);
+        }
+        let mut rows = self
+            .store
+            .identity_conn()
+            .query(
+                "SELECT COUNT(*) FROM initial_prompt_deliveries ipd \
+                 WHERE ipd.agent_id = ?1 AND ipd.status = 'pending' \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM agent_runtimes r \
+                     WHERE r.runtime_id = ipd.runtime_id AND r.active = 1 \
+                   )",
+                params![agent_id],
+            )
+            .await
+            .map_err(store_err)?;
+        let Some(row) = rows.next().await.map_err(store_err)? else {
+            return Ok(0);
+        };
+        let count: i64 = row.get(0).map_err(store_err)?;
+        Ok(count.max(0) as u64)
+    }
+
     pub async fn get(&self, runtime_id: &str) -> Result<Option<InitialPromptRow>, NexusError> {
         let mut rows = self
             .store

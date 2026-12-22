@@ -82,6 +82,15 @@ pub enum AgentsCmd {
         #[arg(long)]
         include_stopped: bool,
     },
+    /// Compare stored registry state against observed processes, prompt readiness, and pending deliveries.
+    Doctor {
+        /// Optional agent name, agent_id, or session_id filter.
+        #[arg(long)]
+        name: Option<String>,
+        /// Include stopped runtimes in the diagnostic output.
+        #[arg(long)]
+        include_stopped: bool,
+    },
 }
 
 /// `nexus agents credentials <op>`.
@@ -139,6 +148,10 @@ pub async fn run(store: &StoreClient, read: &ReadClient, cmd: AgentsCmd, json: b
             name,
             include_stopped,
         } => runtimes(read, name, include_stopped, json).await,
+        AgentsCmd::Doctor {
+            name,
+            include_stopped,
+        } => doctor(read, name, include_stopped, json).await,
     }
 }
 
@@ -428,6 +441,103 @@ async fn runtimes(
         }
         out
     })
+}
+
+async fn doctor(
+    client: &ReadClient,
+    name: Option<String>,
+    include_stopped: bool,
+    json: bool,
+) -> ExitCode {
+    let res = client.agents_doctor(name, include_stopped).await;
+    match res {
+        Ok(report) => {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+                );
+            } else if report.agents.is_empty() {
+                println!("(no matching agents)");
+            } else {
+                println!(
+                    "AGENT        HARNESS  MODE   REGISTRY              OBSERVED                   PROMPT        PENDING  STATUS"
+                );
+                for a in &report.agents {
+                    let reg = format!(
+                        "{}/{} pid={}",
+                        if a.registry_active { "active" } else { "stopped" },
+                        a.registry_presence,
+                        a.registry_os_pid
+                            .map(|p| p.to_string())
+                            .unwrap_or_else(|| "NULL".into())
+                    );
+                    let obs = if a.transport == "acp" {
+                        format!(
+                            "acp={} phase={} turn={}",
+                            a.acp_live.map_or("?", |v| if v { "live" } else { "dead" }),
+                            a.acp_phase.as_deref().unwrap_or("-"),
+                            if a.active_turn { "busy" } else { "idle" }
+                        )
+                    } else {
+                        let build_tag = match a.mux_build_matches_daemon {
+                            Some(true) => "match",
+                            Some(false) => "OLD_BUILD",
+                            None => "-",
+                        };
+                        format!(
+                            "pid={} mux={} build={}",
+                            a.observed_pid_alive
+                                .map_or("?", |v| if v { "alive" } else { "DEAD" }),
+                            a.mux_owner_state.as_deref().unwrap_or("-"),
+                            build_tag
+                        )
+                    };
+                    let pending = format!("{}/{}inj", a.pending_deliveries, a.injecting_deliveries);
+                    let status = if a.healthy {
+                        "OK".to_string()
+                    } else if a.quota_exhausted {
+                        let mut extra = Vec::new();
+                        if let Some(reset) = a.quota_reset_at.as_deref() {
+                            extra.push(format!("resets={reset}"));
+                        }
+                        if let Some(acc) = a.quota_account_ref.as_deref() {
+                            extra.push(format!("account={acc}"));
+                        }
+                        if let Some(model) = a.quota_model.as_deref() {
+                            extra.push(format!("model={model}"));
+                        }
+                        if extra.is_empty() {
+                            format!("QUOTA_EXHAUSTED({})", a.discrepancies.join(","))
+                        } else {
+                            format!("QUOTA_EXHAUSTED({})", extra.join(" "))
+                        }
+                    } else {
+                        format!("DRIFT({})", a.discrepancies.join(","))
+                    };
+                    println!(
+                        "{:<12} {:<8} {:<6} {:<21} {:<26} {:<18} {:<8} {}",
+                        a.name,
+                        a.harness,
+                        if a.transport == "acp" { "acp" } else { "headed" },
+                        reg,
+                        obs,
+                        a.prompt_readiness,
+                        pending,
+                        status
+                    );
+                }
+            }
+            if report.healthy {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            finish_with::<serde_json::Value>(Err(err), json, |_| String::new())
+        }
+    }
 }
 
 fn format_agent_summary(agent: &nexus_contracts::AgentSummary) -> String {

@@ -368,7 +368,7 @@ class ImAdapter:
 
 __all__ = [
     "TRANSPORT_MAX_FRAME_BYTES",
-    "TRANSPORT_PROTOCOL_V2",
+    "TRANSPORT_PROTOCOL_VERSION",
     "DeliveryOutcome",
     "ImAdapter",
     "ImAdapterContext",

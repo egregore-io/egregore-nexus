@@ -58,7 +58,6 @@ export const GATEWAY_EXTENDED_DURABLE_TABLE_NAMES = Object.freeze([
   "gateway_hotcache_cursors",
   "gateway_hotcache_gaps",
   "gateway_subject_bindings",
-  "gateway_mcp_acl",
   "gateway_mcp_acl_audit",
   "gateway_mcp_access_denials",
   "gateway_processing_jobs",
@@ -554,14 +553,7 @@ export const GATEWAY_EXTENDED_DURABLE_SCHEMA_STATEMENTS: readonly string[] = Obj
   `CREATE INDEX IF NOT EXISTS idx_gateway_subject_bindings_principal
     ON gateway_subject_bindings(principal_id)`,
 
-  // --- MCP ACL & audit (`keep` + `14d`) ---
-  `CREATE TABLE IF NOT EXISTS gateway_mcp_acl (
-    id BIGINT PRIMARY KEY CHECK (id = 1),
-    revision BIGINT NOT NULL,
-    doc_json TEXT NOT NULL,
-    updated_at BIGINT NOT NULL,
-    updated_by TEXT NOT NULL
-  )`,
+  // --- MCP role audit & access denials (`14d`; duplicate `gateway_mcp_acl` policy table retired) ---
   `CREATE TABLE IF NOT EXISTS gateway_mcp_acl_audit (
     id BIGINT PRIMARY KEY NOT NULL,
     revision BIGINT NOT NULL,

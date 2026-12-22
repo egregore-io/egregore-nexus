@@ -4,15 +4,52 @@
 use serde::{Deserialize, Serialize};
 use typeshare::typeshare;
 
-/// Sender/recipient kind. `app` = the human/web client session (backend §4 `sessions.kind`).
+/// Sender/recipient kind (T-940).
+///
+/// Canonical closed vocabulary: `agent | human | system`. Legacy `notification` (maps to `system`)
+/// and `app` (maps to `human` with `via` naming the client) remain readable for one release.
 #[typeshare]
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Agent,
     Human,
+    System,
     Notification,
     App,
+}
+
+impl Kind {
+    /// Wire/storage lowercase token.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Kind::Agent => "agent",
+            Kind::Human => "human",
+            Kind::System => "system",
+            Kind::Notification => "notification",
+            Kind::App => "app",
+        }
+    }
+
+    /// Canonical T-940 kind (`agent | human | system`), mapping legacy `notification -> system`
+    /// and `app -> human`.
+    pub const fn canonical(self) -> Self {
+        match self {
+            Kind::Agent => Kind::Agent,
+            Kind::Human | Kind::App => Kind::Human,
+            Kind::System | Kind::Notification => Kind::System,
+        }
+    }
+
+    /// True for canonical `system` and legacy `notification` senders.
+    pub const fn is_system(self) -> bool {
+        matches!(self, Kind::System | Kind::Notification)
+    }
+
+    /// True for canonical `human` and legacy `app` senders.
+    pub const fn is_human(self) -> bool {
+        matches!(self, Kind::Human | Kind::App)
+    }
 }
 
 /// Where an entity originates. This is deliberately parallel to [`Kind`]: the nature vocabulary
@@ -39,7 +76,7 @@ pub enum Scope {
 
 /// Privilege tier (overview §5). The human user sits above tiers and is not represented here.
 ///
-/// `System` (T-898, Owner 12-10) is the tier of an SDK program's system identity. It is separate
+/// `System` (system tier invariant) is the tier of an SDK program's system identity. It is separate
 /// from `Agent` and `Admin`: it has the message-path reach an admin has (any thread, DMs across
 /// policy groups) but none of the admin commands. Only `local.system.ensure` creates it; an
 /// ordinary registration or a tier grant can never claim it.
@@ -98,6 +135,7 @@ pub enum Presence {
     Offline,
     NeedsSetup,
     NotResponding,
+    QuotaExhausted,
 }
 
 /// Per-recipient delivery state machine (backend §2.1 / §4 `in_flight.state`).

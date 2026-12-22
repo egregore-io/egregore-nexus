@@ -1,6 +1,6 @@
 {
   "name": "@egregore/nexus-gateway",
-  "version": "0.2.5",
+  "version": "0.3.0",
   "private": false,
   "bin": {
     "nexus": "scripts/nexus.mjs",
@@ -16,6 +16,7 @@
     "dist-gateway/headless.mjs",
     "dist-gateway/sqlite-worker.mjs",
     "dist-gateway/THIRD_PARTY_NOTICES.txt",
+    "nexus-plugin.json.template",
     "scripts/gateway-serve-impl.mjs",
     "scripts/gateway-serve.mjs",
     "scripts/nexus-gateway.mjs",
@@ -68,7 +69,7 @@
     "db:pull": "drizzle-kit pull"
   },
   "dependencies": {
-    "@egregore/nexus-cli": "0.2.5"
+    "@egregore/nexus-cli": "0.3.0"
   },
   "devDependencies": {
     "@ag-ui/client": "^0.0.57",

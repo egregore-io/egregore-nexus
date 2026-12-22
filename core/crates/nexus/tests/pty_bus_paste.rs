@@ -50,6 +50,8 @@ async fn actual_batch_has_typed_authority_but_the_same_operator_text_does_not() 
             body: "fixture".into(),
             truncated: false,
             auto_reply: false,
+            via: None,
+            node: None,
             relay: None,
         }],
         threads: vec![],

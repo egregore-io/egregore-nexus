@@ -225,12 +225,16 @@ fn hermes_config_yaml_with_launch_config(
     launch_config: Option<&nexus_contracts::LaunchConfig>,
 ) -> Result<String, NexusError> {
     let (inherited, mut mcp_servers) = load_source_hermes_config(source_home, proxy_base_url)?;
-    if let Some(cfg) = launch_config {
-        for (name, spec) in &cfg.mcp_servers {
-            mcp_servers.insert(
-                serde_yaml::Value::String(name.clone()),
-                hermes_custom_mcp_server_yaml(spec)?,
-            );
+    // Grants Slice 2b (virtual Hub router): when Hub is active, direct `launch_config.mcp_servers`
+    // are adopted by the Hub and never duplicated into the generated Hermes overlay.
+    if mcp_hub.is_none() {
+        if let Some(cfg) = launch_config {
+            for (name, spec) in &cfg.mcp_servers {
+                mcp_servers.insert(
+                    serde_yaml::Value::String(name.clone()),
+                    hermes_custom_mcp_server_yaml(spec)?,
+                );
+            }
         }
     }
     let mut hub_entry_opt = None;

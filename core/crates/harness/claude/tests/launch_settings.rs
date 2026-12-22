@@ -113,9 +113,22 @@ for await (const line of createInterface({input:process.stdin})) {
             .as_array()
             .unwrap();
         assert_eq!(hooks.len(), if explicit { 2 } else { 1 });
+        let expected_cmd = nexus_harness_claude::skill::posix_single_quote(
+            &nexus_harness_claude::skill::shared_bootstrap_script_path().to_string_lossy(),
+        );
         assert_eq!(
             hooks.last().unwrap()["hooks"][0]["command"],
-            "./.nexus/bootstrap-register.sh"
+            expected_cmd
+        );
+        let add_dirs = options["additionalDirectories"]
+            .as_array()
+            .expect("headless Claude options must include additionalDirectories");
+        let expected_shared = nexus_harness_claude::skill::shared_claude_bus_dir()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            add_dirs.iter().any(|v| v.as_str() == Some(expected_shared.as_str())),
+            "additionalDirectories must include shared claude-bus dir: {add_dirs:?}"
         );
         assert!(options.get("settingSources").is_none());
         assert_eq!(

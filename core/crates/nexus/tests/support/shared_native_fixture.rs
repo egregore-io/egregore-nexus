@@ -60,40 +60,7 @@ fn start_private_unlocked_keyring_dbus(dbus_dir: &Path) -> (String, Child, Child
         "private dbus-daemon printed empty address"
     );
 
-    const RESPONDER: &str = r#"
-import os
-from gi.repository import Gio, GLib
-
-bus = Gio.DBusConnection.new_for_address_sync(
-    os.environ["DBUS_SESSION_BUS_ADDRESS"],
-    Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
-    None,
-    None,
-)
-xml = '<node><interface name="org.freedesktop.DBus.Properties"><method name="Get"><arg type="s" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method></interface></node>'
-info = Gio.DBusNodeInfo.new_for_xml(xml)
-
-def get(conn, sender, path, interface, method, params, invocation):
-    if params.unpack() != ("org.freedesktop.Secret.Collection", "Locked"):
-        invocation.return_dbus_error("org.example.BadProperty", "unexpected property")
-        return
-    invocation.return_value(GLib.Variant("(v)", (GLib.Variant("b", False),)))
-
-bus.register_object("/org/freedesktop/secrets/collection/login", info.interfaces[0], get, None, None)
-bus.call_sync(
-    "org.freedesktop.DBus",
-    "/org/freedesktop/DBus",
-    "org.freedesktop.DBus",
-    "RequestName",
-    GLib.Variant("(su)", ("org.freedesktop.secrets", 0)),
-    None,
-    Gio.DBusCallFlags.NONE,
-    2000,
-    None,
-)
-print("READY", flush=True)
-GLib.MainLoop().run()
-"#;
+    const RESPONDER: &str = include_str!("native_harness/keyring_fixture.py");
     let mut responder = Command::new("/usr/bin/python3")
         .args(["-c", RESPONDER])
         .env("DBUS_SESSION_BUS_ADDRESS", &addr)
@@ -464,23 +431,23 @@ impl ScratchEnv {
     fn install_fake_harnesses(&self) {
         fs::write(
             self.bin_dir.join("controls.py"),
-            include_str!("t636_native/controls.py"),
+            include_str!("native_harness/controls.py"),
         )
         .unwrap();
         // 1. Fake `agy` (raw PTY TUI, no tmux at all, writes Antigravity hooks + replies via bus).
-        let agy_script = include_str!("t636_native/agy.py");
+        let agy_script = include_str!("native_harness/agy.py");
         let agy_path = self.bin_dir.join("agy");
         fs::write(&agy_path, agy_script).unwrap();
         fs::set_permissions(&agy_path, fs::Permissions::from_mode(0o755)).unwrap();
 
         // 2. Fake `claude` (raw PTY TUI, writes Claude hooks + replies via bus).
-        let claude_script = include_str!("t636_native/claude.py");
+        let claude_script = include_str!("native_harness/claude.py");
         let claude_path = self.bin_dir.join("claude");
         fs::write(&claude_path, claude_script).unwrap();
         fs::set_permissions(&claude_path, fs::Permissions::from_mode(0o755)).unwrap();
 
         let opencode_path = self.bin_dir.join("native-opencode");
-        fs::write(&opencode_path, include_str!("t636_native/opencode.py")).unwrap();
+        fs::write(&opencode_path, include_str!("native_harness/opencode.py")).unwrap();
         fs::set_permissions(&opencode_path, fs::Permissions::from_mode(0o755)).unwrap();
 
         // 3. Fake `codex`: real `nexus_fake_codex_app_server` for app-server + viewer that watches

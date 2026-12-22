@@ -1,4 +1,4 @@
-"""Owner 2026-12-06 SDK hooks model: layers x tiers + explicit blocking hooks.
+"""SDK hooks model: layers x tiers + explicit blocking hooks.
 
 Layers:
   - "bus": Gateway message & agent lifecycle hooks (before_send, after_receipt, agent.input, agent.output)

@@ -136,9 +136,7 @@ impl<'a> Messages<'a> {
                 return Err(error);
             }
         }
-        if msg.scope == Scope::Thread {
-            super::thread_history::flush(self.store).await;
-        }
+        super::thread_history::flush(self.store).await;
         Ok(msg.id.clone())
     }
 
@@ -324,126 +322,245 @@ impl<'a> Messages<'a> {
         Ok(results)
     }
 
-    /// Keyset-paginated read of canonical `messages` rows (primarily for Gateway DM/topic reads
-    /// via `local.messages.page` where `core_shared_thread_messages_v1` only stores threads).
+    /// Keyset-paginated read of canonical `messages` rows in `transport.db`.
     pub async fn page_local_messages(
         &self,
         query: &LocalMessagePageQuery,
     ) -> Result<Vec<LocalMessageRow>, NexusError> {
-        let mut clauses: Vec<String> = Vec::new();
-        let mut args: Vec<libsql::Value> = Vec::new();
+        query_local_message_rows(&self.store.conn, "messages", "provenance", query).await
+    }
 
-        if let Some(ref mid) = query.message_id {
-            args.push(libsql::Value::Text(mid.clone()));
-            clauses.push(format!("message_id = ?{}", args.len()));
-        }
-        if let Some(ref kind) = query.kind {
-            args.push(libsql::Value::Text(kind.clone()));
-            clauses.push(format!("kind = ?{}", args.len()));
-        }
-        if let Some(ref topic) = query.topic {
-            args.push(libsql::Value::Text(topic.clone()));
-            clauses.push(format!("topic = ?{}", args.len()));
-        }
-        if let Some(ref thread_id) = query.thread_id {
-            args.push(libsql::Value::Text(thread_id.clone()));
-            clauses.push(format!("thread_id = ?{}", args.len()));
-        }
-        if let Some(ref project) = query.project {
-            args.push(libsql::Value::Text(project.clone()));
-            clauses.push(format!("project = ?{}", args.len()));
-        }
-        if let Some(ref participant) = query.participant {
-            args.push(libsql::Value::Text(participant.clone()));
-            let idx = args.len();
-            clauses.push(format!(
-                "(from_name = ?{idx} OR from_agent_id = ?{idx} OR to_name = ?{idx} OR to_agent_id = ?{idx})"
-            ));
-        }
-        if let Some(ref peer) = query.peer {
-            args.push(libsql::Value::Text(peer.clone()));
-            let idx = args.len();
-            clauses.push(format!(
-                "(from_name = ?{idx} OR from_agent_id = ?{idx} OR to_name = ?{idx} OR to_agent_id = ?{idx})"
-            ));
-        }
-        if let Some((ts, ref mid)) = query.before {
-            args.push(libsql::Value::Integer(ts));
-            let ts_idx = args.len();
-            if let Some(m) = mid {
-                args.push(libsql::Value::Text(m.clone()));
-                let mid_idx = args.len();
-                clauses.push(format!(
-                    "(created_at < ?{ts_idx} OR (created_at = ?{ts_idx} AND message_id < ?{mid_idx}))"
-                ));
-            } else {
-                clauses.push(format!("created_at < ?{ts_idx}"));
-            }
-        }
-        if let Some((ts, ref mid)) = query.after {
-            args.push(libsql::Value::Integer(ts));
-            let ts_idx = args.len();
-            if let Some(m) = mid {
-                args.push(libsql::Value::Text(m.clone()));
-                let mid_idx = args.len();
-                clauses.push(format!(
-                    "(created_at > ?{ts_idx} OR (created_at = ?{ts_idx} AND message_id > ?{mid_idx}))"
-                ));
-            } else {
-                clauses.push(format!("created_at > ?{ts_idx}"));
-            }
-        }
-
-        let limit = query.limit.clamp(1, 500);
-        let order = if query.ascending {
-            "ORDER BY created_at ASC, message_id ASC"
-        } else {
-            "ORDER BY created_at DESC, message_id DESC"
-        };
-        let where_sql = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", clauses.join(" AND "))
-        };
-        let sql = format!(
-            "SELECT message_id, kind, from_name, from_agent_id, to_name, to_agent_id, \
-                    thread_id, topic, summary, body, provenance, created_at, \
-                    metadata_json, mention_json, project \
-             FROM messages {where_sql} {order} LIMIT {limit}"
-        );
-
-        let mut rows = self
-            .store
-            .conn
-            .query(&sql, libsql::params_from_iter(args))
-            .await
-            .map_err(store_err)?;
-
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().await.map_err(store_err)? {
-            out.push(LocalMessageRow {
-                message_id: get_text(&row, 0)?,
-                kind: get_text(&row, 1)?,
-                from_name: get_opt_text(&row, 2)?,
-                from_agent_id: get_opt_text(&row, 3)?,
-                to_name: get_opt_text(&row, 4)?,
-                to_agent_id: get_opt_text(&row, 5)?,
-                thread_id: get_opt_text(&row, 6)?,
-                topic: get_opt_text(&row, 7)?,
-                summary: get_opt_text(&row, 8)?,
-                body: get_text(&row, 9)?,
-                provenance_json: get_text(&row, 10)?,
-                created_at: get_opt_int(&row, 11)?.unwrap_or(0),
-                metadata_json: get_opt_text(&row, 12)?.unwrap_or_else(|| "{}".to_string()),
-                mention_json: get_opt_text(&row, 13)?.unwrap_or_else(|| "[]".to_string()),
-                project: get_opt_text(&row, 14)?,
-            });
-        }
-        Ok(out)
+    /// Keyset-paginated read of durable non-thread history (`dm`, `topic`, `notification`) in
+    /// `nexus.db` (`core_non_thread_messages`).
+    pub async fn page_durable_non_thread_messages(
+        &self,
+        query: &LocalMessagePageQuery,
+    ) -> Result<Vec<LocalMessageRow>, NexusError> {
+        query_local_message_rows(
+            &self.store.identity_conn(),
+            "core_non_thread_messages",
+            "provenance_json",
+            query,
+        )
+        .await
     }
 }
 
-/// Filter & stable `(created_at, message_id)` keyset cursor for [`Messages::page_local_messages`].
+fn push_in_clause(
+    clauses: &mut Vec<String>,
+    args: &mut Vec<libsql::Value>,
+    values: &[String],
+    build_expr: impl Fn(&str) -> String,
+) {
+    if values.is_empty() {
+        return;
+    }
+    let mut placeholders = Vec::with_capacity(values.len());
+    for v in values {
+        args.push(libsql::Value::Text(v.clone()));
+        placeholders.push(format!("?{}", args.len()));
+    }
+    clauses.push(build_expr(&placeholders.join(", ")));
+}
+
+fn collect_actor_keys(primary: Option<&str>, aliases: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(p) = primary.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push(p.to_string());
+    }
+    for a in aliases {
+        let trimmed = a.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn escape_sql_like(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+async fn query_local_message_rows(
+    conn: &crate::state::StoreConnection,
+    table: &str,
+    provenance_col: &str,
+    query: &LocalMessagePageQuery,
+) -> Result<Vec<LocalMessageRow>, NexusError> {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut args: Vec<libsql::Value> = Vec::new();
+
+    if let Some(ref mid) = query.message_id {
+        args.push(libsql::Value::Text(mid.clone()));
+        clauses.push(format!("message_id = ?{}", args.len()));
+    }
+    if let Some(ref kind) = query.kind {
+        args.push(libsql::Value::Text(kind.clone()));
+        clauses.push(format!("kind = ?{}", args.len()));
+    }
+    if let Some(ref topic) = query.topic {
+        args.push(libsql::Value::Text(topic.clone()));
+        clauses.push(format!("topic = ?{}", args.len()));
+    }
+    if let Some(ref thread_id) = query.thread_id {
+        args.push(libsql::Value::Text(thread_id.clone()));
+        clauses.push(format!("thread_id = ?{}", args.len()));
+    }
+    if let Some(ref project) = query.project {
+        args.push(libsql::Value::Text(project.clone()));
+        clauses.push(format!("project = ?{}", args.len()));
+    }
+
+    let p_keys = collect_actor_keys(query.participant.as_deref(), &query.participant_aliases);
+    let q_keys = collect_actor_keys(query.peer.as_deref(), &query.peer_aliases);
+    match (!p_keys.is_empty(), !q_keys.is_empty()) {
+        (true, true) => {
+            let mut p_ph = Vec::with_capacity(p_keys.len());
+            for v in &p_keys {
+                args.push(libsql::Value::Text(v.clone()));
+                p_ph.push(format!("?{}", args.len()));
+            }
+            let mut q_ph = Vec::with_capacity(q_keys.len());
+            for v in &q_keys {
+                args.push(libsql::Value::Text(v.clone()));
+                q_ph.push(format!("?{}", args.len()));
+            }
+            let p_list = p_ph.join(", ");
+            let q_list = q_ph.join(", ");
+            clauses.push(format!(
+                "(((from_name IN ({p_list}) OR from_agent_id IN ({p_list})) AND (to_name IN ({q_list}) OR to_agent_id IN ({q_list}))) \
+                  OR ((from_name IN ({q_list}) OR from_agent_id IN ({q_list})) AND (to_name IN ({p_list}) OR to_agent_id IN ({p_list}))))"
+            ));
+        }
+        (true, false) => {
+            push_in_clause(&mut clauses, &mut args, &p_keys, |list| {
+                format!(
+                    "(from_name IN ({list}) OR from_agent_id IN ({list}) OR to_name IN ({list}) OR to_agent_id IN ({list}))"
+                )
+            });
+        }
+        (false, true) => {
+            push_in_clause(&mut clauses, &mut args, &q_keys, |list| {
+                format!(
+                    "(from_name IN ({list}) OR from_agent_id IN ({list}) OR to_name IN ({list}) OR to_agent_id IN ({list}))"
+                )
+            });
+        }
+        (false, false) => {}
+    }
+
+    let vis_keys = collect_actor_keys(
+        query.visibility_participant.as_deref(),
+        &query.visibility_participant_aliases,
+    );
+    if query.exclude_dms {
+        clauses.push("kind != 'dm'".to_string());
+    } else if !vis_keys.is_empty() {
+        push_in_clause(&mut clauses, &mut args, &vis_keys, |list| {
+            format!(
+                "(kind != 'dm' OR from_name IN ({list}) OR from_agent_id IN ({list}) OR to_name IN ({list}) OR to_agent_id IN ({list}))"
+            )
+        });
+    }
+
+    if let Some(ref search) = query.search {
+        let lower = search.to_lowercase();
+        let pattern = format!("%{}%", escape_sql_like(&lower));
+        args.push(libsql::Value::Text(pattern));
+        clauses.push(format!(
+            "lower(COALESCE(summary, '') || ' ' || body) LIKE ?{} ESCAPE '\\'",
+            args.len()
+        ));
+    }
+    if let Some(since_ts) = query.since {
+        args.push(libsql::Value::Integer(since_ts));
+        clauses.push(format!("created_at >= ?{}", args.len()));
+    }
+    if let Some((ts, ref mid)) = query.before {
+        args.push(libsql::Value::Integer(ts));
+        let ts_idx = args.len();
+        if let Some(m) = mid {
+            args.push(libsql::Value::Text(m.clone()));
+            let mid_idx = args.len();
+            clauses.push(format!(
+                "(created_at < ?{ts_idx} OR (created_at = ?{ts_idx} AND message_id < ?{mid_idx}))"
+            ));
+        } else {
+            clauses.push(format!("created_at < ?{ts_idx}"));
+        }
+    }
+    if let Some((ts, ref mid)) = query.after {
+        args.push(libsql::Value::Integer(ts));
+        let ts_idx = args.len();
+        if let Some(m) = mid {
+            args.push(libsql::Value::Text(m.clone()));
+            let mid_idx = args.len();
+            clauses.push(format!(
+                "(created_at > ?{ts_idx} OR (created_at = ?{ts_idx} AND message_id > ?{mid_idx}))"
+            ));
+        } else {
+            clauses.push(format!("created_at > ?{ts_idx}"));
+        }
+    }
+
+    let limit = query.limit.clamp(1, 500);
+    let order = if query.ascending {
+        "ORDER BY created_at ASC, message_id ASC"
+    } else {
+        "ORDER BY created_at DESC, message_id DESC"
+    };
+    let where_sql = if clauses.is_empty() {
+        String::new()
+    } else {
+        format!("WHERE {}", clauses.join(" AND "))
+    };
+    let sql = format!(
+        "SELECT message_id, kind, from_name, from_agent_id, to_name, to_agent_id, \
+                thread_id, topic, summary, body, {provenance_col}, created_at, \
+                metadata_json, mention_json, project \
+         FROM {table} {where_sql} {order} LIMIT {limit}"
+    );
+
+    let mut rows = conn
+        .query(&sql, libsql::params_from_iter(args))
+        .await
+        .map_err(store_err)?;
+
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().await.map_err(store_err)? {
+        out.push(LocalMessageRow {
+            message_id: get_text(&row, 0)?,
+            kind: get_text(&row, 1)?,
+            from_name: get_opt_text(&row, 2)?,
+            from_agent_id: get_opt_text(&row, 3)?,
+            to_name: get_opt_text(&row, 4)?,
+            to_agent_id: get_opt_text(&row, 5)?,
+            thread_id: get_opt_text(&row, 6)?,
+            topic: get_opt_text(&row, 7)?,
+            summary: get_opt_text(&row, 8)?,
+            body: get_text(&row, 9)?,
+            provenance_json: get_text(&row, 10)?,
+            created_at: get_opt_int(&row, 11)?.unwrap_or(0),
+            metadata_json: get_opt_text(&row, 12)?.unwrap_or_else(|| "{}".to_string()),
+            mention_json: get_opt_text(&row, 13)?.unwrap_or_else(|| "[]".to_string()),
+            project: get_opt_text(&row, 14)?,
+        });
+    }
+    Ok(out)
+}
+
+/// Filter & stable `(created_at, message_id)` keyset cursor for [`Messages::page_local_messages`]
+/// and [`Messages::page_durable_non_thread_messages`].
 #[derive(Debug, Clone, Default)]
 pub struct LocalMessagePageQuery {
     pub message_id: Option<String>,
@@ -452,7 +569,14 @@ pub struct LocalMessagePageQuery {
     pub thread_id: Option<String>,
     pub project: Option<String>,
     pub participant: Option<String>,
+    pub participant_aliases: Vec<String>,
     pub peer: Option<String>,
+    pub peer_aliases: Vec<String>,
+    pub visibility_participant: Option<String>,
+    pub visibility_participant_aliases: Vec<String>,
+    pub exclude_dms: bool,
+    pub search: Option<String>,
+    pub since: Option<i64>,
     pub before: Option<(i64, Option<String>)>,
     pub after: Option<(i64, Option<String>)>,
     pub ascending: bool,

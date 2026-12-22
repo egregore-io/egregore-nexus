@@ -2,7 +2,7 @@
 //! credential-bound `app` registration).
 //!
 //! A system identity is a durable `agents` row owned by the local operator, role `system`, tier
-//! `system` (its own tier, Owner 12-10: all messaging and user abilities, no admin commands). It holds its OWN runtime credential (the identity's permission set) and acts as itself;
+//! `system` (its own tier, all messaging and user abilities, no admin commands). It holds its OWN runtime credential (the identity's permission set) and acts as itself;
 //! the owner's authority is only the cap and is never presented at request time.
 
 // The composed daemon IPC future exceeds the default test crate layout depth.
@@ -1062,7 +1062,7 @@ async fn ensure_never_adopts_a_same_named_non_system_row() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// System tier (Owner 12-10): a system identity has its own tier, `system`, separate from `agent`
+// System tier: a system identity has its own tier, `system`, separate from `agent`
 // and `admin`. It may use every messaging path (any thread, DMs across policy groups) and never
 // the admin commands. Only `local.system.ensure` creates it.
 // ---------------------------------------------------------------------------------------------

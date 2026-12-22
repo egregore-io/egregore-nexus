@@ -2606,7 +2606,12 @@ pub fn thread_launch_config_from_opts_with_launch_config(
                     .collect(),
             ),
         );
-        const MCP_ENV_KEYS: [&str; 3] = ["NEXUS_HOME", "NEXUS_NO_AUTOSTART", "TOKIO_WORKER_THREADS"];
+        const MCP_ENV_KEYS: [&str; 4] = [
+            "NEXUS_HOME",
+            "NEXUS_NO_AUTOSTART",
+            "TOKIO_WORKER_THREADS",
+            "NEXUS_SESSION_KEY_FILE",
+        ];
         let mut mcp_env = serde_json::Map::new();
         for key in MCP_ENV_KEYS {
             if let Some(val) = env_value(&opts.env, key).filter(|v| !v.is_empty()) {
@@ -2622,12 +2627,13 @@ pub fn thread_launch_config_from_opts_with_launch_config(
         config.insert("mcp_servers".into(), serde_json::Value::Object(servers));
     }
 
-    const THREAD_SHELL_ENV_KEYS: [&str; 12] = [
+    const THREAD_SHELL_ENV_KEYS: [&str; 13] = [
         "NEXUS_SESSION_ID",
         "NEXUS_AGENT_ID",
         "NEXUS_NAME",
         "NEXUS_PROJECT",
         "NEXUS_CLIENT_KEY",
+        "NEXUS_SESSION_KEY_FILE",
         "NEXUS_AGENT",
         "NEXUS_TIER",
         "NEXUS_HOME",

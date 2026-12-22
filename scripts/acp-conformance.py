@@ -6,7 +6,7 @@ Usage (on T-1295 validator or isolated stack):
       [--harness claude|codex|agy|opencode] [--mode headed|headless] \
       [--check A|B|C|D|E|F|G|H] [--report-json out.json] [--report-md out.md]
 
-Contract (approved TH-572 / Owner 2026-12-13):
+Contract (approved contract):
 - Checks A, B, C, D, G, H are MANDATORY in every mode (PASS / FAIL / BLOCKED).
 - Check B accepts native steer OR explicit queue fallback (no silent interruption).
 - Checks E (Model) and F (Compact) allow UNSUPPORTED_EXPLICIT when a harness

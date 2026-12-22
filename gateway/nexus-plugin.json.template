@@ -4,14 +4,14 @@
   "package": "@egregore/nexus-gateway",
   "displayName": "Nexus Gateway",
   "summary": "Over-the-wire remote access, device pairing, relay, and IM bridge server",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "tier": "privileged",
   "cliSubcommand": null,
   "commands": [],
   "binary": "scripts/nexus-gateway.mjs",
   "stateDir": "gateway-plugin",
   "requires": {
-    "minNexusVersion": "0.2.5"
+    "minNexusVersion": "0.3.0"
   },
   "dependencies": [
     { "plugin": "identities", "optional": true },
@@ -52,7 +52,6 @@
       "gateway_remote_access_policy": { "retention": "keep" },
       "gateway_id_sequences": { "retention": "keep" },
       "gateway_subject_bindings": { "retention": "keep" },
-      "gateway_mcp_acl": { "retention": "keep" },
       "gateway_processing_jobs": { "retention": "keep" },
       "gateway_processing_handoffs": { "retention": "keep" },
       "gateway_projection_cursors": { "retention": "keep" },
@@ -61,9 +60,9 @@
       "gateway_access_audit": { "retention": "14d", "timestampColumn": "occurred_at" },
       "gateway_device_challenges": { "retention": "14d", "timestampColumn": "created_at" },
       "gateway_hook_verdicts": { "retention": "14d", "timestampColumn": "created_ms" },
-      "gateway_hook_pipeline_evaluations": { "retention": "14d", "timestampColumn": "started_at" },
+      "gateway_hook_pipeline_evaluations": { "retention": "keep" },
       "gateway_hook_handler_executions": { "retention": "14d", "timestampColumn": "started_at" },
-      "gateway_hook_receipt_completion": { "retention": "14d", "timestampColumn": "claimed_at" },
+      "gateway_hook_receipt_completion": { "retention": "keep" },
       "gateway_hook_receipt_merge_inflight": { "retention": "14d", "timestampColumn": "acquired_at" },
       "gateway_hotcache_cursors": { "retention": "14d", "timestampColumn": "updated_ms" },
       "gateway_hotcache_gaps": { "retention": "14d", "timestampColumn": "to_ms" },
@@ -223,8 +222,8 @@
   "provides": [],
   "lifecycleStates": [],
   "lifecycle": {
-    "onEnable": [],
-    "onUpgrade": [],
+    "onEnable": ["on-enable"],
+    "onUpgrade": ["on-upgrade"],
     "onDisable": [],
     "onRemove": []
   },

@@ -177,6 +177,8 @@ pub struct AgentRuntimeRow {
     pub model_report_revision: i64,
     /// Canonical validated report, omitted (with a diagnostic) if only its JSON is untrusted.
     pub model_report: Option<nexus_contracts::model_report::RuntimeModelReport>,
+    /// Observed live harness account login handle for this runtime (T-1927); cleared when stopped.
+    pub account_login_handle: Option<String>,
 }
 
 impl AgentRuntimeRow {

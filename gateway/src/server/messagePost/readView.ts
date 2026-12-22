@@ -368,6 +368,8 @@ function canonicalRowToMessage(row: Row): MessagePostMessage {
     kind: entityKind.kind,
     locality: entityKind.locality,
     ...(typeof rawProvenance.access === "string" ? { access: rawProvenance.access } : {}),
+    ...(typeof rawProvenance.via === "string" ? { via: rawProvenance.via } : {}),
+    ...(typeof rawProvenance.node === "string" ? { node: rawProvenance.node } : {}),
   };
   const fromAgentId =
     row.from_agent_id === null || row.from_agent_id === undefined

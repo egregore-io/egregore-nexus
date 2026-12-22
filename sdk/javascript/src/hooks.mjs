@@ -1,5 +1,5 @@
 /**
- * Owner 2026-12-06 SDK hooks model: layers x tiers + explicit blocking hooks.
+ * SDK hooks model: layers x tiers + explicit blocking hooks.
  *
  * Layers: "bus" | "tool_calls" | "model_traffic"
  * Tiers:  "observe" | "annotate" | "alter" | "block"

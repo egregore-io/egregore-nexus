@@ -653,9 +653,17 @@ impl<'a> Metadata<'a> {
             ));
         }
 
-        let txn = self.store.begin_write_txn("hook.metadata.merge").await?;
         let split_authority = self.store.has_split_authority();
-        let result = async {
+        // Serialize split-authority hook metadata merges with `thread_history::drain_batch`
+        // (outermost lock, acquired before `write_lock` / `identity_write_lock`) so a concurrent
+        // outbox drain can never insert a pre-merge snapshot and retire the updated outbox row.
+        let _history_guard = if split_authority {
+            Some(self.store.history_drain_lock().lock_owned().await)
+        } else {
+            None
+        };
+        let txn = self.store.begin_write_txn("hook.metadata.merge").await?;
+        let result: Result<Option<(serde_json::Value, String)>, NexusError> = async {
             let mut rows = txn
                 .query(
                     "SELECT metadata_json FROM messages WHERE message_id = ?1 LIMIT 1",
@@ -673,10 +681,13 @@ impl<'a> Metadata<'a> {
                 let raw = serde_json::to_string(&metadata).map_err(store_msg)?;
                 txn.execute(
                     "UPDATE messages SET metadata_json = ?2 WHERE message_id = ?1",
-                    params![id, raw],
+                    params![id, raw.as_str()],
                 )
                 .await?;
-                return Ok(metadata);
+                if split_authority {
+                    update_history_outbox_metadata(&txn, id, &raw).await?;
+                }
+                return Ok(Some((metadata, raw)));
             }
             drop(rows);
 
@@ -701,23 +712,100 @@ impl<'a> Metadata<'a> {
                         "UPDATE settled_message_hook_metadata \
                          SET metadata_json = ?2, merged_at = ?3 \
                          WHERE message_id = ?1",
-                        params![id, raw, nexus_common::now()],
+                        params![id, raw.as_str(), nexus_common::now()],
                     )
                     .await?;
-                    return Ok(metadata);
+                    update_history_outbox_metadata(&txn, id, &raw).await?;
+                    return Ok(Some((metadata, raw)));
                 }
+                return Ok(None);
             }
 
             Err(NexusError::NotFound(format!("message:{id}")))
         }
         .await;
-        match result {
-            Ok(metadata) => {
+        let transport_updated = match result {
+            Ok(updated) => {
                 txn.commit().await?;
-                Ok(metadata)
+                updated
             }
             Err(error) => {
                 txn.rollback(&error).await?;
+                return Err(error);
+            }
+        };
+
+        if !split_authority {
+            return transport_updated
+                .map(|(metadata, _)| metadata)
+                .ok_or_else(|| NexusError::NotFound(format!("message:{id}")));
+        }
+
+        // Propagate merged hook metadata into durable `core_thread_messages` and
+        // `core_non_thread_messages`. Also handles messages that have already aged out of
+        // transport.db (`messages` / `settled_message_hook_metadata`) so durable readback stays
+        // authoritative across every message kind.
+        let id_txn = self
+            .store
+            .begin_identity_write_txn("hook.metadata.merge.history")
+            .await?;
+        let history_result: Result<serde_json::Value, NexusError> = async {
+            if let Some((metadata, _raw)) = transport_updated {
+                for table in ["core_thread_messages", "core_non_thread_messages"] {
+                    let select_sql =
+                        format!("SELECT metadata_json FROM {table} WHERE message_id = ?1 LIMIT 1");
+                    let mut rows = id_txn.query(&select_sql, params![id]).await?;
+                    if let Some(row) = rows.next().await.map_err(store_err)? {
+                        let mut durable_meta = get_opt_text(&row, 0)?
+                            .map(|raw| serde_json::from_str::<serde_json::Value>(&raw))
+                            .transpose()
+                            .map_err(store_msg)?
+                            .unwrap_or_else(|| serde_json::json!({}));
+                        drop(rows);
+                        merge_hook_value(&mut durable_meta, &metadata, &mut Vec::new());
+                        let merged_raw =
+                            serde_json::to_string(&durable_meta).map_err(store_msg)?;
+                        let update_sql =
+                            format!("UPDATE {table} SET metadata_json = ?2 WHERE message_id = ?1");
+                        id_txn
+                            .execute(&update_sql, params![id, merged_raw.as_str()])
+                            .await?;
+                        break;
+                    }
+                }
+                return Ok(metadata);
+            }
+            for table in ["core_thread_messages", "core_non_thread_messages"] {
+                let select_sql =
+                    format!("SELECT metadata_json FROM {table} WHERE message_id = ?1 LIMIT 1");
+                let mut rows = id_txn.query(&select_sql, params![id]).await?;
+                if let Some(row) = rows.next().await.map_err(store_err)? {
+                    let mut metadata = get_opt_text(&row, 0)?
+                        .map(|raw| serde_json::from_str::<serde_json::Value>(&raw))
+                        .transpose()
+                        .map_err(store_msg)?
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    drop(rows);
+                    merge_hook_value(&mut metadata, patch, &mut Vec::new());
+                    let raw = serde_json::to_string(&metadata).map_err(store_msg)?;
+                    let update_sql =
+                        format!("UPDATE {table} SET metadata_json = ?2 WHERE message_id = ?1");
+                    id_txn
+                        .execute(&update_sql, params![id, raw.as_str()])
+                        .await?;
+                    return Ok(metadata);
+                }
+            }
+            Err(NexusError::NotFound(format!("message:{id}")))
+        }
+        .await;
+        match history_result {
+            Ok(metadata) => {
+                id_txn.commit().await?;
+                Ok(metadata)
+            }
+            Err(error) => {
+                id_txn.rollback(&error).await?;
                 Err(error)
             }
         }
@@ -1152,7 +1240,7 @@ async fn resolve_agent_metadata_in_txn(
     }
 }
 
-fn merge_hook_value(
+pub(crate) fn merge_hook_value(
     base: &mut serde_json::Value,
     patch: &serde_json::Value,
     path: &mut Vec<String>,
@@ -1192,4 +1280,38 @@ fn merge_hook_value(
         return;
     }
     *base = patch.clone();
+}
+
+async fn update_history_outbox_metadata(
+    txn: &crate::state::WriteTxn,
+    message_id: &str,
+    raw_metadata: &str,
+) -> Result<(), NexusError> {
+    let mut outbox_rows = txn
+        .query(
+            "SELECT seq, payload FROM history_outbox WHERE message_id = ?1 AND payload IS NOT NULL",
+            params![message_id],
+        )
+        .await?;
+    let mut updates = Vec::new();
+    while let Some(row) = outbox_rows.next().await.map_err(store_err)? {
+        let seq = row.get::<i64>(0).map_err(store_err)?;
+        let Some(payload) = get_opt_text(&row, 1)? else {
+            continue;
+        };
+        let mut values: [serde_json::Value; 17] = serde_json::from_str(&payload)
+            .map_err(|_| NexusError::Store("invalid thread outbox".into()))?;
+        values[12] = serde_json::Value::String(raw_metadata.to_string());
+        let updated_payload = serde_json::to_string(&values).map_err(store_msg)?;
+        updates.push((seq, updated_payload));
+    }
+    drop(outbox_rows);
+    for (seq, updated_payload) in updates {
+        txn.execute(
+            "UPDATE history_outbox SET payload = ?2 WHERE seq = ?1",
+            params![seq, updated_payload.as_str()],
+        )
+        .await?;
+    }
+    Ok(())
 }

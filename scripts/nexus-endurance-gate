@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/nexus-v010-endurance-gate CANDIDATE [DURATION_SECONDS]
+Usage: scripts/nexus-endurance-gate CANDIDATE [DURATION_SECONDS]
 
 Runs the twelve-variant v0.1.0 endurance fixture in the disposable validator.
 EOF
@@ -369,7 +369,7 @@ curl -fsS "http://127.0.0.1:${WEBUI_HOST_PORT}/" >/dev/null \
   || die "headed WebUI observer was not reachable on loopback port $WEBUI_HOST_PORT"
 
 log "Running the real basic WebSocket cutoff before model traffic"
-"$ROOT/scripts/nexus-v010-ws-cutoff-gate" \
+"$ROOT/scripts/nexus-ws-cutoff-gate" \
   --candidate "$CANDIDATE" \
   --container "$CONTAINER" \
   --host-port "$HOST_PORT" \
@@ -621,7 +621,7 @@ if [ "$RUN_RESURRECTION" != 1 ]; then
 fi
 
 resurrection_args=(
-  "$ROOT/scripts/nexus-v010-resurrection-gate"
+  "$ROOT/scripts/nexus-resurrection-gate"
   --container "$CONTAINER"
   --docker-user "$(id -u):$(id -g)"
   --thread "$THREAD"

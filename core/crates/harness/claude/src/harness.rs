@@ -129,12 +129,9 @@ impl ClaudeAdapter {
     /// objects only, not the upstream SDK's settings-file path form. Provider-managed settings
     /// files remain in their normal layers, without copying their hooks into the overlay.
     pub fn new(mut ctx: LaunchCtx) -> Self {
-        // Install launch-local Nexus bootstrap files into Claude Code's project cwd: a SessionStart
-        // hook that idempotently registers the daemon-minted session, plus the `nexus-bus` skill as
-        // fallback/operator guidance. Scoped to this launch, not the user's global skills.
-        if let Some(cwd) = &ctx.cwd {
-            crate::skill::install(cwd);
-        }
+        // Install shared Nexus bootstrap files in Nexus internal storage (never into `ctx.cwd`),
+        // even when `ctx.cwd` is `None`.
+        crate::skill::install(ctx.cwd.as_deref().unwrap_or(""));
         let preparation_error = (|| -> Result<(), String> {
             if let Some(hub) = ctx.mcp_hub.as_ref() {
                 hub.validate()?;
@@ -145,10 +142,27 @@ impl ClaudeAdapter {
                 .map(|h| h.suppressed_servers.clone())
                 .unwrap_or_default();
             if let Some(cfg) = ctx.launch_config.as_ref() {
-                cfg.validate(&suppressed)?;
+                if ctx.mcp_hub.is_some() {
+                    // Grants Slice 2b: valid `launch_config.mcp_servers` are adopted into the Hub
+                    // and never forwarded directly to Claude; validate schema + reserved names
+                    // without rejecting adopted entries listed in `suppressed_servers`.
+                    cfg.validate(&[])?;
+                } else {
+                    cfg.validate(&suppressed)?;
+                }
             }
-            if ctx.cwd.is_some() {
-                add_launch_settings(&mut ctx)?;
+            add_launch_settings(&mut ctx)?;
+            if let Some(shared_dir) = crate::skill::ensure_shared_bus_skill_dir() {
+                let shared_str = shared_dir.to_string_lossy().into_owned();
+                let options = ensure_claude_options(&mut ctx)?;
+                let dirs = options
+                    .entry("additionalDirectories")
+                    .or_insert_with(|| serde_json::json!([]))
+                    .as_array_mut()
+                    .ok_or("Claude launch additionalDirectories must be an array")?;
+                if !dirs.iter().any(|v| v.as_str() == Some(shared_str.as_str())) {
+                    dirs.push(serde_json::Value::String(shared_str));
+                }
             }
             if let Some(hub) = ctx.mcp_hub.clone() {
                 let options = ensure_claude_options(&mut ctx)?;

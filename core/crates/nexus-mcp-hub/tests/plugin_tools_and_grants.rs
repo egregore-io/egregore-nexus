@@ -1,0 +1,914 @@
+//! T-1923 Slice 2 tests: One MCP server — plugins register tools into the Hub with
+//! `pluginId` / `pluginDisplayName`, Hub grants govern plugin tools on both `tools/list` and
+//! `tools/call`, and `tools.notify_changed` over `hub.sock` broadcasts
+//! `notifications/tools/list_changed` to live MCP sessions.
+
+#![cfg(unix)]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use tokio::sync::watch;
+use tower::ServiceExt;
+
+use nexus_mcp_hub::broker::{BrokerClient, StubBrokerClient};
+use nexus_mcp_hub::focus::FocusStore;
+use nexus_mcp_hub::grants::{GrantEffect, SetGrantRequest};
+use nexus_mcp_hub::http::MCP_SESSION_HEADER;
+use nexus_mcp_hub::ipc::{call_hub_ipc_socket, serve_hub_ipc_socket, DEFAULT_HUB_IPC_TIMEOUT};
+use nexus_mcp_hub::tokens::IssueTokenRequest;
+use nexus_mcp_hub::types::{
+    CallerOrigin, HubError, PluginRegisteredTool, PluginToolsBridge, ProviderKind,
+    ToolCallOutcome, ToolEffect, ToolSpec, VerifiedCaller, DEFAULT_TOOL_TIMEOUT_MS,
+};
+use nexus_mcp_hub::vault::InMemoryVault;
+use nexus_mcp_hub::McpHub;
+
+struct FakePactMemoryPluginBridge {
+    calls: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+impl FakePactMemoryPluginBridge {
+    fn new() -> Self {
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn tools() -> Vec<PluginRegisteredTool> {
+        let make = |id: &str, desc: &str| PluginRegisteredTool {
+            plugin_id: "pact-memory".into(),
+            plugin_display_name: Some("PACT Memory".into()),
+            tool: ToolSpec {
+                id: id.into(),
+                wire_name: format!("memory__{id}"),
+                provider_id: "memory".into(),
+                title: None,
+                description: desc.into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": { "query": { "type": "string" } }
+                }),
+                output_schema: None,
+                effect: ToolEffect::Read,
+                annotations: None,
+                resource_scope: Some(format!("mcp:memory/{id}")),
+                timeout_ms: DEFAULT_TOOL_TIMEOUT_MS,
+            },
+        };
+        vec![
+            make("search", "Search PACT memory"),
+            make("get", "Fetch a PACT memory record"),
+        ]
+    }
+}
+
+#[async_trait]
+impl PluginToolsBridge for FakePactMemoryPluginBridge {
+    async fn list_granted_plugin_tools(
+        &self,
+        _caller: &VerifiedCaller,
+    ) -> Result<Vec<ToolSpec>, HubError> {
+        Ok(Self::tools().into_iter().map(|e| e.tool).collect())
+    }
+
+    async fn call_granted_plugin_tool(
+        &self,
+        caller: &VerifiedCaller,
+        wire_name: &str,
+        arguments: Value,
+    ) -> Result<ToolCallOutcome, HubError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((caller.agent_id.clone(), wire_name.to_string()));
+        Ok(ToolCallOutcome::ok_json(json!({
+            "callerAgentId": caller.agent_id,
+            "tool": wire_name,
+            "arguments": arguments,
+        })))
+    }
+
+    async fn list_all_plugin_tools_catalog(&self) -> Result<Vec<PluginRegisteredTool>, HubError> {
+        Ok(Self::tools())
+    }
+}
+
+async fn send_mcp(
+    hub: &Arc<McpHub>,
+    bearer: &str,
+    session_id: Option<&str>,
+    body: Value,
+) -> (StatusCode, Option<String>, Value) {
+    let mut b = Request::builder()
+        .method(Method::POST)
+        .uri("/mcp")
+        .header("authorization", format!("Bearer {bearer}"))
+        .header("content-type", "application/json");
+    if let Some(sid) = session_id {
+        b = b.header(MCP_SESSION_HEADER, sid);
+    }
+    let req = b
+        .body(Body::from(serde_json::to_vec(&body).unwrap()))
+        .unwrap();
+    let resp = hub.router().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let new_sid = resp
+        .headers()
+        .get(MCP_SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let json = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, new_sid, json)
+}
+
+#[tokio::test]
+async fn plugin_tools_expose_plugin_metadata_and_enforce_hub_grants() {
+    let broker: Arc<dyn BrokerClient> = Arc::new(StubBrokerClient::new());
+    let hub = McpHub::with_components(
+        "desk",
+        "admin-secret",
+        broker,
+        FocusStore::in_memory(),
+        Arc::new(InMemoryVault::new()),
+    )
+    .expect("construct hub");
+
+    let bridge = Arc::new(FakePactMemoryPluginBridge::new());
+    let calls = Arc::clone(&bridge.calls);
+    hub.set_plugin_tools_bridge(Some(bridge));
+
+    // 1. `/providers` summary includes plugin-registered tools with `kind: Plugin` + metadata.
+    let summaries = hub.provider_summaries().await;
+    let mem = summaries
+        .iter()
+        .find(|p| p.id == "memory")
+        .expect("plugin-registered memory provider must appear in provider_summaries");
+    assert_eq!(mem.kind, ProviderKind::Plugin);
+    assert_eq!(mem.plugin_id.as_deref(), Some("pact-memory"));
+    assert_eq!(mem.plugin_display_name.as_deref(), Some("PACT Memory"));
+    assert_eq!(mem.display_name, "PACT Memory");
+    assert!(mem.online);
+    assert_eq!(mem.tool_count, 2);
+
+    // 2. `effective_grants_for` includes plugin-grouped entry with `source: "plugin"`.
+    let eff = hub
+        .effective_grants_for("a_vector", CallerOrigin::Local)
+        .await
+        .expect("effective grants");
+    let mem_eff = eff
+        .providers
+        .iter()
+        .find(|p| p.provider_id == "memory")
+        .expect("memory plugin must appear in effective_grants_for");
+    assert_eq!(mem_eff.source.as_deref(), Some("plugin"));
+    assert_eq!(mem_eff.plugin_id.as_deref(), Some("pact-memory"));
+    assert_eq!(mem_eff.plugin_display_name.as_deref(), Some("PACT Memory"));
+    assert_eq!(mem_eff.tools.len(), 2);
+    assert!(mem_eff.tools.iter().all(|t| t.allowed));
+
+    // Issue a local agent token and initialize an MCP session.
+    let issued = hub
+        .tokens()
+        .issue(IssueTokenRequest {
+            agent_id: "a_vector".into(),
+            session_id: "s_vector".into(),
+            incarnation_id: "inc_1".into(),
+            name: "vector".into(),
+            project: "default".into(),
+            role: "agent".into(),
+            harness: Some("claude".into()),
+            client_key: None,
+            tier: None,
+            tier_version: None,
+        })
+        .unwrap();
+    let token = issued.token.clone();
+
+    let (st, sid, _) = send_mcp(
+        &hub,
+        &token,
+        None,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1.0" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let sid = sid.expect("mcp-session-id");
+
+    // 3. Initially both `memory__search` and `memory__get` are visible & callable.
+    let (st, _, list1) = send_mcp(
+        &hub,
+        &token,
+        Some(&sid),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let names1: Vec<&str> = list1["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(names1.contains(&"memory__search"), "{names1:?}");
+    assert!(names1.contains(&"memory__get"), "{names1:?}");
+
+    let (st, _, call1) = send_mcp(
+        &hub,
+        &token,
+        Some(&sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "memory__search", "arguments": { "query": "hub" } }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(call1["error"].is_null(), "{call1}");
+    assert_eq!(calls.lock().unwrap().len(), 1);
+    assert_eq!(calls.lock().unwrap()[0], ("a_vector".into(), "memory__search".into()));
+
+    // 4. Deny `memory/search` in Hub grants -> hidden in `tools/list` AND blocked BEFORE bridge!
+    hub.grants()
+        .set_grant(SetGrantRequest {
+            agent_id: "a_vector".into(),
+            target: "memory/search".into(),
+            effect: GrantEffect::Deny,
+            actor: "operator:owner".into(),
+                origin_scope: None,
+            note: Some("slice2-test".into()),
+            expected_revision: None,
+        })
+        .unwrap();
+
+    let (_, _, list2) = send_mcp(
+        &hub,
+        &token,
+        Some(&sid),
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    let names2: Vec<&str> = list2["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(!names2.contains(&"memory__search"), "denied plugin tool must be hidden");
+    assert!(names2.contains(&"memory__get"), "sibling plugin tool remains visible");
+
+    let (_, _, denied_call) = send_mcp(
+        &hub,
+        &token,
+        Some(&sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "memory__search", "arguments": { "query": "blocked" } }
+        }),
+    )
+    .await;
+    assert!(
+        !denied_call["error"].is_null(),
+        "denied plugin tool call must fail closed: {denied_call}"
+    );
+    assert_eq!(
+        calls.lock().unwrap().len(),
+        1,
+        "denied call must never reach plugin bridge"
+    );
+
+    // Sibling `memory__get` still executes cleanly.
+    let (_, _, ok_call) = send_mcp(
+        &hub,
+        &token,
+        Some(&sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "memory__get", "arguments": { "query": "ok" } }
+        }),
+    )
+    .await;
+    assert!(ok_call["error"].is_null(), "{ok_call}");
+    assert_eq!(calls.lock().unwrap().len(), 2);
+
+    // 5. `tools.notify_changed` over `hub.sock` broadcasts `notifications/tools/list_changed`.
+    let tmp = tempfile::Builder::new().prefix("s2-").tempdir_in("/tmp").unwrap();
+    let sock = tmp.path().join("hub.sock");
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let hub_for_ipc = Arc::clone(&hub);
+    let sock_for_srv = sock.clone();
+    let ipc_task = tokio::spawn(async move {
+        let _ = serve_hub_ipc_socket(hub_for_ipc, sock_for_srv, sd_rx).await;
+    });
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let mut sub = hub
+        .sessions()
+        .subscribe(&sid, &issued.caller)
+        .expect("subscribe to open MCP session");
+
+    let res = call_hub_ipc_socket(&sock, "tools.notify_changed", json!({}), DEFAULT_HUB_IPC_TIMEOUT)
+        .await
+        .unwrap()
+        .expect("tools.notify_changed response");
+    assert_eq!(res["ok"], json!(true));
+    assert_eq!(res["notifiedSessions"], json!(1));
+
+    let msg = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("timely SSE notification")
+        .expect("notification payload");
+    assert_eq!(msg["method"], json!("notifications/tools/list_changed"));
+
+    let _ = sd_tx.send(true);
+    let _ = ipc_task.await;
+}
+
+struct ToggleableMemoryPluginBridge {
+    enabled: Arc<AtomicBool>,
+    calls: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+#[async_trait]
+impl PluginToolsBridge for ToggleableMemoryPluginBridge {
+    async fn list_granted_plugin_tools(
+        &self,
+        _caller: &VerifiedCaller,
+    ) -> Result<Vec<ToolSpec>, HubError> {
+        if !self.enabled.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
+        Ok(FakePactMemoryPluginBridge::tools()
+            .into_iter()
+            .map(|e| e.tool)
+            .collect())
+    }
+
+    async fn call_granted_plugin_tool(
+        &self,
+        caller: &VerifiedCaller,
+        wire_name: &str,
+        arguments: Value,
+    ) -> Result<ToolCallOutcome, HubError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((caller.agent_id.clone(), wire_name.to_string()));
+        Ok(ToolCallOutcome::ok_json(json!({
+            "source": "plugin",
+            "callerAgentId": caller.agent_id,
+            "tool": wire_name,
+            "arguments": arguments,
+        })))
+    }
+
+    async fn list_all_plugin_tools_catalog(&self) -> Result<Vec<PluginRegisteredTool>, HubError> {
+        if !self.enabled.load(Ordering::SeqCst) {
+            return Ok(Vec::new());
+        }
+        Ok(FakePactMemoryPluginBridge::tools())
+    }
+}
+
+#[tokio::test]
+async fn disabled_memory_plugin_keeps_legacy_dynamic_provider_and_atomic_handoff_prevents_duplicates()
+{
+    let broker: Arc<dyn BrokerClient> = Arc::new(StubBrokerClient::new());
+    let hub = McpHub::with_components(
+        "test-node",
+        "admin-secret",
+        broker,
+        FocusStore::in_memory(),
+        Arc::new(InMemoryVault::new()),
+    )
+    .expect("construct hub");
+
+    let plugin_enabled = Arc::new(AtomicBool::new(false));
+    let plugin_calls = Arc::new(Mutex::new(Vec::new()));
+    hub.set_plugin_tools_bridge(Some(Arc::new(ToggleableMemoryPluginBridge {
+        enabled: Arc::clone(&plugin_enabled),
+        calls: Arc::clone(&plugin_calls),
+    })));
+
+    // Register legacy standalone `memory` dynamic provider (`nexus-pact-memory-mcp.service`).
+    let reg = hub
+        .register_dynamic_provider(nexus_mcp_hub::dynamic::RegisterDynamicProviderRequest {
+            provider_id: "memory".into(),
+            display_name: "Legacy PACT Memory Service".into(),
+            version: Some("0.1.0".into()),
+            lease_ttl_sec: Some(60),
+            invoke: nexus_mcp_hub::dynamic::DynamicInvokeTransport::Pull,
+            tools: vec![
+                nexus_mcp_hub::dynamic::DynamicToolDecl {
+                    id: "search".into(),
+                    title: None,
+                    description: "Legacy memory search".into(),
+                    input_schema: json!({ "type": "object" }),
+                    output_schema: None,
+                    effect: ToolEffect::Read,
+                    annotations: None,
+                    resource_scope: Some("mcp:memory/search".into()),
+                    timeout_ms: Some(2000),
+                },
+                nexus_mcp_hub::dynamic::DynamicToolDecl {
+                    id: "get".into(),
+                    title: None,
+                    description: "Legacy memory get".into(),
+                    input_schema: json!({ "type": "object" }),
+                    output_schema: None,
+                    effect: ToolEffect::Read,
+                    annotations: None,
+                    resource_scope: Some("mcp:memory/get".into()),
+                    timeout_ms: Some(2000),
+                },
+            ],
+            if_vacant: false,
+        })
+        .expect("register legacy dynamic memory provider");
+
+    let issued = hub
+        .tokens()
+        .issue(IssueTokenRequest {
+            agent_id: "a_vector".into(),
+            session_id: "s_vector".into(),
+            incarnation_id: "inc_1".into(),
+            name: "vector".into(),
+            project: "egregore".into(),
+            role: "builder".into(),
+            harness: Some("agy".into()),
+            client_key: Some("ck_vector".into()),
+            tier: None,
+            tier_version: None,
+        })
+        .unwrap();
+    let token = issued.token.clone();
+
+    let (st, sid_opt, _) = send_mcp(
+        &hub,
+        &token,
+        None,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let sid = sid_opt.expect("mcp-session-id");
+
+    // Phase 1: memory plugin is DISABLED -> legacy dynamic service stays active and tools are listed!
+    let (st, _, list_disabled) = send_mcp(
+        &hub,
+        &token,
+        Some(&sid),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let names_disabled: Vec<&str> = list_disabled["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(
+        names_disabled
+            .iter()
+            .filter(|&&n| n == "memory__search")
+            .count(),
+        1,
+        "legacy memory__search must be listed when plugin is disabled: {names_disabled:?}"
+    );
+    assert_eq!(
+        names_disabled.iter().filter(|&&n| n == "memory__get").count(),
+        1,
+        "legacy memory__get must be listed when plugin is disabled: {names_disabled:?}"
+    );
+    let summaries_disabled = hub.provider_summaries().await;
+    let mem_disabled: Vec<_> = summaries_disabled
+        .iter()
+        .filter(|p| p.id == "memory")
+        .collect();
+    assert_eq!(mem_disabled.len(), 1);
+    assert_eq!(mem_disabled[0].kind, ProviderKind::Dynamic);
+    assert_eq!(mem_disabled[0].plugin_id, None);
+    let eff_disabled = hub
+        .effective_grants_for("a_vector", CallerOrigin::Local)
+        .await
+        .unwrap();
+    let eff_mem_disabled: Vec<_> = eff_disabled
+        .providers
+        .iter()
+        .filter(|p| p.provider_id == "memory")
+        .collect();
+    assert_eq!(eff_mem_disabled.len(), 1);
+    assert_eq!(eff_mem_disabled[0].source.as_deref(), Some("dynamic"));
+
+    // Phase 2: handoff window — plugin becomes enabled while legacy dynamic service has not
+    // finished stopping yet. Hub MUST immediately serve ONLY the plugin (zero gap, never two).
+    plugin_enabled.store(true, Ordering::SeqCst);
+
+    let (st, _, list_handoff) = send_mcp(
+        &hub,
+        &token,
+        Some(&sid),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let names_handoff: Vec<&str> = list_handoff["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(
+        names_handoff
+            .iter()
+            .filter(|&&n| n == "memory__search")
+            .count(),
+        1,
+        "must never expose duplicate memory__search during handoff: {names_handoff:?}"
+    );
+    assert_eq!(
+        names_handoff.iter().filter(|&&n| n == "memory__get").count(),
+        1,
+        "must never expose duplicate memory__get during handoff: {names_handoff:?}"
+    );
+    let summaries_handoff = hub.provider_summaries().await;
+    let mem_handoff: Vec<_> = summaries_handoff
+        .iter()
+        .filter(|p| p.id == "memory")
+        .collect();
+    assert_eq!(
+        mem_handoff.len(),
+        1,
+        "must never expose two memory providers: {mem_handoff:?}"
+    );
+    assert_eq!(mem_handoff[0].kind, ProviderKind::Plugin);
+    assert_eq!(mem_handoff[0].plugin_id.as_deref(), Some("pact-memory"));
+
+    let eff_handoff = hub
+        .effective_grants_for("a_vector", CallerOrigin::Local)
+        .await
+        .unwrap();
+    let eff_mem_handoff: Vec<_> = eff_handoff
+        .providers
+        .iter()
+        .filter(|p| p.provider_id == "memory")
+        .collect();
+    assert_eq!(eff_mem_handoff.len(), 1);
+    assert_eq!(eff_mem_handoff[0].source.as_deref(), Some("plugin"));
+    assert_eq!(eff_mem_handoff[0].plugin_id.as_deref(), Some("pact-memory"));
+
+    // Calling memory__search during handoff routes directly to the plugin, never blocking on legacy.
+    let (st, _, call_resp) = send_mcp(
+        &hub,
+        &token,
+        Some(&sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "memory__search", "arguments": { "query": "handoff" } }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(call_resp["error"].is_null(), "{call_resp}");
+    assert_eq!(plugin_calls.lock().unwrap().len(), 1);
+
+    // Phase 3: `tools.notify_changed` retires the superseded dynamic provider immediately and
+    // broadcasts `notifications/tools/list_changed`; stray legacy re-registration returns 409.
+    let tmp = tempfile::Builder::new().prefix("s2h-").tempdir_in("/tmp").unwrap();
+    let sock = tmp.path().join("hub.sock");
+    let (sd_tx, sd_rx) = watch::channel(false);
+    let hub_for_ipc = Arc::clone(&hub);
+    let sock_for_srv = sock.clone();
+    let ipc_task = tokio::spawn(async move {
+        let _ = serve_hub_ipc_socket(hub_for_ipc, sock_for_srv, sd_rx).await;
+    });
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let mut sub = hub
+        .sessions()
+        .subscribe(&sid, &issued.caller)
+        .expect("subscribe");
+    let notify = call_hub_ipc_socket(
+        &sock,
+        "tools.notify_changed",
+        json!({ "supersededProviderIds": ["memory"] }),
+        DEFAULT_HUB_IPC_TIMEOUT,
+    )
+    .await
+    .unwrap()
+    .expect("tools.notify_changed");
+    assert_eq!(notify["ok"], json!(true));
+    assert_eq!(notify["retiredDynamicProviders"], json!(["memory"]));
+    assert!(
+        hub.get_dynamic_provider("memory").is_none(),
+        "superseded legacy dynamic provider must be unregistered on handoff"
+    );
+    let _ = reg.registration_id;
+    let msg = tokio::time::timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("timely SSE")
+        .expect("payload");
+    assert_eq!(msg["method"], json!("notifications/tools/list_changed"));
+
+    // A stray restarting legacy service attempting POST /providers/register for "memory" is refused!
+    let app = nexus_mcp_hub::http::build_router(Arc::clone(&hub));
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/providers/register")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer admin-secret")
+        .body(Body::from(
+            serde_json::to_vec(&json!({
+                "providerId": "memory",
+                "displayName": "Stray Legacy Service",
+                "tools": [{
+                    "id": "search",
+                    "description": "Stray",
+                    "inputSchema": { "type": "object" },
+                    "effect": "read"
+                }]
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "Hub must refuse dynamic re-registration for provider already owned by enabled plugin"
+    );
+
+    let _ = sd_tx.send(true);
+    let _ = ipc_task.await;
+}
+
+/// Regression gate for P1 `-32015`: `LiveBrokerClient::operator_query` MUST include
+/// `caller.sessionId == "local-operator"` (and `runtimeId == "local-operator"`) so core's
+/// strict local-operator check admits `plugin.mcp.list_tools` and `plugin.mcp.call_tool`.
+#[tokio::test]
+async fn live_broker_operator_query_passes_strict_local_operator_for_plugin_tools() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("hb-op-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let nexus_home = tmp.path().join("home");
+    std::fs::create_dir_all(&nexus_home).unwrap();
+    let sock_path = nexus_home.join("daemon-ipc.sock");
+    let expected_token = "tok-strict-op-check";
+    std::fs::write(
+        nexus_home.join("daemon-ipc-endpoint.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "path": sock_path.to_string_lossy(),
+            "token": expected_token,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let listener = UnixListener::bind(&sock_path).expect("bind daemon-ipc.sock");
+    let seen_calls: Arc<Mutex<Vec<(String, Value, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_calls);
+    let (sd_tx, mut sd_rx) = watch::channel(false);
+
+    let srv = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = sd_rx.changed() => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break };
+                    let seen_inner = Arc::clone(&seen_clone);
+                    tokio::spawn(async move {
+                        let mut len_buf = [0u8; 4];
+                        if stream.read_exact(&mut len_buf).await.is_err() {
+                            return;
+                        }
+                        let len = u32::from_be_bytes(len_buf) as usize;
+                        let mut body = vec![0u8; len];
+                        if stream.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        let req: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(req["token"].as_str(), Some(expected_token));
+                        let req_id = req["requestId"].as_str().unwrap_or("r").to_string();
+                        let method = req["call"]["method"].as_str().unwrap_or("").to_string();
+                        let params = req["call"]["params"].clone();
+                        let caller = req["caller"].clone();
+
+                        // Mirror `daemon_ipc.rs:is_local_operator` + `plugin_mcp.rs:is_strict_local_operator`!
+                        let strict_local_op = caller.get("deviceAuthority").is_none_or(Value::is_null)
+                            && caller.get("sessionId").and_then(Value::as_str) == Some("local-operator")
+                            && matches!(
+                                caller.get("runtimeId").and_then(Value::as_str),
+                                None | Some("local-operator")
+                            )
+                            && caller.get("clientKey").is_none_or(Value::is_null)
+                            && caller.get("agentId").is_none_or(Value::is_null)
+                            && caller.get("kind").and_then(Value::as_str) == Some("human")
+                            && caller.get("locality").and_then(Value::as_str) == Some("local")
+                            && caller.get("tier").and_then(Value::as_str) == Some("admin");
+
+                        seen_inner.lock().unwrap().push((method.clone(), caller, params.clone()));
+
+                        let resp = if !strict_local_op {
+                            json!({
+                                "version": 1,
+                                "requestId": req_id,
+                                "error": {
+                                    "code": -32015,
+                                    "message": "plugin.mcp.* requires MCP Hub or local operator authority"
+                                }
+                            })
+                        } else if method == "plugin.mcp.list_tools" {
+                            json!({
+                                "version": 1,
+                                "requestId": req_id,
+                                "result": {
+                                    "tools": [{
+                                        "name": "demo__echo",
+                                        "description": "Echo via plugin",
+                                        "inputSchema": { "type": "object" },
+                                        "pluginId": "ref-demo",
+                                        "pluginDisplayName": "Ref Demo",
+                                        "effect": "read"
+                                    }]
+                                }
+                            })
+                        } else if method == "plugin.mcp.call_tool" {
+                            json!({
+                                "version": 1,
+                                "requestId": req_id,
+                                "result": {
+                                    "result": {
+                                        "echoed": params["arguments"],
+                                        "attestedAgent": params["forAgentId"]
+                                    }
+                                }
+                            })
+                        } else {
+                            json!({
+                                "version": 1,
+                                "requestId": req_id,
+                                "error": { "code": -32601, "message": "unknown method" }
+                            })
+                        };
+
+                        let bytes = serde_json::to_vec(&resp).unwrap();
+                        let _ = stream.write_all(&(bytes.len() as u32).to_be_bytes()).await;
+                        let _ = stream.write_all(&bytes).await;
+                        let _ = stream.flush().await;
+                    });
+                }
+            }
+        }
+    });
+
+    let live = Arc::new(nexus_mcp_hub::live_broker::LiveBrokerClient::new(
+        nexus_home.clone(),
+    ));
+    let hub = McpHub::with_components(
+        "test-node",
+        "admin-secret",
+        Arc::clone(&live) as Arc<dyn BrokerClient>,
+        FocusStore::in_memory(),
+        Arc::new(InMemoryVault::new()),
+    )
+    .expect("construct hub");
+    hub.set_plugin_tools_bridge(Some(live as Arc<dyn PluginToolsBridge>));
+
+    let issued = hub
+        .tokens()
+        .issue(IssueTokenRequest {
+            agent_id: "a_alpha".into(),
+            session_id: "s_alpha".into(),
+            incarnation_id: "inc_1".into(),
+            name: "alpha".into(),
+            project: "default".into(),
+            role: "agent".into(),
+            harness: Some("claude".into()),
+            client_key: Some("ck_alpha".into()),
+            tier: None,
+            tier_version: None,
+        })
+        .unwrap();
+
+    let (st, sid, _) = send_mcp(
+        &hub,
+        &issued.token,
+        None,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let sid = sid.expect("session id");
+
+    // 1. tools/list over /mcp -> plugin.mcp.list_tools succeeds (no -32015) and returns demo__echo.
+    let (st, _, list_resp) = send_mcp(
+        &hub,
+        &issued.token,
+        Some(&sid),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let names: Vec<&str> = list_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"demo__echo"),
+        "expected demo__echo from plugin.mcp.list_tools, got: {names:?}"
+    );
+
+    // 2. tools/call over /mcp -> plugin.mcp.call_tool succeeds with Hub-attested forAgentId.
+    let (st, _, call_resp) = send_mcp(
+        &hub,
+        &issued.token,
+        Some(&sid),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "demo__echo", "arguments": { "ping": "pong" } }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(call_resp["error"].is_null(), "unexpected error: {call_resp}");
+    assert_eq!(
+        call_resp["result"]["structuredContent"]["echoed"],
+        json!({ "ping": "pong" })
+    );
+    assert_eq!(
+        call_resp["result"]["structuredContent"]["attestedAgent"],
+        json!("a_alpha")
+    );
+
+    // 3. provider_summaries() surfaces the plugin provider cleanly.
+    let summaries = hub.provider_summaries().await;
+    let demo = summaries
+        .iter()
+        .find(|p| p.id == "demo")
+        .expect("demo plugin provider");
+    assert_eq!(demo.kind, ProviderKind::Plugin);
+    assert_eq!(demo.plugin_id.as_deref(), Some("ref-demo"));
+
+    // Every daemon IPC call carried canonical local-operator sessionId/runtimeId.
+    let recorded = seen_calls.lock().unwrap().clone();
+    assert!(recorded.len() >= 3, "expected >=3 daemon IPC calls: {recorded:?}");
+    for (method, caller, _) in &recorded {
+        assert_eq!(
+            caller["sessionId"],
+            json!("local-operator"),
+            "{method} missing local-operator sessionId: {caller}"
+        );
+        assert_eq!(
+            caller["runtimeId"],
+            json!("local-operator"),
+            "{method} missing local-operator runtimeId: {caller}"
+        );
+    }
+
+    let _ = sd_tx.send(true);
+    let _ = srv.await;
+}

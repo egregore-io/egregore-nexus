@@ -1,9 +1,13 @@
 import { isAbsolute, resolve } from "node:path";
-import { statSync, type Stats } from "node:fs";
+import { lstatSync, statSync, type Stats } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { Client } from "@libsql/client";
 import type { PreparedProcessing } from "@shared/types";
 import { parseLocalGatewayStoreUrl } from "../store/config";
+import {
+  collectConfiguredAdapterStateDbPaths,
+  getPluginDbAdapterMetadata,
+} from "../store/pluginDbClientAdapter";
 import {
   classifyTransientStorageError,
   formatErrorForLog,
@@ -155,23 +159,40 @@ export class ProcessingService {
   }
   private async open(): Promise<void> {
     if (!this.definitions.size) { this.started = true; return; }
-    const databases = await this.options.db.execute("PRAGMA database_list");
     const location = parseLocalGatewayStoreUrl(this.options.ownershipUrl);
     if (location.kind !== "file") invalid();
-    if (databases.rows.some(row => typeof row.file === "string" && row.file
-      && resolve(row.file) === resolve(location.path))) invalid();
-    const aliasesState = (candidate: Stats) => databases.rows.some(({ file }) => {
-      if (typeof file !== "string" || !file) return false;
-      const state = statSync(file);
-      return candidate.dev === state.dev && candidate.ino === state.ino;
+    const stateFiles: string[] = [];
+    const adapterMeta = getPluginDbAdapterMetadata(this.options.db);
+    if (adapterMeta) {
+      const guardedPaths = collectConfiguredAdapterStateDbPaths(adapterMeta, process.env);
+      if (guardedPaths.length === 0) invalid();
+      for (const file of guardedPaths) {
+        if (resolve(file) === resolve(location.path)) invalid();
+        stateFiles.push(file);
+      }
+    } else {
+      const databases = await this.options.db.execute("PRAGMA database_list");
+      for (const row of databases.rows) {
+        if (typeof row.file === "string" && row.file) {
+          if (resolve(row.file) === resolve(location.path)) invalid();
+          stateFiles.push(row.file);
+        }
+      }
+    }
+    const aliasesState = (candidate: Stats) => stateFiles.some((file) => {
+      const state = statSync(file, { throwIfNoEntry: false });
+      return Boolean(state && candidate.dev === state.dev && candidate.ino === state.ino);
     });
     let owner: DatabaseSync | undefined;
     try {
+      const ownerLink = lstatSync(location.path, { throwIfNoEntry: false });
+      if (ownerLink?.isSymbolicLink()) invalid();
       // Closing a connection to the same inode can clear this process's state DB write lock.
       // Reject a known alias before opening it through a second SQLite library.
       const ownerFile = statSync(location.path, { throwIfNoEntry: false });
       if (ownerFile && aliasesState(ownerFile)) invalid();
       owner = new DatabaseSync(location.path, { timeout: 0 });
+      if (lstatSync(location.path, { throwIfNoEntry: false })?.isSymbolicLink()) invalid();
       if (aliasesState(statSync(location.path))) invalid();
       // A native SQLite connection owns only this lifetime lock. exec() avoids keeping libSQL
       // statement handles alive after the processing service releases ownership.

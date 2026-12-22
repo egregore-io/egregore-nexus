@@ -152,6 +152,21 @@ pub enum GatewayStreamFrame {
     /// own authorization instead of polling `local.sessionQueue.read` at 10 Hz.
     #[serde(rename = "queue.changed", rename_all = "camelCase")]
     QueueChanged { latest_seq: i64 },
+    /// Best-effort live push when MCP Hub grants or plugin tool catalog actually change (T-1923).
+    /// Emitted strictly on real state changes so Gateway and Lens never poll.
+    #[serde(rename = "mcp_hub.changed", rename_all = "camelCase")]
+    McpHubChanged {
+        scope: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        op: String,
+    },
+    /// Best-effort live push when a plugin's active presence changes (e.g. `identities` enabled
+    /// or disabled) so Gateway updates its cached plugin-presence mode without per-request checks.
+    #[serde(rename = "plugin.changed", rename_all = "camelCase")]
+    PluginStateChanged { plugin: String, active: bool },
     #[serde(rename = "raw", rename_all = "camelCase")]
     Raw {
         session_id: String,
@@ -534,6 +549,30 @@ impl GatewayStreamPublisher {
     /// Push wake emitted when `command_intent_events` advances to `latest_seq`.
     pub fn publish_queue_changed(&self, latest_seq: i64) {
         let _ = self.tx.send(GatewayStreamFrame::QueueChanged { latest_seq });
+    }
+
+    /// Best-effort live push when MCP Hub grants or tool catalog actually change (T-1923).
+    pub fn publish_mcp_hub_changed(
+        &self,
+        scope: &str,
+        revision: Option<u64>,
+        agent_id: Option<&str>,
+        op: &str,
+    ) {
+        let _ = self.tx.send(GatewayStreamFrame::McpHubChanged {
+            scope: scope.to_string(),
+            revision,
+            agent_id: agent_id.map(str::to_string),
+            op: op.to_string(),
+        });
+    }
+
+    /// Best-effort live push when a plugin's active presence changes (enable/disable/remove).
+    pub fn publish_plugin_changed(&self, plugin: &str, active: bool) {
+        let _ = self.tx.send(GatewayStreamFrame::PluginStateChanged {
+            plugin: plugin.to_string(),
+            active,
+        });
     }
 
     pub fn publish_agent_update(
@@ -990,6 +1029,8 @@ where
                                 frame,
                                 GatewayStreamFrame::SessionModelState { .. }
                                     | GatewayStreamFrame::QueueChanged { .. }
+                                    | GatewayStreamFrame::McpHubChanged { .. }
+                                    | GatewayStreamFrame::PluginStateChanged { .. }
                             ) || subscriptions.matches(&frame)
                             {
                                 if let GatewayStreamFrame::QueueChanged { latest_seq } = frame {
@@ -1315,6 +1356,7 @@ where
                 let mut data =
                     serde_json::from_str::<Value>(&row.data).unwrap_or_else(|_| json!({}));
                 stamp_stream_event_id(&mut data, row.id);
+                stamp_created_at(&mut data, row.created_at);
                 last_id = row.id;
                 write_gateway_stream_frame(
                     writer,
@@ -1412,6 +1454,22 @@ where
 fn stamp_stream_event_id(data: &mut Value, stream_event_id: i64) {
     if let Value::Object(object) = data {
         object.insert("streamEventId".to_string(), json!(stream_event_id));
+    }
+}
+
+fn stamp_created_at(data: &mut Value, created_at: i64) {
+    if created_at <= 0 {
+        return;
+    }
+    if let Value::Object(object) = data {
+        let has_ts = object
+            .get("createdAt")
+            .or_else(|| object.get("created_at"))
+            .and_then(|v| v.as_i64().or_else(|| v.as_u64().and_then(|u| i64::try_from(u).ok())))
+            .is_some_and(|v| v > 0);
+        if !has_ts {
+            object.insert("createdAt".to_string(), json!(created_at));
+        }
     }
 }
 

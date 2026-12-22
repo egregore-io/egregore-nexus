@@ -3,11 +3,18 @@ import { dirname, resolve } from "node:path";
 
 import { parse } from "smol-toml";
 
-import type { HookFailurePolicy, HookManifest } from "./types";
+import type { HookMessage } from "@shared/types";
+
+import type { HookFailurePolicy, HookManifest, HookMatchFilter } from "./types";
 
 const ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const ENV_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const ENTRYPOINT_PATTERN = /^[A-Za-z_][A-Za-z0-9_.:-]{0,127}$/;
+const MATCH_KEYS = new Set(["metadata_origin", "metadata_bool_true"]);
+const VOICE_CLEANUP_DEFAULT_MATCH: HookMatchFilter = Object.freeze({
+  metadataOrigin: Object.freeze(["voice"]),
+  metadataBoolTrue: Object.freeze(["voiceOrigin"]),
+});
 
 export class HookManifestError extends Error {
   constructor(
@@ -80,6 +87,14 @@ export async function loadHookManifest(
   if (invalidEnv) {
     throw manifestError(manifestPath, `handler.pass_env contains invalid name ${invalidEnv}`);
   }
+  const explicitMatch = parseOptionalMatchFilter(table.match, manifestPath);
+  const match =
+    explicitMatch ??
+    (id === "voice-cleanup" &&
+    event === "before_send" &&
+    entrypoint === "voiceCleanupBeforeSend"
+      ? VOICE_CLEANUP_DEFAULT_MATCH
+      : undefined);
 
   return {
     version: 1,
@@ -90,6 +105,7 @@ export async function loadHookManifest(
     onFailure,
     enabled,
     manifestPath,
+    ...(match ? { match } : {}),
     handler: {
       kind: "local",
       entry,
@@ -98,6 +114,89 @@ export async function loadHookManifest(
       passEnv,
     },
   };
+}
+
+/**
+ * Evaluate a hook manifest's declarative `[match]` filter before spawning its handler process.
+ * Hooks without a `match` filter match every message. When a filter is present, any matching
+ * positive predicate satisfies the filter (logical OR across configured predicates).
+ */
+export function hookMatchesMessage(
+  hook: Pick<HookManifest, "match">,
+  message: Pick<HookMessage, "metadata"> | Record<string, unknown> | undefined,
+): boolean {
+  const filter = hook.match;
+  if (!filter) return true;
+  const rawMeta =
+    message && typeof message === "object" && "metadata" in message
+      ? (message as { metadata?: unknown }).metadata
+      : undefined;
+  if (!rawMeta || typeof rawMeta !== "object" || Array.isArray(rawMeta)) {
+    return false;
+  }
+  const meta = rawMeta as Record<string, unknown>;
+  if (
+    filter.metadataOrigin &&
+    filter.metadataOrigin.length > 0 &&
+    typeof meta.origin === "string" &&
+    filter.metadataOrigin.includes(meta.origin)
+  ) {
+    return true;
+  }
+  if (
+    filter.metadataBoolTrue &&
+    filter.metadataBoolTrue.some((key) => meta[key] === true)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function parseOptionalMatchFilter(
+  value: unknown,
+  manifestPath: string,
+): HookMatchFilter | undefined {
+  if (value === undefined) return undefined;
+  const table = requireRecord(value, manifestPath, "match");
+  for (const key of Object.keys(table)) {
+    if (!MATCH_KEYS.has(key)) {
+      throw manifestError(manifestPath, `unsupported match key ${JSON.stringify(key)}`);
+    }
+  }
+  const metadataOrigin =
+    table.metadata_origin === undefined
+      ? undefined
+      : requireNonEmptyStringArray(table.metadata_origin, manifestPath, "match.metadata_origin");
+  const metadataBoolTrue =
+    table.metadata_bool_true === undefined
+      ? undefined
+      : requireNonEmptyStringArray(
+          table.metadata_bool_true,
+          manifestPath,
+          "match.metadata_bool_true",
+        );
+  if (!metadataOrigin && !metadataBoolTrue) {
+    throw manifestError(
+      manifestPath,
+      "match must specify at least one of metadata_origin or metadata_bool_true",
+    );
+  }
+  return {
+    ...(metadataOrigin ? { metadataOrigin } : {}),
+    ...(metadataBoolTrue ? { metadataBoolTrue } : {}),
+  };
+}
+
+function requireNonEmptyStringArray(
+  value: unknown,
+  path: string,
+  field: string,
+): string[] {
+  const items = requireStringArray(value, path, field);
+  if (items.length === 0 || items.some((item) => !item.trim())) {
+    throw manifestError(path, `${field} must be a non-empty array of non-empty strings`);
+  }
+  return items;
 }
 
 async function requireRegularFile(

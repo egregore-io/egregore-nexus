@@ -36,6 +36,7 @@ import {
   type BeforeSendOutcome,
 } from "./eventAdapter";
 import { LocalCommandRunner } from "./localCommandRunner";
+import { hookMatchesMessage } from "./manifest";
 import { isPlainObject } from "./merge";
 import { HookRegistry } from "./registry";
 import {
@@ -136,32 +137,42 @@ export class GatewayHookService {
   ) {}
 
   async start(): Promise<void> {
-    if (this.db) {
+    let acquiredHere = false;
+    if (this.db && !this.#ownerLease) {
       this.#ownerLease = await acquireLegacyConsumerOwnership({
         db: this.db,
         ...(this.ownerLockPath ? { ownerLockPath: this.ownerLockPath } : {}),
       });
+      acquiredHere = true;
     }
-    await this.receiptProcessor.start();
-    await this.toolCallsDispatcher?.start();
-    if (this.blockingGate) {
-      await this.blockingGate.start();
-    }
-    if (this.agentOutput) {
-      if (!this.connection?.registerAgentHook) throw new Error("agent_hook_transport_unavailable");
-      this.#closeAgentHook = this.connection.registerAgentHook(event => this.agentOutput!.handle(event),
-        () => { process.stderr.write("[gateway:agent-hook] invocation unavailable\n"); });
-    }
-    this.#closeRegistryListener = this.registry.onReload((reload) => {
-      if (reload.activated) {
-        this.#registerBridge();
-        this.#syncToolCallsAgentHook();
+    try {
+      await this.receiptProcessor.start();
+      await this.toolCallsDispatcher?.start();
+      if (this.blockingGate) {
+        await this.blockingGate.start();
       }
-    });
-    await this.registry.start();
-    if (!this.#closeBridge) this.#registerBridge();
-    this.#syncToolCallsAgentHook();
-    await this.connection?.ready;
+      if (this.agentOutput) {
+        if (!this.connection?.registerAgentHook) throw new Error("agent_hook_transport_unavailable");
+        this.#closeAgentHook = this.connection.registerAgentHook(event => this.agentOutput!.handle(event),
+          () => { process.stderr.write("[gateway:agent-hook] invocation unavailable\n"); });
+      }
+      this.#closeRegistryListener = this.registry.onReload((reload) => {
+        if (reload.activated) {
+          this.#registerBridge();
+          this.#syncToolCallsAgentHook();
+        }
+      });
+      await this.registry.start();
+      if (!this.#closeBridge) this.#registerBridge();
+      this.#syncToolCallsAgentHook();
+      await this.connection?.ready;
+    } catch (error) {
+      if (acquiredHere) {
+        this.#ownerLease?.release();
+        this.#ownerLease = undefined;
+      }
+      throw error;
+    }
     this.#receiptRetry = this.receiptProcessor.retryPending().catch((error) => {
       process.stderr.write(`Gateway hook receipt retry failed: ${String(error)}\n`);
       return 0;
@@ -204,16 +215,25 @@ export class GatewayHookService {
   async evaluateBeforeSend(
     message: HookMessage,
     evaluationId = `he_prompt_${randomUUID()}`,
+    options?: { excludeHookIds?: readonly string[] },
   ): Promise<BeforeSendOutcome> {
+    const excluded = options?.excludeHookIds?.length ? new Set(options.excludeHookIds) : undefined;
     const hasBeforeSend = this.registry
       .snapshot()
-      .hooks.some((hook) => hook.enabled && hook.event === "before_send");
+      .hooks.some(
+        (hook) =>
+          hook.enabled &&
+          hook.event === "before_send" &&
+          !(excluded?.has(hook.id)) &&
+          hookMatchesMessage(hook, message),
+      );
     if (!hasBeforeSend) {
       return { action: "continue", message, executedBy: [] };
     }
     return this.engine.run(createBeforeSendAdapter(), message, {
       evaluationId,
       messageId: evaluationId,
+      ...(options?.excludeHookIds?.length ? { excludeHookIds: options.excludeHookIds } : {}),
     });
   }
 
@@ -802,7 +822,9 @@ async function startProcessHookService(): Promise<GatewayHookService> {
     }
     if (hotCache) await startGatewayOutboundFanout(service, hotCache, { db });
     setGatewayHookDiagnostics(service, () => service.status());
-    setGatewayBeforeSendEvaluator((message, evalId) => service.evaluateBeforeSend(message, evalId));
+    setGatewayBeforeSendEvaluator((message, evalId, options) =>
+      service.evaluateBeforeSend(message, evalId, options),
+    );
     return service;
   } catch (error) {
     await service.close().catch(() => undefined);

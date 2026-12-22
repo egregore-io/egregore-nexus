@@ -10,8 +10,9 @@
 //! returns `base_url = http://127.0.0.1:<modelPort>/a/<routeToken>/codex/v1` for `-c
 //! model_provider="nexus_proxy"` launch overrides.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use nexus_common::{new_proxy_opaque_id, sha256_hex};
@@ -40,10 +41,211 @@ pub fn proxy_codex_enabled() -> bool {
 pub enum CodexProxyEnvMode {
     /// Configured `MODEL_PROVIDER=nexus_proxy` and `CODEX_CONFIG.model_provider="nexus_proxy"`.
     NexusProxy,
-    /// Preserved the rollout's pre-existing `model_provider` (e.g. `"openai"`) because Codex
-    /// forbids switching a thread's `model_provider` on `thread/resume`. Still configures
-    /// `OPENAI_BASE_URL` and `CODEX_CONFIG.openai_base_url` for API-key traffic.
-    LegacyProviderPinned { recorded_provider: String },
+}
+
+/// Resolve candidate host `CODEX_HOME` directories in priority order:
+/// 1. Explicit persisted native store location from `codex_runtime_state.codex_home` (T-1864),
+/// 2. `CODEX_HOME` in launch `env`,
+/// 3. `NEXUS_ACCOUNTS_HOST_HOME/.codex`,
+/// 4. Process `CODEX_HOME`,
+/// 5. `HOME/.codex` from launch `env` and process env.
+pub fn candidate_codex_homes(
+    env: &[(String, String)],
+    stored_codex_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> = Vec::new();
+    let mut push_unique_path = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !homes.contains(&p) {
+            homes.push(p);
+        }
+    };
+    if let Some(stored) = stored_codex_home {
+        if !stored.as_os_str().is_empty() {
+            push_unique_path(stored.to_path_buf());
+        }
+    }
+    if let Some((_, val)) = env.iter().rev().find(|(k, _)| k == "CODEX_HOME") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            push_unique_path(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(val) = std::env::var("NEXUS_ACCOUNTS_HOST_HOME") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            push_unique_path(PathBuf::from(trimmed).join(".codex"));
+        }
+    }
+    if let Ok(val) = std::env::var("CODEX_HOME") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            push_unique_path(PathBuf::from(trimmed));
+        }
+    }
+    if let Some((_, val)) = env.iter().rev().find(|(k, _)| k == "HOME") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            push_unique_path(PathBuf::from(trimmed).join(".codex"));
+        }
+    }
+    if let Ok(val) = std::env::var("HOME") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            push_unique_path(PathBuf::from(trimmed).join(".codex"));
+        }
+    }
+    homes
+}
+
+/// Resolve the owning `CODEX_HOME` store directory for `native_thread_id`, preferring an explicit
+/// `stored_codex_home` or the candidate home that actually contains `rollout-*-<thread_id>.jsonl`.
+pub fn resolve_codex_store_home_for_thread(
+    env: &[(String, String)],
+    stored_codex_home: Option<&Path>,
+    native_thread_id: Option<&str>,
+) -> Option<PathBuf> {
+    let homes = candidate_codex_homes(env, stored_codex_home);
+    if let Some(tid) = native_thread_id.map(str::trim).filter(|t| !t.is_empty()) {
+        for home in &homes {
+            if nexus_harness_codex::rollout_trim::find_codex_rollout_path(home, tid).is_some() {
+                return Some(home.clone());
+            }
+        }
+    }
+    if let Some(stored) = stored_codex_home.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(stored.to_path_buf());
+    }
+    homes.into_iter().find(|h| h.is_dir())
+}
+
+/// Build an owner-only (`0o700`) proxy-isolated `CODEX_HOME` directory under `server_dir` so
+/// proxied Codex runtimes (both headless ACP and headed app-server) NEVER read real host
+/// `~/.codex/auth.json`, while symlinking shared non-auth state (`sessions`, `config.toml`,
+/// `AGENTS.md`, `instructions.md`, `rules`, `skills`, `prompts`) and syncing `state_*.sqlite`
+/// via WAL-safe SQLite online backup so Codex never backfills gigabytes of rollouts on startup
+/// (T-1864).
+pub async fn prepare_proxied_codex_home_for_session(
+    server_dir: &Path,
+    placeholder_api_key: &str,
+    source_codex_home: Option<&Path>,
+    target_thread_id: Option<&str>,
+) -> Result<PathBuf, String> {
+    let proxied_dir = server_dir.join("codex-home-proxied");
+    if let Ok(meta) = std::fs::symlink_metadata(&proxied_dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "refusing unsafe proxied CODEX_HOME path {}",
+                proxied_dir.display()
+            ));
+        }
+    } else {
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            b.mode(0o700);
+        }
+        b.create(&proxied_dir)
+            .map_err(|e| format!("create proxied CODEX_HOME {}: {e}", proxied_dir.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&proxied_dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("chmod proxied CODEX_HOME {}: {e}", proxied_dir.display()))?;
+    }
+
+    let real_codex_home = source_codex_home
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            std::env::var_os("NEXUS_ACCOUNTS_HOST_HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| PathBuf::from(h).join(".codex"))
+        })
+        .or_else(|| {
+            nexus_harness_codex::app_server::resolve_machine_codex_home_from_env(server_dir).ok()
+        });
+
+    #[cfg(unix)]
+    if let Some(real_codex) = real_codex_home.as_deref() {
+        if real_codex != proxied_dir.as_path() {
+            if real_codex.parent().is_some_and(Path::is_dir) {
+                let _ = std::fs::create_dir_all(real_codex.join("sessions"));
+            }
+            for shared in [
+                "sessions",
+                "config.toml",
+                "AGENTS.md",
+                "instructions.md",
+                "rules",
+                "skills",
+                "prompts",
+            ] {
+                let src = real_codex.join(shared);
+                let dst = proxied_dir.join(shared);
+                if src.exists() && std::fs::symlink_metadata(&dst).is_err() {
+                    let _ = std::os::unix::fs::symlink(&src, &dst);
+                }
+            }
+        }
+    }
+
+    if let Some(real_codex) = real_codex_home.as_deref() {
+        if real_codex.is_dir() && real_codex != proxied_dir.as_path() {
+            nexus_harness_codex::rollout_trim::sync_codex_state_sqlite_into_isolated_home(
+                real_codex,
+                &proxied_dir,
+                target_thread_id,
+            )
+            .await?;
+        }
+    }
+
+    // Write placeholder-only `auth.json` atomically (mode 0600); refuse symlinked `auth.json`.
+    let auth_path = proxied_dir.join("auth.json");
+    if let Ok(meta) = std::fs::symlink_metadata(&auth_path) {
+        if meta.file_type().is_symlink() {
+            std::fs::remove_file(&auth_path).map_err(|e| {
+                format!(
+                    "remove symlinked auth.json in proxied CODEX_HOME {}: {e}",
+                    auth_path.display()
+                )
+            })?;
+        }
+    }
+    let tmp_path = proxied_dir.join(format!(".auth.json.tmp.{}", uuid::Uuid::new_v4().simple()));
+    let payload = json!({ "OPENAI_API_KEY": placeholder_api_key }).to_string();
+    {
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&tmp_path)
+            .map_err(|e| format!("create temp proxied auth.json {}: {e}", tmp_path.display()))?;
+        file.write_all(payload.as_bytes()).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("write temp proxied auth.json: {e}")
+        })?;
+        file.sync_all().map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("sync temp proxied auth.json: {e}")
+        })?;
+    }
+    std::fs::rename(&tmp_path, &auth_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!(
+            "atomic install proxied auth.json {}: {e}",
+            auth_path.display()
+        )
+    })?;
+    Ok(proxied_dir)
 }
 
 /// Inspect the Codex rollout file for `native_thread_id` across `CODEX_HOME` (from `env` or
@@ -56,41 +258,7 @@ pub fn detect_codex_rollout_model_provider(
     if trimmed_tid.is_empty() {
         return None;
     }
-    let mut homes: Vec<PathBuf> = Vec::new();
-    let mut push_unique = |raw: &str| {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed);
-            if !homes.contains(&p) {
-                homes.push(p);
-            }
-        }
-    };
-    if let Some((_, val)) = env.iter().rev().find(|(k, _)| k == "CODEX_HOME") {
-        push_unique(val);
-    }
-    if let Ok(val) = std::env::var("CODEX_HOME") {
-        push_unique(&val);
-    }
-    if let Some((_, val)) = env.iter().rev().find(|(k, _)| k == "HOME") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed).join(".codex");
-            if !homes.contains(&p) {
-                homes.push(p);
-            }
-        }
-    }
-    if let Ok(val) = std::env::var("HOME") {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            let p = PathBuf::from(trimmed).join(".codex");
-            if !homes.contains(&p) {
-                homes.push(p);
-            }
-        }
-    }
-    for home in homes {
+    for home in candidate_codex_homes(env, None) {
         if let Some(rollout_path) =
             nexus_harness_codex::rollout_trim::find_codex_rollout_path(&home, trimmed_tid)
         {
@@ -123,12 +291,11 @@ pub fn merge_codex_proxy_config_env(
     merge_codex_proxy_config_env_for_resume(env, base_url, None).map(|_| ())
 }
 
-/// Resume-aware variant of [`merge_codex_proxy_config_env`].
+/// Resume-aware variant of [`merge_codex_proxy_config_env`] (T-1864).
 ///
-/// Codex forbids changing a thread's `model_provider` on `thread/resume` (e.g. `"openai"` ->
-/// `"nexus_proxy"`). When `recorded_provider` is `Some(p)` with `p != "nexus_proxy"`, keeps
-/// `MODEL_PROVIDER=p` so resume does not fail while still setting `OPENAI_BASE_URL` and
-/// `CODEX_CONFIG.openai_base_url` (which routes API-key threads through the proxy).
+/// Legacy Codex threads must be migrated to `"nexus_proxy"` before resume (via
+/// `migrate_codex_thread_to_nexus_proxy`). If a caller passes an unmigrated non-`nexus_proxy`
+/// `recorded_provider`, this returns `Err` instead of silently pinning back to direct upstream.
 pub fn merge_codex_proxy_config_env_for_resume(
     env: &mut Vec<(String, String)>,
     base_url: &str,
@@ -162,19 +329,9 @@ pub fn merge_codex_proxy_config_env_for_resume(
         .map(str::trim)
         .filter(|p| !p.is_empty() && *p != "nexus_proxy")
     {
-        // T-1751: Do NOT point a legacy `openai` provider (which uses WebSockets) at nexus-proxy,
-        // or requests fail with `proxy_protocol_invalid`. Preserve direct upstream routing.
-        obj.remove("openai_base_url");
-        env.retain(|(k, _)| {
-            k != "CODEX_CONFIG" && k != "OPENAI_BASE_URL" && k != "MODEL_PROVIDER"
-        });
-        if !obj.is_empty() {
-            env.push(("CODEX_CONFIG".into(), config.to_string()));
-        }
-        env.push(("MODEL_PROVIDER".into(), legacy.to_string()));
-        return Ok(CodexProxyEnvMode::LegacyProviderPinned {
-            recorded_provider: legacy.to_string(),
-        });
+        return Err(format!(
+            "legacy Codex model_provider '{legacy}' must be migrated to nexus_proxy before resume; refusing silent direct fallback"
+        ));
     }
 
     obj.insert("model_provider".into(), json!("nexus_proxy"));
@@ -440,7 +597,8 @@ impl Drop for CodexProxyRoute {
 }
 
 fn spawn_route_background_task(
-    bg_client: Arc<ControlClient>,
+    app: AppState,
+    mut bg_client: Arc<ControlClient>,
     record_path: PathBuf,
     mut record: PersistedCodexProxyRoute,
 ) -> JoinHandle<()> {
@@ -536,7 +694,17 @@ fn spawn_route_background_task(
                         );
                         if err_str.contains("proxy_route_expired")
                             || err_str.contains("proxy_route_unknown")
+                            || super::route_recovery::is_control_auth_or_epoch_error(&err)
                         {
+                            let mut target_client = Arc::clone(&bg_client);
+                            let mut target_instance_id = record.instance_id.clone();
+                            if super::route_recovery::is_control_auth_or_epoch_error(&err) {
+                                if let Ok(ready) = resolve_ready_control(&app).await {
+                                    target_client = Arc::new(ready.client);
+                                    target_instance_id = ready.instance_id;
+                                }
+                            }
+                            let prior_core_epoch = record.core_epoch;
                             let next_revision = record.ownership_revision.saturating_add(1);
                             let rebind_payload = json!({
                                 "binding": {
@@ -551,14 +719,17 @@ fn spawn_route_background_task(
                                 },
                                 "routeToken": record.route_token,
                                 "nativeInstanceDigest": record.native_instance_digest,
-                                "priorCoreEpoch": record.core_epoch,
+                                "priorCoreEpoch": prior_core_epoch,
                                 "ownershipRevision": next_revision,
                                 "firstRequestWitnessId": record.first_request_witness_id,
                                 "leaseExpiresAtMs": system_clock_ms().saturating_add(ROUTE_LEASE_MS),
                             });
-                            match bg_client.rebind(&record.instance_id, &rebind_payload).await {
+                            match target_client.rebind(&target_instance_id, &rebind_payload).await {
                                 Ok(_) => {
                                     consecutive_renew_failures = 0;
+                                    bg_client = target_client;
+                                    record.instance_id = target_instance_id;
+                                    record.core_epoch = bg_client.core_epoch();
                                     record.ownership_revision = next_revision;
                                     if let Err(save_err) = save_route_record(&record_path, &record) {
                                         tracing::warn!(
@@ -609,6 +780,17 @@ fn spawn_route_background_task(
                                 error = %err_str,
                                 "Codex proxy route lease renewal failed more than 2 consecutive times"
                             );
+                            if super::route_recovery::is_control_auth_or_epoch_error(&err)
+                                && super::route_recovery::recover_or_relaunch_on_control_auth_failure(
+                                    &app,
+                                    "codex",
+                                    &record.session_id,
+                                    consecutive_renew_failures,
+                                    &err_str,
+                                )
+                            {
+                                break;
+                            }
                         }
                         next_renew = tokio::time::Instant::now() + Duration::from_secs(2);
                     }
@@ -616,6 +798,55 @@ fn spawn_route_background_task(
             }
         }
     })
+}
+
+static UTILITY_CODEX_ROUTES: OnceLock<tokio::sync::Mutex<HashMap<String, CodexProxyRoute>>> =
+    OnceLock::new();
+
+fn utility_codex_routes() -> &'static tokio::sync::Mutex<HashMap<String, CodexProxyRoute>> {
+    UTILITY_CODEX_ROUTES.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+/// Ensure one cached, auto-renewed utility Codex (`openai.responses`) route on the supervised
+/// `@egregore/nexus-proxy` for Gateway utility features (such as fast voice transcript cleanup).
+///
+/// Reuses the cached route in <1ms while the supervised proxy instance and port are unchanged,
+/// and transparently re-leases if the proxy restarted or changed ports. Fails closed when the
+/// proxy is absent or unavailable — never silently falls back to direct upstream traffic.
+pub async fn ensure_utility_codex_proxy_route(state: &AppState) -> Result<String, ContractError> {
+    let ready = resolve_ready_control(state)
+        .await
+        .map_err(|err| refusal(err.code.as_str(), &err.message))?;
+    if !ready.protocols.contains(&ProxyProtocol::OpenaiResponses) {
+        return Err(refusal(
+            "proxy_unavailable",
+            "Nexus Proxy grant does not authorize openai.responses for utility calls.",
+        ));
+    }
+    let expected_prefix = format!("http://127.0.0.1:{}/", ready.model_port);
+    let home_key = state.nexus_home().to_string();
+    let mut guard = utility_codex_routes().lock().await;
+    if let Some(existing) = guard.get(&home_key) {
+        if existing.instance_id == ready.instance_id
+            && existing.base_url.starts_with(&expected_prefix)
+            && !existing.bg_task.is_finished()
+        {
+            return Ok(existing.base_url.clone());
+        }
+    }
+    if let Some(stale) = guard.remove(&home_key) {
+        stale.retire_in_background();
+    }
+    let route = prepare_codex_proxy_route(
+        state,
+        "gateway.voice_cleanup",
+        "s_gateway_voice_cleanup",
+        "rt_gateway_voice_cleanup",
+    )
+    .await?;
+    let base_url = route.base_url.clone();
+    guard.insert(home_key, route);
+    Ok(base_url)
 }
 
 /// Prepare an authenticated headed-Codex proxy route on the registered `@egregore/nexus-proxy`.
@@ -711,7 +942,12 @@ pub async fn prepare_codex_proxy_route(
     };
     save_route_record(&record_path, &record)?;
 
-    let bg_task = spawn_route_background_task(Arc::clone(&client), record_path.clone(), record);
+    let bg_task = spawn_route_background_task(
+        state.clone(),
+        Arc::clone(&client),
+        record_path.clone(),
+        record,
+    );
 
     Ok(CodexProxyRoute {
         base_url,
@@ -845,7 +1081,12 @@ async fn rebind_codex_route_inner(
     let base_url = record.base_url.clone();
     let binding_id = record.binding_id.clone();
     let instance_id = record.instance_id.clone();
-    let bg_task = spawn_route_background_task(Arc::clone(&client), record_path.clone(), record);
+    let bg_task = spawn_route_background_task(
+        state.clone(),
+        Arc::clone(&client),
+        record_path.clone(),
+        record,
+    );
 
     Ok(CodexProxyRoute {
         base_url,

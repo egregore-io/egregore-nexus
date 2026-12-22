@@ -1,4 +1,8 @@
-//! Streamable HTTP MCP transport (`/mcp`) and authenticated local control API.
+//! Streamable HTTP MCP transport (`/mcp`) and dynamic provider pull-queue endpoints.
+//!
+//! Per the T-1923 Slice 1 rule, the Hub exposes ZERO HTTP control API for tokens, grants,
+//! focus, or health — all daemon/operator control operations travel strictly over plugin IPC
+//! (`<state_dir>/hub.sock` / `--plugin-rpc mcp.hub.control`).
 //!
 //! Endpoints:
 //! - `POST /mcp`   — JSON-RPC 2.0 (`initialize`, `notifications/initialized`, `ping`, `tools/list`,
@@ -7,25 +11,8 @@
 //!   `403` on cross-agent active-session hijack per CVE-2026-79537).
 //! - `GET /mcp`    — Authenticated SSE notification stream (`notifications/tools/list_changed`).
 //! - `DELETE /mcp` — Caller-verified session teardown (notifies providers via `close_caller_session`).
-//! - `GET /health` — Admin-authenticated hub status summary (includes `brokerMode` & `vaultReady`).
-//! - `GET /providers` — Admin-authenticated provider summary list.
-//! - `POST /providers/register` — Admin-authenticated generic dynamic provider registration.
-//! - `PUT /providers/:provider_id/catalog` — Scoped provider-token/admin atomic catalog swap.
-//! - `POST /providers/:provider_id/heartbeat` — Scoped provider-token/admin lease renewal.
-//! - `DELETE /providers/:provider_id` — Scoped provider-token/admin clean deregistration.
-//! - `POST /providers/:provider_id/invocations/poll` & `.../:request_id/result` — Portless pull
-//!   invocation queue for dynamic providers.
-//!
-//! Dynamic provider control-plane error bodies are `{"error": "<human text>", "code": "<code>"}`.
-//! `code` is stable and machine-readable; the lifecycle codes a publisher acts on are
-//! `lease_expired` (410: lease lapsed, register again), `registration_replaced` (409 for a
-//! superseded `registrationId`, 410 for a held poll/heartbeat on the replaced registration, 403
-//! for a replaced registration's token: a newer registration owns the id, do not take it back),
-//! and `provider_offline` (410: unregistered or Hub shutdown). A registration sent with
-//! `"ifVacant": true` is admitted only when no live registration owns the id, else refused
-//! atomically with 409 `provider_owned`. See `HubError::code`.
-//! - `POST /tokens/issue` / `POST /tokens/revoke` — Persistent agent-bound token lifecycle.
-//! - `GET /focus/:agent_key` / `PUT /focus/:agent_key` — Per-agent soft focus toggle (+ SSE notify).
+//! - `/providers/*` — Scoped dynamic provider pull-queue registration (retained temporarily until
+//!   Slice 2 retires standalone dynamic MCP servers in favor of `mcp.tools` plugins).
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -48,21 +35,20 @@ use crate::dynamic::{
     DynamicProvider, HeartbeatRequest, PollInvocationRequest, RegisterDynamicProviderRequest,
     SubmitInvocationResultRequest, UpdateCatalogRequest, MAX_DYNAMIC_BODY_BYTES,
 };
-use crate::focus::AgentFocusOverride;
-use crate::grants::{ResetGrantsRequest, SetGrantRequest, MAX_GRANT_AUDIT_ENTRIES};
-use crate::tokens::{constant_time_secret_eq, IssueTokenRequest, RevokeTokenRequest};
+use crate::tokens::constant_time_secret_eq;
 use crate::types::{
-    canonical_arguments_digest, parse_wire_tool_name, CallerOrigin, HubError, McpProvider,
-    RoutedTool, ToolAdmissionDecision, ToolAdmissionRequest, ToolCallRequest, VerifiedCaller,
+    canonical_arguments_digest, parse_wire_tool_name, HubError, McpProvider, RoutedTool,
+    ToolAdmissionDecision, ToolAdmissionRequest, ToolCallRequest, VerifiedCaller,
 };
 use crate::McpHub;
 
 pub const MCP_SESSION_HEADER: &str = "mcp-session-id";
 pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 
-/// Build the combined Axum router for the MCP data plane (`/mcp`) and admin/provider control plane,
-/// wrapped with an explicit 2 MiB body limit and MCP 2025-03-26 `Origin` validation middleware
-/// running before routing/auth.
+/// Build the Axum router for the MCP data plane (`/mcp`) and temporary dynamic provider pull-queue
+/// endpoints (`/providers/*`), wrapped with a 2 MiB body limit and MCP 2025-03-26 `Origin`
+/// validation middleware. Zero HTTP control endpoints (`/health`, `/tokens/*`, `/grants/*`,
+/// `/focus/*`) are mounted: all Hub control runs strictly over plugin IPC (`hub.sock`).
 pub fn build_router(hub: Arc<McpHub>) -> Router {
     Router::new()
         .route(
@@ -71,7 +57,6 @@ pub fn build_router(hub: Arc<McpHub>) -> Router {
                 .get(handle_mcp_sse)
                 .delete(handle_mcp_delete),
         )
-        .route("/health", get(handle_health))
         .route("/providers", get(handle_list_providers))
         .route("/providers/register", post(handle_register_dynamic_provider))
         .route(
@@ -94,18 +79,6 @@ pub fn build_router(hub: Arc<McpHub>) -> Router {
             "/providers/:provider_id/invocations/:request_id/result",
             post(handle_submit_dynamic_result),
         )
-        .route("/tokens/issue", post(handle_issue_token))
-        .route("/tokens/revoke", post(handle_revoke_token))
-        .route("/tokens/update-tier", post(handle_update_token_tier))
-        .route(
-            "/focus/:agent_key",
-            get(handle_get_focus).put(handle_put_focus),
-        )
-        .route("/grants", get(handle_list_grants))
-        .route("/grants/set", post(handle_set_grant))
-        .route("/grants/reset", post(handle_reset_grants))
-        .route("/grants/effective", get(handle_effective_grants))
-        .route("/grants/audit", get(handle_grants_audit))
         .with_state(hub)
         .layer(DefaultBodyLimit::max(MAX_DYNAMIC_BODY_BYTES))
         .layer(middleware::from_fn(validate_origin_middleware))
@@ -468,26 +441,78 @@ pub(crate) async fn dispatch_tool_call(
             provider_id,
             tool_id,
         } => {
-            // T-1866 Slice 8: tools provided by enabled Nexus plugins via `mcp.tools` (not
-            // hosted as a built-in/static/dynamic Hub provider) delegate directly to Nexus Core's
-            // double-gated `plugin.mcp.call_tool` IPC.
-            if !hub.has_registered_provider(&provider_id) {
-                if let Some(bridge) = hub.plugin_tools_bridge() {
-                    return bridge
-                        .call_granted_plugin_tool(caller, wire_name, arguments)
-                        .await;
-                }
-            }
-            // Authoritative Nexus-owned MCP access grant check runs BEFORE focus, provider
-            // lookup, or upstream invocation (T-921).
-            let grant = hub.grants().evaluate(caller, &provider_id, &tool_id);
+            // Authoritative Hub MCP access grant check runs BEFORE plugin tool dispatch, focus,
+            // provider lookup, or upstream invocation (T-921, T-1923 Slices 2 & 3).
+            let grant = hub.evaluate_grant_with_adopted_scope(
+                &caller.agent_id,
+                caller.origin,
+                &provider_id,
+                Some(&tool_id),
+            );
             if !grant.allowed {
                 return Err(HubError::PermissionDenied(format!(
                     "tool '{provider_id}/{tool_id}' is denied by MCP grant policy ({})",
                     grant.reason
                 )));
             }
-            if !grant.is_override
+            if grant.would_deny {
+                tracing::warn!(
+                    target: "nexus.structured",
+                    event = "mcp_hub.grant.would_deny",
+                    action = "tools/call",
+                    agent_id = %caller.agent_id,
+                    agent_name = %caller.name,
+                    provider_id = %provider_id,
+                    tool_id = %tool_id,
+                    wire_name = %wire_name,
+                    reason = %grant.reason,
+                    "MCP Hub DenyAll log-only mode: call would be denied under enforced DenyAll; allowing during observation window"
+                );
+                hub.grants().record_would_deny(
+                    &caller.agent_id,
+                    &caller.name,
+                    &provider_id,
+                    Some(&tool_id),
+                    "tools/call",
+                    &grant.reason,
+                );
+            }
+            // T-1866 Slice 8 / T-1923 Slice 2: tools registered by enabled Nexus plugins via
+            // `mcp.tools` delegate to Nexus Core's `plugin.mcp.call_tool` IPC after passing the
+            // Hub grant gate above, taking precedence over any legacy `ProviderKind::Dynamic`
+            // provider sharing the same `provider_id` (built-in/static providers keep priority).
+            if !hub.has_non_dynamic_provider(&provider_id) {
+                if let Some(bridge) = hub.plugin_tools_bridge() {
+                    if !hub.has_registered_provider(&provider_id)
+                        || hub.has_enabled_plugin_provider(&provider_id).await
+                    {
+                        // Enforce restricted-tier read-only cap BEFORE plugin tool dispatch
+                        // (fail-closed: unknown or non-Read plugin tools are denied).
+                        if caller.tier == "restricted" {
+                            let plugin_tools = bridge
+                                .list_granted_plugin_tools(caller)
+                                .await
+                                .unwrap_or_default();
+                            let is_read_only = plugin_tools
+                                .iter()
+                                .find(|t| t.wire_name == wire_name)
+                                .is_some_and(|t| t.effect == crate::types::ToolEffect::Read);
+                            if !is_read_only {
+                                return Err(HubError::PermissionDenied(format!(
+                                    "tool '{provider_id}/{tool_id}' is denied for restricted-tier caller '{}'",
+                                    caller.agent_id
+                                )));
+                            }
+                        }
+                        return bridge
+                            .call_granted_plugin_tool(caller, wire_name, arguments)
+                            .await;
+                    }
+                }
+            }
+            let explicit_non_wildcard =
+                grant.is_override && grant.matched_target.as_deref() != Some("*");
+            if !explicit_non_wildcard
                 && !hub
                     .focus()
                     .is_callable_locally(caller, &provider_id, &tool_id, wire_name)
@@ -684,28 +709,6 @@ async fn handle_mcp_delete(State(hub): State<Arc<McpHub>>, headers: HeaderMap) -
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn handle_health(State(hub): State<Arc<McpHub>>, headers: HeaderMap) -> Response {
-    if let Err(resp) = auth_admin(&hub, &headers) {
-        return resp;
-    }
-    let providers = hub.provider_summaries().await;
-    (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "ready": true,
-            "node": hub.node_name(),
-            "brokerMode": hub.broker_mode(),
-            "activeTokens": hub.tokens().active_count(),
-            "activeSessions": hub.sessions().active_count(),
-            "vaultBackend": hub.vault().backend_name(),
-            "vaultReady": hub.vault().available(),
-            "providers": providers,
-        })),
-    )
-        .into_response()
-}
-
 async fn handle_list_providers(State(hub): State<Arc<McpHub>>, headers: HeaderMap) -> Response {
     if let Err(resp) = auth_admin(&hub, &headers) {
         return resp;
@@ -812,6 +815,11 @@ async fn handle_register_dynamic_provider(
 ) -> Response {
     if let Err(resp) = auth_admin(&hub, &headers) {
         return resp;
+    }
+    // T-1923 Slice 2: refuse dynamic provider registration when an enabled Nexus `mcp.tools`
+    // plugin already owns `provider_id` so a legacy service can never reappear as a second provider.
+    if hub.has_enabled_plugin_provider(&req.provider_id).await {
+        return dynamic_err_response(HubError::DuplicateProvider(req.provider_id));
     }
     match hub.register_dynamic_provider(req) {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
@@ -973,423 +981,4 @@ async fn handle_submit_dynamic_result(
             .into_response(),
         Err(err) => dynamic_err_response(err),
     }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct IssueTokenHttpRequest {
-    #[serde(flatten)]
-    base: IssueTokenRequest,
-    #[serde(default)]
-    sender_kind: Option<String>,
-    #[serde(default)]
-    tier: Option<String>,
-    #[serde(default)]
-    tier_version: Option<u64>,
-    #[serde(default)]
-    key_id: Option<String>,
-}
-
-async fn handle_issue_token(
-    State(hub): State<Arc<McpHub>>,
-    headers: HeaderMap,
-    Json(req): Json<IssueTokenHttpRequest>,
-) -> Response {
-    if let Err(resp) = auth_admin(&hub, &headers) {
-        return resp;
-    }
-    let issued = match hub.tokens().issue_with_identity(
-        req.base,
-        req.sender_kind,
-        req.tier,
-        req.tier_version,
-        req.key_id,
-    ) {
-        Ok(i) => i,
-        Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("failed to persist issued token: {err}") })),
-            )
-                .into_response();
-        }
-    };
-    (
-        StatusCode::OK,
-        Json(json!({
-            "token": issued.token,
-            "caller": issued.caller.redacted(),
-            "hubUrl": hub.mcp_url(),
-            "brokerMode": hub.broker_mode(),
-            "ready": true,
-            "suppressedServers": hub.suppressed_servers(),
-        })),
-    )
-        .into_response()
-}
-
-async fn handle_revoke_token(
-    State(hub): State<Arc<McpHub>>,
-    headers: HeaderMap,
-    Json(req): Json<RevokeTokenRequest>,
-) -> Response {
-    if let Err(resp) = auth_admin(&hub, &headers) {
-        return resp;
-    }
-    let mut revoked = Vec::new();
-    if let Some(ref raw) = req.token {
-        match hub.tokens().revoke_token(raw) {
-            Ok(Some(caller)) => revoked.push(caller),
-            Ok(None) => {}
-            Err(err) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("failed to persist token revocation: {err}") })),
-                )
-                    .into_response();
-            }
-        }
-    }
-    if let Some(ref sid) = req.session_id {
-        match hub.tokens().revoke_by_session(sid) {
-            Ok(list) => revoked.extend(list),
-            Err(err) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("failed to persist session revocation: {err}") })),
-                )
-                    .into_response();
-            }
-        }
-    }
-    if let (Some(ref aid), Some(ref inc)) = (&req.agent_id, &req.incarnation_id) {
-        match hub.tokens().revoke_by_incarnation(aid, inc) {
-            Ok(list) => revoked.extend(list),
-            Err(err) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("failed to persist incarnation revocation: {err}") })),
-                )
-                    .into_response();
-            }
-        }
-    } else if let (Some(ref aid), Some(ref kid)) = (&req.agent_id, &req.key_id) {
-        match hub.tokens().revoke_by_agent_key(aid, kid) {
-            Ok(list) => revoked.extend(list),
-            Err(err) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("failed to persist key revocation: {err}") })),
-                )
-                    .into_response();
-            }
-        }
-    } else if let Some(ref aid) = req.agent_id {
-        match hub.tokens().revoke_by_agent(aid) {
-            Ok(list) => revoked.extend(list),
-            Err(err) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("failed to persist agent revocation: {err}") })),
-                )
-                    .into_response();
-            }
-        }
-    }
-    for caller in &revoked {
-        hub.sessions()
-            .revoke_caller_sessions(&caller.agent_id, &caller.session_id);
-        hub.notify_providers_session_closed(&caller.agent_id, &caller.session_id)
-            .await;
-    }
-    (
-        StatusCode::OK,
-        Json(json!({ "revokedCount": revoked.len() })),
-    )
-        .into_response()
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UpdateTokenTierRequest {
-    agent_id: String,
-    tier: String,
-    tier_version: u64,
-    #[serde(default)]
-    revoke_excess_grants: bool,
-}
-
-async fn handle_update_token_tier(
-    State(hub): State<Arc<McpHub>>,
-    headers: HeaderMap,
-    Json(req): Json<UpdateTokenTierRequest>,
-) -> Response {
-    if let Err(resp) = auth_admin(&hub, &headers) {
-        return resp;
-    }
-    let tier = req.tier.trim().to_ascii_lowercase();
-    if !matches!(tier.as_str(), "privileged" | "agent" | "restricted" | "system") {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": format!("invalid tier '{}'", req.tier) })),
-        )
-            .into_response();
-    }
-    let updated = match hub
-        .tokens()
-        .update_agent_tier(&req.agent_id, &tier, req.tier_version)
-    {
-        Ok(n) => n,
-        Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("failed to update caller tier: {err}") })),
-            )
-                .into_response();
-        }
-    };
-    let mut grants_reset = false;
-    if req.revoke_excess_grants {
-        if let Ok(_removed) = hub.grants().reset_grants(ResetGrantsRequest {
-            agent_id: req.agent_id.clone(),
-            target: None,
-            actor: "daemon:tier-downgrade".to_string(),
-            expected_revision: None,
-        }) {
-            grants_reset = true;
-        }
-    }
-    let notified = hub.sessions().notify_tools_list_changed_for_agent(&req.agent_id);
-    (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "updatedTokens": updated,
-            "grantsReset": grants_reset,
-            "notifiedSessions": notified,
-        })),
-    )
-        .into_response()
-}
-
-async fn handle_get_focus(
-    State(hub): State<Arc<McpHub>>,
-    headers: HeaderMap,
-    Path(agent_key): Path<String>,
-) -> Response {
-    if let Err(resp) = auth_admin(&hub, &headers) {
-        return resp;
-    }
-    let ov = hub.focus().get_agent_override(&agent_key);
-    (
-        StatusCode::OK,
-        Json(json!({
-            "agentKey": agent_key,
-            "strictFocus": hub.focus().strict_focus(),
-            "override": ov,
-        })),
-    )
-        .into_response()
-}
-
-async fn handle_put_focus(
-    State(hub): State<Arc<McpHub>>,
-    headers: HeaderMap,
-    Path(agent_key): Path<String>,
-    Json(override_cfg): Json<AgentFocusOverride>,
-) -> Response {
-    if let Err(resp) = auth_admin(&hub, &headers) {
-        return resp;
-    }
-    if let Err(err) = hub.focus().set_agent_override(agent_key.clone(), override_cfg) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("failed to persist focus config: {err}") })),
-        )
-            .into_response();
-    }
-    let notified = hub.sessions().notify_tools_list_changed_for_agent(&agent_key);
-    (
-        StatusCode::OK,
-        Json(json!({
-            "ok": true,
-            "agentKey": agent_key,
-            "notifiedSessions": notified,
-        })),
-    )
-        .into_response()
-}
-
-fn grant_err_response(err: HubError) -> Response {
-    let status = match &err {
-        HubError::InvalidIdentifier(_) | HubError::InvalidArguments(_) => StatusCode::BAD_REQUEST,
-        HubError::Conflict(_) => StatusCode::CONFLICT,
-        HubError::PermissionDenied(_) => StatusCode::FORBIDDEN,
-        _ => StatusCode::INTERNAL_SERVER_ERROR,
-    };
-    (
-        status,
-        Json(json!({
-            "error": err.to_string(),
-            "code": err.code(),
-        })),
-    )
-        .into_response()
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ListGrantsQuery {
-    #[serde(default)]
-    agent_id: Option<String>,
-    #[serde(default)]
-    provider: Option<String>,
-}
-
-async fn handle_list_grants(
-    State(hub): State<Arc<McpHub>>,
-    headers: HeaderMap,
-    Query(query): Query<ListGrantsQuery>,
-) -> Response {
-    if let Err(resp) = auth_admin(&hub, &headers) {
-        return resp;
-    }
-    let snapshot = hub
-        .grants()
-        .list(query.agent_id.as_deref(), query.provider.as_deref());
-    (StatusCode::OK, Json(snapshot)).into_response()
-}
-
-async fn handle_set_grant(
-    State(hub): State<Arc<McpHub>>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    if let Err(resp) = auth_admin(&hub, &headers) {
-        return resp;
-    }
-    let req: SetGrantRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("invalid grant payload: {err}"), "code": "invalid_arguments" })),
-            )
-                .into_response();
-        }
-    };
-    match hub.grants().set_grant(req) {
-        Ok(res) => {
-            if res.changed {
-                let _ = hub
-                    .sessions()
-                    .notify_tools_list_changed_for_agent(&res.entry.agent_id);
-            }
-            (StatusCode::OK, Json(res)).into_response()
-        }
-        Err(err) => grant_err_response(err),
-    }
-}
-
-async fn handle_reset_grants(
-    State(hub): State<Arc<McpHub>>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
-    if let Err(resp) = auth_admin(&hub, &headers) {
-        return resp;
-    }
-    let req: ResetGrantsRequest = match serde_json::from_slice(&body) {
-        Ok(r) => r,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": format!("invalid grant reset payload: {err}"), "code": "invalid_arguments" })),
-            )
-                .into_response();
-        }
-    };
-    let agent_id = req.agent_id.clone();
-    match hub.grants().reset_grants(req) {
-        Ok(res) => {
-            if res.removed_count > 0 {
-                let _ = hub.sessions().notify_tools_list_changed_for_agent(&agent_id);
-            }
-            (StatusCode::OK, Json(res)).into_response()
-        }
-        Err(err) => grant_err_response(err),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct EffectiveGrantsQuery {
-    agent_id: String,
-    #[serde(default)]
-    origin: Option<String>,
-}
-
-async fn handle_effective_grants(
-    State(hub): State<Arc<McpHub>>,
-    headers: HeaderMap,
-    Query(query): Query<EffectiveGrantsQuery>,
-) -> Response {
-    if let Err(resp) = auth_admin(&hub, &headers) {
-        return resp;
-    }
-    let origin = match query.origin.as_deref().map(str::trim) {
-        None | Some("") | Some("local") => CallerOrigin::Local,
-        Some("remote") => CallerOrigin::Remote,
-        Some(other) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({
-                    "error": format!("invalid origin '{other}'; expected 'local' or 'remote'"),
-                    "code": "invalid_arguments",
-                })),
-            )
-                .into_response();
-        }
-    };
-    match hub.effective_grants_for(&query.agent_id, origin).await {
-        Ok(report) => (StatusCode::OK, Json(report)).into_response(),
-        Err(err) => grant_err_response(err),
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GrantsAuditQuery {
-    #[serde(default)]
-    limit: Option<usize>,
-}
-
-async fn handle_grants_audit(
-    State(hub): State<Arc<McpHub>>,
-    headers: HeaderMap,
-    Query(query): Query<GrantsAuditQuery>,
-) -> Response {
-    if let Err(resp) = auth_admin(&hub, &headers) {
-        return resp;
-    }
-    let limit = query.limit.unwrap_or(50);
-    if limit == 0 || limit > MAX_GRANT_AUDIT_ENTRIES {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": format!("limit must be between 1 and {MAX_GRANT_AUDIT_ENTRIES}"),
-                "code": "invalid_arguments",
-            })),
-        )
-            .into_response();
-    }
-    let (revision, entries) = hub.grants().audit(limit);
-    (
-        StatusCode::OK,
-        Json(json!({
-            "revision": revision,
-            "entries": entries,
-        })),
-    )
-        .into_response()
 }

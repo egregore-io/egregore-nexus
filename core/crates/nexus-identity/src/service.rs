@@ -1699,7 +1699,7 @@ impl IdentityPort for Identity {
                     "only agent registrations may bind an agent_id".into(),
                 ));
             }
-            // Tier `system` (Owner 12-10) belongs only to system identities: an app proving one may
+            // Tier `system` belongs only to system identities: an app proving one may
             // ask for `system` (or `agent`, as SDKs before the system tier do) and always lands as
             // `system`; it never registers as admin. No other registration may claim `system`.
             if app_binding && req.tier == Tier::Admin {

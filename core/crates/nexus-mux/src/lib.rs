@@ -28,8 +28,8 @@ pub use manifest::{
 };
 pub use protocol::{
     bytes_contain_key_input, read_client_frame, read_host_frame, read_host_frame_for_version,
-    read_host_frame_v1, write_client_frame, write_host_frame, write_host_frame_for_version,
-    write_host_frame_v1, ClientFrame, ClientRole, HostFrame, ScreenState, MAX_FRAME_LEN,
+    read_legacy_host_frame, write_client_frame, write_host_frame, write_host_frame_for_version,
+    write_legacy_host_frame, ClientFrame, ClientRole, HostFrame, ScreenState, MAX_FRAME_LEN,
 };
 #[doc(hidden)]
 pub use spawn::{build_detached_command_args, build_detached_command_args_with_limits};

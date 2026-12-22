@@ -1,11 +1,12 @@
 // @vitest-environment node
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { createClient } from "@libsql/client";
 import { migrateGatewayStore } from "@server/store/migrations";
+import { applyGatewayDurableTestSchema } from "@server/store/tests/durableTestSchema";
 import { issueBearerToken } from "@server/identity/bearer";
 import { Kind, Tier } from "@shared/types";
 import type { CommandIntentSender } from "@server/api/http";
@@ -14,12 +15,23 @@ import { createDirectRecordingReader } from "@server/recording/directReader";
 import type { RecordingReader } from "@server/recording/registry";
 import { makeDispatch } from "./$";
 
-async function fixture() {
-  const db = createClient({ url: ":memory:" }); await migrateGatewayStore(db);
+async function recordingDatabase(status: "online" | "stopped") {
+  const db = createClient({ url: ":memory:" });
+  await migrateGatewayStore(db);
+  await applyGatewayDurableTestSchema(db);
   await db.batch([
-    `INSERT INTO identities VALUES ('a_fixture','fixture','default','agent','agent','{"ownerAgentId":"a_owner"}',1)`,
-    `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,status,updated_at) VALUES ('r_fixture','a_fixture','s_fixture','claude','headed','stopped',1)`,
+    `INSERT INTO identities_directory_v1 VALUES ('a_fixture','fixture','agent','online','s_fixture',1)`,
+    `INSERT INTO identities_metadata_v1 VALUES ('a_fixture','{"ownerAgentId":"a_owner"}',1,1)`,
+    `INSERT INTO core_shared_runtime_status_v1 (runtime_id,agent_id,session_id,harness,mode,status,updated_at)
+      VALUES ('r_fixture','a_fixture','s_fixture','claude','headed','${status}',1)`,
+    `INSERT INTO core_shared_sessions_v1 (session_id,agent_id,project,name,harness,presence,active)
+      VALUES ('s_fixture','a_fixture','default','fixture','claude','${status}',${status === "online" ? 1 : 0})`,
   ], "write");
+  return db;
+}
+
+async function fixture() {
+  const db = await recordingDatabase("stopped");
   const submit = vi.fn(async () => ({}));
   const history = vi.fn(async () => ({ records: [], has_before: false, has_after: false }));
   const status = vi.fn(async () => ({ state: "error", error: "writer_failed" }));
@@ -99,7 +111,9 @@ describe("authorized recording/history reads", () => {
   it("8.3.53.1: returns HTTP 200 on hook history stamped with u64 created_at_ns (~1.8e18) as wire-safe string + ms", async () => {
     const stampNs = "1797552352586952924";
     const expectedMs = 1797552352586;
-    const recorderSrc = resolve(__dirname, "../../../../../integrations/pact-recorder/src");
+    const recorderRoot = process.env.PACT_RECORDER_ROOT;
+    const recorder = resolve(recorderRoot || resolve(__dirname, "../../../../.."), "integrations/pact-recorder");
+    const recorderSrc = resolve(recorder, "src");
     const dir = mkdtempSync(join(tmpdir(), "gw-history-u64-ns-"));
     const root = join(dir, "recordings");
     mkdirSync(root, { mode: 0o700 });
@@ -125,6 +139,21 @@ describe("authorized recording/history reads", () => {
       "    sys.stdout.flush()",
     ].join("\n");
 
+    // Keep exercising the Gateway wire contract on a core-only checkout.
+    // An explicitly supplied recorder must run its real encoder.
+    const wireWorker = `
+      const lines = require("node:readline").createInterface({ input: process.stdin });
+      lines.on("line", line => {
+        const req = JSON.parse(line);
+        const record = { created_at_ns: "${stampNs}", created_at_ms: ${expectedMs},
+          payload: { event: { document: { data: { text: "hello from 8.3.53.1" } } } } };
+        const result = { version: 1, binding: req.binding, recordingId: "rec_fixture",
+          nativeVersion: { fileIdentity: "file_u64_1", branchId: "main", revision: 1 },
+          records: [{ branch_id: "main", revision: 1, ordinal: 0, transaction_id: "tx_1", record }],
+          before: null, after: null, has_before: false, has_after: false };
+        console.log(JSON.stringify({ version: 1, request_id: req.request_id, ok: true, result }));
+      });
+    `;
     const reader = await createDirectRecordingReader(
       { python: fakePy, root, gatewayUrl: "http://127.0.0.1:4100" },
       { identity: "pact", generation: "hook-v1" },
@@ -135,17 +164,14 @@ describe("authorized recording/history reads", () => {
           requestMs: 5_000,
           closeMs: 1_000,
           spawn: ((_cmd: string, _args: string[], opts: object) =>
-            spawn("python3", ["-u", "-c", pyScript], opts)) as typeof spawn,
+            recorderRoot || existsSync(recorder)
+              ? spawn("python3", ["-u", "-c", pyScript], opts)
+              : spawn(process.execPath, ["-e", wireWorker], opts)) as typeof spawn,
         },
       },
     );
 
-    const db = createClient({ url: ":memory:" });
-    await migrateGatewayStore(db);
-    await db.batch([
-      `INSERT INTO identities VALUES ('a_fixture','fixture','default','agent','agent','{"ownerAgentId":"a_owner"}',1)`,
-      `INSERT INTO runtime_descriptors (runtime_id,agent_id,session_id,harness,mode,status,updated_at) VALUES ('r_fixture','a_fixture','s_fixture','claude','headed','online',1)`,
-    ], "write");
+    const db = await recordingDatabase("online");
     const dispatch = makeDispatch({
       db: async () => db,
       canonicalDb: () => db,

@@ -8,6 +8,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -28,7 +29,7 @@ parser.add_argument("--source-sha", required=True)
 parser.add_argument("--source-tree", required=True)
 parser.add_argument("--diagnostic-native-only", action="store_true",
     help="explicit component diagnostic only; final smoke gates remain mandatory by default")
-parser.add_argument("--lock", type=pathlib.Path, default=pathlib.Path("/home/developer/Builds/.local-build.lock"))
+parser.add_argument("--lock", type=pathlib.Path, default=pathlib.Path(os.environ.get("NEXUS_BUILD_LOCK", str(pathlib.Path.home() / "Builds" / ".local-build.lock"))))
 args = parser.parse_args()
 receipt = json.loads((args.artifacts / "receipt.json").read_text())
 if receipt["source"]["commit"] != args.source_sha or receipt["source"]["tree"] != args.source_tree:
@@ -63,7 +64,7 @@ artifacts = receipt['artifacts']
 diagnostic = os.environ.pop('T636_DIAGNOSTIC_NATIVE_ONLY') == '1'
 if diagnostic:
     print('T636_DIAGNOSTIC_COMPONENT native-test-binary-only; not final assembled-pin qualification', flush=True)
-    commands = [[str(target / artifacts['t636_native_recovery']['path']), '--test-threads=1', '--nocapture']]
+    commands = [[str(target / artifacts['native_recovery']['path']), '--test-threads=1', '--nocapture']]
 else:
     subprocess.run(['/usr/bin/python3', '/work/source/core/crates/nexus/tests/support/native_harness/receipt_precision_control.py'], check=True)
     # Final qualification always retains the exact reaper probe and original owned-root smoke.
@@ -76,9 +77,9 @@ else:
          'owned_root_exit_is_reaped_and_conditionally_recovered', '--test-threads=1', '--nocapture'],
         [str(target / artifacts['startup_revive_reboot_e2e']['path']), '--exact',
          'scratch_daemon_reboot_revives_agy_claude_codex_and_keeps_stopped_agent_stopped', '--test-threads=1', '--nocapture'],
-        [str(target / artifacts['t636_native_recovery']['path']), '--test-threads=1', '--nocapture'],
-        [str(target / artifacts['t636_native_recovery']['path']), '--exact',
-         't636_claude_native_conditional_recovery', '--test-threads=1', '--nocapture'],
+        [str(target / artifacts['native_recovery']['path']), '--test-threads=1', '--nocapture'],
+        [str(target / artifacts['native_recovery']['path']), '--exact',
+         'claude_native_conditional_recovery', '--test-threads=1', '--nocapture'],
     ]
 code = 0
 for index, command in enumerate(commands):

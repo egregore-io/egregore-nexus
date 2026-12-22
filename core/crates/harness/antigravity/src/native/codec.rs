@@ -15,6 +15,16 @@ pub struct AntigravityNativeEvent {
     pub data: Value,
 }
 
+impl AntigravityNativeEvent {
+    /// Attach the source creation timestamp (Unix ms) to the event payload when present and > 0.
+    pub fn with_created_at(mut self, created_at_ms: Option<u64>) -> Self {
+        if let (Some(ms), Value::Object(obj)) = (created_at_ms.filter(|&v| v > 0), &mut self.data) {
+            obj.entry("createdAt".to_string()).or_insert_with(|| json!(ms));
+        }
+        self
+    }
+}
+
 /// Assistant text emitted from a `PLANNER_RESPONSE` transcript row.
 pub fn text_event(text: impl Into<String>) -> AntigravityNativeEvent {
     text_event_correlated(text, None, false)

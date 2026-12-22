@@ -283,7 +283,8 @@ fn refusal(code: &str, message: &str) -> ContractError {
 }
 
 fn spawn_route_background_task(
-    bg_client: Arc<ControlClient>,
+    app: AppState,
+    mut bg_client: Arc<ControlClient>,
     record_path: PathBuf,
     mut record: PersistedClaudeProxyRoute,
 ) -> JoinHandle<()> {
@@ -379,7 +380,17 @@ fn spawn_route_background_task(
                         );
                         if err_str.contains("proxy_route_expired")
                             || err_str.contains("proxy_route_unknown")
+                            || super::route_recovery::is_control_auth_or_epoch_error(&err)
                         {
+                            let mut target_client = Arc::clone(&bg_client);
+                            let mut target_instance_id = record.instance_id.clone();
+                            if super::route_recovery::is_control_auth_or_epoch_error(&err) {
+                                if let Ok(ready) = resolve_ready_control(&app).await {
+                                    target_client = Arc::new(ready.client);
+                                    target_instance_id = ready.instance_id;
+                                }
+                            }
+                            let prior_core_epoch = record.core_epoch;
                             let next_revision = record.ownership_revision.saturating_add(1);
                             let rebind_payload = json!({
                                 "binding": {
@@ -394,14 +405,17 @@ fn spawn_route_background_task(
                                 },
                                 "routeToken": record.route_token,
                                 "nativeInstanceDigest": record.native_instance_digest,
-                                "priorCoreEpoch": record.core_epoch,
+                                "priorCoreEpoch": prior_core_epoch,
                                 "ownershipRevision": next_revision,
                                 "firstRequestWitnessId": record.first_request_witness_id,
                                 "leaseExpiresAtMs": system_clock_ms().saturating_add(ROUTE_LEASE_MS),
                             });
-                            match bg_client.rebind(&record.instance_id, &rebind_payload).await {
+                            match target_client.rebind(&target_instance_id, &rebind_payload).await {
                                 Ok(_) => {
                                     consecutive_renew_failures = 0;
+                                    bg_client = target_client;
+                                    record.instance_id = target_instance_id;
+                                    record.core_epoch = bg_client.core_epoch();
                                     record.ownership_revision = next_revision;
                                     if let Err(save_err) = save_route_record(&record_path, &record) {
                                         tracing::warn!(
@@ -452,6 +466,17 @@ fn spawn_route_background_task(
                                 error = %err_str,
                                 "Claude proxy route lease renewal failed more than 2 consecutive times"
                             );
+                            if super::route_recovery::is_control_auth_or_epoch_error(&err)
+                                && super::route_recovery::recover_or_relaunch_on_control_auth_failure(
+                                    &app,
+                                    "claude",
+                                    &record.session_id,
+                                    consecutive_renew_failures,
+                                    &err_str,
+                                )
+                            {
+                                break;
+                            }
                         }
                         next_renew = tokio::time::Instant::now() + Duration::from_secs(2);
                     }
@@ -551,7 +576,12 @@ pub async fn prepare_claude_proxy_route(
     };
     save_route_record(&record_path, &record)?;
 
-    let bg_task = spawn_route_background_task(Arc::clone(&client), record_path.clone(), record);
+    let bg_task = spawn_route_background_task(
+        state.clone(),
+        Arc::clone(&client),
+        record_path.clone(),
+        record,
+    );
 
     Ok(ClaudeProxyRoute {
         base_url,
@@ -693,7 +723,12 @@ async fn rebind_claude_route_inner(
     let base_url = record.base_url.clone();
     let binding_id = record.binding_id.clone();
     let instance_id = record.instance_id.clone();
-    let bg_task = spawn_route_background_task(Arc::clone(&client), record_path.clone(), record);
+    let bg_task = spawn_route_background_task(
+        state.clone(),
+        Arc::clone(&client),
+        record_path.clone(),
+        record,
+    );
 
     Ok(ClaudeProxyRoute {
         base_url,

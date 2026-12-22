@@ -150,9 +150,6 @@ pub enum Command {
     Listen(commands::listen::ListenArgs),
     // MCP stdio server: exposes bus tools to agents (§10)
     Mcp(commands::mcp::McpArgs),
-    /// Per-machine MCP Hub service (separate process behind the Gateway).
-    #[command(name = "mcp-hub")]
-    McpHub(commands::mcp_hub::McpHubArgs),
     /// Streamable HTTP MCP stdio proxy to the local Nexus MCP Hub.
     #[command(name = "mcp-proxy")]
     McpProxy(commands::mcp_proxy::McpProxyArgs),
@@ -331,11 +328,22 @@ pub async fn run(cli: Cli) -> ExitCode {
         Command::Search(a) => run_msg(MsgCmd::Search(a), json).await,
         Command::History(a) => run_msg(MsgCmd::History(a), json).await,
         Command::Read(a) => run_msg(MsgCmd::Read(a), json).await,
-        // Script management is operator-only and talks to the daemon as the local operator, so
-        // it never resolves an agent store client.
-        Command::Admin(commands::admin::AdminCmd::Scripts { cmd }) => {
-            commands::admin_scripts::run(cmd, json).await
+        // Script management and mint inspection are operator-only and talk to the daemon as the
+        // local operator, so they never resolve an agent store client.
+        Command::Admin(commands::admin::AdminCmd::Scripts(args)) => {
+            commands::admin_scripts::run_args(args, json).await
         }
+        Command::Admin(commands::admin::AdminCmd::Mint(args)) => {
+            commands::admin_mint::run_args(args, json).await
+        }
+        Command::Admin(commands::admin::AdminCmd::IdentityAudit { limit }) => {
+            commands::admin_scripts::run_identity_audit(limit, json).await
+        }
+        Command::Admin(commands::admin::AdminCmd::Catalog { cmd }) => match cmd {
+            commands::admin::AdminCatalogCmd::Refresh { harness, account } => {
+                commands::admin_scripts::run_catalog_refresh(harness, account, json).await
+            }
+        },
         Command::Admin(c) => match resolve_store_client().await {
             Ok(store) => commands::admin::run(&store, c, json).await,
             Err(e) => render::finish::<serde_json::Value>(Err(e), json),
@@ -360,7 +368,6 @@ pub async fn run(cli: Cli) -> ExitCode {
         Command::Update(a) => commands::update::run(a, json).await,
         Command::Listen(a) => run_msg(MsgCmd::Listen(a), json).await,
         Command::Mcp(a) => commands::mcp::run_mcp(a).await,
-        Command::McpHub(a) => commands::mcp_hub::run(a, json).await,
         Command::McpProxy(a) => commands::mcp_proxy::run_mcp_proxy(a).await,
         Command::Desktop(c) => commands::desktop::run(c, json).await,
         Command::Logs(a) => commands::logs::run(a, json).await,

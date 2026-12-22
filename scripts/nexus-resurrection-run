@@ -3,7 +3,7 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: scripts/nexus-v010-resurrection-run CANDIDATE [WARMUP_SECONDS]
+Usage: scripts/nexus-resurrection-run CANDIDATE [WARMUP_SECONDS]
 
 Runs the twelve-variant active-traffic daemon resurrection fixture.
 EOF
@@ -39,4 +39,4 @@ export NEXUS_ENDURANCE_EXPECT_MEMORY_BYTES
 export NEXUS_ENDURANCE_EXPECT_PIDS
 export NEXUS_ENDURANCE_REQUIRE_HOST_CAPACITY
 
-exec "$ROOT/scripts/nexus-v010-endurance-gate" "$CANDIDATE" "$WARMUP_SECONDS"
+exec "$ROOT/scripts/nexus-endurance-gate" "$CANDIDATE" "$WARMUP_SECONDS"

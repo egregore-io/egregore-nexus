@@ -11,7 +11,7 @@
 // leaves this process except as the hub's own Authorization header.
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import {
   findEnabledPluginByCapability,
   resolvePluginStateDir,
@@ -21,10 +21,12 @@ export const MCP_HUB_DISCOVERY_FILE_ENV = "NEXUS_MCP_HUB_DISCOVERY_FILE";
 export const MCP_HUB_CAPABILITY = "mcp.hub";
 
 export interface McpHubEndpoint {
-  /** Loopback control base URL, without a trailing slash (e.g. `http://127.0.0.1:4102`). */
+  /** Loopback MCP base URL, without a trailing slash (e.g. `http://127.0.0.1:4102`). */
   baseUrl: string;
-  /** Hub admin bearer token. Secret: never log, never return to clients. */
+  /** Hub admin bearer token (retained temporarily for `/providers/*` dynamic providers). Secret: never log. */
   adminToken: string;
+  /** Plugin IPC Unix domain socket (`<state_dir>/hub.sock`) for control calls such as `tokens.issue`. */
+  ipcSocket?: string;
 }
 
 /** Returns the hub endpoint, or `null` when no hub is configured/discoverable. */
@@ -153,12 +155,27 @@ export function createMcpHubDiscovery(options: DiscoveryOptions = {}): McpHubEnd
       return null;
     }
     if (doc.ready === false) return null;
-    const baseUrl = typeof doc.adminBaseUrl === "string" ? normalizeBaseUrl(doc.adminBaseUrl) : null;
+    const rawUrl =
+      typeof doc.adminBaseUrl === "string" && doc.adminBaseUrl.trim()
+        ? doc.adminBaseUrl
+        : typeof doc.mcpUrl === "string"
+          ? doc.mcpUrl
+          : "";
+    const baseUrl = rawUrl ? normalizeBaseUrl(rawUrl) : null;
     if (!baseUrl) return null;
     const tokenPathRaw = typeof doc.adminTokenPath === "string" ? doc.adminTokenPath.trim() : "";
     if (!tokenPathRaw) return null;
     const tokenPath = isAbsolute(tokenPathRaw) ? tokenPathRaw : join(dirname(discoveryPath), tokenPathRaw);
     const adminToken = await readAdminToken(tokenPath);
-    return adminToken ? { baseUrl, adminToken } : null;
+    if (!adminToken) return null;
+    let ipcSocket: string | undefined;
+    if (typeof doc.ipcSocket === "string" && doc.ipcSocket.trim()) {
+      const stateDir = resolve(dirname(discoveryPath));
+      const candidate = resolve(stateDir, doc.ipcSocket.trim());
+      if (candidate.startsWith(`${stateDir}/`)) {
+        ipcSocket = candidate;
+      }
+    }
+    return ipcSocket ? { baseUrl, adminToken, ipcSocket } : { baseUrl, adminToken };
   };
 }

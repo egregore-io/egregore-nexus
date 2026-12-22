@@ -14,11 +14,15 @@
  * or competing Gateway process.
  */
 
-import { lstatSync, statSync, type Stats } from "node:fs";
+import { lstatSync, mkdirSync, statSync, type Stats } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
 import type { Client } from "@libsql/client";
+import {
+  collectConfiguredAdapterStateDbPaths,
+  getPluginDbAdapterMetadata,
+} from "./pluginDbClientAdapter";
 
 export type LegacyConsumerFenceErrorCode =
   | "owner_locked"
@@ -64,7 +68,7 @@ interface ProcessOwnerLockEntry {
 
 const activeProcessLocks = new Map<string, ProcessOwnerLockEntry>();
 
-const DEFAULT_OWNER_LOCK_FILENAME = "stream.db";
+const DEFAULT_OWNER_LOCK_FILENAME = "gateway-processing-owner.lock";
 
 interface StateDbDiscovery {
   readonly isMemoryMain: boolean;
@@ -73,6 +77,16 @@ interface StateDbDiscovery {
 }
 
 async function inspectStateDatabases(db: Client): Promise<StateDbDiscovery> {
+  const adapterMeta = getPluginDbAdapterMetadata(db);
+  if (adapterMeta) {
+    // Plugin DB adapters talk to the daemon's `plugin.db.*` IPC surface, which forbids PRAGMA
+    // statements; use the adapter's authoritative state DB paths instead.
+    return {
+      isMemoryMain: false,
+      mainFile: null,
+      stateDbFiles: collectConfiguredAdapterStateDbPaths(adapterMeta, process.env),
+    };
+  }
   let res;
   try {
     res = await db.execute("PRAGMA database_list");
@@ -225,6 +239,38 @@ function verifyCutoverFenceAllowsLegacy(ownerDb: DatabaseSync, lockPath: string)
 export async function resolveLegacyOwnerLockPath(
   options: LegacyConsumerOwnershipOptions,
 ): Promise<{ lockPath: string | null; stateDbFiles: string[] }> {
+  const adapterMeta = getPluginDbAdapterMetadata(options.db);
+  if (adapterMeta) {
+    const env = options.env ?? process.env;
+    const stateDbFiles = collectConfiguredAdapterStateDbPaths(adapterMeta, env);
+    const explicit = options.ownerLockPath?.trim() || env.NEXUS_GATEWAY_OWNER_LOCK_PATH?.trim() || "";
+    if (explicit) {
+      if (!isAbsolute(explicit)) {
+        throw new LegacyConsumerFenceError(
+          "invalid_owner_lock_path",
+          `ownerLockPath must be absolute: ${explicit}`,
+        );
+      }
+      if (adapterMeta.stateDbPaths.length === 0 || stateDbFiles.length === 0) {
+        throw new LegacyConsumerFenceError(
+          "invalid_owner_lock_path",
+          "explicit ownerLockPath is unsupported on PluginDbClientAdapter without verified stateDbPaths for inode-alias safety",
+        );
+      }
+      return {
+        lockPath: resolve(explicit),
+        stateDbFiles,
+      };
+    }
+    if (adapterMeta.defaultOwnerLockPath) {
+      return {
+        lockPath: adapterMeta.defaultOwnerLockPath,
+        stateDbFiles,
+      };
+    }
+    // In-memory unit-test pluginDb mock without configured nexusHome: never touch host ~/.nexus.
+    return { lockPath: null, stateDbFiles: [] };
+  }
   // Always inspect state DBs first (even when ownerLockPath is explicitly provided) so
   // failed/malformed DB discovery fails closed and inode-alias protection always runs.
   const discovery = await inspectStateDatabases(options.db);
@@ -277,6 +323,17 @@ export async function acquireLegacyConsumerOwnership(
 
   rejectSymlinkOrStateAlias(lockPath, stateDbFiles);
   const canonicalPath = resolve(lockPath);
+  const parentDir = dirname(canonicalPath);
+  const parentLst = lstatSync(parentDir, { throwIfNoEntry: false });
+  if (parentLst?.isSymbolicLink()) {
+    throw new LegacyConsumerFenceError(
+      "invalid_owner_lock_path",
+      `ownerLockPath parent directory must not be a symlink: ${parentDir}`,
+    );
+  }
+  if (!parentLst) {
+    mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+  }
 
   let entry = activeProcessLocks.get(canonicalPath);
   let createdFresh = false;

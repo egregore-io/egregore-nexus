@@ -12,7 +12,7 @@ const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 10_000;
 const ENDPOINT_MANIFEST = "daemon-ipc-endpoint.json";
 
-export type DaemonCallerKind = "agent" | "human" | "app" | "notification";
+export type DaemonCallerKind = "agent" | "human" | "system" | "app" | "notification";
 export type DaemonCallerLocality = "local" | "external" | "trusted";
 export type DaemonCallerTier = "agent" | "admin" | "system";
 
@@ -75,6 +75,7 @@ export type DaemonIpcCall =
       kind: string;
       params: unknown;
       idempotencyKey?: string;
+      retryFailed?: boolean;
     }
   | {
       mode: "query";
@@ -121,6 +122,7 @@ export interface DaemonIpcCallOptions {
 export interface DaemonIpcCommandOptions extends DaemonIpcCallOptions {
   commandId?: string;
   idempotencyKey?: string;
+  retryFailed?: boolean;
 }
 
 export interface ResolvedLocalCaller {
@@ -453,6 +455,7 @@ export async function callDaemonEnqueue<T = unknown>(
     ...(options.idempotencyKey
       ? { idempotencyKey: options.idempotencyKey }
       : {}),
+    ...(options.retryFailed ? { retryFailed: true } : {}),
   }, caller, options);
 }
 

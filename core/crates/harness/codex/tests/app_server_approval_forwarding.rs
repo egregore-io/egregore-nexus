@@ -586,7 +586,7 @@ fn cmd_request_offering(id: u64, offered: Value) -> Value {
     req
 }
 
-/// prism (d6e4608): honour Codex's `availableDecisions`. With the live 0.172.0 list
+/// Policy invariant: honour Codex's `availableDecisions`. With the live 0.172.0 list
 /// `[accept, acceptWithExecpolicyAmendment, cancel]`, no session-wide allow is offered and the
 /// operator's deny maps to the offered native negative `cancel`.
 #[tokio::test]
@@ -673,7 +673,7 @@ fn options_for(h: &Harness) -> Vec<String> {
         .collect()
 }
 
-/// prism (d6e4608) N1 coverage: cancel-only, amendment-only, empty and unknown lists, and a
+/// Policy invariant: cancel-only, amendment-only, empty and unknown lists, and a
 /// direct selection of an option Codex did not offer.
 #[tokio::test]
 async fn offered_decision_edge_cases() {
@@ -736,7 +736,7 @@ async fn offered_decision_edge_cases() {
     );
 }
 
-/// prism (bbb45cd review): admission happens in notification order, before any answer runs, so
+/// Policy invariant: admission happens in notification order, before any answer runs, so
 /// native resolutions that arrive ahead of late answer tasks are never forgotten (no bounded
 /// early-resolution memory). 200 admissions, 200 resolutions, then 200 late answers.
 #[tokio::test]
@@ -830,7 +830,7 @@ impl nexus_harness_codex::ApprovalHandler for DeferredAnswers {
     }
 }
 
-/// prism (HOLD 93689ed): an actual 200-request burst through the real forwarder with every answer
+/// Burst invariant: an actual 200-request burst through the real forwarder with every answer
 /// task deferred until all 200 `serverRequest/resolved` notifications were read. Zero offers
 /// open and zero native responses are written.
 #[tokio::test]

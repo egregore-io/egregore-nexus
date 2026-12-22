@@ -2250,6 +2250,53 @@ impl CodexAppServerTransport {
         self.is_bound(recipient).then_some(true)
     }
 
+    /// Positive prompt/queue readiness for a Codex app-server session (T-1864).
+    ///
+    /// Requires a usable bound JSON-RPC channel (open, not teardown-fenced, not revoked, not
+    /// blocked on launch-config reconciliation, and owned process not dead). A live PID without a
+    /// bound channel returns [`nexus_contracts::PromptReadiness::Unknown`] so `AlreadyLive`,
+    /// same-mode resume, and `agents doctor` never report false readiness or cycle a healthy owner.
+    pub fn check_prompt_readiness(&self, recipient: &SessionId) -> nexus_contracts::PromptReadiness {
+        if self.owned_process_alive(recipient) == Some(false) {
+            return nexus_contracts::PromptReadiness::NotReady("app_server_dead".into());
+        }
+        let binding_state = {
+            let map = self.sessions.lock().unwrap();
+            map.get(recipient).and_then(|slot| {
+                let binding = slot.binding.as_ref()?;
+                if binding.is_teardown_fenced() {
+                    Some(nexus_contracts::PromptReadiness::NotReady(
+                        "app_server_teardown_fenced".into(),
+                    ))
+                } else if binding.tracker.is_revoked() {
+                    Some(nexus_contracts::PromptReadiness::NotReady(
+                        "app_server_binding_revoked".into(),
+                    ))
+                } else if slot.candidate.is_some()
+                    && (slot.candidate_fences_binding || binding.config_reconcile_pending())
+                {
+                    Some(nexus_contracts::PromptReadiness::NotReady(
+                        "app_server_reconcile_pending".into(),
+                    ))
+                } else if binding.client.is_closed() {
+                    Some(nexus_contracts::PromptReadiness::NotReady(
+                        "app_server_channel_closed".into(),
+                    ))
+                } else {
+                    Some(nexus_contracts::PromptReadiness::Ready)
+                }
+            })
+        };
+        if let Some(readiness) = binding_state {
+            return readiness;
+        }
+        if self.is_app_server_live(recipient) {
+            nexus_contracts::PromptReadiness::Unknown("app_server_pid_only_unbound".into())
+        } else {
+            nexus_contracts::PromptReadiness::NotReady("app_server_not_bound".into())
+        }
+    }
+
     /// Bound sessions whose native Codex thread currently has an active turn.
     ///
     /// The daemon's durable `harness.prompt` scheduler uses this to preserve the visible Queue
@@ -2488,6 +2535,10 @@ impl AgentTurnExecutionPort for CodexAppServerTransport {
 
     fn is_harness_alive(&self, recipient: &SessionId) -> Option<bool> {
         CodexAppServerTransport::is_harness_alive(self, recipient)
+    }
+
+    fn check_prompt_readiness(&self, recipient: &SessionId) -> nexus_contracts::PromptReadiness {
+        CodexAppServerTransport::check_prompt_readiness(self, recipient)
     }
 
     fn active_turn_sessions(&self) -> Vec<SessionId> {

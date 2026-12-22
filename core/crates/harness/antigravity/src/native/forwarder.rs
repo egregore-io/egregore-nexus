@@ -1000,7 +1000,8 @@ async fn emit_correlated_pass(
                         display_prompt,
                         Some(&turn.turn_id),
                         Some(&turn.prompt_id),
-                    ),
+                    )
+                    .with_created_at(turn.prompt_record.hook_at_ms),
                 )
                 .await;
             }
@@ -1281,7 +1282,12 @@ async fn emit_hook_tool(
         if let Some(sink) = tool_observations {
             sink.publish_tool_call(session, tool_observation(tool));
         }
-        emit_event(session, events, tool_event_correlated(tool, native_turn_id)).await;
+        emit_event(
+            session,
+            events,
+            tool_event_correlated(tool, native_turn_id).with_created_at(record.hook_at_ms),
+        )
+        .await;
         stats.tool_call_events += 1;
         if matches!(tool, AntigravityToolUpdate::Result { .. }) {
             stats.tool_completion_events += 1;
@@ -1316,6 +1322,12 @@ async fn emit_transcript_responses(
 ) {
     let scope = native_turn_id.unwrap_or(if background { "bg" } else { "unscoped" });
     for record in responses {
+        let created_at_ms = record
+            .created_at
+            .as_deref()
+            .and_then(nexus_common::input_receipt::parse_rfc3339_timestamp)
+            .and_then(|ts| u64::try_from(ts.unix_ns / 1_000_000).ok())
+            .filter(|&ms| ms > 0);
         let step = record
             .step_index
             .map(|s| format!("s{s}"))
@@ -1325,7 +1337,8 @@ async fn emit_transcript_responses(
             emit_event(
                 session,
                 events,
-                thinking_event_with_item_id(thinking, native_turn_id, background, Some(&item_id)),
+                thinking_event_with_item_id(thinking, native_turn_id, background, Some(&item_id))
+                    .with_created_at(created_at_ms),
             )
             .await;
             stats.thinking_events += 1;
@@ -1335,7 +1348,8 @@ async fn emit_transcript_responses(
             emit_event(
                 session,
                 events,
-                text_event_with_item_id(content, native_turn_id, background, Some(&item_id)),
+                text_event_with_item_id(content, native_turn_id, background, Some(&item_id))
+                    .with_created_at(created_at_ms),
             )
             .await;
             stats.text_events += 1;

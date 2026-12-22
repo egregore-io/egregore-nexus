@@ -1,9 +1,11 @@
 use nexus_agent::adapter::bootstrap::SKIP_ENV_LOCK;
 use nexus_harness_codex::skill::{
-    install, launch_hooks_for_cwd, prune_legacy_global_nexus_session_start_hook, SKILL_MD,
+    install, launch_hooks_for_cwd, prune_legacy_global_nexus_session_start_hook,
+    shared_bootstrap_script_path, shared_bus_launcher_path, shared_skills_dir, SKILL_MD,
 };
 
 const SKIP_ENV: &[&str] = &[
+    "NEXUS_HOME",
     "NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL",
     "NEXUS_SKIP_AGENT_HOOK_INSTALL",
     "NEXUS_SKIP_AGENT_SKILL_INSTALL",
@@ -51,7 +53,8 @@ fn temp_dir(label: &str) -> std::path::PathBuf {
 #[test]
 fn skill_md_contains_required_content() {
     assert!(SKILL_MD.contains("SessionStart"));
-    assert!(SKILL_MD.contains("./.nexus/bus register"));
+    assert!(SKILL_MD.contains("runtime/shared/codex-bus/bus\" register"));
+    assert!(!SKILL_MD.contains("./.nexus/bus"));
     assert!(SKILL_MD.contains("NEXUS_NAME"));
     assert!(SKILL_MD.contains("NEXUS_CLIENT_KEY"));
     assert!(SKILL_MD.contains("idempotent"));
@@ -77,27 +80,27 @@ fn skill_md_guides_codex_deferred_mcp_and_stdin_posting() {
     assert!(SKILL_MD.contains("tool discovery/search"));
     assert!(SKILL_MD.contains("mcp__nexus_bus"));
     assert!(SKILL_MD.contains("nexus-bus reply dm post members threads"));
-    assert!(SKILL_MD.contains("./.nexus/bus reply --stdin"));
-    assert!(SKILL_MD.contains("./.nexus/bus post <thread> --stdin"));
+    assert!(SKILL_MD.contains("runtime/shared/codex-bus/bus\" reply --stdin"));
+    assert!(SKILL_MD.contains("runtime/shared/codex-bus/bus\" post <thread> --stdin"));
+    assert!(!SKILL_MD.contains("./.nexus/bus"));
     assert!(!SKILL_MD.contains("\"$NEXUS_CLI\" post <thread> --stdin"));
     assert!(SKILL_MD.contains("shell-sensitive"));
 }
 
-fn assert_bus_launcher(dir: &std::path::Path) {
-    let launcher = dir.join(".nexus/bus");
+fn assert_bus_launcher(launcher: &std::path::Path) {
     assert!(
         launcher.exists(),
-        "launch-local bus command should be written"
+        "internal-storage bus command should be written"
     );
-    let body = std::fs::read_to_string(&launcher).unwrap();
+    let body = std::fs::read_to_string(launcher).unwrap();
     assert!(body.contains("exec \"${NEXUS_CLI:-nexus}\" \"$@\""));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         assert_ne!(
-            std::fs::metadata(&launcher).unwrap().permissions().mode() & 0o111,
+            std::fs::metadata(launcher).unwrap().permissions().mode() & 0o111,
             0,
-            "launch-local bus command should be executable"
+            "internal-storage bus command should be executable"
         );
     }
 }
@@ -111,6 +114,8 @@ fn model_facing_bus_launcher_rejects_only_listen_without_invoking_nexus() {
     let _lock = SKIP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::clear();
     let dir = temp_dir("bus-allowlist");
+    let nexus_home = temp_dir("bus-allowlist-home");
+    std::env::set_var("NEXUS_HOME", &nexus_home);
     install(dir.to_str().unwrap());
 
     let fake_nexus = dir.join("fake-nexus");
@@ -122,7 +127,8 @@ fn model_facing_bus_launcher_rejects_only_listen_without_invoking_nexus() {
     .unwrap();
     std::fs::set_permissions(&fake_nexus, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    let launcher = dir.join(".nexus/bus");
+    let launcher = shared_bus_launcher_path();
+    assert!(!dir.join(".nexus").exists(), "workspace must stay clean");
     let rejected = Command::new(&launcher)
         .arg("listen")
         .env("NEXUS_CLI", &fake_nexus)
@@ -153,6 +159,7 @@ fn model_facing_bus_launcher_rejects_only_listen_without_invoking_nexus() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&nexus_home);
 }
 
 #[test]
@@ -160,19 +167,22 @@ fn codex_install_writes_session_start_hook_script_and_skill() {
     let _lock = SKIP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::clear();
     let dir = temp_dir("codex");
+    let nexus_home = temp_dir("codex-home");
+    std::env::set_var("NEXUS_HOME", &nexus_home);
 
     install(dir.to_str().unwrap());
 
     let hooks_val = launch_hooks_for_cwd(dir.to_str().unwrap()).unwrap();
     let hooks = hooks_val.to_string();
-    let expected_script = std::fs::canonicalize(dir.join(".nexus/bootstrap-register.sh"))
-        .unwrap_or_else(|_| dir.join(".nexus/bootstrap-register.sh"));
+    let script = shared_bootstrap_script_path();
+    let expected_script = std::fs::canonicalize(&script).unwrap_or_else(|_| script.clone());
     let expected_cmd = format!(
         "[ ! -x '{}' ] || '{}'",
         expected_script.display(),
         expected_script.display()
     );
-    assert!(!dir.join(".codex/hooks.json").exists());
+    assert!(!dir.join(".codex").exists(), "workspace .codex must never be created");
+    assert!(!dir.join(".nexus").exists(), "workspace .nexus must never be created");
     assert!(hooks.contains("\"SessionStart\""));
     assert!(hooks.contains("startup|resume"));
     assert_eq!(
@@ -181,8 +191,7 @@ fn codex_install_writes_session_start_hook_script_and_skill() {
     );
     assert!(!hooks.contains("./.nexus/bootstrap-register.sh"));
 
-    let script = dir.join(".nexus/bootstrap-register.sh");
-    assert!(script.exists(), "bootstrap script should be written");
+    assert!(script.exists(), "internal bootstrap script should be written");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -196,10 +205,11 @@ fn codex_install_writes_session_start_hook_script_and_skill() {
     assert!(script_body.contains("NEXUS_CLI"));
     assert!(script_body.contains("\"$NEXUS_CLI\" register"));
     assert!(script_body.contains("NEXUS_CLIENT_KEY"));
-    assert!(dir.join(".codex/skills/nexus-bus/SKILL.md").exists());
-    assert_bus_launcher(&dir);
+    assert!(shared_skills_dir().join("nexus-bus/SKILL.md").exists());
+    assert_bus_launcher(&shared_bus_launcher_path());
 
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&nexus_home);
 }
 
 #[test]
@@ -207,46 +217,58 @@ fn skill_only_install_avoids_redundant_session_start_hook() {
     let _lock = SKIP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::clear();
     let dir = temp_dir("skill-only");
+    let nexus_home = temp_dir("skill-only-home");
+    std::env::set_var("NEXUS_HOME", &nexus_home);
 
     nexus_harness_codex::skill::install_skill_only(dir.to_str().unwrap());
 
-    assert!(dir.join(".codex/skills/nexus-bus/SKILL.md").exists());
-    assert_bus_launcher(&dir);
-    assert!(!dir.join(".nexus/bootstrap-register.sh").exists());
-    assert!(!dir.join(".codex/hooks.json").exists());
+    assert!(!dir.join(".codex").exists());
+    assert!(!dir.join(".nexus").exists());
+    assert!(shared_skills_dir().join("nexus-bus/SKILL.md").exists());
+    assert_bus_launcher(&shared_bus_launcher_path());
+    assert!(!shared_bootstrap_script_path().exists());
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&nexus_home);
 }
 
 #[test]
 fn install_can_be_fully_skipped() {
     let _lock = SKIP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::clear();
+    let nexus_home = temp_dir("skip-all-home");
+    std::env::set_var("NEXUS_HOME", &nexus_home);
     std::env::set_var("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL", "1");
     let dir = temp_dir("skip-all");
 
     install(dir.to_str().unwrap());
 
-    assert!(!dir.join(".nexus/bootstrap-register.sh").exists());
-    assert!(!dir.join(".nexus/bus").exists());
-    assert!(!dir.join(".codex/hooks.json").exists());
-    assert!(!dir.join(".codex/skills/nexus-bus/SKILL.md").exists());
+    assert!(!shared_bootstrap_script_path().exists());
+    assert!(!shared_bus_launcher_path().exists());
+    assert!(!shared_skills_dir().join("nexus-bus/SKILL.md").exists());
+    assert!(!dir.join(".nexus").exists());
+    assert!(!dir.join(".codex").exists());
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&nexus_home);
 }
 
 #[test]
 fn hook_install_can_be_skipped_without_skipping_skill() {
     let _lock = SKIP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::clear();
+    let nexus_home = temp_dir("skip-hook-home");
+    std::env::set_var("NEXUS_HOME", &nexus_home);
     std::env::set_var("NEXUS_SKIP_AGENT_HOOK_INSTALL", "1");
     let dir = temp_dir("skip-hook");
 
     install(dir.to_str().unwrap());
 
-    assert!(!dir.join(".nexus/bootstrap-register.sh").exists());
-    assert!(!dir.join(".codex/hooks.json").exists());
-    assert!(dir.join(".codex/skills/nexus-bus/SKILL.md").exists());
-    assert_bus_launcher(&dir);
+    assert!(!shared_bootstrap_script_path().exists());
+    assert!(shared_skills_dir().join("nexus-bus/SKILL.md").exists());
+    assert_bus_launcher(&shared_bus_launcher_path());
+    assert!(!dir.join(".nexus").exists());
+    assert!(!dir.join(".codex").exists());
     let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&nexus_home);
 }
 
 #[test]
@@ -254,29 +276,29 @@ fn launch_hooks_for_cwd_emits_quoted_absolute_path_and_never_creates_hooks_json(
     let _lock = SKIP_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _env = EnvGuard::clear();
 
-    let space_cwd = "/tmp/work dir";
-    let space_hooks = launch_hooks_for_cwd(space_cwd).unwrap();
+    let space_home = "/tmp/nexus home dir";
+    std::env::set_var("NEXUS_HOME", space_home);
+    let space_hooks = launch_hooks_for_cwd("/tmp/any-workspace").unwrap();
     let space_cmd = space_hooks["SessionStart"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap();
     assert!(!space_cmd.contains("./.nexus/bootstrap-register.sh"));
     assert_eq!(
         space_cmd,
-        "[ ! -x '/tmp/work dir/.nexus/bootstrap-register.sh' ] || '/tmp/work dir/.nexus/bootstrap-register.sh'"
+        "[ ! -x '/tmp/nexus home dir/runtime/shared/codex-bus/bootstrap-register.sh' ] || '/tmp/nexus home dir/runtime/shared/codex-bus/bootstrap-register.sh'"
     );
-    assert!(!std::path::Path::new(space_cwd).join(".codex/hooks.json").exists());
 
-    let quote_cwd = "/tmp/o'neil/work dir";
-    let quote_hooks = launch_hooks_for_cwd(quote_cwd).unwrap();
+    let quote_home = "/tmp/o'neil/nexus home";
+    std::env::set_var("NEXUS_HOME", quote_home);
+    let quote_hooks = launch_hooks_for_cwd("/tmp/any-workspace").unwrap();
     let quote_cmd = quote_hooks["SessionStart"][0]["hooks"][0]["command"]
         .as_str()
         .unwrap();
     assert!(!quote_cmd.contains("./.nexus/bootstrap-register.sh"));
     assert_eq!(
         quote_cmd,
-        "[ ! -x '/tmp/o'\"'\"'neil/work dir/.nexus/bootstrap-register.sh' ] || '/tmp/o'\"'\"'neil/work dir/.nexus/bootstrap-register.sh'"
+        "[ ! -x '/tmp/o'\"'\"'neil/nexus home/runtime/shared/codex-bus/bootstrap-register.sh' ] || '/tmp/o'\"'\"'neil/nexus home/runtime/shared/codex-bus/bootstrap-register.sh'"
     );
-    assert!(!std::path::Path::new(quote_cwd).join(".codex/hooks.json").exists());
 }
 
 #[test]

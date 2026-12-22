@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn closed_compaction_preserves_completed_root_turn_idle_proof() {
         use Boundary::*;
-        // Exact Plank batch7 tail (both unclipped and clipped >1 MiB tail).
+        // Exact captured session tail (both unclipped and clipped >1 MiB tail).
         for clipped in [false, true] {
             assert!(tail(
                 vec![

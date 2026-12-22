@@ -5,7 +5,7 @@
 //! - `AskUserQuestion` single-select, multi-select, multi-question, free-text `"Other"`, and
 //!   `updatedInput.answers` formatting + fail-closed decline/cancel/empty-answers
 //! - Body-free `HarnessHookRecord`, `PermissionRequestRecord`, and `request_hooks.jsonl`
-//! - Real Python producer controls closing Prism's HOLD `cac4fe4` `R1/P2` (absolute end-to-end
+//! - Real Python producer controls closing the end-to-end invariant (absolute end-to-end
 //!   deadline across contended `.lock`, slow stdin, slow trickle socket reply) and `R2/P2`
 //!   (pre-allocation stdin cap, pre-send frame cap, newline-free response cap, bounded log compaction)
 
@@ -748,7 +748,7 @@ fn oversized_stdin_fails_closed_with_zero_retained_bytes_and_zero_socket_send() 
     )
     .unwrap();
 
-    // Matches Prism's exact cac4fe4 256KiB synthetic oversized payload.
+    // Matches Exact cac4fe4 256KiB synthetic oversized payload.
     let large = json!({
         "session_id": "native-probe",
         "tool_name": "Write",

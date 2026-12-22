@@ -1,20 +1,91 @@
-import { lstatSync, readlinkSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { mkdir, stat } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
 import { dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
 
-import {
-  createClient,
+import type {
+  Client,
+  InArgs,
+  InStatement,
   LibsqlBatchError,
   LibsqlError,
-  type Client,
-  type InArgs,
-  type InStatement,
-  type Replicated,
-  type ResultSet,
-  type Transaction,
-  type TransactionMode,
+  Replicated,
+  ResultSet,
+  Transaction,
+  TransactionMode,
 } from "@libsql/client";
+
+type LibsqlClientModule = typeof import("@libsql/client");
+let cachedLibsqlModule: LibsqlClientModule | undefined;
+let libsqlModulePromise: Promise<LibsqlClientModule> | undefined;
+
+/**
+ * Lazily load `@libsql/client` (and its native `@libsql/*` addon) ONLY when a legacy direct
+ * SQLite/libSQL store is opened, avoiding loading `index.node` in packaged `plugin.db.*` IPC mode.
+ */
+async function loadLibsqlModule(): Promise<LibsqlClientModule> {
+  if (cachedLibsqlModule) return cachedLibsqlModule;
+  libsqlModulePromise ??= import("@libsql/client").then((mod) => {
+    cachedLibsqlModule = mod;
+    return mod;
+  });
+  return libsqlModulePromise;
+}
+
+function makeLibsqlError(
+  message: string,
+  code: string,
+  extendedCode?: string,
+  rawCode?: number,
+  cause?: Error,
+): LibsqlError {
+  if (cachedLibsqlModule) {
+    return new cachedLibsqlModule.LibsqlError(message, code, extendedCode, rawCode, cause);
+  }
+  const err = new Error(message, cause ? { cause } : undefined) as Error & {
+    code: string;
+    extendedCode?: string;
+    rawCode?: number;
+  };
+  err.name = "LibsqlError";
+  err.code = code;
+  if (extendedCode !== undefined) err.extendedCode = extendedCode;
+  if (rawCode !== undefined) err.rawCode = rawCode;
+  return err as unknown as LibsqlError;
+}
+
+function makeLibsqlBatchError(
+  message: string,
+  statementIndex: number,
+  code: string,
+  extendedCode?: string,
+  rawCode?: number,
+  cause?: Error,
+): LibsqlBatchError {
+  if (cachedLibsqlModule) {
+    return new cachedLibsqlModule.LibsqlBatchError(
+      message,
+      statementIndex,
+      code,
+      extendedCode,
+      rawCode,
+      cause,
+    );
+  }
+  const err = makeLibsqlError(message, code, extendedCode, rawCode, cause) as LibsqlError & {
+    statementIndex: number;
+  };
+  err.name = "LibsqlBatchError";
+  err.statementIndex = statementIndex;
+  return err as unknown as LibsqlBatchError;
+}
+
+function isLibsqlBatchErrorInstance(error: unknown): boolean {
+  if (cachedLibsqlModule && error instanceof cachedLibsqlModule.LibsqlBatchError) {
+    return true;
+  }
+  return error instanceof Error && error.name === "LibsqlBatchError";
+}
 
 import {
   GatewayStoreConfigError,
@@ -23,9 +94,17 @@ import {
   type GatewayStoreConfig,
   type ParsedLocalGatewayStoreUrl,
 } from "./config";
-import { migrateGatewayPluginDb, migrateGatewayStore } from "./migrations";
-import { GatewayPluginDbClient, hasGatewayPluginDbToken } from "./pluginDbClient";
+import {
+  migrateGatewayStore,
+  verifyGatewayPluginDbSchemaReady,
+} from "./migrations";
+import {
+  fetchGatewayPluginDbToken,
+  GatewayPluginDbClient,
+  hasGatewayPluginDbToken,
+} from "./pluginDbClient";
 import { createPluginDbClientAdapter } from "./pluginDbClientAdapter";
+import { setIdentitiesPluginActive } from "../read/identitiesPluginPresence";
 import { ThreadClient } from "./threadClient";
 
 let sharedStore: Promise<SerializedGatewayClient | Client> | undefined;
@@ -184,14 +263,14 @@ function resolveAndGuardStoreUrl(
 /** Open a local Gateway store, configure SQLite for one writer, and apply migrations. */
 export async function createGatewayStore(
   config: GatewayStoreConfig,
-  open: (config: GatewayStoreConfig) => Client = createClient,
+  open?: (config: GatewayStoreConfig) => Client,
   deps?: GatewayStoreDeps,
 ): Promise<SerializedGatewayClient> {
   const parsed = resolveAndGuardStoreUrl(config.url, process.env, deps?.operatorHome);
   if (parsed.kind === "file") {
     await ensureParentDirectory(parsed.path, deps?.ensureDir);
   }
-  const db = open(config);
+  const db = open ? open(config) : (await loadLibsqlModule()).createClient(config);
   try {
     await db.execute("PRAGMA busy_timeout = 5000");
     const autoVacuumCode = readPragmaInt(await db.execute("PRAGMA auto_vacuum"), "auto_vacuum");
@@ -336,20 +415,125 @@ export async function runIncrementalVacuumBatch(
   };
 }
 
+let loggedLegacyEnvNotice = false;
+
+/**
+ * Return true when `rawUrl` points to the default pre-cutover `.70` legacy Gateway SQLite file
+ * inside `resolvedNexusHome` (e.g. `file:/home/.../.nexus/gateway.db` left behind in legacy
+ * systemd drop-ins such as `10-nexus-gateway-env.conf`).
+ */
+export function isLegacyDefaultGatewayDbEnv(
+  rawUrl: string | undefined,
+  resolvedNexusHome: string,
+): boolean {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed) return false;
+  let candidate = trimmed;
+  if (/^file:/i.test(candidate)) {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === "file:") {
+        candidate = decodeURIComponent(parsed.pathname);
+      }
+    } catch {
+      candidate = candidate.replace(/^file:/i, "").split("?")[0] ?? "";
+    }
+  }
+  if (!candidate) return false;
+  const resolvedCandidate = resolve(candidate);
+  const home = resolve(resolvedNexusHome);
+  const DB_EXT = "." + "db";
+  const legacyRoot = resolve(home, `gateway${DB_EXT}`);
+  const legacyNested = resolve(home, "gateway", `gateway${DB_EXT}`);
+  return resolvedCandidate === legacyRoot || resolvedCandidate === legacyNested;
+}
+
+/**
+ * Return true when this Gateway process should connect to `nexus.db` over daemon `plugin.db.*`
+ * IPC (either via explicit `NEXUS_PLUGIN_DB_TOKEN` or packaged daemon boot-token handoff via
+ * `plugin.db.capability_token` when `daemon-ipc-endpoint.json` is present).
+ *
+ * Stale legacy `.70` systemd drop-in values (`NEXUS_GATEWAY_DB=file:<nexusHome>/gateway.db`) are
+ * ignored when daemon IPC is present so packaged `.71+` Gateways can never silently fall back to
+ * opening the retired `.70` SQLite file directly.
+ */
+export function shouldUseDaemonPluginDb(
+  env: NodeJS.ProcessEnv = process.env,
+  deps?: GatewayStoreDeps,
+): boolean {
+  if (hasGatewayPluginDbToken(env)) return true;
+  if (env.VITEST && env.NEXUS_GATEWAY_DAEMON_PLUGIN_DB !== "1") return false;
+  const resolvedNexusHome =
+    env.NEXUS_HOME?.trim() || join(deps?.operatorHome ?? homedir(), ".nexus");
+  const daemonPresent =
+    existsSync(join(resolvedNexusHome, "daemon-ipc-endpoint.json")) ||
+    existsSync(join(resolvedNexusHome, "daemon.lock")) ||
+    existsSync(join(resolvedNexusHome, "plugins", "registry.json")) ||
+    existsSync(join(resolvedNexusHome, "gateway.follow-daemon"));
+  const explicitDb = env.NEXUS_GATEWAY_DB?.trim();
+  if (explicitDb) {
+    if (daemonPresent && isLegacyDefaultGatewayDbEnv(explicitDb, resolvedNexusHome)) {
+      if (!loggedLegacyEnvNotice) {
+        loggedLegacyEnvNotice = true;
+        process.stderr.write(
+          `[gateway:store] ignoring legacy default NEXUS_GATEWAY_DB pointing to retired store; using daemon plugin.db IPC\n`,
+        );
+      }
+      return true;
+    }
+    return false;
+  }
+  return daemonPresent;
+}
+
 /** Return the sole process-wide Gateway database client. */
 export function getGatewayStore(
   env: NodeJS.ProcessEnv = process.env,
   deps?: GatewayStoreDeps & { open?: (config: GatewayStoreConfig) => Client },
 ): Promise<Client> {
   if (!sharedStore) {
-    if (!deps?.open && hasGatewayPluginDbToken(env)) {
-      const pluginDb = new GatewayPluginDbClient({
-        pluginToken: env.NEXUS_PLUGIN_DB_TOKEN,
-        nexusHome: env.NEXUS_HOME,
-      });
+    if (!deps?.open && shouldUseDaemonPluginDb(env, deps)) {
+      const resolvedNexusHome =
+        env.NEXUS_HOME?.trim() || join(deps?.operatorHome ?? homedir(), ".nexus");
       const pending = (async (): Promise<Client> => {
-        await migrateGatewayPluginDb(pluginDb);
-        return createPluginDbClientAdapter(pluginDb);
+        let pluginDb: GatewayPluginDbClient;
+        let identitiesPluginActive: boolean | undefined;
+        let adapterRef: Client | undefined;
+        if (hasGatewayPluginDbToken(env)) {
+          pluginDb = new GatewayPluginDbClient({
+            pluginToken: env.NEXUS_PLUGIN_DB_TOKEN,
+            nexusHome: resolvedNexusHome,
+          });
+        } else {
+          const initial = await fetchGatewayPluginDbToken({ nexusHome: resolvedNexusHome });
+          identitiesPluginActive = initial.identitiesPluginActive;
+          pluginDb = new GatewayPluginDbClient({
+            pluginToken: initial.pluginToken,
+            tokenProvider: async () => {
+              const refreshed = await fetchGatewayPluginDbToken({ nexusHome: resolvedNexusHome });
+              if (adapterRef && typeof refreshed.identitiesPluginActive === "boolean") {
+                setIdentitiesPluginActive(adapterRef, refreshed.identitiesPluginActive);
+              }
+              return refreshed.pluginToken;
+            },
+            nexusHome: resolvedNexusHome,
+          });
+        }
+        // Normal runtime boot MUST only verify schema readiness read-only; DDL (`mode: "migration"`)
+        // is strictly owned by Gateway's `onEnable` / `onUpgrade` lifecycle hook.
+        await verifyGatewayPluginDbSchemaReady(pluginDb, { nexusHome: resolvedNexusHome });
+        if (identitiesPluginActive === undefined) {
+          const tables = await pluginDb.listTables({ nexusHome: resolvedNexusHome }).catch(() => null);
+          if (tables) {
+            identitiesPluginActive = tables.some((t) => t.name === "identities_directory_v1");
+          }
+        }
+        const adapter = createPluginDbClientAdapter(pluginDb, { nexusHome: resolvedNexusHome, env });
+        adapterRef = adapter;
+        if (typeof identitiesPluginActive === "boolean") {
+          setIdentitiesPluginActive(adapter, identitiesPluginActive);
+        }
+        return adapter;
       })();
       pending.catch(() => {
         if (sharedStore === pending) sharedStore = undefined;
@@ -403,7 +587,7 @@ class SerializedGatewayClient implements Client {
 
   #poison(cause: unknown): void {
     if (!this.#poisoned) {
-      this.#poisoned = new LibsqlError(
+      this.#poisoned = makeLibsqlError(
         "Gateway store connection retired after unproved transaction cleanup",
         "CLIENT_CLOSED",
         undefined,
@@ -591,7 +775,7 @@ function isLibsqlErrorLike(error: unknown): error is Error & {
   rawCode?: number;
   cause?: unknown;
 } {
-  if (error instanceof LibsqlError) return true;
+  if (cachedLibsqlModule && error instanceof cachedLibsqlModule.LibsqlError) return true;
   if (!(error instanceof Error)) return false;
   const code = (error as Error & { code?: unknown }).code;
   return typeof code === "string" && code.length > 0;
@@ -638,7 +822,7 @@ function createSerializedTransaction(
 
   const assertNotAborted = () => {
     if (aborted) {
-      throw new LibsqlError("The transaction is closed", "TRANSACTION_CLOSED");
+      throw makeLibsqlError("The transaction is closed", "TRANSACTION_CLOSED");
     }
   };
 
@@ -676,7 +860,7 @@ function createSerializedTransaction(
   const runOperation = <T>(run: () => Promise<T>): Promise<T> => {
     if (isClosed) {
       return Promise.reject(
-        new LibsqlError("The transaction is closed", "TRANSACTION_CLOSED"),
+        makeLibsqlError("The transaction is closed", "TRANSACTION_CLOSED"),
       );
     }
     return enqueue(async () => {
@@ -724,9 +908,9 @@ function createSerializedTransaction(
             results.push(result);
           } catch (error) {
             await verifyEngineTransactionAlive();
-            if (error instanceof LibsqlBatchError) throw error;
+            if (isLibsqlBatchErrorInstance(error)) throw error;
             if (isLibsqlErrorLike(error)) {
-              throw new LibsqlBatchError(
+              throw makeLibsqlBatchError(
                 error.message,
                 i,
                 error.code,
@@ -743,7 +927,7 @@ function createSerializedTransaction(
     },
     executeMultiple(_sql: string): Promise<void> {
       return Promise.reject(
-        new LibsqlError(
+        makeLibsqlError(
           "executeMultiple is not supported inside a serialized Gateway transaction",
           "SQLITE_MISUSE",
         ),
@@ -752,7 +936,7 @@ function createSerializedTransaction(
     commit(): Promise<void> {
       if (isClosed) {
         return Promise.reject(
-          new LibsqlError("The transaction is closed", "TRANSACTION_CLOSED"),
+          makeLibsqlError("The transaction is closed", "TRANSACTION_CLOSED"),
         );
       }
       isClosed = true;
@@ -778,7 +962,7 @@ function createSerializedTransaction(
       }
       if (isClosed) {
         return Promise.reject(
-          new LibsqlError("The transaction is closed", "TRANSACTION_CLOSED"),
+          makeLibsqlError("The transaction is closed", "TRANSACTION_CLOSED"),
         );
       }
       isClosed = true;

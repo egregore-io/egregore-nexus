@@ -1,5 +1,39 @@
 import { gatewayChangeBus, type GatewayChangeBus } from "@server/store/changeBus";
 
+const lastMcpGrantsRevisionByBus = new WeakMap<GatewayChangeBus, number>();
+
+/**
+ * Deduplicate MCP Hub grant invalidations across both the daemon push stream
+ * (`mcp_hub.changed`) and Gateway REST grant handlers (`POST /mcp/grants/*`)
+ * by Hub grant revision so one real mutation always produces at most one
+ * `mcp-grants` bus revision and one SSE frame (T-1923).
+ */
+export function publishMcpHubChange(
+  scope: "grants" | "tools",
+  revision?: number,
+  changeBus: GatewayChangeBus = gatewayChangeBus,
+): boolean {
+  if (scope === "tools") {
+    changeBus.publish("mcp-tools");
+    return true;
+  }
+  if (typeof revision === "number" && Number.isFinite(revision)) {
+    const prev = lastMcpGrantsRevisionByBus.get(changeBus);
+    if (prev !== undefined && revision <= prev) {
+      return false;
+    }
+    lastMcpGrantsRevisionByBus.set(changeBus, revision);
+  }
+  changeBus.publish("mcp-grants");
+  return true;
+}
+
+export function resetMcpGrantsRevisionWatermarkForTests(
+  changeBus: GatewayChangeBus = gatewayChangeBus,
+): void {
+  lastMcpGrantsRevisionByBus.delete(changeBus);
+}
+
 const DEFAULT_HEARTBEAT_MS = 20_000;
 const DEFAULT_DEBOUNCE_MS = 25;
 const MEMBER_EVENT_KEYS = [
@@ -10,6 +44,8 @@ const MEMBER_EVENT_KEYS = [
   "notifications",
   "agent-metadata",
   "account-roster",
+  "mcp-grants",
+  "mcp-tools",
 ] as const;
 
 export interface MemberEventsDeps {

@@ -774,7 +774,7 @@ fn option_ids(record: &PermissionRequestRecord) -> Vec<String> {
     record.options.iter().map(|o| o.option_id.clone()).collect()
 }
 
-// Owner 12-09: a too-big input never removes or blocks the choice. Every native option stays;
+// a too-big input never removes or blocks the choice. Every native option stays;
 // the input is shown truncated (the full tool call is in the chat transcript).
 #[tokio::test]
 async fn oversized_raw_input_keeps_every_option_and_shows_truncated_input() {

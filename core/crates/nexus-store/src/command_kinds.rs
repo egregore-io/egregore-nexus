@@ -153,6 +153,14 @@ pub mod admin {
     pub const DLQ_PURGE: &str = "admin.dlq.purge";
 }
 
+/// Authoritative session idle read and subscription command kinds.
+pub mod session {
+    /// Read authoritative per-session `truly_idle` status.
+    pub const IDLE_STATUS: &str = "session.idle_status";
+    /// Subscribe a session to debounced `session.idle.changed` transition events.
+    pub const IDLE_SUBSCRIBE: &str = "session.idle.subscribe";
+}
+
 /// Durable agent identity command kinds.
 pub mod agent {
     /// Create a durable agent identity.
@@ -203,6 +211,12 @@ pub mod mcp_hub {
     pub const EFFECTIVE: &str = "mcp_hub.effective";
     /// Inspect the MCP grant mutation audit trail.
     pub const AUDIT: &str = "mcp_hub.audit";
+    /// Read Hub-wide global provider/tool enablement switches.
+    pub const GLOBAL: &str = "mcp_hub.global";
+    /// Enable or disable a provider or tool globally at the Hub.
+    pub const SET_GLOBAL: &str = "mcp_hub.set_global";
+    /// Migrate legacy role/launchConfig grants into Hub with parity verification.
+    pub const MIGRATE_AUTHORITY: &str = "mcp_hub.migrate_authority";
 }
 
 /// Operator-authorized separate plugin registration, through the existing command queue.

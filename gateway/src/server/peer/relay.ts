@@ -8,7 +8,7 @@ import {
   MAX_PEER_FRAME_BYTES,
   PEER_RELAY_AUTH_ERROR_HEADER,
   PEER_RELAY_AUTH_HEADER,
-  PEER_RELAY_AUTH_SCHEME_NODE_V1,
+  PEER_RELAY_AUTH_SCHEME_NODE,
   PEER_RELAY_NODE_AUTH_MAX_SKEW_MS,
   PEER_RELAY_NODE_ID_HEADER,
   PEER_RELAY_NODE_KEY_EPOCH_HEADER,
@@ -531,7 +531,7 @@ export class PeerRelay {
     }
 
     const scheme = readHeader(req, PEER_RELAY_AUTH_HEADER)?.toLowerCase();
-    if (scheme !== PEER_RELAY_AUTH_SCHEME_NODE_V1) {
+    if (scheme !== PEER_RELAY_AUTH_SCHEME_NODE) {
       return { ok: false, status: 401, text: "Unauthorized" };
     }
 

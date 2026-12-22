@@ -52,6 +52,7 @@ import {
   pruneProjectionEventsBatch,
   type PruneScanCursor,
 } from "../store/repos/events";
+import { getPluginDbAdapterMetadata } from "../store/pluginDbClientAdapter";
 import {
   formatErrorForLog,
   sanitizeStatusErrorClass,
@@ -377,6 +378,7 @@ export class GatewayProjectionService {
   private sequenceGapSince: number | null = null;
   private hasPendingDurableObligations = false;
   private startupDrainPending = false;
+  private startupFailedDrainPending = false;
   private persistentAfterCommitError: SafeStatusErrorClass | null = null;
   private persistentAfterCommitSince: number | null = null;
   private unackedTailError: SafeStatusErrorClass | null = null;
@@ -724,14 +726,19 @@ export class GatewayProjectionService {
     if (this.closed) return;
     try {
       const config = this.retentionConfig;
+      const isPluginDb = Boolean(getPluginDbAdapterMetadata(this.db));
       let totalDeleted = 0;
       let totalReclaimedPages = 0;
-      let storage = await readSqliteStorageMetrics(this.db);
+      // Under plugin.db.* IPC (`nexus.db`), file-level SQLite PRAGMAs (page_count,
+      // freelist_count, incremental_vacuum, wal_checkpoint) are Core-owned and denied by the
+      // plugin SQL authorizer. Run `gateway_durable_events` row retention without issuing PRAGMAs.
+      let storage = isPluginDb ? null : await readSqliteStorageMetrics(this.db);
 
       // If dbBytes exceeds maxBytes solely due to reclaimable freelist pages, reclaim
       // freelist pages first before deleting live events by size.
       if (
         !this.closed
+        && storage
         && storage.dbBytes > config.maxBytes
         && storage.autoVacuum === "incremental"
         && storage.freelistCount >= this.vacuumMinFreelistPages
@@ -766,7 +773,7 @@ export class GatewayProjectionService {
         if (this.closed) return;
         const cutoffMs = this.now() - config.retentionMs;
         const forceExcessCount =
-          storage.dbBytes > config.maxBytes ? config.pruneBatchSize : 0;
+          storage && storage.dbBytes > config.maxBytes ? config.pruneBatchSize : 0;
         const {
           deleted,
           hasMore,
@@ -788,14 +795,16 @@ export class GatewayProjectionService {
           await this.sleepYield(config.pruneBatchYieldMs);
         }
         if (this.closed) return;
-        storage = await readSqliteStorageMetrics(this.db);
+        if (!isPluginDb) {
+          storage = await readSqliteStorageMetrics(this.db);
+        }
       }
 
-      if (!this.closed) {
+      if (!this.closed && !isPluginDb) {
         totalReclaimedPages += await this.runVacuumBatches();
       }
 
-      if (!this.closed && (totalDeleted > 0 || totalReclaimedPages > 0)) {
+      if (!this.closed && !isPluginDb && (totalDeleted > 0 || totalReclaimedPages > 0)) {
         await this.db.execute("PRAGMA wal_checkpoint(PASSIVE)");
       }
 
@@ -846,6 +855,11 @@ export class GatewayProjectionService {
   }
 
   private async refreshStorageMetrics(): Promise<void> {
+    if (getPluginDbAdapterMetadata(this.db)) {
+      const events = await getProjectionEventsMetrics(this.db);
+      this.retentionMetrics.oldestEventAt = events.oldestOccurredAt;
+      return;
+    }
     const [storage, events] = await Promise.all([
       readSqliteStorageMetrics(this.db),
       getProjectionEventsMetrics(this.db),
@@ -920,12 +934,16 @@ export class GatewayProjectionService {
       this.applyDurableSummary(summary);
       if (summary.pendingCount > 0 || summary.failedCount > 0) {
         this.startupDrainPending = true;
+        if (summary.failedCount > 0) {
+          this.startupFailedDrainPending = true;
+        }
       }
     } catch (error) {
       // If SQLite is transiently unavailable at startup, mark degraded and ensure we still
-      // attempt durable obligation recovery once storage clears.
+      // attempt durable obligation recovery (including failed obligations) once storage clears.
       this.hasPendingDurableObligations = true;
       this.startupDrainPending = true;
+      this.startupFailedDrainPending = true;
       this.state.status = "degraded";
       this.state.lastError = sanitizeStatusErrorClass(error, "projection_error");
       this.state.since ??= this.now();
@@ -944,7 +962,7 @@ export class GatewayProjectionService {
       if (
         !this.closed
         && !this.retryTimer
-        && (this.pendingFrames.length > 0 || this.hasPendingDurableObligations)
+        && (this.pendingFrames.length > 0 || this.hasPendingDurableObligations || this.startupFailedDrainPending)
       ) {
         this.kickPump();
       }
@@ -960,9 +978,11 @@ export class GatewayProjectionService {
         includeFailed: true,
         shouldStop: () => this.closed,
       });
+      this.startupFailedDrainPending = false;
       this.applyDurableSummary(summary);
     } catch (error) {
       this.hasPendingDurableObligations = true;
+      this.startupFailedDrainPending = true;
       this.enterDegradedBackoff(error, "durableAfterCommit", undefined);
     }
   }
@@ -1065,7 +1085,7 @@ export class GatewayProjectionService {
       this.closed
       || this.pumping
       || this.retryTimer
-      || (this.pendingFrames.length === 0 && !this.hasPendingDurableObligations)
+      || (this.pendingFrames.length === 0 && !this.hasPendingDurableObligations && !this.startupFailedDrainPending)
     ) {
       return;
     }
@@ -1074,7 +1094,7 @@ export class GatewayProjectionService {
       if (
         !this.closed
         && !this.retryTimer
-        && (this.pendingFrames.length > 0 || this.hasPendingDurableObligations)
+        && (this.pendingFrames.length > 0 || this.hasPendingDurableObligations || this.startupFailedDrainPending)
       ) {
         this.kickPump();
       }
@@ -1083,14 +1103,18 @@ export class GatewayProjectionService {
   }
 
   private async pump(): Promise<void> {
-    if (this.hasPendingDurableObligations) {
+    if (this.hasPendingDurableObligations || this.startupFailedDrainPending) {
       if (this.closed && this.state.status === "degraded") return;
       try {
         this.ownerLease?.assertStillAllowed();
+        const includeFailed = this.startupFailedDrainPending;
         const summary = await this.consumer.drainDurableObligations({
-          includeFailed: false,
+          includeFailed,
           shouldStop: () => this.closed,
         });
+        if (includeFailed) {
+          this.startupFailedDrainPending = false;
+        }
         this.applyDurableSummary(summary);
       } catch (error) {
         this.enterDegradedBackoff(error, "durableAfterCommit", undefined);
@@ -1229,7 +1253,7 @@ export class GatewayProjectionService {
                        ELSE NULL END
                 ) AS session_id,
                 r.harness, r.mode, r.backend, s.cwd,
-                r.status, r.started_at, r.updated_at,
+                r.status, r.started_at, r.updated_at, r.account_login_handle,
                 r.model_report_revision, r.model_report_json,
                 r.supervision_revision, r.supervision_report_json
          FROM core_shared_runtime_status_v1 r
@@ -1315,6 +1339,7 @@ export class GatewayProjectionService {
           active: status.toLowerCase() !== "stopped" && status.toLowerCase() !== "offline",
           startedAt: row.started_at !== null && row.started_at !== undefined ? Number(row.started_at) : null,
           updatedAt: Number(row.updated_at ?? this.now()),
+          ...(row.account_login_handle ? { accountLoginHandle: String(row.account_login_handle) } : {}),
           ...(modelReport ? { modelReport } : {}),
           ...(supervisionReport ? { supervisionReport } : {}),
         },

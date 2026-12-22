@@ -1071,6 +1071,122 @@ enum ComposerContent {
     },
 }
 
+/// Attempt to restore composer focus on an idle headed Antigravity TUI after restart or detach
+/// (T-1856). Only fires when the screen is coherent, `MainConversation` is visible with an empty
+/// rendered composer, no dialog/operator action/open question is active, human input is quiet,
+/// and `composer_has_focus` is false. Sends DECSET 1004 FocusIn (`\x1b[I`) under the input
+/// fences first, then falls back to a non-destructive 1-column SIGWINCH width nudge if needed.
+async fn try_refocus_idle_agy_composer(
+    target: &DeliveryTarget<'_>,
+    key_mark: Option<Instant>,
+    expected_mux_viewer_seq: u64,
+    timing: DeliveryTiming,
+    deadline: Instant,
+) -> bool {
+    if target.strategy != TuiSubmitStrategy::Antigravity
+        || target.terminal.composer_has_focus(target.strategy)
+        || !target.terminal.input_screen_available()
+    {
+        return target.terminal.composer_has_focus(target.strategy);
+    }
+
+    let eligible_for_refocus = || -> bool {
+        if !target.owner.is_current()
+            || target.terminal.composer_has_focus(target.strategy)
+            || !target.terminal.input_screen_available()
+            || target.terminal.daemon_keys_quiet_remaining().is_some()
+            || last_key(target.terminal) != key_mark
+            || target.terminal.human_input_snapshot().mux_viewer_seq != expected_mux_viewer_seq
+            || target.owner.question_open()
+        {
+            return false;
+        }
+        let (full, non_dim) = target.terminal.draft_panes_for(target.strategy);
+        target.strategy.prompt_rendered(&full)
+            && target.strategy.detect_operator_action(&full).is_none()
+            && target.strategy.blocking_dialog(&full).is_none()
+            && target.strategy.inspect_terminal_view(&full, &non_dim)
+                == nexus_pty::TerminalViewState::MainConversation
+            && target.strategy.inspect_composer_draft(&full, &non_dim) == ComposerDraftState::Empty
+    };
+
+    // Step 1: Fenced DECSET 1004 FocusIn (`\x1b[I`) — zero printable characters.
+    let pending_focus_in = {
+        let _lane = target.owner.raw_write_lane().lock().unwrap();
+        let _keys = target.terminal.lock_key_fence();
+        if eligible_for_refocus() {
+            Some(
+                target
+                    .terminal
+                    .begin_automated_fenced_write(b"\x1b[I", expected_mux_viewer_seq),
+            )
+        } else {
+            None
+        }
+    };
+    if let Some(pending) = pending_focus_in {
+        let _ = pending.wait().await;
+        let focus_wait_until = (Instant::now() + Duration::from_millis(250)).min(deadline);
+        while Instant::now() < focus_wait_until {
+            if target.terminal.composer_has_focus(target.strategy) {
+                tracing::info!(
+                    label = target.label,
+                    "restored idle headed Antigravity composer focus via FocusIn"
+                );
+                return true;
+            }
+            if last_key(target.terminal) != key_mark
+                || target.terminal.human_input_snapshot().mux_viewer_seq != expected_mux_viewer_seq
+            {
+                return false;
+            }
+            tokio::time::sleep(timing.poll).await;
+        }
+        if target.terminal.composer_has_focus(target.strategy) {
+            tracing::info!(
+                label = target.label,
+                "restored idle headed Antigravity composer focus via FocusIn"
+            );
+            return true;
+        }
+    }
+
+    // Step 2: Non-destructive 1-column width nudge (SIGWINCH) so Ink/React repaints its cursor.
+    let still_eligible = {
+        let _lane = target.owner.raw_write_lane().lock().unwrap();
+        let _keys = target.terminal.lock_key_fence();
+        eligible_for_refocus()
+    };
+    if !still_eligible {
+        return target.terminal.composer_has_focus(target.strategy);
+    }
+    if let Err(err) = target.terminal.nudge_composer_redraw().await {
+        tracing::debug!(
+            label = target.label,
+            error = %err,
+            "idle headed Antigravity composer redraw nudge failed"
+        );
+        return target.terminal.composer_has_focus(target.strategy);
+    }
+    let redraw_wait_until = (Instant::now() + Duration::from_millis(500)).min(deadline);
+    while Instant::now() < redraw_wait_until {
+        if target.terminal.composer_has_focus(target.strategy) {
+            tracing::info!(
+                label = target.label,
+                "restored idle headed Antigravity composer focus via redraw nudge"
+            );
+            return true;
+        }
+        if last_key(target.terminal) != key_mark
+            || target.terminal.human_input_snapshot().mux_viewer_seq != expected_mux_viewer_seq
+        {
+            return false;
+        }
+        tokio::time::sleep(timing.poll).await;
+    }
+    target.terminal.composer_has_focus(target.strategy)
+}
+
 async fn writable_composer(
     target: &DeliveryTarget<'_>,
     timing: DeliveryTiming,
@@ -1078,6 +1194,7 @@ async fn writable_composer(
     let deadline = prewrite_deadline().map_or(Instant::now() + timing.prompt_ready, |limit| {
         limit.min(Instant::now() + timing.prompt_ready)
     });
+    let mut attempted_agy_refocus = false;
     let trace = crate::daemon::delivery_timeline::current_delivery_trace();
     let mut last_gate: Option<(String, Option<String>)> = None;
     let mut note_gate = |decision: &str, reason: &str, matched: Option<&str>, pane: Option<&str>| {
@@ -1358,6 +1475,24 @@ async fn writable_composer(
                                         },
                                     ));
                                 }
+                            }
+                        }
+                        if target.strategy == TuiSubmitStrategy::Antigravity
+                            && !attempted_agy_refocus
+                            && !target.terminal.composer_has_focus(target.strategy)
+                            && target.terminal.input_screen_available()
+                        {
+                            attempted_agy_refocus = true;
+                            if try_refocus_idle_agy_composer(
+                                target,
+                                key_mark,
+                                expected_mux_viewer_seq,
+                                timing,
+                                deadline,
+                            )
+                            .await
+                            {
+                                continue;
                             }
                         }
                         note_gate("held", "composer_not_empty", Some(&reason), Some(&full));

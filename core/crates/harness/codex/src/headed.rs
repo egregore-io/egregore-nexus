@@ -235,6 +235,10 @@ pub fn codex_caller_launch_config_overrides(
 /// Build `-c` TOML overrides for a Codex launch combining optional caller [`LaunchConfig`]
 /// (`T-1103`) underneath Nexus-managed MCP Hub overrides (so Hub suppression and `nexus-bus`
 /// always win and `~/.codex/config.toml` is never modified).
+///
+/// Grants Slice 2b (virtual Hub router): when `hub` is `Some`, `launch_config.mcp_servers` are
+/// adopted as Hub-hosted providers (with credentials vaulted at the Hub) and are NEVER emitted
+/// as direct `-c mcp_servers.<name>=...` CLI overrides.
 pub fn codex_launch_config_overrides(
     hub: Option<&nexus_common::McpHubLaunchConfig>,
     launch_config: Option<&nexus_contracts::LaunchConfig>,
@@ -242,7 +246,13 @@ pub fn codex_launch_config_overrides(
     let suppressed = hub.map(|h| h.suppressed_servers.as_slice()).unwrap_or(&[]);
     let mut overrides = Vec::new();
     if let Some(cfg) = launch_config {
-        overrides.extend(codex_caller_launch_config_overrides(suppressed, cfg)?);
+        if hub.is_some() {
+            let mut stripped = cfg.clone();
+            stripped.mcp_servers.clear();
+            overrides.extend(codex_caller_launch_config_overrides(suppressed, &stripped)?);
+        } else {
+            overrides.extend(codex_caller_launch_config_overrides(suppressed, cfg)?);
+        }
     }
     if let Some(hub) = hub {
         overrides.extend(crate::app_server::supervisor::codex_mcp_hub_config_overrides(hub));

@@ -3104,32 +3104,31 @@ async function lookupActiveLocalThreadId(
   }
 }
 
+// Plugin connections can read their own tables but cannot inspect sqlite_master.
+async function probePeerTable(db: Pick<Client, "execute">, sql: string): Promise<boolean> {
+  try {
+    await db.execute(sql);
+    return true;
+  } catch (error) {
+    if (error instanceof Error && /no such table: (?:main\.)?gateway_peer_/.test(error.message)) return false;
+    throw error;
+  }
+}
+
 async function peerTablesExist(db: Pick<Client, "execute">): Promise<boolean> {
-  const result = await db.execute(
-    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gateway_peer_links' LIMIT 1",
-  );
-  return result.rows.length > 0;
+  return probePeerTable(db, "SELECT 1 FROM gateway_peer_links LIMIT 0");
 }
 
 async function peerRetiredLabelsTableExists(db: Pick<Client, "execute">): Promise<boolean> {
-  const result = await db.execute(
-    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gateway_peer_retired_labels' LIMIT 1",
-  );
-  return result.rows.length > 0;
+  return probePeerTable(db, "SELECT 1 FROM gateway_peer_retired_labels LIMIT 0");
 }
 
 async function peerRelayMembersTableExists(db: Pick<Client, "execute">): Promise<boolean> {
-  const result = await db.execute(
-    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gateway_peer_relay_members' LIMIT 1",
-  );
-  return result.rows.length > 0;
+  return probePeerTable(db, "SELECT 1 FROM gateway_peer_relay_members LIMIT 0");
 }
 
 async function peerDmOutboxTableExists(db: Pick<Client, "execute">): Promise<boolean> {
-  const result = await db.execute(
-    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gateway_peer_dm_outbox' LIMIT 1",
-  );
-  return result.rows.length > 0;
+  return probePeerTable(db, "SELECT 1 FROM gateway_peer_dm_outbox LIMIT 0");
 }
 
 /**
@@ -3173,10 +3172,7 @@ async function peerRelayStateColumnsExist(db: Pick<Client, "execute">): Promise<
 }
 
 async function peerRelayNodesTableExists(db: Pick<Client, "execute">): Promise<boolean> {
-  const result = await db.execute(
-    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gateway_peer_relay_nodes' LIMIT 1",
-  );
-  return result.rows.length > 0;
+  return probePeerTable(db, "SELECT 1 FROM gateway_peer_relay_nodes LIMIT 0");
 }
 
 /** Read the persisted peer relay slot + onboarded/user-configured relay URL setting. */

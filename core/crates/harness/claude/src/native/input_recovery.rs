@@ -258,6 +258,38 @@ fn live_composer(lines: &[&str]) -> Option<(usize, usize)> {
     composer_top_and_end(lines)
 }
 
+/// Extract the single-line draft inside Claude's live composer using the redraw-tolerant
+/// `composer_top_and_end` + `blocking_dialog` detector (zero footer-text allowlist).
+/// Returns `None` when no closed single-line composer is visible or a blocking dialog is active.
+pub fn live_composer_single_line_draft(screen: &str) -> Option<&str> {
+    if blocking_dialog(screen).is_some() {
+        return None;
+    }
+    let lines: Vec<&str> = screen.lines().collect();
+    let (top, end) = live_composer(&lines)?;
+    if end != top + 2 {
+        return None;
+    }
+    let inline_footer = lines[end].trim().trim_start_matches('─').trim();
+    if !inline_footer.is_empty() && has_dialog_hint(inline_footer) {
+        return None;
+    }
+    let footer = &lines[end + 1..];
+    if footer.iter().any(|line| has_dialog_hint(line)) {
+        return None;
+    }
+    lines[top + 1].trim().strip_prefix('❯').map(str::trim)
+}
+
+/// Whether `line` contains an interactive approval/selection dialog hint (case-insensitive).
+pub fn has_dialog_hint(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("enter to approve")
+        || lower.contains("enter to confirm")
+        || lower.contains("enter to select")
+        || lower.contains("esc to cancel")
+}
+
 /// A native Claude dialog (permission, question, selection) that owns the keyboard, tracked by
 /// the hook-decision broker or not. Anchored to the dialog's own chrome, never to composer ink:
 ///
@@ -374,12 +406,12 @@ fn clipped_composer_end(lines: &[&str]) -> Option<usize> {
 }
 
 /// Top border row of Claude's live composer: either a pure horizontal rule (`────────...`) or
-/// Claude Code 2.1.334+'s named-session titled top border (`────────... <session title> ──`).
+/// Claude Code's named-session titled top border (`────────... <session title> ─`).
 /// Excludes overflow borders (`─── ↑ N more ───`), boxed frames, prompt glyphs, and titled
 /// dialog markers.
 pub fn is_composer_top_border(line: &str) -> bool {
     let trimmed = line.trim();
-    is_rule(trimmed) || is_titled_rule(trimmed, "──")
+    is_rule(trimmed) || is_titled_rule(trimmed, "─")
 }
 
 fn is_titled_rule(trimmed: &str, right_cap: &str) -> bool {

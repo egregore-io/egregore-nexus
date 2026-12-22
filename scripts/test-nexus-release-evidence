@@ -38,7 +38,7 @@ for package in \
 done
 
 REVISION=$(git -C "$ROOT" rev-parse HEAD)
-"$ROOT/scripts/nexus-v010-release-evidence" \
+"$ROOT/scripts/nexus-release-evidence" \
   --artifacts "$TMP/artifacts" --output "$TMP/evidence" \
   --revision "$REVISION" --allow-dirty >/dev/null
 

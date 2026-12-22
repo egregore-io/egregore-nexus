@@ -1084,6 +1084,8 @@ fn single_dm_batch(id: &str, body: &str) -> NexusBatch {
             body: body.into(),
             truncated: false,
             auto_reply: false,
+            via: None,
+            node: None,
             relay: None,
         }],
         threads: vec![],

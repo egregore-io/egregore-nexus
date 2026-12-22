@@ -113,14 +113,10 @@ impl OpenCodeAdapter {
     /// Construct an OpenCode adapter that will spawn the **real** `opencode acp` process for the
     /// given working directory.
     pub fn new(mut ctx: LaunchCtx) -> Self {
-        // Install launch-local bootstrap into opencode's project cwd: the `nexus-bus` skill (under
-        // `.opencode/skills`) and the bootstrap-register script. Headless ACP config is scoped to
-        // this child process via OPENCODE_CONFIG_CONTENT below, so agents sharing a cwd cannot
-        // overwrite each other's identity prompt in one project-local opencode.json. Existing
-        // project configuration, including malformed content, remains provider-owned.
-        if let Some(cwd) = &ctx.cwd {
-            super::skill::install(cwd);
-        }
+        // Install shared Nexus bootstrap files in Nexus internal storage (NEVER writing into
+        // `ctx.cwd`, T-1865 Slice 4). Headless ACP config is scoped to this child process via
+        // OPENCODE_CONFIG_CONTENT below, so agents sharing a cwd never race on project files.
+        super::skill::install(ctx.cwd.as_deref().unwrap_or(""));
         // opencode rejects a stdio MCP server in ACP `session/new` (`-32602`), so suppress the
         // engine's stdio injection: the bus is wired via opencode's own config channel.
         ctx.suppress_acp_mcp = true;
@@ -139,15 +135,33 @@ impl OpenCodeAdapter {
         };
         let command = &mut launch.command;
         command.env = ctx.env.clone();
-        let skills_error = if let (Some(cwd), Some(cfg)) = (ctx.cwd.as_deref(), ctx.launch_config.as_ref()) {
-            let skills_root = Path::new(cwd).join(".opencode").join("skills");
-            nexus_common::materialize_managed_launch_skills(&skills_root, &cfg.skills)
-                .map_err(|e| format!("materialize OpenCode launch skills: {e}"))
-                .err()
+        let (skills_error, session_skills_root) = if let Some(cfg) = ctx.launch_config.as_ref() {
+            if cfg.skills.is_empty() {
+                (None, None)
+            } else {
+                let skills_root = ctx
+                    .env
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == "NEXUS_SESSION_ID")
+                    .map(|(_, v)| v.trim())
+                    .filter(|v| !v.is_empty())
+                    .map(|sid| {
+                        nexus_common::resolve_nexus_home()
+                            .join("opencode-headless-sessions")
+                            .join(sid)
+                            .join("skills")
+                    })
+                    .unwrap_or_else(super::skill::shared_skills_dir);
+                let err = nexus_common::materialize_managed_launch_skills(&skills_root, &cfg.skills)
+                    .map_err(|e| format!("materialize OpenCode launch skills: {e}"))
+                    .err();
+                (err, Some(skills_root))
+            }
         } else {
-            None
+            (None, None)
         };
-        let preparation_error = add_launch_config(command, &ctx)
+        let preparation_error = add_launch_config(command, &ctx, session_skills_root.as_deref())
             .err()
             .or(skills_error)
             .or(binary_resolution_error);
@@ -161,11 +175,7 @@ impl OpenCodeAdapter {
         command
             .env
             .retain(|(key, _)| key != "NEXUS_OPENCODE_DB_PATH");
-        let resolved_db = explicit_db.or_else(|| {
-            ctx.cwd
-                .as_deref()
-                .and_then(|cwd| launch_local_opencode_db(cwd, &ctx))
-        });
+        let resolved_db = explicit_db.or_else(|| launch_local_opencode_db(&ctx));
         if let Some(db_path) = resolved_db {
             command.env.retain(|(key, _)| key != "OPENCODE_DB");
             command.env.push(("OPENCODE_DB".to_string(), db_path));
@@ -282,11 +292,14 @@ pub fn merge_launch_config_into_opencode_json(
     Ok(Value::Object(base))
 }
 
-fn add_launch_config(command: &mut HarnessCommand, ctx: &LaunchCtx) -> Result<(), String> {
+fn add_launch_config(
+    command: &mut HarnessCommand,
+    ctx: &LaunchCtx,
+    session_skills_root: Option<&Path>,
+) -> Result<(), String> {
     let mut overlay = match opencode_mcp_config(ctx) {
         Some(ov) => ov,
-        None if ctx.launch_config.is_some() => serde_json::json!({}),
-        None => return Ok(()),
+        None => serde_json::json!({}),
     };
     if let Some(launch_cfg) = ctx.launch_config.as_ref() {
         let suppressed = ctx
@@ -294,7 +307,16 @@ fn add_launch_config(command: &mut HarnessCommand, ctx: &LaunchCtx) -> Result<()
             .as_ref()
             .map(|h| h.suppressed_servers.as_slice())
             .unwrap_or(&[]);
-        overlay = merge_launch_config_into_opencode_json(overlay, launch_cfg, suppressed)?;
+        if ctx.mcp_hub.is_some() {
+            // Grants Slice 2b (virtual Hub router): direct `launch_config.mcp_servers` are adopted
+            // into the Hub and never injected into `OPENCODE_CONFIG_CONTENT`.
+            launch_cfg.validate(&[])?;
+            let mut stripped = launch_cfg.clone();
+            stripped.mcp_servers.clear();
+            overlay = merge_launch_config_into_opencode_json(overlay, &stripped, suppressed)?;
+        } else {
+            overlay = merge_launch_config_into_opencode_json(overlay, launch_cfg, suppressed)?;
+        }
         if let Some(instr) = launch_cfg.instructions.as_ref() {
             let instr_dir = ctx
                 .env
@@ -314,9 +336,11 @@ fn add_launch_config(command: &mut HarnessCommand, ctx: &LaunchCtx) -> Result<()
                         .join(sid.trim())
                 })
                 .or_else(|| {
-                    ctx.cwd
-                        .as_deref()
-                        .map(|cwd| Path::new(cwd).join(".nexus").join("opencode-instructions"))
+                    Some(
+                        nexus_common::resolve_nexus_home()
+                            .join("opencode-instructions")
+                            .join("shared"),
+                    )
                 });
             if let Some(dir) = instr_dir {
                 if let Some(path) = nexus_common::materialize_standing_instructions_file(
@@ -417,6 +441,37 @@ fn add_launch_config(command: &mut HarnessCommand, ctx: &LaunchCtx) -> Result<()
     }
     if let Some(default_agent) = overlay.get("default_agent") {
         object.insert("default_agent".into(), default_agent.clone());
+    }
+    // Wire Nexus internal skill directories into OpenCode's native `skills.paths` config
+    // (empirically verified on `opencode v2.4.1`: `opencode debug config` loads `skills.paths`
+    // from `OPENCODE_CONFIG_CONTENT` with zero files written into `cwd`, T-1865 Slice 4).
+    let mut skill_paths: Vec<String> = Vec::new();
+    let shared_skills = super::skill::shared_skills_dir();
+    if shared_skills.is_dir() {
+        skill_paths.push(shared_skills.to_string_lossy().into_owned());
+    }
+    if let Some(extra) = session_skills_root {
+        let s = extra.to_string_lossy().into_owned();
+        if !skill_paths.iter().any(|p| p == &s) {
+            skill_paths.push(s);
+        }
+    }
+    if !skill_paths.is_empty() {
+        let skills_obj = object
+            .entry("skills")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .ok_or("OPENCODE_CONFIG_CONTENT skills must be an object")?;
+        let paths_arr = skills_obj
+            .entry("paths")
+            .or_insert_with(|| serde_json::json!([]))
+            .as_array_mut()
+            .ok_or("OPENCODE_CONFIG_CONTENT skills.paths must be an array")?;
+        for path in skill_paths {
+            if !paths_arr.iter().any(|v| v.as_str() == Some(path.as_str())) {
+                paths_arr.push(Value::String(path));
+            }
+        }
     }
     command
         .env
@@ -660,9 +715,28 @@ pub fn classify_opencode_provider_error_payload(
 /// the working session store scoped to the Nexus bus identity while leaving OpenCode's normal auth
 /// store available. Callers without bus identity keep the legacy cwd-local path for tests and
 /// operator-driven probes.
-/// Compute the deterministic per-identity OpenCode ACP DB path under `cwd` without creating
-/// directories on disk.
+/// Compute the deterministic per-identity OpenCode ACP DB path in Nexus internal storage
+/// (`<nexus_home>/opencode-acp-sessions/...`, NEVER inside user workspace `cwd`) without creating
+/// directories on disk (T-1865 Slice 4).
 pub fn resolve_acp_opencode_db_path(
+    _cwd: &str,
+    bus_project: Option<&str>,
+    bus_name: Option<&str>,
+) -> PathBuf {
+    let mut dir = nexus_common::resolve_nexus_home().join("opencode-acp-sessions");
+    if let (Some(project), Some(name)) = (bus_project, bus_name) {
+        dir = dir
+            .join(safe_path_component(project))
+            .join(safe_path_component(name));
+    } else {
+        dir = dir.join("default");
+    }
+    dir.join("opencode.db")
+}
+
+/// Read-only lookup helper for pre-T-1865 legacy `<cwd>/.nexus/opencode/.../opencode.db` paths
+/// during transport-mode switches; never creates directories inside `cwd`.
+pub fn resolve_legacy_acp_opencode_db_path(
     cwd: &str,
     bus_project: Option<&str>,
     bus_name: Option<&str>,
@@ -679,9 +753,9 @@ pub fn resolve_acp_opencode_db_path(
     dir.join("opencode.db")
 }
 
-fn launch_local_opencode_db(cwd: &str, ctx: &LaunchCtx) -> Option<String> {
+fn launch_local_opencode_db(ctx: &LaunchCtx) -> Option<String> {
     let db_path = resolve_acp_opencode_db_path(
-        cwd,
+        ctx.cwd.as_deref().unwrap_or(""),
         ctx.bus_project.as_deref(),
         ctx.bus_name.as_deref(),
     );

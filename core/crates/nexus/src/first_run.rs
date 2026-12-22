@@ -6,9 +6,27 @@ use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::{
-    daemon::lifecycle, gateway_lifecycle, gateway_service, mcp_hub_service, pact_memory_service,
+    daemon::lifecycle, gateway_lifecycle, gateway_service, pact_memory_service,
     webconsole_lifecycle, webconsole_service,
 };
+
+fn mcp_hub_plugin_status_installed() -> bool {
+    let home = lifecycle::nexus_home();
+    let Some(bin) = crate::cli::plugin_registry::find_enabled_plugin_binary_by_capability(
+        &home,
+        crate::cli::plugin_registry::MCP_HUB_CAPABILITY,
+    ) else {
+        return false;
+    };
+    std::process::Command::new(bin)
+        .args(["--json", "status"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+        .and_then(|v| v.get("installed").and_then(|b| b.as_bool()))
+        .unwrap_or(false)
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 #[doc(hidden)]
@@ -266,9 +284,13 @@ struct SystemSetup {
 #[async_trait(?Send)]
 impl SetupBackend for SystemSetup {
     fn components(&mut self) -> Components {
+        let nexus_home = lifecycle::nexus_home();
+        let memory_plugin_ready =
+            crate::cli::plugin_registry::is_memory_mcp_plugin_enabled_and_migrated(&nexus_home);
         Components {
             mcp_hub: true,
-            pact_memory: pact_memory_service::resolve_binary(None).is_some(),
+            pact_memory: !memory_plugin_ready
+                && pact_memory_service::resolve_binary(None).is_some(),
             gateway: gateway_lifecycle::resolve_installed_gateway().is_ok(),
             webconsole: webconsole_lifecycle::resolve_installed_webconsole().is_ok(),
         }
@@ -282,7 +304,7 @@ impl SetupBackend for SystemSetup {
         );
         eprintln!(
             "  MCP Hub: installed; service registered: {}",
-            mcp_hub_service::installed()
+            mcp_hub_plugin_status_installed()
         );
         eprintln!(
             "  PACT Memory: {}; service registered: {}",
@@ -339,15 +361,48 @@ impl SetupBackend for SystemSetup {
             .map_err(|e| e.to_string())
     }
     async fn mcp_hub(&mut self) -> Result<(), String> {
-        let st = mcp_hub_service::status(None);
-        if st.installed && st.ready {
+        let home = lifecycle::nexus_home();
+        let Some(bin) = crate::cli::plugin_registry::find_enabled_plugin_binary_by_capability(
+            &home,
+            crate::cli::plugin_registry::MCP_HUB_CAPABILITY,
+        ) else {
             return Ok(());
-        }
-        mcp_hub_service::install(mcp_hub_service::McpHubServiceInstallOptions::default())
+        };
+        let status_out = tokio::process::Command::new(&bin)
+            .args(["--json", "status"])
+            .output()
             .await
-            .map(|_| ())
+            .map_err(|e| format!("failed checking MCP hub plugin status: {e}"))?;
+        if status_out.status.success() {
+            if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&status_out.stdout) {
+                if doc.get("installed").and_then(|v| v.as_bool()) == Some(true)
+                    && doc.get("ready").and_then(|v| v.as_bool()) == Some(true)
+                {
+                    return Ok(());
+                }
+            }
+        }
+        let install_out = tokio::process::Command::new(&bin)
+            .arg("install")
+            .output()
+            .await
+            .map_err(|e| format!("failed installing MCP hub plugin service: {e}"))?;
+        if !install_out.status.success() {
+            return Err(format!(
+                "MCP hub plugin service install failed: {}",
+                String::from_utf8_lossy(&install_out.stderr).trim()
+            ));
+        }
+        Ok(())
     }
     async fn pact_memory(&mut self) -> Result<(), String> {
+        let nexus_home = lifecycle::nexus_home();
+        if crate::cli::plugin_registry::is_memory_mcp_plugin_enabled_and_migrated(&nexus_home) {
+            if pact_memory_service::installed_for_home(&nexus_home) {
+                pact_memory_service::retire_for_home(&nexus_home)?;
+            }
+            return Ok(());
+        }
         pact_memory_service::install(pact_memory_service::PactMemoryServiceInstallOptions::default())
             .await
             .map(|_| ())

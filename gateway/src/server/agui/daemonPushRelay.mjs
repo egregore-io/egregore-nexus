@@ -720,6 +720,26 @@ class DaemonPushConnection {
       }
       return;
     }
+    if (frame.t === "mcp_hub.changed") {
+      const scope = typeof frame.scope === "string" && frame.scope ? frame.scope : "grants";
+      const op = typeof frame.op === "string" && frame.op ? frame.op : "changed";
+      gatewayPushEvents.notifyMcpHubChanged({
+        scope,
+        ...(typeof frame.revision === "number" ? { revision: frame.revision } : {}),
+        ...(typeof frame.agentId === "string" && frame.agentId ? { agentId: frame.agentId } : {}),
+        op,
+      });
+      return;
+    }
+    if (frame.t === "plugin.changed") {
+      if (typeof frame.plugin === "string" && typeof frame.active === "boolean") {
+        gatewayPushEvents.notifyPluginChanged({
+          plugin: frame.plugin,
+          active: frame.active,
+        });
+      }
+      return;
+    }
     if (frame.t !== "agent.update" && frame.t !== "raw" && frame.t !== "developer.event" && frame.t !== "turn.observation" && frame.t !== "queue.state" && frame.t !== "gap") return;
     if (frame.t === "turn.observation" || frame.t === "queue.state") {
       for (const handlers of [...this.#rawLiveHandlers]) handlers.onFrame?.(frame);
@@ -811,6 +831,15 @@ function daemonPushFrameToWsEvent(frame, sessionId) {
   const data = normalizeData(frame.data);
   if (typeof frame.streamEventId === "number") {
     data.streamEventId = frame.streamEventId;
+  }
+  if (
+    typeof frame.createdAt === "number"
+    && Number.isFinite(frame.createdAt)
+    && frame.createdAt > 0
+    && data.createdAt === undefined
+    && data.created_at === undefined
+  ) {
+    data.createdAt = Math.floor(frame.createdAt);
   }
   return {
     type: "agent.update",

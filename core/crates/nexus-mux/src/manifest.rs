@@ -20,6 +20,33 @@ pub struct MuxManifest {
     pub cols: u16,
     pub rows: u16,
     pub created_at_ms: u64,
+    /// Canonical binary path of the `nexus mux-host` build that owns this PTY (T-1864).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_exe: Option<String>,
+    /// Package/release version of the `nexus mux-host` build that owns this PTY (T-1864).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_version: Option<String>,
+}
+
+impl MuxManifest {
+    /// Return the owning `mux-host` executable path, falling back to `/proc/<pid>/exe` on Linux
+    /// for pre-T-1864 manifests (e.g. an older `desktop-*` runtime still hosting a live PTY).
+    pub fn resolved_host_exe(&self) -> Option<String> {
+        if let Some(exe) = self.host_exe.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(exe.to_string());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(path) = fs::read_link(format!("/proc/{}/exe", self.pid)) {
+                let text = path.to_string_lossy();
+                let cleaned = text.strip_suffix(" (deleted)").unwrap_or(&text).trim();
+                if !cleaned.is_empty() {
+                    return Some(cleaned.to_string());
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Sanitize a session ID into a compact filesystem- and socket-safe identifier.

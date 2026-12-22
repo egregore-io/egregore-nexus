@@ -2,7 +2,7 @@
 
 [← Nexus docs](README.md)
 
-This source tree targets Nexus 0.2.5 (see `VERSION`); the npm registry carries whichever release was
+This source tree targets Nexus 0.3.0 (see `VERSION`); the npm registry carries whichever release was
 last published, so check it for what is installable today. Nexus has three runtime facets and three
 public npm entry packages plus five platform implementation packages, and npm packages, native binaries, and release evidence share one canonical
 version. The Cargo crates are not published to crates.io today; the CLI and daemon are distributed
@@ -12,7 +12,7 @@ through npm or built from source.
 
 | Facet | Package | Command | Responsibility |
 |---|---|---|---|
-| Complete install | npm `@egregore/nexus` | `nexus`, `nexus-gateway`, `nexus-webui` | Installs every Nexus facet |
+| Complete install | npm `@egregore/nexus` | `nexus`, `nexus-gateway`, `nexus-webui` | Installs the standard Nexus packages |
 | CLI and daemon | npm `@egregore/nexus-cli` | `nexus` | Identity, routing, wake, runtime lifecycle, delivery settlement |
 | Gateway + WebUI | npm `@egregore/nexus-gateway` | `nexus`, `nexus-gateway`, `nexus-webui` | CLI/daemon plus REST, WebSocket, MCP, AG-UI, history, search, edge auth, browser UI |
 
@@ -27,7 +27,7 @@ uses exact-version optional dependencies, and npm selects the package for the cu
 | macOS Apple Silicon | `@egregore/nexus-cli-darwin-arm64` |
 | Windows x64 | `@egregore/nexus-cli-win32-x64-msvc` |
 
-Each implementation contains the Nexus executable, its matched `acp/` tree, `share/` runtime subsystems (`nexus-proxy`, `nexus-accounts`, `recording-worker`, and `pact-memory-mcp` when bundled), and
+Each implementation contains the Nexus executable, its matched `acp/` tree, `share/` runtime subsystems (`nexus-proxy`, `nexus-accounts` and `pact-memory-mcp` when bundled), and
 `integrity.json` with the exact version, target, binary SHA-256 and ACP inventory
 SHA-256. The launcher verifies both against the installed files. A missing,
 mismatched or damaged optional package produces a reinstall error; it does not run a different
@@ -208,7 +208,7 @@ Keep the original verifier for releases predating the adapter bundle. Never copy
 a new bridge over the previous runtime.
 
 On a disposable validator with test-account CLIs and no adapters on PATH, run
-`python3 scripts/bundled-acp-smoke.py --runtime /absolute/runtime` to check the
+`python3 scripts/t1294-bundled-acp.py --runtime /absolute/runtime` to check the
 deployed Claude and Codex processes and their completed replies. This is separate
 from the offline fixture and packaging checks.
 
@@ -221,7 +221,7 @@ native Windows runner.
 
 Every published package must:
 
-- report the version in `VERSION` (`0.2.5` for this source tree) and license `Apache-2.0`;
+- report the version in `VERSION` (`0.3.0` for this source tree) and license `Apache-2.0`;
 - contain no source-checkout or operator-local path dependency;
 - contain no credentials, OAuth state, runtime database, logs, screenshots, or captured model
   output;
@@ -265,3 +265,19 @@ be restored to an npm dist-tag. The annotated release tag is never moved.
 
 Use the exact withdrawal commands and versioned artifact-evidence procedure in
 [Release recovery](release-recovery.md).
+
+## Optional PACT recorder
+
+Standard packages omit the recorder. The draft [official plugin list](../plugins/official.json) records the expected source revision. A null revision means the entry has no build pin yet. Repository and package names identify intended destinations and do not imply publication.
+
+Use a clean local recorder checkout at the listed commit and a sibling pactree checkout as required by its Cargo manifest. From the Nexus root, build into a fresh directory. Run plugin installation as the operator against the intended Nexus home.
+
+```sh
+node scripts/recorder-package.mjs ../nexus-pact-recorder ./out/pact-recorder
+nexus plugins add ./out/pact-recorder
+nexus plugins status pact-recorder
+```
+
+The build checks the source pin, builds the locked native binary and records its SHA-256 in the plugin manifest. The installed plugin belongs to the Nexus home. Replacing the desktop runtime leaves that registration in place. Verify an enabled installation with the release gate's `--recording-binary` option pointing at the installed executable.
+
+For source integration tests set `PACT_RECORDER_ROOT` to the recorder checkout. The platform packer's `--recording-worker DIR` separately opts into the Python worker sources from a pinned checkout. It does not install the native plugin. The default and `--no-recording-worker` both omit those sources.

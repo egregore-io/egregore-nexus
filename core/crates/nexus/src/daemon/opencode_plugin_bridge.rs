@@ -740,6 +740,14 @@ impl HarnessInput for OpenCodePluginInput {
     fn is_alive(&self) -> bool {
         self.state.alive.load(Ordering::SeqCst)
     }
+
+    fn check_prompt_readiness(&self) -> nexus_pty::PromptReadiness {
+        if self.state.alive.load(Ordering::SeqCst) {
+            nexus_pty::PromptReadiness::Ready
+        } else {
+            nexus_pty::PromptReadiness::NotReady("opencode_plugin_dead".into())
+        }
+    }
 }
 
 impl OpenCodePluginInput {

@@ -39,7 +39,7 @@ const lifecycle = {
   async stopHooks() {},
 };
 const server = await createHeadlessGatewayServer({
-  apiV1,
+  apiV1: apiDispatch,
   aguiObserve: unavailable,
   networkMcp: unavailable,
   webuiApi: unavailable,

@@ -103,7 +103,7 @@ fn locate_identities_repo() -> Option<(PathBuf, PathBuf)> {
         .and_then(|p| p.parent())
         .and_then(|p| p.parent())
         .and_then(|p| p.parent())?;
-    for candidate in ["agent-identities-t1867-kernel", "agent-identities"] {
+    for candidate in ["agent-identities"] {
         let repo = project_root.join(candidate);
         let bin = repo.join("target/debug/nexus-identities");
         let tpl = repo.join("nexus-plugin.json.template");

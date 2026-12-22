@@ -1,8 +1,8 @@
 use nexus_mux::{
-    list_manifests, mux_socket_path, read_client_frame, read_host_frame, read_host_frame_v1,
+    list_manifests, mux_socket_path, read_client_frame, read_host_frame, read_legacy_host_frame,
     read_manifest, remove_manifest, safe_session_id, write_client_frame, write_host_frame,
-    write_host_frame_v1, write_manifest, ClientFrame, ClientRole, HostFrame, MuxError, MuxManifest,
-    ScreenState, LEGACY_PROTOCOL_VERSION_V1, PROTOCOL_VERSION,
+    write_legacy_host_frame, write_manifest, ClientFrame, ClientRole, HostFrame, MuxError, MuxManifest,
+    ScreenState, LEGACY_PROTOCOL_VERSION, PROTOCOL_VERSION,
 };
 use tempfile::TempDir;
 
@@ -18,7 +18,7 @@ async fn client_frame_roundtrip_all_variants() {
         ClientFrame::Auth {
             token: "tok-obs".into(),
             role: ClientRole::Observer,
-            protocol_version: LEGACY_PROTOCOL_VERSION_V1,
+            protocol_version: LEGACY_PROTOCOL_VERSION,
         },
         ClientFrame::Auth {
             token: "tok-daemon".into(),
@@ -156,6 +156,8 @@ fn manifest_atomic_write_read_list_remove_and_socket_bounds() {
         cols: 120,
         rows: 40,
         created_at_ms: 1_700_000_000_000,
+        host_exe: None,
+        host_version: None,
     };
 
     // Different NEXUS_HOME directories with the exact same session_id must never collide.
@@ -221,7 +223,7 @@ async fn legacy_auth_omitting_protocol_version_and_legacy_frames_decode_explicit
         ClientFrame::Auth {
             token: "legacy-tok".into(),
             role: ClientRole::Daemon,
-            protocol_version: LEGACY_PROTOCOL_VERSION_V1,
+            protocol_version: LEGACY_PROTOCOL_VERSION,
         }
     );
 
@@ -237,8 +239,8 @@ async fn legacy_auth_omitting_protocol_version_and_legacy_frames_decode_explicit
         rows: 30,
         bytes: long_vt_seed.clone(),
     };
-    write_host_frame_v1(&mut host, &snap).await.unwrap();
-    write_host_frame_v1(
+    write_legacy_host_frame(&mut host, &snap).await.unwrap();
+    write_legacy_host_frame(
         &mut host,
         &HostFrame::ViewerInput {
             seq: 10,
@@ -249,7 +251,7 @@ async fn legacy_auth_omitting_protocol_version_and_legacy_frames_decode_explicit
     .await
     .unwrap();
     // FencedInputResult must be refused on v1 encoder.
-    assert!(write_host_frame_v1(
+    assert!(write_legacy_host_frame(
         &mut host,
         &HostFrame::FencedInputResult {
             request_id: 1,
@@ -263,7 +265,7 @@ async fn legacy_auth_omitting_protocol_version_and_legacy_frames_decode_explicit
     drop(host);
 
     assert_eq!(
-        read_host_frame_v1(&mut v1_client).await.unwrap(),
+        read_legacy_host_frame(&mut v1_client).await.unwrap(),
         HostFrame::Snapshot {
             seq: 42,
             viewer_input_seq: 0,
@@ -274,7 +276,7 @@ async fn legacy_auth_omitting_protocol_version_and_legacy_frames_decode_explicit
         }
     );
     assert_eq!(
-        read_host_frame_v1(&mut v1_client).await.unwrap(),
+        read_legacy_host_frame(&mut v1_client).await.unwrap(),
         HostFrame::ViewerInput {
             seq: 0,
             key_seq: 0,

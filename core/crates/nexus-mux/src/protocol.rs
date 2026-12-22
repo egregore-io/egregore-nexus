@@ -131,14 +131,14 @@ pub enum HostFrame {
 }
 
 fn legacy_protocol_version() -> u32 {
-    crate::LEGACY_PROTOCOL_VERSION_V1
+    crate::LEGACY_PROTOCOL_VERSION
 }
 
 #[derive(Serialize, Deserialize)]
 struct AuthPayload {
     token: String,
     role: ClientRole,
-    #[serde(default = "legacy_protocol_version_v1")]
+    #[serde(default = "legacy_protocol_version")]
     protocol_version: u32,
 }
 
@@ -324,7 +324,7 @@ pub async fn write_legacy_host_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: &HostFrame,
 ) -> Result<(), MuxError> {
-    write_host_frame_for_version(writer, frame, crate::LEGACY_PROTOCOL_VERSION_V1).await
+    write_host_frame_for_version(writer, frame, crate::LEGACY_PROTOCOL_VERSION).await
 }
 
 pub async fn write_host_frame_for_version<W: AsyncWrite + Unpin>(
@@ -332,7 +332,7 @@ pub async fn write_host_frame_for_version<W: AsyncWrite + Unpin>(
     frame: &HostFrame,
     protocol_version: u32,
 ) -> Result<(), MuxError> {
-    if protocol_version != crate::LEGACY_PROTOCOL_VERSION_V1
+    if protocol_version != crate::LEGACY_PROTOCOL_VERSION
         && protocol_version != crate::PROTOCOL_VERSION
     {
         return Err(MuxError::UnsupportedProtocolVersion {
@@ -374,7 +374,7 @@ pub async fn write_host_frame_for_version<W: AsyncWrite + Unpin>(
             rows,
             bytes,
         } => {
-            if protocol_version == crate::LEGACY_PROTOCOL_VERSION_V1 {
+            if protocol_version == crate::LEGACY_PROTOCOL_VERSION {
                 let mut payload = Vec::with_capacity(12 + bytes.len());
                 payload.extend_from_slice(&seq.to_be_bytes());
                 payload.extend_from_slice(&cols.to_be_bytes());
@@ -416,7 +416,7 @@ pub async fn write_host_frame_for_version<W: AsyncWrite + Unpin>(
             key_seq,
             key_bearing,
         } => {
-            if protocol_version == crate::LEGACY_PROTOCOL_VERSION_V1 {
+            if protocol_version == crate::LEGACY_PROTOCOL_VERSION {
                 write_raw_frame(writer, KIND_VIEWER_INPUT, &[u8::from(*key_bearing)]).await
             } else {
                 let mut buf = [0u8; 17];
@@ -432,7 +432,7 @@ pub async fn write_host_frame_for_version<W: AsyncWrite + Unpin>(
             viewer_input_seq,
             viewer_key_seq,
         } => {
-            if protocol_version == crate::LEGACY_PROTOCOL_VERSION_V1 {
+            if protocol_version == crate::LEGACY_PROTOCOL_VERSION {
                 return Err(MuxError::Protocol(
                     "FencedInputResult is unsupported in mux protocol v1".into(),
                 ));
@@ -455,14 +455,14 @@ pub async fn read_host_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Hos
 pub async fn read_legacy_host_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<HostFrame, MuxError> {
-    read_host_frame_for_version(reader, crate::LEGACY_PROTOCOL_VERSION_V1).await
+    read_host_frame_for_version(reader, crate::LEGACY_PROTOCOL_VERSION).await
 }
 
 pub async fn read_host_frame_for_version<R: AsyncRead + Unpin>(
     reader: &mut R,
     protocol_version: u32,
 ) -> Result<HostFrame, MuxError> {
-    if protocol_version != crate::LEGACY_PROTOCOL_VERSION_V1
+    if protocol_version != crate::LEGACY_PROTOCOL_VERSION
         && protocol_version != crate::PROTOCOL_VERSION
     {
         return Err(MuxError::UnsupportedProtocolVersion {
@@ -498,7 +498,7 @@ pub async fn read_host_frame_for_version<R: AsyncRead + Unpin>(
             })
         }
         KIND_SNAPSHOT => {
-            if protocol_version == crate::LEGACY_PROTOCOL_VERSION_V1 {
+            if protocol_version == crate::LEGACY_PROTOCOL_VERSION {
                 if payload.len() < 12 {
                     return Err(MuxError::Protocol(format!(
                         "invalid v1 snapshot payload len {}",
@@ -563,7 +563,7 @@ pub async fn read_host_frame_for_version<R: AsyncRead + Unpin>(
         }
         KIND_PONG => Ok(HostFrame::Pong),
         KIND_VIEWER_INPUT => {
-            if protocol_version == crate::LEGACY_PROTOCOL_VERSION_V1 {
+            if protocol_version == crate::LEGACY_PROTOCOL_VERSION {
                 if payload.len() != 1 || payload[0] > 1 {
                     return Err(MuxError::Protocol(format!(
                         "invalid v1 viewer input payload len {}",
@@ -592,7 +592,7 @@ pub async fn read_host_frame_for_version<R: AsyncRead + Unpin>(
             }
         }
         KIND_FENCED_INPUT_RESULT => {
-            if protocol_version == crate::LEGACY_PROTOCOL_VERSION_V1 {
+            if protocol_version == crate::LEGACY_PROTOCOL_VERSION {
                 return Err(MuxError::Protocol(
                     "unexpected FencedInputResult on mux protocol v1 stream".into(),
                 ));

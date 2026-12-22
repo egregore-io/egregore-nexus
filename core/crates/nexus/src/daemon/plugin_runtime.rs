@@ -1,13 +1,11 @@
-//! Extension point RPC runtime, persistent worker supervisor, and core `mcp.tools` grant engine
-//! (`T-1866` Slice 4).
+//! Extension point RPC runtime and persistent worker supervisor (`T-1866` Slice 4).
 //!
 //! Architecture boundaries:
 //! - Core defines and dispatches the 7 neutral extension points in deterministic ascending
 //!   `(order, plugin_id)` order with per-point timeout ceilings and open/closed failure semantics.
 //! - When zero enabled plugins bind a point, core takes an O(1) in-memory no-op fast path.
-//! - For `mcp.tools`, core owns ONLY the extension point dispatch and the grant decision; the
-//!   first-party MCP Hub plugin hosts the single MCP server per Nexus-owned process and queries
-//!   core via `plugin.mcp.*` IPC.
+//! - For `mcp.tools`, core owns ONLY the extension point dispatch; the first-party MCP Hub plugin
+//!   is the sole MCP grant authority and hosts the single MCP server per Nexus-owned process.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -42,104 +40,8 @@ pub struct PluginMcpToolDef {
     pub input_schema: Value,
     #[serde(default)]
     pub plugin_id: String,
-}
-
-/// Core grant effect (deny always beats allow).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum McpGrantEffect {
-    Allow,
-    Deny,
-}
-
-/// One core-owned Nexus MCP tool grant rule.
-///
-/// `principal` is either a specific agent id (e.g., `"a_kernel"`) or `"*"` for all agents.
-/// `tool_pattern` is either an exact tool name (e.g., `"demo__echo"`) or a prefix wildcard
-/// ending with `*` (e.g., `"demo__*"`, or `"*"`). Deny always beats allow.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct McpToolGrantRule {
-    pub principal: String,
-    pub tool_pattern: String,
-    pub effect: McpGrantEffect,
-}
-
-/// Core-owned live grant engine for plugin MCP tools.
-///
-/// Double gating invariant: a tool is visible and callable by a non-operator agent ONLY WHEN:
-/// 1. The owning plugin is currently enabled in [`PluginManager`], AND
-/// 2. [`McpToolGrantEngine::is_granted`] returns `true` (explicit allow matched and no deny matched).
-#[derive(Debug, Default)]
-pub struct McpToolGrantEngine {
-    rules: RwLock<Vec<McpToolGrantRule>>,
-}
-
-impl McpToolGrantEngine {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
-    /// Add or replace a grant rule for `(principal, tool_pattern)`.
-    pub fn set_rule(&self, rule: McpToolGrantRule) {
-        let mut rules = self.rules.write().unwrap_or_else(|p| p.into_inner());
-        rules.retain(|r| !(r.principal == rule.principal && r.tool_pattern == rule.tool_pattern));
-        rules.push(rule);
-    }
-
-    /// Remove a grant rule matching `(principal, tool_pattern)`. Returns true if removed.
-    pub fn remove_rule(&self, principal: &str, tool_pattern: &str) -> bool {
-        let mut rules = self.rules.write().unwrap_or_else(|p| p.into_inner());
-        let before = rules.len();
-        rules.retain(|r| !(r.principal == principal && r.tool_pattern == tool_pattern));
-        rules.len() != before
-    }
-
-    /// List all configured grant rules.
-    pub fn list_rules(&self) -> Vec<McpToolGrantRule> {
-        self.rules.read().unwrap_or_else(|p| p.into_inner()).clone()
-    }
-
-    /// Evaluate whether `agent_id` is granted access to `tool_name`.
-    /// Operators (`is_operator == true`) are allowed unless an explicit `"operator"` deny rule exists.
-    /// For agents: at least one Allow rule must match AND zero Deny rules may match (deny beats allow).
-    pub fn is_granted(&self, agent_id: Option<&str>, is_operator: bool, tool_name: &str) -> bool {
-        let rules = self.rules.read().unwrap_or_else(|p| p.into_inner());
-        if is_operator {
-            let explicit_deny = rules.iter().any(|r| {
-                r.effect == McpGrantEffect::Deny
-                    && r.principal == "operator"
-                    && pattern_matches(&r.tool_pattern, tool_name)
-            });
-            return !explicit_deny;
-        }
-        let Some(principal) = agent_id.filter(|s| !s.is_empty()) else {
-            return false;
-        };
-        let mut allowed = false;
-        for r in rules.iter() {
-            let principal_match = r.principal == "*" || r.principal == principal;
-            if !principal_match || !pattern_matches(&r.tool_pattern, tool_name) {
-                continue;
-            }
-            match r.effect {
-                McpGrantEffect::Deny => return false,
-                McpGrantEffect::Allow => allowed = true,
-            }
-        }
-        allowed
-    }
-}
-
-fn pattern_matches(pattern: &str, tool_name: &str) -> bool {
-    if pattern == "*" {
-        return true;
-    }
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        tool_name.starts_with(prefix)
-    } else {
-        pattern == tool_name
-    }
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_display_name: Option<String>,
 }
 
 /// Read a single newline-delimited line from `reader` without ever buffering more than
@@ -929,16 +831,41 @@ fn parse_rpc_envelope(line: &str, expected_id: &str) -> Result<Value, String> {
     }
     if let Some(err) = obj.get("error") {
         if !err.is_null() {
+            let code = err.get("code").and_then(|v| v.as_str());
             let msg = err
                 .get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("plugin returned RPC error");
-            return Err(msg.to_string());
+            return match code {
+                Some(c) if !c.is_empty() => Err(format!("[{c}] {msg}")),
+                _ => Err(msg.to_string()),
+            };
         }
     }
     match obj.get("result") {
         Some(res) => Ok(res.clone()),
         None => Err("JSON-RPC response missing required 'result' field".into()),
+    }
+}
+
+fn map_plugin_control_err(op: &str, err: String) -> ContractError {
+    if let Some(rest) = err.strip_prefix('[') {
+        if let Some((code_tag, msg)) = rest.split_once("] ") {
+            let code = match code_tag {
+                "invalid_identifier" | "invalid_arguments" => codes::INVALID_PARAMS,
+                "conflict" => codes::CONFLICT,
+                "permission_denied" => codes::FORBIDDEN,
+                _ => codes::INTERNAL_ERROR,
+            };
+            return ContractError {
+                code,
+                message: msg.to_string(),
+            };
+        }
+    }
+    ContractError {
+        code: codes::INTERNAL_ERROR,
+        message: format!("mcp.hub.control '{op}' failed: {err}"),
     }
 }
 
@@ -1044,14 +971,16 @@ pub struct SessionCredentialsResult {
     pub cleanup_on_exit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opaque_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_mode: Option<String>,
 }
 
-/// Extension point runtime dispatcher backed by [`PluginManager`], [`PluginWorkerPool`], and
-/// core's [`McpToolGrantEngine`].
+/// Extension point runtime dispatcher backed by [`PluginManager`] and [`PluginWorkerPool`].
 pub struct PluginRuntime {
     manager: Arc<PluginManager>,
     workers: Arc<PluginWorkerPool>,
-    mcp_grants: Arc<McpToolGrantEngine>,
     /// Whether the local proxy supervisor is confirmed running and ready to intercept model
     /// traffic (`false` by default until `main.rs` confirms proxy supervisor readiness).
     proxy_routing_ready: Arc<AtomicBool>,
@@ -1063,12 +992,10 @@ impl PluginRuntime {
     pub fn new(
         manager: Arc<PluginManager>,
         workers: Arc<PluginWorkerPool>,
-        mcp_grants: Arc<McpToolGrantEngine>,
     ) -> Arc<Self> {
         Arc::new(Self {
             manager,
             workers,
-            mcp_grants,
             proxy_routing_ready: Arc::new(AtomicBool::new(false)),
             proxy_base_url: Arc::new(RwLock::new(None)),
         })
@@ -1096,10 +1023,6 @@ impl PluginRuntime {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
-    }
-
-    pub fn mcp_grants(&self) -> &Arc<McpToolGrantEngine> {
-        &self.mcp_grants
     }
 
     pub fn workers(&self) -> &Arc<PluginWorkerPool> {
@@ -1291,6 +1214,12 @@ impl PluginRuntime {
                     if part.opaque_handle.is_some() {
                         out.opaque_handle = part.opaque_handle;
                     }
+                    if part.expected_handle.is_some() {
+                        out.expected_handle = part.expected_handle;
+                    }
+                    if part.profile_mode.is_some() {
+                        out.profile_mode = part.profile_mode;
+                    }
                 }
                 Err(err) => Self::handle_dispatch_error(&binding, err)?,
             }
@@ -1467,12 +1396,13 @@ impl PluginRuntime {
             })
     }
 
-    /// 7a. `mcp.tools` (list): queries enabled plugins binding `mcp.tools`, enforces declared
-    /// `toolPrefix` namespacing (matching `call` via longest-prefix ownership), and filters
-    /// strictly through core's [`McpToolGrantEngine`].
+    /// 7a. `mcp.tools` (list): queries enabled plugins binding `mcp.tools` and enforces declared
+    /// `toolPrefix` namespacing (matching `call` via longest-prefix ownership).
     ///
-    /// Double gating: returns ONLY tools whose owning plugin is currently enabled in
-    /// [`PluginManager`] AND that Nexus grants to `(caller_agent_id, is_operator)`.
+    /// T-1923 Slice 3: MCP access grants are owned exclusively by the single MCP Hub plugin —
+    /// core does NOT maintain a duplicate grant table here; `plugin.mcp.list_tools` on
+    /// `daemon-ipc.sock` is restricted to the MCP Hub / strict local operator, which enforces Hub
+    /// grants before surfacing tools to agents.
     pub async fn list_granted_mcp_tools(
         &self,
         caller_agent_id: Option<&str>,
@@ -1525,16 +1455,14 @@ impl PluginRuntime {
                                 continue;
                             }
                         }
-                        if !self
-                            .mcp_grants
-                            .is_granted(caller_agent_id, is_operator, &def.name)
-                        {
-                            continue;
-                        }
                         if !seen_names.insert(def.name.clone()) {
                             continue;
                         }
                         def.plugin_id = binding.plugin_id.clone();
+                        def.plugin_display_name = binding
+                            .plugin_display_name
+                            .clone()
+                            .or_else(|| Some(binding.plugin_id.clone()));
                         tools.push(def);
                     }
                 }
@@ -1556,8 +1484,11 @@ impl PluginRuntime {
         Ok(tools)
     }
 
-    /// 7b. `mcp.tools` (call): enforces double gating (plugin enabled in live `PluginManager` AND
-    /// core `McpToolGrantEngine` grants access) before invoking the owning plugin's `mcp.tools` RPC.
+    /// 7b. `mcp.tools` (call): verifies the owning plugin is enabled in live `PluginManager` and
+    /// dispatches the tool call with Hub-attested `(caller_agent_id, is_operator)`.
+    ///
+    /// T-1923 Slice 3: authoritative MCP grant enforcement lives strictly inside the single MCP
+    /// Hub plugin; direct agent calls on `plugin.mcp.call_tool` are rejected at `daemon-ipc`.
     pub async fn call_granted_mcp_tool(
         &self,
         tool_name: &str,
@@ -1570,23 +1501,6 @@ impl PluginRuntime {
             std::time::Duration::from_secs(30),
         )
         .await?;
-        if !self
-            .mcp_grants
-            .is_granted(caller_agent_id, is_operator, tool_name)
-        {
-            tracing::warn!(
-                target: nexus_common::STRUCTURED_EVENT_TARGET,
-                event = "plugin.mcp.grant_denied",
-                tool = %tool_name,
-                caller_agent_id = ?caller_agent_id,
-                is_operator = is_operator,
-                "denied plugin MCP tool call: missing Nexus grant"
-            );
-            return Err(ContractError {
-                code: codes::FORBIDDEN,
-                message: format!("MCP tool '{tool_name}' is not granted to caller"),
-            });
-        }
 
         let bindings = self.manager.bindings_for(ExtensionPointKind::McpTools);
         if bindings.is_empty() {
@@ -1702,6 +1616,29 @@ impl PluginRuntime {
     /// True when the `identities` plugin is enabled and serving the persistent `inbox.db`.
     pub fn has_identities_inbox(&self) -> bool {
         self.identities_inbox_binding().is_some()
+    }
+
+    /// Dispatch a control operation (`grants.*`, `tokens.*`, `health`, `providers.list`) to the
+    /// enabled `mcp.hub.control` plugin over plugin IPC (stdio worker / oneshot, zero HTTP).
+    /// Returns `Ok(None)` when no plugin provides `mcp.hub.control`.
+    pub async fn dispatch_mcp_hub_control(
+        &self,
+        op: &str,
+        payload: Value,
+    ) -> Result<Option<Value>, ContractError> {
+        let bindings = self.manager.bindings_for(ExtensionPointKind::McpHubControl);
+        let Some(binding) = bindings.into_iter().next() else {
+            return Ok(None);
+        };
+        let params = json!({
+            "op": op,
+            "payload": payload,
+        });
+        let val = self
+            .invoke_binding(&binding, &params)
+            .await
+            .map_err(|err| map_plugin_control_err(op, err))?;
+        Ok(Some(val))
     }
 
     /// Hand off one undelivered addressed message from core transport into the `identities`
@@ -1878,6 +1815,49 @@ impl PluginRuntime {
         ))
     }
 
+    /// Direct O(1) lookup of one persistent inbox message by `messageId` via `inbox__read`.
+    pub async fn dispatch_inbox_read(
+        &self,
+        caller_agent_id: Option<&str>,
+        is_operator: bool,
+        target_agent_id: Option<&str>,
+        message_id: &str,
+    ) -> Result<Option<Value>, ContractError> {
+        self.manager
+            .ensure_boot_migrations_ready(std::time::Duration::from_secs(30))
+            .await?;
+        let Some(binding) = self.identities_inbox_binding() else {
+            return Ok(None);
+        };
+        let mut args = json!({ "messageId": message_id });
+        if let Some(aid) = target_agent_id {
+            args["agentId"] = json!(aid);
+        }
+        let params = json!({
+            "action": "call",
+            "tool": "inbox__read",
+            "arguments": args,
+            "callerAgentId": caller_agent_id,
+            "isOperator": is_operator,
+        });
+        match self.invoke_binding(&binding, &params).await {
+            Ok(val) => Ok(val.get("message").cloned()),
+            Err(err) => {
+                // `inbox__read` returns a not-found error when the message is absent from
+                // persistent inbox (e.g. still only in transport.db or non-DM).
+                let lower = err.to_string().to_ascii_lowercase();
+                if lower.contains("not found") {
+                    Ok(None)
+                } else {
+                    Err(ContractError {
+                        code: codes::INTERNAL_ERROR,
+                        message: format!("identities inbox read failed: {err}"),
+                    })
+                }
+            }
+        }
+    }
+
     /// Thin-wrapper search query against `identities` persistent inbox (used by `nexus msg search`).
     /// Applies `from_name` and `before_ms` filters in SQL BEFORE `LIMIT`.
     #[allow(clippy::too_many_arguments)]
@@ -1990,6 +1970,7 @@ mod worker_restart_tests {
 
         let binding = ResolvedExtensionBinding {
             plugin_id: "test-flaky".into(),
+            plugin_display_name: None,
             binary_path: script.clone(),
             binding: crate::cli::plugin_registry::PluginExtensionPointBinding {
                 point: ExtensionPointKind::SessionCredentials,
@@ -2039,6 +2020,7 @@ mod worker_restart_tests {
         assert!(ceiling >= 15_000, "ProxyRequest ceiling must cover bounded OAuth refresh");
         let binding = ResolvedExtensionBinding {
             plugin_id: "test-slow-refresh".into(),
+            plugin_display_name: None,
             binary_path: script,
             binding: crate::cli::plugin_registry::PluginExtensionPointBinding {
                 point: ExtensionPointKind::ProxyRequest,
@@ -2085,6 +2067,7 @@ mod worker_restart_tests {
 
         let binding = ResolvedExtensionBinding {
             plugin_id: "proxy".into(),
+            plugin_display_name: None,
             binary_path: script,
             binding: crate::cli::plugin_registry::PluginExtensionPointBinding {
                 point: ExtensionPointKind::ProxyRequest,

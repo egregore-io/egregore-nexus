@@ -27,6 +27,8 @@ pub struct MessageDelta {
     pub delta: String,
     /// Whether Claude marked this chunk as the final hook call for the message.
     pub final_chunk: bool,
+    /// Bridge hook receive time (Unix milliseconds), when the wrapper supplies `at`.
+    pub at_ms: Option<u64>,
 }
 
 /// Parse one JSONL line from `message_display.jsonl` into a [`MessageDelta`].
@@ -58,6 +60,13 @@ pub fn parse_message_display_value(value: &Value) -> Option<MessageDelta> {
     let payload = event_payload(value, "MessageDisplay")?;
     let delta = string_field(payload, &["delta", "text"])?;
 
+    let at_ms = value
+        .get("payload")
+        .filter(|p| p.is_object())
+        .and_then(|_| value.get("at"))
+        .and_then(Value::as_u64)
+        .or_else(|| value.get("at").and_then(Value::as_u64));
+
     Some(MessageDelta {
         session_id: string_field(payload, &["session_id", "sessionId"]),
         transcript_path: string_field(payload, &["transcript_path", "transcriptPath"]),
@@ -67,6 +76,7 @@ pub fn parse_message_display_value(value: &Value) -> Option<MessageDelta> {
         index: u64_field(payload, &["index"]),
         delta,
         final_chunk: bool_field(payload, &["final", "final_chunk", "finalChunk"]).unwrap_or(false),
+        at_ms,
     })
 }
 

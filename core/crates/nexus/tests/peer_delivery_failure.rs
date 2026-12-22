@@ -910,7 +910,7 @@ async fn local_pre_injection_target_dead_and_unreachable_notify_sender() {
 
     for (aid, name, sid, presence) in [
         ("a_alice_t1032", "alice", "s_alice_t1032", "online"),
-        ("a_bravo_dead_t1032", "bravo-dead", "s_bravo_dead_t1032", "offline"),
+        ("a_bravo_dead", "bravo-dead", "s_bravo_dead", "offline"),
         (
             "a_carol_unreach_t1032",
             "carol-unreach",
@@ -972,7 +972,7 @@ async fn local_pre_injection_target_dead_and_unreachable_notify_sender() {
         .await
         .unwrap();
     Agents::new(&store)
-        .mark_dead("a_bravo_dead_t1032", "operator_marked_dead")
+        .mark_dead("a_bravo_dead", "operator_marked_dead")
         .await
         .unwrap();
     DaemonState::new(&store)
@@ -1007,6 +1007,8 @@ async fn local_pre_injection_target_dead_and_unreachable_notify_sender() {
                     kind: Kind::Agent,
                     locality: Locality::Local,
                     access: None,
+                    via: None,
+                    node: None,
                     thread: None,
                     topic: None,
                     stamp: None,
@@ -1027,10 +1029,10 @@ async fn local_pre_injection_target_dead_and_unreachable_notify_sender() {
         }
     };
 
-    insert_dm("m_local_dead", "a_bravo_dead_t1032", "s_bravo_dead_t1032", "hi dead bravo").await;
+    insert_dm("m_local_dead", "a_bravo_dead", "s_bravo_dead", "hi dead bravo").await;
     state.wake_dm_agent(
         Some("bravo-dead".into()),
-        Some(AgentId("a_bravo_dead_t1032".into())),
+        Some(AgentId("a_bravo_dead".into())),
         "default".into(),
         MessageId("m_local_dead".into()),
     );
@@ -1113,7 +1115,7 @@ async fn anti_loop_notification_and_boot_dead_letter_projection() {
     // Online sender alice + live dead-agent session for attempt=0 notification anti-loop check.
     for (aid, name, sid, presence) in [
         ("a_alice_boot_t1032", "alice", "s_alice_boot_t1032", "online"),
-        ("a_bravo_dead_notif_t1032", "bravo-dead-notif", "s_bravo_dead_notif_t1032", "offline"),
+        ("a_bravo_dead_notif", "bravo-dead-notif", "s_bravo_dead_notif", "offline"),
     ] {
         Agents::new(&store)
             .create(NewAgent {
@@ -1161,7 +1163,7 @@ async fn anti_loop_notification_and_boot_dead_letter_projection() {
             .unwrap();
     }
     Agents::new(&store)
-        .mark_dead("a_bravo_dead_notif_t1032", "operator_marked_dead")
+        .mark_dead("a_bravo_dead_notif", "operator_marked_dead")
         .await
         .unwrap();
 
@@ -1208,6 +1210,8 @@ async fn anti_loop_notification_and_boot_dead_letter_projection() {
             kind: Kind::Notification,
             locality: Locality::Local,
             access: None,
+            via: None,
+            node: None,
             thread: None,
             topic: None,
             stamp: None,
@@ -1218,16 +1222,16 @@ async fn anti_loop_notification_and_boot_dead_letter_projection() {
         relay: None,
     };
     Messages::new(&store)
-        .insert_with_agents(&notif_msg, Some("a_alice_boot_t1032"), Some("a_bravo_dead_notif_t1032"))
+        .insert_with_agents(&notif_msg, Some("a_alice_boot_t1032"), Some("a_bravo_dead_notif"))
         .await
         .unwrap();
     Inbox::new(&store)
-        .enqueue(&notif_msg.id, &SessionId("s_bravo_dead_notif_t1032".into()))
+        .enqueue(&notif_msg.id, &SessionId("s_bravo_dead_notif".into()))
         .await
         .unwrap();
     state.wake_dm_agent(
         Some("bravo-dead-notif".into()),
-        Some(AgentId("a_bravo_dead_notif_t1032".into())),
+        Some(AgentId("a_bravo_dead_notif".into())),
         "default".into(),
         MessageId("m_notif_attempt0".into()),
     );

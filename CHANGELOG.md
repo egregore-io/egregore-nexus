@@ -2,7 +2,17 @@
 
 ## Unreleased
 
+## [0.3.0]
+### Changed
+
+- Ship the PACT recorder separately. Native npm staging now omits recorder sources by default. See [installation and build pins](docs/distribution.md#optional-pact-recorder).
+
 ### Fixed
+
+- Refresh the tool list when a memory provider reconnects before an existing MCP session opens its event stream.
+- Restore local operator takeover of a session held by an external process.
+
+- Preserve the Rust recorder path during Gateway hook startup so history and recording requests can load.
 
 - Let pending phone downloads drain after the Gateway closes a TLS session.
   Respect tunnel backpressure when timing Lens asset reads.
@@ -17,6 +27,7 @@
 
 ### Added
 
+- Added an isolated six-agent Gateway launch, restart and recording check via `scripts/nexus-sandbox acceptance`.
 - DM recency is available in one read for cross-device agent ordering.
 - Android Lens can complete a fresh owner passkey login in a browser and return
   a single-use, one-minute S256-bound code to the app (T-1302).
@@ -311,7 +322,7 @@
   paste and Enter, native question holds, and Lens-first ordering continue to apply.
 - Hold Linux AGY resurrection until its Secret Service login collection explicitly reports
   unlocked. Unknown/locked readiness retries without consuming startup launch attempts or
-  starving other harnesses; persistent holds notify triage through the canonical bus.
+  starving other harnesses; persistent holds notify the coordinator through the canonical bus.
   Nexus never retrieves credentials, unlocks the collection, or changes AGY settings.
 - On Linux, `nexus daemon stop` verifies ownership of the selected home before
   signalling a process or stopping the user service.

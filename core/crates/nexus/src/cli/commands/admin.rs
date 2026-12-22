@@ -111,10 +111,33 @@ pub enum AdminCmd {
         #[command(subcommand)]
         cmd: AdminDlqCmd,
     },
-    /// Manage your scripts' system identities (list, show, revoke, restore). Operator-only.
-    Scripts {
+    /// Manage your scripts' system identities (list, show, register, revoke, restore). Operator-only.
+    Scripts(crate::cli::commands::admin_scripts::AdminScriptsArgs),
+    /// Read-only inspection of the T-1917 session mint ledger (status, show, chain, verify, lineage). Operator-only.
+    Mint(crate::cli::commands::admin_mint::AdminMintArgs),
+    /// Read-only inspection of T-1241 process-identity policy switches, active session keys,
+    /// and recent `would_deny` / `would_change` audit events. Operator-only.
+    IdentityAudit {
+        /// Maximum number of recent audit events to display.
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Manage the daemon-cached harness model catalog.
+    Catalog {
         #[command(subcommand)]
-        cmd: crate::cli::commands::admin_scripts::ScriptsCmd,
+        cmd: AdminCatalogCmd,
+    },
+}
+
+/// `nexus admin catalog <op>`.
+#[derive(Subcommand, Debug)]
+pub enum AdminCatalogCmd {
+    /// Refresh the cached model catalog for a harness from its installed CLI.
+    Refresh {
+        #[arg(long, default_value = "claude")]
+        harness: String,
+        #[arg(long)]
+        account: Option<String>,
     },
 }
 
@@ -393,7 +416,17 @@ pub async fn run(client: &StoreClient, cmd: AdminCmd, json: bool) -> ExitCode {
         }
         AdminCmd::Dlq { cmd } => run_dlq(client, cmd, json).await,
         // Dispatched by the CLI before a store client is resolved; kept total here.
-        AdminCmd::Scripts { cmd } => crate::cli::commands::admin_scripts::run(cmd, json).await,
+        AdminCmd::Scripts(args) => crate::cli::commands::admin_scripts::run_args(args, json).await,
+        AdminCmd::Mint(args) => crate::cli::commands::admin_mint::run_args(args, json).await,
+        AdminCmd::IdentityAudit { limit } => {
+            crate::cli::commands::admin_scripts::run_identity_audit(limit, json).await
+        }
+        AdminCmd::Catalog { cmd } => match cmd {
+            AdminCatalogCmd::Refresh { harness, account } => {
+                crate::cli::commands::admin_scripts::run_catalog_refresh(harness, account, json)
+                    .await
+            }
+        },
     }
 }
 

@@ -6,6 +6,8 @@
  * with zero direct `gateway.db` file opens.
  */
 
+import { readdirSync } from "node:fs";
+import { join, resolve } from "node:path";
 import type {
   Client,
   InArgs,
@@ -23,6 +25,7 @@ import {
   type PluginSqlParam,
   type PluginSqlStatement,
 } from "./pluginDbClient";
+import { resolveConfiguredGatewayStreamDbFile } from "./streamDb";
 
 const READ_ONLY_SQL_RE = /^\s*(?:select|with|explain|values)\b/i;
 
@@ -118,9 +121,23 @@ function executeResultToResultSet(rowsAffected: number): ResultSet {
   };
 }
 
+export const DEFAULT_PLUGIN_OWNER_LOCK_FILENAME = "gateway-processing-owner.lock";
+
 export interface PluginDbClientAdapterOptions {
   callOptions?: DaemonIpcCallOptions;
   maxRows?: number;
+  /** Authoritative `NEXUS_HOME` backing this adapter (for default owner lock + alias checks). */
+  nexusHome?: string;
+  /** Optional process environment snapshot used to resolve `NEXUS_STREAM_DB_PATH` at creation time. */
+  env?: NodeJS.ProcessEnv;
+  /** Additional known state DB file paths that must never be aliased by an owner lock file. */
+  stateDbPaths?: readonly string[];
+}
+
+export interface PluginDbAdapterMetadata {
+  readonly nexusHome: string | null;
+  readonly defaultOwnerLockPath: string | null;
+  readonly stateDbPaths: readonly string[];
 }
 
 /**
@@ -132,6 +149,119 @@ export interface PluginDbClientAdapterOptions {
  * - `transaction()` buffers writes and commits them atomically via `plugin.db.batch`;
  *   rollback discards buffered writes without touching `nexus.db`.
  */
+const pluginDbAdapterMetadata = new WeakMap<Client, PluginDbAdapterMetadata>();
+const RAW_CLIENT_SYMBOL = Symbol.for("nexus.gateway.projectionRawClient");
+
+/**
+ * Returns adapter metadata (`nexusHome`, default dedicated owner lock path, and known state DB
+ * paths for symlink/inode-alias checks) when `client` (or its wrapped inner client) was created
+ * by `createPluginDbClientAdapter`, or `null` otherwise.
+ */
+export function getPluginDbAdapterMetadata(client: unknown): PluginDbAdapterMetadata | null {
+  let current: unknown = client;
+  const seen = new Set<unknown>();
+  while (current && typeof current === "object" && !seen.has(current)) {
+    const meta = pluginDbAdapterMetadata.get(current as Client);
+    if (meta) return meta;
+    seen.add(current);
+    if (RAW_CLIENT_SYMBOL in current) {
+      current = (current as Record<symbol, unknown>)[RAW_CLIENT_SYMBOL];
+      continue;
+    }
+    break;
+  }
+  return null;
+}
+
+/** Returns true when `client` (or its wrapped inner client) was created by `createPluginDbClientAdapter`. */
+export function isPluginDbClientAdapter(client: unknown): boolean {
+  return getPluginDbAdapterMetadata(client) !== null;
+}
+
+function buildAdapterMetadata(
+  pluginDb: GatewayPluginDbClient,
+  options: PluginDbClientAdapterOptions,
+): PluginDbAdapterMetadata {
+  const rawHome =
+    options.nexusHome?.trim()
+    || (typeof (pluginDb as { configuredNexusHome?: unknown }).configuredNexusHome === "string"
+      ? (pluginDb as { configuredNexusHome: string }).configuredNexusHome.trim()
+      : "");
+  const statePaths = new Set<string>();
+  let nexusHome: string | null = null;
+  let defaultOwnerLockPath: string | null = null;
+  const DB_EXT = "." + "db";
+  const STATE_DB_FILE_RE = /\.(?:db|sqlite3?)$/i;
+  if (rawHome) {
+    nexusHome = resolve(rawHome);
+    defaultOwnerLockPath = join(nexusHome, "gateway", DEFAULT_PLUGIN_OWNER_LOCK_FILENAME);
+    // Refuse aliasing any Core, legacy Gateway, or disposable stream SQLite file (whether or not
+    // it already exists on disk) plus any existing SQLite file in nexusHome / gateway dirs.
+    statePaths.add(join(nexusHome, `nexus${DB_EXT}`));
+    statePaths.add(join(nexusHome, `transport${DB_EXT}`));
+    statePaths.add(join(nexusHome, `gateway${DB_EXT}`));
+    statePaths.add(join(nexusHome, "gateway", `gateway${DB_EXT}`));
+    statePaths.add(join(nexusHome, "gateway", "stream.db"));
+    statePaths.add(join(nexusHome, "gateway-plugin", "stream.db"));
+    for (const dir of [nexusHome, join(nexusHome, "gateway"), join(nexusHome, "gateway-plugin")]) {
+      try {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          if (STATE_DB_FILE_RE.test(entry.name)) {
+            statePaths.add(join(dir, entry.name));
+          }
+        }
+      } catch {
+        // Directory may not exist yet.
+      }
+    }
+  }
+  for (const extra of options.stateDbPaths ?? []) {
+    const trimmed = extra?.trim();
+    if (trimmed) statePaths.add(resolve(trimmed));
+  }
+  const streamEnv = options.env ?? (nexusHome ? process.env : undefined);
+  if (streamEnv) {
+    const configuredStream = resolveConfiguredGatewayStreamDbFile(streamEnv, {
+      nexusHomeFallback: nexusHome,
+      requireExplicitOrHome: true,
+    });
+    if (configuredStream) {
+      statePaths.add(configuredStream);
+    }
+  }
+  return {
+    nexusHome,
+    defaultOwnerLockPath,
+    stateDbPaths: Object.freeze([...statePaths]),
+  };
+}
+
+/**
+ * Collect all authoritative state-DB paths guarded against owner-lock aliasing for a
+ * `PluginDbClientAdapter`, merging adapter creation-time paths with any configured
+ * `NEXUS_STREAM_DB_PATH` / `NEXUS_HOME` resolved from `env` (so custom stream.db locations
+ * outside `nexusHome` are always protected for direct, symlink, and hardlink aliases).
+ */
+export function collectConfiguredAdapterStateDbPaths(
+  adapterMeta: PluginDbAdapterMetadata,
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const paths = new Set<string>(adapterMeta.stateDbPaths);
+  const configuredStream = resolveConfiguredGatewayStreamDbFile(env, {
+    nexusHomeFallback: adapterMeta.nexusHome,
+    requireExplicitOrHome: true,
+  });
+  if (configuredStream) {
+    paths.add(configuredStream);
+  }
+  const rawExplicit = env.NEXUS_STREAM_DB_PATH?.trim();
+  if (rawExplicit && rawExplicit !== ":memory:" && !rawExplicit.startsWith("file::memory:")) {
+    const stripped = rawExplicit.startsWith("file:") ? rawExplicit.slice("file:".length) : rawExplicit;
+    if (stripped) paths.add(resolve(stripped));
+  }
+  return [...paths];
+}
+
 export function createPluginDbClientAdapter(
   pluginDb: GatewayPluginDbClient,
   options: PluginDbClientAdapterOptions = {},
@@ -276,5 +406,6 @@ export function createPluginDbClientAdapter(
     },
   };
 
+  pluginDbAdapterMetadata.set(client, buildAdapterMetadata(pluginDb, options));
   return client;
 }

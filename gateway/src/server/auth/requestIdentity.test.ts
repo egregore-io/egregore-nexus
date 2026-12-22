@@ -522,7 +522,7 @@ it("detects arbitrary x-forwarded-* proxy headers in addition to standard forwar
   expect(hasForwardedProxyHeaders(new Headers({ host: "127.0.0.1:4100" }))).toBe(false);
 });
 
-// Owner 12-10: a system identity (an SDK script) has its own tier. The Gateway must carry it as
+// a system identity (an SDK script) has its own tier. The Gateway must carry it as
 // `system`, never downgrade it to `agent`: the daemon checks the forwarded tier against the
 // registered session and refuses a mismatch.
 it("resolves a local-IPC system identity caller with tier system", async () => {
@@ -558,7 +558,7 @@ it("resolves a local-IPC system identity caller with tier system", async () => {
   expect("caller" in res).toBe(true);
   if (!("caller" in res)) return;
   expect(res.caller).toMatchObject({ agentId: "a_reminder", kind: "app", tier: "system" });
-  // List A (Owner 12-10): observe and control agents, manage threads; never admin.
+  // List A: observe and control agents, manage threads; never admin.
   for (const scope of ["message:send", "message:read", "thread:read", "thread:write", "agent:read", "agent:configure"]) {
     expect(res.caller?.scopes).toContain(scope);
   }

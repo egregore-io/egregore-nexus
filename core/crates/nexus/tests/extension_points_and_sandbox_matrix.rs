@@ -511,18 +511,18 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
     );
 
     // -------------------------------------------------------------------------
-    // 3. Core `mcp.tools` double gating over `plugin.mcp.*` daemon IPC
+    // 3. T-1923 Slice 3: core `mcp.tools` dispatch is Hub/operator-only (grants live solely in Hub)
     // -------------------------------------------------------------------------
-    // Ungranted agent sees ZERO tools and gets FORBIDDEN on call!
-    let list_ungranted = daemon_ipc::handle_request(
+    // Direct agent calls on `plugin.mcp.*` MUST be refused (no Hub-grant bypass over daemon-ipc)!
+    let list_agent_direct = daemon_ipc::handle_request(
         &state,
         "test-s4-tok",
         ipc_query("plugin.mcp.list_tools", json!({}), Some(agent_caller("a_agent1"))),
     )
     .await;
-    assert_eq!(list_ungranted.result.unwrap()["tools"], json!([]));
+    assert_eq!(list_agent_direct.error.unwrap().code, codes::FORBIDDEN);
 
-    let call_ungranted = daemon_ipc::handle_request(
+    let call_agent_direct = daemon_ipc::handle_request(
         &state,
         "test-s4-tok",
         ipc_query(
@@ -532,9 +532,8 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
         ),
     )
     .await;
-    assert_eq!(call_ungranted.error.unwrap().code, codes::FORBIDDEN);
+    assert_eq!(call_agent_direct.error.unwrap().code, codes::FORBIDDEN);
 
-    // Agent CANNOT self-grant or spoof forAgentId!
     let self_grant = daemon_ipc::handle_request(
         &state,
         "test-s4-tok",
@@ -547,36 +546,16 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
     .await;
     assert_eq!(self_grant.error.unwrap().code, codes::FORBIDDEN);
 
-    let spoof_agent = daemon_ipc::handle_request(
+    // Hub / strict local operator calls `plugin.mcp.list_tools` with `forAgentId` -> sees
+    // `demo__echo` (and NEVER `spoofed_tool`, blocked by toolPrefix!)
+    let list_granted = daemon_ipc::handle_request(
         &state,
         "test-s4-tok",
         ipc_query(
             "plugin.mcp.list_tools",
-            json!({ "forAgentId": "a_other" }),
-            Some(agent_caller("a_agent1")),
-        ),
-    )
-    .await;
-    assert_eq!(spoof_agent.error.unwrap().code, codes::FORBIDDEN);
-
-    // Operator grants `demo__*` to `a_agent1` LIVE!
-    let grant_ok = daemon_ipc::handle_request(
-        &state,
-        "test-s4-tok",
-        ipc_query(
-            "plugin.mcp.grant",
-            json!({ "principal": "a_agent1", "toolPattern": "demo__*", "effect": "allow" }),
+            json!({ "forAgentId": "a_agent1" }),
             Some(local_operator_caller()),
         ),
-    )
-    .await;
-    assert!(grant_ok.error.is_none());
-
-    // Now `a_agent1` sees `demo__echo` (and NEVER `spoofed_tool`, blocked by toolPrefix!)
-    let list_granted = daemon_ipc::handle_request(
-        &state,
-        "test-s4-tok",
-        ipc_query("plugin.mcp.list_tools", json!({}), Some(agent_caller("a_agent1"))),
     )
     .await;
     let tools = list_granted.result.unwrap()["tools"].as_array().unwrap().clone();
@@ -590,8 +569,8 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
         "test-s4-tok",
         ipc_query(
             "plugin.mcp.call_tool",
-            json!({ "tool": "demo__echo", "arguments": { "n": 1 } }),
-            Some(agent_caller("a_agent1")),
+            json!({ "tool": "demo__echo", "arguments": { "n": 1 }, "forAgentId": "a_agent1" }),
+            Some(local_operator_caller()),
         ),
     )
     .await;
@@ -604,8 +583,8 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
         "test-s4-tok",
         ipc_query(
             "plugin.mcp.call_tool",
-            json!({ "tool": "demo__echo", "arguments": { "n": 2 } }),
-            Some(agent_caller("a_agent1")),
+            json!({ "tool": "demo__echo", "arguments": { "n": 2 }, "forAgentId": "a_agent1" }),
+            Some(local_operator_caller()),
         ),
     )
     .await;
@@ -614,44 +593,6 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
         worker_pid_1,
         "persistent worker should reuse the same child process across calls"
     );
-
-    // Deny beats allow!
-    daemon_ipc::handle_request(
-        &state,
-        "test-s4-tok",
-        ipc_query(
-            "plugin.mcp.grant",
-            json!({ "principal": "a_agent1", "toolPattern": "demo__echo", "effect": "deny" }),
-            Some(local_operator_caller()),
-        ),
-    )
-    .await;
-    let list_denied = daemon_ipc::handle_request(
-        &state,
-        "test-s4-tok",
-        ipc_query("plugin.mcp.list_tools", json!({}), Some(agent_caller("a_agent1"))),
-    )
-    .await;
-    assert_eq!(list_denied.result.unwrap()["tools"], json!([]));
-
-    // Remove deny rule -> immediately visible again!
-    daemon_ipc::handle_request(
-        &state,
-        "test-s4-tok",
-        ipc_query(
-            "plugin.mcp.revoke",
-            json!({ "principal": "a_agent1", "toolPattern": "demo__echo" }),
-            Some(local_operator_caller()),
-        ),
-    )
-    .await;
-    let list_back = daemon_ipc::handle_request(
-        &state,
-        "test-s4-tok",
-        ipc_query("plugin.mcp.list_tools", json!({}), Some(agent_caller("a_agent1"))),
-    )
-    .await;
-    assert_eq!(list_back.result.unwrap()["tools"].as_array().unwrap().len(), 1);
 
     // Hot-disable `ref-a` -> tool IMMEDIATELY disappears & call fails WITHOUT daemon restart!
     state
@@ -662,7 +603,11 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
     let list_after_dis = daemon_ipc::handle_request(
         &state,
         "test-s4-tok",
-        ipc_query("plugin.mcp.list_tools", json!({}), Some(agent_caller("a_agent1"))),
+        ipc_query(
+            "plugin.mcp.list_tools",
+            json!({ "forAgentId": "a_agent1" }),
+            Some(local_operator_caller()),
+        ),
     )
     .await;
     assert_eq!(list_after_dis.result.unwrap()["tools"], json!([]));
@@ -671,8 +616,8 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
         "test-s4-tok",
         ipc_query(
             "plugin.mcp.call_tool",
-            json!({ "tool": "demo__echo", "arguments": {} }),
-            Some(agent_caller("a_agent1")),
+            json!({ "tool": "demo__echo", "arguments": {}, "forAgentId": "a_agent1" }),
+            Some(local_operator_caller()),
         ),
     )
     .await;
@@ -689,8 +634,8 @@ async fn zero_plugin_noop_all_7_points_mcp_double_gating_and_isolation() {
         "test-s4-tok",
         ipc_query(
             "plugin.mcp.call_tool",
-            json!({ "tool": "demo__echo", "arguments": { "n": 3 } }),
-            Some(agent_caller("a_agent1")),
+            json!({ "tool": "demo__echo", "arguments": { "n": 3 }, "forAgentId": "a_agent1" }),
+            Some(local_operator_caller()),
         ),
     )
     .await;

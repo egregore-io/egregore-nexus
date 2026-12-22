@@ -211,10 +211,12 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         logs_db = %nexus_store::nexus_logs_db_path(&lifecycle_paths.home).display(),
         "Nexus daemon starting with unified logs.db sink"
     );
+    let mut daemon_binary_changed = false;
     if let Ok(exe_path) = std::env::current_exe() {
         let (snap, changed_prev) =
             nexus_common::check_and_record_binary_snapshot(&logs_dir, "nexus", &exe_path);
         if let Some(prev) = changed_prev {
+            daemon_binary_changed = true;
             tracing::warn!(
                 target: nexus_common::STRUCTURED_EVENT_TARGET,
                 event = "daemon.binary.changed",
@@ -282,6 +284,12 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     // Opening the daemon store applies the identity/continuity schema and creates a fresh anonymous
     // transport database. No second process opens either authority directly.
     let store = Arc::new(nexus::daemon::lifecycle::open_daemon_owned_store(&config).await?);
+    // Hard cross-NEXUS_HOME isolation guard (T-1943): refuse startup BEFORE reaping PIDs,
+    // advancing core_epoch, supervising proxy, or reviving sessions if this DB holds un-scrubbed
+    // state belonging to another NEXUS_HOME.
+    nexus::daemon::home_isolation::enforce_daemon_home_isolation(&store, &lifecycle_paths.home)
+        .await
+        .map_err(std::io::Error::other)?;
     let _retention_watch = nexus_store::delivery_retention::watch(
         &store,
         lifecycle_paths.home.join("retention.json"),
@@ -303,6 +311,11 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     DaemonState::new(&store)
         .set_boot_epoch(&boot_epoch, now())
         .await?;
+    if daemon_binary_changed {
+        DaemonState::new(&store)
+            .set_upgrade_boot_epoch(&boot_epoch, now())
+            .await?;
+    }
     tracing::info!(%boot_epoch, "nexus daemon boot epoch recorded");
 
     let gateway_stream =
@@ -383,6 +396,40 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
     }
     tracing::info!("nexus daemon runtime identity directory restored");
     nexus_store::repos::daemon_state::recover_prompt_receipts(&state.store).await?;
+    if let Err(error) = nexus::daemon::workspace_cwd::migrate_legacy_workspace_cwds(
+        &state.store,
+        state.nexus_home_path(),
+        None,
+    )
+    .await
+    {
+        tracing::warn!(
+            target: "nexus::boot",
+            %error,
+            "T-1865 legacy workspace cwd migration failed; continuing without modifying legacy rows"
+        );
+    }
+    match nexus_harness_codex::storage::CodexRuntimeStateRepo::new(&state.store)
+        .migrate_legacy_synthetic_codex_homes(state.nexus_home_path())
+        .await
+    {
+        Ok(migrated) if migrated > 0 => {
+            tracing::info!(
+                target: "nexus::boot",
+                event = "codex.synthetic_home_migration.complete",
+                migrated,
+                "migrated legacy synthetic CODEX_HOME rows off runtime/codex-sessions (old dirs left on disk)"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(
+                target: "nexus::boot",
+                %error,
+                "legacy synthetic CODEX_HOME migration failed; continuing without deleting legacy dirs"
+            );
+        }
+    }
     let daemon_ipc = nexus::daemon::daemon_ipc::spawn_daemon_ipc(
         state.clone(),
         boot_epoch.clone(),
@@ -397,6 +444,35 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         endpoint = %daemon_ipc.endpoint().path.display(),
         "nexus daemon local IPC running"
     );
+    // Idempotent, resumable, read-only `.70 -> .71` Core message history backfill
+    // (`core_thread_messages`, `core_non_thread_messages`, `core_delivery_receipts`) before
+    // plugin boot reconciliation and Gateway startup; leaves legacy store untouched for rollback.
+    let legacy_history_path =
+        nexus::cli::plugin_registry::legacy_gateway_store_path(state.nexus_home_path());
+    match nexus_store::repos::thread_import::import_legacy_gateway_history_if_present(
+        &state.store,
+        &legacy_history_path,
+    )
+    .await
+    {
+        Ok(report) if !report.already_imported && report.legacy_present => {
+            tracing::info!(
+                threads = report.threads_verified,
+                non_threads = report.non_threads_verified,
+                receipts = report.receipts_verified,
+                by_kind = ?report.by_kind,
+                "imported legacy message history into nexus.db"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::error!(
+                error = %error,
+                "failed importing legacy message history into nexus.db"
+            );
+            return Err(error.into());
+        }
+    }
     match nexus::cli::plugin_registry::ensure_bundled_plugins_registered(
         state.nexus_home_path(),
         None,
@@ -415,37 +491,38 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
-    // Reconcile enabled/bundled plugins AFTER `daemon_ipc` is bound and bundled plugins are
-    // registered so any unmigrated storage-declaring plugin runs its `onEnable` migration over the
-    // live Unix socket and newly bundled plugins activate immediately without a second restart.
-    match state.plugin_manager.boot_reconcile().await {
-        Ok(report) => {
-            tracing::info!(
-                loaded = ?report.loaded_plugins,
-                migrated = ?report.migrated_plugins,
-                skipped = report.skipped_plugins.len(),
-                cleared_volatile_rows = report.cleared_volatile_rows,
-                "post-IPC plugin boot reconciliation complete"
-            );
-        }
-        Err(error) => {
-            tracing::warn!(
-                error = %error.message,
-                "post-IPC plugin boot reconciliation encountered an error"
-            );
-        }
+    // Fast pre-migration reconcile (<5ms, zero `on-enable` hooks) so any newly bundled `proxy`
+    // plugin and its `NEXUS_PLUGIN_DB_TOKEN` are active immediately and `nexus-proxy` can start
+    // BEFORE slow plugin `on-enable` hooks (such as `gateway`).
+    if let Err(error) = state.plugin_manager.boot_reconcile_without_migrations().await {
+        tracing::warn!(
+            error = %error.message,
+            "pre-proxy plugin reconcile encountered an error"
+        );
     }
-    // Release the independent plugin migration barrier now that post-IPC `boot_reconcile()` has
-    // completed (unblocking startup revive, launches, and plugin dispatches even when proxy is off).
-    drop(plugin_boot_migrations_guard);
-    // Proxy readiness (`state.plugin_runtime.set_proxy_routing_endpoint`) is driven solely by
-    // `proxy_control::supervisor::run_supervisor_loop` (set on ready + restart rebind; cleared on
-    // unsafe_ancestor, spawn_failed, start_unhealthy, unexpected exit, and shutdown).
-    let proxy_supervisor =
+    // One-time T-1926 upgrade binding parity via the enabled accounts.provider plugin API
+    // (before proxy/agent launch so no agent silently switches Antigravity accounts on upgrade).
+    if let Err(error) =
+        nexus::daemon::account_launch::reconcile_upgrade_binding_parity_via_provider(
+            state.nexus_home_path(),
+            &state.store,
+        )
+        .await
+    {
+        tracing::warn!(
+            %error,
+            "T-1926 upgrade binding parity reconcile via accounts.provider encountered an error"
+        );
+    }
+    // Start the proxy supervisor BEFORE slow plugin `on-enable` hooks and run `boot_reconcile()`
+    // concurrently with initial proxy readiness so a slow `gateway` `on-enable` hook never blocks
+    // proxy startup or triggers headed-session respawns on binary upgrade (8.3.71.1).
+    let proxy_boot_fut = async {
+        let _settle_guard = proxy_boot_guard;
         match nexus::daemon::proxy_control::supervisor::spawn_proxy_supervisor(state.clone()).await
         {
             Ok(Some(mut handle)) => {
-                let ready = handle.wait_initial_ready(Duration::from_secs(5)).await;
+                let ready = handle.wait_initial_ready(Duration::from_secs(10)).await;
                 tracing::info!(
                     target: "nexus::proxy",
                     ready = ready.is_ok(),
@@ -465,10 +542,39 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
                 );
                 None
             }
-        };
-    // Release boot adoption and startup revive now that the proxy supervisor has settled (T-1683),
-    // and start the command worker after proxy readiness so queued launch commands also route cleanly.
-    drop(proxy_boot_guard);
+        }
+    };
+    let plugin_reconcile_fut = async {
+        let _migrations_guard = plugin_boot_migrations_guard;
+        match state.plugin_manager.boot_reconcile().await {
+            Ok(report) => {
+                tracing::info!(
+                    loaded = ?report.loaded_plugins,
+                    migrated = ?report.migrated_plugins,
+                    skipped = report.skipped_plugins.len(),
+                    cleared_volatile_rows = report.cleared_volatile_rows,
+                    "post-IPC plugin boot reconciliation complete"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error.message,
+                    "post-IPC plugin boot reconciliation encountered an error"
+                );
+            }
+        }
+    };
+    let (proxy_supervisor, ()) = tokio::join!(proxy_boot_fut, plugin_reconcile_fut);
+    // T-1923 Slice 3: trigger idempotent one-time MCP Hub grant migration (`AllowLocal -> explicit
+    // local * Allow + DenyAll in Log-Only mode`) asynchronously without blocking daemon startup.
+    {
+        let migration_state = state.clone();
+        tokio::spawn(async move {
+            migration_state
+                .migrate_mcp_hub_grants_to_deny_all_log_only()
+                .await;
+        });
+    }
     let command_worker = nexus::daemon::command_worker::spawn(state.clone());
     tracing::info!("nexus daemon command worker running");
 

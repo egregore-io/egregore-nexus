@@ -7,6 +7,7 @@ import type {
   HookInvocation,
 } from "./eventAdapter";
 import { HOOK_PROTOCOL } from "./eventAdapter";
+import { hookMatchesMessage } from "./manifest";
 import type { HookManifest, HookRegistrySnapshot } from "./types";
 
 export interface HookRunner {
@@ -33,6 +34,7 @@ export class HookRunnerFailure extends Error {
 export interface HookRunContext {
   evaluationId: string;
   messageId: string;
+  excludeHookIds?: readonly string[];
 }
 
 export interface HookPipelineObserver {
@@ -107,18 +109,27 @@ export class HookEngine {
     context?: HookRunContext,
   ): Promise<Output> {
     const snapshot = this.#snapshot();
-    const hooks = snapshot.hooks.filter((hook) => hook.enabled && hook.event === adapter.event);
+    const eventHooks = snapshot.hooks.filter((hook) => hook.enabled && hook.event === adapter.event);
+    const excluded = context?.excludeHookIds?.length ? new Set(context.excludeHookIds) : undefined;
+    const eligibleHooks = excluded
+      ? eventHooks.filter((hook) => !excluded.has(hook.id))
+      : eventHooks;
     let state = adapter.initial(input);
+    const initialPayload = adapter.payload(state);
+    const initialMessage = (initialPayload.message ?? undefined) as HookMessage | undefined;
+    const hooks = eligibleHooks.filter((hook) => hookMatchesMessage(hook, initialMessage));
+    if (eventHooks.length > 0 && hooks.length === 0) {
+      return adapter.finish(state);
+    }
     let generation = snapshot.generation;
     let runContext = context;
 
     if (context && this.#observer) {
-      const payload = adapter.payload(state);
       const checkpoint = await this.#observer.begin({
         context,
         event: adapter.event,
         generation: snapshot.generation,
-        originalMessage: (payload.message ?? {}) as HookMessage,
+        originalMessage: (initialPayload.message ?? {}) as HookMessage,
         startedAt: this.#now(),
       });
       if (checkpoint?.context) runContext = checkpoint.context;
