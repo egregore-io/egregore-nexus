@@ -3041,37 +3041,92 @@ fn is_valid_gateway_package_dir(dir: &Path) -> bool {
             .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
 }
 
-fn gateway_package_dir_from_script(script: &Path) -> Option<PathBuf> {
+fn gateway_package_dir_from_script_with_tried(
+    script: &Path,
+    tried: &mut Vec<PathBuf>,
+) -> Option<PathBuf> {
     let resolved = fs::canonicalize(script).unwrap_or_else(|_| script.to_path_buf());
-    let parent = resolved.parent()?;
-    let root = parent.parent()?;
-    if is_valid_gateway_package_dir(root) {
-        return Some(root.to_path_buf());
+
+    // 1. If the launcher is a Windows npm `.cmd`/`.bat` shim, unwrap its relative target first.
+    if nexus_harness_core::is_windows_batch_shim(&resolved) {
+        if let Some(target) = nexus_harness_core::unwrap_npm_cmd_shim_target(&resolved) {
+            if let Some(found) = gateway_package_dir_from_script_with_tried(&target, tried) {
+                return Some(found);
+            }
+        }
     }
-    let nested = root
-        .join("node_modules")
-        .join("@egregore")
-        .join("nexus-gateway");
-    if is_valid_gateway_package_dir(&nested) {
-        return Some(fs::canonicalize(&nested).unwrap_or(nested));
+
+    let mut check_candidate = |candidate: PathBuf| -> Option<PathBuf> {
+        if is_valid_gateway_package_dir(&candidate) {
+            return Some(fs::canonicalize(&candidate).unwrap_or(candidate));
+        }
+        tried.push(candidate);
+        None
+    };
+
+    let parent = resolved.parent()?;
+    // 2. Windows npm global prefix layout: `<prefix>\nexus-gateway.cmd` sits directly in
+    //    `<prefix>` alongside `<prefix>\node_modules\@egregore\nexus-gateway`.
+    if let Some(found) = check_candidate(
+        parent
+            .join("node_modules")
+            .join("@egregore")
+            .join("nexus-gateway"),
+    ) {
+        return Some(found);
+    }
+    if let Some(found) = check_candidate(
+        parent
+            .join("node_modules")
+            .join("@egregore")
+            .join("nexus")
+            .join("node_modules")
+            .join("@egregore")
+            .join("nexus-gateway"),
+    ) {
+        return Some(found);
+    }
+
+    // 3. Unix symlink / package-local layout: `<root>/bin/nexus-gateway.mjs` or
+    //    `<root>/scripts/nexus-gateway.mjs` -> `root = parent.parent()`.
+    let root = parent.parent()?;
+    if let Some(found) = check_candidate(root.to_path_buf()) {
+        return Some(found);
+    }
+    if let Some(found) = check_candidate(
+        root.join("node_modules")
+            .join("@egregore")
+            .join("nexus-gateway"),
+    ) {
+        return Some(found);
     }
     None
 }
 
-/// Discover the installed Gateway package directory for plugin auto-registration on daemon boot:
+#[cfg_attr(not(test), allow(dead_code))]
+fn gateway_package_dir_from_script(script: &Path) -> Option<PathBuf> {
+    let mut tried = Vec::new();
+    gateway_package_dir_from_script_with_tried(script, &mut tried)
+}
+
+/// Discover the installed Gateway package directory for plugin auto-registration on daemon boot,
+/// returning either the validated directory or the ordered list of candidate paths tried:
 /// 1. `NEXUS_GATEWAY_PACKAGE_DIR` (explicit override for tests/rehearsals)
-/// 2. `<runtime>/gateway` sibling of `<runtime>/bin/nexus` (standard `.71` packaged layout)
-/// 3. Installed launcher from `resolve_installed_gateway()` (`NEXUS_GATEWAY_BIN`, `PATH`, checkout)
-pub(crate) fn resolve_installed_gateway_package_dir() -> Option<PathBuf> {
+/// 2. `<runtime>/gateway` sibling of `<runtime>/bin/nexus` (standard packaged layout)
+/// 3. Sibling `@egregore/nexus-gateway` relative to `current_exe()` in npm `node_modules`
+/// 4. Installed launcher from `resolve_installed_gateway()` (`NEXUS_GATEWAY_BIN`, `PATH`, checkout)
+pub(crate) fn resolve_installed_gateway_package_dir_detailed() -> Result<PathBuf, Vec<PathBuf>> {
+    let mut tried = Vec::new();
     if let Ok(raw) = std::env::var("NEXUS_GATEWAY_PACKAGE_DIR") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             let explicit = PathBuf::from(trimmed);
             let canonical = fs::canonicalize(&explicit).unwrap_or(explicit);
             if is_valid_gateway_package_dir(&canonical) {
-                return Some(canonical);
+                return Ok(canonical);
             }
-            return None;
+            tried.push(canonical);
+            return Err(tried);
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -3079,21 +3134,47 @@ pub(crate) fn resolve_installed_gateway_package_dir() -> Option<PathBuf> {
         if let Some(runtime_root) = canonical.parent().and_then(Path::parent) {
             let sibling_gateway = runtime_root.join("gateway");
             if is_valid_gateway_package_dir(&sibling_gateway) {
-                return Some(fs::canonicalize(&sibling_gateway).unwrap_or(sibling_gateway));
+                return Ok(fs::canonicalize(&sibling_gateway).unwrap_or(sibling_gateway));
+            }
+            tried.push(sibling_gateway);
+        }
+        // Walk up to an `@egregore` npm scope directory (e.g. `node_modules/@egregore/nexus-cli*`)
+        // and check sibling `nexus-gateway`.
+        for ancestor in canonical.ancestors() {
+            if ancestor
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "@egregore")
+            {
+                let sibling = ancestor.join("nexus-gateway");
+                if is_valid_gateway_package_dir(&sibling) {
+                    return Ok(fs::canonicalize(&sibling).unwrap_or(sibling));
+                }
+                tried.push(sibling);
+                break;
             }
         }
     }
     if let Ok(installation) = crate::gateway_lifecycle::resolve_installed_gateway() {
         if let Some(first_arg) = installation.args.first() {
-            if let Some(dir) = gateway_package_dir_from_script(Path::new(first_arg)) {
-                return Some(dir);
+            if let Some(dir) =
+                gateway_package_dir_from_script_with_tried(Path::new(first_arg), &mut tried)
+            {
+                return Ok(dir);
             }
         }
-        if let Some(dir) = gateway_package_dir_from_script(&installation.executable) {
-            return Some(dir);
+        if let Some(dir) =
+            gateway_package_dir_from_script_with_tried(&installation.executable, &mut tried)
+        {
+            return Ok(dir);
         }
     }
-    None
+    Err(tried)
+}
+
+/// Convenience wrapper returning `Option<PathBuf>` for callers that only need the resolved path.
+pub(crate) fn resolve_installed_gateway_package_dir() -> Option<PathBuf> {
+    resolve_installed_gateway_package_dir_detailed().ok()
 }
 
 /// Auto-register or refresh the installed `@egregore/nexus-gateway` package as a verified v2
@@ -3105,8 +3186,25 @@ pub(crate) fn resolve_installed_gateway_package_dir() -> Option<PathBuf> {
 fn ensure_installed_gateway_plugin_registered(
     nexus_home: &Path,
 ) -> Result<Option<String>, ContractError> {
-    let Some(pkg_dir) = resolve_installed_gateway_package_dir() else {
-        return Ok(None);
+    let pkg_dir = match resolve_installed_gateway_package_dir_detailed() {
+        Ok(dir) => dir,
+        Err(tried) => {
+            let paths = if tried.is_empty() {
+                "(no candidate paths found; nexus-gateway not on PATH and NEXUS_GATEWAY_PACKAGE_DIR unset)".to_string()
+            } else {
+                tried
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            tracing::error!(
+                target: "nexus::plugins",
+                tried_paths = %paths,
+                "could not locate @egregore/nexus-gateway package for plugin auto-registration; tried: {paths}"
+            );
+            return Ok(None);
+        }
     };
     let manifest_path = if pkg_dir.join(PLUGIN_MANIFEST_FILENAME).is_file() {
         pkg_dir.join(PLUGIN_MANIFEST_FILENAME)
@@ -3534,5 +3632,83 @@ mod tests {
         let win_b = mcp_hub_ipc_endpoint_path_for_platform(Path::new("c:/users/dev/.nexus/mcp-hub/"), true);
         assert_eq!(win_a, expected_win);
         assert_eq!(win_b, expected_win);
+    }
+
+    fn seed_valid_gateway_pkg(pkg_dir: &Path) {
+        fs::create_dir_all(pkg_dir.join("scripts")).unwrap();
+        fs::create_dir_all(pkg_dir.join("dist-gateway")).unwrap();
+        fs::write(pkg_dir.join("scripts").join("nexus-gateway.mjs"), "// gw\n").unwrap();
+        fs::write(pkg_dir.join("dist-gateway").join("headless.mjs"), "// headless\n").unwrap();
+        fs::write(pkg_dir.join("nexus-plugin.json.template"), "{}\n").unwrap();
+    }
+
+    #[test]
+    fn gateway_package_dir_from_script_handles_unix_symlink_and_windows_cmd_prefix() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Windows npm global prefix layout: `<prefix>/nexus-gateway.cmd` alongside
+        //    `<prefix>/node_modules/@egregore/nexus-gateway`.
+        let win_prefix = tmp.path().join("win-npm");
+        let win_gw = win_prefix
+            .join("node_modules")
+            .join("@egregore")
+            .join("nexus-gateway");
+        seed_valid_gateway_pkg(&win_gw);
+        let win_cmd = win_prefix.join("nexus-gateway.cmd");
+        fs::write(
+            &win_cmd,
+            "@ECHO off\r\n\"%~dp0\\node_modules\\@egregore\\nexus-gateway\\scripts\\nexus-gateway.mjs\" %*\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            gateway_package_dir_from_script(&win_cmd),
+            Some(fs::canonicalize(&win_gw).unwrap())
+        );
+
+        // Also works when `.cmd` shim body does not reference node_modules directly (prefix lookup).
+        let win_cmd_plain = win_prefix.join("nexus-gateway-plain.cmd");
+        fs::write(&win_cmd_plain, "@ECHO off\r\necho gw\r\n").unwrap();
+        assert_eq!(
+            gateway_package_dir_from_script(&win_cmd_plain),
+            Some(fs::canonicalize(&win_gw).unwrap())
+        );
+
+        // 2. Unix symlink layout: `<prefix>/bin/nexus-gateway` -> `<prefix>/lib/node_modules/@egregore/nexus/bin/nexus-gateway.mjs`
+        #[cfg(unix)]
+        {
+            let unix_prefix = tmp.path().join("unix-npm");
+            let unix_nexus_pkg = unix_prefix
+                .join("lib")
+                .join("node_modules")
+                .join("@egregore")
+                .join("nexus");
+            let unix_gw = unix_nexus_pkg
+                .join("node_modules")
+                .join("@egregore")
+                .join("nexus-gateway");
+            seed_valid_gateway_pkg(&unix_gw);
+            fs::create_dir_all(unix_nexus_pkg.join("bin")).unwrap();
+            let target_script = unix_nexus_pkg.join("bin").join("nexus-gateway.mjs");
+            fs::write(&target_script, "#!/usr/bin/env node\n").unwrap();
+            fs::create_dir_all(unix_prefix.join("bin")).unwrap();
+            let symlink = unix_prefix.join("bin").join("nexus-gateway");
+            std::os::unix::fs::symlink(&target_script, &symlink).unwrap();
+            assert_eq!(
+                gateway_package_dir_from_script(&symlink),
+                Some(fs::canonicalize(&unix_gw).unwrap())
+            );
+        }
+
+        // 3. Missing layout records tried candidate paths rather than silently returning empty.
+        let empty_dir = tmp.path().join("empty").join("bin");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let missing_launcher = empty_dir.join("nexus-gateway.cmd");
+        fs::write(&missing_launcher, "@ECHO off\r\n").unwrap();
+        let mut tried = Vec::new();
+        assert_eq!(
+            gateway_package_dir_from_script_with_tried(&missing_launcher, &mut tried),
+            None
+        );
+        assert!(!tried.is_empty(), "must record candidate paths tried");
     }
 }

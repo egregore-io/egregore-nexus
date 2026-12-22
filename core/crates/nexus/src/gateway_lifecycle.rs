@@ -423,8 +423,25 @@ impl GatewayBackend for SystemGatewayBackend {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        let registration_hint =
+            if let Err(tried) = crate::cli::plugin_registry::resolve_installed_gateway_package_dir_detailed() {
+                let paths = if tried.is_empty() {
+                    "no candidate paths found".to_string()
+                } else {
+                    tried
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                format!(
+                    "; Gateway package could not be located for plugin registration (tried: {paths})"
+                )
+            } else {
+                String::new()
+            };
         Err(GatewayLifecycleError::lifecycle(format!(
-            "gateway did not become healthy; inspect {}",
+            "gateway did not become healthy{registration_hint}; inspect {}",
             self.paths.log.display()
         )))
     }
