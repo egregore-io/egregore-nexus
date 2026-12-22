@@ -524,13 +524,44 @@ async fn call_daemon_endpoint(
     read_response_frame(&mut stream).await
 }
 
+#[allow(dead_code)]
+const WINDOWS_ERROR_PIPE_BUSY: i32 = 231;
+#[allow(dead_code)]
+const WINDOWS_PIPE_BUSY_RETRY_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+#[allow(dead_code)]
+const WINDOWS_PIPE_BUSY_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+
+#[allow(dead_code)]
+fn should_retry_windows_pipe_busy(
+    raw_os_error: Option<i32>,
+    elapsed: std::time::Duration,
+    budget: std::time::Duration,
+) -> bool {
+    raw_os_error == Some(WINDOWS_ERROR_PIPE_BUSY) && elapsed < budget
+}
+
 #[cfg(windows)]
 async fn call_daemon_endpoint(
     endpoint: &DaemonIpcEndpoint,
     request: &DaemonIpcWireRequest,
 ) -> std::io::Result<DaemonIpcResponse> {
     use tokio::net::windows::named_pipe::ClientOptions;
-    let mut pipe = ClientOptions::new().open(&endpoint.path)?;
+    let started = tokio::time::Instant::now();
+    let mut pipe = loop {
+        match ClientOptions::new().open(&endpoint.path) {
+            Ok(client) => break client,
+            Err(err)
+                if should_retry_windows_pipe_busy(
+                    err.raw_os_error(),
+                    started.elapsed(),
+                    WINDOWS_PIPE_BUSY_RETRY_BUDGET,
+                ) =>
+            {
+                tokio::time::sleep(WINDOWS_PIPE_BUSY_RETRY_INTERVAL).await;
+            }
+            Err(err) => return Err(err),
+        }
+    };
     write_json_frame(&mut pipe, request).await?;
     read_response_frame(&mut pipe).await
 }
@@ -6038,5 +6069,35 @@ mod ipc_log_summary_tests {
         assert_eq!(flush.window_secs, IPC_SUMMARY_FLUSH_INTERVAL.as_secs());
         assert!(flush.operations.contains("_other=5 (max=3ms)"));
         assert!(flush.operations.contains("op.0=2 (max=12ms)"));
+    }
+
+    #[test]
+    fn windows_pipe_busy_retry_predicate_respects_error_code_and_budget() {
+        let budget = WINDOWS_PIPE_BUSY_RETRY_BUDGET;
+        assert!(should_retry_windows_pipe_busy(
+            Some(WINDOWS_ERROR_PIPE_BUSY),
+            std::time::Duration::from_millis(0),
+            budget,
+        ));
+        assert!(should_retry_windows_pipe_busy(
+            Some(WINDOWS_ERROR_PIPE_BUSY),
+            budget - std::time::Duration::from_millis(1),
+            budget,
+        ));
+        assert!(!should_retry_windows_pipe_busy(
+            Some(WINDOWS_ERROR_PIPE_BUSY),
+            budget,
+            budget,
+        ));
+        assert!(!should_retry_windows_pipe_busy(
+            Some(2), // ERROR_FILE_NOT_FOUND
+            std::time::Duration::from_millis(0),
+            budget,
+        ));
+        assert!(!should_retry_windows_pipe_busy(
+            None,
+            std::time::Duration::from_millis(0),
+            budget,
+        ));
     }
 }

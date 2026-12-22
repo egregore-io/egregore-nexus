@@ -1,4 +1,5 @@
 import net from "node:net";
+import { connectLocalIpcSocket } from "../daemon/pipeConnect";
 import { TextDecoder } from "node:util";
 import type { DaemonIpcRequest } from "../daemon/ipc";
 import { parseAcpWire } from "./wire";
@@ -64,7 +65,14 @@ export async function connectAcpChannel(
   if (!Number.isSafeInteger(backpressureTimeoutMs) || backpressureTimeoutMs <= 0 || backpressureTimeoutMs > MAX_BACKPRESSURE_TIMEOUT_MS) throw new AcpChannelError("invalid_ack");
   // What was sent decides what the ACK must prove; there is no reopen without the field.
   const seam = request.call.mode === "query" && (request.call.params as Record<string, unknown> | null)?.[ACP_SEAM_OPEN_FIELD] === true;
-  const socket = net.createConnection({ path: endpoint });
+  let socket: net.Socket;
+  try {
+    socket = await connectLocalIpcSocket(endpoint, { timeoutMs, signal });
+  } catch (error) {
+    if (signal?.aborted) throw new AcpChannelError("aborted");
+    if ((error as NodeJS.ErrnoException)?.code === "ETIMEDOUT") throw new AcpChannelError("timeout");
+    throw new AcpChannelError("unavailable");
+  }
   let closed = false; let failure: AcpChannelError | undefined;
   let opened = false; let profile!: AcpChannelProfile;
   let openResolve!: () => void; let openReject!: (error: Error) => void;
@@ -260,15 +268,16 @@ export async function connectAcpChannel(
     stop();
     closeResolve();
   });
-  socket.once("connect", () => {
-    if (closed) return;
-    const raw = Buffer.from(JSON.stringify(request));
-    if (raw.length > ACK_BYTES) { stop(new AcpChannelError("invalid_ack")); return; }
-    const bytes = Buffer.allocUnsafe(raw.length + 4); bytes.writeUInt32BE(raw.length); raw.copy(bytes, 4);
-    socket.write(bytes, error => { if (error) stop(new AcpChannelError("unavailable")); });
-  });
   timer = setTimeout(() => stop(new AcpChannelError("timeout")), timeoutMs);
   signal?.addEventListener("abort", abort, { once: true }); if (signal?.aborted) abort();
+  if (!closed) {
+    const raw = Buffer.from(JSON.stringify(request));
+    if (raw.length > ACK_BYTES) { stop(new AcpChannelError("invalid_ack")); }
+    else {
+      const bytes = Buffer.allocUnsafe(raw.length + 4); bytes.writeUInt32BE(raw.length); raw.copy(bytes, 4);
+      socket.write(bytes, error => { if (error) stop(new AcpChannelError("unavailable")); });
+    }
+  }
   try { await ready; if (failure) throw failure; return channel; }
   catch (error) { await joined; throw error; }
 }

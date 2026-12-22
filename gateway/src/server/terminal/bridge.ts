@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import net, { type Socket } from "node:net";
+import { connectLocalIpcSocket } from "../daemon/pipeConnect";
 import path from "node:path";
 import type { Client } from "@libsql/client";
 import type { WebSocket } from "ws";
@@ -129,7 +130,9 @@ export async function connectLocalTerminalSocket(
     });
   }
 
-  const sock: Socket = net.createConnection({ path: manifest.path });
+  const sock: Socket = await connectLocalIpcSocket(manifest.path, {
+    signal: options.signal,
+  });
   let closed = false;
   let sawHello = false;
   let authSent = false;
@@ -156,15 +159,14 @@ export async function connectLocalTerminalSocket(
     options.signal.addEventListener("abort", cleanup, { once: true });
   }
 
-  sock.on("connect", () => {
-    if (closed) return;
+  if (!closed) {
     sock.write(encodeFrame(FRAME_AUTH, Buffer.from(manifest.token, "utf8")));
     authSent = true;
     while (pendingOutbound.length > 0 && !closed && sock.writable) {
       const next = pendingOutbound.shift()!;
       sock.write(next);
     }
-  });
+  }
 
   sock.on("data", (chunk: Buffer) => {
     if (closed) return;

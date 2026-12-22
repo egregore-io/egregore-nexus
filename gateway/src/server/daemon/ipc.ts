@@ -6,6 +6,7 @@ import net from "node:net";
 import type { GatewayCallerIdentity } from "../api/http";
 import { ACP_SEAM_OPEN_FIELD, connectAcpChannel, type AcpChannelSelector, type DaemonAcpChannel } from "../acp/daemonChannel";
 import { currentTraceId, emitGatewayLog, mintTraceId } from "../logging/nexusLogsDb";
+import { connectLocalIpcSocket } from "./pipeConnect";
 
 const PROTOCOL_VERSION = 1;
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
@@ -582,8 +583,20 @@ async function exchange(
   frame.writeUInt32BE(payload.length, 0);
   payload.copy(frame, 4);
 
+  let socket: net.Socket;
+  try {
+    socket = await connectLocalIpcSocket(endpoint.path, { timeoutMs, signal });
+  } catch (error) {
+    if (signal?.aborted) {
+      throw new DaemonIpcError("daemon IPC request cancelled; mutation outcome may be unknown");
+    }
+    if ((error as NodeJS.ErrnoException)?.code === "ETIMEDOUT") {
+      throw new DaemonIpcError(`daemon IPC request timed out after ${timeoutMs}ms: ${request.requestId}`);
+    }
+    throw new DaemonIpcError(`daemon IPC connection failed: ${errorMessage(error)}`);
+  }
+
   return new Promise<DaemonIpcResponse>((resolve, reject) => {
-    const socket = net.createConnection({ path: endpoint.path });
     let settled = false;
     let pending = Buffer.alloc(0);
     const finish = (
@@ -608,7 +621,6 @@ async function exchange(
     socket.once("error", (error) => {
       finish(new DaemonIpcError(`daemon IPC connection failed: ${error.message}`));
     });
-    socket.once("connect", () => socket.write(frame));
     socket.on("data", (chunk) => {
       pending = Buffer.concat([pending, chunk]);
       if (pending.length < 4) return;
@@ -633,6 +645,7 @@ async function exchange(
         finish(new DaemonIpcError("daemon IPC response ended before one complete frame"));
       }
     });
+    socket.write(frame);
   });
 }
 
