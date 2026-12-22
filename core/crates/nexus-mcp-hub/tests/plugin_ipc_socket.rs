@@ -542,3 +542,34 @@ async fn hub_socket_tokens_issue_normalizes_null_and_missing_role() {
     let _ = tx.send(());
     server_task.await.unwrap().expect("clean shutdown");
 }
+
+#[test]
+fn hub_ipc_socket_path_matches_windows_and_unix_platform_contract() {
+    use nexus_mcp_hub::ipc::{hub_ipc_socket_path_for_platform, validate_windows_pipe_path};
+    use std::path::{Path, PathBuf};
+
+    let unix = hub_ipc_socket_path_for_platform(Path::new("/tmp/nexus-home/mcp-hub"), false);
+    assert_eq!(unix, PathBuf::from("/tmp/nexus-home/mcp-hub/hub.sock"));
+
+    let expected_win = PathBuf::from(r"\\.\pipe\nexus-mcp-hub-ipc-2eb437dbe168c9be");
+    let win_a = hub_ipc_socket_path_for_platform(Path::new(r"C:\Users\Dev\.nexus\mcp-hub"), true);
+    let win_b = hub_ipc_socket_path_for_platform(Path::new("c:/users/dev/.nexus/mcp-hub/"), true);
+    assert_eq!(win_a, expected_win);
+    assert_eq!(win_b, expected_win);
+    assert!(validate_windows_pipe_path(&win_a).is_ok());
+
+    for bad in [
+        r"\\remote-host\pipe\nexus-mcp-hub-ipc-2eb437dbe168c9be",
+        r"\\?\UNC\host\pipe\nexus-mcp-hub-ipc-2eb437dbe168c9be",
+        r"\\.\pipe\",
+        r"\\.\pipe\sub\name",
+        r"\\.\pipe\..\other",
+        r"\\.\pipe\bad/name",
+        "/tmp/hub.sock",
+    ] {
+        assert!(
+            validate_windows_pipe_path(Path::new(bad)).is_err(),
+            "must reject invalid Windows pipe path: {bad}"
+        );
+    }
+}

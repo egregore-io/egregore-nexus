@@ -17,7 +17,7 @@ use crate::builtin_bus::NexusBusProvider;
 use crate::focus::FocusDefaults;
 use crate::ipc::{
     bind_hub_ipc_socket, hub_ipc_socket_path, run_plugin_oneshot, run_plugin_worker,
-    serve_hub_ipc_listener, StateDirLock,
+    serve_hub_ipc_listener, HubIpcListener, StateDirLock,
 };
 use crate::live_broker::LiveBrokerClient;
 use crate::service::{
@@ -257,8 +257,7 @@ pub struct BoundHubServer {
     pub discovery_path: PathBuf,
     pub token_path: PathBuf,
     pub ipc_socket_path: PathBuf,
-    #[cfg(unix)]
-    ipc_listener: tokio::net::UnixListener,
+    ipc_listener: HubIpcListener,
     _state_lock: StateDirLock,
 }
 
@@ -365,14 +364,14 @@ impl BoundHubServer {
         let discovery_path = state_dir.join("hub.json");
         let ipc_socket_path = hub_ipc_socket_path(&state_dir);
 
-        // Step 3: Bind mode-0600 `hub.sock` (refusing symlinks on state_dir and hub.sock)
-        // BEFORE publishing `hub.json` (`ready: true`) so callers never hit a bind-after-ready race.
-        #[cfg(unix)]
+        // Step 3: Bind the local IPC listener (mode-0600 `hub.sock` on Unix, local-only named
+        // pipe on Windows) BEFORE publishing `hub.json` (`ready: true`) so callers never hit a
+        // bind-after-ready race.
         let ipc_listener = bind_hub_ipc_socket(&ipc_socket_path).map_err(|err| {
             (
                 ExitCode::from(1),
                 format!(
-                    "error: failed to bind hub IPC socket {}: {err}",
+                    "error: failed to bind hub IPC endpoint {}: {err}",
                     ipc_socket_path.display()
                 ),
             )
@@ -415,13 +414,12 @@ impl BoundHubServer {
             discovery_path,
             token_path,
             ipc_socket_path,
-            #[cfg(unix)]
             ipc_listener,
             _state_lock: state_lock,
         })
     }
 
-    /// Serve both the `/mcp` HTTP listener and the already-bound plugin IPC `hub.sock` until
+    /// Serve both the `/mcp` HTTP listener and the already-bound plugin IPC endpoint until
     /// `shutdown` resolves.
     pub async fn serve_until<F>(self, shutdown: F) -> Result<(), String>
     where
@@ -431,20 +429,12 @@ impl BoundHubServer {
         let ipc_hub = Arc::clone(&self.hub);
         let ipc_path = self.ipc_socket_path.clone();
         let ipc_rx = rx.clone();
-        #[cfg(unix)]
         let ipc_listener = self.ipc_listener;
         let ipc_task = tokio::spawn(async move {
-            #[cfg(unix)]
             if let Err(err) =
                 serve_hub_ipc_listener(ipc_hub, ipc_listener, ipc_path, ipc_rx).await
             {
-                tracing::warn!(error = %err, "hub IPC socket server exited with error");
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = (ipc_hub, ipc_path);
-                let mut r = ipc_rx;
-                let _ = r.changed().await;
+                tracing::warn!(error = %err, "hub IPC server exited with error");
             }
         });
 
@@ -456,6 +446,7 @@ impl BoundHubServer {
         let res = self.hub.serve(self.listener, shutdown_signal).await;
         let _ = ipc_task.await;
         let _ = std::fs::remove_file(&self.discovery_path);
+        #[cfg(unix)]
         let _ = std::fs::remove_file(&self.ipc_socket_path);
         res.map_err(|err| err.to_string())
     }

@@ -8,7 +8,7 @@ import { handle } from "@server/api/router";
 import type { ApiDeps, ApiRequest, ApiResponse, GatewayCallerIdentity } from "@server/api/http";
 import { Kind, Locality, Tier } from "@shared/types";
 import { createMcpHubClient, hubIdentityFor, MCP_HUB_POLL_TIMEOUT_MS, principalOwnerKey, type McpHubClient } from "./hubClient";
-import { createMcpHubDiscovery } from "./hubDiscovery";
+import { createMcpHubDiscovery, resolveHubIpcEndpoint } from "./hubDiscovery";
 import { FAKE_ADMIN_TOKEN, FakeMcpHub } from "./test-fixtures/fakeMcpHub";
 import { createMemoryMcpAclStore, DEFAULT_MCP_ACL } from "./acl";
 
@@ -413,6 +413,16 @@ describe("hub discovery seam", () => {
       nexusHome: join(dir, "unused"),
     });
     expect(await resolve()).toEqual({ baseUrl: "http://localhost:5555", adminToken: "override-tok" });
+  });
+
+  it("validates hub.json ipcSocket paths on Unix and local named pipes on win32", () => {
+    const validPipe = "\\\\.\\pipe\\nexus-mcp-hub-ipc-0123456789abcdef";
+    expect(resolveHubIpcEndpoint("/tmp/state", validPipe, "win32")).toBe(validPipe);
+    expect(resolveHubIpcEndpoint("/tmp/state", validPipe, "linux")).toBeUndefined();
+    expect(resolveHubIpcEndpoint("/tmp/state", "\\\\remote\\pipe\\nexus-mcp-hub-ipc-0123456789abcdef", "win32")).toBeUndefined();
+    expect(resolveHubIpcEndpoint("/tmp/state", "\\\\.\\pipe\\arbitrary", "win32")).toBeUndefined();
+    expect(resolveHubIpcEndpoint("/tmp/state", "hub.sock", "linux")).toBe("/tmp/state/hub.sock");
+    expect(resolveHubIpcEndpoint("/tmp/state", "../escape.sock", "linux")).toBeUndefined();
   });
 });
 

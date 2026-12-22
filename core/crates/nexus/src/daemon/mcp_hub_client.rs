@@ -22,7 +22,7 @@ use nexus_common::{
 use nexus_contracts::{codes, ContractError};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
 use crate::cli::plugin_registry::{find_enabled_mcp_hub_plugin, McpHubPluginInfo};
@@ -612,6 +612,46 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
+async fn exchange_hub_socket_frame<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    payload: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    let (reader, mut writer) = tokio::io::split(stream);
+    writer.write_all(payload).await?;
+    writer.flush().await?;
+    let mut lines = BufReader::new(reader);
+    let mut buf = Vec::new();
+    let n = read_bounded_line(&mut lines, &mut buf, MAX_IPC_LINE_BYTES).await?;
+    if n == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "hub IPC socket closed before response",
+        ));
+    }
+    Ok(buf)
+}
+
+fn parse_hub_socket_response(raw: &[u8]) -> Result<Value, SocketCallError> {
+    let resp: HubIpcResponseWire = serde_json::from_slice(raw)
+        .map_err(|err| SocketCallError::Protocol {
+            code: "internal_error".into(),
+            message: format!("malformed hub IPC response: {err}"),
+        })?;
+    if resp.ok {
+        Ok(resp.result.unwrap_or(Value::Null))
+    } else if let Some(err) = resp.error {
+        Err(SocketCallError::Protocol {
+            code: err.code,
+            message: err.message,
+        })
+    } else {
+        Err(SocketCallError::Protocol {
+            code: "internal_error".into(),
+            message: "hub IPC returned error without detail".into(),
+        })
+    }
+}
+
 #[cfg(unix)]
 async fn call_hub_socket_raw(
     socket_path: &Path,
@@ -654,50 +694,94 @@ async fn call_hub_socket_raw(
         .map_err(|err| SocketCallError::Transport(format!("serialize hub IPC request: {err}")))?;
     payload.push(b'\n');
 
-    let io_res = tokio::time::timeout(timeout, async move {
-        let (reader, mut writer) = stream.into_split();
-        writer.write_all(&payload).await?;
-        writer.flush().await?;
-        let mut lines = BufReader::new(reader);
-        let mut buf = Vec::new();
-        let n = read_bounded_line(&mut lines, &mut buf, MAX_IPC_LINE_BYTES).await?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "hub IPC socket closed before response",
-            ));
-        }
-        Ok::<Vec<u8>, std::io::Error>(buf)
-    })
-    .await;
-
+    let io_res = tokio::time::timeout(timeout, exchange_hub_socket_frame(stream, &payload)).await;
     let raw = match io_res {
         Ok(Ok(b)) => b,
         Ok(Err(err)) => return Err(SocketCallError::Transport(format!("hub IPC I/O error: {err}"))),
         Err(_) => return Err(SocketCallError::Transport("hub IPC request timed out".into())),
     };
-
-    let resp: HubIpcResponseWire = serde_json::from_slice(&raw)
-        .map_err(|err| SocketCallError::Protocol {
-            code: "internal_error".into(),
-            message: format!("malformed hub IPC response: {err}"),
-        })?;
-    if resp.ok {
-        Ok(resp.result.unwrap_or(Value::Null))
-    } else if let Some(err) = resp.error {
-        Err(SocketCallError::Protocol {
-            code: err.code,
-            message: err.message,
-        })
-    } else {
-        Err(SocketCallError::Protocol {
-            code: "internal_error".into(),
-            message: "hub IPC returned error without detail".into(),
-        })
-    }
+    parse_hub_socket_response(&raw)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn validate_local_windows_pipe(socket_path: &Path) -> Result<String, SocketCallError> {
+    let raw = socket_path.to_string_lossy();
+    let Some(suffix) = raw.strip_prefix(r"\\.\pipe\") else {
+        return Err(SocketCallError::Transport(format!(
+            "hub IPC pipe path must start with \\\\.\\pipe\\ (got '{raw}')"
+        )));
+    };
+    if suffix.is_empty()
+        || suffix.contains('\\')
+        || suffix.contains('/')
+        || suffix.contains("..")
+        || suffix.contains('\0')
+    {
+        return Err(SocketCallError::Transport(format!(
+            "invalid hub IPC pipe path '{raw}'"
+        )));
+    }
+    Ok(raw.into_owned())
+}
+
+#[cfg(windows)]
+async fn call_hub_socket_raw(
+    socket_path: &Path,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value, SocketCallError> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    const ERROR_PIPE_BUSY: i32 = 231;
+    const WIN32_SECURITY_SQOS_IDENTIFICATION: u32 = 0x0010_0000 | 0x0001_0000;
+    let pipe_name = validate_local_windows_pipe(socket_path)?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let pipe = loop {
+        match ClientOptions::new()
+            .security_qos_flags(WIN32_SECURITY_SQOS_IDENTIFICATION)
+            .open(&pipe_name)
+        {
+            Ok(client) => break client,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(SocketCallError::Offline);
+            }
+            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(SocketCallError::Transport(format!(
+                        "timed out waiting for busy hub IPC pipe '{pipe_name}'"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => {
+                return Err(SocketCallError::Transport(format!(
+                    "failed connecting to hub IPC pipe '{pipe_name}': {err}"
+                )));
+            }
+        }
+    };
+
+    let req = json!({
+        "id": format!("ipc_{}", uuid::Uuid::new_v4().simple()),
+        "method": method,
+        "params": params,
+    });
+    let mut payload = serde_json::to_vec(&req)
+        .map_err(|err| SocketCallError::Transport(format!("serialize hub IPC request: {err}")))?;
+    payload.push(b'\n');
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let io_res = tokio::time::timeout(remaining, exchange_hub_socket_frame(pipe, &payload)).await;
+    let raw = match io_res {
+        Ok(Ok(b)) => b,
+        Ok(Err(err)) => return Err(SocketCallError::Transport(format!("hub IPC I/O error: {err}"))),
+        Err(_) => return Err(SocketCallError::Transport("hub IPC request timed out".into())),
+    };
+    parse_hub_socket_response(&raw)
+}
+
+#[cfg(not(any(unix, windows)))]
 async fn call_hub_socket_raw(
     _socket_path: &Path,
     _method: &str,
@@ -746,11 +830,20 @@ async fn call_hub_plugin_oneshot(
         .arg("--plugin-rpc")
         .arg("mcp.hub.control")
         .env_clear();
-    if let Ok(path) = std::env::var("PATH") {
-        cmd.env("PATH", path);
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        cmd.env("HOME", home);
+    for key in [
+        "PATH",
+        "HOME",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "USERPROFILE",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "TEMP",
+        "TMP",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            cmd.env(key, val);
+        }
     }
     cmd.env("NEXUS_HOME", nexus_home)
         .env("NEXUS_PLUGIN_ID", &info.plugin_id)

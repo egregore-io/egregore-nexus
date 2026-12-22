@@ -171,11 +171,32 @@ export function createMcpHubDiscovery(options: DiscoveryOptions = {}): McpHubEnd
     let ipcSocket: string | undefined;
     if (typeof doc.ipcSocket === "string" && doc.ipcSocket.trim()) {
       const stateDir = resolve(dirname(discoveryPath));
-      const candidate = resolve(stateDir, doc.ipcSocket.trim());
-      if (candidate.startsWith(`${stateDir}/`)) {
-        ipcSocket = candidate;
-      }
+      ipcSocket = resolveHubIpcEndpoint(stateDir, doc.ipcSocket.trim());
     }
     return ipcSocket ? { baseUrl, adminToken, ipcSocket } : { baseUrl, adminToken };
   };
+}
+
+const WIN32_HUB_PIPE_RE = /^\\\\\.\\pipe\\nexus-mcp-hub-ipc-[0-9a-f]{16}$/i;
+
+/**
+ * Validate `ipcSocket` from `hub.json`: Unix paths must remain inside `stateDir`;
+ * on Windows, also accept the deterministic local Hub named pipe.
+ */
+export function resolveHubIpcEndpoint(
+  stateDir: string,
+  rawIpcSocket: string,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  const trimmed = rawIpcSocket.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith("\\\\")) {
+    return platform === "win32" && WIN32_HUB_PIPE_RE.test(trimmed) ? trimmed : undefined;
+  }
+  const normalizedStateDir = resolve(stateDir);
+  const candidate = resolve(normalizedStateDir, trimmed);
+  if (candidate.startsWith(`${normalizedStateDir}/`) || candidate.startsWith(`${normalizedStateDir}\\`)) {
+    return candidate;
+  }
+  return undefined;
 }

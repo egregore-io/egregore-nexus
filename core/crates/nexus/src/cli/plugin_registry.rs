@@ -1345,8 +1345,36 @@ pub struct McpHubPluginInfo {
     pub systemd_unit: String,
 }
 
+fn normalize_windows_mcp_hub_state_dir(state_dir: &Path) -> String {
+    let mut normalized = state_dir.to_string_lossy().replace('/', "\\");
+    while normalized.len() > 1 && normalized.ends_with('\\') && !normalized.ends_with(":\\") {
+        normalized.pop();
+    }
+    normalized.to_ascii_lowercase()
+}
+
+fn mcp_hub_fnv_hash_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Pure platform contract matching `nexus-mcp-hub`: Unix uses `<state_dir>/hub.sock`,
+/// Windows uses a stable local named pipe derived from `state_dir`.
+pub fn mcp_hub_ipc_endpoint_path_for_platform(state_dir: &Path, windows: bool) -> PathBuf {
+    if windows {
+        let normalized = normalize_windows_mcp_hub_state_dir(state_dir);
+        let key = mcp_hub_fnv_hash_64(normalized.as_bytes());
+        return PathBuf::from(format!(r"\\.\pipe\nexus-mcp-hub-ipc-{key:016x}"));
+    }
+    state_dir.join("hub.sock")
+}
+
 /// Resolve the currently enabled plugin declaring the `"mcp.hub"` capability, including its
-/// validated `stateDir`, SHA-256-verified binary path, `hub.json`, and plugin IPC `hub.sock`.
+/// validated `stateDir`, SHA-256-verified binary path, `hub.json`, and plugin IPC endpoint.
 /// Returns `None` if no enabled `mcp.hub` plugin is registered in `$NEXUS_HOME/plugins/registry.json`.
 pub fn find_enabled_mcp_hub_plugin(nexus_home: &Path) -> Option<McpHubPluginInfo> {
     let registry = load_registry(nexus_home).ok()?;
@@ -1367,7 +1395,7 @@ pub fn find_enabled_mcp_hub_plugin(nexus_home: &Path) -> Option<McpHubPluginInfo
     let state_dir = nexus_home.join(state_dir_name);
     let binary = find_enabled_plugin_binary_by_capability(nexus_home, MCP_HUB_CAPABILITY);
     let discovery_path = state_dir.join(nexus_common::MCP_HUB_DISCOVERY_FILE);
-    let ipc_socket_path = state_dir.join("hub.sock");
+    let ipc_socket_path = mcp_hub_ipc_endpoint_path_for_platform(&state_dir, cfg!(windows));
     let systemd_unit = format!("nexus-{}.service", record.id);
     Some(McpHubPluginInfo {
         plugin_id: record.id.clone(),
@@ -3494,5 +3522,17 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn mcp_hub_ipc_endpoint_path_matches_platform_contract() {
+        let unix = mcp_hub_ipc_endpoint_path_for_platform(Path::new("/tmp/nexus-home/mcp-hub"), false);
+        assert_eq!(unix, PathBuf::from("/tmp/nexus-home/mcp-hub/hub.sock"));
+
+        let expected_win = PathBuf::from(r"\\.\pipe\nexus-mcp-hub-ipc-2eb437dbe168c9be");
+        let win_a = mcp_hub_ipc_endpoint_path_for_platform(Path::new(r"C:\Users\Dev\.nexus\mcp-hub"), true);
+        let win_b = mcp_hub_ipc_endpoint_path_for_platform(Path::new("c:/users/dev/.nexus/mcp-hub/"), true);
+        assert_eq!(win_a, expected_win);
+        assert_eq!(win_b, expected_win);
     }
 }

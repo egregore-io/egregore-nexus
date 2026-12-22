@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 
 use crate::focus::AgentFocusOverride;
@@ -40,9 +40,38 @@ pub const HUB_IPC_SOCKET_FILE: &str = "hub.sock";
 /// Default IPC client timeout when relaying from a plugin worker to the running Hub process.
 pub const DEFAULT_HUB_IPC_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Canonical IPC socket path inside `state_dir`.
-pub fn hub_ipc_socket_path(state_dir: &Path) -> PathBuf {
+fn normalize_windows_state_dir(state_dir: &Path) -> String {
+    let mut normalized = state_dir.to_string_lossy().replace('/', "\\");
+    while normalized.len() > 1 && normalized.ends_with('\\') && !normalized.ends_with(":\\") {
+        normalized.pop();
+    }
+    normalized.to_ascii_lowercase()
+}
+
+fn fnv_hash_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Pure platform contract kept executable on every CI host. Unix hosts use `<state_dir>/hub.sock`;
+/// Windows uses a stable local named pipe derived from `state_dir`.
+pub fn hub_ipc_socket_path_for_platform(state_dir: &Path, windows: bool) -> PathBuf {
+    if windows {
+        let normalized = normalize_windows_state_dir(state_dir);
+        let key = fnv_hash_64(normalized.as_bytes());
+        return PathBuf::from(format!(r"\\.\pipe\nexus-mcp-hub-ipc-{key:016x}"));
+    }
     state_dir.join(HUB_IPC_SOCKET_FILE)
+}
+
+/// Canonical IPC endpoint path inside `state_dir` (`<state_dir>/hub.sock` on Unix,
+/// `\\.\pipe\nexus-mcp-hub-ipc-<hash>` on Windows).
+pub fn hub_ipc_socket_path(state_dir: &Path) -> PathBuf {
+    hub_ipc_socket_path_for_platform(state_dir, cfg!(windows))
 }
 
 /// Exclusive non-blocking singleton lock guarding `state_dir` ownership (`state_dir/hub.lock`).
@@ -659,13 +688,30 @@ pub async fn dispatch_live_hub_ipc(
     }
 }
 
+/// Bound platform-native Hub IPC listener (`0600` Unix domain socket on Unix,
+/// local-only named pipe server on Windows).
+#[cfg(unix)]
+pub struct HubIpcListener(tokio::net::UnixListener);
+
+/// Bound platform-native Hub IPC listener (`0600` Unix domain socket on Unix,
+/// local-only named pipe server on Windows).
+#[cfg(windows)]
+pub struct HubIpcListener {
+    pipe_name: String,
+    first_server: tokio::net::windows::named_pipe::NamedPipeServer,
+}
+
+/// Bound platform-native Hub IPC listener placeholder for unsupported platforms.
+#[cfg(not(any(unix, windows)))]
+pub struct HubIpcListener;
+
 /// Synchronously bind the mode-`0600` Unix domain control socket (`<state_dir>/hub.sock`),
 /// refusing symlinks on both `state_dir` and `socket_path` and enforcing `0700` on `state_dir`.
 ///
 /// Called inside `BoundHubServer::prepare` BEFORE publishing `hub.json` (`ready: true`) so
 /// daemon/operator callers never hit a startup/restart bind-after-ready race.
 #[cfg(unix)]
-pub fn bind_hub_ipc_socket(socket_path: &Path) -> std::io::Result<tokio::net::UnixListener> {
+pub fn bind_hub_ipc_socket(socket_path: &Path) -> std::io::Result<HubIpcListener> {
     use std::os::unix::fs::PermissionsExt;
 
     if let Some(parent) = socket_path.parent() {
@@ -708,7 +754,60 @@ pub fn bind_hub_ipc_socket(socket_path: &Path) -> std::io::Result<tokio::net::Un
 
     let listener = tokio::net::UnixListener::bind(socket_path)?;
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
+    Ok(HubIpcListener(listener))
+}
+
+/// Validate that a Windows named-pipe path is strictly local (`\\.\pipe\<name>`),
+/// rejecting remote host paths, UNC escapes, path separators, traversal, NUL bytes,
+/// or empty suffixes.
+pub fn validate_windows_pipe_path(pipe_path: &Path) -> std::io::Result<String> {
+    let raw = pipe_path.to_string_lossy();
+    let Some(suffix) = raw.strip_prefix(r"\\.\pipe\") else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Windows IPC pipe path must start with \\\\.\\pipe\\ (got '{raw}')"),
+        ));
+    };
+    if suffix.is_empty()
+        || suffix.contains('\\')
+        || suffix.contains('/')
+        || suffix.contains("..")
+        || suffix.contains('\0')
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid Windows IPC pipe name '{raw}'"),
+        ));
+    }
+    Ok(raw.into_owned())
+}
+
+#[cfg(windows)]
+const WIN32_SECURITY_SQOS_IDENTIFICATION: u32 = 0x0010_0000 | 0x0001_0000;
+
+/// Synchronously bind the first local-only Windows named pipe instance for the Hub control plane.
+#[cfg(windows)]
+pub fn bind_hub_ipc_socket(socket_path: &Path) -> std::io::Result<HubIpcListener> {
+    use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
+
+    let pipe_name = validate_windows_pipe_path(socket_path)?;
+    let first_server = ServerOptions::new()
+        .pipe_mode(PipeMode::Byte)
+        .first_pipe_instance(true)
+        .reject_remote_clients(true)
+        .create(&pipe_name)?;
+    Ok(HubIpcListener {
+        pipe_name,
+        first_server,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn bind_hub_ipc_socket(_socket_path: &Path) -> std::io::Result<HubIpcListener> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "hub IPC requires Unix sockets or Windows named pipes",
+    ))
 }
 
 /// Serve an already-bound `hub.sock` listener with same-UID `SO_PEERCRED` verification until
@@ -716,10 +815,11 @@ pub fn bind_hub_ipc_socket(socket_path: &Path) -> std::io::Result<tokio::net::Un
 #[cfg(unix)]
 pub async fn serve_hub_ipc_listener(
     hub: Arc<McpHub>,
-    listener: tokio::net::UnixListener,
+    listener: HubIpcListener,
     socket_path: PathBuf,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
+    let listener = listener.0;
     let expected_uid = unsafe { libc::geteuid() };
 
     loop {
@@ -756,9 +856,66 @@ pub async fn serve_hub_ipc_listener(
     Ok(())
 }
 
-/// Bind and serve the mode-`0600` Unix domain control socket (`<state_dir>/hub.sock`) with
-/// same-UID `SO_PEERCRED` verification until `shutdown` transitions to `true`.
-#[cfg(unix)]
+/// Serve an already-bound local-only Windows named pipe listener until `shutdown` becomes `true`.
+#[cfg(windows)]
+pub async fn serve_hub_ipc_listener(
+    hub: Arc<McpHub>,
+    listener: HubIpcListener,
+    _socket_path: PathBuf,
+    mut shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    use tokio::net::windows::named_pipe::{PipeMode, ServerOptions};
+
+    let mut server = listener.first_server;
+    let pipe_name = listener.pipe_name;
+
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            connected = server.connect() => {
+                if let Err(err) = connected {
+                    tracing::warn!(error = %err, "hub IPC named pipe accept failed");
+                    continue;
+                }
+                let connected_pipe = server;
+                server = match ServerOptions::new()
+                    .pipe_mode(PipeMode::Byte)
+                    .reject_remote_clients(true)
+                    .create(&pipe_name)
+                {
+                    Ok(next) => next,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed creating next hub IPC named pipe instance");
+                        break;
+                    }
+                };
+                let hub_clone = Arc::clone(&hub);
+                tokio::spawn(async move {
+                    handle_ipc_connection(hub_clone, connected_pipe).await;
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub async fn serve_hub_ipc_listener(
+    _hub: Arc<McpHub>,
+    _listener: HubIpcListener,
+    _socket_path: PathBuf,
+    mut shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let _ = shutdown.changed().await;
+    Ok(())
+}
+
+/// Bind and serve the local Hub IPC control endpoint (`<state_dir>/hub.sock` on Unix,
+/// local-only named pipe on Windows) until `shutdown` transitions to `true`.
 pub async fn serve_hub_ipc_socket(
     hub: Arc<McpHub>,
     socket_path: PathBuf,
@@ -768,19 +925,8 @@ pub async fn serve_hub_ipc_socket(
     serve_hub_ipc_listener(hub, listener, socket_path, shutdown).await
 }
 
-#[cfg(not(unix))]
-pub async fn serve_hub_ipc_socket(
-    _hub: Arc<McpHub>,
-    _socket_path: PathBuf,
-    mut shutdown: watch::Receiver<bool>,
-) -> std::io::Result<()> {
-    let _ = shutdown.changed().await;
-    Ok(())
-}
-
-#[cfg(unix)]
-async fn handle_ipc_connection(hub: Arc<McpHub>, stream: tokio::net::UnixStream) {
-    let (reader, mut writer) = stream.into_split();
+async fn handle_ipc_connection<S: AsyncRead + AsyncWrite + Unpin>(hub: Arc<McpHub>, stream: S) {
+    let (reader, mut writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader);
     let mut buf = Vec::new();
     loop {
@@ -870,6 +1016,37 @@ async fn write_ipc_line<W: AsyncWriteExt + Unpin>(
     writer.flush().await
 }
 
+async fn exchange_hub_ipc_frame<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    payload: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    let (reader, mut writer) = tokio::io::split(stream);
+    writer.write_all(payload).await?;
+    writer.flush().await?;
+    let mut lines = BufReader::new(reader);
+    let mut buf = Vec::new();
+    let n = read_bounded_line(&mut lines, &mut buf, MAX_IPC_LINE_BYTES).await?;
+    if n == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "hub IPC closed before response",
+        ));
+    }
+    Ok(buf)
+}
+
+fn parse_hub_ipc_response(raw: &[u8]) -> Result<Option<Value>, HubError> {
+    let resp: HubIpcResponse = serde_json::from_slice(raw)
+        .map_err(|err| HubError::Internal(format!("malformed hub IPC response: {err}")))?;
+    if resp.ok {
+        Ok(Some(resp.result.unwrap_or(Value::Null)))
+    } else if let Some(err) = resp.error {
+        Err(map_ipc_error(&err.code, err.message))
+    } else {
+        Err(HubError::Internal("hub IPC returned error without detail".into()))
+    }
+}
+
 /// Send one IPC request to a live `<state_dir>/hub.sock`.
 /// Returns `Ok(None)` when the socket does not exist or refuses connections (Hub offline).
 #[cfg(unix)]
@@ -914,41 +1091,73 @@ pub async fn call_hub_ipc_socket(
         .map_err(|err| HubError::Internal(format!("serialize hub IPC request: {err}")))?;
     payload.push(b'\n');
 
-    let io_res = tokio::time::timeout(timeout, async move {
-        let (reader, mut writer) = stream.into_split();
-        writer.write_all(&payload).await?;
-        writer.flush().await?;
-        let mut lines = BufReader::new(reader);
-        let mut buf = Vec::new();
-        let n = read_bounded_line(&mut lines, &mut buf, MAX_IPC_LINE_BYTES).await?;
-        if n == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "hub IPC closed before response",
-            ));
-        }
-        Ok::<Vec<u8>, std::io::Error>(buf)
-    })
-    .await;
-
+    let io_res = tokio::time::timeout(timeout, exchange_hub_ipc_frame(stream, &payload)).await;
     let raw = match io_res {
         Ok(Ok(b)) => b,
         Ok(Err(err)) => return Err(HubError::Upstream(format!("hub IPC I/O error: {err}"))),
         Err(_) => return Err(HubError::Upstream("hub IPC request timed out".into())),
     };
-
-    let resp: HubIpcResponse = serde_json::from_slice(&raw)
-        .map_err(|err| HubError::Internal(format!("malformed hub IPC response: {err}")))?;
-    if resp.ok {
-        Ok(Some(resp.result.unwrap_or(Value::Null)))
-    } else if let Some(err) = resp.error {
-        Err(map_ipc_error(&err.code, err.message))
-    } else {
-        Err(HubError::Internal("hub IPC returned error without detail".into()))
-    }
+    parse_hub_ipc_response(&raw)
 }
 
-#[cfg(not(unix))]
+/// Send one IPC request to a live Windows named pipe (`\\.\pipe\nexus-mcp-hub-ipc-...`).
+/// Returns `Ok(None)` when the named pipe does not exist (Hub offline).
+#[cfg(windows)]
+pub async fn call_hub_ipc_socket(
+    socket_path: &Path,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Option<Value>, HubError> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let pipe_name = validate_windows_pipe_path(socket_path)
+        .map_err(|err| HubError::InvalidArguments(err.to_string()))?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let pipe = loop {
+        match ClientOptions::new()
+            .security_qos_flags(WIN32_SECURITY_SQOS_IDENTIFICATION)
+            .open(&pipe_name)
+        {
+            Ok(client) => break client,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(HubError::Upstream(format!(
+                        "timed out waiting for busy hub IPC pipe '{pipe_name}'"
+                    )));
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => {
+                return Err(HubError::Upstream(format!(
+                    "failed connecting to hub IPC pipe '{pipe_name}': {err}"
+                )));
+            }
+        }
+    };
+
+    let req = HubIpcRequest {
+        id: format!("ipc_{}", uuid::Uuid::new_v4().simple()),
+        method: method.to_string(),
+        params,
+    };
+    let mut payload = serde_json::to_vec(&req)
+        .map_err(|err| HubError::Internal(format!("serialize hub IPC request: {err}")))?;
+    payload.push(b'\n');
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let io_res = tokio::time::timeout(remaining, exchange_hub_ipc_frame(pipe, &payload)).await;
+    let raw = match io_res {
+        Ok(Ok(b)) => b,
+        Ok(Err(err)) => return Err(HubError::Upstream(format!("hub IPC I/O error: {err}"))),
+        Err(_) => return Err(HubError::Upstream("hub IPC request timed out".into())),
+    };
+    parse_hub_ipc_response(&raw)
+}
+
+#[cfg(not(any(unix, windows)))]
 pub async fn call_hub_ipc_socket(
     _socket_path: &Path,
     _method: &str,

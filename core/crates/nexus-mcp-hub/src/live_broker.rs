@@ -282,14 +282,40 @@ async fn call_daemon_endpoint(
     read_framed_response(&mut stream).await
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+async fn call_daemon_endpoint(
+    endpoint: &DaemonIpcEndpoint,
+    request: &Value,
+) -> std::io::Result<DaemonIpcResponseWire> {
+    use tokio::net::windows::named_pipe::ClientOptions;
+
+    const ERROR_PIPE_BUSY: i32 = 231;
+    const WIN32_SECURITY_SQOS_IDENTIFICATION: u32 = 0x0010_0000 | 0x0001_0000;
+    let pipe_name = crate::ipc::validate_windows_pipe_path(Path::new(&endpoint.path))?;
+    let mut pipe = loop {
+        match ClientOptions::new()
+            .security_qos_flags(WIN32_SECURITY_SQOS_IDENTIFICATION)
+            .open(&pipe_name)
+        {
+            Ok(client) => break client,
+            Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    write_framed_json(&mut pipe, request).await?;
+    read_framed_response(&mut pipe).await
+}
+
+#[cfg(not(any(unix, windows)))]
 async fn call_daemon_endpoint(
     _endpoint: &DaemonIpcEndpoint,
     _request: &Value,
 ) -> std::io::Result<DaemonIpcResponseWire> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "daemon IPC requires Unix sockets",
+        "daemon IPC requires Unix sockets or Windows named pipes",
     ))
 }
 
