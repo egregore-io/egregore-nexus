@@ -615,10 +615,29 @@ pub struct IdentityAuditSnapshot {
     pub events: Vec<IdentityAuditEvent>,
 }
 
+const AUTH_SHADOW_SUMMARY_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+const AUTH_SHADOW_SUMMARY_FLUSH_CALLS: u64 = 500;
+const AUTH_SHADOW_SUMMARY_MAX_KEYS: usize = 64;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct AuthShadowSummaryKey {
+    claimed_name: String,
+    method: String,
+    verified_kind: &'static str,
+    gaps: String,
+}
+
+#[derive(Debug, Clone)]
+struct AuthShadowWindowState {
+    window_started: std::time::Instant,
+    suppressed_count: u64,
+}
+
 #[derive(Default)]
 struct AuditorInner {
     counts: IdentityAuditCounts,
     events: VecDeque<IdentityAuditEvent>,
+    shadow_summary_windows: std::collections::HashMap<AuthShadowSummaryKey, AuthShadowWindowState>,
 }
 
 /// Thread-safe structured logger and bounded ring buffer for T-1241 identity audit telemetry.
@@ -630,6 +649,54 @@ pub struct ProcessIdentityAuditor {
 impl ProcessIdentityAuditor {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Decide whether an `auth.shadow.summary` WARN should be emitted now or suppressed into a
+    /// periodic per-key rollup window. Returns `Some((suppressed_count, window_secs))` when a log
+    /// line should be emitted (`suppressed_count == 0` on first sight of a key, or `> 0` on
+    /// window/count flush) and `None` when suppressed.
+    fn should_emit_shadow_summary(
+        &self,
+        key: AuthShadowSummaryKey,
+        now: std::time::Instant,
+    ) -> Option<(u64, u64)> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let bucket_key = if guard.shadow_summary_windows.contains_key(&key)
+            || guard.shadow_summary_windows.len() < AUTH_SHADOW_SUMMARY_MAX_KEYS
+        {
+            key
+        } else {
+            AuthShadowSummaryKey {
+                claimed_name: "_other".to_string(),
+                method: "_other".to_string(),
+                verified_kind: "other",
+                gaps: "_other".to_string(),
+            }
+        };
+
+        if let Some(state) = guard.shadow_summary_windows.get_mut(&bucket_key) {
+            state.suppressed_count = state.suppressed_count.saturating_add(1);
+            let elapsed = now.saturating_duration_since(state.window_started);
+            if elapsed >= AUTH_SHADOW_SUMMARY_FLUSH_INTERVAL
+                || state.suppressed_count >= AUTH_SHADOW_SUMMARY_FLUSH_CALLS
+            {
+                let suppressed = state.suppressed_count;
+                let window_secs = elapsed.as_secs();
+                state.suppressed_count = 0;
+                state.window_started = now;
+                return Some((suppressed, window_secs));
+            }
+            return None;
+        }
+
+        guard.shadow_summary_windows.insert(
+            bucket_key,
+            AuthShadowWindowState {
+                window_started: now,
+                suppressed_count: 0,
+            },
+        );
+        Some((0, 0))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1314,9 +1381,23 @@ impl Drop for AuthShadowBatch<'_> {
             .map(|f| f.reason.as_str())
             .collect::<Vec<_>>()
             .join(",");
+        let summary_key = AuthShadowSummaryKey {
+            claimed_name: self.claimed_name.clone().unwrap_or_default(),
+            method: self.method.clone().unwrap_or_default(),
+            verified_kind: self.verified_kind.unwrap_or("unknown"),
+            gaps: gaps.clone(),
+        };
+        let Some((suppressed_count, window_secs)) = self
+            .auditor
+            .should_emit_shadow_summary(summary_key, std::time::Instant::now())
+        else {
+            return;
+        };
         tracing::warn!(
             target: "nexus::auth",
             count,
+            suppressed_count,
+            window_secs,
             events = %events,
             gaps = %gaps,
             reasons = %reasons,
@@ -1613,5 +1694,54 @@ mod tests {
         assert_eq!(snap.counts.provenance_would_change, 1);
         assert_eq!(snap.counts.denied, 1);
         assert_eq!(snap.events.len(), 5);
+    }
+
+    #[test]
+    fn auth_shadow_summary_aggregates_repeated_requests_and_flushes_on_window_or_cap() {
+        let auditor = ProcessIdentityAuditor::new();
+        let start = std::time::Instant::now();
+        let key = AuthShadowSummaryKey {
+            claimed_name: "lens".into(),
+            method: "bus.send".into(),
+            verified_kind: "system",
+            gaps: "operator_tty,script_identity,provenance_kind".into(),
+        };
+
+        // First occurrence emits immediately (suppressed_count=0).
+        assert_eq!(
+            auditor.should_emit_shadow_summary(key.clone(), start),
+            Some((0, 0))
+        );
+
+        // Next 352 occurrences within 59s are suppressed (simulating 353 calls/min = 5.9/s).
+        for i in 1..353u64 {
+            let t = start + std::time::Duration::from_millis(i * 160);
+            assert_eq!(
+                auditor.should_emit_shadow_summary(key.clone(), t),
+                None,
+                "repeat #{i} within 60s window must be suppressed"
+            );
+        }
+
+        // At 60s, the next occurrence flushes the aggregated count in a single WARN row.
+        assert_eq!(
+            auditor.should_emit_shadow_summary(
+                key.clone(),
+                start + std::time::Duration::from_secs(60),
+            ),
+            Some((353, 60))
+        );
+
+        // Distinct caller/method key emits immediately without waiting on the first key's window.
+        let other_key = AuthShadowSummaryKey {
+            claimed_name: "box-outbox".into(),
+            method: "command:\"inbox.subscription_next\"".into(),
+            verified_kind: "system",
+            gaps: "process_ancestry,session_key_proof".into(),
+        };
+        assert_eq!(
+            auditor.should_emit_shadow_summary(other_key, start + std::time::Duration::from_secs(1)),
+            Some((0, 0))
+        );
     }
 }

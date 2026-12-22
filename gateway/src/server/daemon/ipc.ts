@@ -505,19 +505,13 @@ async function callDaemon<T>(
         response.error.data,
       );
     }
-    emitGatewayLog(
-      {
-        level: "info",
-        event: "gateway.ipc.call",
-        summary: `daemon IPC ${call.mode}:${operation} ok`,
-        outcome: "ok",
-        trace_id: traceId,
-        duration_ms: Date.now() - startedAt,
-        agent: caller.name,
-        session_id: caller.sessionId,
-        data: { mode: call.mode, operation },
-      },
-      { nexusHome },
+    recordGatewayIpcSuccess(
+      call.mode,
+      operation,
+      Date.now() - startedAt,
+      traceId,
+      caller,
+      nexusHome,
     );
     return response.result as T;
   } catch (err) {
@@ -644,4 +638,122 @@ async function exchange(
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+const GATEWAY_IPC_SLOW_CALL_THRESHOLD_MS = 250;
+const GATEWAY_IPC_SUMMARY_FLUSH_INTERVAL_MS = 60_000;
+const GATEWAY_IPC_SUMMARY_FLUSH_CALLS = 500;
+const GATEWAY_IPC_SUMMARY_MAX_OPS = 64;
+
+export function isRoutineGatewayIpcSuccess(
+  mode: string,
+  operation: string,
+  durationMs: number,
+): boolean {
+  return (
+    mode === "query" &&
+    durationMs < GATEWAY_IPC_SLOW_CALL_THRESHOLD_MS &&
+    (operation === "plugin.db.query" || operation === "plugin.db.execute")
+  );
+}
+
+export interface GatewayIpcSummaryFlush {
+  totalCalls: number;
+  windowSecs: number;
+  operations: string;
+}
+
+export class GatewayIpcSummaryCounter {
+  private windowStartedMs: number;
+  private totalCalls = 0;
+  private byOp = new Map<string, { count: number; maxDurationMs: number }>();
+
+  constructor(nowMs: number = Date.now()) {
+    this.windowStartedMs = nowMs;
+  }
+
+  record(
+    operation: string,
+    durationMs: number,
+    nowMs: number = Date.now(),
+  ): GatewayIpcSummaryFlush | null {
+    this.totalCalls += 1;
+    const key =
+      this.byOp.has(operation) || this.byOp.size < GATEWAY_IPC_SUMMARY_MAX_OPS
+        ? operation
+        : "_other";
+    const entry = this.byOp.get(key) ?? { count: 0, maxDurationMs: 0 };
+    entry.count += 1;
+    if (durationMs > entry.maxDurationMs) {
+      entry.maxDurationMs = durationMs;
+    }
+    this.byOp.set(key, entry);
+
+    const elapsedMs = Math.max(0, nowMs - this.windowStartedMs);
+    if (
+      this.totalCalls >= GATEWAY_IPC_SUMMARY_FLUSH_CALLS ||
+      elapsedMs >= GATEWAY_IPC_SUMMARY_FLUSH_INTERVAL_MS
+    ) {
+      const totalCalls = this.totalCalls;
+      const windowSecs = Math.floor(elapsedMs / 1000);
+      const parts = Array.from(this.byOp.entries())
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([op, st]) => `${op}=${st.count} (max=${st.maxDurationMs}ms)`);
+      this.totalCalls = 0;
+      this.byOp.clear();
+      this.windowStartedMs = nowMs;
+      return {
+        totalCalls,
+        windowSecs,
+        operations: parts.join(", "),
+      };
+    }
+    return null;
+  }
+}
+
+const gatewayIpcSummaryCounter = new GatewayIpcSummaryCounter();
+
+function recordGatewayIpcSuccess(
+  mode: string,
+  operation: string,
+  durationMs: number,
+  traceId: string,
+  caller: DaemonIpcCaller,
+  nexusHome: string,
+): void {
+  if (isRoutineGatewayIpcSuccess(mode, operation, durationMs)) {
+    const flush = gatewayIpcSummaryCounter.record(operation, durationMs);
+    if (flush) {
+      emitGatewayLog(
+        {
+          level: "info",
+          event: "gateway.ipc.summary",
+          summary: "Gateway IPC routine query summary",
+          outcome: "ok",
+          data: {
+            total_calls: flush.totalCalls,
+            window_secs: flush.windowSecs,
+            operations: flush.operations,
+          },
+        },
+        { nexusHome },
+      );
+    }
+    return;
+  }
+  emitGatewayLog(
+    {
+      level: "info",
+      event: "gateway.ipc.call",
+      summary: `daemon IPC ${mode}:${operation} ok`,
+      outcome: "ok",
+      trace_id: traceId,
+      duration_ms: durationMs,
+      agent: caller.name,
+      session_id: caller.sessionId,
+      data: { mode, operation },
+    },
+    { nexusHome },
+  );
 }

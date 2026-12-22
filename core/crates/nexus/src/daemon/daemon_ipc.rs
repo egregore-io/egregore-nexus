@@ -5739,11 +5739,12 @@ const IPC_SUMMARY_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::fro
 const IPC_SUMMARY_FLUSH_CALLS: u64 = 500;
 const IPC_SUMMARY_MAX_OPS: usize = 64;
 
-/// Allowlist of known high-frequency routine read-only IPC query operations eligible for
-/// `daemon.ipc.summary` rollup. All write/mutation/shutdown operations carried over wire `query`
+/// Allowlist of known high-frequency routine IPC query operations eligible for
+/// `daemon.ipc.summary` rollup (fast reads plus high-frequency `plugin.db.execute` writes).
+/// All other write/mutation/shutdown operations carried over wire `query`
 /// (e.g. `local.sessionQueue.mutate`, `local.humanRead.markDelivered`,
 /// `local.gateway.deliveryMode.set`, `local.settings.agentMemory.setAgent`,
-/// `local.settings.agentMemory.deleteAgent`, `local.daemon.shutdown`, `plugin.db.execute`,
+/// `local.settings.agentMemory.deleteAgent`, `local.daemon.shutdown`,
 /// `plugin.db.batch`, `plugin.enable`, and any unknown method) default to 1:1 `INFO` logging.
 fn is_routine_ipc_read_operation(operation: &str) -> bool {
     matches!(
@@ -5756,6 +5757,7 @@ fn is_routine_ipc_read_operation(operation: &str) -> bool {
             | "local.settings.agentMemory.get"
             | "local.settings.agentMemory.list"
             | "plugin.db.query"
+            | "plugin.db.execute"
             | "plugin.db.tables"
             | "plugin.list"
             | "plugin.lifecycle_states"
@@ -5888,13 +5890,15 @@ mod ipc_log_summary_tests {
 
     #[test]
     fn routine_ipc_classification_restricts_to_known_reads_and_keeps_writes_shutdown_unknowns_at_info() {
-        // Known fast reads roll up.
+        // Known fast routine operations roll up.
         assert!(is_routine_ipc_success("query", "local.operator.token", 0));
         assert!(is_routine_ipc_success("query", "plugin.db.query", 12));
+        assert!(is_routine_ipc_success("query", "plugin.db.execute", 2));
         assert!(is_routine_ipc_success("query", "local.sessionQueue.read", IPC_SLOW_CALL_THRESHOLD_MS - 1));
 
-        // Slow known reads still log 1:1 at INFO.
+        // Slow known operations still log 1:1 at INFO.
         assert!(!is_routine_ipc_success("query", "plugin.db.query", IPC_SLOW_CALL_THRESHOLD_MS));
+        assert!(!is_routine_ipc_success("query", "plugin.db.execute", IPC_SLOW_CALL_THRESHOLD_MS));
 
         // Wire `query` writes, mutations, shutdown, and unknown methods MUST stay 1:1 INFO.
         for non_routine in [
@@ -5904,7 +5908,6 @@ mod ipc_log_summary_tests {
             "local.settings.agentMemory.setAgent",
             "local.settings.agentMemory.deleteAgent",
             "local.daemon.shutdown",
-            "plugin.db.execute",
             "plugin.db.batch",
             "plugin.enable",
             "bus.send",

@@ -7,6 +7,8 @@ import {
   callDaemonCommand,
   callDaemonEnqueue,
   callDaemonQuery,
+  GatewayIpcSummaryCounter,
+  isRoutineGatewayIpcSuccess,
   openDaemonAcpChannel,
   readDaemonBootId,
   type DaemonIpcRequest,
@@ -202,5 +204,41 @@ describe("gateway daemon IPC", () => {
     } finally {
       await fx.close();
     }
+  });
+
+  it("summarizes fast routine plugin.db.query/execute calls and keeps slow or other calls individual", () => {
+    expect(isRoutineGatewayIpcSuccess("query", "plugin.db.query", 4)).toBe(true);
+    expect(isRoutineGatewayIpcSuccess("query", "plugin.db.execute", 2)).toBe(true);
+    expect(isRoutineGatewayIpcSuccess("query", "plugin.db.query", 250)).toBe(false);
+    expect(isRoutineGatewayIpcSuccess("query", "plugin.db.execute", 250)).toBe(false);
+    expect(isRoutineGatewayIpcSuccess("query", "plugin.db.batch", 2)).toBe(false);
+    expect(isRoutineGatewayIpcSuccess("command", "bus.send", 2)).toBe(false);
+
+    const start = 1_000_000;
+    const counter = new GatewayIpcSummaryCounter(start);
+    let flushes = 0;
+    let lastFlush = null;
+    for (let i = 0; i < 500; i += 1) {
+      const op = i % 2 === 0 ? "plugin.db.query" : "plugin.db.execute";
+      const res = counter.record(op, (i % 15) + 1, start + i * 20);
+      if (res) {
+        flushes += 1;
+        lastFlush = res;
+      }
+    }
+    expect(flushes).toBe(1);
+    expect(lastFlush).toEqual({
+      totalCalls: 500,
+      windowSecs: 9,
+      operations: "plugin.db.execute=250 (max=15ms), plugin.db.query=250 (max=15ms)",
+    });
+
+    // Also flushes on 60s window elapsed even with fewer than 500 calls.
+    expect(counter.record("plugin.db.query", 7, start + 10_000)).toBeNull();
+    expect(counter.record("plugin.db.execute", 11, start + 70_000)).toEqual({
+      totalCalls: 2,
+      windowSecs: 60,
+      operations: "plugin.db.execute=1 (max=11ms), plugin.db.query=1 (max=7ms)",
+    });
   });
 });

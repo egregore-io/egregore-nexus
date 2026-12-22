@@ -129,6 +129,7 @@ export const EVENT_CATALOG: readonly EventCatalogEntry[] = [
   { event: "account.switch", default_level: "info", component: "gateway", description: "Account switched for an agent identity." },
   { event: "gateway.http.request", default_level: "info", component: "gateway", description: "Gateway HTTP API request completed with duration_ms." },
   { event: "gateway.ipc.call", default_level: "info", component: "gateway", description: "Gateway daemon IPC call completed with duration_ms." },
+  { event: "gateway.ipc.summary", default_level: "info", component: "gateway", description: "Periodic rollup of routine high-frequency Gateway daemon IPC calls." },
   { event: "gateway.transport.no_route", default_level: "debug", component: "gateway", description: "Transport message had no outbound lane route." },
   { event: "gateway.im.event", default_level: "info", component: "gateway", description: "Gateway IM transport lifecycle or routing event." },
   { event: "plugin.add", default_level: "info", component: "cli", description: "Plugin installed." },

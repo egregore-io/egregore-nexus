@@ -668,6 +668,7 @@ pub const EVENT_CATALOG: &[EventCatalogEntry] = &[
     EventCatalogEntry { event: "mcp_hub.tool.call", component: "plugin", default_level: "info", description: "MCP Hub tool call completed with duration_ms, provider, tool, and outcome" },
     EventCatalogEntry { event: "gateway.http.request", component: "gateway", default_level: "info", description: "Gateway HTTP API request completed with status and duration_ms" },
     EventCatalogEntry { event: "gateway.ipc.call", component: "gateway", default_level: "info", description: "Gateway daemon IPC call completed with duration_ms and outcome" },
+    EventCatalogEntry { event: "gateway.ipc.summary", component: "gateway", default_level: "info", description: "Periodic rollup of routine high-frequency Gateway daemon IPC calls" },
     EventCatalogEntry { event: "gateway.transport.no_route", component: "gateway", default_level: "debug", description: "Transport message had no outbound lane binding or mirror route" },
     EventCatalogEntry { event: "gateway.im.event", component: "gateway", default_level: "info", description: "Gateway IM transport routing or lifecycle event" },
     // plugin.* & account.*
