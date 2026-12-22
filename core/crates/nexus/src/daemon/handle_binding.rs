@@ -256,10 +256,24 @@ fn is_mcp_hub_lock_held(hub_dir: &std::path::Path) -> bool {
             Some(libc::EWOULDBLOCK) | Some(libc::EAGAIN)
         )
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
         let _ = file;
-        true
+        let hub_json = hub_dir.join("hub.json");
+        let Some(pid) = std::fs::read(&hub_json)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|v| v.get("pid").and_then(|p| p.as_u64()))
+            .and_then(|p| u32::try_from(p).ok())
+        else {
+            return false;
+        };
+        nexus_common::process_ids::is_pid_alive(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        false
     }
 }
 

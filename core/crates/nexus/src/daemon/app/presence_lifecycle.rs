@@ -1962,24 +1962,6 @@ impl crate::daemon::routing_turn_exec::CodexSetupStateHook for SetupWakeContext 
 
 /// Probe actual OS process liveness for a positive PID (`kill(pid, 0)`).
 /// Returns `true` if the process exists (including `EPERM` for cross-owner), `false` on `ESRCH`.
-#[cfg(unix)]
 fn os_pid_is_alive(pid: u32) -> bool {
-    let Ok(raw_pid) = i32::try_from(pid) else {
-        return false;
-    };
-    if raw_pid <= 0 {
-        return false;
-    }
-    // SAFETY: `kill(pid, 0)` sends no signal; it only checks process existence.
-    let rc = unsafe { libc::kill(raw_pid, 0) };
-    if rc == 0 {
-        true
-    } else {
-        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
-}
-
-#[cfg(not(unix))]
-fn os_pid_is_alive(pid: u32) -> bool {
-    pid > 0
+    nexus_common::process_ids::is_pid_alive(pid)
 }

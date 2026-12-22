@@ -126,7 +126,7 @@ fn check_pid_alive(pid: u32) -> bool {
     }
     #[cfg(not(unix))]
     {
-        pid > 0
+        nexus_common::process_ids::is_pid_alive(pid)
     }
 }
 

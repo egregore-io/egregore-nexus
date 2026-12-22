@@ -888,28 +888,7 @@ fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn process_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
-        result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-    }
-    #[cfg(windows)]
-    {
-        let filter = format!("PID eq {pid}");
-        let mut command = Command::new("tasklist.exe");
-        command.args(["/FI", filter.as_str()]);
-        lifecycle_process::run_bounded(
-            &mut command,
-            "Gateway process liveness probe",
-            OS_HELPER_TIMEOUT,
-            HELPER_OUTPUT_LIMIT,
-        )
-        .map(|output| String::from_utf8_lossy(&output.stdout).contains(&pid.to_string()))
-        .unwrap_or(false)
-    }
+    nexus_common::process_ids::is_pid_alive(pid)
 }
 
 fn signal_process(pid: u32, force: bool) -> io::Result<()> {

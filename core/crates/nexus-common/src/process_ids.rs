@@ -91,6 +91,42 @@ pub fn process_identity_for_pid(pid: u32) -> Option<ProcessIdentity> {
     })
 }
 
+/// Return whether `pid` refers to a currently live OS process.
+///
+/// - On Unix: `kill(pid, 0) == 0 || errno == EPERM`.
+/// - On Windows: `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetExitCodeProcess == STILL_ACTIVE`.
+pub fn is_pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        if raw_pid <= 0 {
+            return false;
+        }
+        // SAFETY: signal 0 checks process existence without delivering a signal.
+        let rc = unsafe { libc::kill(raw_pid, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        if runtime_process_ids_for_pid(pid).is_some() {
+            return true;
+        }
+        // Mirror Unix EPERM: ERROR_ACCESS_DENIED (5) from OpenProcess means a live
+        // elevated or other-user process exists at this PID.
+        std::io::Error::last_os_error().raw_os_error() == Some(5)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 /// Read the current process ids for `pid`.
 #[cfg(windows)]
 pub fn runtime_process_ids_for_pid(pid: u32) -> Option<RuntimeProcessIds> {
@@ -239,5 +275,17 @@ impl RuntimeOwner {
     #[cfg(not(target_os = "linux"))]
     pub fn observe(_: RuntimeProcessIds, _: &std::path::Path, _: bool) -> Option<Self> {
         None
+    }
+}
+
+#[cfg(test)]
+mod pid_liveness_tests {
+    use super::*;
+
+    #[test]
+    fn is_pid_alive_checks_real_process_status() {
+        assert!(!is_pid_alive(0));
+        assert!(is_pid_alive(std::process::id()));
+        assert!(!is_pid_alive(u32::MAX));
     }
 }
