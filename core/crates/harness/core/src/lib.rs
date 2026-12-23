@@ -35,7 +35,8 @@ pub use native_executable::{
     resolve_explicit_override_in_context, resolve_harness_executable_in_context,
     resolve_opencode_executable, resolve_opencode_executable_for,
     resolve_opencode_executable_in_context, resolve_windows_cmd_launch,
-    resolve_windows_cmd_launch_spec, unwrap_npm_cmd_shim_target, OpenCodeNativeTarget,
+    resolve_windows_cmd_launch_spec, standard_user_harness_bin_dirs,
+    unwrap_npm_cmd_shim_target, OpenCodeNativeTarget,
     WindowsCommandLaunch, AGY_BIN_ENV_VARS, CLAUDE_BIN_ENV_VARS, CODEX_BIN_ENV_VARS,
     HERMES_BIN_ENV_VARS, OPENCODE_BIN_ENV_VARS,
 };

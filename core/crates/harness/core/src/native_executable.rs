@@ -112,6 +112,139 @@ fn canonical_absolute_executable(path: PathBuf) -> PathBuf {
     std::fs::canonicalize(&path).unwrap_or(path)
 }
 
+fn env_value_in_context(env: &[(String, String)], key: &str) -> Option<OsString> {
+    if let Some((_, value)) = env.iter().rev().find(|(k, _)| {
+        if cfg!(windows) {
+            k.eq_ignore_ascii_case(key)
+        } else {
+            k == key
+        }
+    }) {
+        return Some(OsString::from(value));
+    }
+    // Only inherit host environment when the caller did not supply an explicit PATH override,
+    // so isolated tests that pass `env = [("PATH", ...)]` never leak host home directories.
+    let explicit_path = env.iter().any(|(k, _)| {
+        if cfg!(windows) {
+            k.eq_ignore_ascii_case("PATH")
+        } else {
+            k == "PATH"
+        }
+    });
+    if explicit_path {
+        None
+    } else {
+        std::env::var_os(key)
+    }
+}
+
+fn user_home_dir_in_context(env: &[(String, String)]) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(val) = env_value_in_context(env, "USERPROFILE").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(val));
+        }
+        if let (Some(drive), Some(path)) = (
+            env_value_in_context(env, "HOMEDRIVE").filter(|v| !v.is_empty()),
+            env_value_in_context(env, "HOMEPATH").filter(|v| !v.is_empty()),
+        ) {
+            let mut combined = drive;
+            combined.push(path);
+            return Some(PathBuf::from(combined));
+        }
+    }
+    env_value_in_context(env, "HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Standard per-user vendor installation directories checked after `PATH` so newly installed
+/// programs are discovered immediately without restarting the daemon or editing shell profiles.
+pub fn standard_user_harness_bin_dirs(
+    harness: &str,
+    env: &[(String, String)],
+) -> Vec<PathBuf> {
+    let Some(home) = user_home_dir_in_context(env) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    match harness.trim().to_ascii_lowercase().as_str() {
+        "opencode" => {
+            dirs.push(home.join(".opencode").join("bin"));
+            dirs.push(home.join(".local").join("bin"));
+            dirs.push(home.join(".bun").join("bin"));
+            #[cfg(windows)]
+            {
+                if let Some(app_data) =
+                    env_value_in_context(env, "APPDATA").filter(|v| !v.is_empty())
+                {
+                    dirs.push(PathBuf::from(app_data).join("npm"));
+                }
+                if let Some(local_app_data) =
+                    env_value_in_context(env, "LOCALAPPDATA").filter(|v| !v.is_empty())
+                {
+                    dirs.push(PathBuf::from(local_app_data).join("Programs").join("opencode"));
+                }
+            }
+        }
+        "claude" | "claude-code" => {
+            dirs.push(home.join(".local").join("bin"));
+            #[cfg(windows)]
+            {
+                if let Some(app_data) =
+                    env_value_in_context(env, "APPDATA").filter(|v| !v.is_empty())
+                {
+                    dirs.push(PathBuf::from(app_data).join("npm"));
+                }
+                if let Some(local_app_data) =
+                    env_value_in_context(env, "LOCALAPPDATA").filter(|v| !v.is_empty())
+                {
+                    dirs.push(PathBuf::from(local_app_data).join("Programs").join("claude-code"));
+                }
+            }
+        }
+        "codex" => {
+            dirs.push(home.join(".local").join("bin"));
+            dirs.push(home.join(".cargo").join("bin"));
+            #[cfg(windows)]
+            {
+                if let Some(app_data) =
+                    env_value_in_context(env, "APPDATA").filter(|v| !v.is_empty())
+                {
+                    dirs.push(PathBuf::from(app_data).join("npm"));
+                }
+                if let Some(local_app_data) =
+                    env_value_in_context(env, "LOCALAPPDATA").filter(|v| !v.is_empty())
+                {
+                    dirs.push(PathBuf::from(local_app_data).join("Programs").join("codex"));
+                }
+            }
+        }
+        "agy" | "antigravity" => {
+            dirs.push(home.join(".local").join("bin"));
+            #[cfg(windows)]
+            {
+                if let Some(app_data) =
+                    env_value_in_context(env, "APPDATA").filter(|v| !v.is_empty())
+                {
+                    dirs.push(PathBuf::from(app_data).join("npm"));
+                }
+                if let Some(local_app_data) =
+                    env_value_in_context(env, "LOCALAPPDATA").filter(|v| !v.is_empty())
+                {
+                    dirs.push(PathBuf::from(local_app_data).join("Programs").join("Antigravity"));
+                }
+            }
+        }
+        "hermes" => {
+            dirs.push(home.join(".local").join("bin"));
+            dirs.push(home.join(".hermes").join("bin"));
+        }
+        _ => {}
+    }
+    dirs
+}
+
 fn path_env_in_context(env: &[(String, String)]) -> Option<OsString> {
     env.iter()
         .rev()
@@ -253,7 +386,15 @@ pub fn resolve_executable_in_context(
             true,
         ));
     };
-    for abs_dir in contextual_path_dirs(&path_var, cwd) {
+    let mut search_dirs = contextual_path_dirs(&path_var, cwd);
+    if !path_var.is_empty() {
+        for user_dir in standard_user_harness_bin_dirs(display_label, env) {
+            if !search_dirs.contains(&user_dir) {
+                search_dirs.push(user_dir);
+            }
+        }
+    }
+    for abs_dir in search_dirs {
         for name in candidate_names {
             let candidate = abs_dir.join(name);
             if candidate.is_absolute() && is_executable_file(&candidate) {
@@ -723,8 +864,16 @@ pub fn resolve_opencode_executable_in_context(
     let Some(path_var) = path_env_in_context(env) else {
         return Err(not_found_message(target, None));
     };
+    let mut search_dirs = contextual_path_dirs(&path_var, cwd);
+    if !path_var.is_empty() {
+        for user_dir in standard_user_harness_bin_dirs("opencode", env) {
+            if !search_dirs.contains(&user_dir) {
+                search_dirs.push(user_dir);
+            }
+        }
+    }
     let mut foreign = None;
-    for abs_dir in contextual_path_dirs(&path_var, cwd) {
+    for abs_dir in search_dirs {
         let direct = abs_dir.join(target.executable_name());
         for candidate in std::iter::once(direct).chain(package_candidates_for_dir(&abs_dir, target))
         {
@@ -1165,6 +1314,78 @@ mod windows_cmd_tests {
         )
         .expect("must resolve @opencode/cli/bin/opencode on Linux");
         assert_eq!(PathBuf::from(resolved_linux), linux_scoped);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_newly_installed_per_user_harness_bins_without_path_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-user-bin-discovery-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fake_path = dir.join("empty-path");
+        std::fs::create_dir_all(&fake_path).unwrap();
+        let home_dir = dir.join("home");
+        std::fs::create_dir_all(&home_dir).unwrap();
+
+        let env = vec![
+            ("PATH".to_string(), fake_path.to_string_lossy().into_owned()),
+            ("HOME".to_string(), home_dir.to_string_lossy().into_owned()),
+            ("USERPROFILE".to_string(), home_dir.to_string_lossy().into_owned()),
+        ];
+
+        assert!(resolve_opencode_executable_in_context(None, &env).is_err());
+        assert!(resolve_harness_executable_in_context("claude", None, &env).is_err());
+
+        // Simulate installer dropping binaries into standard vendor per-user locations after boot.
+        let opencode_bin_dir = home_dir.join(".opencode").join("bin");
+        let local_bin_dir = home_dir.join(".local").join("bin");
+        std::fs::create_dir_all(&opencode_bin_dir).unwrap();
+        std::fs::create_dir_all(&local_bin_dir).unwrap();
+
+        let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
+        let opencode_bin = opencode_bin_dir.join(format!("opencode{exe_suffix}"));
+        let claude_bin = local_bin_dir.join(format!("claude{exe_suffix}"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&opencode_bin, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&opencode_bin, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            std::fs::write(&claude_bin, "#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        #[cfg(windows)]
+        {
+            // Minimal valid PE header for native Windows executable check.
+            let mut pe = vec![0u8; 0x100];
+            pe[0] = b'M';
+            pe[1] = b'Z';
+            pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+            std::fs::write(&opencode_bin, &pe).unwrap();
+            std::fs::write(&claude_bin, &pe).unwrap();
+        }
+
+        let resolved_opencode = resolve_opencode_executable_in_context(None, &env)
+            .expect("opencode in ~/.opencode/bin should be discovered without PATH reload");
+        assert!(resolved_opencode.ends_with(&format!("opencode{exe_suffix}")));
+
+        let resolved_claude = resolve_harness_executable_in_context("claude", None, &env)
+            .expect("claude in ~/.local/bin should be discovered without PATH reload");
+        assert!(resolved_claude.ends_with(&format!("claude{exe_suffix}")));
+
+        // Explicitly empty PATH still fails closed.
+        let empty_path_env = vec![
+            ("PATH".to_string(), String::new()),
+            ("HOME".to_string(), home_dir.to_string_lossy().into_owned()),
+            ("USERPROFILE".to_string(), home_dir.to_string_lossy().into_owned()),
+        ];
+        assert!(resolve_opencode_executable_in_context(None, &empty_path_env).is_err());
+        assert!(resolve_harness_executable_in_context("claude", None, &empty_path_env).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

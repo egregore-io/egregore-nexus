@@ -70,6 +70,15 @@ fn availability_cache() -> &'static Mutex<HashMap<String, CachedAvailability>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Drop cached availability entries immediately after a harness install or sign-in completes
+/// so the next `harness.availability` read reflects the new state without waiting for the TTL.
+pub(crate) fn invalidate_harness_availability_cache() {
+    let mut cache = availability_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.clear();
+}
+
 fn normalize_harness_kind(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "claude" | "claude-code" => Some("claude"),
@@ -78,6 +87,16 @@ fn normalize_harness_kind(raw: &str) -> Option<&'static str> {
         "opencode" => Some("opencode"),
         "hermes" => Some("hermes"),
         _ => None,
+    }
+}
+
+fn dir_mtime_marker(dir: &Path) -> String {
+    match std::fs::metadata(dir).and_then(|m| m.modified()) {
+        Ok(ts) => ts
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos().to_string())
+            .unwrap_or_else(|_| "0".into()),
+        Err(_) => "missing".into(),
     }
 }
 
@@ -91,6 +110,9 @@ fn cache_fingerprint(nexus_home: &Path) -> String {
     for kind in BUILTIN_HARNESS_KINDS {
         for key in harness_bin_env_vars(kind) {
             parts.push(format!("{key}={}", std::env::var(key).unwrap_or_default()));
+        }
+        for dir in nexus_harness_core::standard_user_harness_bin_dirs(kind, &[]) {
+            parts.push(format!("dir:{}={}", dir.display(), dir_mtime_marker(&dir)));
         }
     }
     parts.join("\0")
@@ -502,5 +524,22 @@ mod tests {
         assert!(probe_harness_headed_launchable_for("claude", true, false));
         assert!(probe_harness_headed_launchable_for("agy", true, false));
         assert!(!probe_harness_headed_launchable_for("codex", false, false));
+    }
+
+    #[test]
+    fn dir_mtime_marker_changes_when_user_bin_dir_is_created_and_populated() {
+        let dir = tempfile::tempdir().unwrap();
+        let opencode_bin = dir.path().join(".opencode").join("bin");
+        let missing = dir_mtime_marker(&opencode_bin);
+        assert_eq!(missing, "missing");
+
+        fs::create_dir_all(&opencode_bin).unwrap();
+        let created = dir_mtime_marker(&opencode_bin);
+        assert_ne!(created, "missing");
+
+        let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
+        make_executable(&opencode_bin, &format!("opencode{exe_suffix}"));
+        let populated = dir_mtime_marker(&opencode_bin);
+        assert_ne!(populated, "missing");
     }
 }
