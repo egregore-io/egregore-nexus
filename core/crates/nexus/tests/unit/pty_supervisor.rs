@@ -7394,6 +7394,67 @@ fn claude_user_config_path_honors_custom_config_dir() {
 }
 
 #[test]
+fn pi_headed_standing_instructions_materializes_in_session_dir_and_appends_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path();
+    let sid = SessionId("s_pi_headed_instr".into());
+    let instr = |text: &str| nexus_contracts::LaunchStandingInstructions {
+        text: text.into(),
+        role_id: None,
+        project_id: None,
+        version_tag: Some("v1".into()),
+        sha256: Some("abc123".into()),
+    };
+
+    // 1. Fresh launch writes inside <state_dir>/pi-sessions/<sid>/standing-instructions.md.
+    let path = materialize_pi_standing_instructions(state_dir, &sid, Some(&instr("Pi rule ONE")))
+        .unwrap()
+        .expect("expected materialized path");
+    assert_eq!(
+        path,
+        state_dir
+            .join("pi-sessions")
+            .join("s_pi_headed_instr")
+            .join("standing-instructions.md")
+    );
+    assert!(std::fs::read_to_string(&path).unwrap().contains("Pi rule ONE"));
+
+    // Flag appends before `--` and does not duplicate if already present.
+    let mut args = vec!["--model".into(), "sonnet".into(), "--".into(), "prompt".into()];
+    append_pi_standing_instructions_arg(&mut args, &path);
+    assert_eq!(
+        args,
+        vec![
+            "--model",
+            "sonnet",
+            "--append-system-prompt",
+            path.to_str().unwrap(),
+            "--",
+            "prompt"
+        ]
+    );
+    append_pi_standing_instructions_arg(&mut args, &path);
+    assert_eq!(
+        args.iter().filter(|a| a.as_str() == "--append-system-prompt").count(),
+        1
+    );
+
+    // 2. Resume/restart with updated instructions overwrites the file.
+    let path2 = materialize_pi_standing_instructions(state_dir, &sid, Some(&instr("Pi rule TWO")))
+        .unwrap()
+        .expect("expected updated path");
+    assert_eq!(path2, path);
+    let updated = std::fs::read_to_string(&path).unwrap();
+    assert!(updated.contains("Pi rule TWO"));
+    assert!(!updated.contains("Pi rule ONE"));
+
+    // 3. Resume/restart with instructions cleared prunes the stale file.
+    let cleared = materialize_pi_standing_instructions(state_dir, &sid, None).unwrap();
+    assert!(cleared.is_none());
+    assert!(!path.exists());
+}
+
+#[test]
 fn claude_headed_env_re_exports_custom_config_after_tmux_sanitization() {
     let mut env = vec![("NEXUS_PROJECT".to_string(), "matrix".to_string())];
     append_claude_config_env_from(

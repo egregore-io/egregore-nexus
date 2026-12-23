@@ -135,7 +135,6 @@ impl AntigravityAdapter {
                     .push((nexus_common::NEXUS_MCP_TOKEN_ENV.into(), hub.token.clone()));
             }
         }
-        append_extra_workspace_dirs(command, &ctx);
         // `agy acp` does not accept `--settings` (flags provided but not defined: -settings), and
         // `agy` rejects unknown top-level `"mcp"` settings. ACP sessions receive the single hub
         // server directly in `session/new` / `session/load` (`mcpServers`); validate the hub
@@ -145,6 +144,36 @@ impl AntigravityAdapter {
                 hub.validate()
                     .map_err(|err| format!("validate Antigravity ACP MCP Hub config: {err}"))?;
             }
+            let nexus_home_opt = ctx
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "NEXUS_HOME")
+                .map(|(_, v)| v.trim())
+                .filter(|v| !v.is_empty());
+            let session_id_opt = ctx
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == "NEXUS_SESSION_ID")
+                .map(|(_, v)| v.trim())
+                .filter(|v| !v.is_empty())
+                .map(|v| nexus_contracts::SessionId(v.to_string()));
+            let resolved_home = nexus_home_opt
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(nexus_common::resolve_nexus_home);
+            let resolved_sid = session_id_opt
+                .clone()
+                .unwrap_or_else(|| nexus_contracts::SessionId("headless-shared".into()));
+            let session_ws =
+                crate::native::bridge::plugin_workspace_dir(&resolved_home, &resolved_sid);
+
+            let desired_instructions = ctx
+                .launch_config
+                .as_ref()
+                .and_then(|c| c.instructions.as_ref());
+            let mut needs_session_ws = false;
+
             if let Some(cfg) = ctx.launch_config.as_ref() {
                 let suppressed: &[String] = ctx
                     .mcp_hub
@@ -153,58 +182,48 @@ impl AntigravityAdapter {
                     .unwrap_or(&[]);
                 cfg.validate(suppressed)?;
                 if !cfg.skills.is_empty() {
-                    let nexus_home = ctx
-                        .env
-                        .iter()
-                        .rev()
-                        .find(|(k, _)| k == "NEXUS_HOME")
-                        .map(|(_, v)| v.trim())
-                        .filter(|v| !v.is_empty())
-                        .map(std::path::PathBuf::from)
-                        .unwrap_or_else(nexus_common::resolve_nexus_home);
-                    let session_id = ctx
-                        .env
-                        .iter()
-                        .rev()
-                        .find(|(k, _)| k == "NEXUS_SESSION_ID")
-                        .map(|(_, v)| v.trim())
-                        .filter(|v| !v.is_empty())
-                        .map(|v| nexus_contracts::SessionId(v.to_string()))
-                        .unwrap_or_else(|| nexus_contracts::SessionId("headless-shared".into()));
-                    let skills_ws = crate::native::bridge::plugin_workspace_dir(
-                        &nexus_home,
-                        &session_id,
-                    );
-                    std::fs::create_dir_all(&skills_ws)
+                    std::fs::create_dir_all(&session_ws)
                         .map_err(|e| format!("create Antigravity internal skills dir: {e}"))?;
                     crate::native::bridge::materialize_headless_launch_skills(
-                        &skills_ws,
+                        &session_ws,
                         &cfg.skills,
                     )
                     .map_err(|e| format!("materialize Antigravity launch skills: {e}"))?;
-                    let skills_ws_str = skills_ws.to_string_lossy().into_owned();
-                    if !ctx.extra_workspace_dirs.iter().any(|d| d == &skills_ws_str) {
-                        ctx.extra_workspace_dirs.push(skills_ws_str);
-                    }
+                    needs_session_ws = true;
                 }
+            }
+
+            if desired_instructions.is_some() {
+                std::fs::create_dir_all(&session_ws)
+                    .map_err(|e| format!("create Antigravity session workspace dir: {e}"))?;
+                if crate::native::bridge::materialize_headless_standing_instructions(
+                    &session_ws,
+                    desired_instructions,
+                )
+                .map_err(|e| format!("materialize Antigravity standing instructions: {e}"))?
+                .is_some()
+                {
+                    needs_session_ws = true;
+                }
+            } else if session_ws.join(".agents").join("rules").exists() {
+                let _ = crate::native::bridge::materialize_headless_standing_instructions(
+                    &session_ws,
+                    None,
+                )
+                .map_err(|e| format!("prune Antigravity standing instructions: {e}"))?;
+            }
+
+            if needs_session_ws {
+                let session_ws_str = session_ws.to_string_lossy().into_owned();
+                if !ctx.extra_workspace_dirs.iter().any(|d| d == &session_ws_str) {
+                    ctx.extra_workspace_dirs.push(session_ws_str);
+                }
+            }
+
+            if let Some(cfg) = ctx.launch_config.as_ref() {
                 if let Some(caller_settings) = cfg.settings.as_ref() {
-                    let nexus_home = ctx
-                        .env
-                        .iter()
-                        .rev()
-                        .find(|(k, _)| k == "NEXUS_HOME")
-                        .map(|(_, v)| v.trim())
-                        .filter(|v| !v.is_empty());
-                    let session_id = ctx
-                        .env
-                        .iter()
-                        .rev()
-                        .find(|(k, _)| k == "NEXUS_SESSION_ID")
-                        .map(|(_, v)| v.trim())
-                        .filter(|v| !v.is_empty())
-                        .map(|v| nexus_contracts::SessionId(v.to_string()));
                     if let (Some(home), Some(sid), Some(cwd)) =
-                        (nexus_home, session_id.as_ref(), ctx.cwd.as_deref())
+                        (nexus_home_opt, session_id_opt.as_ref(), ctx.cwd.as_deref())
                     {
                         let paths = crate::native::bridge::AntigravityNativeBridgePaths::new(
                             Path::new(home),
@@ -224,7 +243,7 @@ impl AntigravityAdapter {
                         let _ = crate::native::bridge::merge_agy_launch_settings(
                             serde_json::json!({}),
                             caller_settings,
-                            session_id.as_ref(),
+                            session_id_opt.as_ref(),
                             ctx.mcp_hub.as_ref(),
                         )
                         .map_err(|e| format!("validate Antigravity launch settings: {e}"))?;
@@ -234,6 +253,7 @@ impl AntigravityAdapter {
             Ok(())
         })()
         .err();
+        append_extra_workspace_dirs(command, &ctx);
         // The ACP MCP bridge is already in the session request. Supply its
         // instructions without installing the headed plugin or changing policy.
         if binary_error.is_none()
@@ -738,5 +758,94 @@ mod tests {
             command.args,
             vec!["acp", "--add-dir", "/work/repo", "--", "extra"]
         );
+    }
+
+    #[test]
+    fn headless_launch_materializes_standing_instructions_in_session_workspace_and_prunes_on_clear() {
+        let base = std::env::temp_dir().join(format!(
+            "nexus-agy-headless-instr-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let nexus_home = base.join("nexus-home");
+        let cwd = base.join("project-cwd");
+        std::fs::create_dir_all(&nexus_home).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        let make_ctx = |body: Option<&str>| {
+            let launch_config = body.map(|text| nexus_contracts::LaunchConfig {
+                instructions: Some(nexus_contracts::LaunchStandingInstructions {
+                    text: text.into(),
+                    role_id: None,
+                    project_id: None,
+                    version_tag: Some("v1".into()),
+                    sha256: Some("abc123".into()),
+                }),
+                ..Default::default()
+            });
+            LaunchCtx {
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+                env: vec![
+                    ("NEXUS_HOME".into(), nexus_home.to_string_lossy().into_owned()),
+                    ("NEXUS_SESSION_ID".into(), "s_agy_headless_instr".into()),
+                    ("NEXUS_SKIP_AGENT_BOOTSTRAP_INSTALL".into(), "1".into()),
+                ],
+                launch_config,
+                ..Default::default()
+            }
+        };
+
+        let expected_ws = crate::native::bridge::plugin_workspace_dir(
+            &nexus_home,
+            &nexus_contracts::SessionId("s_agy_headless_instr".into()),
+        );
+        let expected_rules = expected_ws.join(".agents").join("rules").join("AGENTS.md");
+
+        // 1. Fresh launch with standing instructions materializes inside session plugin-workspace
+        //    and appends --add-dir <plugin-workspace>, leaving project cwd untouched.
+        let adapter = AntigravityAdapter::new(make_ctx(Some("Rule marker ONE")));
+        assert!(expected_rules.is_file(), "expected rules file at {}", expected_rules.display());
+        let first_text = std::fs::read_to_string(&expected_rules).unwrap();
+        assert!(first_text.contains("Rule marker ONE"));
+        assert!(!cwd.join(".agents").exists(), "must never write rules into project cwd");
+        let ws_str = expected_ws.to_string_lossy().into_owned();
+        let has_add_dir = adapter
+            .launch
+            .command
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--add-dir" && w[1] == ws_str);
+        assert!(
+            has_add_dir,
+            "expected --add-dir {ws_str} in {:?}",
+            adapter.launch.command.args
+        );
+
+        // 2. Resume/restart with updated instructions overwrites the session rules file.
+        let adapter2 = AntigravityAdapter::new(make_ctx(Some("Rule marker TWO")));
+        let second_text = std::fs::read_to_string(&expected_rules).unwrap();
+        assert!(second_text.contains("Rule marker TWO"));
+        assert!(!second_text.contains("Rule marker ONE"));
+        assert!(adapter2
+            .launch
+            .command
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--add-dir" && w[1] == ws_str));
+
+        // 3. Resume/restart with instructions cleared prunes the stale rules file and omits --add-dir.
+        let adapter3 = AntigravityAdapter::new(make_ctx(None));
+        assert!(!expected_rules.exists(), "cleared instructions must prune stale AGENTS.md");
+        assert!(!adapter3
+            .launch
+            .command
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--add-dir" && w[1] == ws_str));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

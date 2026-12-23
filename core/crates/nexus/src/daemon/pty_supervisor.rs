@@ -8480,6 +8480,20 @@ impl PtySupervisor {
             }
         }
         if agent == "pi" {
+            let launch_cfg = crate::daemon::launch_config::load_launch_config_snapshot(
+                &default_nexus_state_dir(),
+                t.session,
+            )
+            .map_err(|e| PtyError::Io(format!("load pi launch config snapshot: {e}")))?;
+            if let Some(instr_path) = materialize_pi_standing_instructions(
+                &default_nexus_state_dir(),
+                t.session,
+                launch_cfg.as_ref().and_then(|c| c.instructions.as_ref()),
+            )
+            .map_err(|e| PtyError::Io(format!("materialize pi standing instructions: {e}")))?
+            {
+                append_pi_standing_instructions_arg(&mut args, &instr_path);
+            }
             if let Some(proxy_env) = self.pi_proxy_env_overrides(t.session) {
                 env.extend(proxy_env);
             } else if crate::daemon::proxy_control::policy::is_strict_proxy_route("pi") {
@@ -14080,6 +14094,45 @@ fn seed_claude_trust(cwd: &str) {
     if std::fs::rename(&tmp, &path).is_err() {
         tracing::warn!(target: "nexus::pty", "seed_claude_trust: rename failed");
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn pi_session_dir(state_dir: &Path, session: &SessionId) -> PathBuf {
+    state_dir.join("pi-sessions").join(&session.0)
+}
+
+/// Materialize (or prune when `None`) `<state_dir>/pi-sessions/<session_id>/standing-instructions.md`
+/// for headed Pi `--append-system-prompt`, never touching `~/.pi/agent` or project `cwd`.
+fn materialize_pi_standing_instructions(
+    state_dir: &Path,
+    session: &SessionId,
+    instructions: Option<&nexus_contracts::LaunchStandingInstructions>,
+) -> std::io::Result<Option<PathBuf>> {
+    let dir = pi_session_dir(state_dir, session);
+    if instructions.is_none() && !dir.exists() {
+        return Ok(None);
+    }
+    nexus_common::materialize_standing_instructions_file(
+        &dir,
+        "standing-instructions.md",
+        instructions,
+    )
+}
+
+fn append_pi_standing_instructions_arg(args: &mut Vec<String>, instr_path: &Path) {
+    let already_has_flag = args.iter().any(|arg| {
+        arg == "--append-system-prompt" || arg.starts_with("--append-system-prompt=")
+    });
+    if already_has_flag {
+        return;
+    }
+    let path_str = instr_path.to_string_lossy().into_owned();
+    if let Some(pos) = args.iter().position(|arg| arg == "--") {
+        args.insert(pos, path_str);
+        args.insert(pos, "--append-system-prompt".into());
+    } else {
+        args.push("--append-system-prompt".into());
+        args.push(path_str);
     }
 }
 

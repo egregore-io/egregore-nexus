@@ -3677,6 +3677,35 @@ pub fn materialize_headless_launch_skills(
     nexus_common::materialize_managed_launch_skills(&skills_root, skills)
 }
 
+/// Materialize (or prune when `None`) standing instructions for headless `agy acp` inside
+/// `<ws>/.agents/rules/AGENTS.md` (where `<ws>` is the session's own `plugin-workspace`
+/// directory passed via `--add-dir`), never touching the user's own config or project `cwd`.
+pub fn materialize_headless_standing_instructions(
+    ws: &Path,
+    instructions: Option<&nexus_contracts::LaunchStandingInstructions>,
+) -> std::io::Result<Option<PathBuf>> {
+    let agents_dir = ws.join(".agents");
+    if let Ok(meta) = std::fs::symlink_metadata(&agents_dir) {
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing symlink or non-directory {}", agents_dir.display()),
+            ));
+        }
+    }
+    if instructions.is_some() {
+        let rules_dir = ensure_chain_no_symlink(ws, &[".agents", "rules"], 0o700)?;
+        nexus_common::materialize_standing_instructions_file(&rules_dir, "AGENTS.md", instructions)
+    } else {
+        let rules_dir = agents_dir.join("rules");
+        if rules_dir.exists() {
+            nexus_common::materialize_standing_instructions_file(&rules_dir, "AGENTS.md", None)
+        } else {
+            Ok(None)
+        }
+    }
+}
+
 fn remove_stale_legacy_plugin_dir(
     cwd: &Path,
     session_id: Option<&SessionId>,
