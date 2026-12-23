@@ -131,6 +131,16 @@ interface RegisteredConsumer {
   degraded: boolean;
 }
 
+export function isPrivateModeForPlatform(
+  mode: number,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  // Windows NTFS ACLs govern user-profile privacy; Node.js stat.mode always
+  // synthesizes 0o777/0o666 on win32 regardless of the effective DACL.
+  if (platform === "win32") return true;
+  return (mode & 0o077) === 0;
+}
+
 function assertPrivateDir(dir: string): void {
   if (!isAbsolute(dir) || resolve(dir) !== dir) {
     throw new RecordingError("recording_hotcache_configuration_invalid");
@@ -146,7 +156,7 @@ function assertPrivateDir(dir: string): void {
     info.isSymbolicLink()
     || !info.isDirectory()
     || (uid !== undefined && info.uid !== uid)
-    || (info.mode & 0o077) !== 0
+    || !isPrivateModeForPlatform(info.mode)
   ) {
     throw new RecordingError("recording_hotcache_permissions_invalid");
   }
@@ -176,7 +186,7 @@ function assertPrivateFile(filePath: string): void {
     || !info.isFile()
     || info.nlink !== 1
     || (uid !== undefined && info.uid !== uid)
-    || (info.mode & 0o077) !== 0
+    || !isPrivateModeForPlatform(info.mode)
   ) {
     throw new RecordingError("recording_hotcache_permissions_invalid");
   }

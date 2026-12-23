@@ -48,6 +48,7 @@ import {
   HotCacheConsumerRunner,
   HotCacheLaneDispatcher,
   HotCacheStore,
+  isPrivateModeForPlatform,
   MAX_HOTCACHE_CHUNKS,
   MAX_HOTCACHE_TOTAL_BYTES,
 } from "./hotCacheSqlite";
@@ -132,6 +133,16 @@ describe("rotated Hot Cache SQLite: permissions, isolation, <1ms wake, O(1) unli
     const chunkName = readdirSync(rootDir).find(n => n.startsWith("gateway-cache-") && n.endsWith(".sqlite"))!;
     chmodSync(join(rootDir, chunkName), 0o644);
     expect(() => new HotCacheStore({ rootDir })).toThrow("recording_hotcache_permissions_invalid");
+  });
+
+  it("enforces POSIX mode bits on Unix and skips synthesized 0777/0666 mode bits on win32", () => {
+    expect(isPrivateModeForPlatform(0o040700, "linux")).toBe(true);
+    expect(isPrivateModeForPlatform(0o100600, "linux")).toBe(true);
+    expect(isPrivateModeForPlatform(0o040755, "linux")).toBe(false);
+    expect(isPrivateModeForPlatform(0o040777, "linux")).toBe(false);
+    expect(isPrivateModeForPlatform(0o100644, "darwin")).toBe(false);
+    expect(isPrivateModeForPlatform(0o040777, "win32")).toBe(true);
+    expect(isPrivateModeForPlatform(0o100666, "win32")).toBe(true);
   });
 
   it("enforces single-writer lock exclusion and strict SQLITE_OPEN_READONLY consumer isolation", async () => {

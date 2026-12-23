@@ -230,7 +230,7 @@ export function verifyPluginBinary(nexusHome: string, record: StoredPluginRecord
       if (!st.isDirectory()) {
         throw new GatewayError(503, `invalid directory component in plugin '${record.id}'`);
       }
-      if ((st.mode & 0o022) !== 0) {
+      if (typeof process.getuid === "function" && (st.mode & 0o022) !== 0) {
         throw new GatewayError(503, `plugin '${record.id}' directory is group/world-writable`);
       }
     } else {
