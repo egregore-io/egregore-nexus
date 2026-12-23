@@ -2277,6 +2277,16 @@ impl AppState {
     pub(crate) async fn teardown_failed_operator_stop_clear(&self, session: &SessionId) {
         if let Ok(Some(row)) = Sessions::new(&self.store).find_by_session_id(session).await {
             self.teardown_harness_row(&row).await;
+        } else {
+            // Concurrent delete may have purged the session row before this launch attached its
+            // subprocess; still detach/kill any live handle and revoke issued tokens.
+            if let Some(agent) = &self.agent_concrete {
+                let _ = agent.detach_session(session, true).await;
+            }
+            if let Some(pty) = &self.pty {
+                let _ = pty.kill_and_wait(session).await;
+            }
+            self.revoke_mcp_hub_tokens_for_session(session).await;
         }
         if let Some(w) = &self.loop_wiring {
             w.teardown_session_transports(session);

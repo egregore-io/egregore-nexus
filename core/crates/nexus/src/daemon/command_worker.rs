@@ -982,6 +982,7 @@ async fn claim_next_for_lane_with_fence(
                     command_kinds::harness::WARM,
                     command_kinds::harness::COMPACT,
                     command_kinds::harness::LAUNCH,
+                    command_kinds::admin::SPAWN,
                     command_kinds::harness::REVIVE,
                     command_kinds::harness::RECOVER,
                     command_kinds::harness::SWITCH_MODE,
@@ -1051,6 +1052,7 @@ async fn claim_next_for_lane_with_fence(
                 LEASE_MS,
                 &[
                     command_kinds::harness::LAUNCH,
+                    command_kinds::admin::SPAWN,
                     command_kinds::harness::REVIVE,
                     command_kinds::harness::RECOVER,
                     command_kinds::harness::SWITCH_MODE,
@@ -1604,6 +1606,7 @@ impl WorkerLane {
             Self::HarnessLaunch => matches!(
                 kind,
                 command_kinds::harness::LAUNCH
+                    | command_kinds::admin::SPAWN
                     | command_kinds::harness::RECOVER
                     | command_kinds::harness::REVIVE
                     | command_kinds::harness::SWITCH_MODE

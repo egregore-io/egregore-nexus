@@ -782,13 +782,40 @@ impl AppState {
         };
         let process_ledger = match opened {
             Ok(nexus_agent::service::InitialLaunchOpen::AwaitingAuthentication(pending)) => {
-                if let Err(error) = lifecycle.persist_pending(agent, &pending).await {
+                let lease = self
+                    .runtime_revive_gate
+                    .acquire_for_runtime(Some(&identity.agent_id), &session)
+                    .await;
+                let session_exists = Sessions::new(&self.store)
+                    .find_by_session_id(&session)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some();
+                if lease.revocation_epoch() != admission_fence.admission_epoch || !session_exists {
+                    drop(lease);
+                    let _ = agent.detach_session(&session, true).await;
                     if headless_proxy_attached {
-                        self.detach_headless_proxy_route(req.kind.as_str(), &session).await;
+                        self.detach_headless_proxy_route(req.kind.as_str(), &session)
+                            .await;
+                    }
+                    hub_guard.revoke_now().await;
+                    self.teardown_failed_operator_stop_clear(&session).await;
+                    return Err(ContractError {
+                        code: -32004,
+                        message: "runtime lifecycle was stopped or replaced during launch".into(),
+                    });
+                }
+                if let Err(error) = lifecycle.persist_pending(agent, &pending).await {
+                    drop(lease);
+                    if headless_proxy_attached {
+                        self.detach_headless_proxy_route(req.kind.as_str(), &session)
+                            .await;
                     }
                     hub_guard.revoke_now().await;
                     return Err(error);
                 }
+                drop(lease);
                 // Addressable is not Ready. Do not wake delivery or replay an initial prompt.
                 // Pending auth owns the open session and teardown will revoke its token.
                 hub_guard.disarm();

@@ -6519,3 +6519,316 @@ async fn stop_during_busy_deferred_prompt_settles_interrupted_instead_of_requeui
     assert_eq!(err["reason"], "interrupted");
     assert_eq!(exec.prompt_calls.load(Ordering::SeqCst), 1);
 }
+
+struct LaunchBarrierExec {
+    entered_launches: AtomicUsize,
+    launch_entered: Notify,
+    release_launches: Notify,
+    next_session_num: AtomicUsize,
+    prompt_entered: Notify,
+    release_prompt: Notify,
+    hold_prompt: bool,
+}
+
+impl LaunchBarrierExec {
+    fn new(hold_prompt: bool) -> Self {
+        Self {
+            entered_launches: AtomicUsize::new(0),
+            launch_entered: Notify::new(),
+            release_launches: Notify::new(),
+            next_session_num: AtomicUsize::new(1),
+            prompt_entered: Notify::new(),
+            release_prompt: Notify::new(),
+            hold_prompt,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl AgentTurnExecutionPort for LaunchBarrierExec {
+    async fn inject_turn(&self, _: &SessionId, _: &NexusBatch) -> PortResult<()> {
+        Ok(())
+    }
+
+    async fn launch(&self, _: SpawnRequest) -> PortResult<SpawnResponse> {
+        self.entered_launches.fetch_add(1, Ordering::SeqCst);
+        self.launch_entered.notify_waiters();
+        if !self.hold_prompt {
+            self.release_launches.notified().await;
+        }
+        let n = self.next_session_num.fetch_add(1, Ordering::SeqCst);
+        Ok(SpawnResponse {
+            session_id: SessionId(format!("s_launch_barrier_{n}")),
+        })
+    }
+
+    async fn remove(&self, _: RemoveRequest) -> PortResult<RemoveResponse> {
+        Ok(RemoveResponse {
+            name: None,
+            status: "removed".into(),
+        })
+    }
+
+    async fn prompt(&self, _: &SessionId, _: String) -> PortResult<()> {
+        Ok(())
+    }
+
+    async fn prompt_observed(
+        &self,
+        _: &SessionId,
+        _: String,
+        _: Arc<dyn nexus_contracts::EventSink>,
+        _: nexus_contracts::WsEvent,
+    ) -> PortResult<()> {
+        if self.hold_prompt {
+            self.prompt_entered.notify_waiters();
+            self.release_prompt.notified().await;
+        }
+        Ok(())
+    }
+}
+
+fn admin_spawn_intent(
+    id: &str,
+    caller: &nexus_contracts::RegisterResponse,
+    caller_name: &str,
+    caller_client_key: &str,
+    name: &str,
+    initial_prompt: Option<&str>,
+    created_at: i64,
+) -> NewCommandIntent {
+    let mut req = serde_json::json!({
+        "kind": "claude",
+        "name": name,
+        "headless": true,
+    });
+    if let Some(prompt) = initial_prompt {
+        req["initialPrompt"] = serde_json::json!(prompt);
+    }
+    NewCommandIntent {
+        command_id: id.into(),
+        kind: command_kinds::admin::SPAWN.into(),
+        project: "default".into(),
+        caller_name: caller_name.into(),
+        caller_session_id: Some(caller.session_id.0.clone()),
+        caller_agent_id: caller.agent_id.as_ref().map(|id| id.0.clone()),
+        caller_runtime_id: Some(caller.session_id.0.clone()),
+        caller_client_key: Some(caller_client_key.into()),
+        caller_principal_id: None,
+        caller_kind: Some("human".into()),
+        caller_tier: Some("admin".into()),
+        idempotency_key: None,
+        request_json: req.to_string(),
+        created_at,
+    }
+}
+
+async fn wait_for_command_terminal(
+    repo: &CommandIntents<'_>,
+    command_id: &str,
+    timeout: Duration,
+) -> CommandIntentRow {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        if let Some(row) = repo.get(command_id).await.unwrap() {
+            if matches!(row.status.as_str(), "done" | "error" | "cancelled") {
+                return row;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for command {command_id} to settle"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn admin_spawn_does_not_block_identity_register_on_control_lane() {
+    let exec = Arc::new(LaunchBarrierExec::new(false));
+    let state = test_state_with_turn_exec(exec.clone()).await;
+    let operator = state
+        .identity
+        .register(human_register("operator", "ck_spawn_lane_op"))
+        .await
+        .unwrap();
+    let worker = spawn(state.clone());
+    let repo = CommandIntents::new(&state.store);
+
+    repo.insert_pending(admin_spawn_intent(
+        "cmd_admin_spawn_held",
+        &operator,
+        "operator",
+        "ck_spawn_lane_op",
+        "alpha",
+        None,
+        1,
+    ))
+    .await
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while exec.entered_launches.load(Ordering::SeqCst) < 1 {
+            exec.launch_entered.notified().await;
+        }
+    })
+    .await
+    .expect("admin.spawn must enter launch execution");
+
+    // While admin.spawn is held open, identity.register (such as a harness SessionStart hook)
+    // must complete promptly on WorkerLane::Control instead of deadlocking behind admin.spawn.
+    let reg_req = RegisterRequest {
+        agent_id: None,
+        name: Some("alpha-hook".into()),
+        harness: hid("claude"),
+        harness_session_id: "hs_alpha_hook".into(),
+        project: "default".into(),
+        client_key: "ck_alpha_hook".into(),
+        runtime_credential: None,
+        tier: Tier::Agent,
+        kind: Some(Kind::Agent),
+        locality: Default::default(),
+        access: None,
+        role: None,
+        cwd: None,
+    };
+    repo.insert_pending(NewCommandIntent {
+        command_id: "cmd_register_during_spawn".into(),
+        kind: command_kinds::identity::REGISTER.into(),
+        project: "default".into(),
+        caller_name: "alpha-hook".into(),
+        caller_session_id: None,
+        caller_agent_id: None,
+        caller_runtime_id: None,
+        caller_client_key: None,
+        caller_principal_id: None,
+        caller_kind: Some("agent".into()),
+        caller_tier: Some("agent".into()),
+        idempotency_key: None,
+        request_json: serde_json::to_string(&reg_req).unwrap(),
+        created_at: 2,
+    })
+    .await
+    .unwrap();
+
+    let reg_row =
+        wait_for_command_terminal(&repo, "cmd_register_during_spawn", Duration::from_secs(2)).await;
+    assert_eq!(
+        reg_row.status, "done",
+        "identity.register must succeed while admin.spawn is still open: {reg_row:?}"
+    );
+    let spawn_mid = repo.get("cmd_admin_spawn_held").await.unwrap().unwrap();
+    assert_eq!(
+        spawn_mid.status, "claimed",
+        "admin.spawn should still be held open when identity.register finishes"
+    );
+
+    exec.release_launches.notify_waiters();
+    let spawn_done =
+        wait_for_command_terminal(&repo, "cmd_admin_spawn_held", Duration::from_secs(2)).await;
+    assert_eq!(spawn_done.status, "done", "{spawn_done:?}");
+
+    begin_shutdown(&state).await;
+    tokio::time::timeout(Duration::from_secs(2), worker)
+        .await
+        .expect("worker shutdown")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn admin_spawn_lane_ownership_and_concurrent_delete_aborts_launch() {
+    assert!(WorkerLane::HarnessLaunch.owns_kind(command_kinds::admin::SPAWN));
+    assert!(!WorkerLane::Control.owns_kind(command_kinds::admin::SPAWN));
+
+    let exec = Arc::new(LaunchBarrierExec::new(true));
+    let state = test_state_with_turn_exec(exec.clone()).await;
+    let operator = state
+        .identity
+        .register(human_register("operator", "ck_spawn_delete_op"))
+        .await
+        .unwrap();
+    let repo = CommandIntents::new(&state.store);
+
+    // Pre-queue an admin.spawn before starting the worker (simulates queued row across restart).
+    repo.insert_pending(admin_spawn_intent(
+        "cmd_spawn_then_delete",
+        &operator,
+        "operator",
+        "ck_spawn_delete_op",
+        "ephemeral-agent",
+        Some("hello"),
+        1,
+    ))
+    .await
+    .unwrap();
+
+    // Control lane must NOT claim a pre-queued admin.spawn row.
+    assert!(
+        claim_next_for_lane(&state, WorkerLane::Control)
+            .await
+            .unwrap()
+            .is_none(),
+        "Control lane must not claim pre-queued admin.spawn"
+    );
+
+    let worker = spawn(state.clone());
+    tokio::time::timeout(Duration::from_secs(2), exec.prompt_entered.notified())
+        .await
+        .expect("admin.spawn must reach initial prompt delivery after registration");
+
+    // Delete the agent on WorkerLane::Control while its admin.spawn is still in flight.
+    repo.insert_pending(NewCommandIntent {
+        command_id: "cmd_delete_during_spawn".into(),
+        kind: command_kinds::admin::DELETE.into(),
+        project: "default".into(),
+        caller_name: "operator".into(),
+        caller_session_id: Some(operator.session_id.0.clone()),
+        caller_agent_id: operator.agent_id.as_ref().map(|id| id.0.clone()),
+        caller_runtime_id: Some(operator.session_id.0.clone()),
+        caller_client_key: Some("ck_spawn_delete_op".into()),
+        caller_principal_id: None,
+        caller_kind: Some("human".into()),
+        caller_tier: Some("admin".into()),
+        idempotency_key: None,
+        request_json: serde_json::json!({
+            "name": "ephemeral-agent",
+            "kill": true,
+        })
+        .to_string(),
+        created_at: 2,
+    })
+    .await
+    .unwrap();
+
+    let delete_row =
+        wait_for_command_terminal(&repo, "cmd_delete_during_spawn", Duration::from_secs(2)).await;
+    assert_eq!(
+        delete_row.status, "done",
+        "admin.delete must complete while admin.spawn is held: {delete_row:?}"
+    );
+
+    exec.release_prompt.notify_waiters();
+    let spawn_row =
+        wait_for_command_terminal(&repo, "cmd_spawn_then_delete", Duration::from_secs(2)).await;
+    assert_eq!(
+        spawn_row.status, "error",
+        "in-flight admin.spawn must abort when deleted mid-launch: {spawn_row:?}"
+    );
+    let err: serde_json::Value =
+        serde_json::from_str(spawn_row.error_json.as_deref().unwrap()).unwrap();
+    assert_eq!(err["code"], -32004);
+    assert!(
+        Sessions::new(&state.store)
+            .find_by_name("ephemeral-agent", "default")
+            .await
+            .unwrap()
+            .is_none(),
+        "deleted agent must not be resurrected by the aborted launch"
+    );
+
+    begin_shutdown(&state).await;
+    tokio::time::timeout(Duration::from_secs(2), worker)
+        .await
+        .expect("worker shutdown")
+        .unwrap();
+}

@@ -425,6 +425,20 @@ impl AppState {
             .await
         {
             self.teardown_harness_row(&row).await;
+        } else {
+            if let Some(agent) = &self.agent_concrete {
+                let _ = agent.detach_session(&registered.session, true).await;
+            }
+            if let Some(pty) = &self.pty {
+                let _ = pty.kill_and_wait(&registered.session).await;
+            }
+            self.detach_headless_proxy_route(
+                harness_token(&registered.kind),
+                &registered.session,
+            )
+            .await;
+            self.revoke_mcp_hub_tokens_for_session(&registered.session)
+                .await;
         }
         if let Some(w) = &self.loop_wiring {
             w.teardown_session_transports(&registered.session);
