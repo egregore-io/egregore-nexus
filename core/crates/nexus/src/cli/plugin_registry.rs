@@ -2144,6 +2144,65 @@ pub(crate) fn check_enable_conflicts(
     Ok(())
 }
 
+const LIFECYCLE_HOOK_BASE_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "NEXUS_GATEWAY_URL",
+    "TERM",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "NEXUS_ACCOUNTS_SANDBOX_KEY_B64",
+    "NEXUS_ACCOUNTS_HOST_HOME",
+    "NEXUS_LEGACY_GATEWAY_DB",
+];
+
+fn lifecycle_hook_env_entries(
+    source_env: &[(String, String)],
+    windows: bool,
+    nexus_home: &Path,
+    nexus_bin: &Path,
+    extra_env: &[(&str, &str)],
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let find_var = |wanted: &str| -> Option<&str> {
+        source_env
+            .iter()
+            .rev()
+            .find(|(k, _)| {
+                if windows {
+                    k.eq_ignore_ascii_case(wanted)
+                } else {
+                    k == wanted
+                }
+            })
+            .map(|(_, v)| v.as_str())
+    };
+    for key in LIFECYCLE_HOOK_BASE_ENV_ALLOWLIST {
+        if let Some(val) = find_var(key) {
+            out.push(((*key).to_string(), val.to_string()));
+        }
+    }
+    if windows {
+        for key in crate::daemon::plugin_runtime::WINDOWS_PLUGIN_ENV_ALLOWLIST {
+            if let Some(val) = find_var(key) {
+                out.push(((*key).to_string(), val.to_string()));
+            }
+        }
+    }
+    out.push((
+        "NEXUS_HOME".to_string(),
+        nexus_home.to_string_lossy().into_owned(),
+    ));
+    out.push((
+        "NEXUS_BIN".to_string(),
+        nexus_bin.to_string_lossy().into_owned(),
+    ));
+    for (k, v) in extra_env {
+        out.push(((*k).to_string(), (*v).to_string()));
+    }
+    out
+}
+
 pub(crate) fn run_lifecycle_hook_with_env(
     binary: &Path,
     hook_args: &[String],
@@ -2171,32 +2230,10 @@ pub(crate) fn run_lifecycle_hook_with_env(
     };
     cmd.args(hook_args).args(extra_args);
     cmd.env_clear();
-    if let Ok(path) = std::env::var("PATH") {
-        cmd.env("PATH", path);
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        cmd.env("HOME", home);
-    }
-    if let Ok(gw) = std::env::var("NEXUS_GATEWAY_URL") {
-        cmd.env("NEXUS_GATEWAY_URL", gw);
-    }
-    if let Ok(term) = std::env::var("TERM") {
-        cmd.env("TERM", term);
-    }
-    for key in [
-        "XDG_RUNTIME_DIR",
-        "DBUS_SESSION_BUS_ADDRESS",
-        "NEXUS_ACCOUNTS_SANDBOX_KEY_B64",
-        "NEXUS_ACCOUNTS_HOST_HOME",
-        "NEXUS_LEGACY_GATEWAY_DB",
-    ] {
-        if let Ok(val) = std::env::var(key) {
-            cmd.env(key, val);
-        }
-    }
-    cmd.env("NEXUS_HOME", nexus_home);
-    cmd.env("NEXUS_BIN", nexus_bin);
-    for (k, v) in extra_env {
+    let source_env: Vec<(String, String)> = std::env::vars().collect();
+    for (k, v) in
+        lifecycle_hook_env_entries(&source_env, cfg!(windows), nexus_home, nexus_bin, extra_env)
+    {
         cmd.env(k, v);
     }
     cmd.stdin(Stdio::null())
@@ -3710,5 +3747,55 @@ mod tests {
             None
         );
         assert!(!tried.is_empty(), "must record candidate paths tried");
+    }
+
+    #[test]
+    fn lifecycle_hook_env_allowlists_windows_system_vars_without_leaking_secrets() {
+        let source = vec![
+            ("Path".to_string(), r"C:\Program Files\nodejs".to_string()),
+            ("SYSTEMROOT".to_string(), r"C:\Windows".to_string()),
+            ("windir".to_string(), r"C:\Windows".to_string()),
+            ("USERPROFILE".to_string(), r"C:\Users\alice".to_string()),
+            ("APPDATA".to_string(), r"C:\Users\alice\AppData\Roaming".to_string()),
+            ("LOCALAPPDATA".to_string(), r"C:\Users\alice\AppData\Local".to_string()),
+            ("TEMP".to_string(), r"C:\Users\alice\AppData\Local\Temp".to_string()),
+            ("TMP".to_string(), r"C:\Users\alice\AppData\Local\Temp".to_string()),
+            ("COMSPEC".to_string(), r"C:\Windows\System32\cmd.exe".to_string()),
+            ("OPENAI_API_KEY".to_string(), "sk-secret".to_string()),
+            ("ANTHROPIC_API_KEY".to_string(), "sk-ant-secret".to_string()),
+        ];
+
+        let win = lifecycle_hook_env_entries(
+            &source,
+            true,
+            Path::new(r"C:\Users\alice\.nexus"),
+            Path::new(r"C:\bin\nexus.exe"),
+            &[("NEXUS_PLUGIN_DB_TOKEN", "tok_123")],
+        );
+        let win_map: std::collections::HashMap<_, _> = win.into_iter().collect();
+        assert_eq!(win_map.get("PATH").map(String::as_str), Some(r"C:\Program Files\nodejs"));
+        assert_eq!(win_map.get("SystemRoot").map(String::as_str), Some(r"C:\Windows"));
+        assert_eq!(win_map.get("WINDIR").map(String::as_str), Some(r"C:\Windows"));
+        assert_eq!(win_map.get("USERPROFILE").map(String::as_str), Some(r"C:\Users\alice"));
+        assert_eq!(win_map.get("TEMP").map(String::as_str), Some(r"C:\Users\alice\AppData\Local\Temp"));
+        assert_eq!(win_map.get("COMSPEC").map(String::as_str), Some(r"C:\Windows\System32\cmd.exe"));
+        assert_eq!(win_map.get("NEXUS_HOME").map(String::as_str), Some(r"C:\Users\alice\.nexus"));
+        assert_eq!(win_map.get("NEXUS_BIN").map(String::as_str), Some(r"C:\bin\nexus.exe"));
+        assert_eq!(win_map.get("NEXUS_PLUGIN_DB_TOKEN").map(String::as_str), Some("tok_123"));
+        assert!(!win_map.contains_key("OPENAI_API_KEY"));
+        assert!(!win_map.contains_key("ANTHROPIC_API_KEY"));
+
+        // Unix stays strictly case-sensitive and excludes Windows-only variables.
+        let unix = lifecycle_hook_env_entries(
+            &source,
+            false,
+            Path::new("/home/alice/.nexus"),
+            Path::new("/usr/bin/nexus"),
+            &[],
+        );
+        let unix_map: std::collections::HashMap<_, _> = unix.into_iter().collect();
+        assert!(!unix_map.contains_key("SystemRoot"));
+        assert!(!unix_map.contains_key("USERPROFILE"));
+        assert!(!unix_map.contains_key("OPENAI_API_KEY"));
     }
 }

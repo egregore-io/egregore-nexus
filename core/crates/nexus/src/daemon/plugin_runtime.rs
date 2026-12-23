@@ -111,9 +111,10 @@ const BASE_PLUGIN_ENV_ALLOWLIST: &[&str] = &[
 ];
 
 /// Additional minimal Windows system/user environment variables required by spawned plugin
-/// workers (Winsock/SChannel/DLL loader, user home/temp/app directories, shell/extension
-/// resolution, and OS account identity) while keeping `env_clear()` strictly allowlisted.
-const WINDOWS_PLUGIN_ENV_ALLOWLIST: &[&str] = &[
+/// workers and lifecycle hooks (Winsock/SChannel/CSPRNG/DLL loader, user home/temp/app
+/// directories, shell/extension resolution, and OS account identity) while keeping `env_clear()`
+/// strictly allowlisted.
+pub(crate) const WINDOWS_PLUGIN_ENV_ALLOWLIST: &[&str] = &[
     "SystemRoot",
     "WINDIR",
     "USERPROFILE",
