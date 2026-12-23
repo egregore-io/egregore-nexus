@@ -1053,36 +1053,272 @@ pub fn classify_process_harness(comm: Option<&str>, cmdline: &[String]) -> Optio
         .filter(|base| is_runtime_launcher(base))
         .or_else(|| comm_base.as_deref().filter(|base| is_runtime_launcher(base)));
 
-    if launcher.is_some() {
-        for arg in cmdline.iter().skip(1) {
-            if arg.starts_with('-') {
-                continue;
-            }
-            let lower = arg.to_ascii_lowercase();
-            if lower.contains("@anthropic-ai/claude-code") {
-                return Some("claude".to_string());
-            }
-            if lower.contains("claude-code") {
-                return Some("claude-code".to_string());
-            }
-            if lower.contains("codex") {
-                return Some("codex".to_string());
-            }
-            if lower.contains("opencode") {
-                return Some("opencode".to_string());
-            }
-            if lower.contains("antigravity") {
-                return Some("antigravity".to_string());
-            }
-            if lower.contains("hermes") {
-                return Some("hermes".to_string());
-            }
-            if lower.contains("gemini-cli") {
-                return Some("gemini".to_string());
+    if let Some(launcher) = launcher {
+        for target in interpreter_program_targets(launcher, cmdline.get(1..).unwrap_or(&[])) {
+            if let Some(harness) = classify_harness_target(target) {
+                return Some(harness);
             }
         }
     }
 
+    None
+}
+
+fn node_option_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-r" | "--require"
+            | "--import"
+            | "--loader"
+            | "--experimental-loader"
+            | "-C"
+            | "--conditions"
+            | "--env-file"
+            | "--env-file-if-exists"
+            | "--diagnostic-dir"
+            | "--heapsnapshot-signal"
+            | "--icu-data-dir"
+            | "--input-type"
+            | "--inspect-publish-uid"
+            | "--max-http-header-size"
+            | "--openssl-config"
+            | "--redirect-warnings"
+            | "--report-directory"
+            | "--report-filename"
+            | "--report-signal"
+            | "--title"
+            | "--tls-cipher-list"
+            | "--trace-event-categories"
+            | "--trace-event-file-pattern"
+            | "--unhandled-rejections"
+            | "--use-largepages"
+            | "--v8-pool-size"
+            | "--watch-path"
+    )
+}
+
+fn bun_or_deno_option_takes_value(flag: &str) -> bool {
+    matches!(
+        flag,
+        "-r" | "--preload"
+            | "-c"
+            | "--config"
+            | "--cwd"
+            | "--env-file"
+            | "--conditions"
+            | "--import-map"
+            | "--location"
+            | "--v8-flags"
+    )
+}
+
+fn pkg_runner_option_takes_value(launcher: &str, flag: &str) -> bool {
+    match launcher {
+        "npx" | "pnpx" => matches!(flag, "-c" | "--call" | "--cache" | "--userconfig" | "--prefix"),
+        "uvx" => matches!(
+            flag,
+            "--with"
+                | "--with-editable"
+                | "--with-requirements"
+                | "-p"
+                | "--python"
+                | "--index-url"
+                | "--extra-index-url"
+                | "--cache-dir"
+                | "--directory"
+                | "-C"
+                | "--config-file"
+        ),
+        _ => false,
+    }
+}
+
+/// Extract the program/script/module target(s) executed by a runtime launcher, stopping at the
+/// program target so arguments passed TO that program (e.g. `nexus launch codex` or
+/// `nexus msg dm codex`) are never inspected as the process's own identity.
+fn interpreter_program_targets<'a>(launcher: &str, args: &'a [String]) -> Vec<&'a str> {
+    let mut targets = Vec::new();
+    let mut i = 0;
+
+    if matches!(launcher, "node" | "nodejs") {
+        while i < args.len() {
+            let arg = args[i].as_str();
+            if arg == "--" {
+                if let Some(script) = args.get(i + 1) {
+                    targets.push(script.as_str());
+                }
+                break;
+            }
+            if matches!(arg, "-e" | "--eval" | "-p" | "--print") {
+                break;
+            }
+            if node_option_takes_value(arg) {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            targets.push(arg);
+            break;
+        }
+        return targets;
+    }
+
+    if launcher == "python" || launcher.starts_with("python3") {
+        while i < args.len() {
+            let arg = args[i].as_str();
+            if arg == "--" {
+                if let Some(script) = args.get(i + 1) {
+                    targets.push(script.as_str());
+                }
+                break;
+            }
+            if arg == "-m" {
+                if let Some(module) = args.get(i + 1) {
+                    targets.push(module.as_str());
+                }
+                break;
+            }
+            if arg == "-c" {
+                break;
+            }
+            if matches!(arg, "-W" | "-X" | "--check-hash-based-pycs") {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            targets.push(arg);
+            break;
+        }
+        return targets;
+    }
+
+    if matches!(launcher, "bun" | "deno") {
+        let mut consumed_subcmd = false;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            if arg == "--" {
+                if let Some(script) = args.get(i + 1) {
+                    targets.push(script.as_str());
+                }
+                break;
+            }
+            if matches!(arg, "-e" | "--eval" | "-p" | "--print") {
+                break;
+            }
+            if bun_or_deno_option_takes_value(arg) {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            if !consumed_subcmd
+                && ((launcher == "bun" && matches!(arg, "run" | "x"))
+                    || (launcher == "deno" && arg == "run"))
+            {
+                consumed_subcmd = true;
+                i += 1;
+                continue;
+            }
+            targets.push(arg);
+            break;
+        }
+        return targets;
+    }
+
+    if matches!(launcher, "npx" | "pnpx" | "uvx") {
+        while i < args.len() {
+            let arg = args[i].as_str();
+            if arg == "--" {
+                if let Some(cmd) = args.get(i + 1) {
+                    targets.push(cmd.as_str());
+                }
+                break;
+            }
+            if (matches!(launcher, "npx" | "pnpx") && matches!(arg, "-p" | "--package"))
+                || (launcher == "uvx" && arg == "--from")
+            {
+                if let Some(pkg) = args.get(i + 1) {
+                    targets.push(pkg.as_str());
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(pkg) = arg
+                .strip_prefix("--package=")
+                .or_else(|| arg.strip_prefix("--from="))
+            {
+                targets.push(pkg);
+                i += 1;
+                continue;
+            }
+            if pkg_runner_option_takes_value(launcher, arg) {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            targets.push(arg);
+            break;
+        }
+        return targets;
+    }
+
+    targets
+}
+
+fn classify_harness_target(target: &str) -> Option<String> {
+    let lower = target.trim().replace('\\', "/").to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("@anthropic-ai/claude-code") {
+        return Some("claude".to_string());
+    }
+    if lower.contains("claude-code") {
+        return Some("claude-code".to_string());
+    }
+    if lower.contains("claude-agent-acp") {
+        return Some("claude-agent-acp".to_string());
+    }
+    if lower.contains("codex") {
+        return Some("codex".to_string());
+    }
+    if lower.contains("opencode") {
+        return Some("opencode".to_string());
+    }
+    if lower.contains("antigravity") {
+        return Some("antigravity".to_string());
+    }
+    if lower.contains("hermes") {
+        return Some("hermes".to_string());
+    }
+    if lower.contains("gemini-cli") {
+        return Some("gemini".to_string());
+    }
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .or_else(|| base.strip_suffix(".mjs"))
+        .or_else(|| base.strip_suffix(".cjs"))
+        .or_else(|| base.strip_suffix(".js"))
+        .or_else(|| base.strip_suffix(".ts"))
+        .or_else(|| base.strip_suffix(".py"))
+        .unwrap_or(base);
+    if DIRECT_HARNESS_NAMES.contains(&stem) {
+        return Some(stem.to_string());
+    }
     None
 }
 
@@ -1219,6 +1455,190 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn interpreter_classifier_checks_script_target_not_later_arguments() {
+        // Operator running npm-installed nexus CLI with harness names in later arguments
+        // (including an agent merely named "codex") must NOT be classified as a harness.
+        for (comm, cmdline) in [
+            (
+                "node",
+                vec![
+                    "node",
+                    "/usr/local/lib/node_modules/@egregore/nexus/bin/nexus.mjs",
+                    "launch",
+                    "--name",
+                    "hl-codex",
+                    "codex",
+                ],
+            ),
+            (
+                "node",
+                vec![
+                    "node",
+                    "/usr/local/lib/node_modules/@egregore/nexus/bin/nexus.mjs",
+                    "msg",
+                    "dm",
+                    "hl-codex",
+                    "hello",
+                ],
+            ),
+            (
+                "node",
+                vec![
+                    "node",
+                    "/usr/local/lib/node_modules/@egregore/nexus/bin/nexus.mjs",
+                    "msg",
+                    "dm",
+                    "codex",
+                    "hello",
+                ],
+            ),
+            (
+                "node",
+                vec![
+                    "node",
+                    "/usr/local/lib/node_modules/@egregore/nexus/bin/nexus.mjs",
+                    "launch",
+                    "antigravity",
+                ],
+            ),
+            (
+                "node",
+                vec![
+                    "node",
+                    "/usr/local/lib/node_modules/@egregore/nexus/bin/nexus.mjs",
+                    "launch",
+                    "opencode",
+                ],
+            ),
+            (
+                "node",
+                vec![
+                    "node",
+                    "/usr/local/lib/node_modules/@egregore/nexus/bin/nexus.mjs",
+                    "launch",
+                    "hermes",
+                ],
+            ),
+            (
+                "node",
+                vec![
+                    "node",
+                    "--require",
+                    "/tmp/preload.js",
+                    "/usr/local/lib/node_modules/@egregore/nexus/bin/nexus.mjs",
+                    "msg",
+                    "dm",
+                    "codex",
+                ],
+            ),
+            (
+                "node.exe",
+                vec![
+                    r"C:\Program Files\nodejs\node.exe",
+                    r"C:\Users\operator\AppData\Roaming\npm\node_modules\@egregore\nexus\bin\nexus.mjs",
+                    "launch",
+                    "codex",
+                ],
+            ),
+            (
+                "python3",
+                vec!["python3", "-u", "/usr/local/bin/helper.py", "--agent", "codex"],
+            ),
+        ] {
+            let owned: Vec<String> = cmdline.into_iter().map(String::from).collect();
+            assert_eq!(
+                classify_process_harness(Some(comm), &owned),
+                None,
+                "operator command must not be classified as a harness: {owned:?}"
+            );
+        }
+
+        // Real harnesses — native and interpreter-hosted, Linux and Windows, including
+        // interpreter options before the script — MUST remain classified as harnesses.
+        for (comm, cmdline, expected) in [
+            ("claude", vec!["/usr/bin/claude"], "claude"),
+            ("codex.exe", vec![r"C:\Tools\codex.exe"], "codex"),
+            ("agy.exe", vec![r"C:\Tools\agy.exe"], "agy"),
+            ("opencode", vec!["/usr/local/bin/opencode"], "opencode"),
+            ("hermes", vec!["/usr/local/bin/hermes"], "hermes"),
+            (
+                "node",
+                vec![
+                    "node",
+                    "--require",
+                    "/tmp/preload.js",
+                    "/opt/node_modules/@anthropic-ai/claude-code/cli.js",
+                    "--print",
+                ],
+                "claude",
+            ),
+            (
+                "node",
+                vec![
+                    "node",
+                    "-r",
+                    "./shim.js",
+                    "/opt/node_modules/@openai/codex/bin/codex.js",
+                    "exec",
+                ],
+                "codex",
+            ),
+            (
+                "node.exe",
+                vec![
+                    r"C:\Program Files\nodejs\node.exe",
+                    r"C:\Users\operator\AppData\Roaming\npm\node_modules\@anthropic-ai\claude-code\cli.js",
+                ],
+                "claude",
+            ),
+            (
+                "node.exe",
+                vec![
+                    r"C:\Program Files\nodejs\node.exe",
+                    r"C:\Users\operator\AppData\Roaming\npm\node_modules\@openai\codex\bin\codex.js",
+                ],
+                "codex",
+            ),
+            (
+                "node",
+                vec![
+                    "node",
+                    "/usr/local/lib/node_modules/@google/gemini-cli/dist/index.js",
+                ],
+                "gemini",
+            ),
+            (
+                "node",
+                vec!["node", "/usr/local/lib/node_modules/opencode/bin/opencode.js"],
+                "opencode",
+            ),
+            (
+                "node",
+                vec!["node", "/opt/antigravity/bin/cli.js"],
+                "antigravity",
+            ),
+            (
+                "python3.12",
+                vec!["python3", "-u", "-W", "ignore", "-m", "hermes_agent", "--serve"],
+                "hermes",
+            ),
+            ("npx", vec!["npx", "-y", "@openai/codex", "--help"], "codex"),
+            (
+                "uvx",
+                vec!["uvx", "--from", "hermes-agent", "hermes", "--help"],
+                "hermes",
+            ),
+        ] {
+            let owned: Vec<String> = cmdline.into_iter().map(String::from).collect();
+            assert_eq!(
+                classify_process_harness(Some(comm), &owned).as_deref(),
+                Some(expected),
+                "real harness must be classified as {expected}: {owned:?}"
+            );
+        }
     }
 
     #[test]
