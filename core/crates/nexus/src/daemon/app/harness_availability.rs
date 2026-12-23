@@ -168,6 +168,17 @@ fn probe_harness_installed(kind: &str, env: &[(String, String)]) -> bool {
     }
 }
 
+fn probe_harness_headed_launchable_for(kind: &str, installed: bool, is_windows: bool) -> bool {
+    if !installed {
+        return false;
+    }
+    if is_windows && matches!(kind, "claude" | "agy") {
+        // Headed Claude and Antigravity rely on Unix shell hooks not yet ported to Windows.
+        return false;
+    }
+    true
+}
+
 fn probe_harness_headless_launchable(
     kind: &str,
     installed: bool,
@@ -194,7 +205,7 @@ pub async fn compute_harness_availability_with_env(
         .iter()
         .map(|&kind| {
             let installed = probe_harness_installed(kind, env);
-            let headed = installed;
+            let headed = probe_harness_headed_launchable_for(kind, installed, cfg!(windows));
             let headless = probe_harness_headless_launchable(kind, installed, env);
             let signed_in_state = if installed && known_signed_in.contains(kind) {
                 HarnessSignedInState::SignedIn
@@ -367,9 +378,9 @@ mod tests {
             .map(|h| (h.kind.as_str(), h))
             .collect();
 
-        // claude installed, headed=true, signed_in from accounts_items
+        // claude installed, headed=!cfg!(windows), signed_in from accounts_items
         assert!(by_kind["claude"].installed);
-        assert!(by_kind["claude"].launchable.headed);
+        assert_eq!(by_kind["claude"].launchable.headed, !cfg!(windows));
         assert_eq!(by_kind["claude"].signed_in_state, HarnessSignedInState::SignedIn);
 
         // codex installed, headed=true, headless=true, signed_in_state=unknown (never guesses signed_out)
@@ -380,7 +391,7 @@ mod tests {
 
         // agy installed, signed_in via active runtime login handle ("antigravity" normalized to "agy")
         assert!(by_kind["agy"].installed);
-        assert!(by_kind["agy"].launchable.headed);
+        assert_eq!(by_kind["agy"].launchable.headed, !cfg!(windows));
         assert!(by_kind["agy"].launchable.headless);
         assert_eq!(by_kind["agy"].signed_in_state, HarnessSignedInState::SignedIn);
 
@@ -480,5 +491,16 @@ mod tests {
             by_kind["codex"].signed_in_state,
             HarnessSignedInState::Unknown
         );
+    }
+
+    #[test]
+    fn windows_reports_headed_false_for_claude_and_agy_until_hooks_exist() {
+        assert!(!probe_harness_headed_launchable_for("claude", true, true));
+        assert!(!probe_harness_headed_launchable_for("agy", true, true));
+        assert!(probe_harness_headed_launchable_for("codex", true, true));
+        assert!(probe_harness_headed_launchable_for("opencode", true, true));
+        assert!(probe_harness_headed_launchable_for("claude", true, false));
+        assert!(probe_harness_headed_launchable_for("agy", true, false));
+        assert!(!probe_harness_headed_launchable_for("codex", false, false));
     }
 }
