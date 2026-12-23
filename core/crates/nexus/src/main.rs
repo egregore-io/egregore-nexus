@@ -80,7 +80,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         };
-        return runtime.block_on(async move {
+        let (exit_code, daemon_singleton) = runtime.block_on(async move {
             if let Some(command) = daemon.command {
                 if !is_daemon_run {
                     if matches!(
@@ -90,20 +90,29 @@ fn main() -> ExitCode {
                     ) {
                         if let Err(error) = nexus::service_upgrade::repair_npm_services().await {
                             eprintln!("error: npm service upgrade incomplete: {error}");
-                            return ExitCode::from(1);
+                            return (ExitCode::from(1), None);
                         }
                     }
-                    return nexus::daemon::lifecycle::run_lifecycle_command(command).await;
+                    return (
+                        nexus::daemon::lifecycle::run_lifecycle_command(command).await,
+                        None,
+                    );
                 }
             }
             match run_daemon().await {
-                Ok(()) => ExitCode::SUCCESS,
+                Ok(singleton) => (ExitCode::SUCCESS, Some(singleton)),
                 Err(e) => {
                     eprintln!("{}", daemon_error_message(e.as_ref()));
-                    ExitCode::from(1)
+                    (ExitCode::from(1), None)
                 }
             }
         });
+        // Shut down the Tokio runtime (strictly bounded so a stuck blocking I/O thread cannot
+        // hang process exit) BEFORE releasing `daemon_singleton`, keeping `daemon.pid` and
+        // `daemon.lock` intact until the daemon process is genuinely exiting.
+        runtime.shutdown_timeout(Duration::from_secs(2));
+        drop(daemon_singleton);
+        return exit_code;
     }
 
     if let Some(code) = cli::external_subcommand::try_run_external_subcommand(&args) {
@@ -193,7 +202,7 @@ fn daemon_error_message(e: &(dyn std::error::Error + 'static)) -> String {
 
 /// Boot the daemon: config -> tracing -> store (open + migrate) -> `AppState` -> command worker.
 /// Gateway/CLI/MCP producers write command intents and read store projections.
-async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
+async fn run_daemon() -> Result<nexus::daemon::process_guard::DaemonSingleton, Box<dyn std::error::Error>> {
     let config = Config::load();
     init_tracing();
 
@@ -267,9 +276,10 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     // Claim the local daemon state before binding public surfaces so a second daemon cannot start
-    // against the same store and process-owned harness state.
+    // against the same store and process-owned harness state. Returned to `main` so `daemon.pid`
+    // and `daemon.lock` stay on disk until Tokio runtime shutdown completes.
     let state_dir = lifecycle_paths.home.to_string_lossy().to_string();
-    let _daemon_singleton = nexus::daemon::process_guard::DaemonSingleton::acquire(&state_dir)?;
+    let daemon_singleton = nexus::daemon::process_guard::DaemonSingleton::acquire(&state_dir)?;
     match nexus_common::derive_node_id() {
         Ok(node_id) => tracing::info!(%node_id, "nexus daemon node identity derived"),
         Err(error) => {
@@ -669,6 +679,20 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
             .min(Duration::from_millis(500));
         proxy_supervisor.shutdown_with_budget(proxy_budget).await;
     }
+    // Terminate supervised plugin workers (and abort their stderr drain tasks) before runtime
+    // shutdown so Windows child pipe readers never deadlock `Runtime::drop`.
+    let plugin_worker_budget = remaining_until(shutdown_deadline)
+        .saturating_sub(Duration::from_millis(400))
+        .min(Duration::from_millis(500));
+    let stopped_workers = state
+        .plugin_runtime
+        .workers()
+        .stop_all_workers_with_budget(plugin_worker_budget)
+        .await;
+    tracing::info!(
+        stopped_workers,
+        "nexus daemon stopped supervised plugin workers for shutdown"
+    );
     // Managed offline still needs model admission during transport teardown; stay strictly within
     // the shared 5s deadline while reserving 400ms for `finalize_shutdown`.
     let model_budget = remaining_until(shutdown_deadline)
@@ -682,7 +706,7 @@ async fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
         nexus::daemon::lifecycle::checkpoint_wal(&store),
     )
     .await?;
-    Ok(())
+    Ok(daemon_singleton)
 }
 
 #[derive(Debug)]

@@ -326,6 +326,14 @@ impl SupervisedWorker {
 
     async fn kill(&mut self) {
         let _ = self.child.kill().await;
+        self._stderr_task.abort();
+        let _ = tokio::time::timeout(Duration::from_millis(200), &mut self._stderr_task).await;
+    }
+}
+
+impl Drop for SupervisedWorker {
+    fn drop(&mut self) {
+        self._stderr_task.abort();
     }
 }
 
@@ -388,6 +396,41 @@ impl PluginWorkerPool {
                 worker.kill().await;
             }
         }
+    }
+
+    /// Kill and drop every supervised worker in the pool within `budget`, bumping all generation
+    /// fences up front so concurrent callers cannot revive workers during daemon shutdown.
+    pub async fn stop_all_workers_with_budget(&self, budget: Duration) -> usize {
+        let slots: Vec<Arc<WorkerSlot>> = self
+            .workers
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for slot in &slots {
+            slot.generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        let stopped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stop_all = async {
+            let mut handles = Vec::with_capacity(slots.len());
+            for slot in slots {
+                let stopped = Arc::clone(&stopped);
+                handles.push(async move {
+                    let mut guard = slot.worker.lock().await;
+                    if let Some(mut worker) = guard.take() {
+                        worker.kill().await;
+                        stopped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+            for fut in handles {
+                fut.await;
+            }
+        };
+        let _ = tokio::time::timeout(budget, stop_all).await;
+        stopped.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -2288,5 +2331,59 @@ mod worker_restart_tests {
         assert!(!win_env.contains_key("NEXUS_PLUGIN_DB_TOKEN"));
         assert!(!win_env.contains_key("ANTHROPIC_API_KEY"));
         assert!(!win_env.contains_key("NEXUS_CLIENT_KEY"));
+    }
+
+    #[tokio::test]
+    async fn stop_all_workers_with_budget_terminates_live_workers_and_bumps_generation() {
+        let pool = PluginWorkerPool::new();
+        let slot = pool.slot_for("demo-worker");
+        let gen_before = slot.generation.load(std::sync::atomic::Ordering::SeqCst);
+
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", "sleep 60"]);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = Command::new("cmd.exe");
+            c.args(["/d", "/c", "ping -n 60 127.0.0.1 >nul"]);
+            c
+        };
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().expect("spawn sleep child");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let stderr = child.stderr.take().unwrap();
+        let stderr_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr);
+            let mut line = String::new();
+            let _ = tokio::io::AsyncBufReadExt::read_line(&mut reader, &mut line).await;
+        });
+        {
+            let mut guard = slot.worker.lock().await;
+            *guard = Some(SupervisedWorker {
+                binary_path: PathBuf::from("demo-worker"),
+                child,
+                stdin,
+                stdout,
+                stderr_tail: Arc::new(std::sync::Mutex::new(String::new())),
+                _stderr_task: stderr_task,
+            });
+        }
+
+        let stopped = pool
+            .stop_all_workers_with_budget(Duration::from_secs(2))
+            .await;
+        assert_eq!(stopped, 1);
+        assert!(
+            slot.generation.load(std::sync::atomic::Ordering::SeqCst) > gen_before,
+            "generation fence must advance on shutdown"
+        );
+        assert!(slot.worker.lock().await.is_none());
     }
 }
