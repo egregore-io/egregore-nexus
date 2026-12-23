@@ -1,4 +1,8 @@
-use nexus_common::acp_bundle::{validate_version, MANIFEST};
+use std::time::Duration;
+
+use nexus_common::acp_bundle::{
+    check_native_command_with_timeout, validate_version, MANIFEST, VERSION_CHECK_TIMEOUT,
+};
 
 #[test]
 fn declared_ranges_are_closed_below_and_open_above() {
@@ -38,4 +42,42 @@ fn opencode_accepts_any_reported_version_without_static_pin() {
         let err = validate_version("opencode", bad).unwrap_err();
         assert!(err.contains("opencode"), "{err}");
     }
+}
+
+#[test]
+fn version_check_timeout_is_twenty_seconds_and_timeout_allows_launch() {
+    assert_eq!(VERSION_CHECK_TIMEOUT, Duration::from_secs(20));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+
+    rt.block_on(async {
+        // Missing executable still fails closed on spawn.
+        let missing = tokio::process::Command::new("nexus-nonexistent-cli-probe-binary");
+        let err = check_native_command_with_timeout("claude", missing, Duration::from_millis(100))
+            .await
+            .expect_err("missing binary must fail closed");
+        assert!(err.contains("cannot check claude CLI version"), "{err}");
+
+        #[cfg(unix)]
+        {
+            // Timed-out probe means the binary was found but slow (e.g. cold AV scan):
+            // treat as unknown version and allow launch instead of reporting missing/failed.
+            let mut slow = tokio::process::Command::new("/bin/sh");
+            slow.args(["-c", "sleep 2"]);
+            check_native_command_with_timeout("claude", slow, Duration::from_millis(50))
+                .await
+                .expect("slow --version probe should be treated as unknown version, not missing");
+
+            // Out-of-range version reported in time still fails closed.
+            let mut bad_ver = tokio::process::Command::new("/bin/sh");
+            bad_ver.args(["-c", "echo 0.0.1"]);
+            let err = check_native_command_with_timeout("claude", bad_ver, Duration::from_secs(2))
+                .await
+                .expect_err("incompatible version must still fail closed");
+            assert!(err.contains("is not supported"), "{err}");
+        }
+    });
 }

@@ -139,12 +139,30 @@ impl Drop for ProbeGroup {
     }
 }
 
+/// Timeout for `<harness> --version` compatibility checks before ACP launch.
+/// Cold starts on Windows (such as first-run AV scans of large CLI binaries)
+/// can exceed 5 seconds.
+pub const VERSION_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// Probe with the same cwd, executable and scrubbed environment used at spawn.
 /// Source checkouts without a runtime bundle do not impose its version policy.
-pub async fn check_native(harness: &str, mut cmd: Command) -> Result<(), String> {
+pub async fn check_native(harness: &str, cmd: Command) -> Result<(), String> {
     if root()?.is_none() {
         return Ok(());
     }
+    check_native_command_with_timeout(harness, cmd, VERSION_CHECK_TIMEOUT).await
+}
+
+/// Run a `<harness> --version` probe with an explicit timeout.
+///
+/// Spawn failures and out-of-range versions still fail closed, while a probe
+/// timeout is treated as "binary found, version not known yet" so slow cold
+/// starts (e.g., Windows Defender first-scan) do not block launch.
+pub async fn check_native_command_with_timeout(
+    harness: &str,
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<(), String> {
     cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -161,7 +179,7 @@ pub async fn check_native(harness: &str, mut cmd: Command) -> Result<(), String>
     let mut stderr = child.stderr.take().unwrap().take(8193);
     let mut out = vec![];
     let mut err = vec![];
-    let probe = tokio::time::timeout(Duration::from_secs(5), async {
+    let probe = tokio::time::timeout(timeout, async {
         tokio::try_join!(
             stdout.read_to_end(&mut out),
             stderr.read_to_end(&mut err),
@@ -169,9 +187,17 @@ pub async fn check_native(harness: &str, mut cmd: Command) -> Result<(), String>
         )
     })
     .await;
-    let (_, _, status) = probe
-        .map_err(|_| format!("{harness} CLI version check timed out"))?
-        .map_err(|e| format!("cannot check {harness} CLI version: {e}"))?;
+    let Ok(result) = probe else {
+        let _ = child.kill().await;
+        tracing::warn!(
+            harness,
+            timeout_ms = timeout.as_millis() as u64,
+            "CLI --version check timed out; binary found with unknown version, continuing"
+        );
+        return Ok(());
+    };
+    let (_, _, status) =
+        result.map_err(|e| format!("cannot check {harness} CLI version: {e}"))?;
     if !status.success() || out.len() > 8192 || err.len() > 8192 {
         return Err(format!(
             "cannot determine installed {harness} CLI version (--version: {status})"
