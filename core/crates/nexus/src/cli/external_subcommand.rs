@@ -847,7 +847,19 @@ pub fn exec_resolved_plugin_command(
 ) -> Result<ExitCode, ExternalSubcommandError> {
     let trace_id = resolve_or_mint_trace_id();
     let started = Instant::now();
-    let mut cmd = Command::new(&resolved.binary);
+    let mut cmd = if crate::gateway_lifecycle::is_js_script_path(&resolved.binary) {
+        let node = crate::gateway_lifecycle::resolve_node_for_launcher(&resolved.binary).map_err(
+            |e| ExternalSubcommandError::SpawnFailed {
+                path: resolved.binary.clone(),
+                reason: format!("resolve node for plugin command: {e}"),
+            },
+        )?;
+        let mut c = Command::new(node);
+        c.arg(&resolved.binary);
+        c
+    } else {
+        Command::new(&resolved.binary)
+    };
     cmd.args(trailing_args)
         .env("NEXUS_HOME", nexus_home)
         .env("NEXUS_BIN", nexus_bin)

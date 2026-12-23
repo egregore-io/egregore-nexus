@@ -1456,6 +1456,16 @@ pub(crate) fn is_node_launcher(path: &Path) -> bool {
         && (header.starts_with(ENV_NODE) || header.starts_with(PINNED_NODE))
 }
 
+/// True when `path` is a Node.js script (`.mjs`/`.cjs`/`.js` extension or Node launcher shebang)
+/// that must be invoked through a resolved `node` interpreter on Windows rather than executed
+/// directly via `CreateProcess`.
+pub(crate) fn is_js_script_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mjs" | "cjs" | "js"))
+        || is_node_launcher(path)
+}
+
 /// Resolve the Node.js interpreter for executing a Gateway/plugin `.mjs` launcher or lifecycle hook,
 /// honoring any pinned interpreter header before falling back to `node` on `PATH`.
 pub(crate) fn resolve_node_for_launcher(script: &Path) -> Result<PathBuf, GatewayLifecycleError> {

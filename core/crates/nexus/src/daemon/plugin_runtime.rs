@@ -194,6 +194,19 @@ fn apply_plugin_subprocess_env(
     }
 }
 
+fn build_plugin_command(binary_path: &Path) -> Result<Command, String> {
+    if crate::gateway_lifecycle::is_js_script_path(binary_path) {
+        let node = crate::gateway_lifecycle::resolve_node_for_launcher(binary_path).map_err(
+            |e| format!("resolve node for plugin script {}: {e}", binary_path.display()),
+        )?;
+        let mut cmd = Command::new(node);
+        cmd.arg(binary_path);
+        Ok(cmd)
+    } else {
+        Ok(Command::new(binary_path))
+    }
+}
+
 impl SupervisedWorker {
     async fn spawn(
         binary_path: &Path,
@@ -201,7 +214,7 @@ impl SupervisedWorker {
         plugin_id: &str,
         db_token: Option<&str>,
     ) -> Result<Self, String> {
-        let mut cmd = Command::new(binary_path);
+        let mut cmd = build_plugin_command(binary_path)?;
         cmd.arg("--plugin-worker");
         apply_plugin_subprocess_env(&mut cmd, nexus_home, plugin_id, db_token);
         cmd.stdin(Stdio::piped())
@@ -845,7 +858,7 @@ async fn invoke_oneshot(
     request_line: &str,
     timeout: Duration,
 ) -> Result<Value, String> {
-    let mut cmd = Command::new(&binding.binary_path);
+    let mut cmd = build_plugin_command(&binding.binary_path)?;
     cmd.args(["--plugin-rpc", &binding.binding.rpc]);
     apply_plugin_subprocess_env(&mut cmd, nexus_home, &binding.plugin_id, db_token);
     cmd.stdin(Stdio::piped())
@@ -2385,5 +2398,21 @@ mod worker_restart_tests {
             "generation fence must advance on shutdown"
         );
         assert!(slot.worker.lock().await.is_none());
+    }
+
+    #[test]
+    fn js_plugin_script_paths_are_detected_for_node_wrapping() {
+        assert!(crate::gateway_lifecycle::is_js_script_path(Path::new(
+            r"C:\Users\user\.nexus\plugins\proxy\bin\nexus-proxy.mjs"
+        )));
+        assert!(crate::gateway_lifecycle::is_js_script_path(Path::new(
+            "worker.cjs"
+        )));
+        assert!(crate::gateway_lifecycle::is_js_script_path(Path::new(
+            "worker.JS"
+        )));
+        assert!(!crate::gateway_lifecycle::is_js_script_path(Path::new(
+            r"C:\Users\user\.nexus\plugins\identities\bin\nexus-identities.exe"
+        )));
     }
 }
