@@ -14,8 +14,8 @@ pub const MANIFEST: &str = include_str!("acp-manifest.json");
 
 #[derive(Deserialize)]
 struct Rule {
-    min: String,
-    before: String,
+    min: Option<String>,
+    before: Option<String>,
     bridge: Option<String>,
 }
 
@@ -77,8 +77,6 @@ pub fn bridge(harness: &str) -> Result<Option<PathBuf>, String> {
 /// Only accept a version line, not a semver in a warning or dependency banner.
 pub fn validate_version(harness: &str, output: &str) -> Result<(), String> {
     let range = rule(harness)?;
-    let min = Version::parse(&range.min).expect("valid ACP minimum");
-    let before = Version::parse(&range.before).expect("valid ACP upper bound");
     let mut candidates = output.lines().filter_map(|line| {
         let mut words = line.split_whitespace().peekable();
         if words.peek()?.eq_ignore_ascii_case(harness)
@@ -98,15 +96,29 @@ pub fn validate_version(harness: &str, output: &str) -> Result<(), String> {
         Version::parse(text.strip_prefix('v').unwrap_or(text)).ok()
     });
     let version = candidates.next();
-    if version
-        .as_ref()
-        .is_some_and(|v| v.pre.is_empty() && v >= &min && v < &before)
-        && candidates.next().is_none()
-    {
-        return Ok(());
+    let single_version = candidates.next().is_none();
+    match (range.min.as_deref(), range.before.as_deref()) {
+        (Some(min_raw), Some(before_raw)) => {
+            let min = Version::parse(min_raw).expect("valid ACP minimum");
+            let before = Version::parse(before_raw).expect("valid ACP upper bound");
+            if version
+                .as_ref()
+                .is_some_and(|v| v.pre.is_empty() && v >= &min && v < &before)
+                && single_version
+            {
+                return Ok(());
+            }
+            let observed = version.map_or_else(|| "unknown".into(), |v| v.to_string());
+            Err(format!("{harness} CLI version {observed} is not supported by this runtime; expected a stable version >={min} and <{before}. Select a compatible installed CLI or provide your own ACP adapter."))
+        }
+        _ => {
+            if version.is_some() && single_version {
+                return Ok(());
+            }
+            let observed = version.map_or_else(|| "unknown".into(), |v| v.to_string());
+            Err(format!("cannot parse reported {harness} CLI version ({observed})"))
+        }
     }
-    let observed = version.map_or_else(|| "unknown".into(), |v| v.to_string());
-    Err(format!("{harness} CLI version {observed} is not supported by this runtime; expected a stable version >={min} and <{before}. Select a compatible installed CLI or provide your own ACP adapter."))
 }
 
 // A wrapper may return before a descendant closes its pipes. Keep the group

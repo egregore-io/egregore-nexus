@@ -308,7 +308,7 @@ async fn run(harness: &'static str) {
             context["remainingPercent"]["basis"],
             match harness {
                 "claude" => "claude.acp.0.58.1:assistant-token-proxy-or-compaction-fallback",
-                "opencode" => "opencode.acp.1.17.17:last-assistant-input-and-cache-read",
+                "opencode" => "opencode.acp:last-assistant-input-and-cache-read",
                 "hermes" => "hermes.acp.0.17.0:rough-request-or-last-prompt-fallback",
                 _ => "acp.usage_update:last-reported-context-ratio",
             }

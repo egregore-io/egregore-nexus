@@ -11,9 +11,6 @@ use nexus_harness_core::{
 };
 use serde_json::{Map, Value};
 
-/// Pinned headed OpenCode CLI version verified for the plugin bridge capability matrix.
-pub const OPENCODE_PINNED_VENDOR_VERSION: &str = "1.17.17";
-
 /// Coarse lifecycle events emitted as strictly body-free `HookKind::Listener` records by the
 /// headed OpenCode plugin bridge. Every entry here corresponds to wired production bridge logic.
 pub const OPENCODE_PLUGIN_LISTENER_EVENTS: &[&str] = &[
@@ -119,7 +116,7 @@ pub fn opencode_hook_capabilities(mode: HarnessMode) -> HarnessHookCapabilities 
                 schema_version: HOOK_CONTRACT_SCHEMA_VERSION,
                 harness: crate::HARNESS_ID.to_string(),
                 mode,
-                vendor_version: Some(OPENCODE_PINNED_VENDOR_VERSION.to_string()),
+                vendor_version: None,
                 entries,
             }
         }

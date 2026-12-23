@@ -22,8 +22,6 @@
     "before": "1.0.0"
   },
   "opencode": {
-    "builtin": "acp",
-    "min": "1.17.17",
-    "before": "3.0.0"
+    "builtin": "acp"
   }
 }

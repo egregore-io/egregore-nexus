@@ -2,8 +2,7 @@ use nexus_harness_core::{
     AcpMapping, CapabilitySupport, Harness, HarnessMode, HookKind, HOOK_CONTRACT_SCHEMA_VERSION,
 };
 use nexus_harness_opencode::hooks::{
-    opencode_plugin_hook_record, sanitize_opencode_tool_metadata, OPENCODE_PINNED_VENDOR_VERSION,
-    OPENCODE_PLUGIN_LISTENER_EVENTS,
+    opencode_plugin_hook_record, sanitize_opencode_tool_metadata, OPENCODE_PLUGIN_LISTENER_EVENTS,
 };
 use nexus_harness_opencode::OpenCodeHarness;
 use serde_json::json;
@@ -15,8 +14,8 @@ fn opencode_headed_hook_capabilities_are_honest_and_standard_acp_only() {
     assert_eq!(caps.harness, "opencode");
     assert_eq!(caps.mode, HarnessMode::Headed);
     assert_eq!(
-        caps.vendor_version.as_deref(),
-        Some(OPENCODE_PINNED_VENDOR_VERSION)
+        caps.vendor_version, None,
+        "headed OpenCode uses the user-installed CLI and must not assert a pinned version"
     );
 
     for event in OPENCODE_PLUGIN_LISTENER_EVENTS {

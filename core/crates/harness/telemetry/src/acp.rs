@@ -33,7 +33,7 @@ impl AcpContextUsageBasis {
                 true,
             ),
             Self::OpenCodeAssistantInput => (
-                "opencode.acp.1.17.17:last-assistant-input-and-cache-read",
+                "opencode.acp:last-assistant-input-and-cache-read",
                 false,
             ),
             Self::HermesRequestEstimate => (

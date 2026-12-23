@@ -608,7 +608,7 @@ export const nexus = async () => {
   }
 
   function nextMessageId() {
-    // OpenCode 1.17.17 accepts client-supplied IDs. Preserve its chronological
+    // OpenCode accepts client-supplied IDs. Preserve its chronological
     // 48-bit timestamp/counter prefix and 14-character random suffix shape.
     const now = BigInt(Date.now()) * 4096n;
     messageClock = now > messageClock ? now : messageClock + 1n;

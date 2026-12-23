@@ -238,7 +238,7 @@ fn context_bases_do_not_promote_native_proxy_or_heuristic_capacity_to_measuremen
         ),
         (
             AcpContextUsageBasis::OpenCodeAssistantInput,
-            "opencode.acp.1.17.17:last-assistant-input-and-cache-read",
+            "opencode.acp:last-assistant-input-and-cache-read",
             "native",
         ),
         (

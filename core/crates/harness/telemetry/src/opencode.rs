@@ -199,7 +199,7 @@ fn decode(info: &Value, capacity: &Value, output_reserve: &Value, root: &str, at
                     .flatten()
                     .try_fold(0_u64, |sum, n| sum.checked_add(n.get()))?;
                 let basis = Some(
-                    TelemetryId::new("opencode.1.17.17:live-tui-last-assistant-token-sum").ok()?,
+                    TelemetryId::new("opencode:live-tui-last-assistant-token-sum").ok()?,
                 );
                 let token = |n| {
                     TelemetryCounter::new(n)
