@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+### Fixed
+- Allow cold agent launches 90 seconds to return the daemon result, including sign-in refusals.
+
 ## [0.3.0]
 ### Changed
 

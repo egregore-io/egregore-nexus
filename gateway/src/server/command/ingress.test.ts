@@ -911,3 +911,18 @@ describe("operator lifecycle idempotency", () => {
     ).rejects.toMatchObject({ code: 409 });
   });
 });
+
+it("allows a cold launch to finish without extending other commands or overriding a caller deadline", async () => {
+  const deadlines: Array<number | undefined> = [];
+  const opts: CommandIngressOptions = {
+    daemonCommand: async (_kind, _req, _caller, options) => {
+      deadlines.push(options.timeoutMs);
+      return {};
+    },
+  };
+  const spawn = { kind: "claude", headless: true, initialPrompt: "Hello" };
+  await submitCommandIntent(COMMAND_KINDS.adminSpawn, spawn, localOperatorCaller(), opts);
+  await submitCommandIntent(COMMAND_KINDS.adminSpawn, spawn, localOperatorCaller(), { ...opts, timeoutMs: 500 });
+  await submitCommandIntent(COMMAND_KINDS.mcpHubList, {}, localOperatorCaller(), opts);
+  expect(deadlines).toEqual([90_000, 500, 10_000]);
+});

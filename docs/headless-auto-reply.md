@@ -2,6 +2,8 @@
 
 [← Nexus docs](README.md)
 
+The Gateway waits up to 90 seconds by default for an agent launch, including delivery of the initial prompt. A timeout does not cancel the launch. Check the session before retrying.
+
 Headless ACP agents receive incoming bus batches (`<nexus-batch>`) during normal turns. When a
 bus-triggered headless ACP turn finishes cleanly with final assistant prose, the daemon can
 automatically publish one reply back to each eligible origin conversation without requiring the

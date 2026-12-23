@@ -171,6 +171,7 @@ interface CommandCallerRow {
 }
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+const SPAWN_TIMEOUT_MS = 90_000;
 const DEFAULT_POLL_INTERVAL_MS = 100;
 
 interface HumanDaemonBinding {
@@ -230,6 +231,7 @@ export async function submitCommandIntent<T = unknown>(
   opts: CommandIngressOptions = {},
   idempotencyKey?: string,
 ): Promise<T> {
+  const timeoutMs = opts.timeoutMs ?? (kind === COMMAND_KINDS.adminSpawn ? SPAWN_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
   const lifecycleAction = lifecycleActionForCommand(kind, req);
   const currentCaller = await ensureHumanCallerForDaemonBoot(kind, caller, opts);
   const commandCaller = callerRow(currentCaller);
@@ -250,7 +252,7 @@ export async function submitCommandIntent<T = unknown>(
           commandId: stableCommandId,
           idempotencyKey,
           ...(opts.nexusHome ? { nexusHome: opts.nexusHome } : {}),
-          timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+          timeoutMs,
         }) as Promise<T>,
       });
       emitLifecycleOutcome(lifecycleAction, commandId, req, result);
@@ -265,7 +267,7 @@ export async function submitCommandIntent<T = unknown>(
       commandId,
       ...(idempotencyKey ? { idempotencyKey } : {}),
       ...(opts.nexusHome ? { nexusHome: opts.nexusHome } : {}),
-      timeoutMs: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+      timeoutMs,
     }) as T;
     emitLifecycleOutcome(lifecycleAction, commandId, req, result);
     return result;
