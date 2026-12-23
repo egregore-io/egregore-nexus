@@ -666,6 +666,15 @@ impl OpenCodeNativeTarget {
             _ => [base, baseline],
         }
     }
+
+    fn scoped_cli_package_names(self) -> [String; 2] {
+        let base = format!("cli-{}", self.package_suffix());
+        let baseline = format!("{base}-baseline");
+        match self {
+            Self::LinuxX64 | Self::MacX64 | Self::WindowsX64 => [baseline, base],
+            _ => [base, baseline],
+        }
+    }
 }
 
 /// Resolve the current host's native OpenCode executable.
@@ -869,6 +878,7 @@ fn resolve_override(
 
 fn package_candidates_for_dir(dir: &Path, target: OpenCodeNativeTarget) -> Vec<PathBuf> {
     let package_names = target.package_names();
+    let scoped_cli_names = target.scoped_cli_package_names();
     let mut module_roots = vec![dir.join("node_modules")];
     if let Some(parent) = dir.parent() {
         module_roots.push(parent.join("lib").join("node_modules"));
@@ -877,8 +887,40 @@ fn package_candidates_for_dir(dir: &Path, target: OpenCodeNativeTarget) -> Vec<P
 
     let mut candidates = Vec::new();
     for modules in module_roots {
-        // opencode-ai's postinstall selects and verifies the host package, then stages that
-        // native executable under this stable cross-platform filename.
+        // Current `@opencode/cli` package stages the host-native executable directly under
+        // `node_modules/@opencode/cli/bin/opencode[.exe]` (or its scoped platform optional
+        // dependency). Check it before legacy `opencode-ai` so newer installs take precedence.
+        let scoped_root = modules.join("@opencode");
+        let scoped_cli = scoped_root.join("cli");
+        candidates.push(scoped_cli.join("bin").join(target.executable_name()));
+        for scoped_pkg in &scoped_cli_names {
+            candidates.push(
+                scoped_root
+                    .join(scoped_pkg)
+                    .join("bin")
+                    .join(target.executable_name()),
+            );
+            candidates.push(
+                scoped_cli
+                    .join("node_modules")
+                    .join("@opencode")
+                    .join(scoped_pkg)
+                    .join("bin")
+                    .join(target.executable_name()),
+            );
+        }
+        for package in &package_names {
+            candidates.push(
+                scoped_cli
+                    .join("node_modules")
+                    .join(package)
+                    .join("bin")
+                    .join(target.executable_name()),
+            );
+        }
+
+        // Legacy `opencode-ai` postinstall stages the host package binary under this stable
+        // cross-platform filename or inside its platform optional dependency.
         candidates.push(modules.join("opencode-ai").join("bin").join("opencode.exe"));
         for package in &package_names {
             candidates.push(
@@ -912,11 +954,11 @@ fn not_found_message(target: OpenCodeNativeTarget, requested: Option<&str>) -> S
         .unwrap_or_default();
     if target.is_windows() {
         format!(
-            "native Windows OpenCode executable{requested} was not found; install opencode-ai or set NEXUS_OPENCODE_BIN to opencode.exe"
+            "native Windows OpenCode executable{requested} was not found; install @opencode/cli (or opencode-ai) or set NEXUS_OPENCODE_BIN to opencode.exe"
         )
     } else {
         format!(
-            "OpenCode executable{requested} was not found on PATH; install opencode-ai or set NEXUS_OPENCODE_BIN"
+            "OpenCode executable{requested} was not found on PATH; install @opencode/cli (or opencode-ai) or set NEXUS_OPENCODE_BIN"
         )
     }
 }
@@ -1035,5 +1077,95 @@ mod windows_cmd_tests {
             .expect_err("unsafe cmd.exe metacharacter must be refused");
             assert!(err.contains("unsafe shell characters"), "err={err}");
         }
+    }
+
+    #[test]
+    fn opencode_discovery_prefers_scoped_opencode_cli_over_legacy_opencode_ai() {
+        let dir = std::env::temp_dir().join(format!(
+            "nexus-opencode-scoped-cli-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Windows npm global layout: `%APPDATA%\npm` on PATH with `opencode.cmd` shim and
+        // native PE binary under `node_modules\@opencode\cli\bin\opencode.exe`.
+        let win_npm = dir.join("win-npm");
+        std::fs::create_dir_all(&win_npm).unwrap();
+        std::fs::write(win_npm.join("opencode.cmd"), "@ECHO off\r\n").unwrap();
+        let legacy_exe = win_npm
+            .join("node_modules")
+            .join("opencode-ai")
+            .join("bin")
+            .join("opencode.exe");
+        std::fs::create_dir_all(legacy_exe.parent().unwrap()).unwrap();
+        std::fs::write(&legacy_exe, b"MZlegacy").unwrap();
+        let scoped_exe = win_npm
+            .join("node_modules")
+            .join("@opencode")
+            .join("cli")
+            .join("bin")
+            .join("opencode.exe");
+        std::fs::create_dir_all(scoped_exe.parent().unwrap()).unwrap();
+        std::fs::write(&scoped_exe, b"MZscoped").unwrap();
+
+        let resolved = resolve_opencode_executable_for(
+            None,
+            Some(win_npm.to_str().unwrap()),
+            OpenCodeNativeTarget::WindowsX64,
+        )
+        .expect("must resolve @opencode/cli/bin/opencode.exe on Windows");
+        assert_eq!(PathBuf::from(resolved), scoped_exe);
+
+        // Scoped platform optional dependency fallback when `cli/bin/opencode.exe` is absent.
+        std::fs::remove_file(&scoped_exe).unwrap();
+        let opt_exe = win_npm
+            .join("node_modules")
+            .join("@opencode")
+            .join("cli-windows-x64")
+            .join("bin")
+            .join("opencode.exe");
+        std::fs::create_dir_all(opt_exe.parent().unwrap()).unwrap();
+        std::fs::write(&opt_exe, b"MZopt").unwrap();
+        let resolved_opt = resolve_opencode_executable_for(
+            None,
+            Some(win_npm.to_str().unwrap()),
+            OpenCodeNativeTarget::WindowsX64,
+        )
+        .expect("must resolve @opencode/cli-windows-x64/bin/opencode.exe");
+        assert_eq!(PathBuf::from(resolved_opt), opt_exe);
+
+        // Direct `opencode.exe` on PATH still takes precedence over npm packages in the same dir.
+        let direct_exe = win_npm.join("opencode.exe");
+        std::fs::write(&direct_exe, b"MZdirect").unwrap();
+        let resolved_direct = resolve_opencode_executable_for(
+            None,
+            Some(win_npm.to_str().unwrap()),
+            OpenCodeNativeTarget::WindowsX64,
+        )
+        .expect("direct opencode.exe must win");
+        assert_eq!(PathBuf::from(resolved_direct), direct_exe);
+
+        // Linux global npm layout: `<prefix>/bin` on PATH -> `<prefix>/lib/node_modules/@opencode/cli/bin/opencode`.
+        let linux_bin = dir.join("linux-prefix").join("bin");
+        let linux_scoped = dir
+            .join("linux-prefix")
+            .join("lib")
+            .join("node_modules")
+            .join("@opencode")
+            .join("cli")
+            .join("bin")
+            .join("opencode");
+        std::fs::create_dir_all(&linux_bin).unwrap();
+        std::fs::create_dir_all(linux_scoped.parent().unwrap()).unwrap();
+        std::fs::write(&linux_scoped, b"\x7fELFscoped").unwrap();
+        let resolved_linux = resolve_opencode_executable_for(
+            None,
+            Some(linux_bin.to_str().unwrap()),
+            OpenCodeNativeTarget::LinuxX64,
+        )
+        .expect("must resolve @opencode/cli/bin/opencode on Linux");
+        assert_eq!(PathBuf::from(resolved_linux), linux_scoped);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
