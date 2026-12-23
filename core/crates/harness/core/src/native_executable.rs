@@ -112,137 +112,203 @@ fn canonical_absolute_executable(path: PathBuf) -> PathBuf {
     std::fs::canonicalize(&path).unwrap_or(path)
 }
 
-fn env_value_in_context(env: &[(String, String)], key: &str) -> Option<OsString> {
-    if let Some((_, value)) = env.iter().rev().find(|(k, _)| {
-        if cfg!(windows) {
-            k.eq_ignore_ascii_case(key)
-        } else {
-            k == key
-        }
-    }) {
-        return Some(OsString::from(value));
+/// Explicit host home and per-user application roots used for program look-up.
+///
+/// Production callers use [`HostUserRoots::from_process_env()`] so program look-up always
+/// considers the daemon's real user folders even when launch `env` overrides `PATH` or sets an
+/// isolated account `HOME`. Tests pass an explicit [`HostUserRoots`] value (or
+/// [`HostUserRoots::empty()`]) to isolate from the host machine without special-casing
+/// production environment rules.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostUserRoots {
+    pub home: Option<PathBuf>,
+    pub user_profile: Option<PathBuf>,
+    pub app_data: Option<PathBuf>,
+    pub local_app_data: Option<PathBuf>,
+}
+
+impl HostUserRoots {
+    /// Empty roots for tests that want to isolate program look-up from the host machine.
+    pub fn empty() -> Self {
+        Self::default()
     }
-    // Only inherit host environment when the caller did not supply an explicit PATH override,
-    // so isolated tests that pass `env = [("PATH", ...)]` never leak host home directories.
-    let explicit_path = env.iter().any(|(k, _)| {
-        if cfg!(windows) {
-            k.eq_ignore_ascii_case("PATH")
-        } else {
-            k == "PATH"
+
+    /// Capture the current process's real home and per-user application folders.
+    pub fn from_process_env() -> Self {
+        let non_empty = |key: &str| {
+            std::env::var_os(key)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let user_profile = non_empty("USERPROFILE").or_else(|| {
+            let mut drive = std::env::var_os("HOMEDRIVE").filter(|v| !v.is_empty())?;
+            let path = std::env::var_os("HOMEPATH").filter(|v| !v.is_empty())?;
+            drive.push(path);
+            Some(PathBuf::from(drive))
+        });
+        Self {
+            home: non_empty("HOME"),
+            user_profile,
+            app_data: non_empty("APPDATA"),
+            local_app_data: non_empty("LOCALAPPDATA"),
         }
-    });
-    if explicit_path {
-        None
-    } else {
-        std::env::var_os(key)
+    }
+
+    fn from_launch_env_for(env: &[(String, String)], is_windows: bool) -> Self {
+        let lookup = |key: &str| {
+            env.iter()
+                .rev()
+                .find(|(k, _)| {
+                    if is_windows {
+                        k.eq_ignore_ascii_case(key)
+                    } else {
+                        k == key
+                    }
+                })
+                .map(|(_, v)| v.as_str())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let user_profile = lookup("USERPROFILE").or_else(|| {
+            let mut drive = lookup("HOMEDRIVE")?.into_os_string();
+            let path = lookup("HOMEPATH")?.into_os_string();
+            drive.push(path);
+            Some(PathBuf::from(drive))
+        });
+        Self {
+            home: lookup("HOME"),
+            user_profile,
+            app_data: lookup("APPDATA"),
+            local_app_data: lookup("LOCALAPPDATA"),
+        }
     }
 }
 
-fn user_home_dir_in_context(env: &[(String, String)]) -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        if let Some(val) = env_value_in_context(env, "USERPROFILE").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(val));
-        }
-        if let (Some(drive), Some(path)) = (
-            env_value_in_context(env, "HOMEDRIVE").filter(|v| !v.is_empty()),
-            env_value_in_context(env, "HOMEPATH").filter(|v| !v.is_empty()),
-        ) {
-            let mut combined = drive;
-            combined.push(path);
-            return Some(PathBuf::from(combined));
-        }
+fn push_unique_dir(dirs: &mut Vec<PathBuf>, dir: PathBuf) {
+    if !dirs.contains(&dir) {
+        dirs.push(dir);
     }
-    env_value_in_context(env, "HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
 }
 
-/// Standard per-user vendor installation directories checked after `PATH` so newly installed
-/// programs are discovered immediately without restarting the daemon or editing shell profiles.
-pub fn standard_user_harness_bin_dirs(
+fn push_user_harness_bin_dirs(
     harness: &str,
-    env: &[(String, String)],
-) -> Vec<PathBuf> {
-    let Some(home) = user_home_dir_in_context(env) else {
-        return Vec::new();
-    };
-    let mut dirs = Vec::new();
+    roots: &HostUserRoots,
+    is_windows: bool,
+    dirs: &mut Vec<PathBuf>,
+) {
+    let mut homes = Vec::new();
+    if is_windows {
+        if let Some(profile) = roots.user_profile.as_ref() {
+            push_unique_dir(&mut homes, profile.clone());
+        }
+    }
+    if let Some(home) = roots.home.as_ref() {
+        push_unique_dir(&mut homes, home.clone());
+    }
+
     match harness.trim().to_ascii_lowercase().as_str() {
         "opencode" => {
-            dirs.push(home.join(".opencode").join("bin"));
-            dirs.push(home.join(".local").join("bin"));
-            dirs.push(home.join(".bun").join("bin"));
-            #[cfg(windows)]
-            {
-                if let Some(app_data) =
-                    env_value_in_context(env, "APPDATA").filter(|v| !v.is_empty())
-                {
-                    dirs.push(PathBuf::from(app_data).join("npm"));
+            for home in &homes {
+                push_unique_dir(dirs, home.join(".opencode").join("bin"));
+                push_unique_dir(dirs, home.join(".local").join("bin"));
+                push_unique_dir(dirs, home.join(".bun").join("bin"));
+            }
+            if is_windows {
+                if let Some(app_data) = roots.app_data.as_ref() {
+                    push_unique_dir(dirs, app_data.join("npm"));
                 }
-                if let Some(local_app_data) =
-                    env_value_in_context(env, "LOCALAPPDATA").filter(|v| !v.is_empty())
-                {
-                    dirs.push(PathBuf::from(local_app_data).join("Programs").join("opencode"));
+                if let Some(local_app_data) = roots.local_app_data.as_ref() {
+                    push_unique_dir(dirs, local_app_data.join("Programs").join("opencode"));
                 }
             }
         }
         "claude" | "claude-code" => {
-            dirs.push(home.join(".local").join("bin"));
-            #[cfg(windows)]
-            {
-                if let Some(app_data) =
-                    env_value_in_context(env, "APPDATA").filter(|v| !v.is_empty())
-                {
-                    dirs.push(PathBuf::from(app_data).join("npm"));
+            for home in &homes {
+                push_unique_dir(dirs, home.join(".local").join("bin"));
+            }
+            if is_windows {
+                if let Some(app_data) = roots.app_data.as_ref() {
+                    push_unique_dir(dirs, app_data.join("npm"));
                 }
-                if let Some(local_app_data) =
-                    env_value_in_context(env, "LOCALAPPDATA").filter(|v| !v.is_empty())
-                {
-                    dirs.push(PathBuf::from(local_app_data).join("Programs").join("claude-code"));
+                if let Some(local_app_data) = roots.local_app_data.as_ref() {
+                    push_unique_dir(dirs, local_app_data.join("Programs").join("claude-code"));
                 }
             }
         }
         "codex" => {
-            dirs.push(home.join(".local").join("bin"));
-            dirs.push(home.join(".cargo").join("bin"));
-            #[cfg(windows)]
-            {
-                if let Some(app_data) =
-                    env_value_in_context(env, "APPDATA").filter(|v| !v.is_empty())
-                {
-                    dirs.push(PathBuf::from(app_data).join("npm"));
+            for home in &homes {
+                push_unique_dir(dirs, home.join(".local").join("bin"));
+                push_unique_dir(dirs, home.join(".cargo").join("bin"));
+            }
+            if is_windows {
+                if let Some(app_data) = roots.app_data.as_ref() {
+                    push_unique_dir(dirs, app_data.join("npm"));
                 }
-                if let Some(local_app_data) =
-                    env_value_in_context(env, "LOCALAPPDATA").filter(|v| !v.is_empty())
-                {
-                    dirs.push(PathBuf::from(local_app_data).join("Programs").join("codex"));
+                if let Some(local_app_data) = roots.local_app_data.as_ref() {
+                    push_unique_dir(dirs, local_app_data.join("Programs").join("codex"));
                 }
             }
         }
         "agy" | "antigravity" => {
-            dirs.push(home.join(".local").join("bin"));
-            #[cfg(windows)]
-            {
-                if let Some(app_data) =
-                    env_value_in_context(env, "APPDATA").filter(|v| !v.is_empty())
-                {
-                    dirs.push(PathBuf::from(app_data).join("npm"));
+            for home in &homes {
+                push_unique_dir(dirs, home.join(".local").join("bin"));
+            }
+            if is_windows {
+                if let Some(app_data) = roots.app_data.as_ref() {
+                    push_unique_dir(dirs, app_data.join("npm"));
                 }
-                if let Some(local_app_data) =
-                    env_value_in_context(env, "LOCALAPPDATA").filter(|v| !v.is_empty())
-                {
-                    dirs.push(PathBuf::from(local_app_data).join("Programs").join("Antigravity"));
+                if let Some(local_app_data) = roots.local_app_data.as_ref() {
+                    push_unique_dir(dirs, local_app_data.join("agy").join("bin"));
+                    push_unique_dir(dirs, local_app_data.join("Programs").join("Antigravity"));
                 }
             }
         }
         "hermes" => {
-            dirs.push(home.join(".local").join("bin"));
-            dirs.push(home.join(".hermes").join("bin"));
+            for home in &homes {
+                push_unique_dir(dirs, home.join(".local").join("bin"));
+                push_unique_dir(dirs, home.join(".hermes").join("bin"));
+            }
+            if is_windows {
+                if let Some(app_data) = roots.app_data.as_ref() {
+                    push_unique_dir(dirs, app_data.join("npm"));
+                }
+            }
         }
         _ => {}
     }
+}
+
+/// Standard per-user vendor installation directories checked after `PATH` so newly installed
+/// programs are discovered immediately without restarting the daemon or editing shell profiles.
+///
+/// Always includes the daemon's own `host_roots` first, then any distinct home/user folders named
+/// in launch `env` (for example, an attached account's isolated home), so an isolated account home
+/// can never hide a program installed in the user's real home.
+pub fn standard_user_harness_bin_dirs_with_roots(
+    harness: &str,
+    env: &[(String, String)],
+    host_roots: &HostUserRoots,
+    is_windows: bool,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    push_user_harness_bin_dirs(harness, host_roots, is_windows, &mut dirs);
+    let launch_roots = HostUserRoots::from_launch_env_for(env, is_windows);
+    push_user_harness_bin_dirs(harness, &launch_roots, is_windows, &mut dirs);
     dirs
+}
+
+/// Standard per-user vendor installation directories using the current process's real user roots
+/// plus any distinct home/user folders present in `env`.
+pub fn standard_user_harness_bin_dirs(
+    harness: &str,
+    env: &[(String, String)],
+) -> Vec<PathBuf> {
+    standard_user_harness_bin_dirs_with_roots(
+        harness,
+        env,
+        &HostUserRoots::from_process_env(),
+        cfg!(windows),
+    )
 }
 
 fn path_env_in_context(env: &[(String, String)]) -> Option<OsString> {
@@ -372,6 +438,25 @@ pub fn resolve_executable_in_context(
     cwd: Option<&Path>,
     env: &[(String, String)],
 ) -> Result<PathBuf, String> {
+    resolve_executable_in_context_with_roots(
+        display_label,
+        candidate_names,
+        override_env_keys,
+        cwd,
+        env,
+        &HostUserRoots::from_process_env(),
+    )
+}
+
+/// Same as [`resolve_executable_in_context`] with explicit [`HostUserRoots`] for test isolation.
+pub fn resolve_executable_in_context_with_roots(
+    display_label: &str,
+    candidate_names: &[&str],
+    override_env_keys: &[&str],
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+    host_roots: &HostUserRoots,
+) -> Result<PathBuf, String> {
     if let Some(explicit) =
         resolve_explicit_override_in_context(display_label, override_env_keys, env)?
     {
@@ -388,7 +473,9 @@ pub fn resolve_executable_in_context(
     };
     let mut search_dirs = contextual_path_dirs(&path_var, cwd);
     if !path_var.is_empty() {
-        for user_dir in standard_user_harness_bin_dirs(display_label, env) {
+        for user_dir in
+            standard_user_harness_bin_dirs_with_roots(display_label, env, host_roots, cfg!(windows))
+        {
             if !search_dirs.contains(&user_dir) {
                 search_dirs.push(user_dir);
             }
@@ -735,12 +822,33 @@ pub fn resolve_harness_executable_in_context(
     cwd: Option<&Path>,
     env: &[(String, String)],
 ) -> Result<PathBuf, String> {
+    resolve_harness_executable_in_context_with_roots(
+        harness,
+        cwd,
+        env,
+        &HostUserRoots::from_process_env(),
+    )
+}
+
+/// Same as [`resolve_harness_executable_in_context`] with explicit [`HostUserRoots`] for test
+/// isolation. Dispatches `"opencode"` through [`resolve_opencode_executable_in_context_with_roots`]
+/// so availability probing and launch share one resolver for every built-in harness.
+pub fn resolve_harness_executable_in_context_with_roots(
+    harness: &str,
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+    host_roots: &HostUserRoots,
+) -> Result<PathBuf, String> {
+    if harness.eq_ignore_ascii_case("opencode") {
+        return resolve_opencode_executable_in_context_with_roots(cwd, env, host_roots)
+            .map(PathBuf::from);
+    }
     let candidates = native_harness_program_candidates(harness, NativeProcessPlatform::current());
     if candidates.is_empty() {
         return Err(format!("harness `{harness}` has no built-in native executable"));
     }
     let overrides = harness_bin_env_vars(harness);
-    resolve_executable_in_context(harness, &candidates, overrides, cwd, env)
+    resolve_executable_in_context_with_roots(harness, &candidates, overrides, cwd, env, host_roots)
 }
 
 /// Native OpenCode package target selected for the host OS and architecture.
@@ -840,6 +948,16 @@ pub fn resolve_opencode_executable_in_context(
     cwd: Option<&Path>,
     env: &[(String, String)],
 ) -> Result<String, String> {
+    resolve_opencode_executable_in_context_with_roots(cwd, env, &HostUserRoots::from_process_env())
+}
+
+/// Same as [`resolve_opencode_executable_in_context`] with explicit [`HostUserRoots`] for test
+/// isolation.
+pub fn resolve_opencode_executable_in_context_with_roots(
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+    host_roots: &HostUserRoots,
+) -> Result<String, String> {
     let target = OpenCodeNativeTarget::current().map_err(str::to_string)?;
     if let Some(explicit) =
         resolve_explicit_override_in_context("OpenCode", OPENCODE_BIN_ENV_VARS, env)?
@@ -866,7 +984,9 @@ pub fn resolve_opencode_executable_in_context(
     };
     let mut search_dirs = contextual_path_dirs(&path_var, cwd);
     if !path_var.is_empty() {
-        for user_dir in standard_user_harness_bin_dirs("opencode", env) {
+        for user_dir in
+            standard_user_harness_bin_dirs_with_roots("opencode", env, host_roots, cfg!(windows))
+        {
             if !search_dirs.contains(&user_dir) {
                 search_dirs.push(user_dir);
             }
@@ -1319,7 +1439,8 @@ mod windows_cmd_tests {
     }
 
     #[test]
-    fn resolves_newly_installed_per_user_harness_bins_without_path_change() {
+    fn resolves_newly_installed_per_user_harness_bins_with_path_only_env_and_isolated_account_home()
+    {
         let dir = std::env::temp_dir().join(format!(
             "nexus-user-bin-discovery-{}",
             std::process::id()
@@ -1327,66 +1448,165 @@ mod windows_cmd_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let fake_path = dir.join("empty-path");
         std::fs::create_dir_all(&fake_path).unwrap();
-        let home_dir = dir.join("home");
-        std::fs::create_dir_all(&home_dir).unwrap();
+        let host_home = dir.join("host-home");
+        let isolated_account_home = dir.join("isolated-account-home");
+        std::fs::create_dir_all(&host_home).unwrap();
+        std::fs::create_dir_all(&isolated_account_home).unwrap();
 
-        let env = vec![
+        let host_roots = HostUserRoots {
+            home: Some(host_home.clone()),
+            user_profile: Some(host_home.clone()),
+            app_data: None,
+            local_app_data: None,
+        };
+        // Mirrors real daemon launches where `with_nexus_cli_path` supplies `PATH` without `HOME`.
+        let path_only_env = vec![("PATH".to_string(), fake_path.to_string_lossy().into_owned())];
+        // Mirrors an attached-account launch that overrides `HOME`/`USERPROFILE` to an isolated folder.
+        let isolated_env = vec![
             ("PATH".to_string(), fake_path.to_string_lossy().into_owned()),
-            ("HOME".to_string(), home_dir.to_string_lossy().into_owned()),
-            ("USERPROFILE".to_string(), home_dir.to_string_lossy().into_owned()),
+            (
+                "HOME".to_string(),
+                isolated_account_home.to_string_lossy().into_owned(),
+            ),
+            (
+                "USERPROFILE".to_string(),
+                isolated_account_home.to_string_lossy().into_owned(),
+            ),
         ];
 
-        assert!(resolve_opencode_executable_in_context(None, &env).is_err());
-        assert!(resolve_harness_executable_in_context("claude", None, &env).is_err());
+        for harness in ["claude", "codex", "agy", "opencode", "hermes"] {
+            assert!(
+                resolve_harness_executable_in_context_with_roots(
+                    harness,
+                    None,
+                    &path_only_env,
+                    &host_roots
+                )
+                .is_err(),
+                "{harness} must not resolve before installation"
+            );
+        }
 
-        // Simulate installer dropping binaries into standard vendor per-user locations after boot.
-        let opencode_bin_dir = home_dir.join(".opencode").join("bin");
-        let local_bin_dir = home_dir.join(".local").join("bin");
-        std::fs::create_dir_all(&opencode_bin_dir).unwrap();
-        std::fs::create_dir_all(&local_bin_dir).unwrap();
-
+        // Simulate installers dropping binaries into standard vendor per-user locations after boot.
         let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
-        let opencode_bin = opencode_bin_dir.join(format!("opencode{exe_suffix}"));
-        let claude_bin = local_bin_dir.join(format!("claude{exe_suffix}"));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::write(&opencode_bin, "#!/bin/sh\nexit 0\n").unwrap();
-            std::fs::set_permissions(&opencode_bin, std::fs::Permissions::from_mode(0o755))
-                .unwrap();
-            std::fs::write(&claude_bin, "#!/bin/sh\nexit 0\n").unwrap();
-            std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755))
-                .unwrap();
-        }
-        #[cfg(windows)]
-        {
-            // Minimal valid PE header for native Windows executable check.
-            let mut pe = vec![0u8; 0x100];
-            pe[0] = b'M';
-            pe[1] = b'Z';
-            pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-            pe[0x80..0x84].copy_from_slice(b"PE\0\0");
-            std::fs::write(&opencode_bin, &pe).unwrap();
-            std::fs::write(&claude_bin, &pe).unwrap();
-        }
-
-        let resolved_opencode = resolve_opencode_executable_in_context(None, &env)
-            .expect("opencode in ~/.opencode/bin should be discovered without PATH reload");
-        assert!(resolved_opencode.ends_with(&format!("opencode{exe_suffix}")));
-
-        let resolved_claude = resolve_harness_executable_in_context("claude", None, &env)
-            .expect("claude in ~/.local/bin should be discovered without PATH reload");
-        assert!(resolved_claude.ends_with(&format!("claude{exe_suffix}")));
-
-        // Explicitly empty PATH still fails closed.
-        let empty_path_env = vec![
-            ("PATH".to_string(), String::new()),
-            ("HOME".to_string(), home_dir.to_string_lossy().into_owned()),
-            ("USERPROFILE".to_string(), home_dir.to_string_lossy().into_owned()),
+        let install_targets = [
+            ("opencode", host_home.join(".opencode").join("bin")),
+            ("claude", host_home.join(".local").join("bin")),
+            ("codex", host_home.join(".cargo").join("bin")),
+            ("agy", host_home.join(".local").join("bin")),
+            ("hermes", host_home.join(".hermes").join("bin")),
         ];
-        assert!(resolve_opencode_executable_in_context(None, &empty_path_env).is_err());
-        assert!(resolve_harness_executable_in_context("claude", None, &empty_path_env).is_err());
+        for (harness, bin_dir) in &install_targets {
+            std::fs::create_dir_all(bin_dir).unwrap();
+            let bin = bin_dir.join(format!("{harness}{exe_suffix}"));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+                std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            #[cfg(windows)]
+            {
+                let mut pe = vec![0u8; 0x100];
+                pe[0] = b'M';
+                pe[1] = b'Z';
+                pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+                pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+                std::fs::write(&bin, &pe).unwrap();
+            }
+        }
+
+        for (harness, _) in &install_targets {
+            let resolved_path_only = resolve_harness_executable_in_context_with_roots(
+                harness,
+                None,
+                &path_only_env,
+                &host_roots,
+            )
+            .unwrap_or_else(|e| {
+                panic!("{harness} should resolve with PATH-only launch env via host roots: {e}")
+            });
+            assert!(
+                resolved_path_only
+                    .to_string_lossy()
+                    .ends_with(&format!("{harness}{exe_suffix}")),
+                "unexpected path for {harness}: {}",
+                resolved_path_only.display()
+            );
+
+            // Isolated account HOME must still find the program in the user's real home.
+            let resolved_isolated = resolve_harness_executable_in_context_with_roots(
+                harness,
+                None,
+                &isolated_env,
+                &host_roots,
+            )
+            .unwrap_or_else(|e| {
+                panic!("{harness} should still resolve from host home under isolated account HOME: {e}")
+            });
+            assert_eq!(resolved_isolated, resolved_path_only);
+
+            // Explicitly empty PATH still fails closed even when host roots contain binaries.
+            let empty_path_env = vec![("PATH".to_string(), String::new())];
+            assert!(
+                resolve_harness_executable_in_context_with_roots(
+                    harness,
+                    None,
+                    &empty_path_env,
+                    &host_roots
+                )
+                .is_err(),
+                "{harness} must fail closed when PATH is empty"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_standard_user_harness_bin_dirs_include_host_and_isolated_roots() {
+        let host_roots = HostUserRoots {
+            home: None,
+            user_profile: Some(PathBuf::from(r"C:\Users\user")),
+            app_data: Some(PathBuf::from(r"C:\Users\user\AppData\Roaming")),
+            local_app_data: Some(PathBuf::from(r"C:\Users\user\AppData\Local")),
+        };
+        let isolated_env = vec![
+            ("PATH".to_string(), r"C:\Windows\System32".to_string()),
+            (
+                "USERPROFILE".to_string(),
+                r"C:\Users\user\.nexus\accounts\acc_1".to_string(),
+            ),
+        ];
+
+        let opencode_dirs =
+            standard_user_harness_bin_dirs_with_roots("opencode", &isolated_env, &host_roots, true);
+        assert!(opencode_dirs.contains(&PathBuf::from(r"C:\Users\user").join(".opencode").join("bin")));
+        assert!(opencode_dirs.contains(&PathBuf::from(r"C:\Users\user\AppData\Roaming").join("npm")));
+        assert!(opencode_dirs.contains(
+            &PathBuf::from(r"C:\Users\user\AppData\Local")
+                .join("Programs")
+                .join("opencode")
+        ));
+        assert!(opencode_dirs.contains(
+            &PathBuf::from(r"C:\Users\user\.nexus\accounts\acc_1")
+                .join(".opencode")
+                .join("bin")
+        ));
+
+        let agy_dirs =
+            standard_user_harness_bin_dirs_with_roots("agy", &isolated_env, &host_roots, true);
+        assert!(agy_dirs.contains(&PathBuf::from(r"C:\Users\user\AppData\Local").join("agy").join("bin")));
+        assert!(agy_dirs.contains(
+            &PathBuf::from(r"C:\Users\user\AppData\Local")
+                .join("Programs")
+                .join("Antigravity")
+        ));
+        assert!(agy_dirs.contains(&PathBuf::from(r"C:\Users\user\AppData\Roaming").join("npm")));
+
+        let codex_dirs =
+            standard_user_harness_bin_dirs_with_roots("codex", &isolated_env, &host_roots, true);
+        assert!(codex_dirs.contains(&PathBuf::from(r"C:\Users\user\AppData\Roaming").join("npm")));
+        assert!(codex_dirs.contains(&PathBuf::from(r"C:\Users\user").join(".cargo").join("bin")));
     }
 }

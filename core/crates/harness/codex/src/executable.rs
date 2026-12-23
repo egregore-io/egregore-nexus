@@ -12,8 +12,9 @@
 use std::path::{Path, PathBuf};
 
 use nexus_harness_core::{
-    native_harness_program, resolve_executable_in_context, resolve_explicit_override_in_context,
-    NativeProcessPlatform, CODEX_BIN_ENV_VARS,
+    native_harness_program, resolve_executable_in_context_with_roots,
+    resolve_explicit_override_in_context, HostUserRoots, NativeProcessPlatform,
+    CODEX_BIN_ENV_VARS,
 };
 
 /// Return the relative `@openai/codex` native Windows binary subpaths for a target architecture
@@ -66,6 +67,22 @@ pub fn resolve_codex_executable_in_context(
     cwd: Option<&Path>,
     env: &[(String, String)],
 ) -> Result<String, String> {
+    resolve_codex_executable_in_context_with_roots(
+        requested,
+        cwd,
+        env,
+        &HostUserRoots::from_process_env(),
+    )
+}
+
+/// Same as [`resolve_codex_executable_in_context`] with explicit [`HostUserRoots`] for test
+/// isolation.
+pub fn resolve_codex_executable_in_context_with_roots(
+    requested: &str,
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+    host_roots: &HostUserRoots,
+) -> Result<String, String> {
     if !is_default_codex_token(requested) {
         return Ok(requested.to_string());
     }
@@ -78,7 +95,14 @@ pub fn resolve_codex_executable_in_context(
 
     let native_program =
         native_harness_program("codex", NativeProcessPlatform::current()).unwrap_or("codex");
-    match resolve_executable_in_context("Codex", &[native_program], &[], cwd, env) {
+    match resolve_executable_in_context_with_roots(
+        "Codex",
+        &[native_program],
+        &[],
+        cwd,
+        env,
+        host_roots,
+    ) {
         Ok(resolved) => Ok(resolved.to_string_lossy().into_owned()),
         Err(path_err) => {
             #[cfg(windows)]
@@ -89,6 +113,9 @@ pub fn resolve_codex_executable_in_context(
                     .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
                     .map(|(_, v)| std::ffi::OsString::from(v))
                     .or_else(|| std::env::var_os("PATH"));
+                if path_var.as_deref().is_some_and(|v| v.is_empty()) {
+                    return Err(path_err);
+                }
                 let base_cwd = cwd
                     .map(PathBuf::from)
                     .or_else(|| std::env::current_dir().ok());
@@ -127,20 +154,30 @@ pub fn resolve_codex_executable_in_context(
                         );
                     }
                 }
-                if let Some(app_data) = env
-                    .iter()
-                    .rev()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("APPDATA"))
-                    .map(|(_, v)| std::ffi::OsString::from(v))
-                    .or_else(|| std::env::var_os("APPDATA"))
-                {
+                if let Some(app_data) = host_roots.app_data.as_ref() {
                     package_roots.push(
-                        PathBuf::from(app_data)
+                        app_data
                             .join("npm")
                             .join("node_modules")
                             .join("@openai")
                             .join("codex"),
                     );
+                }
+                if let Some(app_data) = env
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("APPDATA"))
+                    .map(|(_, v)| v.as_str())
+                    .filter(|v| !v.is_empty())
+                {
+                    let candidate = PathBuf::from(app_data)
+                        .join("npm")
+                        .join("node_modules")
+                        .join("@openai")
+                        .join("codex");
+                    if !package_roots.contains(&candidate) {
+                        package_roots.push(candidate);
+                    }
                 }
 
                 if let Some(found) =

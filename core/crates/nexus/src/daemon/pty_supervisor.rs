@@ -13800,13 +13800,21 @@ fn launch_cli(nexus_exe: &str) -> String {
 }
 
 pub(crate) fn with_nexus_cli_path(
+    env: Vec<(String, String)>,
+    nexus_exe: &str,
+) -> Vec<(String, String)> {
+    with_nexus_cli_path_from(env, nexus_exe, &std::env::var("PATH").unwrap_or_default())
+}
+
+pub(crate) fn with_nexus_cli_path_from(
     mut env: Vec<(String, String)>,
     nexus_exe: &str,
+    existing_path: &str,
 ) -> Vec<(String, String)> {
     // Codex shell snapshots can intentionally replace PATH with a conservative login-shell value.
     // Keep the executable as an explicit launch capability so the bus skill never depends on PATH.
     let cli = launch_cli(nexus_exe);
-    let path = launch_path(&cli, nexus_exe, &std::env::var("PATH").unwrap_or_default());
+    let path = launch_path(&cli, nexus_exe, existing_path);
     env.push(("NEXUS_CLI".to_string(), cli));
     if let Some(path) = path {
         env.push(("PATH".to_string(), path));
@@ -13816,16 +13824,17 @@ pub(crate) fn with_nexus_cli_path(
 
 fn launch_path(cli: &str, nexus_exe: &str, existing: &str) -> Option<String> {
     let dir = Path::new(cli).parent()?.to_str().filter(|s| !s.is_empty())?;
+    let sep = if cfg!(windows) { ';' } else { ':' };
     let mut path = dir.to_owned();
     if !existing.is_empty() {
         let physical = Path::new(nexus_exe).parent();
-        for entry in existing.split(':') {
+        for entry in existing.split(sep) {
             if cli != nexus_exe
                 && (Path::new(entry) == Path::new(dir) || Some(Path::new(entry)) == physical)
             {
                 continue;
             }
-            path.push(':');
+            path.push(sep);
             path.push_str(entry);
         }
     }

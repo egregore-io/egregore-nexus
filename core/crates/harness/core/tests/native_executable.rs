@@ -13,7 +13,8 @@ use nexus_harness_core::{
 #[cfg(unix)]
 use nexus_harness_core::{
     resolve_executable_in_context, resolve_harness_executable_in_context,
-    resolve_opencode_executable_in_context, AGY_BIN_ENV_VARS, CLAUDE_BIN_ENV_VARS,
+    resolve_harness_executable_in_context_with_roots, resolve_opencode_executable_in_context,
+    HostUserRoots, AGY_BIN_ENV_VARS, CLAUDE_BIN_ENV_VARS,
     CODEX_BIN_ENV_VARS,
 };
 
@@ -222,8 +223,13 @@ fn shared_resolver_enforces_override_precedence_rejects_relative_and_uses_launch
     let empty_dir = root.join("empty");
     std::fs::create_dir_all(&empty_dir).unwrap();
     let env_none = vec![("PATH".into(), empty_dir.display().to_string())];
-    let err = resolve_harness_executable_in_context("agy", None, &env_none)
-        .expect_err("missing agy must fail closed");
+    let err = resolve_harness_executable_in_context_with_roots(
+        "agy",
+        None,
+        &env_none,
+        &HostUserRoots::empty(),
+    )
+    .expect_err("missing agy must fail closed");
     assert!(err.contains("agy"), "{err}");
     assert!(err.contains("NEXUS_AGY_BIN"), "{err}");
     assert!(err.contains("NEXUS_ANTIGRAVITY_BIN"), "{err}");

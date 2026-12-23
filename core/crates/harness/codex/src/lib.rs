@@ -58,7 +58,8 @@ pub use app_server::transport::CodexAppServerTransport;
 pub use app_server::turn_completion::{CodexTurnFailure, CodexTurnTracker, CodexTurnWaitError};
 pub use exec_worker::{parse_codex_exec_cmdline, CodexExecWorkerSpec, WORKER_ID_PREFIX};
 pub use executable::{
-    resolve_codex_executable, resolve_codex_executable_in_context, windows_codex_package_subpaths,
+    resolve_codex_executable, resolve_codex_executable_in_context,
+    resolve_codex_executable_in_context_with_roots, windows_codex_package_subpaths,
 };
 pub use harness::{
     codex_command, codex_command_in_context, CodexAdapter, CODEX_ACP_ADAPTER_BINARY,

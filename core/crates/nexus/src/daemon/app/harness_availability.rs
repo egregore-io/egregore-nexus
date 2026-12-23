@@ -10,8 +10,7 @@ use std::sync::{Mutex, OnceLock};
 
 use nexus_contracts::ContractError;
 use nexus_harness_core::{
-    harness_bin_env_vars, resolve_harness_executable_in_context,
-    resolve_opencode_executable_in_context,
+    harness_bin_env_vars, resolve_harness_executable_in_context_with_roots, HostUserRoots,
 };
 use serde::{Deserialize, Serialize};
 
@@ -183,11 +182,39 @@ async fn collect_known_signed_in_harnesses(state: &AppState) -> HashSet<&'static
     signed_in
 }
 
-fn probe_harness_installed(kind: &str, env: &[(String, String)]) -> bool {
+/// Resolve a built-in harness executable using the exact same resolver functions as launch.
+pub(crate) fn resolve_builtin_harness_executable_with_roots(
+    kind: &str,
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+    host_roots: &HostUserRoots,
+) -> Result<std::path::PathBuf, String> {
     match kind {
-        "opencode" => resolve_opencode_executable_in_context(None, env).is_ok(),
-        _ => resolve_harness_executable_in_context(kind, None, env).is_ok(),
+        "codex" => nexus_harness_codex::resolve_codex_executable_in_context_with_roots(
+            "codex",
+            cwd,
+            env,
+            host_roots,
+        )
+        .map(std::path::PathBuf::from),
+        _ => resolve_harness_executable_in_context_with_roots(kind, cwd, env, host_roots),
     }
+}
+
+fn daemon_launch_base_env() -> Vec<(String, String)> {
+    let nexus_bin = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(String::from))
+        .unwrap_or_else(|| "nexus".to_string());
+    crate::daemon::pty_supervisor::with_nexus_cli_path(Vec::new(), &nexus_bin)
+}
+
+fn probe_harness_installed_with_roots(
+    kind: &str,
+    env: &[(String, String)],
+    host_roots: &HostUserRoots,
+) -> bool {
+    resolve_builtin_harness_executable_with_roots(kind, None, env, host_roots).is_ok()
 }
 
 fn probe_harness_headed_launchable_for(kind: &str, installed: bool, is_windows: bool) -> bool {
@@ -222,11 +249,28 @@ pub async fn compute_harness_availability_with_env(
     env: &[(String, String)],
     now_ms: i64,
 ) -> HarnessAvailabilityResponse {
+    compute_harness_availability_with_env_and_roots(
+        state,
+        env,
+        &HostUserRoots::from_process_env(),
+        now_ms,
+    )
+    .await
+}
+
+/// Same as [`compute_harness_availability_with_env`] with explicit [`HostUserRoots`] for test
+/// isolation.
+pub async fn compute_harness_availability_with_env_and_roots(
+    state: &AppState,
+    env: &[(String, String)],
+    host_roots: &HostUserRoots,
+    now_ms: i64,
+) -> HarnessAvailabilityResponse {
     let known_signed_in = collect_known_signed_in_harnesses(state).await;
     let harnesses = BUILTIN_HARNESS_KINDS
         .iter()
         .map(|&kind| {
-            let installed = probe_harness_installed(kind, env);
+            let installed = probe_harness_installed_with_roots(kind, env, host_roots);
             let headed = probe_harness_headed_launchable_for(kind, installed, cfg!(windows));
             let headless = probe_harness_headless_launchable(kind, installed, env);
             let signed_in_state = if installed && known_signed_in.contains(kind) {
@@ -265,7 +309,8 @@ impl AppState {
             }
         }
 
-        let response = compute_harness_availability_with_env(self, &[], now_ms).await;
+        let launch_env = daemon_launch_base_env();
+        let response = compute_harness_availability_with_env(self, &launch_env, now_ms).await;
         {
             let mut cache = availability_cache()
                 .lock()
@@ -392,7 +437,13 @@ mod tests {
             .unwrap();
 
         let env_without_acp = vec![("PATH".to_string(), fake_bin.to_string_lossy().into_owned())];
-        let resp = compute_harness_availability_with_env(&state, &env_without_acp, 1_700_000_001_000).await;
+        let resp = compute_harness_availability_with_env_and_roots(
+            &state,
+            &env_without_acp,
+            &HostUserRoots::empty(),
+            1_700_000_001_000,
+        )
+        .await;
 
         let by_kind: HashMap<&str, &HarnessAvailabilityEntry> = resp
             .harnesses
@@ -430,8 +481,13 @@ mod tests {
 
         // Adding claude-agent-acp on PATH makes claude headless=true
         make_executable(&fake_bin, &format!("claude-agent-acp{exe_suffix}"));
-        let resp_with_acp =
-            compute_harness_availability_with_env(&state, &env_without_acp, 1_700_000_002_000).await;
+        let resp_with_acp = compute_harness_availability_with_env_and_roots(
+            &state,
+            &env_without_acp,
+            &HostUserRoots::empty(),
+            1_700_000_002_000,
+        )
+        .await;
         let claude_acp = resp_with_acp
             .harnesses
             .iter()
@@ -499,7 +555,13 @@ mod tests {
         make_executable(&fake_bin, &format!("codex{exe_suffix}"));
 
         let env = vec![("PATH".to_string(), fake_bin.to_string_lossy().into_owned())];
-        let resp = compute_harness_availability_with_env(&state, &env, 1_700_000_003_000).await;
+        let resp = compute_harness_availability_with_env_and_roots(
+            &state,
+            &env,
+            &HostUserRoots::empty(),
+            1_700_000_003_000,
+        )
+        .await;
         let by_kind: HashMap<&str, &HarnessAvailabilityEntry> = resp
             .harnesses
             .iter()
@@ -541,5 +603,156 @@ mod tests {
         make_executable(&opencode_bin, &format!("opencode{exe_suffix}"));
         let populated = dir_mtime_marker(&opencode_bin);
         assert_ne!(populated, "missing");
+    }
+
+    #[tokio::test]
+    async fn with_nexus_cli_path_availability_and_launch_agree_for_all_five_harnesses_installed_after_boot(
+    ) {
+        let (dir, state) = test_state().await;
+        let runtime_bin = dir.path().join("runtime").join("bin");
+        let empty_system_path = dir.path().join("system-path");
+        let host_home = dir.path().join("host-home");
+        let isolated_account_home = dir.path().join("isolated-account-home");
+        for d in [
+            &runtime_bin,
+            &empty_system_path,
+            &host_home,
+            &isolated_account_home,
+        ] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
+        let fake_nexus = runtime_bin.join(format!("nexus{exe_suffix}"));
+        make_executable(&runtime_bin, &format!("nexus{exe_suffix}"));
+
+        // Build the exact daemon launch env produced by `with_nexus_cli_path` (sets PATH, no HOME).
+        let launch_env = crate::daemon::pty_supervisor::with_nexus_cli_path_from(
+            Vec::new(),
+            fake_nexus.to_str().unwrap(),
+            empty_system_path.to_str().unwrap(),
+        );
+        assert!(launch_env.iter().any(|(k, _)| k == "PATH"));
+        assert!(!launch_env.iter().any(|(k, _)| k == "HOME" || k == "USERPROFILE"));
+
+        let host_roots = HostUserRoots {
+            home: Some(host_home.clone()),
+            user_profile: Some(host_home.clone()),
+            app_data: None,
+            local_app_data: None,
+        };
+
+        // 1. Before installation: availability and launch resolver both report missing for all 5.
+        let before = compute_harness_availability_with_env_and_roots(
+            &state,
+            &launch_env,
+            &host_roots,
+            1_700_000_010_000,
+        )
+        .await;
+        for kind in BUILTIN_HARNESS_KINDS {
+            let entry = before.harnesses.iter().find(|h| h.kind == kind).unwrap();
+            assert!(!entry.installed, "{kind} should not be installed before install");
+            assert!(
+                resolve_builtin_harness_executable_with_roots(kind, None, &launch_env, &host_roots)
+                    .is_err(),
+                "{kind} launch resolver must agree before install"
+            );
+        }
+
+        // 2. Simulate post-start installation into standard per-user folders without changing PATH.
+        let installed_bins = [
+            ("claude", host_home.join(".local").join("bin")),
+            ("codex", host_home.join(".cargo").join("bin")),
+            ("agy", host_home.join(".local").join("bin")),
+            ("opencode", host_home.join(".opencode").join("bin")),
+            ("hermes", host_home.join(".hermes").join("bin")),
+        ];
+        for (kind, bin_dir) in &installed_bins {
+            fs::create_dir_all(bin_dir).unwrap();
+            let target = bin_dir.join(format!("{kind}{exe_suffix}"));
+            #[cfg(unix)]
+            {
+                make_executable(bin_dir, &format!("{kind}{exe_suffix}"));
+            }
+            #[cfg(windows)]
+            {
+                let mut pe = vec![0u8; 0x100];
+                pe[0] = b'M';
+                pe[1] = b'Z';
+                pe[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+                pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+                fs::write(&target, &pe).unwrap();
+            }
+            let _ = target;
+        }
+
+        // 3. After installation: availability and launch resolver both succeed for all 5.
+        let after = compute_harness_availability_with_env_and_roots(
+            &state,
+            &launch_env,
+            &host_roots,
+            1_700_000_011_000,
+        )
+        .await;
+        let mut isolated_launch_env = launch_env.clone();
+        isolated_launch_env.push((
+            "HOME".to_string(),
+            isolated_account_home.to_string_lossy().into_owned(),
+        ));
+        isolated_launch_env.push((
+            "USERPROFILE".to_string(),
+            isolated_account_home.to_string_lossy().into_owned(),
+        ));
+
+        for (kind, _) in &installed_bins {
+            let entry = after.harnesses.iter().find(|h| h.kind == *kind).unwrap();
+            assert!(
+                entry.installed,
+                "{kind} should be reported installed after post-start install"
+            );
+            let resolved = resolve_builtin_harness_executable_with_roots(
+                kind,
+                None,
+                &launch_env,
+                &host_roots,
+            )
+            .unwrap_or_else(|e| panic!("{kind} launch resolver failed with with_nexus_cli_path env: {e}"));
+            assert!(resolved.is_file(), "{kind} resolved path must exist");
+
+            // 4. Isolated account HOME in launch env still discovers the host binary.
+            let resolved_isolated = resolve_builtin_harness_executable_with_roots(
+                kind,
+                None,
+                &isolated_launch_env,
+                &host_roots,
+            )
+            .unwrap_or_else(|e| {
+                panic!("{kind} launch resolver failed under isolated account HOME: {e}")
+            });
+            assert_eq!(resolved_isolated, resolved);
+        }
+
+        // 5. Explicitly empty PATH still fails closed for both availability and launch.
+        let empty_path_env = vec![("PATH".to_string(), String::new())];
+        let empty_resp = compute_harness_availability_with_env_and_roots(
+            &state,
+            &empty_path_env,
+            &host_roots,
+            1_700_000_012_000,
+        )
+        .await;
+        for kind in BUILTIN_HARNESS_KINDS {
+            let entry = empty_resp.harnesses.iter().find(|h| h.kind == kind).unwrap();
+            assert!(!entry.installed, "{kind} must fail closed on empty PATH");
+            assert!(
+                resolve_builtin_harness_executable_with_roots(
+                    kind,
+                    None,
+                    &empty_path_env,
+                    &host_roots
+                )
+                .is_err()
+            );
+        }
     }
 }
