@@ -936,7 +936,7 @@ pub async fn verify_harness_account_prelaunch(
     let status_args: &[&str] = match canonical {
         "claude" => &["auth", "status"],
         "codex" => &["login", "status"],
-        "opencode" => &["auth", "status"],
+        "opencode" => &["auth", "list"],
         "hermes" => &["status"],
         _ => return Ok(()),
     };

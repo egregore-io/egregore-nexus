@@ -19,10 +19,11 @@
 //!      returns launch content without writing a file. opencode loads the `mcp` section over its own MCP channel,
 //!      NOT over ACP. The same config also sets a launch-local primary agent prompt that names the
 //!      Nexus bus identity; otherwise a fresh OpenCode ACP session may answer as generic "opencode"
-//!      instead of the daemon-owned agent name. Headless ACP launches also force `OPENCODE_DB` under
-//!      a per-identity directory inside the launch cwd so `session/new` cannot accidentally reuse
-//!      the operator's global OpenCode DB or a stale same-cwd session from another daemon-owned
-//!      agent.
+//!      instead of the daemon-owned agent name. Unattached headless ACP launches do not override
+//!      `OPENCODE_DB`, so the user's own OpenCode sign-in (stored in `opencode.db` on OpenCode 2.x)
+//!      remains available while each Nexus agent stays isolated by its own ACP `sessionId` and
+//!      per-process `OPENCODE_CONFIG_CONTENT`. Attached isolated accounts inject `XDG_DATA_HOME`
+//!      and strip any ambient `OPENCODE_DB` so they strictly open the isolated account database.
 //! The HEADED (TUI) launch builder (`nexus-pty::command::harness_command`) likewise gives opencode a
 //! BARE `opencode` (no claude `--mcp-config`, which opencode would usage-error on); its MCP comes
 //! from the serve/attach child's launch-local configuration.
@@ -175,10 +176,21 @@ impl OpenCodeAdapter {
         command
             .env
             .retain(|(key, _)| key != "NEXUS_OPENCODE_DB_PATH");
-        let resolved_db = explicit_db.or_else(|| launch_local_opencode_db(&ctx));
-        if let Some(db_path) = resolved_db {
+        if let Some(db_path) = explicit_db {
             command.env.retain(|(key, _)| key != "OPENCODE_DB");
             command.env.push(("OPENCODE_DB".to_string(), db_path));
+        } else if command
+            .env
+            .iter()
+            .any(|(key, value)| key == "XDG_DATA_HOME" && !value.trim().is_empty())
+        {
+            // Isolated account launches inject XDG_DATA_HOME=<profile>/share. Strip any ambient
+            // OPENCODE_DB so OpenCode strictly opens the attached account's opencode.db and never
+            // leaks back to the host user's database.
+            command.env.retain(|(key, _)| key != "OPENCODE_DB");
+            if !ctx.env_remove.iter().any(|k| k == "OPENCODE_DB") {
+                ctx.env_remove.push("OPENCODE_DB".to_string());
+            }
         }
         let mut adapter = Self::build(launch, ctx);
         adapter.preparation_error = preparation_error;
@@ -753,20 +765,6 @@ pub fn resolve_legacy_acp_opencode_db_path(
     dir.join("opencode.db")
 }
 
-fn launch_local_opencode_db(ctx: &LaunchCtx) -> Option<String> {
-    let db_path = resolve_acp_opencode_db_path(
-        ctx.cwd.as_deref().unwrap_or(""),
-        ctx.bus_project.as_deref(),
-        ctx.bus_name.as_deref(),
-    );
-    if let Some(dir) = db_path.parent() {
-        if std::fs::create_dir_all(dir).is_err() {
-            return None;
-        }
-    }
-    Some(db_path.to_string_lossy().into_owned())
-}
-
 fn safe_path_component(value: &str) -> String {
     let safe: String = value
         .chars()
@@ -1008,79 +1006,62 @@ mod tests {
     }
 
     #[test]
-    fn opencode_adapter_pins_session_db_under_launch_cwd() {
-        let dir = std::env::temp_dir().join(format!(
-            "nexus-opencode-db-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn opencode_adapter_preserves_user_db_for_unattached_launches() {
+        let dir = temp_dir("opencode-db-unattached");
         let cwd = dir.to_string_lossy().into_owned();
 
         let adapter = OpenCodeAdapter::new(LaunchCtx {
-            cwd: Some(cwd.clone()),
-            env: vec![("OPENCODE_DB".into(), "/tmp/stale-opencode.db".into())],
+            cwd: Some(cwd),
+            bus_name: Some("worker-a".to_string()),
+            bus_project: Some("default".to_string()),
+            bus_client_key: Some("ck_worker_a".to_string()),
+            bus_agent: Some("opencode".to_string()),
             ..Default::default()
         });
 
-        let db_values: Vec<_> = adapter
-            .command()
-            .env
-            .iter()
-            .filter_map(|(key, value)| (key == "OPENCODE_DB").then_some(value.as_str()))
-            .collect();
-        let expected_db = std::fs::canonicalize(&dir)
-            .unwrap()
-            .join(".nexus")
-            .join("opencode")
-            .join("opencode.db");
-        assert_eq!(db_values.len(), 1);
-        assert_eq!(Path::new(db_values[0]), expected_db);
-        assert!(dir.join(".nexus/opencode").exists());
+        assert!(
+            !adapter.command().env.iter().any(|(k, _)| k == "OPENCODE_DB"),
+            "unattached OpenCode ACP launches must not force OPENCODE_DB so user credentials remain readable"
+        );
+        assert!(
+            !adapter.ctx.env_remove.iter().any(|k| k == "OPENCODE_DB"),
+            "unattached OpenCode ACP launches must not strip user-configured OPENCODE_DB"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn opencode_adapter_isolates_session_db_per_bus_identity() {
-        let dir = temp_dir("opencode-db-identity");
+    fn opencode_adapter_strips_opencode_db_for_isolated_attached_accounts() {
+        let dir = temp_dir("opencode-db-isolated-account");
         let cwd = dir.to_string_lossy().into_owned();
+        let isolated_share = dir.join("acct-profile").join("share");
 
-        let dean = OpenCodeAdapter::new(LaunchCtx {
-            cwd: Some(cwd.clone()),
-            bus_name: Some("dean".to_string()),
+        let adapter = OpenCodeAdapter::new(LaunchCtx {
+            cwd: Some(cwd),
+            bus_name: Some("worker-b".to_string()),
             bus_project: Some("default".to_string()),
-            bus_client_key: Some("ck_dean".to_string()),
-            bus_agent: Some("opencode".to_string()),
-            ..Default::default()
-        });
-        let oscar = OpenCodeAdapter::new(LaunchCtx {
-            cwd: Some(cwd.clone()),
-            bus_name: Some("oscar".to_string()),
-            bus_project: Some("default".to_string()),
-            bus_client_key: Some("ck_oscar".to_string()),
-            bus_agent: Some("opencode".to_string()),
+            env: vec![
+                ("OPENCODE_DB".into(), "/tmp/host-user-opencode.db".into()),
+                (
+                    "XDG_DATA_HOME".into(),
+                    isolated_share.to_string_lossy().into_owned(),
+                ),
+            ],
             ..Default::default()
         });
 
-        let dean_db = only_env(dean.command(), "OPENCODE_DB");
-        let oscar_db = only_env(oscar.command(), "OPENCODE_DB");
-        let expected_root = std::fs::canonicalize(&dir)
-            .unwrap()
-            .join(".nexus")
-            .join("opencode")
-            .join("acp")
-            .join("default");
-        assert_ne!(dean_db, oscar_db);
-        assert_eq!(
-            Path::new(dean_db),
-            expected_root.join("dean").join("opencode.db")
+        assert!(
+            !adapter.command().env.iter().any(|(k, _)| k == "OPENCODE_DB"),
+            "isolated account launches must strip OPENCODE_DB from child env"
+        );
+        assert!(
+            adapter.ctx.env_remove.iter().any(|k| k == "OPENCODE_DB"),
+            "isolated account launches must scrub ambient OPENCODE_DB from inherited process env"
         );
         assert_eq!(
-            Path::new(oscar_db),
-            expected_root.join("oscar").join("opencode.db")
+            only_env(adapter.command(), "XDG_DATA_HOME"),
+            isolated_share.to_string_lossy()
         );
 
         let _ = std::fs::remove_dir_all(&dir);

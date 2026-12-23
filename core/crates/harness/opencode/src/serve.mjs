@@ -54,10 +54,12 @@ function resolveOpencodeBin() {
   if (!platform || !arch) return process.platform === "win32" ? "opencode.exe" : "opencode";
   const binary = platform === "windows" ? "opencode.exe" : "opencode";
   const packageBase = `opencode-${platform}-${arch}`;
+  const scopedBase = `cli-${platform}-${arch}`;
   const provider = packageBase.slice(0, packageBase.indexOf("-"));
   const providerPackage = `${provider}-ai`;
   const stagedBinary = `${provider}.exe`;
   const packages = arch === "x64" ? [`${packageBase}-baseline`, packageBase] : [packageBase, `${packageBase}-baseline`];
+  const scopedPackages = arch === "x64" ? [`${scopedBase}-baseline`, scopedBase] : [scopedBase, `${scopedBase}-baseline`];
   for (const dir of (process.env.PATH ?? "").split(delimiter)) {
     if (!dir) continue;
     const moduleRoots = [
@@ -67,6 +69,11 @@ function resolveOpencodeBin() {
     ];
     const candidates = [join(dir, binary)];
     for (const modules of moduleRoots) {
+      candidates.push(join(modules, "@opencode", "cli", "bin", stagedBinary));
+      for (const scopedName of scopedPackages) {
+        candidates.push(join(modules, "@opencode", scopedName, "bin", binary));
+        candidates.push(join(modules, "@opencode", "cli", "node_modules", "@opencode", scopedName, "bin", binary));
+      }
       candidates.push(join(modules, providerPackage, "bin", stagedBinary));
       for (const packageName of packages) {
         candidates.push(join(modules, packageName, "bin", binary));
