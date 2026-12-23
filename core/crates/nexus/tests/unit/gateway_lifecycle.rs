@@ -922,3 +922,30 @@ fn gateway_status_reports_a_stalled_projection_plainly() {
     };
     assert_eq!(format_projection_line(&healthy), "projection: ok at seq 7");
 }
+
+#[test]
+fn windows_gateway_cmd_shim_unwraps_directly_to_node_exe() {
+    let dir = TempDir::new().unwrap();
+    let npm_dir = dir.path().join("npm");
+    let script = npm_dir
+        .join("node_modules")
+        .join("@egregore")
+        .join("nexus")
+        .join("bin")
+        .join("nexus-gateway.mjs");
+    fs::create_dir_all(script.parent().unwrap()).unwrap();
+    fs::write(&script, "#!/usr/bin/env node\nconsole.log('ok');\n").unwrap();
+    let node_exe = npm_dir.join("node.exe");
+    fs::write(&node_exe, b"MZnode").unwrap();
+    let shim = npm_dir.join("nexus-gateway.cmd");
+    fs::write(
+        &shim,
+        "@ECHO off\r\n\"%_prog%\"  \"%dp0%\\node_modules\\@egregore\\nexus\\bin\\nexus-gateway.mjs\" %*\r\n",
+    )
+    .unwrap();
+
+    let resolved = resolve_gateway_installation(None, Some(npm_dir.as_os_str()), true)
+        .expect("must unwrap nexus-gateway.cmd directly to node.exe");
+    assert_eq!(resolved.executable, node_exe);
+    assert_eq!(resolved.args, vec![script.into_os_string()]);
+}

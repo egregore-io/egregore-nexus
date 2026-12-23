@@ -1376,7 +1376,48 @@ fn installation_for(
     windows: bool,
 ) -> Result<GatewayInstallation, GatewayLifecycleError> {
     let executable = absolutize_path(executable);
-    if !windows && is_node_launcher(&executable) {
+    if windows {
+        let env_pairs: Vec<(String, String)> = path
+            .and_then(|p| p.to_str())
+            .map(|p| vec![("PATH".to_string(), p.to_string())])
+            .unwrap_or_default();
+        if let Ok(nexus_harness_core::native_executable::WindowsCommandLaunch::Direct {
+            program,
+            args,
+        }) = nexus_harness_core::native_executable::resolve_windows_cmd_launch_spec(
+            &executable.to_string_lossy(),
+            &[],
+            None,
+            &env_pairs,
+            true,
+        ) {
+            let resolved_exe = PathBuf::from(program);
+            if resolved_exe != executable || !args.is_empty() {
+                return Ok(GatewayInstallation {
+                    executable: absolutize_path(resolved_exe),
+                    args: args.into_iter().map(OsString::from).collect(),
+                });
+            }
+        }
+        if is_js_script_path(&executable) {
+            let node = find_in_path(&["node.exe", "node.cmd", "node.bat", "node"], path, true)
+                .ok_or_else(|| {
+                    GatewayLifecycleError::lifecycle(format!(
+                        "Gateway launcher {} requires Node.js on the current PATH",
+                        executable.display(),
+                    ))
+                })?;
+            return Ok(GatewayInstallation {
+                executable: absolutize_path(node),
+                args: vec![executable.into_os_string()],
+            });
+        }
+        return Ok(GatewayInstallation {
+            executable,
+            args: Vec::new(),
+        });
+    }
+    if is_node_launcher(&executable) {
         if let Some(node) = pinned_node_for_launcher(&executable)? {
             return Ok(GatewayInstallation {
                 executable: node,
