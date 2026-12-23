@@ -728,6 +728,105 @@ fn all_supported_protocols() -> Vec<ProxyProtocol> {
     ]
 }
 
+const MAX_PROXY_CONCURRENCY_CAP: u64 = 256;
+const PROXY_RATE_LIMIT_OVERRIDE_FILENAME: &str = "proxy-rate-limit.json";
+const MAX_PROXY_RATE_LIMIT_FILE_BYTES: u64 = 16 * 1024;
+const MAX_EXISTING_PROXY_CONFIG_BYTES: u64 = 64 * 1024;
+
+fn sanitize_positive_concurrency(value: &serde_json::Value) -> Option<u64> {
+    let n = value.as_u64()?;
+    if (1..=MAX_PROXY_CONCURRENCY_CAP).contains(&n) {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+fn sanitize_proxy_rate_limit_value(raw: &serde_json::Value) -> Option<serde_json::Value> {
+    let obj = raw.as_object()?;
+    let source = if !obj.contains_key("maxConcurrencyPerAccount")
+        && !obj.contains_key("maxConcurrencyByProvider")
+    {
+        obj.get("rateLimit")?.as_object()?
+    } else {
+        obj
+    };
+    let mut out = serde_json::Map::new();
+    if let Some(global_cap) = source
+        .get("maxConcurrencyPerAccount")
+        .and_then(sanitize_positive_concurrency)
+    {
+        out.insert("maxConcurrencyPerAccount".to_string(), json!(global_cap));
+    }
+    if let Some(by_provider_raw) = source
+        .get("maxConcurrencyByProvider")
+        .and_then(|v| v.as_object())
+    {
+        let mut by_provider = serde_json::Map::new();
+        for (k, v) in by_provider_raw {
+            let trimmed = k.trim();
+            if trimmed.is_empty() || trimmed.len() > 64 {
+                continue;
+            }
+            if let Some(cap) = sanitize_positive_concurrency(v) {
+                by_provider.insert(trimmed.to_ascii_lowercase(), json!(cap));
+            }
+        }
+        if !by_provider.is_empty() {
+            out.insert(
+                "maxConcurrencyByProvider".to_string(),
+                serde_json::Value::Object(by_provider),
+            );
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(out))
+    }
+}
+
+fn read_bounded_regular_json(path: &Path, max_bytes: u64) -> Option<serde_json::Value> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Load optional operator-configured proxy `rateLimit` concurrency settings without requiring a
+/// rebuild. Prefers `$NEXUS_HOME/proxy-rate-limit.json`, falling back to any valid `rateLimit`
+/// section already present in the existing `supervisor-config.json` so daemon restarts and
+/// in-place upgrades preserve operator settings. Invalid or zero values are discarded so the
+/// proxy falls back to built-in per-provider defaults and never becomes unlimited.
+fn load_configured_proxy_rate_limit(
+    nexus_home: &Path,
+    existing_proxy_config_path: &Path,
+) -> Option<serde_json::Value> {
+    let override_path = nexus_home.join(PROXY_RATE_LIMIT_OVERRIDE_FILENAME);
+    if override_path.symlink_metadata().is_ok() {
+        if let Some(parsed) = read_bounded_regular_json(&override_path, MAX_PROXY_RATE_LIMIT_FILE_BYTES) {
+            if let Some(sanitized) = sanitize_proxy_rate_limit_value(&parsed) {
+                return Some(sanitized);
+            }
+        }
+        tracing::warn!(
+            target: "nexus::proxy",
+            event = "proxy.supervisor.rate_limit_override_ignored",
+            path = %override_path.display(),
+            "ignoring invalid or symlinked proxy-rate-limit.json; falling back to existing config or proxy defaults"
+        );
+    }
+
+    let existing = read_bounded_regular_json(existing_proxy_config_path, MAX_EXISTING_PROXY_CONFIG_BYTES)?;
+    let existing_rate_limit = existing.get("rateLimit")?;
+    sanitize_proxy_rate_limit_value(existing_rate_limit)
+}
+
 fn write_proxy_config_json(
     proxy_config_path: &Path,
     grant_id: &str,
@@ -737,8 +836,9 @@ fn write_proxy_config_json(
     state_dir: &Path,
     daemon_endpoint_path: &Path,
     package_dir: &Path,
+    rate_limit: Option<&serde_json::Value>,
 ) -> Result<(), String> {
-    let payload = json!({
+    let mut payload = json!({
         "pluginInterface": 1,
         "grantId": grant_id,
         "manifestDigest": manifest_digest,
@@ -748,6 +848,11 @@ fn write_proxy_config_json(
         "daemonEndpointPath": daemon_endpoint_path.to_string_lossy(),
         "upstreams": default_upstreams_json(package_dir),
     });
+    if let Some(rl) = rate_limit {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("rateLimit".to_string(), rl.clone());
+        }
+    }
     let bytes = serde_json::to_vec_pretty(&payload)
         .map_err(|e| format!("serialize proxy supervisor config: {e}"))?;
     write_file_atomic_mode(proxy_config_path, &bytes, 0o600)
@@ -816,6 +921,7 @@ pub async fn ensure_managed_proxy_provisioned(
         .map(|m| PathBuf::from(&m.proxy_config_path))
         .filter(|p| p.parent() == Some(sup_dir.as_path()) && p.is_file())
         .unwrap_or_else(|| sup_dir.join("supervisor-config.json"));
+    let configured_rate_limit = load_configured_proxy_rate_limit(&nexus_home, &proxy_config_path);
 
     let grants = ProxyState::new(&state.store)
         .list_grants()
@@ -874,6 +980,7 @@ pub async fn ensure_managed_proxy_provisioned(
                 &grant_state_dir,
                 &daemon_endpoint_path,
                 Path::new(&marker.staged_package_root),
+                configured_rate_limit.as_ref(),
             )?;
             let bin_entry = PathBuf::from(&marker.staged_package_root).join(&bin_rel);
             return Ok(Some(ProvisionedProxy {
@@ -1005,6 +1112,7 @@ pub async fn ensure_managed_proxy_provisioned(
                             &grant_state_dir,
                             &daemon_endpoint_path,
                             &stage_dir,
+                            configured_rate_limit.as_ref(),
                         )?;
                         let updated_marker = ManagedProxyMarker {
                             schema_version: 1,
@@ -1086,6 +1194,7 @@ pub async fn ensure_managed_proxy_provisioned(
         &grant_state_dir,
         &daemon_endpoint_path,
         &stage_dir,
+        configured_rate_limit.as_ref(),
     )?;
 
     let replace_id = active_grant.as_ref().map(|g| g.grant_id.as_str());
@@ -1800,5 +1909,108 @@ mod proxy_supervisor_tests {
             String::from_utf8_lossy(&out_none.stdout),
             format!("{}|NONE", dir.path().display())
         );
+    }
+
+    #[test]
+    fn proxy_rate_limit_pass_through_preserves_existing_and_honors_override_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nexus_home = dir.path();
+        let sup_dir = nexus_home.join("runtime/proxy-supervisor");
+        let state_dir = nexus_home.join("runtime/proxy-state");
+        let pkg_dir = nexus_home.join("runtime/proxy-package");
+        std::fs::create_dir_all(&sup_dir).expect("mkdir sup");
+        std::fs::create_dir_all(&state_dir).expect("mkdir state");
+        std::fs::create_dir_all(&pkg_dir).expect("mkdir pkg");
+        let cfg_path = sup_dir.join("supervisor-config.json");
+        let manifest_path = sup_dir.join("manifest.json");
+        let key_path = sup_dir.join("control.key");
+        let endpoint_path = nexus_home.join("daemon-ipc-endpoint.json");
+
+        // 1. Existing supervisor-config.json rateLimit is preserved and sanitized (invalid/zero dropped).
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_vec_pretty(&json!({
+                "rateLimit": {
+                    "maxConcurrencyPerAccount": 8,
+                    "maxConcurrencyByProvider": {
+                        "Anthropic": 10,
+                        "google": 0,
+                        "openai": -2,
+                        "bad": 999
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let preserved = load_configured_proxy_rate_limit(nexus_home, &cfg_path)
+            .expect("should preserve sanitized rateLimit from supervisor-config.json");
+        assert_eq!(
+            preserved,
+            json!({
+                "maxConcurrencyPerAccount": 8,
+                "maxConcurrencyByProvider": { "anthropic": 10 }
+            })
+        );
+        write_proxy_config_json(
+            &cfg_path,
+            "0123456789abcdef0123456789abcdef",
+            &"a".repeat(64),
+            &manifest_path,
+            &key_path,
+            &state_dir,
+            &endpoint_path,
+            &pkg_dir,
+            Some(&preserved),
+        )
+        .expect("write_proxy_config_json");
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
+        assert_eq!(written["rateLimit"], preserved);
+
+        // 2. $NEXUS_HOME/proxy-rate-limit.json takes precedence over existing supervisor-config.json.
+        let override_path = nexus_home.join(PROXY_RATE_LIMIT_OVERRIDE_FILENAME);
+        std::fs::write(
+            &override_path,
+            serde_json::to_vec_pretty(&json!({
+                "maxConcurrencyByProvider": { "google": 5, "anthropic": 7 }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let from_override = load_configured_proxy_rate_limit(nexus_home, &cfg_path)
+            .expect("should load proxy-rate-limit.json");
+        assert_eq!(
+            from_override,
+            json!({
+                "maxConcurrencyByProvider": { "anthropic": 7, "google": 5 }
+            })
+        );
+
+        // 3. Invalid-only override (e.g. zero) is ignored rather than writing unlimited.
+        std::fs::write(
+            &override_path,
+            serde_json::to_vec_pretty(&json!({ "maxConcurrencyPerAccount": 0 })).unwrap(),
+        )
+        .unwrap();
+        let fallback_after_invalid = load_configured_proxy_rate_limit(nexus_home, &cfg_path)
+            .expect("should fall back to existing supervisor-config.json when override is invalid");
+        assert_eq!(fallback_after_invalid, preserved);
+
+        // 4. Symlinked override file is refused on Unix.
+        #[cfg(unix)]
+        {
+            let target = nexus_home.join("real-rate-limit.json");
+            std::fs::write(
+                &target,
+                serde_json::to_vec_pretty(&json!({ "maxConcurrencyPerAccount": 12 })).unwrap(),
+            )
+            .unwrap();
+            std::fs::remove_file(&override_path).unwrap();
+            std::os::unix::fs::symlink(&target, &override_path).unwrap();
+            let after_symlink = load_configured_proxy_rate_limit(nexus_home, &cfg_path)
+                .expect("symlinked override should be ignored and fall back");
+            assert_eq!(after_symlink, preserved);
+        }
     }
 }
