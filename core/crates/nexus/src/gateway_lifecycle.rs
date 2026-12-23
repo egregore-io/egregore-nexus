@@ -922,10 +922,10 @@ fn signal_process(pid: u32, force: bool) -> io::Result<()> {
     #[cfg(windows)]
     {
         let mut command = Command::new("taskkill.exe");
-        command.arg("/PID").arg(pid.to_string()).arg("/T");
-        if force {
-            command.arg("/F");
-        }
+        // Detached console processes (node.exe running Gateway) have no window
+        // to handle WM_CLOSE, so `taskkill` without `/F` always exits 255.
+        let _ = force;
+        command.arg("/PID").arg(pid.to_string()).arg("/T").arg("/F");
         return lifecycle_process::run_bounded(
             &mut command,
             "Gateway process termination",
