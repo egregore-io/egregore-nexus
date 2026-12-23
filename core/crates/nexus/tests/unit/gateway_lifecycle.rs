@@ -944,8 +944,33 @@ fn windows_gateway_cmd_shim_unwraps_directly_to_node_exe() {
     )
     .unwrap();
 
-    let resolved = resolve_gateway_installation(None, Some(npm_dir.as_os_str()), true)
+    let resolved = resolve_gateway_installation(None, Some(npm_dir.as_os_str().to_os_string()), true)
         .expect("must unwrap nexus-gateway.cmd directly to node.exe");
     assert_eq!(resolved.executable, node_exe);
     assert_eq!(resolved.args, vec![script.into_os_string()]);
+}
+
+#[test]
+fn bundled_node_near_exe_is_resolved_for_standalone_windows_bundles() {
+    let dir = TempDir::new().unwrap();
+    let bin_dir = dir.path().join("runtime").join("bin");
+    let node_dir = dir.path().join("runtime").join("node");
+    fs::create_dir_all(&bin_dir).unwrap();
+    fs::create_dir_all(&node_dir).unwrap();
+    let nexus_exe = bin_dir.join("nexus.exe");
+    fs::write(&nexus_exe, b"MZnexus").unwrap();
+
+    // 1. `<runtime>/node/node.exe` when no sibling `bin/node.exe` exists.
+    let nested_node = node_dir.join("node.exe");
+    fs::write(&nested_node, b"MZnode").unwrap();
+    let found_nested = resolve_bundled_node_near_exe(Some(&nexus_exe), true)
+        .expect("must find ../node/node.exe");
+    assert!(found_nested.ends_with(Path::new("node").join("node.exe")));
+
+    // 2. Sibling `<runtime>/bin/node.exe` takes precedence over `../node/node.exe`.
+    let sibling_node = bin_dir.join("node.exe");
+    fs::write(&sibling_node, b"MZnode").unwrap();
+    let found_sibling = resolve_bundled_node_near_exe(Some(&nexus_exe), true)
+        .expect("must find sibling bin/node.exe");
+    assert_eq!(found_sibling, sibling_node);
 }

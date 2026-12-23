@@ -1507,9 +1507,45 @@ pub(crate) fn is_js_script_path(path: &Path) -> bool {
         || is_node_launcher(path)
 }
 
-/// Resolve the Node.js interpreter for executing a Gateway/plugin `.mjs` launcher or lifecycle hook,
-/// honoring any pinned interpreter header before falling back to `node` on `PATH`.
+fn resolve_bundled_node_near_exe(current_exe: Option<&Path>, windows: bool) -> Option<PathBuf> {
+    let exe_dir = current_exe?.parent()?;
+    let candidates: Vec<PathBuf> = if windows {
+        vec![
+            exe_dir.join("node.exe"),
+            exe_dir.join("..").join("node").join("node.exe"),
+            exe_dir.join("..").join("node.exe"),
+        ]
+    } else {
+        vec![
+            exe_dir.join("node"),
+            exe_dir.join("..").join("node").join("bin").join("node"),
+            exe_dir.join("..").join("node").join("node"),
+        ]
+    };
+    candidates
+        .into_iter()
+        .find(|cand| is_runnable_file(cand, windows))
+        .map(absolutize_path)
+}
+
+/// Resolve the Node.js interpreter for executing a Gateway/plugin `.mjs` launcher, worker,
+/// CLI command, or lifecycle hook. Honors explicit `NEXUS_GATEWAY_NODE` / `NEXUS_PROXY_NODE_BIN`,
+/// then a bundled `node` beside the Nexus executable (for standalone Lens bundles without system
+/// Node.js), then any Unix pinned interpreter header, before falling back to `PATH`.
 pub(crate) fn resolve_node_for_launcher(script: &Path) -> Result<PathBuf, GatewayLifecycleError> {
+    for env_key in ["NEXUS_GATEWAY_NODE", "NEXUS_PROXY_NODE_BIN"] {
+        if let Some(val) = env::var_os(env_key).filter(|v| !v.is_empty()) {
+            let cand = PathBuf::from(val);
+            if is_runnable_file(&cand, cfg!(windows)) {
+                return Ok(absolutize_path(cand));
+            }
+        }
+    }
+    if let Some(bundled) =
+        resolve_bundled_node_near_exe(env::current_exe().ok().as_deref(), cfg!(windows))
+    {
+        return Ok(bundled);
+    }
     #[cfg(not(windows))]
     if let Some(pinned) = pinned_node_for_launcher(script)? {
         return Ok(pinned);

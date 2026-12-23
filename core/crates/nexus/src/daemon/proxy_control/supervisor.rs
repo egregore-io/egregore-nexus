@@ -1261,11 +1261,33 @@ pub async fn ensure_managed_proxy_provisioned(
 }
 
 fn resolve_node_binary() -> String {
-    std::env::var("NEXUS_PROXY_NODE_BIN")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "node".to_string())
+    for env_key in ["NEXUS_PROXY_NODE_BIN", "NEXUS_GATEWAY_NODE"] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = if cfg!(windows) {
+                [
+                    dir.join("node.exe"),
+                    dir.join("..").join("node").join("node.exe"),
+                ]
+            } else {
+                [
+                    dir.join("node"),
+                    dir.join("..").join("node").join("bin").join("node"),
+                ]
+            };
+            if let Some(found) = bundled.into_iter().find(|p| p.is_file()) {
+                return found.to_string_lossy().into_owned();
+            }
+        }
+    }
+    "node".to_string()
 }
 
 /// Spawn the daemon-owned `ProxySupervisor` if a `@egregore/nexus-proxy` package is available and
