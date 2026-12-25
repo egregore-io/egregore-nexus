@@ -1,0 +1,387 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { createHmac } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { zstdCompressSync } from 'node:zlib';
+
+import {
+  Nexus,
+  connectNexusRawStream,
+  connectProxyRawStream,
+} from '../src/proxy/listen.mjs';
+
+function sseFrames(events) {
+  return events
+    .map((ev) => (ev.event ? `event: ${ev.event}\n` : '') + `data: ${typeof ev.data === 'string' ? ev.data : JSON.stringify(ev.data)}\n\n`)
+    .join('');
+}
+
+const CLAUDE_SSE = sseFrames([
+  { event: 'message_start', data: { type: 'message_start', message: { id: 'msg_1', model: 'claude-sonnet-4-6', usage: { input_tokens: 42, output_tokens: 1 } } } },
+  { event: 'content_block_start', data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } } },
+  { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Hello ' } } },
+  { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'world!' } } },
+  { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+  { event: 'content_block_start', data: { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'tu_1', name: 'Read', input: {} } } },
+  { event: 'content_block_delta', data: { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"file_path":"/tmp/demo.txt"}' } } },
+  { event: 'content_block_stop', data: { type: 'content_block_stop', index: 1 } },
+  { event: 'message_delta', data: { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 19 } } },
+  { event: 'message_stop', data: { type: 'message_stop' } },
+]);
+
+const CODEX_SSE = sseFrames([
+  { event: 'response.created', data: { type: 'response.created', response: { id: 'resp_1', model: 'gpt-5-codex' } } },
+  { event: 'response.output_text.delta', data: { type: 'response.output_text.delta', delta: 'Codex ' } },
+  { event: 'response.output_text.delta', data: { type: 'response.output_text.delta', delta: 'streaming' } },
+  { event: 'response.output_item.done', data: { type: 'response.output_item.done', item: { type: 'function_call', call_id: 'call_1', name: 'shell', arguments: '{"cmd":"ls"}' } } },
+  { event: 'response.completed', data: { type: 'response.completed', response: { id: 'resp_1', model: 'gpt-5-codex', usage: { input_tokens: 100, output_tokens: 25, total_tokens: 125 } } } },
+]);
+
+const GOOGLE_SSE = sseFrames([
+  { data: { candidates: [{ content: { parts: [{ text: 'Gemini ' }] } }], modelVersion: 'gemini-2.5-pro' } },
+  { data: { candidates: [{ content: { parts: [{ text: 'live' }, { functionCall: { name: 'read_file', args: { path: 'README.md' } } }] } }], usageMetadata: { promptTokenCount: 30, candidatesTokenCount: 12, totalTokenCount: 42 }, modelVersion: 'gemini-2.5-pro' } },
+]);
+
+/**
+ * Stand-in Nexus raw-stream ring + Unix socket RPC server faithful to `proxy.raw_stream.read`
+ * with caller enrichment by bindingId + request body model extraction.
+ */
+function createTestNexusRawStreamServer(socketPath, bindings) {
+  let seq = 0;
+  const ring = [];
+  const waiters = new Set();
+
+  function wake() {
+    for (const fn of [...waiters]) fn();
+    waiters.clear();
+  }
+
+  function ingest(rec) {
+    const num = ++seq;
+    const binding = bindings.get(rec.bindingId) ?? {};
+    const enriched = {
+      ...rec,
+      number: num,
+      caller: {
+        agent: binding.agent ?? 'unknown',
+        session: binding.session ?? 'unknown',
+        program: binding.program ?? 'unknown',
+        model: rec.caller?.model ?? binding.model ?? 'unknown',
+        login: binding.login ?? 'unknown',
+        labels: binding.labels ?? {},
+      },
+    };
+    ring.push(enriched);
+    wake();
+    return enriched;
+  }
+
+  const server = net.createServer((sock) => {
+    let buf = '';
+    sock.setEncoding('utf8');
+    sock.on('data', async (chunk) => {
+      buf += chunk;
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        const req = JSON.parse(line);
+        if (req.method === 'proxy.raw_stream.read') {
+          const after = Number(req.params?.after ?? 0);
+          const limit = Number(req.params?.limit ?? 256);
+          const waitMs = Math.min(Number(req.params?.waitMs ?? 0), 2000);
+          let matched = ring.filter((r) => r.number > after).slice(0, limit);
+          if (matched.length === 0 && waitMs > 0) {
+            await new Promise((resolve) => {
+              const timer = setTimeout(() => {
+                waiters.delete(onWake);
+                resolve();
+              }, waitMs);
+              const onWake = () => {
+                clearTimeout(timer);
+                resolve();
+              };
+              waiters.add(onWake);
+            });
+            matched = ring.filter((r) => r.number > after).slice(0, limit);
+          }
+          sock.write(JSON.stringify({
+            jsonrpc: '2.0',
+            id: req.id,
+            result: { records: matched, lastNumber: seq },
+          }) + '\n');
+        }
+      }
+    });
+  });
+
+  return new Promise((resolve) => {
+    server.listen(socketPath, () => resolve({ server, ingest, get lastNumber() { return seq; } }));
+  });
+}
+
+test('SDK consumes Claude, zstd-compressed Codex, and Google over Nexus raw stream RPC with caller enrichment and late-reader catch-up', async () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'nexus-sdk-raw-stream-'));
+  const socketPath = path.join(tmpDir, 'daemon.sock');
+
+  // 1. Stand-in HTTP provider answering recorded Claude, zstd Codex, and Google SSE streams.
+  const provider = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (req.url === '/v1/messages') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        const mid = Math.floor(CLAUDE_SSE.length / 2);
+        res.write(CLAUDE_SSE.slice(0, mid));
+        setTimeout(() => {
+          res.end(CLAUDE_SSE.slice(mid));
+        }, 20);
+        return;
+      }
+      if (req.url === '/v1/responses') {
+        const compressed = zstdCompressSync(Buffer.from(CODEX_SSE, 'utf8'));
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'content-encoding': 'zstd' });
+        const mid = Math.floor(compressed.length / 2);
+        res.write(compressed.subarray(0, mid));
+        setTimeout(() => {
+          res.end(compressed.subarray(mid));
+        }, 20);
+        return;
+      }
+      if (req.url === '/v1beta/models/gemini-2.5-pro:streamGenerateContent') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.end(GOOGLE_SSE);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise((r) => provider.listen(0, '127.0.0.1', r));
+  const providerPort = provider.address().port;
+
+  const bindings = new Map([
+    ['bind_claude', { agent: 'agent_claude', session: 'sess_1', program: 'claude', model: 'claude-sonnet-4-6', login: 'acct_a' }],
+    ['bind_codex', { agent: 'agent_codex', session: 'sess_2', program: 'codex', model: 'gpt-5-codex', login: 'acct_b' }],
+    ['bind_google', { agent: 'agent_gemini', session: 'sess_3', program: 'gemini', model: 'gemini-2.5-pro', login: 'acct_c' }],
+  ]);
+
+  const nexusServer = await createTestNexusRawStreamServer(socketPath, bindings);
+
+  // Helper: forward a real HTTP request through a pass-through proxy into Nexus's raw stream (raw bytes, zero decompression).
+  async function runExchange(exchangeId, bindingId, reqPath, bodyObj, compressReqZstd = false) {
+    const rawReqBytes = compressReqZstd
+      ? zstdCompressSync(Buffer.from(JSON.stringify(bodyObj), 'utf8'))
+      : Buffer.from(JSON.stringify(bodyObj), 'utf8');
+    const reqHeaders = [['content-type', 'application/json']];
+    if (compressReqZstd) reqHeaders.push(['content-encoding', 'zstd']);
+
+    nexusServer.ingest({
+      kind: 'start',
+      exchangeId,
+      bindingId,
+      method: 'POST',
+      path: reqPath,
+      headers: reqHeaders,
+    });
+    nexusServer.ingest({
+      kind: 'request_piece',
+      exchangeId,
+      bindingId,
+      data: rawReqBytes.toString('base64'),
+    });
+
+    await new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: providerPort,
+          method: 'POST',
+          path: reqPath,
+          headers: Object.fromEntries(reqHeaders),
+        },
+        (resp) => {
+          const respHeaders = Object.entries(resp.headers).map(([k, v]) => [k, Array.isArray(v) ? v.join(', ') : String(v ?? '')]);
+          nexusServer.ingest({
+            kind: 'response_head',
+            exchangeId,
+            bindingId,
+            status: resp.statusCode ?? 200,
+            headers: respHeaders,
+          });
+          resp.on('data', (chunk) => {
+            nexusServer.ingest({
+              kind: 'response_piece',
+              exchangeId,
+              bindingId,
+              data: Buffer.from(chunk).toString('base64'),
+            });
+          });
+          resp.on('end', () => {
+            nexusServer.ingest({
+              kind: 'end',
+              exchangeId,
+              bindingId,
+              ok: true,
+              status: resp.statusCode ?? 200,
+            });
+            resolve();
+          });
+        },
+      );
+      req.on('error', reject);
+      req.end(rawReqBytes);
+    });
+  }
+
+  // 2. Live reader attached via connectNexusRawStream -> nexus.on(...)
+  const live = new Nexus();
+  const liveTexts = [];
+  const liveTools = [];
+  const liveUsages = [];
+
+  live.on('text', (ev) => liveTexts.push({ program: ev.caller.program, text: ev.value, number: ev.number }));
+  live.on('toolCall', (ev) => liveTools.push({ program: ev.caller.program, tool: ev.tool, agent: ev.caller.agent }));
+  live.on('usage', (ev) => liveUsages.push({
+    program: ev.caller.program,
+    agent: ev.caller.agent,
+    session: ev.caller.session,
+    model: ev.caller.model,
+    login: ev.caller.login,
+    input: ev.input,
+    output: ev.output,
+  }));
+
+  const conn = connectNexusRawStream(live, {
+    nexusHome: tmpDir,
+    waitMs: 500,
+    onError: (err) => console.error('CONNECT_ERR:', err),
+  });
+
+  try {
+    // Exchange 1: Claude
+    await runExchange('ex_claude', 'bind_claude', '/v1/messages', {
+      model: 'claude-sonnet-4-6',
+      messages: [{ role: 'user', content: 'Say hi and read demo.txt' }],
+    });
+    const numberAfterClaude = nexusServer.lastNumber;
+
+    // Exchange 2: Codex with zstd-compressed request + response
+    await runExchange('ex_codex', 'bind_codex', '/v1/responses', {
+      model: 'gpt-5-codex',
+      input: 'List files',
+    }, true);
+
+    // Exchange 3: Google
+    await runExchange('ex_google', 'bind_google', '/v1beta/models/gemini-2.5-pro:streamGenerateContent', {
+      contents: [{ role: 'user', parts: [{ text: 'Check README' }] }],
+    });
+
+    // Wait briefly for live reader to drain all records.
+    const deadline = Date.now() + 3000;
+    while (conn.lastNumber < nexusServer.lastNumber && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    assert.equal(liveTexts.filter((t) => t.program === 'claude').map((t) => t.text).join(''), 'Hello world!');
+    assert.equal(liveTexts.filter((t) => t.program === 'codex').map((t) => t.text).join(''), 'Codex streaming');
+    assert.equal(liveTexts.filter((t) => t.program === 'gemini').map((t) => t.text).join(''), 'Gemini live');
+
+    assert.deepEqual(liveTools, [
+      { program: 'claude', tool: 'Read', agent: 'agent_claude' },
+      { program: 'codex', tool: 'shell', agent: 'agent_codex' },
+      { program: 'gemini', tool: 'read_file', agent: 'agent_gemini' },
+    ]);
+
+    const codexUsage = liveUsages.find((u) => u.program === 'codex');
+    assert.ok(codexUsage, 'codex usage captured from zstd stream');
+    assert.equal(codexUsage.agent, 'agent_codex');
+    assert.equal(codexUsage.session, 'sess_2');
+    assert.equal(codexUsage.model, 'gpt-5-codex');
+    assert.equal(codexUsage.login, 'acct_b');
+    assert.equal(codexUsage.input, 100);
+    assert.equal(codexUsage.output, 25);
+
+    const claudeUsage = liveUsages.find((u) => u.program === 'claude' && u.output === 19);
+    assert.ok(claudeUsage, 'claude final usage captured');
+    assert.equal(claudeUsage.agent, 'agent_claude');
+    assert.equal(claudeUsage.login, 'acct_a');
+
+    // 3. Late reader catches up strictly from `after: numberAfterClaude` (sees Codex + Google, skips Claude).
+    const late = new Nexus();
+    const latePrograms = new Set();
+    const lateTools = [];
+    late.on('text', (ev) => latePrograms.add(ev.caller.program));
+    late.on('toolCall', (ev) => lateTools.push(`${ev.caller.program}:${ev.tool}`));
+
+    const lateConn = connectNexusRawStream(late, {
+      nexusHome: tmpDir,
+      after: numberAfterClaude,
+      waitMs: 50,
+    });
+    const lateDeadline = Date.now() + 2000;
+    while (lateConn.lastNumber < nexusServer.lastNumber && Date.now() < lateDeadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    lateConn.stop();
+    await lateConn.done;
+
+    assert.equal(latePrograms.has('claude'), false, 'late reader skipped records <= after');
+    assert.equal(latePrograms.has('codex'), true, 'late reader caught up on zstd Codex');
+    assert.equal(latePrograms.has('gemini'), true, 'late reader caught up on Google');
+    assert.deepEqual(lateTools, ['codex:shell', 'gemini:read_file']);
+  } finally {
+    conn.stop();
+    await conn.done;
+    nexusServer.server.close();
+    provider.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('connectProxyRawStream authenticates with x-nexus-stream-proof and decodes NDJSON', async () => {
+  const controlKey = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+  let verifiedProof = false;
+
+  const proxyServer = http.createServer((req, res) => {
+    const proof = String(req.headers['x-nexus-stream-proof'] || '');
+    const [ts, mac] = proof.split('.');
+    const expected = createHmac('sha256', Buffer.from(controlKey, 'hex')).update(ts || '').digest('hex');
+    verifiedProof = Boolean(ts && mac && mac === expected);
+
+    res.writeHead(200, { 'content-type': 'application/x-ndjson' });
+    const records = [
+      { kind: 'start', number: 1, exchangeId: 'e1', path: '/v1/messages', caller: { program: 'claude', agent: 'a1' } },
+      { kind: 'response_head', number: 2, exchangeId: 'e1', status: 200, headers: [['content-type', 'text/event-stream']] },
+      { kind: 'response_piece', number: 3, exchangeId: 'e1', data: Buffer.from(CLAUDE_SSE, 'utf8').toString('base64') },
+      { kind: 'end', number: 4, exchangeId: 'e1', ok: true, status: 200 },
+    ];
+    for (const r of records) res.write(JSON.stringify(r) + '\n');
+    res.end();
+  });
+  await new Promise((r) => proxyServer.listen(0, '127.0.0.1', r));
+  const port = proxyServer.address().port;
+
+  const nexus = new Nexus();
+  const texts = [];
+  nexus.on('text', (ev) => texts.push(ev.value));
+
+  try {
+    const handle = connectProxyRawStream(nexus, {
+      url: `http://127.0.0.1:${port}`,
+      controlKey,
+      after: 0,
+    });
+    await handle.done;
+    assert.equal(verifiedProof, true);
+    assert.equal(texts.join(''), 'Hello world!');
+    assert.equal(handle.lastNumber, 4);
+  } finally {
+    proxyServer.close();
+  }
+});

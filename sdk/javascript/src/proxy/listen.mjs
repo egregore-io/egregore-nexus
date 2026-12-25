@@ -1,6 +1,6 @@
 /** Proxy stream listener: one shape across all formats and programs. Never throws. */
 
-import { makeEvent, normalizeCaller } from '../shape/events.mjs';
+import { makeEvent, normalizeCaller, UNKNOWN } from '../shape/events.mjs';
 import { errorKindFromStatus } from '../formats/format.mjs';
 import { anthropic } from '../formats/anthropic/index.mjs';
 import { openai } from '../formats/openai/index.mjs';
@@ -86,9 +86,11 @@ export class Nexus {
     const read = format ? format.reader() : () => [{ kind: 'unknown' }];
     const onStop = typeof info.stop === 'function' ? info.stop : () => {};
 
+    let callerState = info.caller && typeof info.caller === 'object' ? { ...info.caller } : {};
+
     const currentCaller = () => normalizeCaller(
-      info.caller,
-      { ...this.#labels, ...(info.caller?.labels ?? {}), ...exchangeLabels },
+      callerState,
+      { ...this.#labels, ...(callerState.labels ?? {}), ...exchangeLabels },
     );
 
     const stopWith = (reason) => {
@@ -175,6 +177,20 @@ export class Nexus {
       }
     };
 
+    feedPiece.setCaller = (next) => {
+      if (!next || typeof next !== 'object') return feedPiece;
+      for (const field of ['agent', 'session', 'program', 'model', 'login']) {
+        const val = next[field];
+        if (typeof val === 'string' && val.trim() && val !== UNKNOWN) {
+          callerState[field] = val;
+        }
+      }
+      if (next.labels && typeof next.labels === 'object') {
+        callerState.labels = { ...(callerState.labels ?? {}), ...next.labels };
+      }
+      return feedPiece;
+    };
+
     feedPiece.label = (name, value) => {
       if (typeof name === 'string' && name.length > 0 && typeof value === 'string') {
         exchangeLabels[name] = value;
@@ -244,7 +260,13 @@ export { anthropic } from '../formats/anthropic/index.mjs';
 export { openai } from '../formats/openai/index.mjs';
 export { google } from '../formats/google/index.mjs';
 export { DEFAULT_HARNESSES, findHarnessTools, toolHasRole } from '../harnesses/index.mjs';
-export { createNdjsonParser, createRawStreamConsumer } from './raw-stream.mjs';
+export {
+  createNdjsonParser,
+  createRawStreamConsumer,
+  connectNexusRawStream,
+  connectProxyRawStream,
+  createNexusIpcRpc,
+} from './raw-stream.mjs';
 export {
   SUPPORTED_ENCODINGS,
   normalizeEncoding,

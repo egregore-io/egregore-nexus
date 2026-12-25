@@ -13,6 +13,9 @@
  * requests and answers as pieces arrive. Unknown encodings are handed on unchanged.
  */
 
+import { createHmac } from 'node:crypto';
+import net from 'node:net';
+import path from 'node:path';
 import { headerValue } from '../formats/format.mjs';
 import { createStreamDecoder } from '../shape/codec.mjs';
 
@@ -169,6 +172,7 @@ export function createRawStreamConsumer(nexus, options = {}) {
       case 'request_piece': {
         const st = exchanges.get(id);
         if (!st) return;
+        if (rec.caller) st.handle.setCaller?.(rec.caller);
         await st.reqDecoder.push(toBytes(rec.data), num);
         break;
       }
@@ -176,6 +180,7 @@ export function createRawStreamConsumer(nexus, options = {}) {
       case 'response_head': {
         const st = exchanges.get(id);
         if (!st) return;
+        if (rec.caller) st.handle.setCaller?.(rec.caller);
         await st.reqDecoder.end(num);
         let requestBody;
         if (st.reqParts.length > 0) {
@@ -202,6 +207,7 @@ export function createRawStreamConsumer(nexus, options = {}) {
       case 'response_piece': {
         const st = exchanges.get(id);
         if (!st) return;
+        if (rec.caller) st.handle.setCaller?.(rec.caller);
         await st.respDecoder.push(toBytes(rec.data), num);
         break;
       }
@@ -209,6 +215,7 @@ export function createRawStreamConsumer(nexus, options = {}) {
       case 'end': {
         const st = exchanges.get(id);
         if (!st) return;
+        if (rec.caller) st.handle.setCaller?.(rec.caller);
         await st.respDecoder.end(num);
         st.handle.end(num);
         exchanges.delete(id);
@@ -253,5 +260,197 @@ export function createRawStreamConsumer(nexus, options = {}) {
         // Never throw from a broken reader stream.
       }
     },
+  };
+}
+
+/**
+ * Minimal NDJSON JSON-RPC caller over a Nexus daemon Unix socket (`<nexusHome>/daemon.sock`).
+ */
+export function createNexusIpcRpc(options = {}) {
+  const socketPath =
+    typeof options.socketPath === 'string' && options.socketPath
+      ? options.socketPath
+      : path.join(String(options.nexusHome || ''), 'daemon.sock');
+  let nextId = 1;
+
+  return function rpc(method, params = {}, signal) {
+    return new Promise((resolve, reject) => {
+      const id = nextId++;
+      const sock = net.createConnection(socketPath);
+      let buf = '';
+      let settled = false;
+
+      const finish = (err, val) => {
+        if (settled) return;
+        settled = true;
+        if (signal) signal.removeEventListener('abort', onAbort);
+        try { sock.destroy(); } catch {}
+        if (err) reject(err);
+        else resolve(val);
+      };
+
+      const onAbort = () => finish(new Error('aborted'));
+      if (signal) {
+        if (signal.aborted) return finish(new Error('aborted'));
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      sock.setEncoding('utf8');
+      sock.on('error', (err) => finish(err));
+      sock.on('connect', () => {
+        const frame = JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
+        sock.write(frame);
+      });
+      sock.on('data', (chunk) => {
+        buf += chunk;
+        const nl = buf.indexOf('\n');
+        if (nl === -1) return;
+        const line = buf.slice(0, nl).trim();
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed && parsed.error) {
+            finish(new Error(parsed.error.message || 'rpc error'));
+          } else {
+            finish(null, parsed?.result);
+          }
+        } catch (err) {
+          finish(err);
+        }
+      });
+      sock.on('end', () => {
+        if (!settled) finish(new Error('socket closed'));
+      });
+    });
+  };
+}
+
+/**
+ * Connect a `Nexus` listener to a running Nexus daemon's numbered raw proxy stream
+ * (`proxy.raw_stream.read` RPC). Supports late readers catching up by `after` number.
+ * Never blocks model traffic and never throws.
+ */
+export function connectNexusRawStream(nexus, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const rpc = typeof opts.rpc === 'function'
+    ? opts.rpc
+    : createNexusIpcRpc({ socketPath: opts.socketPath, nexusHome: opts.nexusHome });
+  const waitMs = typeof opts.waitMs === 'number' && opts.waitMs >= 0 ? opts.waitMs : 2000;
+  const limit = typeof opts.limit === 'number' && opts.limit > 0 ? opts.limit : 256;
+  const retryDelayMs = typeof opts.retryDelayMs === 'number' && opts.retryDelayMs >= 0 ? opts.retryDelayMs : 150;
+  const onError = typeof opts.onError === 'function' ? opts.onError : undefined;
+
+  const consumer = createRawStreamConsumer(nexus, {
+    after: opts.after,
+    resolveCaller: opts.resolveCaller,
+    onGap: opts.onGap,
+    stop: opts.stop,
+  });
+
+  const controller = new AbortController();
+  const externalSignal = opts.signal;
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener('abort', () => controller.abort(), { once: true });
+  }
+
+  let cursor = typeof opts.after === 'number' && Number.isFinite(opts.after) ? opts.after : 0;
+
+  async function pullOnce(overrideWaitMs) {
+    const res = await rpc(
+      'proxy.raw_stream.read',
+      {
+        after: cursor,
+        waitMs: overrideWaitMs ?? waitMs,
+        limit,
+      },
+      controller.signal,
+    );
+    const records = Array.isArray(res?.records) ? res.records : [];
+    for (const rec of records) {
+      await consumer.feedRecord(rec);
+      if (typeof rec?.number === 'number' && rec.number > cursor) {
+        cursor = rec.number;
+      }
+    }
+    if (typeof res?.lastNumber === 'number' && res.lastNumber > cursor && records.length === 0) {
+      // Ring advanced past our cursor with no returned records only when empty; keep cursor monotonic.
+      cursor = Math.max(cursor, consumer.lastNumber);
+    }
+    return records.length;
+  }
+
+  const loop = (async () => {
+    while (!controller.signal.aborted) {
+      try {
+        await pullOnce();
+      } catch (err) {
+        if (controller.signal.aborted) break;
+        if (onError) {
+          try { onError(err); } catch {}
+        }
+        await new Promise((r) => setTimeout(r, retryDelayMs));
+      }
+    }
+  })();
+
+  return {
+    get lastNumber() {
+      return cursor;
+    },
+    pullOnce,
+    stop() {
+      controller.abort();
+    },
+    done: loop,
+  };
+}
+
+/**
+ * Connect a `Nexus` listener directly to a pass-through proxy's `GET /nexus/v1/stream`
+ * NDJSON endpoint (authenticated with `x-nexus-stream-proof` when `controlKey` is provided).
+ */
+export function connectProxyRawStream(nexus, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const baseUrl = String(opts.url || '').replace(/\/+$/, '');
+  const after = typeof opts.after === 'number' && Number.isFinite(opts.after) ? opts.after : 0;
+  const controlKey = opts.controlKey;
+  const consumer = createRawStreamConsumer(nexus, opts);
+  const controller = new AbortController();
+  if (opts.signal) {
+    if (opts.signal.aborted) controller.abort();
+    else opts.signal.addEventListener('abort', () => controller.abort(), { once: true });
+  }
+
+  const headers = {};
+  if (controlKey) {
+    const keyBuf = typeof controlKey === 'string'
+      ? Buffer.from(controlKey, controlKey.length === 64 ? 'hex' : 'utf8')
+      : Buffer.from(controlKey);
+    const ts = String(Date.now());
+    const mac = createHmac('sha256', keyBuf).update(ts).digest('hex');
+    headers['x-nexus-stream-proof'] = `${ts}.${mac}`;
+  }
+
+  const done = (async () => {
+    try {
+      const res = await fetch(`${baseUrl}/nexus/v1/stream?after=${after}`, {
+        headers,
+        signal: controller.signal,
+      });
+      if (!res.ok || !res.body) return;
+      await consumer.consume(res.body, controller.signal);
+    } catch {
+      // Never throw on disconnect/abort.
+    }
+  })();
+
+  return {
+    get lastNumber() {
+      return consumer.lastNumber;
+    },
+    stop() {
+      controller.abort();
+    },
+    done,
   };
 }

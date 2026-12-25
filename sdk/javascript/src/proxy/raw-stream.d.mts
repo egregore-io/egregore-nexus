@@ -88,6 +88,42 @@ export interface RawStreamConsumer {
   consume(stream: AsyncIterable<string | Uint8Array>, signal?: AbortSignal): Promise<void>;
 }
 
+export type NexusRpcFn = (method: string, params?: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>;
+
+export interface NexusRawStreamOptions extends RawStreamConsumerOptions {
+  nexusHome?: string;
+  socketPath?: string;
+  rpc?: NexusRpcFn;
+  waitMs?: number;
+  limit?: number;
+  retryDelayMs?: number;
+  signal?: AbortSignal;
+  onError?: (error: unknown) => void;
+}
+
+export interface NexusRawStreamHandle {
+  readonly lastNumber: number;
+  pullOnce(overrideWaitMs?: number): Promise<number>;
+  stop(): void;
+  readonly done: Promise<void>;
+}
+
+export interface ProxyRawStreamOptions extends RawStreamConsumerOptions {
+  url: string;
+  controlKey?: string | Uint8Array;
+  signal?: AbortSignal;
+}
+
+export interface ProxyRawStreamHandle {
+  readonly lastNumber: number;
+  stop(): void;
+  readonly done: Promise<void>;
+}
+
+export function createNexusIpcRpc(options?: { nexusHome?: string; socketPath?: string }): NexusRpcFn;
+export function connectNexusRawStream(nexus: Nexus, options?: NexusRawStreamOptions): NexusRawStreamHandle;
+export function connectProxyRawStream(nexus: Nexus, options: ProxyRawStreamOptions): ProxyRawStreamHandle;
+
 export interface NdjsonParser {
   push(chunk: string | Uint8Array): unknown[];
   end(): unknown[];
