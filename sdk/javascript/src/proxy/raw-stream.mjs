@@ -13,8 +13,8 @@
  * requests and answers as pieces arrive. Unknown encodings are handed on unchanged.
  */
 
-import { createHmac } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { createHmac, randomUUID } from 'node:crypto';
+import { existsSync, readFileSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { headerValue } from '../formats/format.mjs';
@@ -264,17 +264,112 @@ export function createRawStreamConsumer(nexus, options = {}) {
   };
 }
 
+const MAX_IPC_FRAME_BYTES = 16 * 1024 * 1024;
+
+function exchangeLengthPrefixed(endpointPath, bodyBuf, signal) {
+  return new Promise((resolve, reject) => {
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(bodyBuf.length, 0);
+    const sock = net.createConnection(endpointPath);
+    let settled = false;
+    const prefix = Buffer.alloc(4);
+    let used = 0;
+    let payload = null;
+
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (signal) signal.removeEventListener('abort', onAbort);
+      try { sock.destroy(); } catch {}
+      if (err) reject(err);
+      else resolve(val);
+    };
+
+    const onAbort = () => finish(new Error('aborted'));
+    if (signal) {
+      if (signal.aborted) return finish(new Error('aborted'));
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    sock.on('error', (err) => finish(err));
+    sock.on('close', () => {
+      if (!settled) finish(new Error('socket closed'));
+    });
+    sock.on('connect', () => {
+      sock.write(Buffer.concat([header, bodyBuf]));
+    });
+    sock.on('data', (chunk) => {
+      let buf = chunk;
+      if (!payload) {
+        const n = buf.copy(prefix, used);
+        used += n;
+        if (used < 4) return;
+        const size = prefix.readUInt32BE(0);
+        if (size === 0 || size > MAX_IPC_FRAME_BYTES) return finish(new Error('invalid IPC frame size'));
+        payload = Buffer.allocUnsafe(size);
+        used = 0;
+        buf = buf.subarray(n);
+      }
+      if (used + buf.length > payload.length) return finish(new Error('IPC frame overflow'));
+      used += buf.copy(payload, used);
+      if (used !== payload.length) return;
+      try {
+        finish(null, JSON.parse(payload.toString('utf8')));
+      } catch (err) {
+        finish(err);
+      }
+    });
+  });
+}
+
 /**
- * Minimal NDJSON JSON-RPC caller over a Nexus daemon Unix socket (`<nexusHome>/daemon.sock`).
+ * Local IPC RPC caller for a Nexus daemon.
+ * Automatically speaks Nexus's length-prefixed JSON protocol via `<nexusHome>/daemon-ipc-endpoint.json`
+ * (works on Linux Unix sockets and Windows named pipes `\\.\pipe\...`), with NDJSON fallback for
+ * custom `<socketPath>` test servers.
  */
 export function createNexusIpcRpc(options = {}) {
-  const socketPath =
-    typeof options.socketPath === 'string' && options.socketPath
-      ? options.socketPath
-      : path.join(String(options.nexusHome || ''), 'daemon.sock');
+  const nexusHome = typeof options.nexusHome === 'string' ? options.nexusHome : '';
+  const explicitSocket = typeof options.socketPath === 'string' && options.socketPath ? options.socketPath : '';
+  const callerName = typeof options.callerName === 'string' && options.callerName ? options.callerName : 'operator';
   let nextId = 1;
 
   return function rpc(method, params = {}, signal) {
+    const endpointFile = !explicitSocket && nexusHome ? path.join(nexusHome, 'daemon-ipc-endpoint.json') : '';
+    if (endpointFile && existsSync(endpointFile)) {
+      let ep;
+      try {
+        ep = JSON.parse(readFileSync(endpointFile, 'utf8'));
+      } catch (err) {
+        return Promise.reject(err);
+      }
+      const mode = method.endsWith('.read') || method.endsWith('.status') || method.endsWith('.list')
+        ? 'query'
+        : 'command';
+      const envelope = Buffer.from(JSON.stringify({
+        version: 1,
+        token: ep.token,
+        requestId: randomUUID(),
+        caller: {
+          name: callerName,
+          project: 'default',
+          sessionId: 'local-operator',
+          runtimeId: 'local-operator',
+          kind: 'human',
+          locality: 'local',
+          tier: 'admin',
+        },
+        call: { mode, method, params },
+      }), 'utf8');
+      return exchangeLengthPrefixed(ep.path, envelope, signal).then((resp) => {
+        if (resp && resp.error) {
+          throw new Error(resp.error.message || 'nexus ipc error');
+        }
+        return resp?.result;
+      });
+    }
+
+    const socketPath = explicitSocket || path.join(nexusHome, 'daemon.sock');
     return new Promise((resolve, reject) => {
       const id = nextId++;
       const sock = net.createConnection(socketPath);
