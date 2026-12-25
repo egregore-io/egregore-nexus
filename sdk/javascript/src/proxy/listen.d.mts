@@ -109,3 +109,5 @@ export declare class Nexus {
   exchange(ex: ExchangeOptions): ExchangeHandle;
   feed(frame: RawStreamFrame): void;
 }
+
+export * from './raw-stream.mjs';
