@@ -14,6 +14,7 @@
  */
 
 import { createHmac } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { headerValue } from '../formats/format.mjs';
@@ -325,12 +326,82 @@ export function createNexusIpcRpc(options = {}) {
 }
 
 /**
- * Connect a `Nexus` listener to a running Nexus daemon's numbered raw proxy stream
- * (`proxy.raw_stream.read` RPC). Supports late readers catching up by `after` number.
- * Never blocks model traffic and never throws.
+ * Connect a `Nexus` listener directly to Nexus's streaming Unix socket
+ * (`<nexusHome>/runtime/proxy-raw-stream.sock`), sending `{"after": N}\n` and
+ * consuming enriched NDJSON records as they stream with zero polling.
+ */
+export function connectNexusRawStreamSocket(nexus, options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
+  const socketPath =
+    typeof opts.socketPath === 'string' && opts.socketPath
+      ? opts.socketPath
+      : path.join(String(opts.nexusHome || ''), 'runtime', 'proxy-raw-stream.sock');
+  const after = typeof opts.after === 'number' && Number.isFinite(opts.after) ? opts.after : 0;
+  const consumer = createRawStreamConsumer(nexus, opts);
+  const controller = new AbortController();
+  if (opts.signal) {
+    if (opts.signal.aborted) controller.abort();
+    else opts.signal.addEventListener('abort', () => controller.abort(), { once: true });
+  }
+
+  let sock = null;
+  const done = new Promise((resolve) => {
+    if (controller.signal.aborted) return resolve();
+    sock = net.createConnection(socketPath);
+    const onAbort = () => {
+      try { sock?.destroy(); } catch {}
+    };
+    controller.signal.addEventListener('abort', onAbort, { once: true });
+
+    let chain = Promise.resolve();
+    sock.on('connect', () => {
+      try {
+        sock.write(JSON.stringify({ after }) + '\n');
+      } catch {}
+    });
+    sock.on('data', (chunk) => {
+      chain = chain.then(() => consumer.feedChunk(chunk)).catch(() => {});
+    });
+    const finish = () => {
+      controller.signal.removeEventListener('abort', onAbort);
+      chain.then(() => consumer.end()).catch(() => {}).finally(() => resolve());
+    };
+    sock.on('end', finish);
+    sock.on('close', finish);
+    sock.on('error', (err) => {
+      if (typeof opts.onError === 'function' && !controller.signal.aborted) {
+        try { opts.onError(err); } catch {}
+      }
+      finish();
+    });
+  });
+
+  return {
+    get lastNumber() {
+      return consumer.lastNumber;
+    },
+    stop() {
+      controller.abort();
+      try { sock?.destroy(); } catch {}
+    },
+    done,
+  };
+}
+
+/**
+ * Connect a `Nexus` listener to a running Nexus daemon's numbered raw proxy stream.
+ * Automatically uses `<nexusHome>/runtime/proxy-raw-stream.sock` when present (pure
+ * push NDJSON stream), or falls back to `proxy.raw_stream.read` over IPC RPC.
+ * Supports late readers catching up by `after` number. Never blocks model traffic and never throws.
  */
 export function connectNexusRawStream(nexus, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
+  if (!opts.rpc && !opts.socketPath && typeof opts.nexusHome === 'string' && opts.nexusHome) {
+    const streamSock = path.join(opts.nexusHome, 'runtime', 'proxy-raw-stream.sock');
+    if (existsSync(streamSock)) {
+      return connectNexusRawStreamSocket(nexus, { ...opts, socketPath: streamSock });
+    }
+  }
   const rpc = typeof opts.rpc === 'function'
     ? opts.rpc
     : createNexusIpcRpc({ socketPath: opts.socketPath, nexusHome: opts.nexusHome });
@@ -421,19 +492,21 @@ export function connectProxyRawStream(nexus, options = {}) {
     else opts.signal.addEventListener('abort', () => controller.abort(), { once: true });
   }
 
+  const pathAndQuery = `/nexus/v1/stream?after=${after}`;
   const headers = {};
   if (controlKey) {
     const keyBuf = typeof controlKey === 'string'
       ? Buffer.from(controlKey, controlKey.length === 64 ? 'hex' : 'utf8')
       : Buffer.from(controlKey);
     const ts = String(Date.now());
-    const mac = createHmac('sha256', keyBuf).update(ts).digest('hex');
+    const material = `nexus-proxy-stream\n${pathAndQuery}\n${ts}\n`;
+    const mac = createHmac('sha256', keyBuf).update(material).digest('hex');
     headers['x-nexus-stream-proof'] = `${ts}.${mac}`;
   }
 
   const done = (async () => {
     try {
-      const res = await fetch(`${baseUrl}/nexus/v1/stream?after=${after}`, {
+      const res = await fetch(`${baseUrl}${pathAndQuery}`, {
         headers,
         signal: controller.signal,
       });

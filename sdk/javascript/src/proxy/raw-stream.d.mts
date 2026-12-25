@@ -121,7 +121,8 @@ export interface ProxyRawStreamHandle {
 }
 
 export function createNexusIpcRpc(options?: { nexusHome?: string; socketPath?: string }): NexusRpcFn;
-export function connectNexusRawStream(nexus: Nexus, options?: NexusRawStreamOptions): NexusRawStreamHandle;
+export function connectNexusRawStreamSocket(nexus: Nexus, options?: NexusRawStreamOptions): ProxyRawStreamHandle;
+export function connectNexusRawStream(nexus: Nexus, options?: NexusRawStreamOptions): NexusRawStreamHandle | ProxyRawStreamHandle;
 export function connectProxyRawStream(nexus: Nexus, options: ProxyRawStreamOptions): ProxyRawStreamHandle;
 
 export interface NdjsonParser {

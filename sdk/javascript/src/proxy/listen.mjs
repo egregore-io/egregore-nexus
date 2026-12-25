@@ -264,6 +264,7 @@ export {
   createNdjsonParser,
   createRawStreamConsumer,
   connectNexusRawStream,
+  connectNexusRawStreamSocket,
   connectProxyRawStream,
   createNexusIpcRpc,
 } from './raw-stream.mjs';

@@ -351,7 +351,8 @@ test('connectProxyRawStream authenticates with x-nexus-stream-proof and decodes 
   const proxyServer = http.createServer((req, res) => {
     const proof = String(req.headers['x-nexus-stream-proof'] || '');
     const [ts, mac] = proof.split('.');
-    const expected = createHmac('sha256', Buffer.from(controlKey, 'hex')).update(ts || '').digest('hex');
+    const material = `nexus-proxy-stream\n${req.url}\n${ts || ''}\n`;
+    const expected = createHmac('sha256', Buffer.from(controlKey, 'hex')).update(material).digest('hex');
     verifiedProof = Boolean(ts && mac && mac === expected);
 
     res.writeHead(200, { 'content-type': 'application/x-ndjson' });
