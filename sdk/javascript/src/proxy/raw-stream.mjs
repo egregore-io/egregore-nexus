@@ -343,9 +343,6 @@ export function createNexusIpcRpc(options = {}) {
       } catch (err) {
         return Promise.reject(err);
       }
-      const mode = method.endsWith('.read') || method.endsWith('.status') || method.endsWith('.list')
-        ? 'query'
-        : 'command';
       const envelope = Buffer.from(JSON.stringify({
         version: 1,
         token: ep.token,
@@ -359,7 +356,7 @@ export function createNexusIpcRpc(options = {}) {
           locality: 'local',
           tier: 'admin',
         },
-        call: { mode, method, params },
+        call: { mode: 'query', method, params },
       }), 'utf8');
       return exchangeLengthPrefixed(ep.path, envelope, signal).then((resp) => {
         if (resp && resp.error) {
@@ -425,13 +422,38 @@ export function createNexusIpcRpc(options = {}) {
  * (`<nexusHome>/runtime/proxy-raw-stream.sock`), sending `{"after": N}\n` and
  * consuming enriched NDJSON records as they stream with zero polling.
  */
+function resolveRawStreamAddress(nexusHome, explicitSocket) {
+  if (typeof explicitSocket === 'string' && explicitSocket) return explicitSocket;
+  if (!nexusHome) return '';
+  const manifestPath = path.join(nexusHome, 'runtime', 'proxy-raw-stream-endpoint.json');
+  if (existsSync(manifestPath)) {
+    try {
+      const m = JSON.parse(readFileSync(manifestPath, 'utf8'));
+      if (typeof m?.address === 'string' && m.address) return m.address;
+    } catch {}
+  }
+  const sockPath = path.join(nexusHome, 'runtime', 'proxy-raw-stream.sock');
+  return existsSync(sockPath) ? sockPath : '';
+}
+
 export function connectNexusRawStreamSocket(nexus, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
+  const nexusHome = typeof opts.nexusHome === 'string' ? opts.nexusHome : '';
   const socketPath =
-    typeof opts.socketPath === 'string' && opts.socketPath
-      ? opts.socketPath
-      : path.join(String(opts.nexusHome || ''), 'runtime', 'proxy-raw-stream.sock');
+    resolveRawStreamAddress(nexusHome, opts.socketPath)
+    || path.join(nexusHome, 'runtime', 'proxy-raw-stream.sock');
   const after = typeof opts.after === 'number' && Number.isFinite(opts.after) ? opts.after : 0;
+  let token = typeof opts.token === 'string' && opts.token ? opts.token : undefined;
+  const pluginToken = typeof opts.pluginToken === 'string' && opts.pluginToken ? opts.pluginToken : undefined;
+  if (!token && !pluginToken && nexusHome) {
+    const endpointFile = path.join(nexusHome, 'daemon-ipc-endpoint.json');
+    if (existsSync(endpointFile)) {
+      try {
+        const ep = JSON.parse(readFileSync(endpointFile, 'utf8'));
+        if (typeof ep?.token === 'string' && ep.token) token = ep.token;
+      } catch {}
+    }
+  }
   const consumer = createRawStreamConsumer(nexus, opts);
   const controller = new AbortController();
   if (opts.signal) {
@@ -451,7 +473,10 @@ export function connectNexusRawStreamSocket(nexus, options = {}) {
     let chain = Promise.resolve();
     sock.on('connect', () => {
       try {
-        sock.write(JSON.stringify({ after }) + '\n');
+        const handshake = { after };
+        if (pluginToken) handshake.pluginToken = pluginToken;
+        else if (token) handshake.token = token;
+        sock.write(JSON.stringify(handshake) + '\n');
       } catch {}
     });
     sock.on('data', (chunk) => {
@@ -492,9 +517,9 @@ export function connectNexusRawStreamSocket(nexus, options = {}) {
 export function connectNexusRawStream(nexus, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   if (!opts.rpc && !opts.socketPath && typeof opts.nexusHome === 'string' && opts.nexusHome) {
-    const streamSock = path.join(opts.nexusHome, 'runtime', 'proxy-raw-stream.sock');
-    if (existsSync(streamSock)) {
-      return connectNexusRawStreamSocket(nexus, { ...opts, socketPath: streamSock });
+    const streamAddr = resolveRawStreamAddress(opts.nexusHome, '');
+    if (streamAddr) {
+      return connectNexusRawStreamSocket(nexus, { ...opts, socketPath: streamAddr });
     }
   }
   const rpc = typeof opts.rpc === 'function'
@@ -587,7 +612,10 @@ export function connectProxyRawStream(nexus, options = {}) {
     else opts.signal.addEventListener('abort', () => controller.abort(), { once: true });
   }
 
-  const pathAndQuery = `/nexus/v1/stream?after=${after}`;
+  const run = typeof opts.run === 'string' && opts.run ? opts.run : '';
+  const pathAndQuery = run
+    ? `/nexus/v1/stream?after=${after}&run=${encodeURIComponent(run)}`
+    : `/nexus/v1/stream?after=${after}`;
   const headers = {};
   if (controlKey) {
     const keyBuf = typeof controlKey === 'string'
@@ -599,6 +627,7 @@ export function connectProxyRawStream(nexus, options = {}) {
     headers['x-nexus-stream-proof'] = `${ts}.${mac}`;
   }
 
+  let instanceId = null;
   const done = (async () => {
     try {
       const res = await fetch(`${baseUrl}${pathAndQuery}`, {
@@ -606,6 +635,8 @@ export function connectProxyRawStream(nexus, options = {}) {
         signal: controller.signal,
       });
       if (!res.ok || !res.body) return;
+      const headerRun = res.headers.get('x-nexus-stream-instance');
+      if (headerRun) instanceId = headerRun;
       await consumer.consume(res.body, controller.signal);
     } catch {
       // Never throw on disconnect/abort.
@@ -615,6 +646,9 @@ export function connectProxyRawStream(nexus, options = {}) {
   return {
     get lastNumber() {
       return consumer.lastNumber;
+    },
+    get instanceId() {
+      return instanceId;
     },
     stop() {
       controller.abort();
