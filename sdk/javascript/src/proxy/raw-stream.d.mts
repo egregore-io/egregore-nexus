@@ -82,15 +82,10 @@ export interface RawStreamConsumerOptions {
 
 export interface RawStreamConsumer {
   readonly lastNumber: number;
-  feedRecord(record: RawProxyRecord): void;
-  feedChunk(chunk: string | Uint8Array): void;
-  end(): void;
+  feedRecord(record: RawProxyRecord): Promise<void>;
+  feedChunk(chunk: string | Uint8Array): Promise<void>;
+  end(): Promise<void>;
   consume(stream: AsyncIterable<string | Uint8Array>, signal?: AbortSignal): Promise<void>;
-}
-
-export interface BodyDecoder {
-  push(bytes: Uint8Array): Uint8Array;
-  end(): Uint8Array;
 }
 
 export interface NdjsonParser {
@@ -98,7 +93,6 @@ export interface NdjsonParser {
   end(): unknown[];
 }
 
-export declare function createBodyDecoder(contentEncoding?: string): BodyDecoder;
 export declare function createNdjsonParser(): NdjsonParser;
 export declare function createRawStreamConsumer(
   nexus: Nexus,

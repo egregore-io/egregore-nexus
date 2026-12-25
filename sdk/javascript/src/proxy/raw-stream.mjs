@@ -9,19 +9,12 @@
  *  - `{ kind: "end", number, exchangeId, bindingId?, ts?, ok?, status?, reason? }`
  *  - `{ kind: "gap", oldestAvailable, requestedAfter }`
  *
- * Transparently inflates `gzip`, `x-gzip`, `deflate`, and `br` response bodies
- * per `response_head` `content-encoding` without ever throwing.
+ * Transparently streams `gzip`, `x-gzip`, `deflate`, `br`, and `zstd` for BOTH
+ * requests and answers as pieces arrive. Unknown encodings are handed on unchanged.
  */
 
-import {
-  brotliDecompressSync,
-  createBrotliDecompress,
-  createGunzip,
-  createInflate,
-  gunzipSync,
-  inflateSync,
-} from 'node:zlib';
 import { headerValue } from '../formats/format.mjs';
+import { createStreamDecoder } from '../shape/codec.mjs';
 
 function toBytes(data) {
   if (data instanceof Uint8Array) return data;
@@ -34,81 +27,6 @@ function toBytes(data) {
     }
   }
   return new Uint8Array(0);
-}
-
-/**
- * Synchronous incremental decompressor for `gzip` / `x-gzip` / `deflate` / `br`.
- * Falls back to pass-through on unknown encodings and never throws on corrupt bytes.
- */
-export function createBodyDecoder(contentEncoding) {
-  const enc = typeof contentEncoding === 'string' ? contentEncoding.trim().toLowerCase() : '';
-  if (!enc || enc === 'identity') {
-    return {
-      push: (bytes) => bytes,
-      end: () => new Uint8Array(0),
-    };
-  }
-
-  // Use Node's streaming zlib transform with synchronous flush where possible,
-  // plus buffered whole-body fallback if a single chunk is fed.
-  let broken = false;
-  const chunks = [];
-  let stream = null;
-  try {
-    if (enc === 'gzip' || enc === 'x-gzip') stream = createGunzip();
-    else if (enc === 'deflate') stream = createInflate();
-    else if (enc === 'br') stream = createBrotliDecompress();
-  } catch {
-    broken = true;
-  }
-
-  if (!stream || broken) {
-    return {
-      push: (bytes) => (enc === 'gzip' || enc === 'x-gzip' || enc === 'deflate' || enc === 'br' ? new Uint8Array(0) : bytes),
-      end: () => new Uint8Array(0),
-    };
-  }
-
-  // Buffer raw bytes and decompress cleanly on flush/end for guaranteed synchronous
-  // delivery in `feedRecord`, while also supporting streaming chunk-by-chunk gzip/br.
-  const rawParts = [];
-  let totalRaw = 0;
-
-  function tryDecompress(buf) {
-    try {
-      if (enc === 'gzip' || enc === 'x-gzip') return gunzipSync(buf);
-      if (enc === 'deflate') return inflateSync(buf);
-      if (enc === 'br') return brotliDecompressSync(buf);
-    } catch {
-      return null;
-    }
-    return buf;
-  }
-
-  // Suppress unused stream reference cleanly
-  stream.destroy();
-
-  return {
-    push(bytes) {
-      if (broken || !bytes || bytes.byteLength === 0) return new Uint8Array(0);
-      rawParts.push(bytes);
-      totalRaw += bytes.byteLength;
-      return new Uint8Array(0);
-    },
-    end() {
-      if (broken || totalRaw === 0) return new Uint8Array(0);
-      const joined = Buffer.concat(rawParts, totalRaw);
-      rawParts.length = 0;
-      totalRaw = 0;
-      const out = tryDecompress(joined);
-      if (!out) {
-        broken = true;
-        return new Uint8Array(0);
-      }
-      chunks.length = 0;
-      return out;
-    },
-  };
 }
 
 /**
@@ -173,7 +91,7 @@ export function createNdjsonParser() {
 /**
  * Attach a raw pass-through proxy stream consumer to a `Nexus` instance.
  * Tracks monotonic `lastNumber`, handles `start`/`request_piece`/`response_head`/`response_piece`/`end`/`gap`,
- * and decodes compressed response bodies automatically.
+ * and decodes `gzip`/`deflate`/`br`/`zstd` for both requests and responses as pieces arrive.
  */
 export function createRawStreamConsumer(nexus, options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
@@ -190,7 +108,7 @@ export function createRawStreamConsumer(nexus, options = {}) {
     }
   }
 
-  function feedRecord(rec) {
+  async function feedRecord(rec) {
     if (!rec || typeof rec !== 'object') return;
     if (rec.kind === 'gap') {
       if (onGap) {
@@ -233,12 +151,17 @@ export function createRawStreamConsumer(nexus, options = {}) {
           stop: onStopForExchange ? (refusal) => onStopForExchange(id, refusal) : undefined,
         });
         const reqEnc = headerValue(rec.headers, 'content-encoding') ?? '';
+        const reqParts = [];
+        const reqDecoder = createStreamDecoder(reqEnc, (decoded) => {
+          if (decoded.byteLength > 0) reqParts.push(decoded);
+        });
         exchanges.set(id, {
           handle,
-          reqDecoder: createBodyDecoder(reqEnc),
-          reqParts: [],
-          respDecoder: createBodyDecoder(''),
-          respHeadersSeen: false,
+          reqDecoder,
+          reqParts,
+          respDecoder: createStreamDecoder('', (decoded, n) => {
+            handle.piece(n, decoded);
+          }),
         });
         break;
       }
@@ -246,18 +169,14 @@ export function createRawStreamConsumer(nexus, options = {}) {
       case 'request_piece': {
         const st = exchanges.get(id);
         if (!st) return;
-        const bytes = toBytes(rec.data);
-        const decoded = st.reqDecoder.push(bytes);
-        if (decoded.byteLength > 0) st.reqParts.push(decoded);
+        await st.reqDecoder.push(toBytes(rec.data), num);
         break;
       }
 
       case 'response_head': {
         const st = exchanges.get(id);
         if (!st) return;
-        // Flush any buffered request body into begin() so request messages are emitted.
-        const reqTail = st.reqDecoder.end();
-        if (reqTail.byteLength > 0) st.reqParts.push(reqTail);
+        await st.reqDecoder.end(num);
         let requestBody;
         if (st.reqParts.length > 0) {
           const joined = Buffer.concat(st.reqParts);
@@ -269,8 +188,9 @@ export function createRawStreamConsumer(nexus, options = {}) {
           }
         }
         const respEnc = headerValue(rec.headers, 'content-encoding') ?? '';
-        st.respDecoder = createBodyDecoder(respEnc);
-        st.respHeadersSeen = true;
+        st.respDecoder = createStreamDecoder(respEnc, (decoded, n) => {
+          st.handle.piece(n, decoded);
+        });
         st.handle.begin(num, {
           status: rec.status,
           headers: rec.headers,
@@ -282,21 +202,14 @@ export function createRawStreamConsumer(nexus, options = {}) {
       case 'response_piece': {
         const st = exchanges.get(id);
         if (!st) return;
-        const bytes = toBytes(rec.data);
-        const decoded = st.respDecoder.push(bytes);
-        if (decoded.byteLength > 0) {
-          st.handle.piece(num, decoded);
-        }
+        await st.respDecoder.push(toBytes(rec.data), num);
         break;
       }
 
       case 'end': {
         const st = exchanges.get(id);
         if (!st) return;
-        const tail = st.respDecoder.end();
-        if (tail.byteLength > 0) {
-          st.handle.piece(num, tail);
-        }
+        await st.respDecoder.end(num);
         st.handle.end(num);
         exchanges.delete(id);
         break;
@@ -314,14 +227,14 @@ export function createRawStreamConsumer(nexus, options = {}) {
       return lastNumber;
     },
     feedRecord,
-    feedChunk(chunk) {
+    async feedChunk(chunk) {
       for (const rec of ndjson.push(chunk)) {
-        feedRecord(rec);
+        await feedRecord(rec);
       }
     },
-    end() {
+    async end() {
       for (const rec of ndjson.end()) {
-        feedRecord(rec);
+        await feedRecord(rec);
       }
     },
     /** Consume any async iterable of string/Uint8Array NDJSON chunks (e.g. HTTP/socket stream). */
@@ -330,11 +243,11 @@ export function createRawStreamConsumer(nexus, options = {}) {
         for await (const chunk of stream) {
           if (signal?.aborted) break;
           for (const rec of ndjson.push(chunk)) {
-            feedRecord(rec);
+            await feedRecord(rec);
           }
         }
         for (const rec of ndjson.end()) {
-          feedRecord(rec);
+          await feedRecord(rec);
         }
       } catch {
         // Never throw from a broken reader stream.

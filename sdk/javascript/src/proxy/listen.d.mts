@@ -111,3 +111,4 @@ export declare class Nexus {
 }
 
 export * from './raw-stream.mjs';
+export * from '../shape/codec.mjs';

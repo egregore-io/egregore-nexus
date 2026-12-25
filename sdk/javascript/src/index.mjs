@@ -375,7 +375,12 @@ export {
   google,
   findHarnessTools,
   toolHasRole,
-  createBodyDecoder,
   createNdjsonParser,
   createRawStreamConsumer,
+  SUPPORTED_ENCODINGS,
+  normalizeEncoding,
+  createStreamDecoder,
+  decodeBody,
+  encodeBody,
+  encodeModifiedRequest,
 } from './proxy/listen.mjs';

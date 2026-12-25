@@ -73,10 +73,10 @@ test('raw stream consumer reads 5-kind NDJSON with base64 chunks, gzip/br decodi
   // Also test brotli response decoding on OpenAI Responses
   const brSse = 'data: {"type":"response.output_text.delta","delta":"Brotli ok"}\n\n';
   const br = brotliCompressSync(Buffer.from(brSse, 'utf8'));
-  consumer.feedRecord({ kind: 'start', number: 16, exchangeId: 'ex_2', path: '/backend-api/codex/responses', caller: { program: 'hermes' } });
-  consumer.feedRecord({ kind: 'response_head', number: 17, exchangeId: 'ex_2', status: 200, headers: [['content-encoding', 'br']] });
-  consumer.feedRecord({ kind: 'response_piece', number: 18, exchangeId: 'ex_2', data: br.toString('base64') });
-  consumer.feedRecord({ kind: 'end', number: 19, exchangeId: 'ex_2', ok: true, status: 200 });
+  await consumer.feedRecord({ kind: 'start', number: 16, exchangeId: 'ex_2', path: '/backend-api/codex/responses', caller: { program: 'hermes' } });
+  await consumer.feedRecord({ kind: 'response_head', number: 17, exchangeId: 'ex_2', status: 200, headers: [['content-encoding', 'br']] });
+  await consumer.feedRecord({ kind: 'response_piece', number: 18, exchangeId: 'ex_2', data: br.toString('base64') });
+  await consumer.feedRecord({ kind: 'end', number: 19, exchangeId: 'ex_2', ok: true, status: 200 });
 
   assert.equal(consumer.lastNumber, 19);
   assert.ok(seen.includes('text:hermes:Brotli ok'));

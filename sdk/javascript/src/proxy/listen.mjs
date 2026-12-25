@@ -244,4 +244,12 @@ export { anthropic } from '../formats/anthropic/index.mjs';
 export { openai } from '../formats/openai/index.mjs';
 export { google } from '../formats/google/index.mjs';
 export { DEFAULT_HARNESSES, findHarnessTools, toolHasRole } from '../harnesses/index.mjs';
-export { createBodyDecoder, createNdjsonParser, createRawStreamConsumer } from './raw-stream.mjs';
+export { createNdjsonParser, createRawStreamConsumer } from './raw-stream.mjs';
+export {
+  SUPPORTED_ENCODINGS,
+  normalizeEncoding,
+  createStreamDecoder,
+  decodeBody,
+  encodeBody,
+  encodeModifiedRequest,
+} from '../shape/codec.mjs';
