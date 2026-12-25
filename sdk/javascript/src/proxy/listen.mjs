@@ -1,0 +1,246 @@
+/** Proxy stream listener: one shape across all formats and programs. Never throws. */
+
+import { makeEvent, normalizeCaller } from '../shape/events.mjs';
+import { errorKindFromStatus } from '../formats/format.mjs';
+import { anthropic } from '../formats/anthropic/index.mjs';
+import { openai } from '../formats/openai/index.mjs';
+import { google } from '../formats/google/index.mjs';
+import { DEFAULT_HARNESSES, toolHasRole } from '../harnesses/index.mjs';
+
+export const DEFAULT_FORMATS = Object.freeze([anthropic, openai, google]);
+
+const TOOL_ROLE_EVENTS = Object.freeze([
+  ['subagent', 'subagentStart'],
+  ['shell', 'shellCall'],
+  ['edit', 'editCall'],
+]);
+
+function genericRefusal(reason, status = 403) {
+  return {
+    status,
+    body: { error: { message: typeof reason === 'string' ? reason : String(reason ?? '') } },
+  };
+}
+
+export class Nexus {
+  #listeners = [];
+  #formats;
+  #harnesses;
+  #labels = {};
+  #activeExchanges = new Map();
+
+  constructor(options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    this.#formats = Array.isArray(opts.formats) ? [...opts.formats] : [...DEFAULT_FORMATS];
+    this.#harnesses = opts.harnesses && typeof opts.harnesses === 'object'
+      ? { ...DEFAULT_HARNESSES, ...opts.harnesses }
+      : { ...DEFAULT_HARNESSES };
+    if (opts.labels && typeof opts.labels === 'object') {
+      for (const [k, v] of Object.entries(opts.labels)) {
+        if (typeof k === 'string' && k && typeof v === 'string') this.#labels[k] = v;
+      }
+    }
+  }
+
+  /** Register a listener for any one-shape event or tool-role event. */
+  on(name, run) {
+    if (typeof name === 'string' && typeof run === 'function') {
+      this.#listeners.push({ name, run });
+    }
+    return this;
+  }
+
+  /** Scope listeners to a single agent program (case-insensitive). */
+  for(program) {
+    const target = typeof program === 'string' ? program.trim().toLowerCase() : '';
+    const scope = {
+      on: (name, run) => {
+        if (typeof name === 'string' && typeof run === 'function') {
+          this.#listeners.push({ name, program: target, run });
+        }
+        return scope;
+      },
+    };
+    return scope;
+  }
+
+  /** Attach a caller-defined label to every event emitted by this listener. */
+  label(name, value) {
+    if (typeof name === 'string' && name.length > 0 && typeof value === 'string') {
+      this.#labels[name] = value;
+    }
+    return this;
+  }
+
+  /**
+   * Open one request/answer exchange.
+   * Returns a callable `next(number, chunk)` with `.begin()`, `.piece()`, `.end()`, and `.label()`.
+   */
+  exchange(ex) {
+    const info = ex && typeof ex === 'object' ? ex : {};
+    const path = typeof info.path === 'string' ? info.path : '';
+    const exchangeLabels = {};
+    const format = this.#formats.find((f) => {
+      try { return Boolean(f && typeof f.speaks === 'function' && f.speaks(path)); } catch { return false; }
+    });
+    const read = format ? format.reader() : () => [{ kind: 'unknown' }];
+    const onStop = typeof info.stop === 'function' ? info.stop : () => {};
+
+    const currentCaller = () => normalizeCaller(
+      info.caller,
+      { ...this.#labels, ...(info.caller?.labels ?? {}), ...exchangeLabels },
+    );
+
+    const stopWith = (reason) => {
+      try {
+        const refusal = format && typeof format.refuse === 'function'
+          ? format.refuse(reason)
+          : genericRefusal(reason);
+        onStop(refusal);
+      } catch {
+        // Never throw from stop().
+      }
+    };
+
+    const emitBareList = (list, number, original) => {
+      const caller = currentCaller();
+      for (const bare of list) {
+        const event = makeEvent(bare, {
+          number,
+          caller,
+          original,
+          stop: stopWith,
+        });
+        this.#tell(event.kind, event);
+        if (event.kind === 'toolCall') {
+          for (const [role, derivedName] of TOOL_ROLE_EVENTS) {
+            if (toolHasRole(caller.program, event.tool, role, this.#harnesses)) {
+              this.#tell(derivedName, event);
+            }
+          }
+        }
+      }
+    };
+
+    const feedPiece = (number, payload) => {
+      let found;
+      try {
+        found = read(payload);
+      } catch {
+        found = [{ kind: 'unknown' }];
+      }
+      if (!Array.isArray(found)) found = [{ kind: 'unknown' }];
+      emitBareList(found, number, payload);
+    };
+
+    feedPiece.begin = (number, meta = {}) => {
+      const m = meta && typeof meta === 'object' ? meta : {};
+      if (m.headers && format && typeof format.limitsFromHeaders === 'function') {
+        try {
+          const limits = format.limitsFromHeaders(m.headers);
+          if (Array.isArray(limits) && limits.length > 0) {
+            emitBareList(limits, number, m.headers);
+          }
+        } catch {
+          // Never throw on header parsing.
+        }
+      }
+      if (typeof m.status === 'number' && m.status >= 400) {
+        const errorKind = errorKindFromStatus(m.status);
+        emitBareList(
+          [{ kind: 'error', reason: `HTTP ${m.status}`, status: m.status, ...(errorKind ? { errorKind } : {}) }],
+          number,
+          m,
+        );
+      }
+      if (m.requestBody !== undefined) {
+        feedPiece(number, m.requestBody);
+      }
+    };
+
+    feedPiece.piece = (number, chunk) => {
+      feedPiece(number, chunk);
+    };
+
+    feedPiece.end = (number) => {
+      if (typeof read.end !== 'function') return;
+      let tail;
+      try {
+        tail = read.end();
+      } catch {
+        tail = [];
+      }
+      if (Array.isArray(tail) && tail.length > 0) {
+        emitBareList(tail, number, null);
+      }
+    };
+
+    feedPiece.label = (name, value) => {
+      if (typeof name === 'string' && name.length > 0 && typeof value === 'string') {
+        exchangeLabels[name] = value;
+      }
+      return feedPiece;
+    };
+
+    return feedPiece;
+  }
+
+  /**
+   * Feed a raw numbered proxy stream frame:
+   * - `{ kind: "begin", exchangeId, path, caller, number, status?, headers?, requestBody?, stop? }`
+   * - `{ kind: "piece", exchangeId, number, chunk }`
+   * - `{ kind: "end", exchangeId, number }`
+   */
+  feed(frame) {
+    if (!frame || typeof frame !== 'object') return;
+    const id = typeof frame.exchangeId === 'string' && frame.exchangeId ? frame.exchangeId : 'default';
+    const num = typeof frame.number === 'number' ? frame.number : 0;
+    if (frame.kind === 'begin') {
+      const ex = this.exchange({ path: frame.path, caller: frame.caller, stop: frame.stop });
+      this.#activeExchanges.set(id, ex);
+      ex.begin(num, frame);
+      return;
+    }
+    if (frame.kind === 'piece') {
+      let ex = this.#activeExchanges.get(id);
+      if (!ex) {
+        ex = this.exchange({ path: frame.path, caller: frame.caller, stop: frame.stop });
+        this.#activeExchanges.set(id, ex);
+      }
+      ex.piece(num, frame.chunk ?? frame.payload);
+      return;
+    }
+    if (frame.kind === 'end') {
+      const ex = this.#activeExchanges.get(id);
+      if (ex) {
+        ex.end(num);
+        this.#activeExchanges.delete(id);
+      }
+    }
+  }
+
+  #tell(name, event) {
+    const prog = event.caller.program.toLowerCase();
+    for (const listener of this.#listeners) {
+      if (listener.name !== name) continue;
+      if (listener.program && listener.program !== prog) continue;
+      try {
+        listener.run(event);
+      } catch {
+        // A listener fault never breaks the stream or other listeners.
+      }
+    }
+  }
+}
+
+export {
+  EVENT_KINDS,
+  UNKNOWN,
+  makeEvent,
+  normalizeCaller,
+} from '../shape/events.mjs';
+export { createStreamFramer, safeJson } from '../shape/sse.mjs';
+export { anthropic } from '../formats/anthropic/index.mjs';
+export { openai } from '../formats/openai/index.mjs';
+export { google } from '../formats/google/index.mjs';
+export { DEFAULT_HARNESSES, findHarnessTools, toolHasRole } from '../harnesses/index.mjs';

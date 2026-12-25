@@ -1,0 +1,111 @@
+import type {
+  Event,
+  Kind,
+  PartialCaller,
+  ToolCallEvent,
+} from '../shape/events.mjs';
+import type { Format, HeaderSource } from '../formats/format.mjs';
+import type { HarnessTable } from '../harnesses/index.mjs';
+
+export {
+  EVENT_KINDS,
+  UNKNOWN,
+  makeEvent,
+  normalizeCaller,
+  type Bare,
+  type Caller,
+  type CommonEvent,
+  type ErrorEvent,
+  type Event,
+  type EventMeta,
+  type Kind,
+  type LimitEvent,
+  type LimitWindow,
+  type MessageEvent,
+  type PartialCaller,
+  type TextEvent,
+  type ThinkingEvent,
+  type ToolCallEvent,
+  type UnknownEvent,
+  type UsageEvent,
+} from '../shape/events.mjs';
+export { createStreamFramer, safeJson, type FramedPayload, type StreamFramer } from '../shape/sse.mjs';
+export type { Format, FormatConfig, FormatReader, HeaderSource } from '../formats/format.mjs';
+export { anthropic } from '../formats/anthropic/index.mjs';
+export { openai } from '../formats/openai/index.mjs';
+export { google } from '../formats/google/index.mjs';
+export {
+  DEFAULT_HARNESSES,
+  findHarnessTools,
+  toolHasRole,
+  type HarnessTable,
+  type HarnessTools,
+} from '../harnesses/index.mjs';
+
+export declare const DEFAULT_FORMATS: readonly Format[];
+
+export type EventMap = {
+  [K in Kind]: Extract<Event, { kind: K }>;
+} & {
+  subagentStart: ToolCallEvent;
+  shellCall: ToolCallEvent;
+  editCall: ToolCallEvent;
+};
+
+export interface Refusal {
+  status: number;
+  body: unknown;
+}
+
+export interface ExchangeOptions {
+  path: string;
+  caller?: PartialCaller;
+  stop?: (refusal: Refusal) => void;
+}
+
+export interface BeginMeta {
+  status?: number;
+  headers?: HeaderSource;
+  requestBody?: unknown;
+}
+
+export interface ExchangeHandle {
+  (number: number, payload: unknown): void;
+  begin(number: number, meta?: BeginMeta): void;
+  piece(number: number, chunk: unknown): void;
+  end(number: number): void;
+  label(name: string, value: string): ExchangeHandle;
+}
+
+export interface RawStreamFrame {
+  kind: 'begin' | 'piece' | 'end';
+  exchangeId?: string;
+  number: number;
+  path?: string;
+  caller?: PartialCaller;
+  status?: number;
+  headers?: HeaderSource;
+  requestBody?: unknown;
+  chunk?: unknown;
+  payload?: unknown;
+  stop?: (refusal: Refusal) => void;
+}
+
+export interface NexusOptions {
+  formats?: Format[];
+  harnesses?: HarnessTable;
+  labels?: Record<string, string>;
+}
+
+export interface ScopedListener {
+  on<N extends keyof EventMap>(name: N, run: (event: EventMap[N]) => void): ScopedListener;
+}
+
+export declare class Nexus {
+  constructor(options?: NexusOptions);
+  on<N extends keyof EventMap>(name: N, run: (event: EventMap[N]) => void): this;
+  for(program: string): ScopedListener;
+  label(name: string, value: string): this;
+  exchange(ex: ExchangeOptions): ExchangeHandle;
+  feed(frame: RawStreamFrame): void;
+}

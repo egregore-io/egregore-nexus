@@ -359,3 +359,20 @@ export {
   normalizeProviderRefusalEvent,
   parseResetDelayMs,
 } from './provider-limit-recovery.mjs';
+
+export {
+  Nexus,
+  DEFAULT_FORMATS,
+  DEFAULT_HARNESSES,
+  EVENT_KINDS,
+  UNKNOWN,
+  makeEvent,
+  normalizeCaller,
+  createStreamFramer,
+  safeJson,
+  anthropic,
+  openai,
+  google,
+  findHarnessTools,
+  toolHasRole,
+} from './proxy/listen.mjs';
