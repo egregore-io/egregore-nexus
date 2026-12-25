@@ -96,6 +96,7 @@ export function createStreamDecoder(contentEncoding, onPiece, options = {}) {
         const done = () => {
           if (settled) return;
           settled = true;
+          stream.off('error', done);
           resolve();
         };
         stream.once('error', done);
@@ -126,6 +127,7 @@ export function createStreamDecoder(contentEncoding, onPiece, options = {}) {
         const done = () => {
           if (settled) return;
           settled = true;
+          stream.off('error', done);
           resolve();
         };
         stream.once('end', done);
