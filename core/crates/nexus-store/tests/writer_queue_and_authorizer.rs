@@ -2095,3 +2095,44 @@ async fn wal_checkpoint_after_pooled_read_on_plain_store_fixture_diagnostics() {
     );
     assert_eq!(ckpt_frames, log_frames);
 }
+
+#[test]
+fn standard_plugin_read_taking_one_second_succeeds_under_default_deadline() {
+    assert_eq!(nexus_store::plugin_db::DEFAULT_READ_DEADLINE_MS, 2000);
+    assert_eq!(
+        nexus_store::plugin_db::DEFAULT_READ_DEADLINE_MS_PRIVILEGED,
+        2000
+    );
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .expect("build runtime");
+    rt.block_on(async {
+        let dir = TempDir::new("slow-default-read");
+        let db_path = dir.path().join("nexus.db");
+        let _daemon = DaemonStore::open(db_path.to_str().unwrap())
+            .await
+            .expect("open daemon store");
+        let engine = PluginDbEngine::open(&db_path).expect("open plugin db engine");
+        let tok = engine
+            .issue_credential(make_policy("proxy", "proxy_"))
+            .expect("issue standard credential");
+
+        // Occupy the sole blocking thread for 1s before the standard read executes.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = entered_tx.send(());
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+        });
+        entered_rx.recv().expect("blocker entered worker");
+
+        let res = engine
+            .plugin_query(&tok, SqlStatement::new("SELECT 42", vec![]), None)
+            .await
+            .expect("1s delayed standard read must succeed under 5000ms default deadline");
+        blocker.await.expect("blocker finished");
+        assert_eq!(res.rows[0][0], json!(42));
+    });
+}

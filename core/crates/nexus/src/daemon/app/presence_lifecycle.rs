@@ -111,6 +111,21 @@ impl AppState {
                 async {
                     st.reconcile_purged_agent_orphans_once().await?;
                     st.restore_runtime_identity_sessions_once().await?;
+                    if std::env::var("NEXUS_BUNDLED_PLUGINS_AUTO_REGISTER")
+                        .ok()
+                        .as_deref()
+                        != Some("0")
+                    {
+                        if let Err(err) = crate::cli::plugin_registry::ensure_installed_gateway_plugin_registered(
+                            st.nexus_home_path(),
+                        ) {
+                            tracing::warn!(
+                                target: "nexus::boot",
+                                error = %err.message,
+                                "pre-IPC gateway plugin refresh encountered an error"
+                            );
+                        }
+                    }
                     if let Err(err) = st.plugin_manager.boot_reconcile_without_migrations().await {
                         tracing::warn!(
                             target: "nexus::boot",

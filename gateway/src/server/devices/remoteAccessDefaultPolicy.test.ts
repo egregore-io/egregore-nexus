@@ -273,6 +273,37 @@ describe("remote access default relay policy and chosenAt semantics", () => {
     expect(migratedPolicy.chosenAt).toBe(1700000123000);
   });
 
+  it("falls back cleanly when the daemon IPC reports a table-qualified missing chosen_at column", async () => {
+    let calls = 0;
+    const fakeDb = {
+      execute: async (stmt: string | { sql: string }) => {
+        calls += 1;
+        const sql = typeof stmt === "string" ? stmt : stmt.sql;
+        if (calls === 1 && sql.includes("chosen_at")) {
+          throw new Error("no such column: g.chosen_at");
+        }
+        return {
+          rows: [
+            {
+              enabled: 0,
+              carrier_mode: "direct",
+              public_url: "https://upgraded.example.test",
+              relay_url: null,
+              relay_consent_at: null,
+              relay_consent_host: null,
+              policy_revision: 2,
+              updated_at: 1700000123000,
+            },
+          ],
+        };
+      },
+    };
+    const policy = await readRemoteAccessPolicy(fakeDb as any);
+    expect(calls).toBe(2);
+    expect(policy.publicUrl).toBe("https://upgraded.example.test");
+    expect(policy.chosenAt).toBe(1700000123000);
+  });
+
   it("never records hostless relay consent when relayUrl is null and reads saved policies even when unused default relay env is invalid", async () => {
     const expectedDefault = "https://relay-default.example.test";
     const { home, db, dispatch } = await createNodeFixture({ relayUrl: expectedDefault });

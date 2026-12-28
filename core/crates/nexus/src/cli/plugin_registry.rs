@@ -4141,13 +4141,166 @@ pub(crate) fn resolve_installed_gateway_package_dir() -> Option<PathBuf> {
     resolve_installed_gateway_package_dir_detailed().ok()
 }
 
+fn strip_windows_verbatim_prefix(raw: &str) -> &str {
+    raw.strip_prefix(r"\\?\")
+        .unwrap_or(raw)
+}
+
+fn normalized_slash_parts_raw(path: &Path) -> Option<Vec<String>> {
+    let raw = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = strip_windows_verbatim_prefix(&raw.to_string_lossy()).replace('\\', "/");
+    let mut parts = Vec::new();
+    for seg in text.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        parts.push(seg.to_string());
+    }
+    Some(parts)
+}
+
+fn has_node_modules_ancestor(parts: &[String]) -> bool {
+    parts.iter().any(|p| p.eq_ignore_ascii_case("node_modules"))
+}
+
+fn parts_equal(a: &[String], b: &[String]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b.iter()).all(|(x, y)| {
+            if cfg!(windows) {
+                x.eq_ignore_ascii_case(y)
+            } else {
+                x == y
+            }
+        })
+}
+
+fn is_version_or_commit_token(tok: &str) -> bool {
+    if tok.is_empty() {
+        return false;
+    }
+    let lower = tok.to_ascii_lowercase();
+    if matches!(lower.as_str(), "prev" | "next" | "old" | "new" | "current") {
+        return true;
+    }
+    if tok.bytes().any(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    tok.len() >= 7 && tok.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn versioned_release_family(dir_name: &str) -> Option<String> {
+    let tokens: Vec<&str> = dir_name
+        .split(['-', '_'])
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.len() < 2 {
+        return None;
+    }
+    let first_var = tokens.iter().position(|t| is_version_or_commit_token(t))?;
+    if first_var == 0 {
+        return None;
+    }
+    let family = tokens[..first_var].join("-").to_ascii_lowercase();
+    if family.len() < 4 || family.eq_ignore_ascii_case("manual") {
+        return None;
+    }
+    Some(family)
+}
+
+fn appimage_mount_family(seg: &str) -> Option<String> {
+    let rest = seg.strip_prefix(".mount_")?;
+    let lower = rest.to_ascii_lowercase();
+    // Standard AppImage runtime mount names truncate the image filename to 6 chars before a random suffix.
+    if lower.starts_with("egrego") {
+        return Some("egrego".to_string());
+    }
+    if lower.starts_with("lens") && rest.len() > 4 {
+        let next = rest.as_bytes()[4];
+        if next.is_ascii_uppercase() || next.is_ascii_digit() || next == b'-' || next == b'_' {
+            return Some("lens".to_string());
+        }
+    }
+    None
+}
+
+fn is_sibling_versioned_runtime_gateway(existing: &[String], pkg: &[String]) -> bool {
+    if existing.len() < 4 || existing.len() != pkg.len() {
+        return false;
+    }
+    let n = existing.len();
+    let ends_runtime_gw = |p: &[String]| {
+        p[n - 2].eq_ignore_ascii_case("runtime") && p[n - 1].eq_ignore_ascii_case("gateway")
+    };
+    if !ends_runtime_gw(existing) || !ends_runtime_gw(pkg) {
+        return false;
+    }
+    // Same parent container directory (e.g. ~/.local/state/nexus/<ver>/runtime/gateway).
+    if !parts_equal(&existing[..n - 3], &pkg[..n - 3]) {
+        return false;
+    }
+    match (
+        versioned_release_family(&existing[n - 3]),
+        versioned_release_family(&pkg[n - 3]),
+    ) {
+        (Some(fa), Some(fb)) => fa == fb,
+        _ => false,
+    }
+}
+
+fn is_appimage_resources_gateway(existing: &[String], pkg: &[String]) -> bool {
+    if existing.len() < 5 || existing.len() != pkg.len() {
+        return false;
+    }
+    let n = existing.len();
+    let ends_res_gw = |p: &[String]| {
+        p[n - 3].eq_ignore_ascii_case("resources")
+            && p[n - 2].eq_ignore_ascii_case("nexus")
+            && p[n - 1].eq_ignore_ascii_case("gateway")
+    };
+    if !ends_res_gw(existing) || !ends_res_gw(pkg) {
+        return false;
+    }
+    if !parts_equal(&existing[..n - 4], &pkg[..n - 4]) {
+        return false;
+    }
+    match (
+        appimage_mount_family(&existing[n - 4]),
+        appimage_mount_family(&pkg[n - 4]),
+    ) {
+        (Some(fa), Some(fb)) => fa == fb,
+        _ => false,
+    }
+}
+
+fn gateway_install_dir_matches_package(existing_install_dir: &str, pkg_dir: &Path) -> bool {
+    let (Some(a), Some(b)) = (
+        normalized_slash_parts_raw(Path::new(existing_install_dir)),
+        normalized_slash_parts_raw(pkg_dir),
+    ) else {
+        return false;
+    };
+    if parts_equal(&a, &b) {
+        return true;
+    }
+    // Never cross-refresh anything inside a node_modules tree.
+    if has_node_modules_ancestor(&a) || has_node_modules_ancestor(&b) {
+        return false;
+    }
+    is_sibling_versioned_runtime_gateway(&a, &b) || is_appimage_resources_gateway(&a, &b)
+}
+
 /// Auto-register or refresh the installed `@egregore/nexus-gateway` package as a verified v2
 /// storage plugin in `$NEXUS_HOME/plugins/registry.json` (`<runtime>/gateway`,
 /// `NEXUS_GATEWAY_PACKAGE_DIR`, or installed `nexus-gateway`).
 ///
-/// Non-destructive: never re-enables a plugin an operator explicitly disabled/removed, and pins
-/// exact SHA-256 digests of both `scripts/nexus-gateway.mjs` and `dist-gateway/headless.mjs`.
-fn ensure_installed_gateway_plugin_registered(
+/// Non-destructive: never re-enables a plugin an operator explicitly disabled/removed, never
+/// overwrites a Gateway entry pointing at a different install directory (such as a separate npm
+/// install), and pins exact SHA-256 digests of both `scripts/nexus-gateway.mjs` and
+/// `dist-gateway/headless.mjs`.
+pub fn ensure_installed_gateway_plugin_registered(
     nexus_home: &Path,
 ) -> Result<Option<String>, ContractError> {
     let pkg_dir = match resolve_installed_gateway_package_dir_detailed() {
@@ -4212,10 +4365,32 @@ fn ensure_installed_gateway_plugin_registered(
             )));
         }
     }
+    let is_real_manifest = manifest_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == PLUGIN_MANIFEST_FILENAME);
     let bin_digest = sha256_file(&bin_path)?;
     let headless_digest = sha256_file(&headless_path)?;
+    let bin_key = bin_rel.to_string_lossy().replace('\\', "/");
+    if is_real_manifest {
+        for (rel_key, actual) in [
+            (bin_key.as_str(), bin_digest.as_str()),
+            ("dist-gateway/headless.mjs", headless_digest.as_str()),
+        ] {
+            if let Some(declared) = manifest.files.get(rel_key) {
+                if declared.len() == 64
+                    && declared.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !actual.eq_ignore_ascii_case(declared)
+                {
+                    return Err(err_invalid(format!(
+                        "Gateway package file '{rel_key}' SHA-256 mismatch against {PLUGIN_MANIFEST_FILENAME}"
+                    )));
+                }
+            }
+        }
+    }
     let mut files = BTreeMap::new();
-    files.insert(bin_rel.to_string_lossy().replace('\\', "/"), bin_digest);
+    files.insert(bin_key, bin_digest);
     files.insert("dist-gateway/headless.mjs".to_string(), headless_digest);
     manifest.files = files;
     validate_manifest(&manifest)?;
@@ -4231,6 +4406,10 @@ fn ensure_installed_gateway_plugin_registered(
     if let Some(existing) = registry.plugins.get(&manifest.id) {
         // Respect explicit operator disable/remove/uninstall choices.
         if existing.state != PluginState::Enabled {
+            return Ok(None);
+        }
+        // Never overwrite an unrelated Gateway install (e.g. a separate npm installation).
+        if !gateway_install_dir_matches_package(&existing.install_dir, &pkg_dir) {
             return Ok(None);
         }
         // Already up to date (exact install_dir and manifest match).

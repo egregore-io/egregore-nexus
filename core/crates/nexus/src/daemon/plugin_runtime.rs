@@ -1748,7 +1748,25 @@ impl PluginRuntime {
             .manager
             .bindings_for(ExtensionPointKind::SessionCredentials)
         {
-            match self.invoke_binding(&binding, &params).await {
+            let first = self.invoke_binding(&binding, &params).await;
+            let outcome = match first {
+                Err(ref err)
+                    if binding.binding.fail_mode == PluginFailMode::Closed
+                        && err.contains("read query exceeded") =>
+                {
+                    tracing::warn!(
+                        target: nexus_common::STRUCTURED_EVENT_TARGET,
+                        event = "plugin.rpc.read_timeout_retry",
+                        plugin_id = %binding.plugin_id,
+                        point = %binding.binding.point.as_str(),
+                        error = %err,
+                        "retrying fail-closed hook once after read query deadline timeout"
+                    );
+                    self.invoke_binding(&binding, &params).await
+                }
+                other => other,
+            };
+            match outcome {
                 Ok(Value::Null) => continue,
                 Ok(val) => {
                     let part = match serde_json::from_value::<SessionCredentialsResult>(val) {

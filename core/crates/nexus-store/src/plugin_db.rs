@@ -48,9 +48,10 @@ pub const HARD_MAX_QUERY_ROWS: usize = 5000;
 /// Maximum serialized result bytes from `plugin.db.query` (1 MiB).
 pub const MAX_QUERY_RESULT_BYTES: usize = 1024 * 1024;
 /// Default read query deadline in milliseconds for standard plugins.
-pub const DEFAULT_READ_DEADLINE_MS: u64 = 250;
+/// Kept at 2000 ms so a fail-closed 5000 ms hook can retry one timed-out read within budget.
+pub const DEFAULT_READ_DEADLINE_MS: u64 = 2000;
 /// Default read query deadline in milliseconds for privileged plugins (e.g. Gateway).
-pub const DEFAULT_READ_DEADLINE_MS_PRIVILEGED: u64 = 1000;
+pub const DEFAULT_READ_DEADLINE_MS_PRIVILEGED: u64 = 2000;
 /// Default global cap on combined plugin write-lock hold time per second (ms).
 pub const DEFAULT_GLOBAL_PLUGIN_WRITE_MS_PER_SEC: u64 = 400;
 /// Maximum concurrent plugin read queries across the entire daemon.

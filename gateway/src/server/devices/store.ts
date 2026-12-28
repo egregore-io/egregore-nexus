@@ -918,7 +918,7 @@ export async function readRemoteAccessPolicy(
       row = res.rows[0];
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (!/no such column:\s*chosen_at/i.test(msg)) {
+      if (!/no such column:\s*(?:[a-z_][a-z0-9_]*\.)?chosen_at\b/i.test(msg)) {
         throw err;
       }
       const fallback = await db.execute(

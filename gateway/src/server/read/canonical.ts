@@ -494,7 +494,7 @@ export async function canonicalOwnerIdentity(db: Client): Promise<CanonicalIdent
   } catch (err) {
     if (isMissingTableOrViewError(err)) return undefined;
     const msg = err instanceof Error ? err.message : String(err);
-    if (!/no such column:\s*d\.status/i.test(msg)) throw err;
+    if (!/no such column:\s*(?:[a-z_][a-z0-9_]*\.)?status\b/i.test(msg)) throw err;
     result = await db.execute(`
       SELECT d.agent_id, d.name, d.tier, m.metadata_json
       FROM identities_directory_v1 d
